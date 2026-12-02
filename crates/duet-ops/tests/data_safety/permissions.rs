@@ -229,7 +229,8 @@ fn cross_device_move_out_of_a_read_only_directory_leaves_both_copies_and_reports
     let world = World::with_second_device();
     require_unprivileged(&world);
     let scenario = scenarios::move_tree_across_devices(&world, true);
-    // Files in `docs/deep` can be read but not unlinked.
+    // Entries in `docs/deep` -- two files and a symlink -- can be read
+    // but not unlinked.
     let pinned = world.root.join("src/docs/deep");
     let before = world.capture();
 
@@ -253,16 +254,16 @@ fn cross_device_move_out_of_a_read_only_directory_leaves_both_copies_and_reports
         .filter(|failure| failure.kind == ErrorKind::Permission)
         .count();
     assert_eq!(
-        denied, 2,
-        "one per file that could not be removed: {report:?}"
+        denied, 3,
+        "one per entry that could not be removed: {report:?}"
     );
 
     let after = world.capture();
     let statuses = world.statuses(&scenario.plan, JOB);
     check_interrupted(&before, &scenario.plan, &statuses, &after).unwrap();
     check_no_content_lost(&before, &after, &[]).unwrap();
-    for name in ["a.bin", "b.bin"] {
-        // Copied: the destination is complete...
+    for name in ["a.bin", "b.bin", "dangling"] {
+        // Copied (the link: recreated): the destination is complete...
         assert!(
             after
                 .get(&world.far().join("dst/src/docs/deep").join(name))
@@ -365,11 +366,7 @@ fn a_crash_after_a_failed_copy_never_resumes_into_deleting_the_uncopied_source()
             matches!(step, Step::Remove { target, mode: RemoveMode::File, .. } if real(target) == source)
         })
         .expect("the move plans a Remove of its source");
-    let scenario = Scenario {
-        plan,
-        kind: JobKind::Move,
-        deletable: Vec::new(),
-    };
+    let scenario = Scenario::planned(JobKind::Move, plan);
     let before = world.capture();
 
     for failpoint in [

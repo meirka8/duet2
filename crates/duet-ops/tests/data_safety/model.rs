@@ -880,6 +880,93 @@ pub fn compare(expected: &Tree, actual: &Tree) -> Result<(), String> {
     }
 }
 
+/// What no model built from the plan can check: that the plan covers the
+/// source at all. (The Gate G3 audit found exactly that hole -- a planner
+/// that left every symlink out, and a suite that agreed with it because
+/// its predictions started from the same plan.)
+///
+/// This one starts from the tree. Every entry that was under `source`
+/// before the job must be at the same relative path under `dest` after
+/// it: a directory as a directory with the same mode, a file with the
+/// same bytes, mode and mtime, a symlink as a symlink with the same text.
+/// For a move, the source must be gone. The only exceptions are the
+/// entries the fixture declares `left_behind` -- special files, which
+/// must still be at the source exactly as they were and must not exist at
+/// the destination -- and, in a move, the directories above them.
+pub fn check_carried_over(
+    before: &Tree,
+    after: &Tree,
+    source: &Path,
+    dest: &Path,
+    moved: bool,
+    left_behind: &[PathBuf],
+) -> Result<(), String> {
+    let mut problems: Vec<String> = Vec::new();
+    for (path, node) in &before.nodes {
+        let Ok(relative) = path.strip_prefix(source) else {
+            continue;
+        };
+        let arrived = if relative.as_os_str().is_empty() {
+            dest.to_path_buf()
+        } else {
+            dest.join(relative)
+        };
+        let stays = left_behind.iter().any(|left| left == relative);
+        let above_one_that_stays = left_behind.iter().any(|left| left.starts_with(relative));
+
+        if stays {
+            if after.get(path) != Some(node) {
+                problems.push(format!(
+                    "{}: cannot be carried over and must be left exactly as it was, found {:?}",
+                    path.display(),
+                    after.get(path)
+                ));
+            }
+            if let Some(found) = after.get(&arrived) {
+                problems.push(format!(
+                    "{}: must not be approximated at the destination, found {found:?}",
+                    arrived.display()
+                ));
+            }
+            continue;
+        }
+
+        match after.get(&arrived) {
+            Some(got) if node.without_mtime().admits(&got.without_mtime()) => {}
+            got => problems.push(format!(
+                "{}: the source held {node:?}, the destination holds {got:?}",
+                arrived.display()
+            )),
+        }
+        if moved {
+            let still_there = after.get(path).is_some();
+            if above_one_that_stays && !still_there {
+                problems.push(format!(
+                    "{}: holds an entry that stays, so it must stay too",
+                    path.display()
+                ));
+            }
+            if !above_one_that_stays && still_there {
+                problems.push(format!(
+                    "{}: moved, but still present at the source",
+                    path.display()
+                ));
+            }
+        } else if after.get(path) != Some(node) {
+            problems.push(format!(
+                "{}: a copy must leave its source exactly as it was, found {:?}",
+                path.display(),
+                after.get(path)
+            ));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
 /// The journal-independent half of the invariant: no file content that
 /// existed before the job may be gone afterwards, except content the job
 /// was explicitly asked to destroy (`deletable` prefixes).
