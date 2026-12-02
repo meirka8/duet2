@@ -163,6 +163,36 @@ impl FlakeyFs {
         device(&["flakey-mode", &self.name, mode]);
     }
 
+    /// Makes everything the test has set up on the device so far durable:
+    /// the directories a job is about to write into existed long before
+    /// the job, and a fault injected into the job must not be able to take
+    /// them away as well.
+    ///
+    /// Without this the fixture's own `mkdir`s sit in the filesystem's
+    /// journal until something commits it. Usually the job's first `fsync`
+    /// does; when the device was cut before that, the remount came back
+    /// without the destination directory and the check failed on the
+    /// fixture, not on the engine -- once in CI, on a pull request that
+    /// changed no code.
+    fn settle(&self) {
+        let sync = |dir: &Path| {
+            // `lost+found` is root's; it is not part of the fixture.
+            if let Ok(dir) = std::fs::File::open(dir) {
+                dir.sync_all().expect("fsync a fixture directory");
+            }
+        };
+        for entry in std::fs::read_dir(&self.mnt).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                sync(&entry.path());
+            }
+        }
+        std::fs::File::open(&self.mnt)
+            .unwrap()
+            .sync_all()
+            .expect("fsync the device's root directory");
+    }
+
     /// The machine coming back: unmount, restore the device, replay the
     /// filesystem journal, mount.
     fn remount(&self) {
@@ -283,19 +313,27 @@ fn assert_every_file_survives(before: &Tree, world: &World, dst: &Path, context:
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_device_disappearing_mid_move_loses_no_file() {
-    // The device goes away at three different depths into the job.
-    for records in [20, 60, 120] {
+    // The device goes away before the job starts (0), and at three
+    // different depths into it.
+    for records in [0, 20, 60, 120] {
         let fs = FlakeyFs::new(64);
         let world = World::new();
         let (scenario, dst) = move_onto(&world, &fs.mnt);
+        fs.settle();
         let before = world.capture();
         let spec = ChildSpec {
             concurrency: 2,
             ..scenario.spec(&world, Backend::Local)
         };
-        let child = Child::spawn(&world, &spec, None);
-        wait_for_journal(&world.state, records);
-        fs.mode("error");
+        let child = if records == 0 {
+            fs.mode("error");
+            Child::spawn(&world, &spec, None)
+        } else {
+            let child = Child::spawn(&world, &spec, None);
+            wait_for_journal(&world.state, records);
+            fs.mode("error");
+            child
+        };
         // The job must *end* -- in errors -- not hang on a dead device.
         let report = match child.wait() {
             ChildEnd::Finished(report) => report,
@@ -403,6 +441,7 @@ fn dm_flakey_power_loss_mid_move_loses_no_file_and_leaves_a_recoverable_journal(
         let state = fs.mnt.join("state");
         std::fs::create_dir_all(&state).unwrap();
         let (scenario, dst) = move_onto(&world, &fs.mnt);
+        fs.settle();
         let records = (2 * scenario.plan.steps.len() * percent / 100).max(2);
         let before = world.capture();
         let canaries = Canaries::new(&fs.mnt);
