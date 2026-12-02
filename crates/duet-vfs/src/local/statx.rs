@@ -175,19 +175,13 @@ pub fn batch_stat(
                 let st = fs::statx(fd, *name, at_flags, mask)?;
                 let mut md = statx_to_metadata(&st, fields);
                 if want_symlink_target && md.kind == EntryKind::Symlink {
-                    // `Metadata::symlink_target` is a `UnixPathBuf`, which
-                    // `duet_types` requires to be absolute -- a relative
-                    // target (the overwhelmingly common case in practice,
-                    // e.g. `../foo`) has no lossless representation in
-                    // that type today. Best-effort: populate it when the
-                    // target happens to be absolute, `None` otherwise
-                    // (documented gap, not a silently-dropped error --
-                    // `stat`'s own `Metadata::symlink_target` doc comment
-                    // already frames every optional field this way).
+                    // The link's stored text, verbatim (see
+                    // `Metadata::symlink_target`): relative, dangling and
+                    // un-normalised targets included. `None` only when the
+                    // link cannot be read or its target is not UTF-8.
                     md.symlink_target = fs::readlinkat(fd, *name, Vec::new())
                         .ok()
-                        .and_then(|c| c.into_string().ok())
-                        .and_then(|s| duet_types::UnixPathBuf::new(&s).ok());
+                        .and_then(|c| c.into_string().ok());
                 }
                 Ok(md)
             })
@@ -216,8 +210,7 @@ pub fn stat_one(
     if fields.contains(ListFields::SYMLINK_TARGET) && md.kind == EntryKind::Symlink {
         md.symlink_target = fs::readlinkat(dir_fd.as_fd(), name, Vec::new())
             .ok()
-            .and_then(|c| c.into_string().ok())
-            .and_then(|s| duet_types::UnixPathBuf::new(&s).ok());
+            .and_then(|c| c.into_string().ok());
     }
     Ok(md)
 }
