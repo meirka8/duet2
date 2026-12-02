@@ -111,7 +111,9 @@ impl Plan {
                 | StepKind::SetMeta
                 | StepKind::Remove
                 | StepKind::Verify
-                | StepKind::WriteTrashInfo => {}
+                | StepKind::WriteTrashInfo
+                // Nothing is carried over, so nothing is promised.
+                | StepKind::Skip => {}
             }
             totals.bytes += step.planned_bytes();
         }

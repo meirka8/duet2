@@ -37,9 +37,9 @@
 //! `executor::dependency_block_reason`) are what this module's emitted
 //! steps rely on for that guarantee — every `Remove`/`Verify` this
 //! function emits for a cross-device entry sets `depends_on` to the exact
-//! step index it needs to have succeeded (or at least not definitely
-//! failed — see that function's own doc comment for why "not `Failed`"
-//! rather than "`Succeeded`" is the correct gate).
+//! step index it needs to have `Succeeded` -- nothing less clears the
+//! gate; see that function's own doc comment for why a prerequisite that
+//! was merely skipped must block too.
 //!
 //! # Why this doesn't reuse [`crate::planner::plan_copy`] directly
 //!
@@ -58,11 +58,6 @@
 //!
 //! Mirroring [`crate::planner`]'s own precedent:
 //!
-//! - **Symlinks (and fifos/sockets/device nodes) are excluded**, exactly as
-//!   `plan_copy` already excludes them and for the same reason — no `Step`
-//!   variant exists for "recreate a symlink pointing at X," so a symlink
-//!   inside a cross-device-moved directory is silently left behind in the
-//!   source rather than mishandled.
 //! - **No destination conflict pre-check** (every step's `conflict` field
 //!   is `None`) — same reasoning `plan_copy`'s own module doc comment
 //!   already gives.
@@ -75,6 +70,26 @@
 //!   rare-edge-case simplification elsewhere (per-mount caching, not
 //!   per-path).
 
+//!
+//! # Symlinks and special files (FR-OPS-01)
+//!
+//! - **Same device:** the entry is renamed whatever it is. `rename` moves
+//!   a symlink as the link itself and is just as happy with a fifo, a
+//!   socket or a device node, so phase 1 makes no distinction by kind.
+//! - **Across devices, a symlink** is recreated at the destination with
+//!   the same stored text ([`Step::Symlink`], never followed) and the
+//!   source link is then removed by a `Remove` gated on that step --
+//!   exactly how a file's removal is gated on its copy, and with the same
+//!   meaning: no `Succeeded` link at the destination, no removal. No
+//!   `Verify` sits between them (there is no content to hash; the link's
+//!   text is what `symlinkat` was given).
+//! - **Across devices, a fifo, socket or device node** cannot be carried
+//!   over. It becomes a [`Step::Skip`] that puts the entry and the reason
+//!   in the job's report, and *no* `Remove` is planned for it: it stays in
+//!   the source. So does every directory above it, because the `EmptyDir`
+//!   removal of a directory that still holds something is itself a skip
+//!   (see phase 4).
+
 use std::collections::VecDeque;
 
 use duet_types::{EntryKind, Metadata, VPath};
@@ -82,7 +97,9 @@ use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
 use crate::plan::{Plan, PlanOptions};
-use crate::planner::{CancelToken, HardlinkGraph, PlannerError, metadata_to_patch};
+use crate::planner::{
+    CancelToken, Carry, HardlinkGraph, PlannerError, metadata_to_patch, non_regular_step,
+};
 use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
 /// A cross-device top-level source: its own `dest` path (already resolved
@@ -173,10 +190,9 @@ pub async fn plan_move(
             .map_err(|_| PlannerError::NoFileName(source.clone()))?;
         let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
 
-        if !matches!(meta.kind, EntryKind::Directory | EntryKind::File) {
-            continue; // symlinks etc -- see the module doc comment's scope cuts
-        }
-
+        // Whatever kind of entry this is: a rename carries a symlink (as
+        // the link itself), a fifo, a socket or a device node as readily
+        // as a file. Kind only matters across devices, in phase 2.
         let same_device = matches!((meta.dev, dest_dev), (Some(a), Some(b)) if a == b);
         if same_device {
             steps.push(Step::Rename {
@@ -214,6 +230,10 @@ pub async fn plan_move(
     // entry's own source once its own destination is durable, regardless
     // of which of the two produced it.
     let mut file_sources: Vec<(VPath, VPath, u32)> = Vec::new();
+    // FR-OPS-01: `(source, step)` for every entry that is neither a
+    // directory nor a regular file -- its `Symlink` or `Skip` step, emitted
+    // in phase 2.5 so it does not split the `CopyFile` batches.
+    let mut non_regular: Vec<(VPath, Step)> = Vec::new();
 
     for entry in &cross_device {
         if cancel.is_cancelled() {
@@ -261,7 +281,15 @@ pub async fn plan_move(
                     });
                 }
             }
-            _ => unreachable!("filtered to Directory | File in phase 1"),
+            _ => non_regular.push((
+                entry.source.clone(),
+                non_regular_step(
+                    &entry.source,
+                    entry.dest.clone(),
+                    &entry.meta,
+                    Carry::MoveAcrossDevices,
+                ),
+            )),
         }
     }
 
@@ -331,7 +359,15 @@ pub async fn plan_move(
                             });
                         }
                     }
-                    _ => {} // symlinks etc -- see the module doc comment's scope cuts
+                    _ => {
+                        let step = non_regular_step(
+                            &source,
+                            dest,
+                            &entry.metadata,
+                            Carry::MoveAcrossDevices,
+                        );
+                        non_regular.push((source, step));
+                    }
                 }
             }
         }
@@ -352,6 +388,19 @@ pub async fn plan_move(
             depends_on: Some(link.depends_on),
         });
         file_sources.push((link.entry_source, dest, (steps.len() - 1) as u32));
+    }
+
+    // Phase 2.5, continued (FR-OPS-01): every symlink to recreate and
+    // every special file to report. A recreated link's source is removed
+    // in phase 3, gated on the `Symlink` step itself; a `Skip` gates
+    // nothing and gets no removal -- that source stays.
+    let mut link_sources: Vec<(VPath, u32)> = Vec::new();
+    for (source, step) in non_regular {
+        let recreated = matches!(step, Step::Symlink { .. });
+        steps.push(step);
+        if recreated {
+            link_sources.push((source, (steps.len() - 1) as u32));
+        }
     }
 
     // Phase 3: for every file entry (a real `CopyFile` or a hardlink-graph
@@ -377,6 +426,20 @@ pub async fn plan_move(
             target: source,
             mode: RemoveMode::File,
             depends_on: Some(remove_depends_on),
+        });
+    }
+
+    // Phase 3, for symlinks: the source link goes once the destination
+    // link exists -- `depends_on` its `Symlink` step, which the executor
+    // honours only for `Succeeded` (`executor::dependency_block_reason`).
+    // A link the job skipped (a name conflict at the destination, say) or
+    // failed to create therefore keeps its source. `RemoveMode::File`
+    // unlinks the link itself, never what it points at.
+    for (source, created_by) in link_sources {
+        steps.push(Step::Remove {
+            target: source,
+            mode: RemoveMode::File,
+            depends_on: Some(created_by),
         });
     }
 
@@ -469,6 +532,14 @@ mod tests {
         /// genuine copy failure for the "never removes an unverified
         /// source" test, mirroring T-5.1.4's own injection-test precedent.
         fail_read_containing: Option<(String, ErrorKind)>,
+        /// Optional: every `symlink` call fails with this classification.
+        fail_symlink: Option<ErrorKind>,
+        /// Optional: `sync` fails for any path containing this substring.
+        fail_sync_containing: Option<String>,
+        /// `symlink`, `sync` and `remove` calls, in the order they were
+        /// made -- what the "link durable before its source is removed"
+        /// test reads.
+        calls: std::sync::Mutex<Vec<String>>,
     }
 
     impl FakeDeviceFs {
@@ -477,7 +548,17 @@ mod tests {
                 inner: LocalFs,
                 foreign_prefix: foreign_prefix.to_str().unwrap().to_string(),
                 fail_read_containing: None,
+                fail_symlink: None,
+                fail_sync_containing: None,
+                calls: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn note(&self, call: &str, p: &VPath) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{call} {}", p.inner().as_str()));
         }
     }
 
@@ -523,6 +604,7 @@ mod tests {
             self.inner.create_dir(p, mode).await
         }
         async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
+            self.note("remove", p);
             self.inner.remove(p, kind).await
         }
         async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
@@ -532,7 +614,25 @@ mod tests {
             self.inner.link(source, dest).await
         }
         async fn symlink(&self, target: &str, link_path: &VPath) -> Result<()> {
+            self.note("symlink", link_path);
+            if let Some(kind) = self.fail_symlink {
+                return Err(Box::new(
+                    VfsError::new(kind, "injected failure for testing")
+                        .with_path(link_path.clone()),
+                ));
+            }
             self.inner.symlink(target, link_path).await
+        }
+        async fn sync(&self, p: &VPath) -> Result<()> {
+            self.note("sync", p);
+            if let Some(needle) = &self.fail_sync_containing
+                && p.inner().as_str().contains(needle.as_str())
+            {
+                return Err(Box::new(
+                    VfsError::new(ErrorKind::Fatal, "injected fsync failure").with_path(p.clone()),
+                ));
+            }
+            self.inner.sync(p).await
         }
         async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
             self.inner.set_meta(p, m).await
@@ -890,6 +990,364 @@ mod tests {
         assert_eq!(
             std::fs::read(dst.path().join(src_name).join("a.txt")).unwrap(),
             b"hello"
+        );
+    }
+    fn is_symlink(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    async fn plan(fs: &Arc<dyn FileSystem>, sources: &[VPath], dst: &Path) -> Plan {
+        plan_move(
+            &**fs,
+            sources,
+            &vpath_for(dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The Gate G3 finding for a move across filesystems (FR-OPS-01): the
+    /// links used to be left behind in a source directory that could then
+    /// not be removed. Every link arrives as a link with the same text --
+    /// relative, dangling, or naming a directory -- and the source is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_device_move_recreates_symlinks_and_removes_the_source_links() {
+        let src = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("precious.txt"), b"precious").unwrap();
+        std::fs::create_dir(src.path().join("sub")).unwrap();
+        std::fs::write(src.path().join("sub/b.txt"), b"world").unwrap();
+        let links = [
+            ("relative", "sub/b.txt".to_string()),
+            ("sub/climbing", "../sub/b.txt".to_string()),
+            ("dangling", "no/such/file".to_string()),
+            ("to_dir", outside.path().to_str().unwrap().to_string()),
+        ];
+        for (name, target) in &links {
+            std::os::unix::fs::symlink(target, src.path().join(name)).unwrap();
+        }
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+
+        let fs: Arc<dyn FileSystem> = Arc::new(FakeDeviceFs::new(dst.path()));
+        let plan = plan(&fs, &[vpath_for(src.path())], dst.path()).await;
+
+        // Every source link's removal is gated on the step that recreates
+        // that very link.
+        let mut gated_link_removals = 0;
+        for step in &plan.steps {
+            let Step::Remove {
+                target,
+                mode: RemoveMode::File,
+                depends_on: Some(dependency),
+            } = step
+            else {
+                continue;
+            };
+            if let Step::Symlink { link_path, .. } = &plan.steps[*dependency as usize] {
+                assert_eq!(
+                    target.inner().file_name(),
+                    link_path.inner().file_name(),
+                    "a link's removal must wait for its own recreation"
+                );
+                gated_link_removals += 1;
+            }
+        }
+        assert_eq!(gated_link_removals, links.len());
+
+        let report = run(fs, 20, plan, state.path()).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert!(
+            !src.path().exists(),
+            "nothing may be left behind in the source"
+        );
+        let moved = dst.path().join(src.path().file_name().unwrap());
+        for (name, target) in &links {
+            let link = moved.join(name);
+            assert!(is_symlink(&link), "{name} must arrive as a link");
+            assert_eq!(std::fs::read_link(&link).unwrap().to_str().unwrap(), target);
+        }
+        assert_eq!(std::fs::read(moved.join("sub/b.txt")).unwrap(), b"world");
+        // What a link pointed at outside the tree was not moved, copied
+        // or removed along with it.
+        assert_eq!(
+            std::fs::read(outside.path().join("precious.txt")).unwrap(),
+            b"precious"
+        );
+    }
+
+    /// F6 with the cursor on a link, to another filesystem and within one.
+    /// Either way it is the link that moves, never what it points at.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_symlink_selected_on_its_own_is_moved_as_a_link() {
+        for cross_device in [true, false] {
+            let src = TempDir::new().unwrap();
+            std::fs::write(src.path().join("real.txt"), b"content").unwrap();
+            std::os::unix::fs::symlink("real.txt", src.path().join("link")).unwrap();
+            std::os::unix::fs::symlink("gone", src.path().join("dangling")).unwrap();
+            let dst = TempDir::new().unwrap();
+            let state = TempDir::new().unwrap();
+
+            let fs: Arc<dyn FileSystem> = if cross_device {
+                Arc::new(FakeDeviceFs::new(dst.path()))
+            } else {
+                Arc::new(LocalFs)
+            };
+            let sources = [
+                vpath_for(&src.path().join("link")),
+                vpath_for(&src.path().join("dangling")),
+            ];
+            let plan = plan(&fs, &sources, dst.path()).await;
+            let kinds: Vec<StepKind> = plan.steps.iter().map(|s| s.kind()).collect();
+            if cross_device {
+                assert_eq!(
+                    kinds,
+                    [
+                        StepKind::Symlink,
+                        StepKind::Symlink,
+                        StepKind::Remove,
+                        StepKind::Remove
+                    ]
+                );
+            } else {
+                assert_eq!(kinds, [StepKind::Rename, StepKind::Rename]);
+            }
+
+            let report = run(fs, 21, plan, state.path()).await;
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+            for (name, target) in [("link", "real.txt"), ("dangling", "gone")] {
+                assert!(
+                    std::fs::symlink_metadata(src.path().join(name)).is_err(),
+                    "cross_device={cross_device}: the source link {name} must be gone"
+                );
+                assert_eq!(
+                    std::fs::read_link(dst.path().join(name)).unwrap(),
+                    Path::new(target),
+                    "cross_device={cross_device}"
+                );
+            }
+            assert_eq!(
+                std::fs::read(src.path().join("real.txt")).unwrap(),
+                b"content",
+                "what the link pointed at stays where it was"
+            );
+            assert!(!dst.path().join("real.txt").exists());
+        }
+    }
+
+    /// The source link is removed only once the destination link is known
+    /// to be on disk: created, its directory flushed, and only then the
+    /// removal -- in that order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_device_move_makes_the_new_link_durable_before_removing_the_old_one() {
+        let src = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("somewhere", src.path().join("link")).unwrap();
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+
+        let fake = Arc::new(FakeDeviceFs::new(dst.path()));
+        let fs: Arc<dyn FileSystem> = fake.clone();
+        let plan = plan(&fs, &[vpath_for(&src.path().join("link"))], dst.path()).await;
+        let report = run(fs, 22, plan, state.path()).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let calls = fake.calls.lock().unwrap().clone();
+        let position = |call: String| {
+            calls
+                .iter()
+                .position(|c| *c == call)
+                .unwrap_or_else(|| panic!("no `{call}` among {calls:?}"))
+        };
+        let created = position(format!("symlink {}/link", dst.path().display()));
+        let flushed = position(format!("sync {}", dst.path().display()));
+        let removed = position(format!("remove {}/link", src.path().display()));
+        assert!(created < flushed && flushed < removed, "{calls:?}");
+    }
+
+    /// No destination link, no removal. Three ways of not getting one: the
+    /// name is taken and the job's policy skips it, creating it fails, and
+    /// it is created but cannot be made durable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_device_move_keeps_a_source_link_whose_recreation_did_not_succeed() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Obstacle {
+            NameTaken,
+            CreationFails,
+            NotDurable,
+        }
+        for obstacle in [
+            Obstacle::NameTaken,
+            Obstacle::CreationFails,
+            Obstacle::NotDurable,
+        ] {
+            let src = TempDir::new().unwrap();
+            std::os::unix::fs::symlink("somewhere", src.path().join("link")).unwrap();
+            let dst = TempDir::new().unwrap();
+            let state = TempDir::new().unwrap();
+
+            let mut fake = FakeDeviceFs::new(dst.path());
+            match obstacle {
+                Obstacle::NameTaken => {
+                    std::fs::write(dst.path().join("link"), b"someone else's").unwrap();
+                }
+                Obstacle::CreationFails => fake.fail_symlink = Some(ErrorKind::Permission),
+                Obstacle::NotDurable => {
+                    fake.fail_sync_containing = Some(dst.path().to_str().unwrap().to_string());
+                }
+            }
+            let fs: Arc<dyn FileSystem> = Arc::new(fake);
+            let plan = plan(&fs, &[vpath_for(&src.path().join("link"))], dst.path()).await;
+            let report = run(fs, 23, plan, state.path()).await;
+
+            assert_eq!(
+                std::fs::read_link(src.path().join("link")).unwrap(),
+                Path::new("somewhere"),
+                "{obstacle:?}: the source link must survive"
+            );
+            match obstacle {
+                Obstacle::NameTaken => {
+                    assert!(report.errors.is_empty(), "{:?}", report.errors);
+                    assert_eq!(
+                        report.skipped.len(),
+                        1,
+                        "one decision, reported once: {:?}",
+                        report.skipped
+                    );
+                    assert_eq!(
+                        std::fs::read(dst.path().join("link")).unwrap(),
+                        b"someone else's"
+                    );
+                }
+                Obstacle::CreationFails | Obstacle::NotDurable => {
+                    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+                    assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+                    assert!(
+                        report.skipped[0]
+                            .reason
+                            .starts_with("prerequisite step 0 failed"),
+                        "the removal must be reported as held back: {:?}",
+                        report.skipped
+                    );
+                }
+            }
+        }
+    }
+
+    /// A fifo or a socket cannot be moved to another filesystem. It stays
+    /// exactly where it is, with the directories above it; the report says
+    /// so; and everything else in the tree is moved as usual.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_device_move_leaves_special_files_in_place_and_reports_them() {
+        use std::os::unix::fs::FileTypeExt;
+        let src = TempDir::new().unwrap();
+        std::fs::write(src.path().join("a.txt"), b"hello").unwrap();
+        std::fs::create_dir(src.path().join("sub")).unwrap();
+        std::fs::write(src.path().join("sub/b.txt"), b"world").unwrap();
+        crate::planner::tests::make_fifo(&src.path().join("sub/pipe"));
+        std::fs::create_dir(src.path().join("clean")).unwrap();
+        std::fs::write(src.path().join("clean/c.txt"), b"!").unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(src.path().join("sock")).unwrap();
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+
+        let fs: Arc<dyn FileSystem> = Arc::new(FakeDeviceFs::new(dst.path()));
+        let plan = plan(&fs, &[vpath_for(src.path())], dst.path()).await;
+        for step in &plan.steps {
+            if let Step::Remove { target, .. } = step {
+                let target = target.inner().as_str();
+                assert!(
+                    !target.ends_with("/pipe") && !target.ends_with("/sock"),
+                    "no removal may be planned for a special file: {step:?}"
+                );
+            }
+        }
+        let report = run(fs, 24, plan, state.path()).await;
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let reasons: std::collections::BTreeMap<String, &str> = report
+            .skipped
+            .iter()
+            .map(|skip| {
+                let relative = skip
+                    .path
+                    .inner()
+                    .as_str()
+                    .strip_prefix(src.path().to_str().unwrap())
+                    .unwrap_or_else(|| panic!("a skip outside the source: {skip:?}"));
+                (relative.to_string(), skip.reason.as_str())
+            })
+            .collect();
+        assert_eq!(
+            reasons.get("/sub/pipe").copied(),
+            Some(
+                "named pipe (fifo): special files are not moved to another filesystem; \
+                 left where it is"
+            )
+        );
+        assert_eq!(
+            reasons.get("/sock").copied(),
+            Some("socket: special files are not moved to another filesystem; left where it is")
+        );
+        // The two directories that still hold something could not be
+        // removed, and that is reported too -- nothing else is.
+        assert!(reasons.get("/sub").is_some_and(|r| r.contains("not empty")));
+        assert!(reasons.get("").is_some_and(|r| r.contains("not empty")));
+        assert_eq!(reasons.len(), 4, "{reasons:?}");
+
+        // In place, untouched, still what they were.
+        assert!(
+            std::fs::symlink_metadata(src.path().join("sub/pipe"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        assert!(
+            std::fs::symlink_metadata(src.path().join("sock"))
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        // Everything else moved; the directory with nothing special in it
+        // is gone from the source.
+        assert!(!src.path().join("a.txt").exists());
+        assert!(!src.path().join("sub/b.txt").exists());
+        assert!(!src.path().join("clean").exists());
+        let moved = dst.path().join(src.path().file_name().unwrap());
+        assert_eq!(std::fs::read(moved.join("a.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(moved.join("sub/b.txt")).unwrap(), b"world");
+        assert_eq!(std::fs::read(moved.join("clean/c.txt")).unwrap(), b"!");
+        assert!(std::fs::symlink_metadata(moved.join("sub/pipe")).is_err());
+        assert!(std::fs::symlink_metadata(moved.join("sock")).is_err());
+    }
+
+    /// Within one filesystem a move is a rename, and a rename carries a
+    /// fifo as readily as a file: nothing to skip, nothing left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_device_move_carries_a_special_file_selected_on_its_own() {
+        use std::os::unix::fs::FileTypeExt;
+        let src = TempDir::new().unwrap();
+        crate::planner::tests::make_fifo(&src.path().join("pipe"));
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = plan(&fs, &[vpath_for(&src.path().join("pipe"))], dst.path()).await;
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].kind(), StepKind::Rename);
+
+        let report = run(fs, 25, plan, state.path()).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert!(std::fs::symlink_metadata(src.path().join("pipe")).is_err());
+        assert!(
+            std::fs::symlink_metadata(dst.path().join("pipe"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
         );
     }
 }

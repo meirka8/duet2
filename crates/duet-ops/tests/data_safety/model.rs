@@ -54,6 +54,12 @@ pub enum Node {
     Symlink {
         target: String,
     },
+    /// A fifo, socket or device node. It has no content to compare (and a
+    /// fifo must never be opened: the read would block), so the model
+    /// claims only that it is there and what kind it is.
+    Special {
+        kind: &'static str,
+    },
 }
 
 impl Node {
@@ -72,6 +78,7 @@ impl Node {
             Node::Symlink { target } => Node::Symlink {
                 target: target.clone(),
             },
+            Node::Special { kind } => Node::Special { kind },
         }
     }
 
@@ -119,6 +126,7 @@ impl Node {
                     && attr(mtime, actual_mtime)
             }
             (Node::Symlink { target }, Node::Symlink { target: actual }) => target == actual,
+            (Node::Special { kind }, Node::Special { kind: actual }) => kind == actual,
             _ => false,
         }
     }
@@ -173,6 +181,22 @@ impl Tree {
             for child in children {
                 self.capture_into(&child);
             }
+        } else if !meta.is_file() {
+            use std::os::unix::fs::FileTypeExt;
+            let file_type = meta.file_type();
+            let kind = if file_type.is_fifo() {
+                "fifo"
+            } else if file_type.is_socket() {
+                "socket"
+            } else if file_type.is_block_device() {
+                "block device"
+            } else if file_type.is_char_device() {
+                "char device"
+            } else {
+                panic!("capture: {} is of no known kind", path.display())
+            };
+            self.nodes
+                .insert(path.to_path_buf(), Node::Special { kind });
         } else {
             let bytes = std::fs::read(path)
                 .unwrap_or_else(|e| panic!("capture: read {}: {e}", path.display()));
@@ -314,6 +338,11 @@ impl Tree {
             Step::Remove { target, mode, .. } => {
                 let target = real(target);
                 match mode {
+                    // `rmdir` refuses a directory that still holds
+                    // something: nothing happens (and the job reports a
+                    // skip). This is how a move leaves a directory in
+                    // place above an entry it could not carry over.
+                    RemoveMode::EmptyDir if self.subtree(&target).len() > 1 => return,
                     RemoveMode::File | RemoveMode::EmptyDir => {
                         self.nodes.remove(&target);
                         self.inodes.remove(&target);
@@ -327,7 +356,9 @@ impl Tree {
                 }
                 self.touch_parent(&target);
             }
-            Step::Verify { .. } => {}
+            // Neither reads nor writes anything: `Verify` only compares,
+            // and `Skip` is the plan saying it will leave `path` alone.
+            Step::Verify { .. } | Step::Skip { .. } => {}
             Step::WriteTrashInfo { info_path, content } => {
                 let path = real(info_path);
                 self.nodes.insert(
@@ -405,7 +436,7 @@ fn patched(node: &Node, mode: Option<u32>, modified: Option<duet_types::Timestam
             mode: mode.map(|m| m & 0o7777).or(*old_mode),
             mtime: new_mtime.or(*mtime),
         },
-        Node::Symlink { .. } => node.clone(),
+        Node::Symlink { .. } | Node::Special { .. } => node.clone(),
     }
 }
 
@@ -641,7 +672,8 @@ impl Allowed {
                 }
                 self.allow_parent_touched(&target);
             }
-            Step::Verify { .. } => {}
+            // No effect, so no state to allow beyond the base one.
+            Step::Verify { .. } | Step::Skip { .. } => {}
             Step::WriteTrashInfo { info_path, content } => {
                 let path = real(info_path);
                 self.allow(

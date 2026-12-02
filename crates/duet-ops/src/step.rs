@@ -2,7 +2,8 @@
 //! `Step` — the atomic unit of work a [`Plan`](crate::Plan) is made of.
 //!
 //! design.md §9.3: "Steps are concrete: `CreateDir`, `CopyFile`, `Reflink`,
-//! `Rename`, `Link`, `SetMeta`, `Remove`, `Verify`." Every field here is
+//! `Rename`, `Link`, `SetMeta`, `Remove`, `Verify`." (`Symlink`,
+//! `WriteTrashInfo` and `Skip` were added since.) Every field here is
 //! plain, owned, serializable data — a `Step` describes *what* to do, never
 //! *how* (no `FileSystem` handles, no open file descriptors), so a `Plan`
 //! full of them can be journaled, replayed, and inspected by a recovery
@@ -115,8 +116,11 @@ pub enum Step {
         depends_on: Option<u32>,
     },
     /// Create a symbolic link at `link_path` whose stored target is
-    /// `target` (T-5.2.7's "create symlink" user operation — see
-    /// [`crate::plan_symlink`]).
+    /// `target`: T-5.2.7's "create symlink" user operation (see
+    /// [`crate::plan_symlink`]), and what a copy or a cross-device move
+    /// plans for every symlink it finds in its source (FR-OPS-01) --
+    /// `target` is then the source link's own text, so the link is
+    /// recreated and never followed.
     ///
     /// The source/target distinction that separates this from
     /// [`Step::Link`] directly above is worth restating at this layer,
@@ -136,7 +140,9 @@ pub enum Step {
     /// symlink is never created inside a directory whose `CreateDir`
     /// failed. `None` for a standalone user-invoked "create a symlink
     /// here" (what [`crate::plan_symlink`] emits), which has no
-    /// prerequisite step.
+    /// prerequisite step, and for the links a copy or move recreates:
+    /// like a `CopyFile`, those are ordered after their directory's
+    /// `CreateDir` by position alone.
     Symlink {
         target: String,
         link_path: VPath,
@@ -223,6 +229,29 @@ pub enum Step {
     /// [`Step::CopyFile`] — no partial-file staging needed for a write
     /// this small and atomic.
     WriteTrashInfo { info_path: VPath, content: String },
+    /// Do nothing to `path`, and say why: the planner found an entry it
+    /// will not carry over, and this step is how the plan, the journal and
+    /// the job's report all get to know about it (FR-OPS-01).
+    ///
+    /// A copy or cross-device move emits one for every fifo, socket and
+    /// device node in its source (there is no honest way to "copy" one:
+    /// a pipe has no content, a socket belongs to the process that bound
+    /// it, a device node needs privilege and names hardware), and for a
+    /// symlink whose target cannot be read back as text. Running it has no
+    /// side effect at all and always ends [`StepOutcome::Skipped`] with
+    /// `reason`, so the job finishes "completed with skips" and lists the
+    /// entry, instead of claiming a complete copy it did not make. In a
+    /// move nothing is gated on it and no `Remove` is planned for `path`:
+    /// the source stays exactly where it is.
+    ///
+    /// It is a step, rather than a list kept beside the plan, so that
+    /// everything that already follows a step keeps working unchanged: the
+    /// `Intent`/`Completion` records, a resume after a crash (which runs
+    /// it again and so reports it again -- the first report died with the
+    /// process), and "re-run the skipped items".
+    ///
+    /// [`StepOutcome::Skipped`]: crate::StepOutcome::Skipped
+    Skip { path: VPath, reason: String },
 }
 
 impl Step {
@@ -242,6 +271,7 @@ impl Step {
             Step::Remove { .. } => StepKind::Remove,
             Step::Verify { .. } => StepKind::Verify,
             Step::WriteTrashInfo { .. } => StepKind::WriteTrashInfo,
+            Step::Skip { .. } => StepKind::Skip,
         }
     }
 
@@ -254,7 +284,7 @@ impl Step {
     ///
     /// `Link`, `Symlink`, `SetMeta`, `Remove`, `Verify`, and (since T-5.3.1)
     /// `Rename` carry a `depends_on` field; `CreateDir`, `CopyFile`,
-    /// `Reflink`, and `WriteTrashInfo` do not, and their `None` here is a
+    /// `Reflink`, `WriteTrashInfo`, and `Skip` do not, and their `None` here is a
     /// genuine "there is no dependency to express," not a missing one —
     /// their ordering is *positional* instead (`WriteTrashInfo` in
     /// particular is *itself* always the barrier something else depends
@@ -277,6 +307,7 @@ impl Step {
             | Step::Rename { depends_on, .. } => *depends_on,
             Step::CreateDir { .. } | Step::CopyFile { .. } | Step::Reflink { .. } => None,
             Step::WriteTrashInfo { .. } => None,
+            Step::Skip { .. } => None,
         }
     }
 
@@ -306,6 +337,7 @@ pub enum StepKind {
     Remove,
     Verify,
     WriteTrashInfo,
+    Skip,
 }
 
 /// Which removal semantics a [`Step::Remove`] uses.
