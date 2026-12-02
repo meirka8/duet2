@@ -434,3 +434,76 @@ here" command.
   job listed as interrupted at the next start. Resuming both is safe --
   the second finds the first's work done or collides with it and
   reports skips -- but confusing.
+
+## G3 audit (2026-12-02): P0 clauses found unimplemented or silently wrong
+
+**Found during:** the Gate G3 requirement audit
+(`documentation/G3-gate-report.md`), which walked every FR-NAV, FR-SEL
+and FR-OPS P0 requirement against the code. None of the entries below
+was recorded before; several sit under WBS rows that were marked done.
+They are grouped here rather than given a section each because they
+share one cause (a scope cut written in a code comment and never
+carried to this file) and one closing condition (G3). The first three
+produce a wrong result from an operation that reports success, and come
+first for that reason.
+
+- **FR-OPS-01: a copy or move leaves out symlinks and special files and
+  says nothing.** `plan_copy` and `plan_move` skip every entry that is
+  not a regular file or a directory (`crates/duet-ops/src/planner.rs`
+  and `mover.rs`, module comments), with no skip record. Copying a
+  directory that holds a symlink produces the directory without it and
+  a report of zero errors and zero skips; F5 or F6 on a symlink itself
+  does nothing and reports success. A same-filesystem move of a
+  directory is one rename and keeps its links. Nothing is destroyed (a
+  cross-device move leaves the links behind in the source), but the
+  copy is not the tree the user asked for. *To close:* plan a
+  `Step::Symlink` (it exists since T-5.2.7) for each link, report every
+  other omitted entry as a skip, and add a data-safety case.
+- **FR-OPS-05: a sparse file is filled in when copied on ext4 or
+  tmpfs.** Only the buffered rung of the copy ladder seeks over holes.
+  The `copy_file_range` rung, taken for a same-filesystem copy wherever
+  reflink is unavailable, writes the zeros out: a 256 MiB file with
+  8 KiB allocated comes out with 256 MiB allocated (`cp` keeps 8 KiB).
+  Content is identical; the destination can run out of space. *To
+  close:* walk `SEEK_DATA`/`SEEK_HOLE` on that rung too, with a test
+  that compares allocated blocks.
+- **FR-OPS-02 / T-5.1.10: running out of space pauses the queue without
+  saying why, and nothing lifts the pause.** The engine pauses every
+  job and emits `JobEvent::QueuePausedForSpace`; `duet-ui` ignores the
+  event and never calls `QueueManager::resume_queue`. The job shows
+  "Paused"; `R` resumes that one job, but jobs still queued do not
+  start again until Duet is restarted. *To close:* one notice naming
+  the full filesystem, and a "resume queue" action.
+- **FR-SEL-03: no select or unselect by mask, no mask history, no
+  select-same-name.** Num + and Num − are unbound; `sel.by_mask` and
+  `unsel.by_mask` are catalogue ids with no handler. *To close:* a mask
+  prompt (the search engine's mask matcher in `duet-search` already
+  parses TC masks) and a history list.
+- **FR-SEL-02: Space toggles the selection but does not compute a
+  directory's size.** `duet-index`'s `DirSizeService` is built and
+  tested and has no caller in `duet-ui`; its cache is also not
+  persisted (T-3.2.8).
+- **FR-SEL-04: the selection is cleared when a job finishes.** The
+  post-job reread loads a fresh model. `selection.restore_selection_after_operation`
+  is in `docs/config-schema.md` and is read nowhere. Related: the
+  directory watcher (T-3.2.5) is not connected to the UI, so a change
+  made outside Duet appears only after a reread.
+- **FR-NAV-06: the sort settings are ignored and sorting needs the
+  mouse.** `panels.sort_directories_first`, `natural_sort` and
+  `case_sensitive_sort` are read nowhere (directories are always first,
+  natural order always on). No key or palette command sorts; a header
+  click is the only way, and Brief and Thumbnails have no header.
+- **FR-NAV-01: no stacked panel arrangement.**
+  `panel.toggle_horizontal_split` is in `docs/commands.md` and answers
+  "isn't wired up yet".
+- **FR-OPS-03: no current-file progress.** The operation manager shows
+  the job's totals only; the per-file fields are always 0.
+- **FR-OPS-02: queued jobs cannot be reordered from the UI.** The
+  engine supports it for queued jobs and refuses it for running ones.
+- **Smaller**: the cursor row looks the same in the active and the
+  target panel (FR-NAV-02); "lock with directory changes allowed" has
+  no behaviour of its own (FR-NAV-03); the footer counts directories in
+  "m files" (FR-SEL-05); a removal denied by permissions goes to the
+  error report without the prompt T-5.1.8's AC describes; metadata that
+  could not be applied to a copy (xattrs, ACL, ownership) is written to
+  stderr, not to the job report (FR-OPS-05).
