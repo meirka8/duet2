@@ -41,7 +41,7 @@
 //!   it to that step's new index within the rebuilt subset.
 //!
 //! Steps that carry no `depends_on` field at all (`CreateDir`, `CopyFile`,
-//! `Reflink`, `WriteTrashInfo`) need nothing done to them, because their
+//! `Reflink`, `WriteTrashInfo`, `Skip`) need nothing done to them, because their
 //! ordering is positional -- which is also why the redo set is rebuilt in
 //! ascending `step_index` order rather than in whatever order the report
 //! happened to record the failures. See [`Step::depends_on`]'s own doc
@@ -200,7 +200,7 @@ pub(crate) fn rebuild_subset(original: &Plan, redo: BTreeSet<u32>) -> Plan {
 }
 
 /// Mutable access to whichever variants carry a `depends_on` field, or
-/// `None` for the four that don't. The write-side mirror of
+/// `None` for the five that don't. The write-side mirror of
 /// [`Step::depends_on`] -- kept private and local to this module, since
 /// rebuilding a filtered plan is the only thing that has any business
 /// rewriting an already-materialised step's dependency index.
@@ -214,6 +214,7 @@ fn depends_on_mut(step: &mut Step) -> Option<&mut Option<u32>> {
         | Step::Rename { depends_on, .. } => Some(depends_on),
         Step::CreateDir { .. } | Step::CopyFile { .. } | Step::Reflink { .. } => None,
         Step::WriteTrashInfo { .. } => None,
+        Step::Skip { .. } => None,
     }
 }
 

@@ -127,13 +127,13 @@ Read-only content/size comparison of `source` against `dest`. Never mutates eith
 
 ## `Symlink`
 
-Added after T-2.3.1 (T-5.2.7). `symlinkat` of `link_path` storing `target` verbatim; strict protocol (not redo-safe: a redo of a finished symlink collides with it).
+Added after T-2.3.1 (T-5.2.7). `symlinkat` of `link_path` storing `target` verbatim; strict protocol (not redo-safe: a redo of a finished symlink collides with it). Besides the "create symlink" command, it is what a copy or a cross-device move plans for every symlink in its source (FR-OPS-01): the link is recreated with the source link's own text and never followed. In a cross-device move the source link's `Remove` is gated on this step, and the step itself does not report success until the directory the link was created in has been `fsync`ed -- a link is nothing but a directory entry, so that is what "the destination is durable" means for it.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
 | 1 | Before `Intent` fsync'd | No record | `link_path` does not exist. | `symlink_sigkill_before_intent_leaves_no_trace` |
 | 2 | After `Intent` fsync'd, before `symlinkat` is issued | `Intent`, no `Completion` | `link_path` does not exist. | `symlink_sigkill_after_intent_before_symlinkat_link_absent` |
-| 3 | After `symlinkat` returns, before `Completion` fsync'd | `Intent`, no `Completion`, link already present | Recovery reads the link, finds exactly the planned target, and treats the step as done rather than colliding with its own earlier work. (Recognised for an absolute target only: the VFS reports a symlink's target as a normalised absolute path, so a relative one cannot be compared and is redone -- which resolves as a conflict under the job's policy, `Skip` by default. No data is involved either way.) | `symlink_sigkill_after_symlinkat_before_completion_record_recovery_treats_as_done` |
+| 3 | After `symlinkat` returns, before `Completion` fsync'd | `Intent`, no `Completion`, link already present | Recovery reads the link, finds exactly the planned text, and treats the step as done rather than colliding with its own earlier work. The text is compared as stored (`Metadata::symlink_target` is what `readlink` returns, not a resolved path), so a relative or dangling target is recognised exactly like an absolute one -- which a resumed cross-device move depends on: the source link's gated `Remove` runs only if this step is found done or succeeds again. | `symlink_sigkill_after_symlinkat_before_completion_record_recovery_treats_as_done` |
 | 4 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable. | `symlink_sigkill_after_completion_record_step_is_stable` |
 
 ("Mid-`symlinkat`" is kernel-atomic exactly like `linkat` and has no row of its own; the `Link` table's row 3 exercises the same claim.)
@@ -149,6 +149,16 @@ Added after T-2.3.1 (T-5.3.1). Writes a freedesktop `.trashinfo` sidecar through
 | 3 | Mid-write (staging sibling written, or written and fsync'd, not yet renamed) | `Intent`, no `Completion` | No file named `*.trashinfo` exists; a `.duet-partial-*` staging sibling does, holding a prefix of the planned content. It is the *backend's* staging name, which no journal record carries, so discard/resume find it by listing the directory for that exact shape. The content has not moved. | `writetrashinfo_sigkill_mid_write_sidecar_absent_and_staging_file_marked` |
 | 4 | After the sidecar is published, before `Completion` fsync'd | `Intent`, no `Completion`, sidecar complete | Recovery reads the sidecar, finds exactly the planned content, and treats the step as done -- a redo would collide with it (`create_new`) and, being the gate of the content move, strand the file half-trashed. The gated `Rename` then runs. | `writetrashinfo_sigkill_after_write_before_completion_record_recovery_completes_the_trash` |
 | 5 | After `Completion` fsync'd, content move not yet started | `Intent` + `Completion { Succeeded }`; nothing for the `Rename` | Sidecar durable, content still at its original path: the safe half of the ordering. The job is unfinished and a resume runs the move. | `writetrashinfo_sigkill_after_completion_record_content_not_yet_moved_is_resumable` |
+
+## `Skip`
+
+Added with FR-OPS-01's fix. The planner's statement that it will not carry `path` over -- a fifo, socket or device node in the source of a copy or cross-device move -- and why. It has **no side effect**: running it only produces `Completion { Skipped { reason } }`, which is what lists the entry in the job's report. Nothing is gated on it and no `Remove` is planned for `path`, so in a move the entry stays in the source. Redo-safe (a redo says the same thing again), so its records follow the batched protocol.
+
+| # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
+|---|---|---|---|---|
+| 1 | Before `Intent` fsync'd | No record | `path` is untouched; nothing exists at the destination in its place. A resume runs the step and reports the entry. | `skip_sigkill_before_intent_leaves_no_trace` |
+| 2 | After `Intent` fsync'd, before `Completion` is durable | `Intent`, no `Completion` | Same as #1 -- there is no "effect" for the crash to have interrupted. Recovery never infers this step done: it is run again, because running it is the report. | `skip_sigkill_after_intent_before_completion_record_entry_untouched_and_reported_on_resume` |
+| 3 | After `Completion` fsync'd, job not finished | `Intent` + `Completion { Skipped }`, no `JobFinished` | `path` untouched. The job was interrupted, so the report that listed the entry died with the process: the resume runs the step again and the resumed job's report lists it. An entry left out is never left out silently, crash or no crash. | `skip_sigkill_after_completion_record_resume_reports_the_entry_again` |
 
 ---
 
@@ -166,9 +176,10 @@ Added after T-2.3.1 (T-5.3.1). Writes a freedesktop `.trashinfo` sidecar through
 | `Verify` | 5 |
 | `Symlink` | 4 |
 | `WriteTrashInfo` | 5 |
-| **Total rows** | **54** |
+| `Skip` | 3 |
+| **Total rows** | **57** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite. Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own. Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
@@ -322,7 +333,8 @@ where it now does:
   the rename by its entry being at the destination and not the source,
   the link by inode, the symlink and the trash sidecar by exact content,
   the removal by absence -- and a step found done is left out of the
-  resumed plan. `CreateDir`, `SetMeta` and `Verify` are simply redone.
+  resumed plan. `CreateDir`, `SetMeta`, `Verify` and `Skip` are simply
+  redone.
 - **The remaining work is not just the dangling intents.** A job killed
   at file 300 of 10 000 has a window of dangling intents and thousands
   of steps with no record. Both are resumed -- and so are the steps

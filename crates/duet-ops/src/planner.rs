@@ -34,12 +34,35 @@
 //!   executor already has to reverify at execution time anyway -- exactly
 //!   the kind of budget risk that would jeopardize the ≤2s/100k-files AC
 //!   for a result nothing downstream can trust unconditionally.
-//! - **Symlinks (and fifos/sockets/device nodes) are excluded from the
-//!   plan.** [`Step`] has no "recreate a symlink pointing at X" variant --
-//!   folding a symlink into `Step::CopyFile` would silently copy the
-//!   *target's content* instead of recreating the link, which is a
-//!   behaviour change worth its own task and Step variant, not something
-//!   to smuggle in here.
+//!
+//! # Entries that are neither a directory nor a regular file (FR-OPS-01)
+//!
+//! Nothing in the source set is left out without a step that says so --
+//! see [`non_regular_step`], shared with [`crate::mover`]:
+//!
+//! - **A symlink is recreated, never followed.** It becomes a
+//!   [`Step::Symlink`] carrying the source link's own text (relative,
+//!   dangling, pointing at a directory: all the same to it), so the copy
+//!   holds a link and not a second copy of whatever the link pointed at.
+//!   The walk lists with `follow_symlinks: false` and only ever descends
+//!   into a real directory, so a link to a directory is one step and
+//!   cannot lead the walk out of the source tree or around a loop.
+//! - **A fifo, socket or device node is not copied, and is reported.** It
+//!   becomes a [`Step::Skip`] whose reason ends up in the job's report.
+//!   There is no faithful way to copy one, and saying nothing (what this
+//!   module did until the Gate G3 audit) made the job claim a complete
+//!   copy it had not made.
+//!
+//! Both kinds are barrier steps, so like `SetMeta` and `Link` they are
+//! emitted after the walk rather than between the `CopyFile`s they would
+//! otherwise split into separate batches.
+//!
+//! A recreated link gets no `SetMeta` of its own. `FileSystem::set_meta`
+//! follows a link in places (Linux has no `lchmod`, so `LocalFs`'s mode
+//! change lands on whatever the link points at), and a plan must never
+//! aim a metadata write at a link for that reason: it would alter a file
+//! outside the copy. So the copy of a link has a fresh timestamp and the
+//! copying user as its owner (`documentation/known_issues.md`).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -188,6 +211,58 @@ pub(crate) fn metadata_to_patch(source_meta: &Metadata) -> MetaPatch {
     }
 }
 
+/// Which operation is carrying an entry across -- it only chooses the
+/// wording of a [`Step::Skip`]'s reason, so the report says what actually
+/// became of the entry ("not copied" / "left where it is").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Carry {
+    Copy,
+    /// A move to another filesystem. (A move within one is a rename, which
+    /// carries every kind of entry and never needs this.)
+    MoveAcrossDevices,
+}
+
+/// The one step a copy or cross-device move plans for `source` when it is
+/// neither a directory nor a regular file: a [`Step::Symlink`] that
+/// recreates a symlink at `dest` with the same stored text, or a
+/// [`Step::Skip`] for everything that cannot be carried over (see the
+/// module doc comment). Never nothing.
+pub(crate) fn non_regular_step(source: &VPath, dest: VPath, meta: &Metadata, carry: Carry) -> Step {
+    let what = match meta.kind {
+        EntryKind::Symlink => match &meta.symlink_target {
+            Some(target) => {
+                return Step::Symlink {
+                    target: target.clone(),
+                    link_path: dest,
+                    depends_on: None,
+                };
+            }
+            None => "symbolic link whose target could not be read as text",
+        },
+        EntryKind::Fifo => "named pipe (fifo)",
+        EntryKind::Socket => "socket",
+        EntryKind::BlockDevice => "block device",
+        EntryKind::CharDevice => "character device",
+        EntryKind::Unknown => "entry of a type the filesystem does not report",
+        EntryKind::Directory | EntryKind::File => {
+            unreachable!("directories and regular files are planned by the walk itself")
+        }
+    };
+    let rule = match (meta.kind, carry) {
+        (EntryKind::Symlink, _) => "it cannot be recreated",
+        (_, Carry::Copy) => "special files are not copied",
+        (_, Carry::MoveAcrossDevices) => "special files are not moved to another filesystem",
+    };
+    let fate = match carry {
+        Carry::Copy => "left out of the copy",
+        Carry::MoveAcrossDevices => "left where it is",
+    };
+    Step::Skip {
+        path: source.clone(),
+        reason: format!("{what}: {rule}; {fate}"),
+    }
+}
+
 /// A `CopyFile` step recorded so a *later* occurrence of the same source
 /// inode can be linked to it instead of copied again (T-5.1.7); recorded
 /// but not yet emitted as a `Step::Link`, since the second occurrence
@@ -308,6 +383,10 @@ pub async fn plan_copy(
     // occurrence -- re-verifying it would be pure overhead for a
     // guaranteed match.
     let mut deferred_verify: Vec<(VPath, VPath, u32)> = Vec::new();
+    // FR-OPS-01: the `Symlink`/`Skip` step of every entry that is neither
+    // a directory nor a regular file, in discovery order -- deferred for
+    // the same batching reason (see the module doc comment).
+    let mut deferred_non_regular: Vec<Step> = Vec::new();
 
     for source in sources {
         if cancel.is_cancelled() {
@@ -363,9 +442,7 @@ pub async fn plan_copy(
                     });
                 }
             }
-            // Symlinks, fifos, sockets, device nodes: see the module doc
-            // comment's "Scope cuts" section.
-            _ => {}
+            _ => deferred_non_regular.push(non_regular_step(source, dest, &meta, Carry::Copy)),
         }
     }
 
@@ -438,11 +515,20 @@ pub async fn plan_copy(
                             });
                         }
                     }
-                    _ => {}
+                    _ => deferred_non_regular.push(non_regular_step(
+                        &source,
+                        dest,
+                        &entry.metadata,
+                        Carry::Copy,
+                    )),
                 }
             }
         }
     }
+
+    // FR-OPS-01: every symlink to recreate and every special file to
+    // report, after all the directories they sit in have been planned.
+    steps.append(&mut deferred_non_regular);
 
     // T-5.1.7: every deferred hardlink follow-up lands after the whole
     // walk too -- same reasoning as `SetMeta`'s own deferral (keeps every
@@ -483,7 +569,7 @@ pub async fn plan_copy(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -496,6 +582,17 @@ mod tests {
 
     fn vpath_for(dir: &TempDir) -> VPath {
         VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap())
+    }
+
+    /// A named pipe at `path`. `mkfifo(1)` rather than a syscall crate:
+    /// this crate has no other use for one, and coreutils is on every
+    /// machine these tests run on.
+    pub(crate) fn make_fifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo must be runnable");
+        assert!(status.success(), "mkfifo {} failed", path.display());
     }
 
     #[tokio::test]
@@ -688,35 +785,492 @@ mod tests {
         }
     }
 
+    /// A symlink is one `Step::Symlink` carrying the link's own text. It
+    /// is never a `CopyFile` (that would copy what it points at), and no
+    /// `SetMeta` is ever aimed at it (a mode change through a link lands on
+    /// the file it points at -- outside the copy).
     #[tokio::test]
-    async fn symlinks_are_excluded_from_the_plan() {
+    async fn a_symlink_is_planned_as_a_symlink_step_and_nothing_else_touches_it() {
         let src = TempDir::new().unwrap();
         std::fs::write(src.path().join("real.txt"), b"content").unwrap();
+        std::os::unix::fs::symlink("real.txt", src.path().join("link_to_real.txt")).unwrap();
+        let dst = TempDir::new().unwrap();
+
+        let plan = plan_copy(
+            &LocalFs,
+            &[vpath_for(&src)],
+            &vpath_for(&dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let links: Vec<&Step> = plan
+            .steps
+            .iter()
+            .filter(|s| matches!(s.kind(), StepKind::Symlink))
+            .collect();
+        let [
+            Step::Symlink {
+                target,
+                link_path,
+                depends_on: None,
+            },
+        ] = links.as_slice()
+        else {
+            panic!("exactly one ungated Symlink step expected: {links:?}");
+        };
+        assert_eq!(target, "real.txt");
+        assert!(link_path.inner().as_str().ends_with("/link_to_real.txt"));
+
+        for step in &plan.steps {
+            let touched = match step {
+                Step::CopyFile { source, .. } => source,
+                Step::SetMeta { target, .. } => target,
+                _ => continue,
+            };
+            assert!(
+                !touched.inner().as_str().ends_with("link_to_real.txt"),
+                "a link must not be copied through or have metadata applied: {step:?}"
+            );
+        }
+        // 1 CreateDir (src itself), 1 CopyFile (real.txt), and the link,
+        // which counts as an entry to carry over.
+        assert_eq!(plan.totals.dirs, 1);
+        assert_eq!(plan.totals.files, 2);
+        assert_eq!(plan.totals.bytes, 7, "a link contributes no bytes");
+        // After every CreateDir/CopyFile, so the copy batches stay whole.
+        let last_copy_class = plan
+            .steps
+            .iter()
+            .rposition(|s| matches!(s.kind(), StepKind::CreateDir | StepKind::CopyFile))
+            .unwrap();
+        let link_at = plan
+            .steps
+            .iter()
+            .position(|s| matches!(s.kind(), StepKind::Symlink))
+            .unwrap();
+        assert!(link_at > last_copy_class);
+    }
+
+    /// Plans a copy of `sources` into `dst` and runs it for real.
+    async fn copy_for_real(
+        sources: &[VPath],
+        dst: &TempDir,
+        options: PlanOptions,
+    ) -> (Plan, crate::job::JobReport) {
+        let state = TempDir::new().unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = plan_copy(&*fs, sources, &vpath_for(dst), options, &CancelToken::new())
+            .await
+            .expect("planning must succeed");
+        let journal = crate::journal::Journal::open(crate::job::JobId(1), state.path()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let report = crate::executor::execute(
+            fs,
+            crate::job::JobId(1),
+            crate::job::JobKind::Copy,
+            plan.clone(),
+            journal,
+            2,
+            tx,
+            crate::executor::ExecutionControl::new(),
+            None,
+        )
+        .await;
+        (plan, report)
+    }
+
+    /// The Gate G3 finding (FR-OPS-01), as the audit stated it: "copying a
+    /// directory that holds a symlink produces the directory without the
+    /// link, with `errors=0, skipped=0`".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copying_a_directory_recreates_the_symlink_inside_it() {
+        let src = TempDir::new().unwrap();
+        std::fs::write(src.path().join("real.txt"), b"content").unwrap();
+        std::os::unix::fs::symlink("real.txt", src.path().join("link")).unwrap();
+        let dst = TempDir::new().unwrap();
+
+        let (_plan, report) = copy_for_real(&[vpath_for(&src)], &dst, PlanOptions::default()).await;
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        let copied = dst.path().join(src.path().file_name().unwrap());
+        assert_eq!(std::fs::read(copied.join("real.txt")).unwrap(), b"content");
+        let link = copied.join("link");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()),
+            "the copy reported success with nothing skipped, so the link must be there"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new("real.txt")
+        );
+    }
+
+    /// The same finding's second half: "fifos, sockets and device nodes are
+    /// omitted the same way". They are not copied, and the report says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copying_a_directory_reports_the_special_files_it_leaves_out() {
+        let src = TempDir::new().unwrap();
+        std::fs::write(src.path().join("real.txt"), b"content").unwrap();
+        make_fifo(&src.path().join("pipe"));
+        let _listener = std::os::unix::net::UnixListener::bind(src.path().join("sock")).unwrap();
+        let dst = TempDir::new().unwrap();
+
+        let (_plan, report) = copy_for_real(&[vpath_for(&src)], &dst, PlanOptions::default()).await;
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let copied = dst.path().join(src.path().file_name().unwrap());
+        assert_eq!(std::fs::read(copied.join("real.txt")).unwrap(), b"content");
+        for name in ["pipe", "sock"] {
+            assert!(
+                std::fs::symlink_metadata(copied.join(name)).is_err(),
+                "{name} must not be approximated at the destination"
+            );
+            let source = src.path().join(name);
+            assert!(
+                report
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.path.inner().as_str() == source.to_str().unwrap()),
+                "{name} was left out, so the report must list it: {:?}",
+                report.skipped
+            );
+        }
+    }
+
+    fn is_symlink(path: &std::path::Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    /// "The same target text": whatever the link says is what the copy
+    /// says -- relative, climbing out of the tree, absolute, dangling, or
+    /// written in a way a path type would have tidied up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copied_symlinks_keep_their_exact_text_whatever_it_is() {
+        let src = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("precious.txt"), b"precious").unwrap();
+        std::fs::create_dir(src.path().join("sub")).unwrap();
+        std::fs::write(src.path().join("sub/real.txt"), b"content").unwrap();
+        let absolute = outside.path().join("precious.txt");
+        let targets: Vec<(&str, String)> = vec![
+            ("relative", "sub/real.txt".to_string()),
+            ("sub/climbing", "../sub/real.txt".to_string()),
+            ("absolute", absolute.to_str().unwrap().to_string()),
+            ("dangling", "no/such/file".to_string()),
+            ("dangling_absolute", "/no/such/file".to_string()),
+            ("untidy", "sub//../sub/./real.txt".to_string()),
+            ("trailing_slash", "sub/".to_string()),
+        ];
+        for (name, target) in &targets {
+            std::os::unix::fs::symlink(target, src.path().join(name)).unwrap();
+        }
+        let dst = TempDir::new().unwrap();
+
+        let (_plan, report) = copy_for_real(&[vpath_for(&src)], &dst, PlanOptions::default()).await;
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        let copied = dst.path().join(src.path().file_name().unwrap());
+        for (name, target) in &targets {
+            let link = copied.join(name);
+            assert!(
+                is_symlink(&link),
+                "{name} must be a link at the destination"
+            );
+            assert_eq!(
+                std::fs::read_link(&link).unwrap().to_str().unwrap(),
+                target,
+                "{name}"
+            );
+        }
+        // The absolute link was recreated, not followed: what it points at
+        // was neither copied nor touched.
+        assert_eq!(
+            std::fs::read(outside.path().join("precious.txt")).unwrap(),
+            b"precious"
+        );
+        assert!(!copied.join("precious.txt").exists());
+    }
+
+    /// A link to a directory is a link: one entry at the destination, and
+    /// the walk does not go through it -- not into a directory elsewhere,
+    /// and not round a link that points back up its own tree.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_symlink_to_a_directory_is_recreated_and_never_descended_into() {
+        let src = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("big.bin"), vec![7u8; 4096]).unwrap();
+        std::fs::create_dir(src.path().join("sub")).unwrap();
+        std::fs::write(src.path().join("sub/real.txt"), b"content").unwrap();
+        std::os::unix::fs::symlink(outside.path(), src.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("sub", src.path().join("to_sub")).unwrap();
+        std::os::unix::fs::symlink("..", src.path().join("sub/up")).unwrap();
+        let dst = TempDir::new().unwrap();
+
+        let (plan, report) = copy_for_real(&[vpath_for(&src)], &dst, PlanOptions::default()).await;
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert_eq!(plan.totals.dirs, 2, "src and sub; no linked directory");
+        assert_eq!(
+            plan.totals.bytes, 7,
+            "only sub/real.txt has content to copy"
+        );
+        assert_eq!(
+            (report.files_completed, plan.totals.files),
+            (4, 4),
+            "one real file and three links, each done once and none followed"
+        );
+
+        let copied = dst.path().join(src.path().file_name().unwrap());
+        for (name, target) in [
+            ("elsewhere", outside.path().to_str().unwrap()),
+            ("to_sub", "sub"),
+            ("sub/up", ".."),
+        ] {
+            let link = copied.join(name);
+            assert!(is_symlink(&link), "{name} must be a link, not a directory");
+            assert_eq!(std::fs::read_link(&link).unwrap().to_str().unwrap(), target);
+        }
+        // Counted without following anything: the real file, once.
+        let mut real_files = 0;
+        let mut pending = vec![copied.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if kind.is_file() {
+                    real_files += 1;
+                }
+            }
+        }
+        assert_eq!(real_files, 1);
+    }
+
+    /// F5 with the cursor on a link: the link is what gets copied, whether
+    /// or not it leads anywhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_symlink_selected_on_its_own_is_copied_as_a_link() {
+        let src = TempDir::new().unwrap();
+        std::fs::write(src.path().join("real.txt"), b"content").unwrap();
+        std::os::unix::fs::symlink("real.txt", src.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("gone", src.path().join("dangling")).unwrap();
+        let dst = TempDir::new().unwrap();
+
+        let sources = [
+            vpath_for(&src).join("link").unwrap(),
+            vpath_for(&src).join("dangling").unwrap(),
+        ];
+        let (plan, report) = copy_for_real(&sources, &dst, PlanOptions::default()).await;
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert_eq!(plan.steps.len(), 2, "two Symlink steps: {:?}", plan.steps);
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| matches!(s.kind(), StepKind::Symlink))
+        );
+        assert_eq!(
+            std::fs::read_link(dst.path().join("link")).unwrap(),
+            std::path::Path::new("real.txt")
+        );
+        assert_eq!(
+            std::fs::read_link(dst.path().join("dangling")).unwrap(),
+            std::path::Path::new("gone")
+        );
+        assert!(
+            !dst.path().join("real.txt").exists(),
+            "the link was copied, not what it points at"
+        );
+    }
+
+    /// A name already taken at the destination is an ordinary conflict,
+    /// settled by the job's policy like any other: skipped (and reported)
+    /// by default, replaced under `Overwrite`, given a free name under
+    /// `AutoRename`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_symlink_whose_name_is_taken_goes_through_the_jobs_conflict_policy() {
+        use crate::conflict::ConflictPolicy;
+
+        for policy in [
+            ConflictPolicy::Skip,
+            ConflictPolicy::Overwrite,
+            ConflictPolicy::AutoRename,
+        ] {
+            let src = TempDir::new().unwrap();
+            std::os::unix::fs::symlink("somewhere", src.path().join("link")).unwrap();
+            let dst = TempDir::new().unwrap();
+            let taken = dst.path().join("link");
+            std::fs::write(&taken, b"already here").unwrap();
+
+            let (_plan, report) = copy_for_real(
+                &[vpath_for(&src).join("link").unwrap()],
+                &dst,
+                PlanOptions {
+                    default_conflict: policy,
+                    ..PlanOptions::default()
+                },
+            )
+            .await;
+
+            assert!(report.errors.is_empty(), "{policy:?}: {:?}", report.errors);
+            match policy {
+                ConflictPolicy::Skip => {
+                    assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+                    assert_eq!(
+                        report.skipped[0].path.inner().as_str(),
+                        taken.to_str().unwrap()
+                    );
+                    assert_eq!(std::fs::read(&taken).unwrap(), b"already here");
+                }
+                ConflictPolicy::Overwrite => {
+                    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+                    assert_eq!(
+                        std::fs::read_link(&taken).unwrap(),
+                        std::path::Path::new("somewhere")
+                    );
+                }
+                _ => {
+                    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+                    assert_eq!(std::fs::read(&taken).unwrap(), b"already here");
+                    let renamed: Vec<_> = std::fs::read_dir(dst.path())
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .filter(|p| *p != taken)
+                        .collect();
+                    assert_eq!(renamed.len(), 1, "{renamed:?}");
+                    assert_eq!(
+                        std::fs::read_link(&renamed[0]).unwrap(),
+                        std::path::Path::new("somewhere")
+                    );
+                }
+            }
+        }
+    }
+
+    /// The reason in the report names what the entry is and what became of
+    /// it, and a skipped special file is not counted as work done or as
+    /// work promised.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_special_file_is_a_skip_step_with_a_reason_that_says_what_it_is() {
+        let src = TempDir::new().unwrap();
+        make_fifo(&src.path().join("pipe"));
+        let _listener = std::os::unix::net::UnixListener::bind(src.path().join("sock")).unwrap();
+        let dst = TempDir::new().unwrap();
+
+        // One inside a directory, one selected on its own.
+        let sources = [vpath_for(&src), vpath_for(&src).join("pipe").unwrap()];
+        let (plan, report) = copy_for_real(&sources, &dst, PlanOptions::default()).await;
+
+        assert_eq!(
+            plan.totals,
+            crate::plan::PlanTotals {
+                dirs: 1,
+                files: 0,
+                bytes: 0,
+                hardlinks_preserved: 0,
+            }
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.files_completed, 0);
+        let reason_for = |path: &std::path::Path| -> Vec<&str> {
+            report
+                .skipped
+                .iter()
+                .filter(|skip| skip.path.inner().as_str() == path.to_str().unwrap())
+                .map(|skip| skip.reason.as_str())
+                .collect()
+        };
+        assert_eq!(
+            reason_for(&src.path().join("pipe")),
+            vec!["named pipe (fifo): special files are not copied; left out of the copy"; 2],
+            "once from the directory walk, once as the selected item"
+        );
+        assert_eq!(
+            reason_for(&src.path().join("sock")),
+            vec!["socket: special files are not copied; left out of the copy"]
+        );
+        assert_eq!(report.skipped.len(), 3);
+        assert!(!dst.path().join("pipe").exists());
+        // The sources are, of course, still there.
+        assert!(src.path().join("pipe").exists());
+        assert!(src.path().join("sock").exists());
+    }
+
+    /// Device nodes need root to create, so the two kinds are checked at
+    /// the one place that decides: no kind of entry maps to "nothing".
+    #[test]
+    fn every_kind_that_is_not_a_file_or_directory_gets_a_step() {
+        let source = VPath::local(UnixPathBuf::new("/src/x").unwrap());
+        let dest = VPath::local(UnixPathBuf::new("/dst/x").unwrap());
+        for (kind, what) in [
+            (EntryKind::Fifo, "named pipe (fifo)"),
+            (EntryKind::Socket, "socket"),
+            (EntryKind::BlockDevice, "block device"),
+            (EntryKind::CharDevice, "character device"),
+            (EntryKind::Unknown, "entry of a type"),
+            (EntryKind::Symlink, "symbolic link whose target"),
+        ] {
+            // A symlink with no readable target text is the one link that
+            // cannot be recreated.
+            let meta = Metadata::minimal(kind);
+            for (carry, fate) in [
+                (Carry::Copy, "left out of the copy"),
+                (Carry::MoveAcrossDevices, "left where it is"),
+            ] {
+                let step = non_regular_step(&source, dest.clone(), &meta, carry);
+                let Step::Skip { path, reason } = &step else {
+                    panic!("{kind:?} must be reported, got {step:?}");
+                };
+                assert_eq!(path, &source, "the report names the entry left behind");
+                assert!(reason.starts_with(what), "{reason}");
+                assert!(reason.ends_with(fate), "{reason}");
+            }
+        }
+        let mut link = Metadata::minimal(EntryKind::Symlink);
+        link.symlink_target = Some("../x".to_string());
+        assert_eq!(
+            non_regular_step(&source, dest.clone(), &link, Carry::MoveAcrossDevices),
+            Step::Symlink {
+                target: "../x".to_string(),
+                link_path: dest,
+                depends_on: None,
+            }
+        );
+    }
+
+    /// The one link that cannot be recreated: `FileSystem::symlink` takes
+    /// its target as text, and this one's is not text. Reported, not
+    /// dropped and not mangled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_symlink_whose_target_is_not_utf8_is_reported_rather_than_mangled() {
+        use std::os::unix::ffi::OsStrExt;
+        let src = TempDir::new().unwrap();
         std::os::unix::fs::symlink(
-            src.path().join("real.txt"),
-            src.path().join("link_to_real.txt"),
+            std::ffi::OsStr::from_bytes(b"caf\xe9"),
+            src.path().join("latin1"),
         )
         .unwrap();
         let dst = TempDir::new().unwrap();
 
-        let fs = LocalFs;
-        let sources = vec![vpath_for(&src)];
-        let dest_dir = vpath_for(&dst);
-        let cancel = CancelToken::new();
+        let (_plan, report) = copy_for_real(&[vpath_for(&src)], &dst, PlanOptions::default()).await;
 
-        let plan = plan_copy(&fs, &sources, &dest_dir, PlanOptions::default(), &cancel)
-            .await
-            .unwrap();
-
-        // 1 CreateDir (src itself) + 1 CopyFile (real.txt only).
-        assert_eq!(plan.totals.dirs, 1);
-        assert_eq!(plan.totals.files, 1);
-        assert!(
-            !plan
-                .steps
-                .iter()
-                .any(|s| matches!(s, Step::CopyFile { source, .. } if source.inner().as_str().ends_with("link_to_real.txt")))
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(
+            report.skipped[0].reason,
+            "symbolic link whose target could not be read as text: it cannot be recreated; \
+             left out of the copy"
         );
+        let copied = dst.path().join(src.path().file_name().unwrap());
+        assert!(std::fs::symlink_metadata(copied.join("latin1")).is_err());
     }
 
     #[tokio::test]

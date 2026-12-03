@@ -25,14 +25,73 @@ pub struct Scenario {
     /// Subtrees the job is *asked* to destroy: content under them is not
     /// "lost" when it goes away.
     pub deletable: Vec<PathBuf>,
+    /// What the *operation* -- not the plan -- is supposed to carry
+    /// across: checked against the source tree itself once the job is
+    /// finished (`model::check_carried_over`), so an entry the planner
+    /// never planned is a failure and not a blind spot.
+    pub carried: Vec<Carried>,
+    /// The entries a complete, fault-free run reports as skipped. Empty
+    /// for almost every fixture; the special-file ones list what cannot
+    /// be carried over and must be reported instead.
+    pub expected_skips: Vec<PathBuf>,
+}
+
+/// One source of a copy or move, and where it is supposed to end up.
+#[derive(Debug, Clone)]
+pub struct Carried {
+    pub source: PathBuf,
+    pub dest: PathBuf,
+    /// A move: the source must be gone afterwards (apart from
+    /// `left_behind` and the directories above those entries).
+    pub moved: bool,
+    /// Entries the operation cannot carry (fifos, sockets), relative to
+    /// `source`: each must still be at the source, untouched, and must
+    /// not have been approximated at the destination.
+    pub left_behind: Vec<PathBuf>,
+}
+
+impl Carried {
+    fn copied(source: &Path, dest: &Path) -> Carried {
+        Carried {
+            source: source.to_path_buf(),
+            dest: dest.to_path_buf(),
+            moved: false,
+            left_behind: Vec::new(),
+        }
+    }
+
+    fn moved(source: &Path, dest: &Path) -> Carried {
+        Carried {
+            moved: true,
+            ..Carried::copied(source, dest)
+        }
+    }
 }
 
 impl Scenario {
     fn new(kind: JobKind, steps: Vec<Step>) -> Scenario {
+        Scenario::planned(kind, Plan::new(steps, PlanOptions::default()))
+    }
+
+    pub fn planned(kind: JobKind, plan: Plan) -> Scenario {
         Scenario {
-            plan: Plan::new(steps, PlanOptions::default()),
+            plan,
             kind,
             deletable: Vec::new(),
+            carried: Vec::new(),
+            expected_skips: Vec::new(),
+        }
+    }
+
+    /// The same fixture with a different plan to run against it -- the
+    /// remainder a resume or a "re-run failed" built from this one's.
+    pub fn with_plan(&self, plan: Plan) -> Scenario {
+        Scenario {
+            plan,
+            kind: self.kind,
+            deletable: self.deletable.clone(),
+            carried: self.carried.clone(),
+            expected_skips: self.expected_skips.clone(),
         }
     }
 
@@ -332,9 +391,27 @@ pub fn trash_one(world: &World) -> Scenario {
     scenario
 }
 
+/// The symlinks in the source tree, `(path relative to the tree, stored
+/// text)`: every shape a copy has to carry as a link and never follow --
+/// a relative link to a file, one that climbs out of its directory to a
+/// *directory* (which must not be descended into), one that leads
+/// nowhere, and an absolute one.
+pub fn source_tree_links(src: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("docs/latest", "readme.md".to_string()),
+        ("media/all-docs", "../docs".to_string()),
+        ("docs/deep/dangling", "../../no/such/file".to_string()),
+        (
+            "top-link",
+            src.join("top.txt").to_str().unwrap().to_string(),
+        ),
+    ]
+}
+
 /// A source tree with everything a copy has to get right: nested
 /// directories, an empty directory, files from empty to a few hundred KiB,
-/// a hardlinked pair, distinct modes and pinned mtimes.
+/// a hardlinked pair, symlinks ([`source_tree_links`]), distinct modes and
+/// pinned mtimes.
 pub fn build_source_tree(src: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let files: [(&str, u64, usize, u32); 7] = [
@@ -354,6 +431,9 @@ pub fn build_source_tree(src: &Path) {
     }
     std::fs::hard_link(src.join("docs/readme.md"), src.join("media/readme-link.md")).unwrap();
     std::fs::create_dir_all(src.join("hollow")).unwrap();
+    for (name, target) in source_tree_links(src) {
+        std::os::unix::fs::symlink(target, src.join(name)).unwrap();
+    }
     // Directory mtimes last, deepest first, so pinning one does not
     // disturb another.
     for (i, dir) in ["docs/deep", "docs", "media", "hollow", ""]
@@ -385,11 +465,29 @@ pub fn copy_tree(world: &World, verify: bool) -> Scenario {
         &CancelToken::new(),
     ))
     .expect("plan_copy");
-    Scenario {
-        plan,
-        kind: JobKind::Copy,
-        deletable: Vec::new(),
-    }
+    assert_links_are_planned(&plan, &src);
+    let mut scenario = Scenario::planned(JobKind::Copy, plan);
+    scenario
+        .carried
+        .push(Carried::copied(&src, &dst.join("src")));
+    scenario
+}
+
+/// The tree fixtures exist so the sweeps reach the steps a real plan is
+/// made of. If the planner stopped planning the links, the sweeps would
+/// go on passing over a smaller plan -- so say so here instead.
+fn assert_links_are_planned(plan: &Plan, src: &Path) {
+    let planned = plan
+        .steps
+        .iter()
+        .filter(|step| matches!(step, Step::Symlink { .. }))
+        .count();
+    assert_eq!(
+        planned,
+        source_tree_links(src).len(),
+        "every symlink of the source tree must be a Symlink step: {:?}",
+        plan.steps
+    );
 }
 
 /// F6 across filesystems: `plan_move` of the source tree onto the world's
@@ -414,11 +512,89 @@ pub fn move_tree_across_devices(world: &World, verify: bool) -> Scenario {
         "a cross-device move must plan copies, not renames: {:?}",
         plan.steps
     );
-    Scenario {
-        plan,
-        kind: JobKind::Move,
-        deletable: Vec::new(),
+    assert_links_are_planned(&plan, &src);
+    let mut scenario = Scenario::planned(JobKind::Move, plan);
+    scenario
+        .carried
+        .push(Carried::moved(&src, &dst.join("src")));
+    scenario
+}
+
+/// F6 across filesystems on a tree that holds what cannot be moved there:
+/// a fifo two levels down and a socket at the top, among ordinary files
+/// and a link. Everything else goes; those two stay exactly where they
+/// are, with the directories above them, and the job reports all four.
+pub fn move_special_tree_across_devices(world: &World) -> Scenario {
+    let src = world.root.join("src");
+    write_file(&src.join("keep.txt"), &pattern(40, 900));
+    write_file(&src.join("sub/b.bin"), &pattern(41, 40_000));
+    write_file(&src.join("clean/c.bin"), &pattern(42, 7));
+    make_fifo(&src.join("sub/pipe"));
+    make_socket(&src.join("sock"));
+    std::os::unix::fs::symlink("sub/b.bin", src.join("link")).unwrap();
+    for (i, dir) in ["sub", "clean", ""].iter().enumerate() {
+        set_mtime(&src.join(dir), T0 - 9000 + i as u64 * 60);
     }
+    let dst = world.far().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let plan = block_on(plan_move(
+        &LocalFs,
+        &[vp(&src)],
+        &vp(&dst),
+        options(false),
+        &CancelToken::new(),
+    ))
+    .expect("plan_move");
+    let mut scenario = Scenario::planned(JobKind::Move, plan);
+    scenario.carried.push(Carried {
+        left_behind: vec![PathBuf::from("sub/pipe"), PathBuf::from("sock")],
+        ..Carried::moved(&src, &dst.join("src"))
+    });
+    scenario.expected_skips = vec![
+        src.join("sub/pipe"),
+        src.join("sock"),
+        // The directories still holding them cannot be removed, and the
+        // report says that too.
+        src.join("sub"),
+        src.clone(),
+    ];
+    scenario
+}
+
+/// A named pipe. `mkfifo(1)`: the suite has no other use for a syscall
+/// crate, and coreutils is wherever these tests run.
+pub fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo must be runnable");
+    assert!(status.success(), "mkfifo {} failed", path.display());
+}
+
+/// A socket file: binding creates it, and it outlives the listener.
+pub fn make_socket(path: &Path) {
+    drop(std::os::unix::net::UnixListener::bind(path).expect("bind a unix socket"));
+}
+
+pub const SKIP_REASON: &str =
+    "named pipe (fifo): special files are not copied; left out of the copy";
+
+/// One `Step::Skip`: the fifo `src/pipe` is not copied, and the job says
+/// so.
+pub fn skip_special(world: &World) -> Scenario {
+    let pipe = world.root.join("src/pipe");
+    std::fs::create_dir_all(world.root.join("src")).unwrap();
+    std::fs::create_dir_all(world.root.join("dst")).unwrap();
+    make_fifo(&pipe);
+    let mut scenario = Scenario::new(
+        JobKind::Copy,
+        vec![Step::Skip {
+            path: vp(&pipe),
+            reason: SKIP_REASON.to_string(),
+        }],
+    );
+    scenario.expected_skips = vec![pipe];
+    scenario
 }
 
 /// F6 within one filesystem: a single rename per source.
@@ -436,11 +612,12 @@ pub fn move_tree_same_device(world: &World) -> Scenario {
         &CancelToken::new(),
     ))
     .expect("plan_move");
-    Scenario {
-        plan,
-        kind: JobKind::Move,
-        deletable: Vec::new(),
-    }
+    let mut scenario = Scenario::planned(JobKind::Move, plan);
+    scenario.carried = vec![
+        Carried::moved(&src, &dst.join("src")),
+        Carried::moved(&world.root.join("loose.bin"), &dst.join("loose.bin")),
+    ];
+    scenario
 }
 
 /// Shift+Del: permanent delete of the source tree and one loose file.
@@ -458,11 +635,9 @@ pub fn delete_tree(world: &World) -> Scenario {
         &CancelToken::new(),
     ))
     .expect("plan_delete");
-    Scenario {
-        plan,
-        kind: JobKind::Delete { permanent: true },
-        deletable: vec![src, loose],
-    }
+    let mut scenario = Scenario::planned(JobKind::Delete { permanent: true }, plan);
+    scenario.deletable = vec![src, loose];
+    scenario
 }
 
 /// F8: the source tree and one loose file moved to the trash.
@@ -484,11 +659,7 @@ pub fn trash_tree(world: &World) -> Scenario {
         &CancelToken::new(),
     ))
     .expect("plan_delete (trash)");
-    Scenario {
-        plan,
-        kind: JobKind::Delete { permanent: false },
-        deletable: Vec::new(),
-    }
+    Scenario::planned(JobKind::Delete { permanent: false }, plan)
 }
 
 /// `count` steps of one atomic kind, for kills at arbitrary instants.

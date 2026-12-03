@@ -39,8 +39,8 @@
 //! `plan.steps` is walked in order. Consecutive `CopyFile`/`Reflink` steps
 //! are batched and drained through a [`tokio::sync::Semaphore`]-bounded
 //! pool of up to `concurrency` concurrently spawned tasks; any other step
-//! kind (`CreateDir`, `Rename`, `Link`, `Symlink`, `SetMeta`, `Remove`)
-//! acts as a
+//! kind (`CreateDir`, `Rename`, `Link`, `Symlink`, `SetMeta`, `Remove`,
+//! `Skip`) acts as a
 //! barrier — it always runs alone, after every step before it (including
 //! the rest of its own batch) has fully completed, and nothing after it
 //! starts until it has. This is deliberately simpler than a full
@@ -1299,7 +1299,15 @@ async fn remove_abandoned_partials(ctx: &ExecutorContext, step: &Step, names: &m
 fn apply_outcome(report: &mut JobReport, step_index: u32, step: &Step, outcome: StepOutcome) {
     match outcome {
         StepOutcome::Succeeded => {
-            if matches!(step.kind(), StepKind::CopyFile | StepKind::Reflink) {
+            // A recreated symlink is an entry carried over, and
+            // `Plan::compute_totals` counts it as one: count it as done
+            // too, or a finished copy of a tree with links in it would
+            // report fewer files than it promised (FR-OPS-01/03). It has
+            // no planned bytes.
+            if matches!(
+                step.kind(),
+                StepKind::CopyFile | StepKind::Reflink | StepKind::Symlink
+            ) {
                 report.files_completed += 1;
                 report.bytes_completed += step.planned_bytes();
             }
@@ -1332,6 +1340,7 @@ fn step_primary_path(step: &Step) -> Option<VPath> {
         Step::SetMeta { target, .. } | Step::Remove { target, .. } => Some(target.clone()),
         Step::Verify { dest, .. } => Some(dest.clone()),
         Step::WriteTrashInfo { info_path, .. } => Some(info_path.clone()),
+        Step::Skip { path, .. } => Some(path.clone()),
     }
 }
 
@@ -1566,6 +1575,12 @@ async fn dispatch(
         Step::WriteTrashInfo { info_path, content } => {
             write_trash_info_step(&*ctx.fs, info_path, content).await
         }
+        // The planner's own decision not to carry `path` over (a fifo, a
+        // socket, a device node): nothing to do but say so, which is what
+        // puts the entry and the reason in the job's report.
+        Step::Skip { reason, .. } => Ok(StepAttempt::Done(StepOutcome::Skipped {
+            reason: reason.clone(),
+        })),
     }
 }
 
@@ -2024,14 +2039,44 @@ async fn symlink_step(
     target: &str,
     link_path: &VPath,
 ) -> Result<StepAttempt> {
-    match ctx.fs.symlink(target, link_path).await {
-        Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
+    let attempt = match ctx.fs.symlink(target, link_path).await {
+        Ok(()) => StepAttempt::Done(StepOutcome::Succeeded),
         Err(e) if e.kind() == ErrorKind::Conflict => {
             let resolution = resolve_conflict(ctx, step_index, None, link_path, link_path).await?;
-            apply_symlink_conflict_resolution(ctx, resolution, target, link_path).await
+            apply_symlink_conflict_resolution(ctx, resolution, target, link_path).await?
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
+    };
+    // A cross-device move removes the source link on the strength of this
+    // step (FR-OPS-01; `mover`'s phase 3). A link exists only as a
+    // directory entry, so "the destination is durable" means the directory
+    // it was created in is: flush that before reporting success, exactly
+    // as `copy_file_step` does for a published copy. Not known durable is
+    // a failure -- the gated removal then does not run -- and is not
+    // retried, since a redo would only collide with the link just made.
+    //
+    // (`link_path` rather than wherever a `RenameTarget`/`AutoRename`
+    // answer put the link: both names share the one parent directory.)
+    if ctx.durable_publish
+        && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
+        && let Some(parent) = link_path.parent()
+        && let Err(e) = ctx.fs.sync(&parent).await
+    {
+        return Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
+            step_index,
+            path: Some(link_path.clone()),
+            kind: e.kind(),
+            message: format!(
+                "{link_path} was created but its directory entry could not be made durable: {e}"
+            ),
+        })));
     }
+    if matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
+        // The live "n/m files" counter, for the same reason `apply_outcome`
+        // counts a link in the final report.
+        ctx.counters.files_done.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(attempt)
 }
 
 async fn apply_symlink_conflict_resolution(
@@ -2964,7 +3009,8 @@ fn writer_gone() -> Box<VfsError> {
 /// step never started before a crash) or a completion lost with the page
 /// cache (the step finished, the crash beat its fsync) both cost at most a
 /// redundant redo -- `CreateDir` on an existing directory, `SetMeta` and
-/// `Verify` applied twice, a `CopyFile`/`Reflink` finding its destination
+/// `Verify` applied twice, a `Skip` saying again what it said before, a
+/// `CopyFile`/`Reflink` finding its destination
 /// already there and going through the job's conflict policy. Everything
 /// else (`Rename`, `Remove`, `Link`, `Symlink`, `WriteTrashInfo`) keeps
 /// the strict one-awaited-fsync-per-record protocol: redoing a finished
@@ -2979,6 +3025,7 @@ fn redo_safe(step: &Step) -> bool {
             | StepKind::Reflink
             | StepKind::SetMeta
             | StepKind::Verify
+            | StepKind::Skip
     )
 }
 
@@ -3824,6 +3871,76 @@ mod tests {
         for i in 0..200 {
             assert!(dst.path().join(src_name).join(format!("d{i:03}")).is_dir());
         }
+    }
+
+    /// `Step::Skip` (FR-OPS-01) does nothing and says so everywhere a
+    /// step's outcome is visible: the report (with the entry's own path
+    /// and the planner's reason), the event stream, the journal, and the
+    /// job's outcome -- "completed with skips", never plain "completed".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_skip_step_touches_nothing_and_is_reported_everywhere() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("special"), b"stand-in").unwrap();
+        let state = TempDir::new().unwrap();
+        let path = vpath_for(&dir.path().join("special"));
+        let reason = "named pipe (fifo): special files are not copied; left out of the copy";
+        let plan = Plan::new(
+            vec![Step::Skip {
+                path: path.clone(),
+                reason: reason.to_string(),
+            }],
+            PlanOptions::default(),
+        );
+        let before = std::fs::metadata(dir.path().join("special"))
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let (report, events) = run(fs, plan, state.path(), 2).await;
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            report.skipped,
+            vec![crate::job::SkipEntry {
+                step_index: 0,
+                path,
+                reason: reason.to_string(),
+            }]
+        );
+        assert_eq!(report.files_completed, 0);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            JobEvent::StepSkipped { step_index: 0, reason: r, .. } if r == reason
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            JobEvent::Finished {
+                outcome: JobOutcome::CompletedWithSkips,
+                ..
+            }
+        )));
+        assert_eq!(
+            std::fs::read(dir.path().join("special")).unwrap(),
+            b"stand-in"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.path().join("special"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let scanned = crate::journal::JournalReader::scan(state.path()).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0].incomplete_steps.is_empty());
+        assert_eq!(scanned[0].unsuccessful_steps, vec![0]);
+        assert_eq!(
+            scanned[0].last_outcome,
+            Some(JobOutcome::CompletedWithSkips)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
