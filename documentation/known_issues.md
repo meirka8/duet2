@@ -503,7 +503,9 @@ come first for that reason; the first of them is closed.
   filesystem by its mount point, the operation manager shows the same
   in a banner, and `Shift+R` there resumes the queue. Duet does not
   watch free space itself: the user frees space, then resumes. A job
-  paused by hand before the disk filled stays paused on resume.
+  paused by hand before the disk filled stays paused on resume. The
+  name is found by `st_dev`, so on btrfs it may be a subvolume's root
+  rather than the mount point.
 - **FR-SEL-03: no select or unselect by mask, no mask history, no
   select-same-name.** Num + and Num − are unbound; `sel.by_mask` and
   `unsel.by_mask` are catalogue ids with no handler. *To close:* a mask
