@@ -96,6 +96,22 @@ That is a 100–200× improvement where it mattered, and it puts the whole per-f
 
 `plans_100k_files_within_two_seconds_with_accurate_totals` (release, tmpfs corpus): the whole test, corpus creation included, completes in **1.44 s**, so the planning walk it asserts on is comfortably under the 2 s budget. In a debug build the same test is a known contention flake (it is isolated in `.config/nextest.toml` for that reason), which is a property of debug-build speed under a full-parallel test run, not of the planner.
 
+### Sorting (T-3.2.2, FR-NAV-06), 2026-12-17: **400 ms budget missed for 1M names on the realistic corpus**
+
+`benches/benches/sort.rs` (criterion, added for G3 audit item 5) times one `DirectoryModel::set_sort_options` -- collation-key generation on the Rayon pool, the comparison sort with its name tie-break, and the filtered order -- over the seeded `corpus::plan` listings (unicode words, hex names, hardlink groups, directories), starting each iteration from a different sort. Release build, 24 cores, load average 12 to 17 from other work. Baseline committed under `benches/baselines/main/sort_*`; CI does not run this bench yet (its workflow lists `entry_store` and `local_listing` only).
+
+| Case | 100k | 1M |
+|---|---|---|
+| name, natural (default) | 36.6 ms | 620–760 ms |
+| name, plain digits | 35.1 ms | 620 ms |
+| name, uppercase first | 36.9 ms | 617 ms |
+| size, descending | 24.1 ms | 362 ms |
+
+- **Name sort of 1M entries takes 0.6–0.75 s, over T-3.2.2's 400 ms.** The unit test `one_million_entry_sort_completes_within_budget` (59–69 ms here) passes because its names are ASCII `file_0000000.txt` pushed already in order; the corpus names are longer, partly non-ASCII and shuffled, and collation-key generation dominates. The collator configuration is main's (tertiary strength, root locale), so this is not new with FR-NAV-06; it was not measured on a realistic corpus before. T-3.2.2's AC needs re-measuring on this bench before it is called met.
+- **The name tie-break FR-NAV-06 added** (entries equal on the column are ordered by raw name bytes, so the order never depends on the listing order) cost the size sort most: 1.06 s with a plain arena lookup per tie, 160 ms with no tie-break, 362 ms with the first 8 name bytes carried inline in the size/date/kind key (what shipped). Name-sort ties are rare, so name sorts are unaffected.
+- **All of it runs on the UI thread.** A header click, a sort key (Ctrl+F3..F7) or a settings change re-sorts synchronously in `FileTableDelegate::apply_sort`, so a 1M-entry directory freezes the window for roughly the time above; 100k entries take under ~40 ms (about five frames at 120 Hz). Moving the re-sort to the core runtime, as the listing already is, is the fix; not done here. A settings change re-sorts only the visible tab of each panel, hidden tabs when shown.
+- `sort::tests::one_million_entry_sort_completes_within_budget`, before and after the change: 65–80 ms on `main`, 59–69 ms on the branch (several earlier runs read 210–330 ms during a load spike and are discarded).
+
 ### T-4.2.1 / NFR-05 — 1M-row table at 120 Hz, zero allocations per frame: **not measurable headlessly**
 
 `cargo run -p duet-ui --release --example bench_file_table` opens a real GPUI window and samples frame times from the compositor's frame callbacks. Run from a headless shell the window receives no frames and the benchmark parks forever (18 minutes at 2% CPU in `epoll_wait` on 2026-09-06); it needs to be run from a desktop session with the window visible, which the author must do. What it printed before parking: 1 000 000 synthetic rows generated, pushed into `EntryStore` and sorted in **754 ms**, ~**66 MB** (NFR-06's ≤ 120 MB for 1M entries holds for the model); GPUI framework baseline RSS 248 MB before any data.

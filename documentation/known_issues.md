@@ -666,11 +666,17 @@ come first for that reason; the first of them is closed.
   is in `docs/config-schema.md` and is read nowhere. Related: the
   directory watcher (T-3.2.5) is not connected to the UI, so a change
   made outside Duet appears only after a reread.
-- **FR-NAV-06: the sort settings are ignored and sorting needs the
-  mouse.** `panels.sort_directories_first`, `natural_sort` and
-  `case_sensitive_sort` are read nowhere (directories are always first,
-  natural order always on). No key or palette command sorts; a header
-  click is the only way, and Brief and Thumbnails have no header.
+- **FR-NAV-06: the sort settings were ignored and sorting needed the
+  mouse.** *Closed 2026-12-17 (branch `feature/G3-sorting`)*:
+  `panels.sort_directories_first`, `natural_sort` and
+  `case_sensitive_sort` are read off the UI thread at startup and
+  followed when `settings.toml` changes (the visible tab of each panel
+  re-sorts; a hidden tab when it is shown); Ctrl+F3 name, Ctrl+F4
+  extension, Ctrl+F5 date, Ctrl+F6 size and Ctrl+F7 unsorted sort in
+  every view mode (the keys are the CSV's, not hand-verified on TC 11),
+  and the five commands are in the command palette.
+  What still differs is in "FR-NAV-06: what sorting does not do yet"
+  below.
 - **FR-NAV-01: no stacked panel arrangement.**
   `panel.toggle_horizontal_split` is in `docs/commands.md` and answers
   "isn't wired up yet".
@@ -699,6 +705,54 @@ come first for that reason; the first of them is closed.
   a `Skip` the window includes the `Skip`'s own record, which can be
   committed together with `JobFinished`. *To close:* decide whether a
   finished job with skips or errors should be listed once at startup.
+
+## FR-NAV-06: what sorting does not do yet
+
+**Found during:** G3 audit item 5 (branch `feature/G3-sorting`,
+2026-12-17), while closing the audit's FR-NAV-06 entry above.
+
+- **Ctrl+F3 and Ctrl+F4 do nothing on a stock KDE Plasma or Xfce
+  session.** Those desktops bind them to "switch to desktop 3 / 4", and
+  a window-manager shortcut never reaches the application. Xfce is
+  believed to bind Ctrl+F1 to Ctrl+F12 by default (not checked on a live
+  session), in which case Ctrl+F5 to Ctrl+F7 are taken too. The keys are
+  kept by owner decision (design.md Appendix A.3). Workarounds: free the
+  keys in the desktop's shortcut settings, use the command palette
+  ("Sort the panel by name", ...), or click a column header in Full
+  view.
+- **The keys and their directions are not verified against TC 11.**
+  The Ctrl+F3..F7 mapping is `docs/keymap-tc.csv`'s, marked `uncertain`.
+  Duet's rules: the active sort's key reverses it; date and size start
+  newest / largest first, name, extension and attributes A to Z (header
+  clicks too); Ctrl+F7 always selects unsorted and never reverses.
+- **Brief and Thumbnails do not show the sort.** Only Full view has a
+  header, and its arrow is the only indicator; in the other two modes
+  nothing on screen says which column or direction is active.
+- **Unsorted keeps directories first** when `sort_directories_first` is
+  on. A Duet choice, not checked against TC. It is the order the
+  filesystem returned, not creation order, and shows no header arrow.
+- **`panels.default_sort_column` and `default_sort_order` are read
+  nowhere.** A new tab takes the active tab's sort; a first start, or a
+  tab whose session has none, sorts by name ascending.
+- **Directories-first and natural order have no key.**
+  `sort.toggle_dirs_first`, `sort.toggle_natural` and
+  `sort.toggle_direction` are in the catalogue but not wired; the
+  settings file is the only way to change the first two.
+- **Collation is ICU's root locale**, not the user's: names in a
+  language whose order differs from the root order (Swedish `å`, for
+  instance) sort as the root order puts them.
+- **`case_sensitive_sort` only decides which case comes first.** Case
+  never outranks the letters (`apple` before `Banana` either way); with
+  the setting off, `readme` sorts before `README`, with it on `README`
+  comes first. Entries that tie on the active column (same size, same
+  date) are ordered by their name's raw bytes, so `Zeta` comes before
+  `alpha` among equal-sized files.
+- **A malformed edit to `settings.toml` is only logged.** The sort
+  settings in effect stay, and nothing on screen says the file was not
+  read (`duet_ui::file_table` warns in the log).
+- **A re-sort runs on the UI thread.** A header click, a sort key or a
+  settings change re-sorts the listing synchronously: for a 1M-entry
+  directory that is a visible pause (`docs/perf-baseline.md`, "Sorting").
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 

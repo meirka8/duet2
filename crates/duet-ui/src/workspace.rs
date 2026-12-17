@@ -418,6 +418,9 @@ pub fn run() {
             .map(load_icon_settings)
             .unwrap_or((None, true));
         crate::icons::IconCache::install(cx, tokio_handle.clone(), icon_theme, show_icons);
+        // FR-NAV-06: the three sort settings, read and watched off the UI
+        // thread; tables re-sort when they arrive or change.
+        crate::file_table::SortPrefs::install(cx, &tokio_handle);
         // T-5.3.3: which cut markers to emit, read once like the rest.
         CutMarks::install(
             cx,
@@ -2038,6 +2041,19 @@ impl Workspace {
                 };
                 let table = panel.read(cx).active_table().clone();
                 table.update(cx, |table, cx| table.with_selection(cx, f));
+                true
+            }
+            "sort.by_name" | "sort.by_extension" | "sort.by_date" | "sort.by_size"
+            | "sort.unsorted" => {
+                let column = match id.as_str() {
+                    "sort.by_name" => duet_index::SortColumn::Name,
+                    "sort.by_extension" => duet_index::SortColumn::Extension,
+                    "sort.by_date" => duet_index::SortColumn::Modified,
+                    "sort.by_size" => duet_index::SortColumn::Size,
+                    _ => duet_index::SortColumn::Unsorted,
+                };
+                let table = panel.read(cx).active_table().clone();
+                table.update(cx, |table, cx| table.sort_by_key(column, cx));
                 true
             }
             _ => false,
@@ -6033,6 +6049,7 @@ fn resolve_panel_session(
             cursor_name: None,
             sort_column: duet_config::SessionSortColumn::Name,
             sort_ascending: true,
+            unsorted: false,
             view: "full".to_string(),
         }],
         0,
@@ -8550,6 +8567,7 @@ mod tests {
             cursor_name: None,
             sort_column: duet_config::SessionSortColumn::Name,
             sort_ascending: true,
+            unsorted: false,
             view: "full".to_string(),
         }
     }
