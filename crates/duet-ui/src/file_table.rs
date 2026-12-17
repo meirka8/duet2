@@ -49,6 +49,7 @@ use std::time::Duration;
 
 use duet_index::{DirectoryModel, FilterSpec, SortColumn, extension_of};
 use duet_meta::EntryClass;
+use duet_search::NameMask;
 use duet_types::{EntryId, EntryKind, UnixPathBuf, VPath};
 use duet_vfs::{DirEntry, FileSystem, ListFields, ListOpts, LocalFs};
 use duet_widgets::layout::WindowExt as _;
@@ -115,6 +116,16 @@ fn icon_key_for_name<'a>(name: &'a str, tables: &IconTables) -> &'a str {
 /// fed search listing (T-5.3.7), whose entries are relative paths.
 pub(crate) fn base_name(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
+}
+
+/// `name` without its extension, by the same rule as `Path::file_stem`:
+/// up to the last dot, except that a leading dot (`.bashrc`) is part of
+/// the name, not an extension separator.
+fn name_stem(name: &str) -> &str {
+    std::path::Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name)
 }
 
 /// The slot index for a listing entry -- see [`IconSlot`]. A free
@@ -314,6 +325,11 @@ pub struct FileTableDelegate {
     /// `generation()`) never re-trigger it, so reading this on every
     /// footer render (i.e. on every selection change) is genuinely O(1).
     total_bytes_in_view: u64,
+    /// Non-directory / directory entries currently in view, counted in the
+    /// same pass as `total_bytes_in_view` -- the "m files" and "D folders"
+    /// of the footer (FR-SEL-05), so neither is a per-render scan.
+    files_in_view: u64,
+    dirs_in_view: u64,
     /// Reused scratch buffer for every `write!`-based size/date format in
     /// [`Self::rebuild_row_text`] -- cleared and reused per entry rather
     /// than allocating a fresh `String` each time. Never shrinks once
@@ -455,6 +471,8 @@ impl FileTableDelegate {
             row_text: Vec::new(),
             cached_generation: u64::MAX, // guarantees the first rebuild runs
             total_bytes_in_view: 0,
+            files_in_view: 0,
+            dirs_in_view: 0,
             scratch: String::new(),
             loading: true,
             cursor_row: None,
@@ -1409,14 +1427,53 @@ impl FileTableDelegate {
         self.model.select_many(ids);
     }
 
-    // FR-SEL-03 also lists "select all with same name" (matching by base
-    // name/stem, not extension -- `photo.jpg`/`photo.png`). Not
-    // implemented here: `docs/keymap-tc.csv` has no row for it at all
-    // (unlike `sel.same_extension`'s at least approximate "Shift+Num +"),
-    // and there's nothing to invoke it -- no command palette (T-4.3.6) or
-    // keymap-CSV-to-action bridge exists yet for a command with no direct
-    // key. An unreachable method is scope creep dressed up as progress;
-    // left for whichever task actually gives it a way to run.
+    /// Num + (FR-SEL-03, `sel.by_mask`): selects every visible entry whose
+    /// name matches `mask`. Directories only when `include_dirs` (the
+    /// dialog's "Include directories" box; TC's Num + selects files only
+    /// by default). A fed search result is matched on its base name, so
+    /// `*.rs` finds `src/main.rs`. Returns how many entries changed.
+    pub(crate) fn select_by_mask(&mut self, mask: &NameMask, include_dirs: bool) -> u64 {
+        self.set_selected_by_mask(mask, include_dirs, true)
+    }
+
+    /// Num − (FR-SEL-03, `unsel.by_mask`): the inverse of
+    /// [`Self::select_by_mask`], with the same directory rule, so
+    /// `*.*` with the box clear leaves selected directories alone.
+    pub(crate) fn unselect_by_mask(&mut self, mask: &NameMask, include_dirs: bool) -> u64 {
+        self.set_selected_by_mask(mask, include_dirs, false)
+    }
+
+    fn set_selected_by_mask(&mut self, mask: &NameMask, include_dirs: bool, select: bool) -> u64 {
+        self.model.set_selected_where(select, |entries, id| {
+            (include_dirs || entries.kind(id) != EntryKind::Directory)
+                && mask.matches(base_name(entries.name(id)).as_bytes())
+        })
+    }
+
+    /// Alt+Num + (FR-SEL-03 "select all with same name", `sel.same_name`):
+    /// selects every visible entry whose name without its extension
+    /// equals the cursor entry's -- `photo.jpg` selects `photo.png` and
+    /// `photo.xcf`. The extension is what follows the last dot, as for
+    /// [`Self::select_same_extension`], so `a.tar.gz` pairs with
+    /// `a.tar.xz`. Files pair with files and directories with
+    /// directories, so a `photo/` folder is not swept up by `photo.jpg`.
+    /// A no-op on the ".." row or an empty listing.
+    fn select_same_name(&mut self) {
+        let Some(cursor_id) = self
+            .cursor_row
+            .and_then(|row| self.model.order().get(row))
+            .map(|&ix| EntryId::new(ix))
+        else {
+            return;
+        };
+        let entries = self.model.entries();
+        let cursor_is_dir = entries.kind(cursor_id) == EntryKind::Directory;
+        let stem = name_stem(base_name(entries.name(cursor_id))).to_string();
+        self.model.set_selected_where(true, |entries, id| {
+            (entries.kind(id) == EntryKind::Directory) == cursor_is_dir
+                && name_stem(base_name(entries.name(id))) == stem
+        });
+    }
 
     /// Re-derives `cursor_row` from `model`'s `EntryId`-based cursor after
     /// `order()` itself changes (a resort) -- the one place an `O(n)` scan
@@ -1448,6 +1505,8 @@ impl FileTableDelegate {
         self.row_text.clear();
         self.row_text.reserve(self.model.order().len());
         self.total_bytes_in_view = 0;
+        self.files_in_view = 0;
+        self.dirs_in_view = 0;
         // Ext/Attr text is only materialised while those columns are
         // shown: two more `SharedString`s per row would otherwise cost
         // ~100 MB on a 1M-row listing that never displays them (NFR-06).
@@ -1480,7 +1539,10 @@ impl FileTableDelegate {
             self.scratch.clear();
             write_size(&mut self.scratch, kind, entries.size(id));
             let size = SharedString::new(self.scratch.as_str());
-            if kind != EntryKind::Directory {
+            if kind == EntryKind::Directory {
+                self.dirs_in_view += 1;
+            } else {
+                self.files_in_view += 1;
                 self.total_bytes_in_view += entries.size(id);
             }
 
@@ -1515,6 +1577,12 @@ impl FileTableDelegate {
     /// See the `total_bytes_in_view` field's doc comment.
     pub fn total_bytes_in_view(&self) -> u64 {
         self.total_bytes_in_view
+    }
+
+    /// `(files, directories)` currently in view; see the `files_in_view`
+    /// field's doc comment.
+    pub fn entries_in_view(&self) -> (u64, u64) {
+        (self.files_in_view, self.dirs_in_view)
     }
 
     /// See the `icon_tables` field's doc comment. Re-assigns every row's
@@ -2217,8 +2285,14 @@ impl TableDelegate for FileTableDelegate {
             move |_, _, cx| with_delegate(cx, FileTableDelegate::invert_selection)
         }))
         .item(PopupMenuItem::new("Select Same Extension").on_click({
+            let with_delegate = with_delegate.clone();
             move |_, _, cx| with_delegate(cx, FileTableDelegate::select_same_extension)
         }))
+        .item(
+            PopupMenuItem::new("Select Same Name").on_click({
+                move |_, _, cx| with_delegate(cx, FileTableDelegate::select_same_name)
+            }),
+        )
     }
 }
 
@@ -2416,17 +2490,14 @@ actions!(
 // `unsel.*` rows -- same "plain GPUI action, not routed through
 // duet-commands" shape and rationale as T-4.2.2's cursor actions above.
 //
-// Deliberately not everything FR-SEL-02/03 lists: `sel.by_mask`/
-// `unsel.by_mask` (Numpad +/-) need a wildcard-pattern prompt dialog,
-// `sel.mask_history_show` a history dropdown -- both real new UI surface,
-// not just another action/keybinding pair, so they're left for a
-// follow-up rather than stretching this task to cover them. Space's TC
-// behaviour of also computing a directory's size is deferred for the same
-// reason (needs `duet_index::size_service` wired up asynchronously plus
-// somewhere to show the result) -- `ToggleSelection` only toggles.
-// `sel.same_name` has no `FileTableDelegate::select_same_name` binding
-// here either: `docs/keymap-tc.csv` has no row for it at all (see that
-// method's doc comment).
+// `SelectGroup`/`UnselectGroup` (Num + / Num −, `sel.by_mask`/
+// `unsel.by_mask`) open the mask dialog (`crate::mask_dialog`), which the
+// workspace owns: the table only claims the key while a quick search is
+// running, so `-` and `+` can still be typed into the query (gpui cannot
+// tell the keypad keys from the top-row ones). Space's TC behaviour of
+// also computing a directory's size is still deferred (needs
+// `duet_index::size_service` wired up asynchronously plus somewhere to
+// show the result) -- `ToggleSelection` only toggles.
 actions!(
     duet_file_table,
     [
@@ -2436,6 +2507,9 @@ actions!(
         SelectAll,
         DeselectAll,
         SelectSameExtension,
+        SelectSameName,
+        SelectGroup,
+        UnselectGroup,
         ExtendSelectionUp,
         ExtendSelectionDown,
         ExtendSelectionToTop,
@@ -2532,6 +2606,12 @@ pub fn bind_file_table_keys(cx: &mut App) {
         KeyBinding::new("ctrl-+", SelectAll, Some("FileTable")),
         KeyBinding::new("ctrl--", DeselectAll, Some("FileTable")),
         KeyBinding::new("shift-+", SelectSameExtension, Some("FileTable")),
+        // FR-SEL-03. Num + / Num − are TC's; Alt+Num + for "same name" is
+        // the owner's choice (design.md Appendix A, `docs/keymap-tc.csv`:
+        // TC 11's own key for it is unverified).
+        KeyBinding::new("+", SelectGroup, Some("FileTable")),
+        KeyBinding::new("-", UnselectGroup, Some("FileTable")),
+        KeyBinding::new("alt-+", SelectSameName, Some("FileTable")),
         KeyBinding::new("shift-up", ExtendSelectionUp, Some("FileTable")),
         KeyBinding::new("shift-down", ExtendSelectionDown, Some("FileTable")),
         KeyBinding::new("shift-home", ExtendSelectionToTop, Some("FileTable")),
@@ -3569,6 +3649,38 @@ impl FileTable {
     /// Runs `f` against the delegate and notifies -- the shared shape
     /// behind invert/select-all/deselect-all/same-extension, none of
     /// which move the cursor or need a scroll-into-view check.
+    /// Num + / Num − while a quick search is running: the character goes
+    /// into the query (a name can contain `-`). Otherwise the action
+    /// bubbles to the workspace, which opens the mask dialog.
+    fn type_into_quick_search_or_propagate(&mut self, c: char, cx: &mut Context<Self>) {
+        if self.state.read(cx).delegate().quick_search.is_some() {
+            self.push_quick_search_char(c, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// The mask dialog's confirm (FR-SEL-03): selects (`select`) or
+    /// unselects the entries matching `mask`. Returns how many changed.
+    pub(crate) fn apply_mask(
+        &mut self,
+        mask: &NameMask,
+        include_dirs: bool,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            let changed = if select {
+                delegate.select_by_mask(mask, include_dirs)
+            } else {
+                delegate.unselect_by_mask(mask, include_dirs)
+            };
+            cx.notify();
+            changed
+        })
+    }
+
     fn with_selection(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut FileTableDelegate)) {
         self.state.update(cx, |state, cx| {
             f(state.delegate_mut());
@@ -4559,6 +4671,15 @@ impl Render for FileTable {
             }))
             .on_action(cx.listener(|this, _: &SelectSameExtension, _window, cx| {
                 this.with_selection(cx, FileTableDelegate::select_same_extension);
+            }))
+            .on_action(cx.listener(|this, _: &SelectSameName, _window, cx| {
+                this.with_selection(cx, FileTableDelegate::select_same_name);
+            }))
+            .on_action(cx.listener(|this, _: &SelectGroup, _window, cx| {
+                this.type_into_quick_search_or_propagate('+', cx);
+            }))
+            .on_action(cx.listener(|this, _: &UnselectGroup, _window, cx| {
+                this.type_into_quick_search_or_propagate('-', cx);
             }))
             .on_action(cx.listener(|this, _: &ExtendSelectionUp, _window, cx| {
                 this.extend_selection(-1, cx);
@@ -5588,6 +5709,163 @@ mod tests {
         delegate.move_cursor_to(no_ext_row);
         delegate.select_same_extension();
         assert!(selected_names(&delegate).is_empty());
+    }
+
+    fn mask_model() -> DirectoryModel {
+        let mut model = DirectoryModel::new();
+        for name in [
+            "photo.jpg",
+            "photo.png",
+            "IMG_2.JPG",
+            "notes.txt",
+            "photo.tar.gz",
+        ] {
+            model
+                .entries_mut()
+                .push(name, &meta(EntryKind::File, 10, 0));
+        }
+        for name in ["photo", "jpg.dir"] {
+            model
+                .entries_mut()
+                .push(name, &meta(EntryKind::Directory, 4096, 0));
+        }
+        model.sort_by(SortColumn::Name, true);
+        model
+    }
+
+    fn mask(text: &str) -> NameMask {
+        NameMask::parse(text, false).unwrap()
+    }
+
+    fn cursor_on(delegate: &mut FileTableDelegate, name: &str) {
+        let row = delegate
+            .model()
+            .order()
+            .iter()
+            .position(|&ix| delegate.model().entries().name(EntryId::new(ix)) == name)
+            .unwrap();
+        delegate.move_cursor_to(row);
+    }
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn select_by_mask_selects_matching_files_case_insensitively() {
+        let mut delegate = FileTableDelegate::new(mask_model());
+        assert_eq!(delegate.select_by_mask(&mask("*.jpg"), false), 2);
+        assert_eq!(
+            sorted(selected_names(&delegate)),
+            ["IMG_2.JPG", "photo.jpg"],
+            "files only: the jpg.dir directory is left alone"
+        );
+    }
+
+    #[test]
+    fn select_by_mask_takes_several_masks_and_exclusions() {
+        let mut delegate = FileTableDelegate::new(mask_model());
+        delegate.select_by_mask(&mask("*.* | *.png *.gz"), false);
+        assert_eq!(
+            sorted(selected_names(&delegate)),
+            ["IMG_2.JPG", "notes.txt", "photo.jpg"]
+        );
+    }
+
+    #[test]
+    fn select_by_mask_includes_directories_only_when_asked() {
+        let mut delegate = FileTableDelegate::new(mask_model());
+        delegate.select_by_mask(&mask("*jpg*"), true);
+        assert_eq!(
+            sorted(selected_names(&delegate)),
+            ["IMG_2.JPG", "jpg.dir", "photo.jpg"]
+        );
+        let stats = delegate.model().selection_stats();
+        assert_eq!((stats.dirs, stats.total_bytes), (1, 20));
+    }
+
+    #[test]
+    fn unselect_by_mask_removes_only_matches_and_respects_the_directory_rule() {
+        let mut delegate = FileTableDelegate::new(mask_model());
+        delegate.select_all();
+        assert_eq!(delegate.unselect_by_mask(&mask("photo*"), false), 3);
+        assert_eq!(
+            sorted(selected_names(&delegate)),
+            ["IMG_2.JPG", "jpg.dir", "notes.txt", "photo"],
+            "the photo directory stays selected with directories excluded"
+        );
+        assert_eq!(delegate.unselect_by_mask(&mask("*.*"), true), 4);
+        assert!(selected_names(&delegate).is_empty());
+    }
+
+    #[test]
+    fn select_by_mask_matches_a_fed_search_results_base_name() {
+        let mut model = DirectoryModel::new();
+        for name in ["src/main.rs", "rs/readme.md"] {
+            model.entries_mut().push(name, &meta(EntryKind::File, 1, 0));
+        }
+        model.sort_by(SortColumn::Name, true);
+        let mut delegate = FileTableDelegate::new(model);
+        delegate.select_by_mask(&mask("*.rs"), false);
+        assert_eq!(selected_names(&delegate), ["src/main.rs"]);
+    }
+
+    #[test]
+    fn select_by_mask_over_a_quick_filter_touches_only_visible_rows() {
+        let mut delegate = FileTableDelegate::new(mask_model());
+        delegate.quick_search = Some(QuickSearchState {
+            mode: QuickSearchMode::Filter,
+            query: String::new(),
+            generation: 1,
+            jump_match: None,
+            filter_match_count: None,
+        });
+        delegate.apply_quick_search_filter("png");
+        delegate.select_by_mask(&mask("*.*"), false);
+        assert_eq!(delegate.model().selection_stats().count, 1);
+    }
+
+    #[test]
+    fn select_same_name_selects_files_sharing_the_cursor_files_stem() {
+        let mut delegate = FileTableDelegate::new(mask_model());
+        cursor_on(&mut delegate, "photo.jpg");
+        delegate.select_same_name();
+        assert_eq!(
+            sorted(selected_names(&delegate)),
+            ["photo.jpg", "photo.png"],
+            "not photo.tar.gz (stem photo.tar), not the photo directory"
+        );
+    }
+
+    #[test]
+    fn select_same_name_from_a_directory_pairs_directories() {
+        let mut delegate = FileTableDelegate::new(mask_model());
+        cursor_on(&mut delegate, "photo");
+        delegate.select_same_name();
+        assert_eq!(selected_names(&delegate), ["photo"]);
+    }
+
+    #[test]
+    fn select_same_name_is_a_no_op_without_a_cursor_entry() {
+        let mut delegate = FileTableDelegate::new(DirectoryModel::new());
+        delegate.select_same_name();
+        assert!(selected_names(&delegate).is_empty());
+    }
+
+    #[test]
+    fn name_stem_keeps_a_leading_dot_and_drops_only_the_last_extension() {
+        assert_eq!(name_stem("photo.jpg"), "photo");
+        assert_eq!(name_stem("a.tar.gz"), "a.tar");
+        assert_eq!(name_stem(".bashrc"), ".bashrc");
+        assert_eq!(name_stem("Makefile"), "Makefile");
+    }
+
+    #[test]
+    fn entries_in_view_counts_files_and_directories_apart() {
+        let delegate = FileTableDelegate::new(mask_model());
+        assert_eq!(delegate.entries_in_view(), (5, 2));
+        assert_eq!(delegate.total_bytes_in_view(), 50);
     }
 
     #[test]
