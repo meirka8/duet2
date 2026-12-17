@@ -1048,14 +1048,20 @@ fn skip_sigkill_after_intent_before_completion_record_entry_untouched_and_report
 #[test]
 fn skip_sigkill_after_completion_record_resume_reports_the_entry_again() {
     row_then(
-        scenarios::skip_special,
+        // Not `skip_special`: a job that is only the `Skip` may have its
+        // `JobFinished` in the same journal batch as the `Completion`
+        // this row dies after, and is then finished, not interrupted
+        // (see the fixture). Here a step is still owed.
+        scenarios::skip_special_then_symlink,
         Backend::Local,
         "journal.completion.after_fsync@0",
         |c| {
             c.assert_status(0, "skipped");
             assert_left_alone(c);
+            c.assert_absent("dst/a.sym");
             // Not finished: `JobFinished` never made it, and the only
             // report naming the fifo was in the process that died.
+            assert!(c.report().was_interrupted());
             assert!(c.report().needs_attention());
         },
         reported_again,
