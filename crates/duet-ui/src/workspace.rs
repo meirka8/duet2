@@ -1220,6 +1220,13 @@ impl Workspace {
                 }
                 Ok(Err(err)) => {
                     tracing::warn!(target: "duet_ui::mask_dialog", "mask history not loaded: {err}");
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.push_pending_notice(
+                            NoticeLevel::Warning,
+                            format!("The mask history could not be read: {err}"),
+                            cx,
+                        );
+                    });
                 }
                 Err(_) => {}
             })
@@ -3253,18 +3260,32 @@ impl Workspace {
     }
 
     /// Records an applied mask as the newest history entry and writes the
-    /// history on the core runtime (the UI thread does no I/O).
-    pub(crate) fn record_mask(&mut self, mask: &str) {
+    /// history on the core runtime (the UI thread does no I/O). A failed
+    /// write is reported as a warning; the in-memory history still has the
+    /// mask for the rest of the session.
+    pub(crate) fn record_mask(&mut self, mask: &str, cx: &mut Context<Self>) {
         self.mask_history.push(mask);
         let Some(path) = self.mask_history_path.clone() else {
             return;
         };
         let history = self.mask_history.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn_blocking(move || {
-            if let Err(err) = duet_config::mask_history::save(&path, &history) {
-                tracing::warn!(target: "duet_ui::mask_dialog", "mask history not saved: {err}");
-            }
+            let _ = tx.send(duet_config::mask_history::save(&path, &history));
         });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                tracing::warn!(target: "duet_ui::mask_dialog", "mask history not saved: {err}");
+                let _ = this.update(cx, |ws, cx| {
+                    ws.push_pending_notice(
+                        NoticeLevel::Warning,
+                        format!("The mask history could not be saved: {err}"),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
@@ -13694,7 +13715,7 @@ mod tests {
             mask_fixture(dir.path());
             focus_left_panel_at(&workspace, vcx, dir.path());
             vcx.dispatch_action(crate::file_table::SelectAll);
-            workspace.update(vcx, |ws, _| ws.record_mask("a.*"));
+            workspace.update(vcx, |ws, cx| ws.record_mask("a.*", cx));
 
             vcx.dispatch_action(crate::file_table::UnselectGroup);
             let state = open_mask_dialog_state(&workspace, vcx);

@@ -321,7 +321,7 @@ impl MaskDialogState {
 
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |ws, cx| {
-            ws.record_mask(&text);
+            ws.record_mask(&text, cx);
             if changed == 0 {
                 let message = if select {
                     format!("No unselected name matches \u{201c}{text}\u{201d}.")
@@ -407,8 +407,8 @@ impl Render for MaskDialogState {
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child(
-                        "*.jpg *.png selects both, ? is one character, | excludes \
-                         (*.* | *.bak). Enter to apply, Esc to cancel.",
+                        "Several masks: *.jpg *.png. ? is one character. \
+                         | excludes: *.* | *.bak. Enter applies, Esc cancels.",
                     ),
             )
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
