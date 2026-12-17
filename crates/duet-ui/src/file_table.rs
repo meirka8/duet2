@@ -1450,6 +1450,7 @@ impl FileTableDelegate {
     /// dialog's "Include directories" box; TC's Num + selects files only
     /// by default). A fed search result is matched on its base name, so
     /// `*.rs` finds `src/main.rs`. Returns how many entries changed.
+    #[cfg(test)]
     pub(crate) fn select_by_mask(&mut self, mask: &NameMask, include_dirs: bool) -> u64 {
         self.set_selected_by_mask(mask, include_dirs, true)
     }
@@ -1457,12 +1458,15 @@ impl FileTableDelegate {
     /// Num − (FR-SEL-03, `unsel.by_mask`): the inverse of
     /// [`Self::select_by_mask`], with the same directory rule, so
     /// `*.*` with the box clear leaves selected directories alone.
+    #[cfg(test)]
     pub(crate) fn unselect_by_mask(&mut self, mask: &NameMask, include_dirs: bool) -> u64 {
         self.set_selected_by_mask(mask, include_dirs, false)
     }
 
     /// The same snapshot-match-apply steps `FileTable::apply_mask` runs
-    /// across threads, run inline.
+    /// across threads, run inline, so the selection rules can be tested
+    /// without a runtime.
+    #[cfg(test)]
     fn set_selected_by_mask(&mut self, mask: &NameMask, include_dirs: bool, select: bool) -> u64 {
         let ids = mask_matches(&self.model.visible_names(), mask, include_dirs);
         self.model.set_selected_ids(select, &ids)
