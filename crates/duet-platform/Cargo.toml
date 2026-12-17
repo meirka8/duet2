@@ -38,7 +38,10 @@ rustix = { workspace = true }
 # RUSTSEC-2026-0370..0372 "unmaintained" crates (deny.toml). Client side
 # only (`proxy`), on the caller's Tokio runtime (`tokio`), no zbus-owned
 # executor threads (`default-features = false` drops `default-rt`).
-zbus = { version = "6.7", default-features = false, features = ["tokio", "proxy"] }
+# Held below 6.7: zbus 6.7's zocket/zruntime need libc >= 0.2.191, which
+# dropped `libc::ENOATTR` and so breaks xattr 0.2.3 (gpui <- gpui_http_client
+# <- zed-async-tar). Lift the cap when the gpui bump leaves xattr 0.2 behind.
+zbus = { version = ">=6.6, <6.7", default-features = false, features = ["tokio", "proxy"] }
 # The mounts service's tasks, channels and the POLLPRI watch on
 # /proc/self/mountinfo (`AsyncFd` with `Interest::PRIORITY` needs `net`).
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
@@ -49,7 +52,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.12"
-# The mock udisks2 service in tests/udisks_mock.rs serves interfaces and an
+# The mock udisks2 service in tests/drives.rs serves interfaces and an
 # ObjectManager on a private dbus-daemon.
-zbus = { version = "6.7", default-features = false, features = ["tokio", "proxy", "service", "object-manager"] }
+zbus = { version = ">=6.6, <6.7", default-features = false, features = ["tokio", "proxy", "service", "object-manager"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
