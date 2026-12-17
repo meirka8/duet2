@@ -40,3 +40,7 @@ harness = false
 [[bench]]
 name = "mask_select"
 harness = false
+
+[[bench]]
+name = "sort"
+harness = false
