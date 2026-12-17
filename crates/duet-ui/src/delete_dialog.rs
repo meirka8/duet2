@@ -54,11 +54,30 @@
 //! key context are enough. `Workspace` owns `Option<Entity<
 //! DeleteDialogState>>` and builds the backdrop/card chrome around it
 //! (`workspace::delete_dialog_overlay`), same as every sibling overlay.
+//!
+//! # Write-protected files (T-5.1.8)
+//!
+//! A permanent delete asks before it removes a selected file the user
+//! cannot write, as `rm` does (`duet_ops::deleter`'s module doc comment).
+//! [`spawn_delete_job`] plans the delete and runs
+//! `duet_ops::write_protected_targets` on the core runtime; when that finds
+//! any, it hands the plan back instead of enqueueing it, and this dialog
+//! switches to a second state, [`WriteProtectedPrompt`]: "Delete them too"
+//! (Alt+D) enqueues the plan as it is, "Skip them" (Alt+S, and the focused
+//! default, since it is the choice that loses nothing) enqueues it through
+//! `duet_ops::skip_write_protected`, and "Cancel" (Esc) closes the dialog
+//! with nothing deleted. Tab/Shift+Tab and Left/Right move between the
+//! three, Enter takes the focused one. The `confirm_delete` policies that
+//! show no confirmation still show this prompt: they skip a question about
+//! the selection, not one about files the user may not have meant to lose.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use duet_ops::{CancelToken, DeleteMode, JobId, JobKind, PlanOptions, QueueManager, plan_delete};
+use duet_ops::{
+    CancelToken, DeleteMode, JobId, JobKind, Plan, PlanOptions, QueueManager, plan_delete,
+    skip_write_protected, write_protected_targets,
+};
 use duet_types::VPath;
 use duet_vfs::{FileSystem, ListOpts, LocalFs};
 use duet_widgets::theme::TokenPalette;
@@ -66,7 +85,8 @@ use futures_util::StreamExt as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, Styled as _, WeakEntity, Window, actions, div, px,
+    KeyBinding, MouseButton, ParentElement as _, Render, Styled as _, WeakEntity, Window, actions,
+    div, px,
 };
 
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
@@ -83,9 +103,20 @@ use crate::workspace::{NoticeLevel, Workspace};
 // binding is scoped to the `"Panel"` key context, which is not in the
 // dispatch path while this dialog -- a sibling of the panels under
 // `Workspace`'s root, not a descendant of either -- holds focus.
+//
+// The write-protected prompt's own keys follow `crate::conflict_dialog`'s
+// convention: Alt+letter for each answer, Tab/Shift+Tab between them.
 actions!(
     duet_delete_dialog,
-    [ToggleTrashPermanent, ConfirmDelete, CancelDelete]
+    [
+        ToggleTrashPermanent,
+        ConfirmDelete,
+        CancelDelete,
+        DeleteWriteProtectedToo,
+        SkipWriteProtected,
+        DeleteDialogFocusNext,
+        DeleteDialogFocusPrev,
+    ]
 );
 
 /// Registers this dialog's own keybindings, scoped to `"DeleteDialog"`
@@ -97,6 +128,12 @@ pub(crate) fn bind_delete_dialog_keys(cx: &mut App) {
         KeyBinding::new("ctrl-t", ToggleTrashPermanent, Some("DeleteDialog")),
         KeyBinding::new("enter", ConfirmDelete, Some("DeleteDialog")),
         KeyBinding::new("escape", CancelDelete, Some("DeleteDialog")),
+        KeyBinding::new("alt-d", DeleteWriteProtectedToo, Some("DeleteDialog")),
+        KeyBinding::new("alt-s", SkipWriteProtected, Some("DeleteDialog")),
+        KeyBinding::new("tab", DeleteDialogFocusNext, Some("DeleteDialog")),
+        KeyBinding::new("right", DeleteDialogFocusNext, Some("DeleteDialog")),
+        KeyBinding::new("shift-tab", DeleteDialogFocusPrev, Some("DeleteDialog")),
+        KeyBinding::new("left", DeleteDialogFocusPrev, Some("DeleteDialog")),
     ]);
 }
 
@@ -146,6 +183,47 @@ pub(crate) struct DeleteDialogState {
     /// refuses to enqueue (with a toast, dialog left open) rather than
     /// guessing a location for a job's crash-safety journal.
     state_dir: Option<PathBuf>,
+    /// Set once planning found write-protected files: the dialog then
+    /// asks about them instead of confirming the delete. See the module
+    /// doc comment's "Write-protected files" section.
+    write_protected: Option<WriteProtectedPrompt>,
+}
+
+/// The planned delete, held while the user answers the write-protected
+/// prompt, and the files it is about.
+pub(crate) struct WriteProtectedPrompt {
+    plan: Plan,
+    paths: Vec<VPath>,
+    focused: WriteProtectedChoice,
+}
+
+/// The write-protected prompt's three answers, in on-screen order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteProtectedChoice {
+    DeleteToo,
+    Skip,
+    Cancel,
+}
+
+impl WriteProtectedChoice {
+    const ORDER: [Self; 3] = [Self::DeleteToo, Self::Skip, Self::Cancel];
+
+    fn step(self, forward: bool) -> Self {
+        let i = Self::ORDER.iter().position(|c| *c == self).unwrap_or(0);
+        let n = Self::ORDER.len();
+        Self::ORDER[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }]
+    }
+}
+
+/// What [`spawn_delete_job`] did: enqueued the job, or stopped to ask
+/// about write-protected files first.
+pub(crate) enum DeleteStart {
+    Enqueued(JobId),
+    WriteProtected { plan: Plan, paths: Vec<VPath> },
 }
 
 impl DeleteDialogState {
@@ -180,7 +258,25 @@ impl DeleteDialogState {
             tokio_handle,
             queue,
             state_dir,
+            write_protected: None,
         }
+    }
+
+    /// Switches the dialog to the write-protected prompt, Skip focused.
+    /// Called from [`Self::confirm`]'s continuation, and by
+    /// `Workspace::start_delete_job` on a dialog it opens only to ask this.
+    pub(crate) fn ask_about_write_protected(
+        &mut self,
+        plan: Plan,
+        paths: Vec<VPath>,
+        cx: &mut Context<Self>,
+    ) {
+        self.write_protected = Some(WriteProtectedPrompt {
+            plan,
+            paths,
+            focused: WriteProtectedChoice::Skip,
+        });
+        cx.notify();
     }
 
     /// Test-only accessors -- same reasoning as `CopyMoveDialogState`'s own
@@ -212,13 +308,25 @@ impl DeleteDialogState {
         delete_title(self.targets.len(), self.permanent)
     }
 
+    /// The files the write-protected prompt is asking about, or `None`
+    /// while the dialog is still the ordinary confirmation.
+    #[cfg(test)]
+    pub(crate) fn write_protected_paths(&self) -> Option<&[VPath]> {
+        self.write_protected.as_ref().map(|p| p.paths.as_slice())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focused_write_protected_choice(&self) -> Option<WriteProtectedChoice> {
+        self.write_protected.as_ref().map(|p| p.focused)
+    }
+
     /// `Ctrl+T`: flips between trash and permanent. A deliberate no-op when
     /// `permanent_forced` -- `Shift+Del`'s whole point is that it does
     /// *not* offer the trash option, so a dialog opened that way has no
     /// path back to it (the render below shows no toggle hint in that
     /// state either).
     fn toggle_trash_permanent(&mut self, cx: &mut Context<Self>) {
-        if self.permanent_forced {
+        if self.permanent_forced || self.write_protected.is_some() {
             return;
         }
         self.permanent = !self.permanent;
@@ -242,8 +350,13 @@ impl DeleteDialogState {
     /// dialog closes immediately without waiting for the job itself (TC's
     /// own "dialog closes, operation proceeds in background" convention);
     /// on failure it stays open with the error surfaced as a toast.
-    fn confirm(&mut self, cx: &mut Context<Self>) {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.planning_in_progress {
+            return;
+        }
+        if let Some(prompt) = &self.write_protected {
+            let choice = prompt.focused;
+            self.answer_write_protected(choice, window, cx);
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -272,6 +385,80 @@ impl DeleteDialogState {
         let workspace = self.workspace.clone();
         let this_entity = cx.entity();
         cx.spawn(async move |_this, cx| {
+            let outcome = match rx.await {
+                Ok(Ok(DeleteStart::WriteProtected { plan, paths })) => {
+                    let _ = this_entity.update(cx, |this, cx| {
+                        this.planning_in_progress = false;
+                        this.ask_about_write_protected(plan, paths, cx);
+                    });
+                    return;
+                }
+                Ok(Ok(DeleteStart::Enqueued(job))) => Ok(Ok(job)),
+                Ok(Err(message)) => Ok(Err(message)),
+                Err(e) => Err(e),
+            };
+            let _ = this_entity.update(cx, |this, cx| {
+                this.planning_in_progress = false;
+                cx.notify();
+            });
+            if report_job_outcome(outcome, &workspace, cx) {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.close_delete_dialog_deferred(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Moves the write-protected prompt's focus one answer along.
+    fn move_write_protected_focus(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(prompt) = &mut self.write_protected {
+            prompt.focused = prompt.focused.step(forward);
+            cx.notify();
+        }
+    }
+
+    /// Acts on an answer to the write-protected prompt: Cancel closes the
+    /// dialog with nothing deleted; the other two enqueue the held plan,
+    /// unchanged or with those files' removals turned into skips, off the
+    /// UI thread (enqueueing opens the job's journal). A no-op when the
+    /// prompt is not showing.
+    fn answer_write_protected(
+        &mut self,
+        choice: WriteProtectedChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.planning_in_progress || self.write_protected.is_none() {
+            return;
+        }
+        if choice == WriteProtectedChoice::Cancel {
+            self.cancel(window, cx);
+            return;
+        }
+        let Some(state_dir) = self.state_dir.clone() else {
+            return;
+        };
+        let Some(WriteProtectedPrompt { plan, paths, .. }) = self.write_protected.take() else {
+            return;
+        };
+        let plan = if choice == WriteProtectedChoice::Skip {
+            skip_write_protected(plan, &paths)
+        } else {
+            plan
+        };
+        self.planning_in_progress = true;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let queue = self.queue.clone();
+        let permanent = self.permanent;
+        self.tokio_handle.spawn(async move {
+            let _ = tx.send(Ok(enqueue_delete(&queue, permanent, plan, state_dir)));
+        });
+        let workspace = self.workspace.clone();
+        let this_entity = cx.entity();
+        cx.spawn(async move |_this, cx| {
             let outcome = rx.await;
             let _ = this_entity.update(cx, |this, cx| {
                 this.planning_in_progress = false;
@@ -285,6 +472,23 @@ impl DeleteDialogState {
         })
         .detach();
     }
+}
+
+/// Hands a planned delete to the queue. Opens the job's journal: call it
+/// on the core runtime.
+fn enqueue_delete(queue: &QueueManager, permanent: bool, plan: Plan, state_dir: PathBuf) -> JobId {
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+    queue.enqueue(
+        JobKind::Delete { permanent },
+        plan,
+        0,
+        fs,
+        state_dir,
+        JOB_CONCURRENCY,
+        // No resolver, deliberately -- see the module doc comment's
+        // "No `ConflictResolver`" section.
+        None,
+    )
 }
 
 impl Focusable for DeleteDialogState {
@@ -327,9 +531,139 @@ fn non_empty_warning(names: &[String]) -> Option<String> {
     }
 }
 
+/// The write-protected prompt's question: which files, then whether to
+/// delete them. Names a single file; for several, lists the first few and
+/// counts the rest, so a large selection cannot overflow the card.
+fn write_protected_question(paths: &[VPath]) -> (String, String) {
+    const LISTED: usize = 5;
+    let name = |p: &VPath| {
+        p.inner()
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+    match paths {
+        [only] => (
+            format!("\u{201c}{}\u{201d} is write-protected.", name(only)),
+            "Delete it anyway?".to_string(),
+        ),
+        many => {
+            let mut listed: Vec<String> = many.iter().take(LISTED).map(name).collect();
+            if many.len() > LISTED {
+                listed.push(format!("and {} more", many.len() - LISTED));
+            }
+            (
+                format!(
+                    "{} of the selected files are write-protected: {}.",
+                    many.len(),
+                    listed.join(", ")
+                ),
+                "Delete them anyway?".to_string(),
+            )
+        }
+    }
+}
+
+/// The three answers' labels, with their keys: whole sentences per case
+/// (no assembled fragments), so each can be translated as written. "too"
+/// only when the delete also removes something else, so a lone
+/// write-protected file is not offered to be deleted "too".
+fn write_protected_labels(protected: usize, targets: usize) -> [&'static str; 3] {
+    let others_go = targets > protected;
+    let (delete, skip) = match (protected == 1, others_go) {
+        (true, false) => ("Delete it (Alt+D)", "Skip it (Alt+S)"),
+        (true, true) => ("Delete it too (Alt+D)", "Skip it (Alt+S)"),
+        (false, false) => ("Delete them (Alt+D)", "Skip them (Alt+S)"),
+        (false, true) => ("Delete them too (Alt+D)", "Skip them (Alt+S)"),
+    };
+    [delete, skip, "Cancel (Esc)"]
+}
+
 impl Render for DeleteDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
+        if let Some(prompt) = &self.write_protected {
+            let (question, ask) = write_protected_question(&prompt.paths);
+            let labels = write_protected_labels(prompt.paths.len(), self.targets.len());
+            let focused = prompt.focused;
+            let mut choices = div().flex().gap_2();
+            for (i, (choice, label)) in WriteProtectedChoice::ORDER
+                .into_iter()
+                .zip(labels)
+                .enumerate()
+            {
+                let is_focused = choice == focused;
+                choices = choices.child(
+                    div()
+                        .id(("delete-write-protected-choice", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1()
+                        .border_1()
+                        .border_color(if is_focused {
+                            tokens.color.border_focus
+                        } else {
+                            tokens.color.border_default
+                        })
+                        // Bold as well as coloured: colour is never the
+                        // only sign of which answer Enter takes.
+                        .when(is_focused, |this| {
+                            this.bg(tokens.color.cursor_bg)
+                                .text_color(tokens.color.cursor_fg)
+                                .font_weight(FontWeight::BOLD)
+                        })
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, window, cx| {
+                                this.answer_write_protected(choice, window, cx);
+                            }),
+                        ),
+                );
+            }
+            return div()
+                .id("delete-dialog")
+                .key_context("DeleteDialog")
+                .track_focus(&self.focus_handle)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .child(div().font_weight(FontWeight::BOLD).child(question))
+                .child(div().child(ask))
+                .child(choices)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(tokens.color.statusbar_fg)
+                        .child(
+                            "Skipped files stay where they are and are listed in the job's \
+                             report. Tab or arrows to choose, Enter to confirm.",
+                        ),
+                )
+                .on_action(
+                    cx.listener(|this, _: &ConfirmDelete, window, cx| this.confirm(window, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &CancelDelete, window, cx| this.cancel(window, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &DeleteWriteProtectedToo, window, cx| {
+                        this.answer_write_protected(WriteProtectedChoice::DeleteToo, window, cx)
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &SkipWriteProtected, window, cx| {
+                    this.answer_write_protected(WriteProtectedChoice::Skip, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &DeleteDialogFocusNext, _window, cx| {
+                    this.move_write_protected_focus(true, cx)
+                }))
+                .on_action(cx.listener(|this, _: &DeleteDialogFocusPrev, _window, cx| {
+                    this.move_write_protected_focus(false, cx)
+                }));
+        }
         let title = delete_title(self.targets.len(), self.permanent);
         let mode_line = if self.permanent_forced {
             "Permanent delete (Shift+Del) \u{2014} the trash is bypassed.".to_string()
@@ -377,7 +711,7 @@ impl Render for DeleteDialogState {
             .on_action(cx.listener(|this, _: &ToggleTrashPermanent, _window, cx| {
                 this.toggle_trash_permanent(cx);
             }))
-            .on_action(cx.listener(|this, _: &ConfirmDelete, _window, cx| this.confirm(cx)))
+            .on_action(cx.listener(|this, _: &ConfirmDelete, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &CancelDelete, window, cx| this.cancel(window, cx)))
     }
 }
@@ -385,10 +719,15 @@ impl Render for DeleteDialogState {
 /// The plan-and-enqueue half of a delete, off the UI thread -- shared by
 /// [`DeleteDialogState::confirm`] and `Workspace::start_delete_job` (the
 /// `confirm_delete = "never"` path and the "`non_empty_dirs` found nothing
-/// to warn about" path, neither of which ever constructs a dialog). Returns
+/// to warn about" path, which construct a dialog only to ask about
+/// write-protected files). Returns
 /// the `oneshot` receiver each caller bridges back onto GPUI with its own
 /// `cx.spawn`, since what they do with the result differs (close a dialog
 /// versus nothing at all) even though how they compute it does not.
+///
+/// A permanent delete that would remove write-protected files is planned
+/// but not enqueued: the plan comes back as [`DeleteStart::WriteProtected`]
+/// for the caller to ask about.
 ///
 /// `enqueue` runs inside the spawned task, not on the caller's thread, for
 /// the same reason `CopyMoveDialogState::confirm` does it there: it
@@ -401,7 +740,7 @@ pub(crate) fn spawn_delete_job(
     permanent: bool,
     queue: Arc<QueueManager>,
     state_dir: PathBuf,
-) -> tokio::sync::oneshot::Receiver<Result<JobId, String>> {
+) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
@@ -411,17 +750,22 @@ pub(crate) fn spawn_delete_job(
                 match plan_delete(fs.as_ref(), &targets, mode, PlanOptions::default(), &cancel)
                     .await
                 {
-                    Ok(plan) => Ok(queue.enqueue(
-                        JobKind::Delete { permanent },
-                        plan,
-                        0,
-                        fs,
-                        state_dir,
-                        JOB_CONCURRENCY,
-                        // No resolver, deliberately -- see the module doc
-                        // comment's "No `ConflictResolver`" section.
-                        None,
-                    )),
+                    Ok(plan) => {
+                        // Trash is a rename and asks nothing; see the
+                        // module doc comment's "Write-protected files".
+                        let paths = if permanent {
+                            write_protected_targets(&plan)
+                        } else {
+                            Vec::new()
+                        };
+                        if paths.is_empty() {
+                            Ok(DeleteStart::Enqueued(enqueue_delete(
+                                &queue, permanent, plan, state_dir,
+                            )))
+                        } else {
+                            Ok(DeleteStart::WriteProtected { plan, paths })
+                        }
+                    }
                     Err(err) => Err(describe_planner_error(&err)),
                 }
             }
@@ -532,6 +876,53 @@ mod tests {
         assert!(warning.contains('3'), "{warning}");
         assert!(warning.contains("photos"), "{warning}");
         assert!(warning.contains("src"), "{warning}");
+    }
+
+    // -- the write-protected prompt -----------------------------------------
+
+    fn vp(path: &str) -> VPath {
+        VPath::local(duet_types::UnixPathBuf::new(path).unwrap())
+    }
+
+    #[test]
+    fn write_protected_question_names_a_single_file() {
+        let (question, ask) = write_protected_question(&[vp("/d/ro.txt")]);
+        assert_eq!(question, "\u{201c}ro.txt\u{201d} is write-protected.");
+        assert_eq!(ask, "Delete it anyway?");
+    }
+
+    #[test]
+    fn write_protected_question_lists_a_few_and_counts_the_rest() {
+        let paths: Vec<VPath> = (0..7).map(|i| vp(&format!("/d/f{i}"))).collect();
+        let (question, ask) = write_protected_question(&paths);
+        assert!(
+            question.starts_with("7 of the selected files"),
+            "{question}"
+        );
+        assert!(
+            question.contains("f0, f1, f2, f3, f4, and 2 more"),
+            "{question}"
+        );
+        assert!(!question.contains("f5"), "{question}");
+        assert_eq!(ask, "Delete them anyway?");
+    }
+
+    #[test]
+    fn write_protected_labels_say_too_only_when_something_else_goes() {
+        assert_eq!(write_protected_labels(1, 1)[0], "Delete it (Alt+D)");
+        assert_eq!(write_protected_labels(1, 3)[0], "Delete it too (Alt+D)");
+        assert_eq!(write_protected_labels(2, 3)[0], "Delete them too (Alt+D)");
+        assert_eq!(write_protected_labels(2, 3)[1], "Skip them (Alt+S)");
+        assert_eq!(write_protected_labels(2, 2)[2], "Cancel (Esc)");
+    }
+
+    #[test]
+    fn write_protected_focus_cycles_both_ways() {
+        use WriteProtectedChoice::*;
+        assert_eq!(Skip.step(true), Cancel);
+        assert_eq!(Cancel.step(true), DeleteToo);
+        assert_eq!(DeleteToo.step(false), Cancel);
+        assert_eq!(Skip.step(false), DeleteToo);
     }
 
     // -- non_empty_directory_names --------------------------------------------

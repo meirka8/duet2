@@ -2754,12 +2754,12 @@ impl Workspace {
         let policy = self.confirm_delete.clone();
 
         if policy == "never" {
-            self.start_delete_job(targets, permanent, cx);
+            self.start_delete_job(targets, permanent, permanent_forced, window, cx);
             return;
         }
         if dir_targets.is_empty() {
             if policy == "non_empty_dirs" {
-                self.start_delete_job(targets, permanent, cx);
+                self.start_delete_job(targets, permanent, permanent_forced, window, cx);
             } else {
                 self.show_delete_dialog(
                     targets,
@@ -2791,7 +2791,7 @@ impl Workspace {
                 let non_empty = rx.await.unwrap_or_default();
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
                     if non_empty.is_empty() && policy == "non_empty_dirs" {
-                        this.start_delete_job(targets, permanent, cx);
+                        this.start_delete_job(targets, permanent, permanent_forced, window, cx);
                     } else {
                         this.show_delete_dialog(
                             targets,
@@ -2856,8 +2856,17 @@ impl Workspace {
     /// just with no dialog to close afterward. Deliberately silent on
     /// success -- `CopyMoveDialogState` doesn't toast when a job starts
     /// either, and the status-bar tray (T-5.2.2) already shows a running
-    /// job; a failure still surfaces as a toast.
-    fn start_delete_job(&mut self, targets: Vec<VPath>, permanent: bool, cx: &mut Context<Self>) {
+    /// job; a failure still surfaces as a toast. Write-protected files in
+    /// a permanent delete still get asked about (T-5.1.8): the dialog then
+    /// opens straight onto that question.
+    fn start_delete_job(
+        &mut self,
+        targets: Vec<VPath>,
+        permanent: bool,
+        permanent_forced: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(state_dir) = self.state_dir.clone() else {
             self.push_pending_notice(
                 NoticeLevel::Error,
@@ -2869,17 +2878,49 @@ impl Workspace {
         };
         let rx = crate::delete_dialog::spawn_delete_job(
             &self.tokio_handle,
-            targets,
+            targets.clone(),
             permanent,
             self.queue.clone(),
             state_dir,
         );
         let workspace = cx.entity().downgrade();
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await;
-            let _ = crate::dialog_job::report_job_outcome(outcome, &workspace, cx);
-        })
-        .detach();
+        window
+            .spawn(cx, async move |cx| {
+                let outcome = match rx.await {
+                    Ok(Ok(crate::delete_dialog::DeleteStart::WriteProtected { plan, paths })) => {
+                        let _ = workspace.update_in(cx, |this: &mut Workspace, window, cx| {
+                            if this.delete_dialog.is_some() {
+                                this.push_pending_notice(
+                                    NoticeLevel::Warning,
+                                    "Nothing was deleted: the selection includes \
+                                     write-protected files, and another delete dialog is open.",
+                                    cx,
+                                );
+                                return;
+                            }
+                            this.show_delete_dialog(
+                                targets,
+                                permanent,
+                                permanent_forced,
+                                Vec::new(),
+                                window,
+                                cx,
+                            );
+                            if let Some(dialog) = this.delete_dialog.clone() {
+                                dialog.update(cx, |dialog, cx| {
+                                    dialog.ask_about_write_protected(plan, paths, cx);
+                                });
+                            }
+                        });
+                        return;
+                    }
+                    Ok(Ok(crate::delete_dialog::DeleteStart::Enqueued(job))) => Ok(Ok(job)),
+                    Ok(Err(message)) => Ok(Err(message)),
+                    Err(e) => Err(e),
+                };
+                let _ = crate::dialog_job::report_job_outcome(outcome, &workspace, cx);
+            })
+            .detach();
     }
 
     /// Closes the delete confirmation (Escape, or a click outside it) and
@@ -10068,6 +10109,179 @@ mod tests {
                 wait_until(vcx, |vcx| {
                     !victim.exists() && workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
                 });
+            },
+        );
+    }
+
+    // -- T-5.1.8: write-protected files ask before a permanent delete ----
+
+    /// A directory holding a writable `free.txt` and a mode-0444
+    /// `guarded.txt`, both selected in the left panel. Fails, saying so,
+    /// when permission bits do not bind this process (root), where the
+    /// prompt would never show.
+    fn select_a_free_and_a_write_protected_file(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        dir: &Path,
+    ) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let free = dir.join("free.txt");
+        let guarded = dir.join("guarded.txt");
+        std::fs::write(&free, b"free").unwrap();
+        std::fs::write(&guarded, b"guarded").unwrap();
+        std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&guarded)
+                .is_err(),
+            "this process can write a mode-0444 file (root?): run the tests as an ordinary user"
+        );
+        focus_left_panel_at(workspace, vcx, dir);
+        vcx.dispatch_action(crate::file_table::SelectAll);
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        (free, guarded)
+    }
+
+    fn wait_for_write_protected_prompt(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> Entity<DeleteDialogState> {
+        let state = open_delete_dialog_state(workspace, vcx);
+        wait_until(vcx, |vcx| {
+            state.read_with(vcx, |s, _| s.write_protected_paths().is_some())
+        });
+        state
+    }
+
+    /// The prompt names only the write-protected file, focuses "Skip" by
+    /// default, and Enter on it deletes the writable file and keeps the
+    /// write-protected one; the job ends "completed with skips".
+    #[gpui::test]
+    fn a_write_protected_file_prompts_and_enter_skips_it(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("permanent", "always", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                let (free, guarded) =
+                    select_a_free_and_a_write_protected_file(&workspace, vcx, dir.path());
+
+                vcx.dispatch_action(DeleteDialog);
+                let _ = open_delete_dialog_state(&workspace, vcx);
+                vcx.dispatch_action(ConfirmDelete);
+                let state = wait_for_write_protected_prompt(&workspace, vcx);
+                state.read_with(vcx, |s, _| {
+                    assert_eq!(
+                        s.write_protected_paths().unwrap(),
+                        &[crate::file_table::local_vpath(&guarded).unwrap()]
+                    );
+                    assert_eq!(
+                        s.focused_write_protected_choice(),
+                        Some(crate::delete_dialog::WriteProtectedChoice::Skip),
+                        "the safe answer is the default"
+                    );
+                });
+                assert!(free.exists(), "nothing is deleted while the prompt is open");
+
+                vcx.dispatch_action(ConfirmDelete);
+                wait_until(vcx, |vcx| {
+                    !free.exists() && workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
+                });
+                let (queue, _, _) = queue_state_dir_and_handle(&workspace, vcx);
+                let job_id = queue.snapshot()[0].id;
+                assert_eq!(
+                    wait_for_terminal(vcx, &queue, job_id),
+                    JobOutcome::CompletedWithSkips
+                );
+                assert_eq!(std::fs::read(&guarded).unwrap(), b"guarded");
+            },
+        );
+    }
+
+    /// Alt+D, "delete them too": both files go.
+    #[gpui::test]
+    fn delete_too_removes_the_write_protected_file(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("permanent", "always", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                let (free, guarded) =
+                    select_a_free_and_a_write_protected_file(&workspace, vcx, dir.path());
+
+                vcx.dispatch_action(DeleteDialog);
+                let _ = open_delete_dialog_state(&workspace, vcx);
+                vcx.dispatch_action(ConfirmDelete);
+                let _ = wait_for_write_protected_prompt(&workspace, vcx);
+
+                vcx.dispatch_action(crate::delete_dialog::DeleteWriteProtectedToo);
+                wait_until(vcx, |vcx| {
+                    !free.exists()
+                        && !guarded.exists()
+                        && workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
+                });
+            },
+        );
+    }
+
+    /// Tab moves from "Skip" to "Cancel"; Enter there closes the dialog
+    /// and deletes nothing at all.
+    #[gpui::test]
+    fn cancelling_the_write_protected_prompt_deletes_nothing(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("permanent", "always", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                let (free, guarded) =
+                    select_a_free_and_a_write_protected_file(&workspace, vcx, dir.path());
+
+                vcx.dispatch_action(DeleteDialog);
+                let _ = open_delete_dialog_state(&workspace, vcx);
+                vcx.dispatch_action(ConfirmDelete);
+                let state = wait_for_write_protected_prompt(&workspace, vcx);
+
+                vcx.dispatch_action(crate::delete_dialog::DeleteDialogFocusNext);
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                state.read_with(vcx, |s, _| {
+                    assert_eq!(
+                        s.focused_write_protected_choice(),
+                        Some(crate::delete_dialog::WriteProtectedChoice::Cancel)
+                    );
+                });
+                vcx.dispatch_action(ConfirmDelete);
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
+                });
+                let (queue, _, _) = queue_state_dir_and_handle(&workspace, vcx);
+                assert!(queue.snapshot().is_empty(), "no job was enqueued");
+                assert!(free.exists() && guarded.exists());
+            },
+        );
+    }
+
+    /// `confirm_delete = "never"` skips the confirmation, not this
+    /// question: the dialog opens straight onto the prompt.
+    #[gpui::test]
+    fn confirm_delete_never_still_asks_about_write_protected_files(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("permanent", "never", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                let (free, guarded) =
+                    select_a_free_and_a_write_protected_file(&workspace, vcx, dir.path());
+
+                vcx.dispatch_action(DeleteDialog);
+                let _ = wait_for_write_protected_prompt(&workspace, vcx);
+                assert!(free.exists() && guarded.exists());
+
+                vcx.dispatch_action(crate::delete_dialog::SkipWriteProtected);
+                wait_until(vcx, |vcx| {
+                    !free.exists() && workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
+                });
+                assert!(guarded.exists());
             },
         );
     }
