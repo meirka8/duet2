@@ -689,7 +689,9 @@ come first for that reason; the first of them is closed.
   `Ctrl+Shift` + arrow keys (design.md Appendix A.4). One difference
   from TC remains: with text in the command line TC moves the
   command-line cursor by a word, while in Duet the key does nothing
-  until the command line itself has the focus. The TC semantics come
+  until the command line itself has the focus. A symlink to a directory
+  under the cursor is treated as a file (the panel's own directory is
+  opened in the other panel), the same as Enter treats it today. The TC semantics come
   from its documentation and have not been checked against a running
   TC 11 (`uncertain` in `docs/keymap-tc.csv`).
 - **Settings written by the UI could replace a hand-edited
@@ -698,12 +700,26 @@ come first for that reason; the first of them is closed.
   when the file failed to load, so one typo followed by one splitter
   drag left a file with a single key; two saves at once could also lose
   one of the changes. The hotlist save had the same fallback for
-  `hotlist.toml`. *Closed 2026-12-17 (`feature/G3-stacked-panels`)*: all
-  of these go through one writer (`duet_config::SettingsWriter`) that
-  coalesces changes and creates the file only when it is missing; a file
-  that does not parse is left alone, the user gets one notice, and the
-  change is written with the next one once the file is fixed. The
-  hotlist save also starts empty only when `hotlist.toml` is missing.
+  `hotlist.toml`. *Closed 2026-12-17 (`feature/G3-stacked-panels`)*:
+  `settings.toml` is written only by one settings writer
+  (`duet_config::SettingsWriter`), which coalesces changes and creates
+  the file only when it is missing. A file that cannot be read or
+  parsed, or that a newer Duet wrote (`schema_version` above 1), is not
+  changed: the change is dropped, the user sees once "Couldn't save the
+  setting -- settings.toml can't be read: ... Fix the file; Duet will not
+  change it until then.", and the next change after the fix is written.
+  A key the file holds as a table, or under a non-table parent, is left
+  out and reported; the other keys are still saved. `hotlist.toml` and
+  `session.json` are written by a second, serial writer that runs the
+  latest save of each file in order; the hotlist save also starts empty
+  only when the file is missing. Quitting waits up to 500 ms for queued
+  saves. Every config save keeps a symlinked file a symlink, keeps the
+  file's mode, and leaves no temp file behind on failure.
+- **A setting changed by another program can be lost.** The settings
+  writer loads `settings.toml`, sets its keys and saves it; a change
+  another program (an editor, a dotfiles sync) writes between that load
+  and save is overwritten. The window is short (one save), and the file
+  watcher does not yet reload settings into the running app.
 - **FR-OPS-03: no current-file progress.** The operation manager shows
   the job's totals only; the per-file fields are always 0.
 - **FR-OPS-02: queued jobs could not be reordered from the UI.**
