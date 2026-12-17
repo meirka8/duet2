@@ -50,7 +50,7 @@ const TMPFS_MAGIC: i64 = 0x0102_1994;
 const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 const F2FS_SUPER_MAGIC: i64 = 0xF2F5_2010u32 as i64;
 
-fn magic_to_kind(magic: i64) -> FsKind {
+pub(super) fn magic_to_kind(magic: i64) -> FsKind {
     match magic {
         EXT_SUPER_MAGIC => FsKind::Ext,
         BTRFS_SUPER_MAGIC => FsKind::Btrfs,

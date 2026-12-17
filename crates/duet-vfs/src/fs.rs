@@ -7,7 +7,7 @@ use duet_types::{Caps, MetaPatch, Metadata, Result, VPath};
 use futures_core::stream::BoxStream;
 
 use crate::{AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry};
-use crate::{ListOpts, Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts};
+use crate::{ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts};
 
 /// A mounted filesystem backend: local disk, an archive opened as a
 /// directory, or a remote protocol (SFTP/FTP/WebDAV/S3/SMB).
@@ -376,5 +376,36 @@ pub trait FileSystem: Send + Sync {
     async fn sync(&self, p: &VPath) -> Result<()> {
         let _ = p;
         Ok(())
+    }
+
+    /// Makes everything written so far to the filesystem containing `p`
+    /// durable at once -- every file's content and every directory entry --
+    /// the way `syncfs(2)` does. One call stands in for a `sync` per file
+    /// and per directory, which is what lets the ops engine make a window
+    /// of a few hundred small copies durable for roughly the price of one
+    /// flush (`duet_ops`'s batched durability; `docs/crash-safety.md`).
+    ///
+    /// Only the filesystem that contains `p` is flushed: a caller whose
+    /// paths may span several filesystems (a mount point inside the
+    /// destination tree) calls this once per filesystem.
+    ///
+    /// The provided implementation returns
+    /// [`SyncFsOutcome::Unsupported`], and the caller falls back to
+    /// [`Self::sync`] per path. A backend overrides it only if a
+    /// successful return really means durable *and* a failed writeback
+    /// since the data was written is reported -- a flush that can lose an
+    /// error is worse than none, because the caller then publishes a file
+    /// it believes is safe.
+    ///
+    /// # Errors
+    /// - `NotFound` / `Permission` — `p` cannot be opened.
+    /// - `Space` / `Fatal` — the flush, or an earlier writeback on that
+    ///   filesystem, failed (`ENOSPC`, `EIO`). Nothing written since the
+    ///   last successful flush is known to be durable, and the error cannot
+    ///   be attributed to a file: the caller treats every path it was
+    ///   about to vouch for as not durable.
+    async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
+        let _ = p;
+        Ok(SyncFsOutcome::Unsupported)
     }
 }

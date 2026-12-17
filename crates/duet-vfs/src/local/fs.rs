@@ -9,7 +9,7 @@ use rustix::fs::{CWD, Mode as RustixMode};
 
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
+    Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
 };
 
 use super::pathutil::real_path;
@@ -218,6 +218,70 @@ impl FileSystem for LocalFs {
         .map_err(|e| super::pathutil::rustix_err("openat(sync)", p, e))?;
         rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))
     }
+
+    async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
+        super::guard::assert_not_ui_thread();
+        if !kernel_reports_syncfs_errors() {
+            return Ok(SyncFsOutcome::Unsupported);
+        }
+        let path = real_path(p);
+        let fd = rustix::fs::openat(
+            CWD,
+            &path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            RustixMode::empty(),
+        )
+        .map_err(|e| super::pathutil::rustix_err("openat(syncfs)", p, e))?;
+        let statfs =
+            rustix::fs::fstatfs(&fd).map_err(|e| super::pathutil::rustix_err("fstatfs", p, e))?;
+        if !syncfs_is_trusted_on(statfs.f_type) {
+            return Ok(SyncFsOutcome::Unsupported);
+        }
+        rustix::fs::syncfs(&fd).map_err(|e| super::pathutil::rustix_err("syncfs", p, e))?;
+        Ok(SyncFsOutcome::Synced)
+    }
+}
+
+/// `syncfs(2)` returned 0 even when writeback had failed until Linux 5.8,
+/// which made it report the superblock's writeback error (`errseq`, sampled
+/// when the descriptor is opened: an error nobody has reported yet is
+/// reported to a descriptor opened after it happened). On an older kernel a
+/// successful `syncfs` proves nothing, so `LocalFs` declines and the caller
+/// falls back to one `fsync` per path, whose error reporting is older.
+fn kernel_reports_syncfs_errors() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let uname = rustix::system::uname();
+        release_at_least(&uname.release().to_string_lossy(), (5, 8))
+    })
+}
+
+/// Whether a kernel release string (`"6.18.63-3-MANJARO"`) is at least
+/// `major.minor`. Unparseable means no.
+fn release_at_least(release: &str, (major, minor): (u32, u32)) -> bool {
+    let mut parts = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(have_major), Some(have_minor)) => (have_major, have_minor) >= (major, minor),
+        _ => false,
+    }
+}
+
+/// Filesystems whose `syncfs` is known to make every file's data and every
+/// directory entry durable and to surface a failed writeback: the
+/// journalling and copy-on-write block filesystems `local::probe` already
+/// recognises, and `tmpfs` (nothing to flush). Anything else -- network
+/// filesystems (whose `syncfs` does not commit to the server everywhere),
+/// FUSE (no `syncfs` before 5.15, and then only where the server
+/// implements it), FAT, NTFS -- gets [`SyncFsOutcome::Unsupported`] and so
+/// one `fsync` per path: slower, never weaker.
+fn syncfs_is_trusted_on(f_type: i64) -> bool {
+    use super::probe::{FsKind, magic_to_kind};
+    matches!(
+        magic_to_kind(f_type),
+        FsKind::Ext | FsKind::Btrfs | FsKind::Xfs | FsKind::F2fs | FsKind::Tmpfs
+    )
 }
 
 #[cfg(test)]
@@ -488,6 +552,43 @@ mod tests {
             std::fs::read(dir.path().join("dst.txt")).unwrap(),
             b"already here"
         );
+    }
+
+    #[tokio::test]
+    async fn sync_fs_flushes_a_trusted_filesystem_and_names_a_missing_path() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"data").unwrap();
+        let fs = LocalFs;
+        // `$TMPDIR` is tmpfs or ext4 on every machine this suite runs on,
+        // both trusted, on a kernel newer than 5.8.
+        assert_eq!(
+            fs.sync_fs(&vp(&dir, "a.txt")).await.unwrap(),
+            SyncFsOutcome::Synced
+        );
+        let root = VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap());
+        assert_eq!(fs.sync_fs(&root).await.unwrap(), SyncFsOutcome::Synced);
+        let err = fs.sync_fs(&vp(&dir, "missing")).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn kernel_release_parsing_needs_both_major_and_minor() {
+        assert!(release_at_least("6.18.63-3-MANJARO", (5, 8)));
+        assert!(release_at_least("5.8.0", (5, 8)));
+        assert!(!release_at_least("5.7.19-generic", (5, 8)));
+        assert!(!release_at_least("4.19.0", (5, 8)));
+        assert!(!release_at_least("garbage", (5, 8)));
+        assert!(!release_at_least("6", (5, 8)));
+    }
+
+    #[test]
+    fn only_known_filesystems_are_trusted_with_syncfs() {
+        assert!(syncfs_is_trusted_on(0xEF53)); // ext4
+        assert!(syncfs_is_trusted_on(0x9123_683e)); // btrfs
+        assert!(syncfs_is_trusted_on(0x0102_1994)); // tmpfs
+        assert!(!syncfs_is_trusted_on(0x6969)); // NFS
+        assert!(!syncfs_is_trusted_on(0x6573_5546)); // FUSE
+        assert!(!syncfs_is_trusted_on(0x4d44)); // FAT
     }
 
     /// `$TMPDIR` is tmpfs on a workstation but the ext4 root disk on a CI

@@ -21,7 +21,7 @@ futures-util.workspace = true
 # `local` module only (T-3.1.x) -- see workspace Cargo.toml for the
 # rationale on pinning/scope; every other module in this crate stays
 # syscall-free.
-rustix.workspace = true
+rustix = { workspace = true, features = ["system"] }
 rayon.workspace = true
 
 [features]
