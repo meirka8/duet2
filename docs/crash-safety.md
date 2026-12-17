@@ -90,13 +90,14 @@ Hardlink `dest` to `source` via `linkat`.
 
 ## `SetMeta`
 
-Applies a `MetaPatch` to `target`, in the order design.md §9.3 specifies: mode → xattrs/ACL/SELinux label → timestamps last. Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
+Applies a `MetaPatch` to `target`, in the order design.md §9.3 specifies: mode → xattrs/ACL/SELinux label → timestamps last. Two refinements keep a read-only file's xattrs applicable (the kernel refuses a `user.` xattr on a file its owner cannot write): when the patch carries xattrs, its mode is applied with the owner-write bit first and exactly as asked after the xattrs, and the POSIX ACLs go after the other xattrs. A crash between those leaves the owner able to write the file (row 3b); re-applying the patch removes it. Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
 | 1 | Before `Intent` fsync'd | No record | `target`'s metadata is completely unchanged from before the step. | `setmeta_sigkill_before_intent_leaves_no_trace` |
 | 2 | After `Intent` fsync'd, before any field is applied | `Intent`, no `Completion` | Same as #1. | `setmeta_sigkill_after_intent_before_any_field_applied_target_untouched` |
-| 3 | Mid-apply (e.g. mode already set, xattrs/ACL/timestamps not yet) | `Intent`, no `Completion` | **Content is never touched by `SetMeta`** — a crash here can leave `target`'s metadata in a state that is neither "old" nor "new" (some fields from each), but never touches file data, and each *individual* field-set syscall (`chmod`, `setxattr`, `utimensat`, ...) is itself atomic, so no single field is ever half-written. Recovery's job is to re-apply the *whole* patch idempotently — every field in `MetaPatch` is a "set to exactly this value" operation, not a delta, so re-running it from `Intent.step` is always correct regardless of which prefix of fields had already landed. | `setmeta_sigkill_mid_apply_content_untouched_and_reapply_is_idempotent` |
+| 3 | Mid-apply (e.g. mode already set, xattrs/ACL/timestamps not yet) | `Intent`, no `Completion` | **Content is never touched by `SetMeta`** — a crash here can leave `target`'s metadata in a state that is neither "old" nor "new" (some fields from each), but never touches file data. Each *individual* field-set syscall (`chmod`, `setxattr`, `utimensat`, ...) is itself atomic, so no xattr or timestamp is ever half-written; the mode is the one field that can show a value that is in neither the old state nor the patch: when the patch carries xattrs, the mode first goes on with the owner-write bit added (row 3b). Recovery's job is to re-apply the *whole* patch idempotently — every field in `MetaPatch` is a "set to exactly this value" operation, not a delta, so re-running it from `Intent.step` is always correct regardless of which prefix of fields had already landed. | `setmeta_sigkill_mid_apply_content_untouched_and_reapply_is_idempotent` |
+| 3b | Mid-apply of a patch with a read-only mode and a `user.` xattr: mode on, xattr not yet | `Intent`, no `Completion` | The file shows the patch's mode plus owner-write (`0o444` shows as `0o644`) and no xattr: the owner can write a file the patch makes read-only, until the step is resumed. Content untouched. A resume ends at exactly the patch's mode with the xattr set; a discard leaves the transient mode (metadata is not rolled back, as for any `SetMeta` discard). | `setmeta_sigkill_mid_apply_read_only_with_xattr_owner_write_is_transient` |
 | 4 | After every field is applied, before `Completion` fsync'd | `Intent`, no `Completion`, `target`'s metadata already fully matches the patch | Recovery re-applies the patch anyway (idempotent, per #3) rather than needing to detect completion precisely — cheaper to guarantee correctness this way than to diff current-vs-patched state. | `setmeta_sigkill_after_all_fields_applied_before_completion_record_reapply_is_harmless` |
 | 5 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable; recovery skips this step entirely. | `setmeta_sigkill_after_completion_record_step_is_stable` |
 
@@ -173,13 +174,13 @@ Row 3 is about a job that still has work to do, and its fixture is a `Skip` foll
 | `CreateDir` | 5 |
 | `Rename` | 5 |
 | `Link` | 5 |
-| `SetMeta` | 5 |
+| `SetMeta` | 6 (5 + the read-only-with-xattr mid-apply split 3b) |
 | `Remove` | 6 (5 + the `Recursive`-only mid-removal split into 3a/3b) |
 | `Verify` | 5 |
 | `Symlink` | 4 |
 | `WriteTrashInfo` | 5 |
 | `Skip` | 3 |
-| **Total rows** | **57** |
+| **Total rows** | **58** |
 
 Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own. Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
@@ -324,6 +325,7 @@ was first run, and each is now pinned by the test named:
 | 11 | "Re-run failed" did not re-apply directory metadata. | Destination directories stamped "now" instead of with the source's times. | `faults::*_survives_an_io_error_*` |
 | 12 | A failed commit in the buffered copy kept its progress credit. | A retried file counted twice in the job's byte total. | (fixed alongside 9) |
 | 13 | Steps that had *failed* before a crash counted as finished. | A job that hit an error and was then killed was not offered for recovery, or resumed to "completed" over files never copied; the error reached nobody. | `permissions::a_crash_after_a_reported_failure_does_not_bury_the_failure` |
+| 14 | Nothing refused a copy or move of an entry onto itself (same path, second hardlink, or the same directory through a bind mount or symlink). Found by review, not by the suite. | **Data loss with Overwrite.** A move across a bind mount (`rename(2)` fails with `EXDEV`) copies the file onto itself, then removes the source -- the only copy. The planner now refuses the plan. | `conflicts::*_is_refused`, `privileged::bind_mount_move_of_a_file_onto_itself_is_refused_and_loses_nothing` |
 
 ### What recovery does with a row's journal state
 

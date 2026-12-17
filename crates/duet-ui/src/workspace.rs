@@ -49,16 +49,17 @@ use crate::command_palette::CommandPaletteDelegate;
 use crate::conflict_dialog::{
     ConflictDialogState, ConflictRequest, InteractiveConflictResolver, bind_conflict_dialog_keys,
 };
-use crate::copy_move_dialog::{CopyMoveDialogState, bind_copy_move_dialog_keys};
+use crate::copy_move_dialog::{ConflictChoice, CopyMoveDialogState, bind_copy_move_dialog_keys};
 use crate::delete_dialog::{DeleteDialogState, bind_delete_dialog_keys};
 use crate::file_table::{
-    FileTable, FileTableSettings, MouseMode, QuickSearchMode, write_byte_count,
+    self, FileTable, FileTableSettings, MouseMode, QuickSearchMode, write_byte_count,
 };
 use crate::function_bar::{self, FKeySlot};
 use crate::hotlist::HotlistDelegate;
 use crate::job_report_dialog::{JobReportDialogState, bind_job_report_dialog_keys};
 use crate::launcher::{self, LaunchSettings};
 use crate::link_dialog::{LinkDialogState, LinkKind};
+use crate::mask_dialog::{MaskDialogState, MaskMode, bind_mask_dialog_keys, mask_dialog_overlay};
 use crate::mkdir_dialog::MkdirDialogState;
 use crate::open_with::OpenWithDelegate;
 use crate::operation_manager::{OperationManagerState, bind_operation_manager_keys};
@@ -407,6 +408,7 @@ pub fn run() {
         bind_recovery_dialog_keys(cx);
         bind_trash_dialog_keys(cx);
         bind_search_dialog_keys(cx);
+        bind_mask_dialog_keys(cx);
 
         // T-4.2.6: the icon tables load on the Tokio runtime; every
         // window refreshes once they are in.
@@ -853,6 +855,15 @@ pub struct Workspace {
     /// as `copy_move_dialog_previous_focus`.
     mkdir_dialog_previous_focus: Option<FocusHandle>,
 
+    /// `Some` while the Num + / Num − mask dialog is open (FR-SEL-03);
+    /// see `crate::mask_dialog`.
+    mask_dialog: Option<Entity<MaskDialogState>>,
+    mask_dialog_previous_focus: Option<FocusHandle>,
+    /// The masks applied so far, newest first. Read from
+    /// `$XDG_STATE_HOME/duet/mask_history.toml` on the core runtime at startup and written
+    /// back there after every applied mask.
+    mask_history: crate::mask_dialog::MaskHistoryStore,
+
     /// `Some` while T-5.2.7's Shift+F6 in-place rename dialog is open.
     /// See `crate::rename_dialog`'s module doc comment, in particular for
     /// why the extension is a fixed label rather than unselected text.
@@ -943,6 +954,10 @@ pub struct Workspace {
     /// defensive fallback to permanent, not an error). Irrelevant to
     /// Shift+F8, which forces permanent regardless.
     delete_default_permanent: bool,
+    /// `operations.default_conflict_policy`, read once at startup (see
+    /// `load_default_conflict_choice`): the choice the F5/F6 dialog opens
+    /// with.
+    default_conflict_choice: ConflictChoice,
 
     /// The core's Tokio runtime handle, threaded down from [`run`] into
     /// `Panel`/`FileTable` (each keeps its own clone for directory
@@ -990,6 +1005,11 @@ pub struct Workspace {
     /// map would grow for as long as the process runs, one entry per job
     /// ever enqueued, never freed.
     job_progress: HashMap<JobId, ProgressSnapshot>,
+
+    /// The queue-wide out-of-space pause (FR-OPS-02, T-5.1.10): its
+    /// toast, the manager's banner and what `resume_queue` clears. See
+    /// `crate::space_pause`.
+    space_pause: crate::space_pause::SpacePause,
 
     /// `Some` while the T-5.2.2 operation manager overlay (FR-OPS-02/03)
     /// is open -- constructed fresh on every `open_operation_manager`,
@@ -1188,6 +1208,10 @@ impl Workspace {
             .as_deref()
             .map(load_delete_default_permanent)
             .unwrap_or(false);
+        let default_conflict_choice = settings_path
+            .as_deref()
+            .map(load_default_conflict_choice)
+            .unwrap_or(ConflictChoice::Ask);
 
         // T-5.3.5: the command line runs `terminal.shell` with the active
         // panel's directory as cwd; its history lives under the state dir.
@@ -1196,6 +1220,38 @@ impl Workspace {
             .map(load_shell)
             .unwrap_or_else(|| crate::command_line::resolve_shell("$SHELL"));
         let history_path = duet_config::paths::cmdline_history_path().ok();
+        let mask_history =
+            crate::mask_dialog::MaskHistoryStore::new(duet_config::paths::mask_history_path().ok());
+        if let Some(path) = mask_history.path().map(Path::to_path_buf) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio_handle.spawn_blocking(move || {
+                let _ = tx.send(duet_config::mask_history::load(&path));
+            });
+            cx.spawn(async move |this, cx| match rx.await {
+                Ok(Ok(loaded)) => {
+                    let _ = this.update(cx, |ws, cx| {
+                        if ws.mask_history.merge_loaded(&loaded) {
+                            ws.save_mask_history(cx);
+                        }
+                    });
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(target: "duet_ui::mask_dialog", "mask history not loaded: {err}");
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.push_pending_notice(
+                            NoticeLevel::Warning,
+                            format!(
+                                "The mask history could not be read and will be replaced \
+                                 when you next apply a mask: {err}"
+                            ),
+                            cx,
+                        );
+                    });
+                }
+                Err(_) => {}
+            })
+            .detach();
+        }
         let weak_workspace = cx.weak_entity();
         let command_line = cx.new(|cx| {
             CommandLineState::new(
@@ -1338,9 +1394,10 @@ impl Workspace {
         // field's own doc comment for what happens when it's `None`.
         let (queue_events_tx, mut queue_events_rx) =
             tokio::sync::mpsc::unbounded_channel::<JobEvent>();
-        let queue = Arc::new(QueueManager::new(
+        let queue = Arc::new(QueueManager::with_runtime(
             COPY_MOVE_QUEUE_MAX_CONCURRENT,
             queue_events_tx,
+            tokio_handle.clone(),
         ));
         let state_dir = duet_config::paths::duet_state_dir().ok();
 
@@ -1480,6 +1537,9 @@ impl Workspace {
                             // unboundedly growing map otherwise).
                             this.job_progress.remove(&job_id);
                         }
+                        JobEvent::QueuePausedForSpace { path, .. } => {
+                            this.on_queue_paused_for_space(path, cx);
+                        }
                         JobEvent::ConflictDetected { job_id, prompt } => {
                             // A real interactive answer is T-5.2.3's own
                             // scope, not this task's -- logged (deliberately
@@ -1556,6 +1616,9 @@ impl Workspace {
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
             mkdir_dialog_previous_focus: None,
+            mask_dialog: None,
+            mask_dialog_previous_focus: None,
+            mask_history,
             rename_dialog: None,
             rename_dialog_previous_focus: None,
             viewer: None,
@@ -1575,10 +1638,12 @@ impl Workspace {
             search_memory: SearchMemory::default(),
             confirm_delete,
             delete_default_permanent,
+            default_conflict_choice,
             tokio_handle: tokio_handle.clone(),
             queue,
             state_dir,
             job_progress: HashMap::new(),
+            space_pause: Default::default(),
             operation_manager: None,
             operation_manager_previous_focus: None,
             job_report_dialog: None,
@@ -1888,6 +1953,31 @@ impl Workspace {
                 panel.update(cx, |panel, cx| panel.new_tab(window, cx));
                 true
             }
+            "ops.queue.resume_all" => {
+                self.resume_queue_after_space(cx);
+                true
+            }
+            "ops.queue.reorder_up" | "ops.queue.reorder_down" => {
+                // Acts on the operation manager's cursor row, so it needs
+                // the manager open (the palette can be opened over it).
+                let direction = if id.as_str() == "ops.queue.reorder_up" {
+                    duet_ops::QueueMove::Earlier
+                } else {
+                    duet_ops::QueueMove::Later
+                };
+                match self.operation_manager.clone() {
+                    Some(manager) => {
+                        manager.update(cx, |manager, cx| manager.move_selected(direction, cx));
+                    }
+                    None => self.push_pending_notice(
+                        NoticeLevel::Warning,
+                        "Open the operation manager (Ctrl+O) and put the cursor on a waiting \
+                         job to move it.",
+                        cx,
+                    ),
+                }
+                true
+            }
             "tab.close" => {
                 panel.update(cx, |panel, cx| panel.close_active(window, cx));
                 true
@@ -1938,6 +2028,16 @@ impl Workspace {
             }
             "hotlist.add" => {
                 self.add_dir_to_hotlist_for_panel(self.palette_target_panel, window, cx);
+                true
+            }
+            "sel.same_name" | "sel.same_extension" => {
+                let f = if id.as_str() == "sel.same_name" {
+                    file_table::FileTableDelegate::select_same_name
+                } else {
+                    file_table::FileTableDelegate::select_same_extension
+                };
+                let table = panel.read(cx).active_table().clone();
+                table.update(cx, |table, cx| table.with_selection(cx, f));
                 true
             }
             _ => false,
@@ -2612,18 +2712,20 @@ impl Workspace {
         let tokio_handle = self.tokio_handle.clone();
         let queue = self.queue.clone();
         let state_dir = self.state_dir.clone();
-        // T-5.2.3: the live, interactive resolver replaces T-5.2.1's
-        // original always-`None` placeholder -- every conflict this job
-        // hits that neither a pre-resolved `Step` nor an already-
-        // established "apply to all" answer already covers now gets a
-        // real, live prompt instead of silently falling back to
-        // `default_conflict`. `Arc<InteractiveConflictResolver>` ->
+        // T-5.2.3's live, interactive resolver. The dialog hands it to the
+        // job only when its conflict choice is Ask; any other choice
+        // passes no resolver, so the chosen policy (the plan's
+        // `default_conflict`) applies -- the executor asks a resolver
+        // *before* that default, so passing it always would make the
+        // choice dead (see `copy_move_dialog`'s module doc comment).
+        // `Arc<InteractiveConflictResolver>` ->
         // `Arc<dyn ConflictResolver>` is an unsized coercion, not a clone
         // of the resolver's own state -- every dialog this workspace
         // opens shares the exact same resolver instance (and therefore
         // the same request channel back to this workspace's own consumer
         // loop).
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
+        let conflict_choice = self.default_conflict_choice;
         let state = cx.new(|cx| {
             CopyMoveDialogState::new(
                 kind,
@@ -2634,6 +2736,7 @@ impl Workspace {
                 queue,
                 state_dir,
                 conflict_resolver,
+                conflict_choice,
                 window,
                 cx,
             )
@@ -3238,6 +3341,70 @@ impl Workspace {
         });
         self.mkdir_dialog = Some(state);
         cx.notify();
+    }
+
+    /// Num + / Num − (FR-SEL-03): opens the mask dialog on the focused
+    /// panel's active table. A no-op if it is already open.
+    fn open_mask_dialog(
+        &mut self,
+        mode: MaskMode,
+        include_dirs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mask_dialog.is_some() {
+            return;
+        }
+        let panel = match self.focused_panel_side(window, cx) {
+            PanelSide::Left => &self.left_panel,
+            PanelSide::Right => &self.right_panel,
+        };
+        let target = panel.read(cx).active_table().downgrade();
+        self.mask_dialog_previous_focus = window.focused(cx);
+        let history = self.mask_history.masks().to_vec();
+        let workspace = cx.entity().downgrade();
+        let state = cx.new(|cx| {
+            MaskDialogState::new(mode, include_dirs, history, target, workspace, window, cx)
+        });
+        self.mask_dialog = Some(state);
+        cx.notify();
+    }
+
+    pub(crate) fn close_mask_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mask_dialog = None;
+        if let Some(handle) = self.mask_dialog_previous_focus.take() {
+            window.focus(&handle);
+        }
+        cx.notify();
+    }
+
+    /// Records an applied mask as the newest history entry and writes the
+    /// history on the core runtime (the UI thread does no I/O). A failed
+    /// write is reported as a warning; the in-memory history still has the
+    /// mask for the rest of the session.
+    pub(crate) fn record_mask(&mut self, mask: &str, cx: &mut Context<Self>) {
+        self.mask_history.push(mask);
+        self.save_mask_history(cx);
+    }
+
+    /// See `MaskHistoryStore::save`: serialised, newest list wins.
+    fn save_mask_history(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.mask_history.save(&self.tokio_handle) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                tracing::warn!(target: "duet_ui::mask_dialog", "mask history not saved: {err}");
+                let _ = this.update(cx, |ws, cx| {
+                    ws.push_pending_notice(
+                        NoticeLevel::Warning,
+                        format!("The mask history could not be saved: {err}"),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
@@ -4184,6 +4351,48 @@ impl Workspace {
         self.job_progress.get(&id).copied()
     }
 
+    /// `JobEvent::QueuePausedForSpace` (FR-OPS-02, T-5.1.10): records the
+    /// pause and shows the generic toast at once, then names the full
+    /// filesystem off the UI thread and replaces the toast when the name
+    /// comes back. See `crate::space_pause`.
+    fn on_queue_paused_for_space(&mut self, path: Option<VPath>, cx: &mut Context<Self>) {
+        let generation = self.space_pause.begin();
+        cx.notify();
+        let Some(path) = path else {
+            return;
+        };
+        let lookup = self
+            .tokio_handle
+            .spawn_blocking(move || crate::space_pause::filesystem_label(&path));
+        cx.spawn(async move |this, cx| {
+            let label = lookup.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.space_pause.resolved(generation, label);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `ops.queue.resume_all` (`Shift+R` in the operation manager, or the
+    /// palette): releases the queue-wide space pause -- resumes the jobs
+    /// the queue paused for space and lets held-back queued jobs start --
+    /// and takes the toast and banner down. A job the user paused
+    /// themselves stays paused (`QueueManager::resume_queue`).
+    pub(crate) fn resume_queue_after_space(&mut self, cx: &mut Context<Self>) {
+        // No I/O here: a job `resume_queue` starts is spawned onto the
+        // queue's own runtime, which opens its journal there.
+        self.queue.resume_queue();
+        self.space_pause.clear();
+        cx.notify();
+    }
+
+    /// The operation manager's banner text while the queue is paused for
+    /// space.
+    pub(crate) fn space_pause_banner(&self) -> Option<String> {
+        self.space_pause.banner_text()
+    }
+
     /// The status-bar tray's own aggregate line (T-5.2.2, FR-OPS-02:
     /// "a tray in the status bar showing aggregate progress"). `None`
     /// renders nothing at all -- see [`crate::operation_manager::
@@ -4542,6 +4751,7 @@ impl Render for Workspace {
             };
             window.push_notification(toast, cx);
         }
+        self.space_pause.apply_pending(window, cx);
 
         // T-5.2.1 (post-UAT): a finished copy/move job means either panel
         // may now be showing stale rows -- sources that moved away,
@@ -4635,6 +4845,29 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &MkdirDialog, window, cx| {
                 this.open_mkdir_dialog(window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &file_table::SelectGroup, window, cx| {
+                    this.open_mask_dialog(MaskMode::Select, false, window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &file_table::TopRowPlus, window, cx| {
+                this.open_mask_dialog(MaskMode::Select, false, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &file_table::SelectGroupFlipped, window, cx| {
+                    this.open_mask_dialog(MaskMode::Select, true, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &file_table::UnselectGroup, window, cx| {
+                    this.open_mask_dialog(MaskMode::Unselect, false, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &file_table::TopRowMinus, window, cx| {
+                    this.open_mask_dialog(MaskMode::Unselect, false, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &RenameDialog, window, cx| {
                 this.open_rename_dialog(window, cx);
             }))
@@ -4720,6 +4953,9 @@ impl Render for Workspace {
             })
             .when_some(self.mkdir_dialog.clone(), |this, state| {
                 this.child(mkdir_dialog_overlay(&state, cx))
+            })
+            .when_some(self.mask_dialog.clone(), |this, state| {
+                this.child(mask_dialog_overlay(&state, cx))
             })
             .when_some(self.rename_dialog.clone(), |this, state| {
                 this.child(rename_dialog_overlay(&state, cx))
@@ -5435,6 +5671,79 @@ fn conflict_dialog_overlay(
         )
 }
 
+/// FR-SEL-05's footer statistics. Files and directories are counted
+/// apart, as TC's footer does; neither byte figure includes a directory's
+/// own inode size (`SelectionStats::total_bytes`, `total_bytes_in_view`),
+/// so x never exceeds y. Directory bytes stay out until Space computes a
+/// directory's size (FR-SEL-02, T-3.2.8).
+///
+/// Shaped for Fluent (T-9.1.14): one whole message per variant, every
+/// number an argument, the noun chosen by a plural selector on the count
+/// it follows -- no sentence is assembled from pieces. The two messages,
+/// in Fluent syntax, are
+///
+/// ```text
+/// panel-footer-files = { $selected } of { $files } { $files ->
+///         [one] file
+///        *[other] files
+///     } selected, { $selected-size } of { $total-size }
+/// panel-footer-files-dirs = { $selected } of { $files } { $files ->
+///         [one] file
+///        *[other] files
+///     } and { $selected-dirs } of { $dirs } { $dirs ->
+///         [one] directory
+///        *[other] directories
+///     } selected, { $selected-size } of { $total-size }
+/// ```
+///
+/// and the second is used only when the listing has directories.
+fn selection_footer_text(
+    stats: duet_index::SelectionStats,
+    files_in_view: u64,
+    dirs_in_view: u64,
+    bytes_in_view: u64,
+) -> String {
+    let mut selected_size = String::new();
+    write_byte_count(&mut selected_size, stats.total_bytes);
+    let mut total_size = String::new();
+    write_byte_count(&mut total_size, bytes_in_view);
+    let selected = stats.files();
+    let files_noun = match plural_category(files_in_view) {
+        PluralCategory::One => "file",
+        PluralCategory::Other => "files",
+    };
+    if dirs_in_view == 0 {
+        format!(
+            "{selected} of {files_in_view} {files_noun} selected, {selected_size} of {total_size}"
+        )
+    } else {
+        let selected_dirs = stats.dirs;
+        let dirs_noun = match plural_category(dirs_in_view) {
+            PluralCategory::One => "directory",
+            PluralCategory::Other => "directories",
+        };
+        format!(
+            "{selected} of {files_in_view} {files_noun} and {selected_dirs} of \
+             {dirs_in_view} {dirs_noun} selected, {selected_size} of {total_size}"
+        )
+    }
+}
+
+/// CLDR plural categories English uses; the Fluent bundle (T-9.1.14)
+/// replaces this with the locale's own rules.
+enum PluralCategory {
+    One,
+    Other,
+}
+
+fn plural_category(n: u64) -> PluralCategory {
+    if n == 1 {
+        PluralCategory::One
+    } else {
+        PluralCategory::Other
+    }
+}
+
 /// T-4.2.7's per-panel footer text: `FR-SEL-05`'s "n of m files selected,
 /// x of y bytes" (T-4.2.3's stats, relocated here from a one-off slot in
 /// the *global* status bar -- TC's own footer is per-panel, not
@@ -5451,18 +5760,13 @@ fn conflict_dialog_overlay(
 /// to re-render this text.
 fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
     let state = table.state().read(cx);
-    let model = state.delegate().model();
-    let stats = model.selection_stats();
-
-    let mut selected_bytes = String::new();
-    write_byte_count(&mut selected_bytes, stats.total_bytes);
-    let mut total_bytes = String::new();
-    write_byte_count(&mut total_bytes, state.delegate().total_bytes_in_view());
-
-    let mut text = format!(
-        "{} of {} files selected, {selected_bytes} of {total_bytes} bytes",
-        stats.count,
-        model.order().len(),
+    let delegate = state.delegate();
+    let (files, dirs) = delegate.entries_in_view();
+    let mut text = selection_footer_text(
+        delegate.model().selection_stats(),
+        files,
+        dirs,
+        delegate.total_bytes_in_view(),
     );
 
     if let Some(vol) = table.volume_stats() {
@@ -5934,6 +6238,24 @@ fn load_confirm_delete_policy(path: &std::path::Path) -> String {
         })
 }
 
+/// Reads `operations.default_conflict_policy` (FR-OPS-04) from
+/// `settings.toml` at `path`, same fallback tolerance as
+/// [`load_confirm_delete_policy`]: anything unreadable or unrecognised
+/// gives [`ConflictChoice::Ask`], the choice that never changes a file
+/// without asking.
+fn load_default_conflict_choice(path: &std::path::Path) -> ConflictChoice {
+    duet_config::settings::load(path)
+        .and_then(|file| file.typed())
+        .map(|settings| ConflictChoice::from_setting(&settings.operations.default_conflict_policy))
+        .unwrap_or_else(|err| {
+            tracing::info!(
+                target: "duet_ui::workspace",
+                "using the default conflict choice (settings.toml not loaded yet: {err})"
+            );
+            ConflictChoice::Ask
+        })
+}
+
 /// Reads `operations.delete_default` (T-5.2.6, FR-OPS-01/FR-CFG-07) from
 /// `settings.toml` at `path` and folds in `trash.enabled`, same fallback
 /// tolerance as [`load_mouse_mode`]. `docs/config-schema.md` documents that
@@ -6191,8 +6513,9 @@ mod tests {
     // `OpenOperationManager`, defined right in this file and already
     // reachable via `use super::*;` below) they need naming explicitly.
     use crate::operation_manager::{
-        OperationManagerCursorDown, OperationManagerCursorUp, OperationManagerOpenReport,
-        OperationManagerPauseSelected, OperationManagerResumeSelected,
+        OperationManagerCancelSelected, OperationManagerCursorDown, OperationManagerCursorUp,
+        OperationManagerMoveEarlier, OperationManagerMoveLater, OperationManagerOpenReport,
+        OperationManagerPauseSelected, OperationManagerResumeQueue, OperationManagerResumeSelected,
     };
     // T-5.2.4's own overlay-internal actions -- same reasoning as the
     // `operation_manager` import right above: declared in
@@ -6311,6 +6634,32 @@ mod tests {
         with_configured_workspace_inner(cx, None, pre_construct, f);
     }
 
+    /// The test's Tokio runtime, shut down with a bounded wait when dropped
+    /// -- including while a failed assertion unwinds. A plain `Runtime`
+    /// drop waits for every worker, and a job whose executor is parked in
+    /// `InteractiveConflictResolver::resolve` (waiting for a conflict
+    /// dialog nobody will answer now) never finishes: a failing test then
+    /// hung until nextest's timeout instead of failing at once.
+    struct TestRuntime(Option<tokio::runtime::Runtime>);
+
+    impl TestRuntime {
+        fn handle(&self) -> tokio::runtime::Handle {
+            self.0
+                .as_ref()
+                .expect("present until dropped")
+                .handle()
+                .clone()
+        }
+    }
+
+    impl Drop for TestRuntime {
+        fn drop(&mut self) {
+            if let Some(runtime) = self.0.take() {
+                runtime.shutdown_timeout(Duration::from_secs(1));
+            }
+        }
+    }
+
     fn with_configured_workspace_inner(
         cx: &mut TestAppContext,
         settings_toml: Option<&str>,
@@ -6342,12 +6691,14 @@ mod tests {
         // set, unconditionally, two lines above.
         pre_construct(&duet_config::paths::duet_state_dir().unwrap());
 
-        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("failed to start a test Tokio runtime");
-        let tokio_handle = tokio_rt.handle().clone();
+        let tokio_rt = TestRuntime(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("failed to start a test Tokio runtime"),
+        ));
+        let tokio_handle = tokio_rt.handle();
 
         cx.update(|cx| {
             duet_widgets::init(cx);
@@ -6367,6 +6718,7 @@ mod tests {
             bind_recovery_dialog_keys(cx);
             bind_trash_dialog_keys(cx);
             bind_search_dialog_keys(cx);
+            bind_mask_dialog_keys(cx);
         });
 
         let mut workspace_cell: Option<Entity<Workspace>> = None;
@@ -8896,6 +9248,337 @@ mod tests {
             .expect("plan_copy + enqueue must complete quickly even with a slowed FileSystem")
     }
 
+    /// A `FileSystem` test double whose `open_read` fails with
+    /// `ErrorKind::Space` while `full` is set -- the injected ENOSPC
+    /// `duet-ops`'s own queue tests use (`SlowFs::space_failing`), for the
+    /// FR-OPS-02 out-of-space tests below. Everything else is `LocalFs`.
+    struct SpaceFullFs {
+        inner: LocalFs,
+        full: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl FileSystem for SpaceFullFs {
+        fn scheme(&self) -> &'static str {
+            self.inner.scheme()
+        }
+        fn caps(&self) -> duet_types::Caps {
+            self.inner.caps()
+        }
+        fn read_dir(
+            &self,
+            p: &VPath,
+            opts: ListOpts,
+        ) -> futures_util::stream::BoxStream<'_, duet_types::Result<Vec<duet_vfs::DirEntry>>>
+        {
+            self.inner.read_dir(p, opts)
+        }
+        async fn stat(&self, p: &VPath, follow: bool) -> duet_types::Result<duet_types::Metadata> {
+            self.inner.stat(p, follow).await
+        }
+        async fn volume_stats(&self, p: &VPath) -> duet_types::Result<duet_vfs::VolumeStats> {
+            self.inner.volume_stats(p).await
+        }
+        async fn open_read(
+            &self,
+            p: &VPath,
+        ) -> duet_types::Result<Box<dyn duet_vfs::AsyncReadSeek>> {
+            if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Box::new(
+                    duet_types::VfsError::new(duet_types::ErrorKind::Space, "injected ENOSPC")
+                        .with_path(p.clone()),
+                ));
+            }
+            self.inner.open_read(p).await
+        }
+        async fn open_write(
+            &self,
+            p: &VPath,
+            o: duet_vfs::WriteOpts,
+        ) -> duet_types::Result<Box<dyn duet_vfs::AsyncWriteCommit>> {
+            self.inner.open_write(p, o).await
+        }
+        async fn create_dir(
+            &self,
+            p: &VPath,
+            mode: Option<duet_vfs::Mode>,
+        ) -> duet_types::Result<()> {
+            self.inner.create_dir(p, mode).await
+        }
+        async fn remove(&self, p: &VPath, kind: duet_vfs::RemoveKind) -> duet_types::Result<()> {
+            self.inner.remove(p, kind).await
+        }
+        async fn rename(
+            &self,
+            from: &VPath,
+            to: &VPath,
+            flags: duet_vfs::RenameFlags,
+        ) -> duet_types::Result<()> {
+            self.inner.rename(from, to, flags).await
+        }
+        async fn link(&self, source: &VPath, dest: &VPath) -> duet_types::Result<()> {
+            self.inner.link(source, dest).await
+        }
+        async fn symlink(&self, target: &str, link_path: &VPath) -> duet_types::Result<()> {
+            self.inner.symlink(target, link_path).await
+        }
+        async fn set_meta(&self, p: &VPath, m: &duet_types::MetaPatch) -> duet_types::Result<()> {
+            self.inner.set_meta(p, m).await
+        }
+        fn watch(
+            &self,
+            p: &VPath,
+        ) -> duet_types::Result<futures_util::stream::BoxStream<'_, duet_vfs::ChangeEvent>>
+        {
+            self.inner.watch(p)
+        }
+        async fn server_side_copy(
+            &self,
+            _from: &VPath,
+            _to: &VPath,
+            _on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+        ) -> duet_types::Result<duet_vfs::CopyOutcome> {
+            // Forces the naive copy, whose first call is `open_read`.
+            Ok(duet_vfs::CopyOutcome::Unsupported)
+        }
+    }
+
+    /// FR-OPS-02 / T-5.1.10: a job that runs out of space pauses the
+    /// whole queue; the workspace names the full filesystem in its notice
+    /// and the manager's banner; a job enqueued meanwhile waits; `Shift+R`
+    /// in the manager resumes the queue, and both jobs then complete.
+    #[gpui::test]
+    fn space_pause_shows_notice_and_resume_queue_restarts_queued_jobs(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let source_a = tempfile::tempdir().unwrap();
+            let dest_a = tempfile::tempdir().unwrap();
+            let source_b = tempfile::tempdir().unwrap();
+            let dest_b = tempfile::tempdir().unwrap();
+            std::fs::write(source_a.path().join("a.bin"), vec![1u8; 4096]).unwrap();
+            std::fs::write(source_b.path().join("b.bin"), vec![2u8; 4096]).unwrap();
+
+            let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
+                (
+                    ws.queue.clone(),
+                    ws.state_dir
+                        .clone()
+                        .expect("test env always resolves a state dir"),
+                    ws.tokio_handle.clone(),
+                )
+            });
+            let full = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let fs_a: Arc<dyn FileSystem> = Arc::new(SpaceFullFs {
+                inner: LocalFs,
+                full: full.clone(),
+            });
+            let src_a = crate::file_table::local_vpath(source_a.path()).unwrap();
+            let dst_a = crate::file_table::local_vpath(dest_a.path()).unwrap();
+            let id_a = enqueue_slow_copy(
+                &tokio_handle,
+                queue.clone(),
+                fs_a,
+                src_a,
+                dst_a.clone(),
+                state_dir.clone(),
+            );
+
+            // The notice names the filesystem holding the destination.
+            let expected = crate::space_pause::filesystem_label(&dst_a);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| {
+                    ws.space_pause.is_paused() && ws.space_pause.notice_text().contains(&expected)
+                })
+            });
+            // One toast, and it stays: nothing else has finished yet.
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(vcx.update(|window, cx| window.notifications(cx).len()), 1);
+
+            // A job enqueued while the queue is paused does not start.
+            let src_b = crate::file_table::local_vpath(source_b.path()).unwrap();
+            let dst_b = crate::file_table::local_vpath(dest_b.path()).unwrap();
+            let id_b = enqueue_slow_copy(
+                &tokio_handle,
+                queue.clone(),
+                Arc::new(LocalFs),
+                src_b,
+                dst_b,
+                state_dir,
+            );
+            assert_eq!(queue.job(id_b).unwrap().state, JobState::Queued);
+
+            focus_left_panel(&workspace, vcx);
+            vcx.dispatch_action(OpenOperationManager);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let state = workspace
+                .read_with(vcx, |ws, _| ws.operation_manager.clone())
+                .expect("Ctrl+O must open the manager");
+            let banner = state.read_with(vcx, |s, cx| s.banner_for_test(cx));
+            assert!(
+                banner.as_deref().is_some_and(|b| b.contains(&expected)),
+                "the manager must say which disk is full, got {banner:?}"
+            );
+
+            // "The user freed some space."
+            full.store(false, std::sync::atomic::Ordering::SeqCst);
+            vcx.dispatch_action(OperationManagerResumeQueue);
+
+            for id in [id_a, id_b] {
+                wait_until(vcx, |_vcx| {
+                    matches!(
+                        queue.job(id).map(|j| j.state),
+                        Some(JobState::Terminal {
+                            outcome: JobOutcome::Completed,
+                            ..
+                        })
+                    )
+                });
+            }
+            assert_eq!(
+                std::fs::read(
+                    dest_a
+                        .path()
+                        .join(source_a.path().file_name().unwrap())
+                        .join("a.bin")
+                )
+                .unwrap()
+                .len(),
+                4096
+            );
+            workspace.read_with(vcx, |ws, _| assert!(!ws.space_pause.is_paused()));
+            assert_eq!(state.read_with(vcx, |s, cx| s.banner_for_test(cx)), None);
+
+            // The out-of-space toast is gone; what is left is the two
+            // jobs' own "Finished" toasts. Both `Finished` events are
+            // already queued, so running until parked delivers them; the
+            // clock advance lets the dismissed toast's 150 ms close
+            // animation end (the finished toasts' 5 s autohide does not).
+            vcx.run_until_parked();
+            vcx.executor().advance_clock(Duration::from_millis(200));
+            vcx.run_until_parked();
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(
+                vcx.update(|window, cx| window.notifications(cx).len()),
+                2,
+                "only the two jobs' Finished toasts may remain"
+            );
+        });
+    }
+
+    /// FR-OPS-02 / T-5.2.2: `Ctrl+Up` moves a waiting job one place
+    /// earlier in the real queue, the manager lists waiting jobs in the
+    /// order they will start, and a move on a job that has started is
+    /// refused with a hint. The queue is held by an out-of-space pause so
+    /// the waiting jobs stay waiting for as long as the test needs.
+    #[gpui::test]
+    fn operation_manager_reorders_waiting_jobs_and_refuses_a_started_one(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dirs: Vec<_> = (0..4)
+                .map(|i| {
+                    let source = tempfile::tempdir().unwrap();
+                    std::fs::write(source.path().join(format!("f{i}.bin")), vec![0u8; 64]).unwrap();
+                    (source, tempfile::tempdir().unwrap())
+                })
+                .collect();
+            let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
+                (
+                    ws.queue.clone(),
+                    ws.state_dir
+                        .clone()
+                        .expect("test env always resolves a state dir"),
+                    ws.tokio_handle.clone(),
+                )
+            });
+            let full = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let fs: Arc<dyn FileSystem> = Arc::new(SpaceFullFs {
+                inner: LocalFs,
+                full: full.clone(),
+            });
+            let enqueue = |ix: usize| {
+                let (source, dest) = &dirs[ix];
+                enqueue_slow_copy(
+                    &tokio_handle,
+                    queue.clone(),
+                    fs.clone(),
+                    crate::file_table::local_vpath(source.path()).unwrap(),
+                    crate::file_table::local_vpath(dest.path()).unwrap(),
+                    state_dir.clone(),
+                )
+            };
+            let started = enqueue(0);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.space_pause.is_paused())
+            });
+            let first = enqueue(1);
+            let second = enqueue(2);
+            let extra = enqueue(3);
+
+            focus_left_panel(&workspace, vcx);
+            vcx.dispatch_action(OpenOperationManager);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let state = workspace
+                .read_with(vcx, |ws, _| ws.operation_manager.clone())
+                .expect("Ctrl+O must open the manager");
+            let order = |vcx: &mut VisualTestContext| {
+                state.read_with(vcx, |s, _| {
+                    s.jobs_for_test().iter().map(|j| j.id).collect::<Vec<_>>()
+                })
+            };
+            assert_eq!(order(vcx), vec![started, first, second, extra]);
+
+            // `C` on a waiting job cancels it without it ever starting
+            // (and, with the scheduler on its own runtime, without the UI
+            // thread needing one).
+            for _ in 0..3 {
+                vcx.dispatch_action(OperationManagerCursorDown);
+            }
+            vcx.dispatch_action(OperationManagerCancelSelected);
+            assert!(matches!(
+                queue.job(extra).unwrap().state,
+                JobState::Terminal {
+                    outcome: JobOutcome::Cancelled,
+                    ..
+                }
+            ));
+            assert_eq!(order(vcx), vec![started, first, second, extra]);
+
+            // Cursor to the last waiting job, then move it earlier.
+            vcx.dispatch_action(OperationManagerCursorUp);
+            vcx.dispatch_action(OperationManagerMoveEarlier);
+            assert_eq!(order(vcx), vec![started, second, first, extra]);
+            assert_eq!(state.read_with(vcx, |s, _| s.cursor_for_test()), 1);
+            assert_eq!(state.read_with(vcx, |s, _| s.hint_for_test()), None);
+
+            // The started job is refused, with a hint, and nothing moves.
+            vcx.dispatch_action(OperationManagerCursorUp);
+            vcx.dispatch_action(OperationManagerMoveLater);
+            assert_eq!(order(vcx), vec![started, second, first, extra]);
+            assert!(state.read_with(vcx, |s, _| s.hint_for_test()).is_some());
+
+            // Release the queue. Two slots: the resumed job holds one, so
+            // the job moved to the front takes the other and the one moved
+            // back starts only after a slot frees -- the order shown is
+            // the order they start.
+            full.store(false, std::sync::atomic::Ordering::SeqCst);
+            vcx.dispatch_action(OperationManagerResumeQueue);
+            for id in [started, first, second] {
+                wait_until(vcx, |_vcx| {
+                    matches!(
+                        queue.job(id).map(|j| j.state),
+                        Some(JobState::Terminal { .. })
+                    )
+                });
+            }
+            let started_at = |id| match queue.job(id).unwrap().state {
+                JobState::Terminal { report, .. } => report.started_at.unwrap(),
+                other => panic!("job {id:?} not finished: {other:?}"),
+            };
+            assert!(
+                started_at(second) < started_at(first),
+                "the job moved earlier must start first"
+            );
+        });
+    }
+
     /// (a) The tray's own "hidden when idle, shown when active" logic,
     /// exercised against a real `Workspace`/`QueueManager`, not just
     /// `operation_manager::tray_summary`'s own pure-logic unit tests: idle
@@ -9479,6 +10162,226 @@ mod tests {
                 );
             });
         });
+    }
+
+    // ======================================================================
+    // G3 fold-in: the F5 dialog's conflict choice reaches the engine
+    // ======================================================================
+
+    /// Sets up a real conflict for F5: `a.bin` in a fresh source directory
+    /// (left panel, focused) and a different `a.bin` already in a fresh
+    /// destination directory (right panel). Returns both tempdirs (kept
+    /// alive by the caller) and the source's content.
+    fn f5_conflict_fixture(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Vec<u8>) {
+        let source_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let source_content = b"NEW CONTENT FROM SOURCE".to_vec();
+        std::fs::write(source_dir.path().join("a.bin"), &source_content).unwrap();
+        std::fs::write(dest_dir.path().join("a.bin"), b"what was already there").unwrap();
+
+        let right_table =
+            workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+        navigate_panel_to(vcx, &right_table, dest_dir.path().to_path_buf());
+        focus_left_panel_at(workspace, vcx, source_dir.path());
+        (source_dir, dest_dir, source_content)
+    }
+
+    fn f5_dialog_conflict_choice(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> crate::copy_move_dialog::ConflictChoice {
+        workspace.read_with(vcx, |ws, cx| {
+            ws.copy_move_dialog
+                .as_ref()
+                .expect("the F5 dialog must be open")
+                .read(cx)
+                .conflict_choice()
+        })
+    }
+
+    /// The G3 report's "not blocking" finding: choosing Overwrite in the
+    /// F5 dialog must overwrite, not open the per-conflict prompt anyway.
+    #[gpui::test]
+    fn f5_with_overwrite_chosen_overwrites_without_a_prompt(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_source_dir, dest_dir, source_content) = f5_conflict_fixture(&workspace, vcx);
+            let dest_file = dest_dir.path().join("a.bin");
+
+            vcx.dispatch_action(CopyDialog);
+            workspace.read_with(vcx, |ws, _| assert!(ws.copy_move_dialog.is_some()));
+            vcx.dispatch_action(crate::copy_move_dialog::SetConflictOverwrite);
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+
+            // Stops on whichever comes first, so a regression fails on the
+            // assertion below instead of timing out.
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some())
+                    || std::fs::read(&dest_file).unwrap() == source_content
+            });
+            assert!(
+                !answer_any_open_conflict_prompt(&workspace, vcx),
+                "Overwrite was chosen in the F5 dialog; no per-conflict prompt may open"
+            );
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.is_none())
+                    && ws_queue_is_idle(&workspace, vcx)
+            });
+            assert_eq!(std::fs::read(&dest_file).unwrap(), source_content);
+        });
+    }
+
+    /// With Ask (the default) the conflict reaches the live prompt, and the
+    /// destination is untouched until the user answers.
+    #[gpui::test]
+    fn f5_with_ask_still_prompts(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_source_dir, dest_dir, source_content) = f5_conflict_fixture(&workspace, vcx);
+            let dest_file = dest_dir.path().join("a.bin");
+
+            vcx.dispatch_action(CopyDialog);
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Ask,
+                "with no settings file the dialog must start on Ask"
+            );
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some())
+            });
+            assert_eq!(
+                std::fs::read(&dest_file).unwrap(),
+                b"what was already there",
+                "nothing may be overwritten before the prompt is answered"
+            );
+
+            vcx.dispatch_action(ConflictOverwriteThis);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            wait_until(vcx, |_vcx| {
+                std::fs::read(&dest_file).unwrap() == source_content
+            });
+        });
+    }
+
+    /// Ctrl+0 brings Ask back after another choice was made.
+    #[gpui::test]
+    fn f5_ask_can_be_chosen_again_after_another_choice(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_source_dir, _dest_dir, _) = f5_conflict_fixture(&workspace, vcx);
+            vcx.dispatch_action(CopyDialog);
+            vcx.dispatch_action(crate::copy_move_dialog::SetConflictOverwrite);
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Policy(ConflictPolicy::Overwrite)
+            );
+            vcx.dispatch_action(crate::copy_move_dialog::SetConflictAsk);
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Ask
+            );
+        });
+    }
+
+    /// The real chords, typed while the destination field has focus:
+    /// Ctrl+2 picks Overwrite and Ctrl+0 Ask, and neither digit lands in
+    /// the destination text.
+    #[gpui::test]
+    fn f5_conflict_chords_work_from_the_destination_field(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_source_dir, _dest_dir, _) = f5_conflict_fixture(&workspace, vcx);
+            vcx.dispatch_action(CopyDialog);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let (destination_before, destination_focused) =
+                workspace.update_in(vcx, |ws, window, cx| {
+                    let dialog = ws.copy_move_dialog.as_ref().unwrap().read(cx);
+                    (
+                        dialog.destination_value(cx),
+                        dialog.destination_is_focused(window, cx),
+                    )
+                });
+            assert!(destination_focused, "F5 must focus the destination field");
+
+            vcx.simulate_keystrokes("ctrl-2");
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Policy(ConflictPolicy::Overwrite)
+            );
+            vcx.simulate_keystrokes("ctrl-0");
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Ask
+            );
+            let destination_after = workspace.read_with(vcx, |ws, cx| {
+                ws.copy_move_dialog
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .destination_value(cx)
+            });
+            assert_eq!(destination_after, destination_before);
+        });
+    }
+
+    /// `operations.default_conflict_policy` seeds the dialog's choice, and
+    /// a seeded Skip is applied without a prompt.
+    #[gpui::test]
+    fn f5_dialog_starts_on_the_configured_default_conflict_policy(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some("[operations]\ndefault_conflict_policy = \"skip\"\n"),
+            |workspace, vcx, _data_dir| {
+                let (_source_dir, dest_dir, _) = f5_conflict_fixture(&workspace, vcx);
+                vcx.dispatch_action(CopyDialog);
+                assert_eq!(
+                    f5_dialog_conflict_choice(&workspace, vcx),
+                    crate::copy_move_dialog::ConflictChoice::Policy(ConflictPolicy::Skip)
+                );
+                vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+                // Stops on whichever comes first, so a regression fails on
+                // the assertion below instead of timing out.
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some())
+                        || ws_queue_is_idle(&workspace, vcx)
+                });
+                assert!(
+                    !answer_any_open_conflict_prompt(&workspace, vcx),
+                    "a configured Skip must apply without a prompt"
+                );
+                assert_eq!(
+                    std::fs::read(dest_dir.path().join("a.bin")).unwrap(),
+                    b"what was already there",
+                    "Skip must leave the destination untouched"
+                );
+            },
+        );
+    }
+
+    /// If a conflict prompt is open, answers it "skip all" -- so the job's
+    /// executor is not left parked in the resolver when the caller's
+    /// assertion then fails -- and returns whether one was open.
+    fn answer_any_open_conflict_prompt(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> bool {
+        let open = workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some());
+        if open {
+            vcx.dispatch_action(ConflictSkipAll);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+        }
+        open
+    }
+
+    /// True once the queue holds at least one job and every job in it has
+    /// reached a terminal state.
+    fn ws_queue_is_idle(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool {
+        let jobs = workspace.read_with(vcx, |ws, _| ws.queue.snapshot());
+        !jobs.is_empty()
+            && jobs
+                .iter()
+                .all(|job| matches!(job.state, JobState::Terminal { .. }))
     }
 
     /// Two real, concurrently-running conflicting copy jobs
@@ -13806,6 +14709,400 @@ mod tests {
                 vcx.dispatch_action(IndentInline);
             }
             vcx.update(|window, _| assert!(list.is_focused(window)));
+        });
+    }
+
+    fn footer_for(entries: &[(&str, duet_types::EntryKind, u64)], selected: &[&str]) -> String {
+        let mut model = duet_index::DirectoryModel::new();
+        for &(name, kind, size) in entries {
+            let mut meta = duet_types::Metadata::minimal(kind);
+            meta.size = size;
+            model.entries_mut().push(name, &meta);
+        }
+        model.sort_by(duet_index::SortColumn::Name, true);
+        let ids: Vec<_> = model
+            .ordered_names()
+            .filter(|(_, name)| selected.contains(name))
+            .map(|(id, _)| id)
+            .collect();
+        model.select_many(ids);
+        let delegate = crate::file_table::FileTableDelegate::new(model);
+        let (files, dirs) = delegate.entries_in_view();
+        selection_footer_text(
+            delegate.model().selection_stats(),
+            files,
+            dirs,
+            delegate.total_bytes_in_view(),
+        )
+    }
+
+    #[test]
+    fn panel_footer_text_counts_files_without_a_folder_clause_when_there_are_none() {
+        let text = footer_for(
+            &[
+                ("a", duet_types::EntryKind::File, 100),
+                ("b", duet_types::EntryKind::File, 250),
+            ],
+            &["b"],
+        );
+        assert_eq!(text, "1 of 2 files selected, 250 B of 350 B");
+    }
+
+    #[test]
+    fn panel_footer_text_counts_directories_apart_from_files() {
+        let text = footer_for(
+            &[
+                ("a", duet_types::EntryKind::File, 100),
+                ("b", duet_types::EntryKind::File, 250),
+                ("d1", duet_types::EntryKind::Directory, 4096),
+                ("d2", duet_types::EntryKind::Directory, 4096),
+            ],
+            &["a", "d1"],
+        );
+        assert_eq!(
+            text,
+            "1 of 2 files and 1 of 2 directories selected, 100 B of 350 B"
+        );
+    }
+
+    #[test]
+    fn panel_footer_text_leaves_a_selected_directorys_inode_size_out() {
+        // Before the fix a selected directory added its 4 KB inode size
+        // to x while y left directories out, so x could exceed y.
+        let text = footer_for(
+            &[
+                ("f", duet_types::EntryKind::File, 10),
+                ("d", duet_types::EntryKind::Directory, 4096),
+            ],
+            &["f", "d"],
+        );
+        assert_eq!(
+            text,
+            "1 of 1 file and 1 of 1 directory selected, 10 B of 10 B"
+        );
+    }
+
+    #[test]
+    fn panel_footer_text_with_nothing_selected() {
+        let text = footer_for(&[("d", duet_types::EntryKind::Directory, 4096)], &[]);
+        assert_eq!(
+            text,
+            "0 of 0 files and 0 of 1 directory selected, 0 B of 0 B"
+        );
+    }
+
+    // -- Num + / Num - mask dialog (FR-SEL-03) ---------------------------------
+
+    fn open_mask_dialog_state(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> Entity<MaskDialogState> {
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| ws.mask_dialog.is_some())
+        });
+        workspace
+            .read_with(vcx, |ws, _| ws.mask_dialog.clone())
+            .expect("the mask dialog must be open by now")
+    }
+
+    fn left_selected_names(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        workspace.read_with(vcx, |ws, cx| {
+            let table = ws.left_panel.read(cx).active_table().read(cx);
+            let model = table.state().read(cx).delegate().model();
+            let mut names: Vec<String> = model
+                .ordered_names()
+                .filter(|(id, _)| model.is_selected(*id))
+                .map(|(_, name)| name.to_string())
+                .collect();
+            names.sort();
+            names
+        })
+    }
+
+    fn mask_fixture(dir: &Path) {
+        for name in ["a.jpg", "b.JPG", "c.png", "a.png"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.join("d.jpg")).unwrap();
+    }
+
+    /// Num +, a typed mask, Enter: the matching files are selected (not
+    /// the directory, which the box leaves out by default), the dialog
+    /// closes, focus goes back to the panel and the mask is written to
+    /// `mask_history.toml` off the UI thread.
+    #[gpui::test]
+    fn num_plus_selects_by_mask_and_records_the_mask(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_keystrokes("add");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.read_with(vcx, |state, cx| {
+                assert_eq!(state.mode(), MaskMode::Select);
+                assert_eq!(state.value(cx), "*.*", "a fresh history opens on *.*");
+                assert!(!state.include_dirs());
+            });
+            state.update_in(vcx, |state, window, cx| {
+                state.set_value("*.jpg", window, cx)
+            });
+            press_enter(vcx);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.mask_dialog.is_none())
+            });
+
+            assert_eq!(left_selected_names(&workspace, vcx), ["a.jpg", "b.JPG"]);
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            vcx.update(|window, _cx| assert!(left_handle.is_focused(window)));
+
+            let path = workspace
+                .read_with(vcx, |ws, _| ws.mask_history.path().map(Path::to_path_buf))
+                .expect("the test redirects $XDG_STATE_HOME");
+            wait_until(vcx, |_| {
+                duet_config::mask_history::load(&path)
+                    .is_ok_and(|h| h.masks() == ["*.jpg".to_string()])
+            });
+        });
+    }
+
+    /// Num - opens on the last mask used, and unselects only what matches.
+    #[gpui::test]
+    fn num_minus_unselects_by_mask_and_opens_on_the_last_mask(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(crate::file_table::SelectAll);
+            workspace.update(vcx, |ws, cx| ws.record_mask("a.*", cx));
+
+            vcx.simulate_keystrokes("subtract");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.read_with(vcx, |state, cx| {
+                assert_eq!(state.mode(), MaskMode::Unselect);
+                assert_eq!(state.value(cx), "a.*");
+            });
+            press_enter(vcx);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.mask_dialog.is_none())
+            });
+            assert_eq!(
+                left_selected_names(&workspace, vcx),
+                ["b.JPG", "c.png", "d.jpg"]
+            );
+        });
+    }
+
+    /// Alt+D includes directories; Escape changes nothing.
+    #[gpui::test]
+    fn mask_dialog_directory_switch_and_escape(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.dispatch_action(crate::file_table::SelectGroup);
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.update_in(vcx, |state, window, cx| {
+                state.set_value("*.jpg", window, cx)
+            });
+            press_escape(vcx);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.read_with(vcx, |ws, _| assert!(ws.mask_dialog.is_none()));
+            assert!(left_selected_names(&workspace, vcx).is_empty());
+
+            vcx.dispatch_action(crate::file_table::SelectGroup);
+            let state = open_mask_dialog_state(&workspace, vcx);
+            vcx.dispatch_action(crate::mask_dialog::MaskToggleDirectories);
+            state.read_with(vcx, |state, _| assert!(state.include_dirs()));
+            state.update_in(vcx, |state, window, cx| {
+                state.set_value("*.jpg", window, cx)
+            });
+            press_enter(vcx);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.mask_dialog.is_none())
+            });
+            assert_eq!(
+                left_selected_names(&workspace, vcx),
+                ["a.jpg", "b.JPG", "d.jpg"]
+            );
+        });
+    }
+
+    /// A mask history written by an earlier session is read at startup.
+    #[gpui::test]
+    fn the_mask_history_is_loaded_at_startup(cx: &mut TestAppContext) {
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            |state_dir| {
+                let history = duet_config::MaskHistory::from_newest_first(["*.rs", "*.md"]);
+                duet_config::mask_history::save(&state_dir.join("mask_history.toml"), &history)
+                    .unwrap();
+            },
+            |workspace, vcx, _| {
+                let dir = tempfile::tempdir().unwrap();
+                mask_fixture(dir.path());
+                focus_left_panel_at(&workspace, vcx, dir.path());
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| !ws.mask_history.is_empty())
+                });
+                vcx.dispatch_action(crate::file_table::SelectGroup);
+                let state = open_mask_dialog_state(&workspace, vcx);
+                state.read_with(vcx, |state, cx| assert_eq!(state.value(cx), "*.rs"));
+            },
+        );
+    }
+
+    fn left_quick_search_text(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> String {
+        workspace.read_with(vcx, |ws, cx| {
+            let table = ws.left_panel.read(cx).active_table().read(cx);
+            table.quick_search_indicator_text(cx).unwrap_or_default()
+        })
+    }
+
+    /// Shift+Num + opens Select group with directories included (TC 11
+    /// flips the dialog's files/directories choice).
+    #[gpui::test]
+    fn shift_num_plus_opens_select_group_with_directories_included(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_keystrokes("shift-add");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.read_with(vcx, |state, _| {
+                assert_eq!(state.mode(), MaskMode::Select);
+                assert!(state.include_dirs());
+            });
+        });
+    }
+
+    /// Alt+Num + / Alt+Num − select and unselect the cursor entry's
+    /// extension (TC 11); Alt+Shift+Num + selects the same name.
+    #[gpui::test]
+    fn alt_num_keys_select_by_extension_and_alt_shift_by_name(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            workspace.update(vcx, |ws, cx| {
+                let table = ws.left_panel.read(cx).active_table().clone();
+                table.update(cx, |table, cx| {
+                    table.state().update(cx, |state, _| {
+                        state.delegate_mut().select_row_by_name_row("a.jpg");
+                    });
+                });
+            });
+
+            vcx.simulate_keystrokes("alt-add");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(left_selected_names(&workspace, vcx), ["a.jpg", "b.JPG"]);
+            workspace.read_with(vcx, |ws, _| assert!(ws.mask_dialog.is_none()));
+
+            vcx.simulate_keystrokes("alt-subtract");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(left_selected_names(&workspace, vcx).is_empty());
+
+            vcx.simulate_keystrokes("alt-shift-add");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(left_selected_names(&workspace, vcx), ["a.jpg", "a.png"]);
+        });
+    }
+
+    /// The top-row `+` opens the dialog when no quick search is running.
+    #[gpui::test]
+    fn top_row_plus_opens_the_dialog_without_a_quick_search(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_keystrokes("+");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.read_with(vcx, |state, _| assert_eq!(state.mode(), MaskMode::Select));
+        });
+    }
+
+    /// While a quick search runs, the top-row `+` and `-` type into the
+    /// query (names contain dashes) instead of opening the dialog.
+    #[gpui::test]
+    fn top_row_plus_and_minus_type_into_an_active_quick_search(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a-b+c.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_input("a");
+            vcx.simulate_keystrokes("- +");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            workspace.read_with(vcx, |ws, _| assert!(ws.mask_dialog.is_none()));
+            let text = left_quick_search_text(&workspace, vcx);
+            assert!(text.contains("a-+"), "{text}");
+        });
+    }
+
+    /// The keypad keys always open the dialog, even during a quick filter:
+    /// a filter typed as `2024` followed by Num + must not become `2024+`.
+    #[gpui::test]
+    fn keypad_plus_during_a_quick_filter_opens_the_dialog(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("2024-a.txt"), b"x").unwrap();
+            std::fs::write(dir.path().join("2023-b.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_keystrokes("ctrl-p");
+            vcx.simulate_input("2024");
+            vcx.simulate_keystrokes("add");
+            let _state = open_mask_dialog_state(&workspace, vcx);
+            let text = left_quick_search_text(&workspace, vcx);
+            assert!(text.contains("filter: 2024 "), "{text}");
+            assert!(!text.contains("2024+"), "{text}");
+        });
+    }
+
+    /// The tree view has no listing to select in: Num + does nothing.
+    #[gpui::test]
+    fn keypad_plus_in_the_tree_view_does_nothing(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(crate::file_table::ToggleTree);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            vcx.simulate_keystrokes("add");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.read_with(vcx, |ws, _| assert!(ws.mask_dialog.is_none()));
+        });
+    }
+
+    /// Opened on the newest history entry, the first Up goes to the one
+    /// before it rather than showing the same mask again.
+    #[gpui::test]
+    fn the_first_up_recalls_the_second_newest_mask(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            workspace.update(vcx, |ws, cx| {
+                ws.record_mask("*.png", cx);
+                ws.record_mask("*.jpg", cx);
+            });
+
+            vcx.simulate_keystrokes("add");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            vcx.dispatch_action(crate::mask_dialog::MaskHistoryOlder);
+            state.read_with(vcx, |state, cx| assert_eq!(state.value(cx), "*.png"));
         });
     }
 }

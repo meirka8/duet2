@@ -73,12 +73,15 @@
 //! - [`conflict`] — T-5.1.9: the FR-OPS-04 policy set, the per-conflict
 //!   prompt data the UI needs, and [`conflict::ConflictResolver`], the seam
 //!   a live UI (or a test) plugs into. All seven TC policies are real,
-//!   resolved by the executor in design.md §9.3's own tiering, highest
-//!   precedence first: a `Step`'s own pre-resolved `conflict` field (set
-//!   once, at plan time) → an already-established per-job "apply to all"
-//!   answer → a live `ConflictResolver`, if `execute()` was given one →
-//!   `PlanOptions::default_conflict` (the job-level default, and the only
-//!   tier available with no live resolver at all).
+//!   resolved by the executor in this order, highest precedence first: a
+//!   `Step`'s own pre-resolved `conflict` field (set once, at plan time)
+//!   → an already-established per-job "apply to all" answer → a live
+//!   `ConflictResolver`, if `execute()` was given one →
+//!   `PlanOptions::default_conflict`. So the job-level default applies
+//!   only to a job enqueued *without* a resolver: a caller that wants its
+//!   default honoured passes `None` (the F5/F6 dialog does, for any
+//!   choice but Ask). design.md §9.3's sentence lists the tiers the other
+//!   way round; its note there records this.
 //! - [`rerun`] — T-5.2.4: [`rerun::plan_from_report`], the pure
 //!   `Plan` + `JobReport` -> smaller `Plan` rebuild behind the error/skip
 //!   report's own "re-run failed" action (`docs/commands.md`'s
@@ -149,7 +152,7 @@ pub use journal::{Journal, JournalReader, JournalRecord, RecoveryReport, StepOut
 pub use mover::plan_move;
 pub use plan::{Plan, PlanOptions, PlanTotals};
 pub use planner::{CancelToken, PlannerError, plan_copy};
-pub use queue::{QueueError, QueueManager};
+pub use queue::{QueueError, QueueManager, QueueMove};
 pub use recovery::{
     ResumePlan, discard_orphaned_partials, orphaned_partial_path, plan_from_recovery,
     prepare_resume,

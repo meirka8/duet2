@@ -15,7 +15,10 @@
 pub enum CopyOutcome {
     /// The backend performed the copy itself.
     Copied {
-        /// Bytes copied, for progress accounting.
+        /// Bytes of data actually moved, for progress accounting -- not
+        /// the file's length. For a sparse source copied by a rung that
+        /// skips holes it is less than the length; a reflink reports the
+        /// full length. Callers needing the length take it from `stat`.
         bytes: u64,
         /// `true` if this was a copy-on-write reflink (`FICLONE`) rather
         /// than a real data copy — lets the engine attribute it correctly

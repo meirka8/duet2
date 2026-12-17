@@ -23,7 +23,7 @@ Preconditions are boolean predicates over UI-state context terms, evaluated by t
 
 ## Summary
 
-Total entries: **307**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.push_to_other`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
+Total entries: **308**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.push_to_other`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
 
 ---
 
@@ -64,13 +64,14 @@ Total entries: **307**, across 23 categories. Every id named in `design.md` §9.
 |---|---|---|---|---|
 | sel.toggle_and_advance | Toggle selection of cursor entry, advance | Selection | `panel` | Ins; FR-SEL-02 |
 | sel.toggle_and_size | Toggle selection, compute directory size | Selection | `panel` | Space; FR-SEL-02 |
-| sel.by_mask | Select by wildcard mask | Selection | `panel` | Numpad +; FR-SEL-03 |
+| sel.by_mask | Select by wildcard mask | Selection | `panel` | Numpad +; Shift+Numpad + opens it with the files/directories choice flipped; FR-SEL-03 |
 | unsel.by_mask | Unselect by wildcard mask | Selection | `panel` | Numpad −; FR-SEL-03 |
 | sel.invert | Invert selection | Selection | `panel` | Numpad *; FR-SEL-03 |
 | sel.all | Select all entries | Selection | `panel` | FR-SEL-03 |
 | unsel.all | Unselect all entries | Selection | `panel` | FR-SEL-03 |
-| sel.same_extension | Select all entries with cursor's extension | Selection | `panel && entry.has_extension` | FR-SEL-03 |
-| sel.same_name | Select all entries sharing cursor's base name | Selection | `panel` | FR-SEL-03 ("select all with same name") |
+| sel.same_extension | Select all entries with cursor's extension | Selection | `panel && entry.has_extension` | Alt+Numpad +; FR-SEL-03 |
+| unsel.same_extension | Unselect all entries with cursor's extension | Selection | `panel && entry.has_extension` | Alt+Numpad −; FR-SEL-03 |
+| sel.same_name | Select all entries sharing cursor's base name | Selection | `panel` | Alt+Shift+Numpad + (Duet's own key: TC 11 has no default one; also in the row context menu and the palette); FR-SEL-03 ("select all with same name") |
 | sel.extend_up | Extend selection range upward | Selection | `panel` | Shift+Up |
 | sel.extend_down | Extend selection range downward | Selection | `panel` | Shift+Down |
 | sel.extend_to_top | Extend selection to first entry | Selection | `panel` | Shift+Home |
@@ -79,7 +80,7 @@ Total entries: **307**, across 23 categories. Every id named in `design.md` §9.
 | sel.extend_page_down | Extend selection one page down | Selection | `panel` | Shift+PgDn |
 | sel.toggle_single | Toggle selection of a single entry without moving cursor | Selection | `panel` | Ctrl+click |
 | sel.range_to_cursor | Select a contiguous range from anchor to cursor | Selection | `panel` | Shift+click |
-| sel.mask_history_show | Show select/unselect mask history | Selection | `dialog` | FR-SEL-03 ("mask history") |
+| sel.mask_history_show | Show select/unselect mask history | Selection | `dialog` | Up/Down in the Select group dialog; FR-SEL-03 ("mask history") |
 
 ## Tabs
 
@@ -183,7 +184,7 @@ Total entries: **307**, across 23 categories. Every id named in `design.md` §9.
 | ops.queue.resume_job | Resume a paused job | Operations queue | `ops_manager && job.paused` | FR-OPS-02 |
 | ops.queue.cancel_job | Cancel a job | Operations queue | `ops_manager && job.active` | FR-OPS-02 |
 | ops.queue.pause_all | Pause all queued/running jobs | Operations queue | `ops_manager` | FR-OPS-10, ENOSPC handling |
-| ops.queue.resume_all | Resume all paused jobs | Operations queue | `ops_manager` | |
+| ops.queue.resume_all | Resume the queue after it paused for lack of space | Operations queue | `ops_manager` | FR-OPS-02, ENOSPC handling |
 | ops.queue.reorder_up | Move a queued job up in priority | Operations queue | `ops_manager && job.queued` | FR-OPS-02 |
 | ops.queue.reorder_down | Move a queued job down in priority | Operations queue | `ops_manager && job.queued` | FR-OPS-02 |
 | ops.queue.retry_failed | Re-run the failed/skipped items of a job | Operations queue | `ops_manager && job.has_errors` | |

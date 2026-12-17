@@ -91,19 +91,24 @@
 //!
 //! Live per-conflict prompting is *not* this dialog's own job (T-5.2.3
 //! built it as `crate::conflict_dialog::ConflictDialogState`, a separate
-//! overlay `Workspace` opens on demand) -- but as of T-5.2.3, `resolver`
-//! is no longer always `None`: `Workspace::open_copy_move_dialog` passes
-//! `Some(Arc::clone(&self.conflict_resolver))`, the one, live,
-//! UI-backed `ConflictResolver` shared by every copy/move job this
-//! workspace enqueues. This dialog's own `conflict_policy` field is still
-//! only ever set via its own three keyboard shortcuts
-//! (`Skip`/`Overwrite`/`AutoRename`, `Ctrl+1/2/3`) -- it becomes
-//! `PlanOptions::default_conflict`, the *lowest*-precedence tier
-//! (`duet_ops::executor::resolve_conflict`'s own tiering) -- but every
-//! conflict that default doesn't already resolve now reaches a real,
-//! live prompt instead of silently falling back to it. All seven
-//! `ConflictPolicy` variants are reachable this way, just not as this
-//! dialog's own blanket default.
+//! overlay `Workspace` opens on demand). This dialog only chooses *whether*
+//! that prompt is used, through its [`ConflictChoice`]:
+//!
+//! - [`ConflictChoice::Ask`] hands `QueueManager::enqueue` the workspace's
+//!   one live, UI-backed `ConflictResolver`, so every conflict reaches the
+//!   prompt (where all seven `ConflictPolicy` answers, and "apply to all",
+//!   are offered).
+//! - [`ConflictChoice::Policy`] hands it `None` and makes the policy the
+//!   plan's `PlanOptions::default_conflict`, so every conflict is resolved
+//!   by that policy with no prompt. Passing the resolver here too would be
+//!   wrong: `duet_ops::executor::resolve_conflict` consults a resolver
+//!   *before* the job-level default, so the default would never apply
+//!   (the G3 gate report's finding, fixed here).
+//!
+//! The choice starts from `operations.default_conflict_policy`
+//! ([`ConflictChoice::from_setting`]), which defaults to `"ask"`: an
+//! overwrite is never reached unless the user chose it, here or in
+//! `settings.toml`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -128,21 +133,24 @@ use crate::workspace::Workspace;
 
 // This dialog's own options -- see the module doc comment's "Catching
 // Enter/Escape/Tab" section for why Enter/Escape/Tab themselves need no
-// binding here. `Ctrl+1/2/3` for the conflict-policy choice (numbered,
-// matching the three-option list `docs/commands.md`'s catalogue has no
+// binding here. `Ctrl+0/1/2/3` for the conflict choice (numbered,
+// matching the option list `docs/commands.md`'s catalogue has no
 // entry for -- this whole dialog's options are this codebase's own
 // reasonable defaults, not a verified TC binding survey; TC's own
 // per-conflict dialog bindings, `Alt+Y`/`Alt+A`/`Esc`/`Alt+S` in
 // `docs/keymap-tc.csv`, apply to a *different*, later dialog -- T-5.2.3's
 // live per-conflict prompt -- not this one's blanket default). `Ctrl+K`
 // or "checKsum" for verify, `Ctrl+J` for "Job queue" (run now vs.
-// queued). None of these five collide with any existing binding in this
-// codebase (checked against every other `KeyBinding::new` call site) and
+// queued). `Ctrl+0` is Ask, the per-conflict prompt. None of these six
+// collide with any existing binding in this codebase (checked against
+// every other `KeyBinding::new` call site; all are scoped to this dialog's
+// own key context) and
 // none are digits/letters a destination path would ordinarily need to
 // type without a modifier held.
 actions!(
     duet_copy_move_dialog,
     [
+        SetConflictAsk,
         SetConflictSkip,
         SetConflictOverwrite,
         SetConflictAutoRename,
@@ -156,6 +164,7 @@ actions!(
 /// from `workspace::run`, alongside every other `bind_*_keys` function.
 pub(crate) fn bind_copy_move_dialog_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("ctrl-0", SetConflictAsk, Some("CopyMoveDialog")),
         KeyBinding::new("ctrl-1", SetConflictSkip, Some("CopyMoveDialog")),
         KeyBinding::new("ctrl-2", SetConflictOverwrite, Some("CopyMoveDialog")),
         KeyBinding::new("ctrl-3", SetConflictAutoRename, Some("CopyMoveDialog")),
@@ -176,6 +185,84 @@ pub(crate) fn bind_copy_move_dialog_keys(cx: &mut App) {
 /// jobs with the identical, identically-justified value.
 pub(crate) const JOB_CONCURRENCY: usize = 4;
 
+/// What the F5/F6 dialog does when a destination name already exists --
+/// see the module doc comment's "What this dialog deliberately does not
+/// do" section for how each choice reaches `duet-ops`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictChoice {
+    /// Open the per-conflict prompt for each conflict.
+    Ask,
+    /// Resolve every conflict with this policy, without a prompt.
+    Policy(ConflictPolicy),
+}
+
+impl ConflictChoice {
+    /// Maps `operations.default_conflict_policy` (`docs/config-schema.md`)
+    /// to the dialog's starting choice. `"rename"` maps to [`Self::Ask`]:
+    /// `RenameTarget` needs a name typed by the user, and the prompt is
+    /// where that happens (as a job-level default with no prompt it fails
+    /// every conflicting step). An unrecognised value also maps to
+    /// [`Self::Ask`], the choice that never changes a file unasked.
+    pub(crate) fn from_setting(value: &str) -> Self {
+        match value {
+            "skip" => Self::Policy(ConflictPolicy::Skip),
+            "overwrite" => Self::Policy(ConflictPolicy::Overwrite),
+            "overwrite_if_older" => Self::Policy(ConflictPolicy::OverwriteIfOlder),
+            "overwrite_if_different_size" => Self::Policy(ConflictPolicy::OverwriteIfDifferentSize),
+            "auto_rename" => Self::Policy(ConflictPolicy::AutoRename),
+            "abort" => Self::Policy(ConflictPolicy::Abort),
+            _ => Self::Ask,
+        }
+    }
+
+    /// The dialog's label for this choice.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Policy(ConflictPolicy::Skip) => "Skip",
+            Self::Policy(ConflictPolicy::Overwrite) => "Overwrite",
+            Self::Policy(ConflictPolicy::OverwriteIfOlder) => "Overwrite if older",
+            Self::Policy(ConflictPolicy::OverwriteIfDifferentSize) => "Overwrite if size differs",
+            Self::Policy(ConflictPolicy::RenameTarget) => "Rename",
+            Self::Policy(ConflictPolicy::AutoRename) => "Auto-rename",
+            Self::Policy(ConflictPolicy::Abort) => "Stop the job",
+        }
+    }
+
+    /// Whether this choice replaces existing files without asking -- the
+    /// dialog shows it in the theme's warning colour (the label itself
+    /// still says so; colour is not the only signal).
+    fn overwrites_unasked(self) -> bool {
+        matches!(
+            self,
+            Self::Policy(
+                ConflictPolicy::Overwrite
+                    | ConflictPolicy::OverwriteIfOlder
+                    | ConflictPolicy::OverwriteIfDifferentSize
+            )
+        )
+    }
+
+    /// The plan's job-level default and the resolver to hand
+    /// `QueueManager::enqueue` for this choice: the live prompt only for
+    /// [`Self::Ask`] (the default policy is then never consulted, since a
+    /// resolver always answers first), otherwise no resolver and the
+    /// chosen policy as the default. `Policy(RenameTarget)` is treated as
+    /// Ask: without a prompt there is no new name, and the executor would
+    /// fail every conflicting step.
+    fn engine_inputs(
+        self,
+        live_resolver: &Arc<dyn ConflictResolver>,
+    ) -> (ConflictPolicy, Option<Arc<dyn ConflictResolver>>) {
+        match self {
+            Self::Ask | Self::Policy(ConflictPolicy::RenameTarget) => {
+                (ConflictPolicy::Skip, Some(Arc::clone(live_resolver)))
+            }
+            Self::Policy(policy) => (policy, None),
+        }
+    }
+}
+
 /// F5/F6's dialog (T-5.2.1): destination field, a narrow set of
 /// TC-standard options, and the confirm/cancel actions that hand off to
 /// `duet-ops`. See the module doc comment for the full architecture.
@@ -186,7 +273,7 @@ pub(crate) struct CopyMoveDialogState {
     /// cursor-fallback logic that produced these.
     sources: Vec<VPath>,
     destination: Entity<InputState>,
-    conflict_policy: ConflictPolicy,
+    conflict_choice: ConflictChoice,
     verify: bool,
     /// `false` = run now (`enqueue`'s `priority: 0`), `true` = queued
     /// (`priority: 10`) -- `QueueManager`'s own doc comment: "lower runs
@@ -212,10 +299,9 @@ pub(crate) struct CopyMoveDialogState {
     /// T-5.2.3: the live, interactive `ConflictResolver` `Workspace`
     /// itself owns one instance of (see that struct's own
     /// `conflict_resolver` field) -- handed to `QueueManager::enqueue` by
-    /// `Self::confirm` so any conflict `conflict_policy` doesn't already
-    /// resolve reaches a real per-conflict prompt instead of silently
-    /// falling back to that default. See the module doc comment's "What
-    /// this dialog deliberately does not do" section.
+    /// `Self::confirm` only when `conflict_choice` is
+    /// [`ConflictChoice::Ask`]. See the module doc comment's "What this
+    /// dialog deliberately does not do" section.
     conflict_resolver: Arc<dyn ConflictResolver>,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
     /// as this view exists -- dropped (and the subscription cancelled)
@@ -234,6 +320,7 @@ impl CopyMoveDialogState {
         queue: Arc<QueueManager>,
         state_dir: Option<PathBuf>,
         conflict_resolver: Arc<dyn ConflictResolver>,
+        initial_conflict_choice: ConflictChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -250,7 +337,7 @@ impl CopyMoveDialogState {
             kind,
             sources,
             destination,
-            conflict_policy: ConflictPolicy::Skip,
+            conflict_choice: initial_conflict_choice,
             verify: false,
             queued: false,
             planning_in_progress: false,
@@ -279,6 +366,16 @@ impl CopyMoveDialogState {
     }
 
     #[cfg(test)]
+    pub(crate) fn conflict_choice(&self) -> ConflictChoice {
+        self.conflict_choice
+    }
+
+    #[cfg(test)]
+    pub(crate) fn destination_is_focused(&self, window: &Window, cx: &App) -> bool {
+        gpui::Focusable::focus_handle(self.destination.read(cx), cx).is_focused(window)
+    }
+
+    #[cfg(test)]
     pub(crate) fn destination_value(&self, cx: &App) -> String {
         self.destination.read(cx).value().to_string()
     }
@@ -303,8 +400,8 @@ impl CopyMoveDialogState {
         }
     }
 
-    fn set_conflict_policy(&mut self, policy: ConflictPolicy, cx: &mut Context<Self>) {
-        self.conflict_policy = policy;
+    fn set_conflict_choice(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
+        self.conflict_choice = choice;
         cx.notify();
     }
 
@@ -403,8 +500,10 @@ impl CopyMoveDialogState {
 
         let kind = self.kind;
         let sources = self.sources.clone();
+        let (default_conflict, conflict_resolver) =
+            self.conflict_choice.engine_inputs(&self.conflict_resolver);
         let options = PlanOptions {
-            default_conflict: self.conflict_policy,
+            default_conflict,
             verify: self.verify,
         };
         let priority = if self.queued { 10 } else { 0 };
@@ -412,7 +511,6 @@ impl CopyMoveDialogState {
         let queue = self.queue.clone();
         let workspace = self.workspace.clone();
         let this_entity = cx.entity();
-        let conflict_resolver = self.conflict_resolver.clone();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
@@ -436,7 +534,7 @@ impl CopyMoveDialogState {
                     fs,
                     state_dir,
                     JOB_CONCURRENCY,
-                    Some(conflict_resolver),
+                    conflict_resolver,
                 )),
                 Err(err) => Err(describe_planner_error(&err)),
             };
@@ -492,11 +590,11 @@ impl Render for CopyMoveDialogState {
             self.sources.len(),
             if self.sources.len() == 1 { "" } else { "s" }
         );
-        let conflict_label = match self.conflict_policy {
-            ConflictPolicy::Skip => "Skip",
-            ConflictPolicy::Overwrite => "Overwrite",
-            ConflictPolicy::AutoRename => "Auto-rename",
-            _ => "Skip",
+        let conflict_label = self.conflict_choice.label();
+        let conflict_color = if self.conflict_choice.overwrites_unasked() {
+            tokens.color.warning_fg
+        } else {
+            tokens.color.statusbar_fg
         };
         let mode_label = if self.queued { "Queued" } else { "Run now" };
         let verify_label = if self.verify { "on" } else { "off" };
@@ -513,10 +611,23 @@ impl Render for CopyMoveDialogState {
             .child(
                 div()
                     .text_size(px(11.))
+                    .text_color(conflict_color)
+                    .child(format!(
+                        "If a name exists: {conflict_label} (Ctrl+0\u{2013}3)"
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(tokens.color.statusbar_fg)
+                    .child("Ctrl+0 Ask, Ctrl+1 Skip, Ctrl+2 Overwrite, Ctrl+3 Auto-rename"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child(format!(
-                        "Conflict: {conflict_label} (Ctrl+1/2/3)    Verify: {verify_label} \
-                         (Ctrl+K)    Mode: {mode_label} (Ctrl+J)"
+                        "Verify: {verify_label} (Ctrl+K)    Mode: {mode_label} (Ctrl+J)"
                     )),
             )
             .child(
@@ -529,14 +640,17 @@ impl Render for CopyMoveDialogState {
             .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 this.try_complete_destination(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SetConflictAsk, _window, cx| {
+                this.set_conflict_choice(ConflictChoice::Ask, cx);
+            }))
             .on_action(cx.listener(|this, _: &SetConflictSkip, _window, cx| {
-                this.set_conflict_policy(ConflictPolicy::Skip, cx);
+                this.set_conflict_choice(ConflictChoice::Policy(ConflictPolicy::Skip), cx);
             }))
             .on_action(cx.listener(|this, _: &SetConflictOverwrite, _window, cx| {
-                this.set_conflict_policy(ConflictPolicy::Overwrite, cx);
+                this.set_conflict_choice(ConflictChoice::Policy(ConflictPolicy::Overwrite), cx);
             }))
             .on_action(cx.listener(|this, _: &SetConflictAutoRename, _window, cx| {
-                this.set_conflict_policy(ConflictPolicy::AutoRename, cx);
+                this.set_conflict_choice(ConflictChoice::Policy(ConflictPolicy::AutoRename), cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleVerify, _window, cx| this.toggle_verify(cx)))
             .on_action(cx.listener(|this, _: &ToggleQueued, _window, cx| this.toggle_queued(cx)))
@@ -630,6 +744,9 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
         PlannerError::Vfs(e) => e.to_string(),
         PlannerError::NoFileName(path) => format!("{path} has no file name"),
         PlannerError::Trash { target, message } => format!("{target}: {message}"),
+        PlannerError::SameFile { source, dest } => format!(
+            "{source} and {dest} are the same file; nothing can be copied or moved onto itself"
+        ),
     }
 }
 
@@ -754,6 +871,121 @@ mod tests {
             complete_against_model(&model, Path::new("/home/user"), "zzz"),
             None
         );
+    }
+
+    // -- ConflictChoice ---------------------------------------------------
+
+    struct NeverAsked;
+    impl ConflictResolver for NeverAsked {
+        fn resolve(&self, _prompt: &duet_ops::ConflictPrompt) -> duet_ops::ConflictResolution {
+            unreachable!("only handed over, never called, in these tests")
+        }
+    }
+
+    #[test]
+    fn conflict_choice_from_setting_maps_every_documented_value() {
+        let cases = [
+            ("ask", ConflictChoice::Ask),
+            ("skip", ConflictChoice::Policy(ConflictPolicy::Skip)),
+            (
+                "overwrite",
+                ConflictChoice::Policy(ConflictPolicy::Overwrite),
+            ),
+            (
+                "overwrite_if_older",
+                ConflictChoice::Policy(ConflictPolicy::OverwriteIfOlder),
+            ),
+            (
+                "overwrite_if_different_size",
+                ConflictChoice::Policy(ConflictPolicy::OverwriteIfDifferentSize),
+            ),
+            // `rename` needs a typed name, which only the prompt asks for.
+            ("rename", ConflictChoice::Ask),
+            (
+                "auto_rename",
+                ConflictChoice::Policy(ConflictPolicy::AutoRename),
+            ),
+            ("abort", ConflictChoice::Policy(ConflictPolicy::Abort)),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(ConflictChoice::from_setting(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn conflict_choice_from_setting_falls_back_to_ask_for_an_unknown_value() {
+        assert_eq!(ConflictChoice::from_setting(""), ConflictChoice::Ask);
+        assert_eq!(
+            ConflictChoice::from_setting("Overwrite"),
+            ConflictChoice::Ask
+        );
+        assert_eq!(ConflictChoice::from_setting("yes"), ConflictChoice::Ask);
+    }
+
+    #[test]
+    fn ask_hands_the_engine_the_live_prompt() {
+        let live: Arc<dyn ConflictResolver> = Arc::new(NeverAsked);
+        let (_default, resolver) = ConflictChoice::Ask.engine_inputs(&live);
+        assert!(
+            resolver.is_some_and(|r| Arc::ptr_eq(&r, &live)),
+            "Ask must pass the live resolver"
+        );
+    }
+
+    #[test]
+    fn a_chosen_policy_is_the_default_and_no_prompt_is_passed() {
+        let live: Arc<dyn ConflictResolver> = Arc::new(NeverAsked);
+        for policy in [
+            ConflictPolicy::Skip,
+            ConflictPolicy::Overwrite,
+            ConflictPolicy::OverwriteIfOlder,
+            ConflictPolicy::OverwriteIfDifferentSize,
+            ConflictPolicy::AutoRename,
+            ConflictPolicy::Abort,
+        ] {
+            let (default, resolver) = ConflictChoice::Policy(policy).engine_inputs(&live);
+            assert_eq!(default, policy);
+            assert!(
+                resolver.is_none(),
+                "{policy:?}: a resolver would be asked before the default ever applies"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rename_target_choice_still_gets_the_prompt() {
+        let live: Arc<dyn ConflictResolver> = Arc::new(NeverAsked);
+        let (_default, resolver) =
+            ConflictChoice::Policy(ConflictPolicy::RenameTarget).engine_inputs(&live);
+        assert!(
+            resolver.is_some(),
+            "RenameTarget needs a typed name; it must never reach the engine as a bare default"
+        );
+    }
+
+    #[test]
+    fn only_the_overwriting_choices_are_flagged() {
+        assert!(!ConflictChoice::Ask.overwrites_unasked());
+        for policy in [
+            ConflictPolicy::Overwrite,
+            ConflictPolicy::OverwriteIfOlder,
+            ConflictPolicy::OverwriteIfDifferentSize,
+        ] {
+            assert!(
+                ConflictChoice::Policy(policy).overwrites_unasked(),
+                "{policy:?}"
+            );
+        }
+        for policy in [
+            ConflictPolicy::Skip,
+            ConflictPolicy::AutoRename,
+            ConflictPolicy::Abort,
+        ] {
+            assert!(
+                !ConflictChoice::Policy(policy).overwrites_unasked(),
+                "{policy:?}"
+            );
+        }
     }
 
     #[test]
