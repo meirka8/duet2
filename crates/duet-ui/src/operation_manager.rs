@@ -141,11 +141,24 @@
 //!   dashboard" shape this overlay's own performance section argues
 //!   against.
 //! - **No interrupted-operation-recovery-at-startup UI** (T-5.2.5).
-//! - **No queue reordering UI.** `QueueManager::reorder` exists and is
-//!   real, but "per-job controls" (this task's own AC wording) reads
-//!   naturally as pause/resume/cancel -- what a TC-style background
-//!   transfer manager needs day to day -- not drag-and-drop reordering,
-//!   which this task's own AC does not separately call for.
+//!
+//! # Reordering and the out-of-space pause (FR-OPS-02)
+//!
+//! `Ctrl+Up`/`Ctrl+Down` (`ops.queue.reorder_up`/`reorder_down`) move the
+//! cursor's job one place earlier or later among the jobs still waiting.
+//! The queue runs waiting jobs in `(priority, submission order)` order, so
+//! a move renumbers every waiting job's priority to `-n..-1` in the new
+//! order ([`reorder_priorities`]): distinct values keep the order exact,
+//! and staying below the `0` every new job is enqueued with keeps a job
+//! the user placed ahead of newcomers. `QueueManager::reorder` refuses a
+//! job that has started; the row then shows a hint instead of moving.
+//! TC's own transfer queue has no reorder keys, so these are Duet's
+//! (design.md Appendix A, A.4).
+//!
+//! While the queue is paused because a disk is full, a banner at the top
+//! names the filesystem (`Workspace::space_pause_banner`, see
+//! `crate::space_pause`) and `Shift+R` (`ops.queue.resume_all`) resumes
+//! the queue once space has been freed.
 
 use std::sync::Arc;
 
@@ -185,6 +198,9 @@ actions!(
         OperationManagerResumeSelected,
         OperationManagerCancelSelected,
         OperationManagerOpenReport,
+        OperationManagerMoveEarlier,
+        OperationManagerMoveLater,
+        OperationManagerResumeQueue,
     ]
 );
 
@@ -226,6 +242,24 @@ pub(crate) fn bind_operation_manager_keys(cx: &mut App) {
             Some("OperationManager"),
         ),
         KeyBinding::new("o", OperationManagerOpenReport, Some("OperationManager")),
+        // FR-OPS-02: `ops.queue.reorder_up`/`reorder_down` and
+        // `ops.queue.resume_all`. TC's transfer queue has no equivalent
+        // keys; recorded in design.md Appendix A, A.4.
+        KeyBinding::new(
+            "ctrl-up",
+            OperationManagerMoveEarlier,
+            Some("OperationManager"),
+        ),
+        KeyBinding::new(
+            "ctrl-down",
+            OperationManagerMoveLater,
+            Some("OperationManager"),
+        ),
+        KeyBinding::new(
+            "shift-r",
+            OperationManagerResumeQueue,
+            Some("OperationManager"),
+        ),
     ]);
 }
 
@@ -248,8 +282,31 @@ pub(crate) struct OperationManagerState {
     /// this is a plain, per-render-reclamped index rather than a tracked
     /// `JobId`.
     cursor: usize,
+    /// A one-line explanation of why the last key did nothing (a move on
+    /// a job that has already started), cleared by the next key.
+    hint: Option<&'static str>,
     focus_handle: FocusHandle,
 }
+
+/// Which way [`reorder_priorities`] moves a waiting job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveDirection {
+    Earlier,
+    Later,
+}
+
+/// Why [`reorder_priorities`] has nothing to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReorderRefusal {
+    /// The job has started (or finished): only a waiting job has a place
+    /// in line.
+    NotQueued,
+    /// The job is already first (moving earlier) or last (moving later).
+    AtEdge,
+}
+
+/// The hint a refused move shows on the manager.
+const NOT_QUEUED_HINT: &str = "Only a waiting job can be moved.";
 
 impl OperationManagerState {
     pub(crate) fn new(
@@ -261,6 +318,7 @@ impl OperationManagerState {
             workspace,
             queue,
             cursor: 0,
+            hint: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -283,11 +341,13 @@ impl OperationManagerState {
     }
 
     fn cursor_up(&mut self, cx: &mut Context<Self>) {
+        self.hint = None;
         self.cursor = self.cursor.saturating_sub(1);
         cx.notify();
     }
 
     fn cursor_down(&mut self, cx: &mut Context<Self>) {
+        self.hint = None;
         let len = self.jobs().len();
         if len > 0 {
             self.cursor = (self.cursor + 1).min(len - 1);
@@ -310,10 +370,52 @@ impl OperationManagerState {
         op: fn(&QueueManager, JobId) -> Result<(), QueueError>,
         cx: &mut Context<Self>,
     ) {
+        self.hint = None;
         let jobs = self.jobs();
         if let Some(job) = jobs.get(self.cursor) {
             let _ = op(&self.queue, job.id);
         }
+        cx.notify();
+    }
+
+    /// `Ctrl+Up`/`Ctrl+Down` (`ops.queue.reorder_up`/`reorder_down`):
+    /// moves the cursor's job one place among the waiting jobs and keeps
+    /// the cursor on it. A job that has started is refused with a hint; a
+    /// job already at the edge stays put silently.
+    fn move_selected(&mut self, direction: MoveDirection, cx: &mut Context<Self>) {
+        self.hint = None;
+        let jobs = self.jobs();
+        let Some(id) = jobs.get(self.cursor).map(|job| job.id) else {
+            return;
+        };
+        match reorder_priorities(&jobs, id, direction) {
+            Ok(priorities) => {
+                for (job_id, priority) in priorities {
+                    // Another waiting job may start between the snapshot
+                    // and this call; the queue refuses it and the rest
+                    // keep their new order.
+                    let result = self.queue.reorder(job_id, priority);
+                    if job_id == id && matches!(result, Err(QueueError::NotQueued(_))) {
+                        self.hint = Some(NOT_QUEUED_HINT);
+                    }
+                }
+                if let Some(ix) = self.jobs().iter().position(|job| job.id == id) {
+                    self.cursor = ix;
+                }
+            }
+            Err(ReorderRefusal::NotQueued) => self.hint = Some(NOT_QUEUED_HINT),
+            Err(ReorderRefusal::AtEdge) => {}
+        }
+        cx.notify();
+    }
+
+    /// `Shift+R` (`ops.queue.resume_all`): releases the queue after an
+    /// out-of-space pause -- see `Workspace::resume_queue_after_space`.
+    fn resume_queue(&mut self, cx: &mut Context<Self>) {
+        self.hint = None;
+        let _ = self.workspace.update(cx, |workspace, cx| {
+            workspace.resume_queue_after_space(cx);
+        });
         cx.notify();
     }
 
@@ -383,6 +485,23 @@ impl OperationManagerState {
     pub(crate) fn cursor_for_test(&self) -> usize {
         self.cursor
     }
+
+    #[cfg(test)]
+    pub(crate) fn hint_for_test(&self) -> Option<&'static str> {
+        self.hint
+    }
+
+    #[cfg(test)]
+    pub(crate) fn banner_for_test(&self, cx: &App) -> Option<String> {
+        self.banner(cx)
+    }
+
+    /// The out-of-space banner, read from the workspace.
+    fn banner(&self, cx: &App) -> Option<String> {
+        self.workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).space_pause_banner())
+    }
 }
 
 impl Focusable for OperationManagerState {
@@ -410,6 +529,9 @@ impl Render for OperationManagerState {
             })
             .collect();
 
+        let banner = self.banner(cx);
+        let hint = self.hint;
+
         div()
             .id("operation-manager")
             .key_context("OperationManager")
@@ -419,6 +541,24 @@ impl Render for OperationManagerState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child("Operations"))
+            .when_some(banner, |this, banner| {
+                this.child(
+                    div()
+                        .id("operation-manager-space-banner")
+                        .px_2()
+                        .py_1()
+                        // The warning colour marks the frame only: as text
+                        // on the light theme's dialog background it is
+                        // below WCAG AA (#df8e1d on #eff1f5, about 2.3:1).
+                        .border_2()
+                        .border_color(tokens.color.warning)
+                        .rounded_sm()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(tokens.color.dialog_fg)
+                        .child(banner),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -436,13 +576,22 @@ impl Render for OperationManagerState {
                     })
                     .children(rows),
             )
+            .when_some(hint, |this, hint| {
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(tokens.color.dialog_fg)
+                        .child(hint),
+                )
+            })
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child(
-                        "Up/Down select \u{2022} P pause \u{2022} R resume \u{2022} \
-                         C cancel \u{2022} Enter report \u{2022} Esc close",
+                        "Up/Down select \u{2022} Ctrl+Up/Down move \u{2022} P pause \u{2022} \
+                         R resume \u{2022} C cancel \u{2022} Shift+R resume queue \u{2022} \
+                         Enter report \u{2022} Esc close",
                     ),
             )
             .on_action(cx.listener(|this, _: &CloseOperationManager, window, cx| {
@@ -478,6 +627,21 @@ impl Render for OperationManagerState {
                     this.open_report_for_selected(window, cx);
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &OperationManagerMoveEarlier, _window, cx| {
+                    this.move_selected(MoveDirection::Earlier, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &OperationManagerMoveLater, _window, cx| {
+                    this.move_selected(MoveDirection::Later, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &OperationManagerResumeQueue, _window, cx| {
+                    this.resume_queue(cx);
+                }),
+            )
     }
 }
 
@@ -486,24 +650,78 @@ impl Render for OperationManagerState {
 /// own implementation), so *something* has to impose a stable,
 /// meaningful order before a row index means anything from one render to
 /// the next -- see the module doc comment's "Keyboard navigation"
-/// section. Still-active jobs (`JobState::is_active`) sort before
-/// anything `Terminal`, and within each group the most recently enqueued
-/// job sorts first (`JobId` is allocated in strictly increasing order by
-/// `QueueManager::enqueue`, so a larger id is always younger) -- a
-/// reasonable "what do I most likely want to look at" default for a
-/// small, unfiltered list, not a verified TC convention (TC's own
-/// transfer manager predates this exact UI shape).
+/// section. Three groups, in this order:
+///
+/// 1. jobs that have started and not finished (`Planning`, `Running`,
+///    `Paused`), most recently enqueued first (`JobId` is allocated in
+///    strictly increasing order by `QueueManager::enqueue`, so a larger id
+///    is always younger);
+/// 2. waiting (`Queued`) jobs in the order the queue will start them:
+///    `(priority, submission order)`, lower priority first -- so the list
+///    is the line `Ctrl+Up`/`Ctrl+Down` reorder;
+/// 3. finished (`Terminal`) jobs, most recent first.
 ///
 /// A free function, not a method, so it is directly unit-testable against
 /// hand-built `Job` values with no `QueueManager`/GPUI needed.
 pub(crate) fn sorted_jobs(mut jobs: Vec<Job>) -> Vec<Job> {
+    fn group(state: &JobState) -> u8 {
+        match state {
+            JobState::Planning | JobState::Running { .. } | JobState::Paused { .. } => 0,
+            JobState::Queued => 1,
+            JobState::Terminal { .. } => 2,
+        }
+    }
     jobs.sort_by(|a, b| {
-        a.state
-            .is_terminal()
-            .cmp(&b.state.is_terminal())
-            .then_with(|| b.id.0.cmp(&a.id.0))
+        group(&a.state).cmp(&group(&b.state)).then_with(|| {
+            if matches!(a.state, JobState::Queued) {
+                (a.priority, a.id.0).cmp(&(b.priority, b.id.0))
+            } else {
+                b.id.0.cmp(&a.id.0)
+            }
+        })
     });
     jobs
+}
+
+/// The priorities that move `id` one place `direction` among the waiting
+/// jobs in `jobs`: every waiting job, in its new order, gets `-n..-1`.
+/// See the module doc comment's "Reordering" section for why every
+/// waiting job is renumbered rather than only the two that swap places
+/// (a priority shared with a third job would let the moved one jump past
+/// it). Pure, so it is unit-tested without a queue.
+pub(crate) fn reorder_priorities(
+    jobs: &[Job],
+    id: JobId,
+    direction: MoveDirection,
+) -> Result<Vec<(JobId, i32)>, ReorderRefusal> {
+    let job = jobs
+        .iter()
+        .find(|job| job.id == id)
+        .ok_or(ReorderRefusal::NotQueued)?;
+    if !matches!(job.state, JobState::Queued) {
+        return Err(ReorderRefusal::NotQueued);
+    }
+    let mut waiting: Vec<&Job> = jobs
+        .iter()
+        .filter(|job| matches!(job.state, JobState::Queued))
+        .collect();
+    waiting.sort_by_key(|job| (job.priority, job.id.0));
+    let ix = waiting
+        .iter()
+        .position(|job| job.id == id)
+        .ok_or(ReorderRefusal::NotQueued)?;
+    let other = match direction {
+        MoveDirection::Earlier => ix.checked_sub(1),
+        MoveDirection::Later => Some(ix + 1).filter(|&next| next < waiting.len()),
+    }
+    .ok_or(ReorderRefusal::AtEdge)?;
+    waiting.swap(ix, other);
+    let len = i32::try_from(waiting.len()).unwrap_or(i32::MAX);
+    Ok(waiting
+        .iter()
+        .zip(0..)
+        .map(|(job, position)| (job.id, position - len))
+        .collect())
 }
 
 /// The status-bar tray's own aggregate line (`Workspace::
@@ -614,7 +832,8 @@ fn controls_hint(state: &JobState) -> &'static str {
     match state {
         JobState::Running { .. } => "P pause \u{2022} C cancel",
         JobState::Paused { .. } => "R resume \u{2022} C cancel",
-        JobState::Queued | JobState::Planning => "C cancel",
+        JobState::Queued => "Ctrl+Up/Down move \u{2022} C cancel",
+        JobState::Planning => "C cancel",
         JobState::Terminal { report, .. } => {
             if crate::job_report_dialog::has_anything_to_report(report) {
                 "Enter report"
@@ -818,6 +1037,85 @@ mod tests {
         assert_eq!(ids, vec![3, 2, 1]);
     }
 
+    fn queued(id: u64, priority: i32) -> Job {
+        Job {
+            priority,
+            ..job(id, JobKind::Copy, JobState::Queued)
+        }
+    }
+
+    fn ids(jobs: &[Job]) -> Vec<u64> {
+        jobs.iter().map(|j| j.id.0).collect()
+    }
+
+    #[test]
+    fn sorted_jobs_lists_waiting_jobs_in_the_order_they_will_start() {
+        let jobs = vec![
+            job(1, JobKind::Copy, completed()),
+            queued(2, 10),
+            queued(3, 0),
+            job(4, JobKind::Copy, running(0)),
+            queued(5, 0),
+            queued(6, -1),
+        ];
+        assert_eq!(ids(&sorted_jobs(jobs)), vec![4, 6, 3, 5, 2, 1]);
+    }
+
+    /// Applies `reorder_priorities`'s output the way the queue would.
+    fn apply(jobs: &mut [Job], priorities: Vec<(JobId, i32)>) {
+        for (id, priority) in priorities {
+            jobs.iter_mut().find(|j| j.id == id).unwrap().priority = priority;
+        }
+    }
+
+    #[test]
+    fn moving_a_waiting_job_earlier_passes_exactly_one_neighbour() {
+        // 2 and 3 share a priority: a naive "neighbour - 1" would put 4
+        // ahead of both.
+        let mut jobs = vec![
+            job(1, JobKind::Copy, running(0)),
+            queued(2, 0),
+            queued(3, 0),
+            queued(4, 0),
+        ];
+        let priorities = reorder_priorities(&jobs, JobId(4), MoveDirection::Earlier).unwrap();
+        apply(&mut jobs, priorities);
+        assert_eq!(ids(&sorted_jobs(jobs.clone())), vec![1, 2, 4, 3]);
+        let priorities = reorder_priorities(&jobs, JobId(4), MoveDirection::Earlier).unwrap();
+        apply(&mut jobs, priorities);
+        assert_eq!(ids(&sorted_jobs(jobs.clone())), vec![1, 4, 2, 3]);
+        let priorities = reorder_priorities(&jobs, JobId(2), MoveDirection::Later).unwrap();
+        apply(&mut jobs, priorities);
+        assert_eq!(ids(&sorted_jobs(jobs.clone())), vec![1, 4, 3, 2]);
+        assert!(
+            jobs.iter()
+                .filter(|j| matches!(j.state, JobState::Queued))
+                .all(|j| j.priority < 0),
+            "reordered jobs stay ahead of a newly enqueued priority-0 job"
+        );
+    }
+
+    #[test]
+    fn reorder_refuses_a_started_job_and_ignores_the_edges() {
+        let jobs = vec![
+            job(1, JobKind::Copy, running(0)),
+            queued(2, 0),
+            queued(3, 0),
+        ];
+        assert_eq!(
+            reorder_priorities(&jobs, JobId(1), MoveDirection::Later),
+            Err(ReorderRefusal::NotQueued)
+        );
+        assert_eq!(
+            reorder_priorities(&jobs, JobId(2), MoveDirection::Earlier),
+            Err(ReorderRefusal::AtEdge)
+        );
+        assert_eq!(
+            reorder_priorities(&jobs, JobId(3), MoveDirection::Later),
+            Err(ReorderRefusal::AtEdge)
+        );
+    }
+
     // -- tray_summary --------------------------------------------------------
 
     #[test]
@@ -881,7 +1179,10 @@ mod tests {
             controls_hint(&JobState::Paused { current_step: 0 }),
             "R resume \u{2022} C cancel"
         );
-        assert_eq!(controls_hint(&JobState::Queued), "C cancel");
+        assert_eq!(
+            controls_hint(&JobState::Queued),
+            "Ctrl+Up/Down move \u{2022} C cancel"
+        );
         assert_eq!(controls_hint(&completed()), "");
     }
 
