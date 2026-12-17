@@ -610,16 +610,24 @@ come first for that reason; the first of them is closed.
   natural order always on). No key or palette command sorts; a header
   click is the only way, and Brief and Thumbnails have no header.
 - **FR-NAV-01: no stacked panel arrangement.**
-  `panel.toggle_horizontal_split` is in `docs/commands.md` and answers
-  "isn't wired up yet".
+  *Closed 2026-12-17 (`feature/G3-stacked-panels`)*:
+  `panel.toggle_horizontal_split` (palette) stacks the panels, left one
+  on top, and back; the choice is saved as `panels.orientation`.
+  `Ctrl+Left`/`Ctrl+Right` resize in both arrangements (Left shrinks the
+  first panel, which is the top one when stacked). There is no default
+  key, as in TC 11, and no menu entry, since Duet has no menu bar.
 - **FR-OPS-03: no current-file progress.** The operation manager shows
   the job's totals only; the per-file fields are always 0.
 - **FR-OPS-02: queued jobs could not be reordered from the UI.**
   *Closed 2026-12-17 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
   in the operation manager move a waiting job; a started job cannot be
   moved and the manager says so.
-- **Smaller**: the cursor row looks the same in the active and the
-  target panel (FR-NAV-02); "lock with directory changes allowed" has
+- **Smaller**: the cursor row looked the same in the active and the
+  target panel (FR-NAV-02; *closed 2026-12-17*, branch
+  `feature/G3-stacked-panels`: the target panel draws its cursor as a
+  dashed `cursor_inactive` frame; while the command line or a dialog has
+  the focus, the panel the user came from keeps the filled cursor, but
+  its header and border show it inactive); "lock with directory changes allowed" has
   no behaviour of its own (FR-NAV-03); the footer counted directories in
   "m files" and added a selected directory's inode size to x so x could
   exceed y (FR-SEL-05; *closed 2026-12-17*, branch
