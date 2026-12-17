@@ -730,6 +730,9 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
         PlannerError::Vfs(e) => e.to_string(),
         PlannerError::NoFileName(path) => format!("{path} has no file name"),
         PlannerError::Trash { target, message } => format!("{target}: {message}"),
+        PlannerError::SameFile { source, dest } => format!(
+            "{source} and {dest} are the same file; nothing can be copied or moved onto itself"
+        ),
     }
 }
 
