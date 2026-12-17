@@ -22,12 +22,12 @@ pub use gpui_component::{ActiveTheme, Theme, ThemeMode};
 /// One color token's canonical name (`docs/config-schema.md` §4's `[color]`
 /// table) paired with a mutable accessor into [`ColorTokens`]. Used to drive
 /// [`ColorTokens::apply_overrides`] and [`ColorTokens::built_in`] from one
-/// list instead of duplicating the 33 names across several match arms.
+/// list instead of duplicating the 35 names across several match arms.
 type ColorField = (&'static str, fn(&mut ColorTokens) -> &mut Hsla);
 type SyntaxField = (&'static str, fn(&mut SyntaxTokens) -> &mut Hsla);
 type SpacingField = (&'static str, fn(&mut SpacingTokens) -> &mut Pixels);
 
-/// Duet's `[color]` token set, verbatim per `docs/config-schema.md` §4 (33
+/// Duet's `[color]` token set, verbatim per `docs/config-schema.md` §4 (35
 /// tokens). Every field name matches that document's token name exactly.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorTokens {
@@ -37,6 +37,13 @@ pub struct ColorTokens {
     pub panel_fg_inactive: Hsla,
     pub cursor_bg: Hsla,
     pub cursor_fg: Hsla,
+    /// The cursor row of the *inactive* (target) panel, drawn as a dashed
+    /// frame in this colour over the row's own background (Total
+    /// Commander draws a dotted frame there), so the active panel is the
+    /// only one with a filled cursor (FR-NAV-02). A non-text indicator:
+    /// kept at 3:1 or better against `panel_bg_active`,
+    /// `panel_bg_inactive` and `selection_bg` in both built-in themes.
+    pub cursor_inactive: Hsla,
     pub selection_bg: Hsla,
     pub selection_fg: Hsla,
     pub header_bg: Hsla,
@@ -176,6 +183,7 @@ const COLOR_FIELDS: &[ColorField] = color_fields! {
     "panel_fg_inactive" => panel_fg_inactive,
     "cursor_bg" => cursor_bg,
     "cursor_fg" => cursor_fg,
+    "cursor_inactive" => cursor_inactive,
     "selection_bg" => selection_bg,
     "selection_fg" => selection_fg,
     "header_bg" => header_bg,
@@ -245,6 +253,7 @@ fn built_in_dark_hex() -> (
         ("panel_fg_inactive", "#a6adc8"),
         ("cursor_bg", "#89b4fa"),
         ("cursor_fg", "#1e1e2e"),
+        ("cursor_inactive", "#89b4fa"),
         ("selection_bg", "#45475a"),
         ("selection_fg", "#cdd6f4"),
         ("header_bg", "#181825"),
@@ -305,6 +314,7 @@ fn built_in_light_hex() -> (
         ("panel_fg_inactive", "#5c5f77"),
         ("cursor_bg", "#1e66f5"),
         ("cursor_fg", "#eff1f5"),
+        ("cursor_inactive", "#1a52c4"),
         ("selection_bg", "#bcc0cc"),
         ("selection_fg", "#4c4f69"),
         ("header_bg", "#e6e9ef"),
@@ -387,6 +397,7 @@ impl ColorTokens {
             panel_fg_inactive: black,
             cursor_bg: black,
             cursor_fg: black,
+            cursor_inactive: black,
             selection_bg: black,
             selection_fg: black,
             header_bg: black,
@@ -700,6 +711,28 @@ mod tests {
             for bg in [color.panel_bg_active, color.dialog_bg] {
                 let ratio = contrast(color.warning_fg, bg);
                 assert!(ratio >= 4.5, "{mode:?}: warning_fg is {ratio:.2}:1");
+            }
+        }
+    }
+
+    /// FR-NAV-02: the inactive panel's cursor frame is a non-text
+    /// indicator, so WCAG 2.2 SC 1.4.11 asks for 3:1 against whatever it
+    /// can sit on: either panel background (the active panel loses focus
+    /// without repainting first) and a selected row.
+    #[test]
+    fn inactive_cursor_frame_is_visible_in_both_built_in_themes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let color = TokenPalette::built_in(mode).color;
+            for (name, bg) in [
+                ("panel_bg_active", color.panel_bg_active),
+                ("panel_bg_inactive", color.panel_bg_inactive),
+                ("selection_bg", color.selection_bg),
+            ] {
+                let ratio = contrast(color.cursor_inactive, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{mode:?}: cursor_inactive on {name} is {ratio:.2}:1"
+                );
             }
         }
     }
