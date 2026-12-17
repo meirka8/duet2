@@ -20,8 +20,9 @@
 
 use std::cmp::Ordering;
 
-use icu_collator::preferences::CollationNumericOrdering;
-use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences, options::CollatorOptions};
+use icu_collator::options::{CollatorOptions, Strength};
+use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering};
+use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
 use rayon::prelude::*;
 
 use duet_types::{EntryId, EntryKind};
@@ -43,6 +44,11 @@ pub enum SortColumn {
     /// T-4.2.4's Attr column: raw POSIX mode bits ([`EntryStore::mode`],
     /// `0` when unknown), ties broken by the full name.
     Attributes,
+    /// FR-NAV-06 / TC's Ctrl+F7: the order the listing arrived in (the
+    /// entry's position in its `EntryStore`), with no column key at all.
+    /// Directories-first still applies when it is on, and descending
+    /// reverses the listing order.
+    Unsorted,
 }
 
 /// The part of `name` after its last `.`, or `""` when there is none:
@@ -76,16 +82,49 @@ pub struct SortOptions {
     /// grouping key applied ahead of the column comparison, not a
     /// tie-breaker after it.
     pub dirs_first: bool,
+    /// Natural (version) ordering of digit runs in names: `file2` before
+    /// `file10` when on, `file10` before `file2` (digit by digit) when
+    /// off. `settings.toml` `panels.natural_sort`.
+    pub natural: bool,
+    /// Whether names that differ only in case are told apart. Off: they
+    /// compare equal and keep their listing order (the sort is stable).
+    /// On: the uppercase form sorts first (`Readme` before `readme`).
+    /// Either way the comparison stays locale-aware, so `apple` sorts
+    /// before `Banana`; this is not byte order. `settings.toml`
+    /// `panels.case_sensitive_sort`.
+    pub case_sensitive: bool,
+}
+
+impl SortOptions {
+    /// The two settings that change the collator itself (as opposed to
+    /// the column, direction and grouping, which only change how keys
+    /// are compared).
+    fn collation(self) -> Collation {
+        Collation {
+            natural: self.natural,
+            case_sensitive: self.case_sensitive,
+        }
+    }
 }
 
 impl Default for SortOptions {
+    /// `settings.toml`'s own defaults (`docs/config-schema.md` §`[panels]`).
     fn default() -> Self {
         SortOptions {
             column: SortColumn::Name,
             ascending: true,
             dirs_first: true,
+            natural: true,
+            case_sensitive: false,
         }
     }
+}
+
+/// The collator settings a [`Sorter`] was built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Collation {
+    natural: bool,
+    case_sensitive: bool,
 }
 
 /// One entry's precomputed comparison key for the active [`SortColumn`].
@@ -114,6 +153,8 @@ enum ColumnKey {
         mode: u32,
         name: Vec<u8>,
     },
+    /// The entry's raw index: listing order ([`SortColumn::Unsorted`]).
+    Index(u32),
 }
 
 impl ColumnKey {
@@ -131,6 +172,7 @@ impl ColumnKey {
                 ColumnKey::Attributes { mode: ma, name: na },
                 ColumnKey::Attributes { mode: mb, name: nb },
             ) => ma.cmp(mb).then_with(|| na.cmp(nb)),
+            (ColumnKey::Index(a), ColumnKey::Index(b)) => a.cmp(b),
             // Every key in one `SortKeys` batch is built for the same
             // `SortColumn` (see `build_keys`), so mixed variants never
             // actually occur; this arm exists only so the match is total.
@@ -182,17 +224,54 @@ pub struct SortKeys {
 /// (accented/non-Latin names sort near their unaccented/transliterated
 /// equivalents rather than by raw code point) -- see this crate's `Cargo.toml`
 /// for why `icu_collator` was the dependency chosen for this.
+///
+/// Numeric ordering and case handling are collator settings, so a
+/// `Sorter` is built for one [`SortOptions::natural`] /
+/// [`SortOptions::case_sensitive`] pair; [`Self::for_options`] builds
+/// the one an options value needs and [`Self::matches`] tells a caller
+/// whether the one it holds still fits.
 pub struct Sorter {
     collator: CollatorBorrowed<'static>,
+    collation: Collation,
 }
 
 impl Sorter {
+    /// The sorter for [`SortOptions::default`]: natural, case-insensitive.
     pub fn new() -> Self {
+        Self::for_options(SortOptions::default())
+    }
+
+    /// A sorter whose collator honours `options.natural` and
+    /// `options.case_sensitive`. Case-insensitive is secondary strength
+    /// (accents still count, case does not); case-sensitive is tertiary
+    /// strength with uppercase first.
+    pub fn for_options(options: SortOptions) -> Self {
+        let collation = options.collation();
         let mut prefs = CollatorPreferences::default();
-        prefs.numeric_ordering = Some(CollationNumericOrdering::True);
-        let collator = Collator::try_new(prefs, CollatorOptions::default())
+        prefs.numeric_ordering = Some(if collation.natural {
+            CollationNumericOrdering::True
+        } else {
+            CollationNumericOrdering::False
+        });
+        let mut collator_options = CollatorOptions::default();
+        if collation.case_sensitive {
+            prefs.case_first = Some(CollationCaseFirst::Upper);
+            collator_options.strength = Some(Strength::Tertiary);
+        } else {
+            collator_options.strength = Some(Strength::Secondary);
+        }
+        let collator = Collator::try_new(prefs, collator_options)
             .expect("root-locale collation data is baked in via the compiled_data feature");
-        Sorter { collator }
+        Sorter {
+            collator,
+            collation,
+        }
+    }
+
+    /// Whether this sorter's collator is the one `options` needs (the
+    /// column, direction and grouping do not matter here).
+    pub fn matches(&self, options: SortOptions) -> bool {
+        self.collation == options.collation()
     }
 
     /// Precomputes [`SortKeys`] for every entry in `entries` (`0..entries.len()`,
@@ -269,6 +348,7 @@ impl Sorter {
                     }
                 })
                 .collect(),
+            SortColumn::Unsorted => (0..n as u32).map(ColumnKey::Index).collect(),
         };
 
         SortKeys { dir_ranks, columns }
@@ -400,6 +480,7 @@ mod tests {
                 column: SortColumn::Name,
                 ascending: true,
                 dirs_first: true,
+                ..SortOptions::default()
             },
         );
         assert_eq!(
@@ -415,6 +496,7 @@ mod tests {
                 column: SortColumn::Name,
                 ascending: false,
                 dirs_first: true,
+                ..SortOptions::default()
             },
         );
         // Directories still lead; only the within-group order flips.
@@ -443,6 +525,7 @@ mod tests {
                 column: SortColumn::Size,
                 ascending: true,
                 dirs_first: false,
+                ..SortOptions::default()
             },
         );
         assert_eq!(names_in_order(&entries, &order), vec!["c", "a", "b"]);
@@ -520,6 +603,7 @@ mod tests {
                 column: SortColumn::Extension,
                 ascending: true,
                 dirs_first: true,
+                ..SortOptions::default()
             },
         );
         let names: Vec<&str> = ids
@@ -553,6 +637,7 @@ mod tests {
                 column: SortColumn::Attributes,
                 ascending: true,
                 dirs_first: false,
+                ..SortOptions::default()
             },
         );
         let names: Vec<&str> = ids
@@ -560,5 +645,179 @@ mod tests {
             .map(|&ix| entries.name(EntryId::new(ix)))
             .collect();
         assert_eq!(names, ["unknown", "plain", "exec-a", "exec-b"]);
+    }
+
+    // -- FR-NAV-06: natural / case-sensitive / directories-first ----------
+
+    /// Sorts `names` (pushed in this order; a trailing `/` makes a
+    /// directory) with `options` and returns the names in result order.
+    fn sorted_with(names: &[&str], options: SortOptions) -> Vec<String> {
+        let mut entries = EntryStore::new();
+        for name in names {
+            match name.strip_suffix('/') {
+                Some(dir) => entries.push(dir, &meta(EntryKind::Directory, 0, 0)),
+                None => entries.push(name, &meta(EntryKind::File, 0, 0)),
+            };
+        }
+        let sorter = Sorter::for_options(options);
+        let keys = sorter.build_keys(&entries, options.column);
+        let mut order: Vec<u32> = (0..entries.len() as u32).collect();
+        sort_order(&mut order, &keys, options);
+        names_in_order(&entries, &order)
+    }
+
+    #[test]
+    fn natural_off_compares_digit_runs_character_by_character() {
+        let names = ["file10.txt", "file2.txt", "file1.txt"];
+        let natural = SortOptions::default();
+        let plain = SortOptions {
+            natural: false,
+            ..natural
+        };
+        assert_eq!(
+            sorted_with(&names, natural),
+            ["file1.txt", "file2.txt", "file10.txt"]
+        );
+        assert_eq!(
+            sorted_with(&names, plain),
+            ["file1.txt", "file10.txt", "file2.txt"]
+        );
+    }
+
+    #[test]
+    fn case_insensitive_ties_case_variants_and_keeps_their_listing_order() {
+        let options = SortOptions::default();
+        assert!(!options.case_sensitive, "the settings default");
+        // `readme` arrives before `README` and stays there: the two are
+        // equal, and the sort is stable.
+        assert_eq!(
+            sorted_with(&["readme", "b", "README", "a"], options),
+            ["a", "b", "readme", "README"]
+        );
+        assert_eq!(
+            sorted_with(&["README", "b", "readme", "a"], options),
+            ["a", "b", "README", "readme"]
+        );
+    }
+
+    #[test]
+    fn case_sensitive_puts_uppercase_first_but_stays_locale_aware() {
+        let options = SortOptions {
+            case_sensitive: true,
+            ..SortOptions::default()
+        };
+        // Whatever the listing order, `README` comes before `readme`...
+        assert_eq!(
+            sorted_with(&["readme", "README"], options),
+            ["README", "readme"]
+        );
+        // ...but this is not byte order: `apple` still precedes `Banana`.
+        assert_eq!(
+            sorted_with(&["Banana", "apple", "Apple"], options),
+            ["Apple", "apple", "Banana"]
+        );
+    }
+
+    #[test]
+    fn flag_combinations_compose() {
+        let names = ["file10", "dir10/", "File2", "dir2/", "file2"];
+        let base = SortOptions::default();
+
+        // Defaults: dirs first, natural, case-insensitive (`File2` and
+        // `file2` tie and keep their listing order).
+        assert_eq!(
+            sorted_with(&names, base),
+            ["dir2", "dir10", "File2", "file2", "file10"]
+        );
+        // Without dirs-first the directories mix in by name.
+        assert_eq!(
+            sorted_with(
+                &names,
+                SortOptions {
+                    dirs_first: false,
+                    ..base
+                }
+            ),
+            ["dir2", "dir10", "File2", "file2", "file10"]
+        );
+        // Plain digits, case-sensitive, no grouping, descending.
+        assert_eq!(
+            sorted_with(
+                &names,
+                SortOptions {
+                    ascending: false,
+                    dirs_first: false,
+                    natural: false,
+                    case_sensitive: true,
+                    ..base
+                }
+            ),
+            ["file2", "File2", "file10", "dir2", "dir10"]
+        );
+        // Descending with dirs-first: directories still lead.
+        assert_eq!(
+            sorted_with(
+                &names,
+                SortOptions {
+                    ascending: false,
+                    ..base
+                }
+            ),
+            ["dir10", "dir2", "file10", "File2", "file2"]
+        );
+    }
+
+    #[test]
+    fn unsorted_keeps_listing_order_with_directories_first() {
+        let names = ["zeta", "sub/", "alpha", "beta/"];
+        let unsorted = SortOptions {
+            column: SortColumn::Unsorted,
+            ..SortOptions::default()
+        };
+        assert_eq!(
+            sorted_with(&names, unsorted),
+            ["sub", "beta", "zeta", "alpha"]
+        );
+        assert_eq!(
+            sorted_with(
+                &names,
+                SortOptions {
+                    dirs_first: false,
+                    ..unsorted
+                }
+            ),
+            ["zeta", "sub", "alpha", "beta"]
+        );
+        assert_eq!(
+            sorted_with(
+                &names,
+                SortOptions {
+                    ascending: false,
+                    ..unsorted
+                }
+            ),
+            ["beta", "sub", "alpha", "zeta"]
+        );
+    }
+
+    #[test]
+    fn a_sorter_matches_only_its_own_collation() {
+        let sorter = Sorter::new();
+        let defaults = SortOptions::default();
+        assert!(sorter.matches(defaults));
+        assert!(sorter.matches(SortOptions {
+            column: SortColumn::Size,
+            ascending: false,
+            dirs_first: false,
+            ..defaults
+        }));
+        assert!(!sorter.matches(SortOptions {
+            natural: false,
+            ..defaults
+        }));
+        assert!(!sorter.matches(SortOptions {
+            case_sensitive: true,
+            ..defaults
+        }));
     }
 }

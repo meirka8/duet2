@@ -424,6 +424,15 @@ impl DirectoryModel {
         self.resort();
     }
 
+    /// Replaces the whole sort configuration (column, direction,
+    /// directories-first, natural, case sensitivity) and re-sorts once.
+    /// FR-NAV-06: how a table applies `settings.toml`'s sort settings
+    /// together with the tab's own column and direction.
+    pub fn set_sort_options(&mut self, options: SortOptions) {
+        self.sort_options = options;
+        self.resort();
+    }
+
     /// Recomputes `sort_keys`/`full_order`/`order` from scratch for the
     /// current `sort_options`. `O(n)` key generation (parallelized across
     /// the name column, see `Sorter::build_keys`) plus an `O(n log n)`
@@ -432,6 +441,12 @@ impl DirectoryModel {
     /// generation, sorting) never re-run just because the filter changes;
     /// see [`Self::set_filter`].
     fn resort(&mut self) {
+        // Natural ordering and case sensitivity live in the collator, so a
+        // change to either needs a new one (built once per change, not per
+        // sort).
+        if !self.sorter.matches(self.sort_options) {
+            self.sorter = Sorter::for_options(self.sort_options);
+        }
         let keys = self
             .sorter
             .build_keys(&self.entries, self.sort_options.column);
@@ -976,5 +991,31 @@ mod tests {
             1,
             "an unknown id is skipped"
         );
+    }
+
+    #[test]
+    fn set_sort_options_rebuilds_the_collator_and_sort_by_keeps_the_flags() {
+        let mut model = DirectoryModel::new();
+        for name in ["file10", "file2"] {
+            model
+                .entries_mut()
+                .push(name, &Metadata::minimal(EntryKind::File));
+        }
+        let names = |model: &DirectoryModel| -> Vec<String> {
+            model.ordered_names().map(|(_, n)| n.to_string()).collect()
+        };
+        model.sort_by(SortColumn::Name, true);
+        assert_eq!(names(&model), ["file2", "file10"]);
+
+        model.set_sort_options(SortOptions {
+            natural: false,
+            ..model.sort_options()
+        });
+        assert_eq!(names(&model), ["file10", "file2"]);
+
+        // A later column/direction change keeps `natural: false`.
+        model.sort_by(SortColumn::Name, false);
+        assert!(!model.sort_options().natural);
+        assert_eq!(names(&model), ["file2", "file10"]);
     }
 }
