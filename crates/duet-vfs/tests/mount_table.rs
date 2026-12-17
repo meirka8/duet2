@@ -831,6 +831,12 @@ async fn spills_stay_within_the_budget_and_cached_copies_make_room() {
         size,
         "a's cached copy was dropped for b"
     );
+    let root = w.table.spill_root().unwrap().to_path_buf();
+    let on_disk = walk(&root)
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "bin"))
+        .count();
+    assert_eq!(on_disk, 1, "a's copy was unlinked before b's was reserved");
     drop(held_b);
     // a's index is still cached: re-entering re-spills without re-parsing.
     let before = w.zip.parses();
@@ -863,7 +869,7 @@ struct Answer(Option<&'static [u8]>);
 #[async_trait]
 impl SecretSource for Answer {
     async fn secret(&self, _mount: &MountId, _attempt: u32) -> Option<Secret> {
-        self.0.map(Secret::new)
+        self.0.map(Secret::from_slice)
     }
 }
 
@@ -897,7 +903,7 @@ async fn encrypted_containers_ask_for_a_secret_through_mount_options() {
         b"plain"
     );
     assert_eq!(
-        format!("{:?}", Secret::new(b"x".to_vec())),
+        format!("{:?}", Secret::from_slice(b"x")),
         "Secret(<redacted>)"
     );
 }

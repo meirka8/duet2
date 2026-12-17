@@ -1,28 +1,53 @@
-//! `BlockingSource` — a synchronous `Read + Seek` over an async reader, for
-//! providers built on blocking parser libraries (`zip`, `sevenz-rust2`,
-//! `cdfs`, ...).
+//! `BlockingSource` — a synchronous `Read + Seek` over a container's async
+//! reader, for providers built on blocking parser libraries (`zip`,
+//! `sevenz-rust2`, `cdfs`, ...).
 
+use std::cell::Cell;
+use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
+use duet_types::{ErrorKind, Result, VfsError};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Handle;
 
 use super::provider::{CancelToken, MountSource};
 use crate::AsyncReadSeek;
 
+thread_local! {
+    /// Set while a [`BlockingSource::run`] closure runs on this thread.
+    static IN_RUN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The marker inside the `io::Error` a cancelled [`BlockingSource`]
+/// returns. Deliberately not `io::ErrorKind::Interrupted`, which
+/// `read_exact`, `read_to_end`, `io::copy` and most parsers retry forever.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("opening the archive was cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 /// Adapts a container reader for a blocking parser.
 ///
-/// Use it **only inside `spawn_blocking`** (or another thread that may
-/// block): every `read`/`seek` blocks that thread on the async reader via
-/// [`Handle::block_on`], which panics if called from an async task. A nested
-/// mount whose parent is itself served by a blocking provider therefore
+/// The only way to get one is [`BlockingSource::run`], which opens the
+/// container, moves to the runtime's blocking pool and calls the parser
+/// there: every `read`/`seek` blocks that pool thread on the async reader.
+/// Outside `run` (on an async task, where blocking would deadlock or
+/// panic) `read`/`seek` return an error instead.
+///
+/// A nested mount whose parent is itself served by a blocking provider
 /// occupies one blocking-pool thread per nesting level while it reads
 /// (bounded by `vfs.max_nesting`).
 ///
-/// Cancellation does not interrupt a read in progress: the parser must
-/// check the [`CancelToken`] between steps; `read` also fails with
-/// `io::ErrorKind::Interrupted` once the token is cancelled, so a parser
-/// that propagates I/O errors stops at its next read.
+/// Cancellation (`MountOptions::cancel`) does not interrupt a read in
+/// progress; every later `read`/`seek` fails with an error the parser
+/// cannot mistake for a retryable one, and `run` reports the whole open as
+/// cancelled (`ErrorKind::Retryable`).
 pub struct BlockingSource {
     inner: Box<dyn AsyncReadSeek>,
     handle: Handle,
@@ -30,39 +55,66 @@ pub struct BlockingSource {
 }
 
 impl BlockingSource {
-    /// Wraps an open reader.
-    pub fn new(inner: Box<dyn AsyncReadSeek>, handle: Handle) -> Self {
-        BlockingSource {
+    /// Opens `src`'s container and runs `parse` on it on the blocking pool.
+    /// Errors the parser makes from this source's `io::Error`s should go
+    /// through [`Self::io_error`]; whatever `parse` returns, an open
+    /// cancelled meanwhile is reported as cancelled.
+    pub async fn run<T, F>(src: &MountSource, parse: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut BlockingSource) -> Result<T> + Send + 'static,
+    {
+        src.options.cancel.check()?;
+        let inner = src.fs.open_read(&src.path).await?;
+        let handle = Handle::current();
+        let cancel = src.options.cancel.clone();
+        let mut source = BlockingSource {
             inner,
-            handle,
-            cancel: CancelToken::default(),
+            handle: handle.clone(),
+            cancel: cancel.clone(),
+        };
+        let joined = handle
+            .spawn_blocking(move || {
+                IN_RUN.with(|f| f.set(true));
+                let out = parse(&mut source);
+                IN_RUN.with(|f| f.set(false));
+                out
+            })
+            .await;
+        let result = joined.map_err(|e| {
+            Box::new(VfsError::new(
+                ErrorKind::Fatal,
+                format!("archive parser failed: {e}"),
+            ))
+        })?;
+        match result {
+            Err(_) if cancel.is_cancelled() => Err(Self::io_error(io::Error::other(Cancelled))),
+            other => other,
         }
     }
 
-    /// Opens `src`'s container and wraps it, carrying `src`'s cancel token.
-    /// Call from the async side (`open_index`), then move the result into
-    /// `spawn_blocking`.
-    pub async fn open(src: &MountSource) -> duet_types::Result<Self> {
-        let inner = src.fs.open_read(&src.path).await?;
-        Ok(BlockingSource {
-            inner,
-            handle: Handle::current(),
-            cancel: src.options.cancel.clone(),
-        })
-    }
-
-    /// Uses `cancel` for this source.
-    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
-        self.cancel = cancel;
-        self
+    /// Converts an `io::Error` from this source (or a parser wrapping one)
+    /// into a `VfsError`, keeping cancellation recognisable.
+    pub fn io_error(e: io::Error) -> Box<VfsError> {
+        if e.get_ref().is_some_and(|inner| inner.is::<Cancelled>()) {
+            return Box::new(VfsError::new(
+                ErrorKind::Retryable,
+                "opening the archive was cancelled",
+            ));
+        }
+        Box::new(VfsError::from_io(e))
     }
 
     fn check(&self) -> io::Result<()> {
-        if self.cancel.is_cancelled() {
-            Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
-        } else {
-            Ok(())
+        if !IN_RUN.with(|f| f.get()) {
+            return Err(io::Error::other(
+                "BlockingSource used outside BlockingSource::run",
+            ));
         }
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::other(Cancelled));
+        }
+        Ok(())
     }
 }
 
@@ -84,17 +136,37 @@ impl Seek for BlockingSource {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use duet_types::{MountId, UnixPathBuf, VPath};
+
     use super::*;
+    use crate::FileSystem;
+    use crate::memfs::MemFs;
+    use crate::mount::MountOptions;
+
+    fn source(data: &[u8], options: MountOptions) -> MountSource {
+        let fs = MemFs::new();
+        fs.put("/c", data);
+        MountSource {
+            id: MountId::local(),
+            fs: Arc::new(fs) as Arc<dyn FileSystem>,
+            path: VPath::local(UnixPathBuf::new("/c").unwrap()),
+            size: data.len() as u64,
+            spilled: false,
+            options,
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn reads_and_seeks_from_a_blocking_thread() {
-        let reader: Box<dyn AsyncReadSeek> = Box::new(std::io::Cursor::new(b"0123456789".to_vec()));
-        let mut src = BlockingSource::new(reader, Handle::current());
-        let out = tokio::task::spawn_blocking(move || {
-            src.seek(SeekFrom::Start(6)).unwrap();
+    async fn reads_and_seeks_inside_run() {
+        let src = source(b"0123456789", MountOptions::default());
+        let out = BlockingSource::run(&src, |r| {
+            r.seek(SeekFrom::Start(6))
+                .map_err(BlockingSource::io_error)?;
             let mut s = String::new();
-            src.read_to_string(&mut s).unwrap();
-            s
+            r.read_to_string(&mut s).map_err(BlockingSource::io_error)?;
+            Ok(s)
         })
         .await
         .unwrap();
@@ -102,14 +174,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn a_cancelled_source_refuses_to_read() {
-        let reader: Box<dyn AsyncReadSeek> = Box::new(std::io::Cursor::new(vec![1u8; 4]));
-        let cancel = CancelToken::new();
-        let mut src = BlockingSource::new(reader, Handle::current()).with_cancel(cancel.clone());
-        cancel.cancel();
-        let err = tokio::task::spawn_blocking(move || src.read(&mut [0u8; 4]).unwrap_err())
-            .await
-            .unwrap();
-        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    async fn cancellation_stops_read_exact_and_read_to_end_instead_of_spinning() {
+        let options = MountOptions::default();
+        let cancel = options.cancel.clone();
+        let src = source(&[1u8; 64], options);
+        let err = BlockingSource::run(&src, move |r| {
+            let mut four = [0u8; 4];
+            r.read_exact(&mut four).map_err(BlockingSource::io_error)?;
+            cancel.cancel();
+            let e = r.read_exact(&mut four).unwrap_err();
+            assert_ne!(e.kind(), io::ErrorKind::Interrupted);
+            let mut rest = Vec::new();
+            let e = r.read_to_end(&mut rest).unwrap_err();
+            assert_ne!(e.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(BlockingSource::io_error(e).kind(), ErrorKind::Retryable);
+            // A parser that maps the error to something else is still
+            // reported as cancelled by `run`.
+            Err::<(), _>(Box::new(VfsError::new(ErrorKind::Fatal, "parser gave up")))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Retryable);
+        assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn outside_run_reads_fail_instead_of_panicking() {
+        let mut s = BlockingSource {
+            inner: Box::new(std::io::Cursor::new(vec![0u8; 4])),
+            handle: Handle::current(),
+            cancel: CancelToken::new(),
+        };
+        let e = s.read(&mut [0u8; 4]).unwrap_err();
+        assert!(e.to_string().contains("outside"), "{e}");
+        assert!(s.seek(SeekFrom::Start(0)).is_err());
     }
 }

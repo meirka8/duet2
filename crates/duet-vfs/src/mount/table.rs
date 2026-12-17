@@ -108,7 +108,6 @@ struct CachedIndex {
 struct Remains {
     entries: Vec<LiveEntry>,
     cached: Vec<CachedIndex>,
-    spills: Vec<Arc<SpillFile>>,
 }
 
 #[derive(Default)]
@@ -568,6 +567,10 @@ impl MountTable {
             let src = self.source(id, &parent_fs, parent, meta.size, spill.as_deref(), options)?;
             if provider.revalidate(&src, &c.index).await? {
                 reused = Some((c.index, spill));
+            } else {
+                // The old copy goes before a fresh one is reserved.
+                drop(src);
+                self.unlink_spills(spill.into_iter().collect()).await?;
             }
         }
         let (index, spill, src) = match reused {
@@ -635,7 +638,7 @@ impl MountTable {
         let reservation = match area.reserve(size).await? {
             Ok(r) => r,
             Err(_) => {
-                self.drop_cached_spills();
+                self.drop_cached_spills().await?;
                 match area.reserve(size).await? {
                     Ok(r) => r,
                     Err(short) => {
@@ -659,17 +662,33 @@ impl MountTable {
             .await
     }
 
-    /// Drops the spill copies held only by cached indexes (the indexes
-    /// stay cached and are re-spilled on reuse).
-    fn drop_cached_spills(&self) {
-        let mut remains = Remains::default();
-        {
+    /// Deletes the spill copies held only by cached indexes (the indexes
+    /// stay cached and are re-spilled on reuse), and waits until the files
+    /// are gone, so a retried reservation sees the space.
+    async fn drop_cached_spills(&self) -> Result<()> {
+        let spills: Vec<Arc<SpillFile>> = {
             let mut st = self.inner.lock();
-            for (_, c) in st.cache.iter_mut() {
-                remains.spills.extend(c.spill.take());
-            }
+            st.cache
+                .iter_mut()
+                .filter_map(|(_, c)| c.spill.take())
+                .collect()
+        };
+        self.unlink_spills(spills).await
+    }
+
+    /// Unlinks `spills` on the blocking pool and waits for it.
+    async fn unlink_spills(&self, spills: Vec<Arc<SpillFile>>) -> Result<()> {
+        if spills.is_empty() {
+            return Ok(());
         }
-        self.inner.dispose(remains);
+        spill::blocking(self.inner.spill.handle(), move || {
+            for s in &spills {
+                s.remove_blocking();
+            }
+            drop(spills);
+            Ok(())
+        })
+        .await
     }
 
     fn source(
@@ -682,14 +701,17 @@ impl MountTable {
         options: &MountOptions,
     ) -> Result<MountSource> {
         Ok(match spill {
-            Some(file) => MountSource {
-                id: id.clone(),
-                fs: Arc::new(crate::LocalFs),
-                path: file.vpath()?,
-                size,
-                spilled: true,
-                options: options.clone(),
-            },
+            Some(file) => {
+                let (fs, path) = file.source();
+                MountSource {
+                    id: id.clone(),
+                    fs,
+                    path,
+                    size,
+                    spilled: true,
+                    options: options.clone(),
+                }
+            }
             None => MountSource {
                 id: id.clone(),
                 fs: parent_fs.clone(),
@@ -700,7 +722,6 @@ impl MountTable {
             },
         })
     }
-
     /// Removes and returns the cached index for `id` if it still matches
     /// the container; disposes of a stale one.
     fn take_cached(&self, id: &MountId, current: &Fingerprint) -> Option<CachedIndex> {

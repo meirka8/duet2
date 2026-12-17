@@ -23,7 +23,7 @@ mod router;
 mod spill;
 mod table;
 
-pub use blocking::BlockingSource;
+pub use blocking::{BlockingSource, Cancelled};
 pub use canon::{canonical_mount, canonical_path};
 pub use provider::{
     CancelToken, MountOptions, MountProvider, MountSource, ParsedIndex, Secret, SecretSource,

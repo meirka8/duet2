@@ -26,6 +26,9 @@ futures-util.workspace = true
 # syscall-free.
 rustix = { workspace = true, features = ["system"] }
 rayon.workspace = true
+# Archive passwords (`mount::Secret`): wiped on drop, including the typed
+# buffer's spare capacity. Already in the tree (Apache-2.0 OR MIT).
+zeroize = "1.9"
 
 [features]
 # T-10.2.1: compiles `failpoint::hit` into a real, env-selected SIGKILL

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MountId, Result, VPath, VfsError};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::FileSystem;
 
@@ -61,29 +62,33 @@ impl CancelToken {
     }
 }
 
-/// Secret bytes (an archive password). Zeroed when dropped; `Debug` does
-/// not print them.
-pub struct Secret(Box<[u8]>);
+/// Secret bytes (an archive password), held in a [`Zeroizing`] buffer
+/// wiped when dropped. `Debug` does not print them.
+///
+/// Built so no unwiped copy is left behind: [`Secret::from_slice`] copies
+/// into an exactly-sized allocation (no growth, so no reallocation leaves a
+/// stale copy), and [`Secret::take`] wipes the caller's `Vec` -- its whole
+/// capacity, spare bytes included -- after copying. A provider that
+/// derives a key from the secret (PBKDF2/AES key schedules) must hold the
+/// derived key in `zeroize::Zeroizing` too.
+pub struct Secret(Zeroizing<Box<[u8]>>);
 
 impl Secret {
-    pub fn new(bytes: impl Into<Box<[u8]>>) -> Self {
-        Secret(bytes.into())
+    /// Copies `bytes` into a new secret. The caller wipes its own copy.
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        Secret(Zeroizing::new(Box::from(bytes)))
+    }
+
+    /// Moves the content of `bytes` into a new secret and wipes `bytes`,
+    /// including its spare capacity; `bytes` is left empty.
+    pub fn take(bytes: &mut Vec<u8>) -> Self {
+        let secret = Self::from_slice(bytes);
+        bytes.zeroize();
+        secret
     }
 
     pub fn expose(&self) -> &[u8] {
         &self.0
-    }
-}
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        for b in self.0.iter_mut() {
-            // SAFETY: `b` is a valid, aligned, exclusive `&mut u8` into our
-            // own allocation; a volatile write keeps the compiler from
-            // eliding the wipe of memory about to be freed.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        std::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -99,7 +104,9 @@ impl fmt::Debug for Secret {
 pub trait SecretSource: Send + Sync {
     /// A secret for `mount`. `attempt` counts from 0; it grows after each
     /// `BadPassword`. `None` means the user declined: the provider then
-    /// fails with `ErrorKind::NeedsPassword`.
+    /// fails with `ErrorKind::NeedsPassword`. Build the result with
+    /// [`Secret::take`] from the buffer the password was typed into, so
+    /// that buffer is wiped too.
     async fn secret(&self, mount: &MountId, attempt: u32) -> Option<Secret>;
 }
 
@@ -274,5 +281,28 @@ impl<T: TypedProvider> MountProvider for T {
             .downcast::<T::Index>()
             .map_err(|_| foreign_index(TypedProvider::scheme(self)))?;
         TypedProvider::instantiate(self, src, typed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_wipes_the_source_including_spare_capacity() {
+        let mut typed = Vec::with_capacity(64);
+        typed.extend_from_slice(b"hunter2");
+        let cap = typed.capacity();
+        let secret = Secret::take(&mut typed);
+        assert_eq!(secret.expose(), b"hunter2");
+        assert!(typed.is_empty());
+        assert_eq!(typed.capacity(), cap, "wiped in place, not reallocated");
+        let spare = typed.spare_capacity_mut();
+        // SAFETY: `zeroize` wrote zeros over the whole capacity, so every
+        // byte of the spare capacity is initialised.
+        let spare: &[u8] =
+            unsafe { std::slice::from_raw_parts(spare.as_ptr().cast::<u8>(), spare.len()) };
+        assert!(spare.iter().all(|&b| b == 0), "old bytes left behind");
+        assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
     }
 }
