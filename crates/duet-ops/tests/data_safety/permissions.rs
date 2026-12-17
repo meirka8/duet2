@@ -537,7 +537,7 @@ fn a_skipped_write_protected_file_stays_intact_and_delete_all_removes_it() {
         &CancelToken::new(),
     ))
     .unwrap();
-    let protected = write_protected_targets(&plan);
+    let protected = write_protected_targets(&plan, &CancelToken::new()).unwrap();
     assert_eq!(protected, vec![vp(&guarded)]);
 
     // "Skip them."
@@ -571,7 +571,10 @@ fn a_skipped_write_protected_file_stays_intact_and_delete_all_removes_it() {
         &CancelToken::new(),
     ))
     .unwrap();
-    assert_eq!(write_protected_targets(&plan), vec![vp(&guarded)]);
+    assert_eq!(
+        write_protected_targets(&plan, &CancelToken::new()).unwrap(),
+        vec![vp(&guarded)]
+    );
     let report = run_job(
         Backend::Local.fs(),
         &world.state,

@@ -83,6 +83,7 @@
 //! existing "backend-agnostic, environment-agnostic" boundary with
 //! `duet-config` everywhere else.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use duet_types::{ErrorKind, MountId, UnixPathBuf, VPath};
@@ -268,8 +269,16 @@ async fn plan_permanent_delete(
 
 /// Why a write-protected file the user chose to keep is not deleted: the
 /// reason [`skip_write_protected`]'s [`Step::Skip`] carries into the job's
-/// report.
-pub const WRITE_PROTECTED_SKIP_REASON: &str = "write-protected: skipped, as chosen; not deleted";
+/// report. It also says how to delete the file after all, because "re-run
+/// the skipped items" deliberately leaves these steps out
+/// ([`crate::plan_from_report`]): the answer was the user's, and only a
+/// new delete, which asks again, may overturn it.
+pub const WRITE_PROTECTED_SKIP_REASON: &str =
+    "write-protected: skipped, as chosen; not deleted (delete it again to be asked once more)";
+
+/// How many files [`write_protected_targets`] checks between two looks at
+/// its [`CancelToken`].
+const CANCEL_CHECK_EVERY: usize = 256;
 
 /// The files a permanent-delete `plan` would remove that this process may
 /// not write -- the ones `rm` would ask about. See the module doc comment.
@@ -280,33 +289,46 @@ pub const WRITE_PROTECTED_SKIP_REASON: &str = "write-protected: skipped, as chos
 /// that fails for any other reason counts as "not write-protected"; the
 /// removal itself then reports what is wrong.
 ///
-/// Blocking (one `lstat` and one `faccessat` per file): call it on the core
-/// runtime, never on the UI thread.
-pub fn write_protected_targets(plan: &Plan) -> Vec<VPath> {
-    plan.steps
-        .iter()
-        .filter_map(|step| match step {
-            Step::Remove {
-                target,
-                mode: RemoveMode::File,
-                ..
-            } if *target.mount() == MountId::local() => Some(target),
-            _ => None,
-        })
-        .filter(|target| {
-            duet_platform::access::is_write_protected(Path::new(target.inner().as_str()))
-                .unwrap_or(false)
-        })
-        .cloned()
-        .collect()
+/// Blocking (one `lstat` and one `faccessat` per file): call it from
+/// `spawn_blocking` on the core runtime, never on the UI thread. Looks at
+/// `cancel` every [`CANCEL_CHECK_EVERY`] files and returns
+/// [`PlannerError::Cancelled`] once it is set.
+pub fn write_protected_targets(
+    plan: &Plan,
+    cancel: &CancelToken,
+) -> Result<Vec<VPath>, PlannerError> {
+    let mut found = Vec::new();
+    let files = plan.steps.iter().filter_map(|step| match step {
+        Step::Remove {
+            target,
+            mode: RemoveMode::File,
+            ..
+        } if *target.mount() == MountId::local() => Some(target),
+        _ => None,
+    });
+    for (i, target) in files.enumerate() {
+        if i % CANCEL_CHECK_EVERY == 0 && cancel.is_cancelled() {
+            return Err(PlannerError::Cancelled);
+        }
+        if duet_platform::access::is_write_protected(Path::new(target.inner().as_str()))
+            .unwrap_or(false)
+        {
+            found.push(target.clone());
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(PlannerError::Cancelled);
+    }
+    Ok(found)
 }
 
 /// `plan` with each file removal whose target is in `keep` replaced by a
 /// [`Step::Skip`] carrying [`WRITE_PROTECTED_SKIP_REASON`]: the "skip them"
 /// answer to the write-protected prompt. Every other step, and every
 /// step's position, is unchanged, so nothing that refers to a step by its
-/// index moves.
+/// index moves. Linear in the plan's length (a hash set over `keep`).
 pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
+    let keep: HashSet<&VPath> = keep.iter().collect();
     let Plan { steps, options, .. } = plan;
     let steps = steps
         .into_iter()
@@ -323,6 +345,12 @@ pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
         })
         .collect();
     Plan::new(steps, options)
+}
+
+/// `true` for a step [`skip_write_protected`] made: a user's "skip it",
+/// which [`crate::plan_from_report`] does not re-run.
+pub(crate) fn is_write_protected_skip(step: &Step) -> bool {
+    matches!(step, Step::Skip { reason, .. } if reason == WRITE_PROTECTED_SKIP_REASON)
 }
 
 #[cfg(test)]
@@ -539,7 +567,10 @@ mod tests {
         )
         .await;
 
-        assert_eq!(write_protected_targets(&plan), vec![vpath_for(&ro)]);
+        assert_eq!(
+            write_protected_targets(&plan, &CancelToken::new()).unwrap(),
+            vec![vpath_for(&ro)]
+        );
     }
 
     #[tokio::test]
@@ -548,7 +579,11 @@ mod tests {
         let a = dir.path().join("a.txt");
         std::fs::write(&a, b"x").unwrap();
         let plan = permanent_plan(&LocalFs, &[vpath_for(&a)]).await;
-        assert!(write_protected_targets(&plan).is_empty());
+        assert!(
+            write_protected_targets(&plan, &CancelToken::new())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// "Skip them": the write-protected file's removal becomes a `Skip`
@@ -567,7 +602,7 @@ mod tests {
 
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let plan = permanent_plan(&*fs, &[vpath_for(&rw), vpath_for(&ro)]).await;
-        let protected = write_protected_targets(&plan);
+        let protected = write_protected_targets(&plan, &CancelToken::new()).unwrap();
         let plan = skip_write_protected(plan, &protected);
 
         assert_eq!(plan.steps.len(), 2);
@@ -602,6 +637,50 @@ mod tests {
         let report = run(fs, plan, state.path()).await;
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(!ro.exists());
+    }
+
+    /// A cancelled request checks nothing and says so.
+    #[test]
+    fn write_protected_targets_stops_when_cancelled() {
+        let plan = Plan::new(
+            vec![Step::Remove {
+                target: vpath_for(Path::new("/tmp/whatever")),
+                mode: RemoveMode::File,
+                depends_on: None,
+            }],
+            PlanOptions::default(),
+        );
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            write_protected_targets(&plan, &cancel),
+            Err(PlannerError::Cancelled)
+        ));
+    }
+
+    /// 100 000 removals, every one of them to be skipped: linear, not
+    /// quadratic (a `Vec::contains` per step took minutes here).
+    #[test]
+    fn skip_write_protected_scales_to_a_hundred_thousand_files() {
+        let paths: Vec<VPath> = (0..100_000)
+            .map(|i| vpath_for(Path::new(&format!("/tmp/many/f{i}"))))
+            .collect();
+        let plan = Plan::new(
+            paths
+                .iter()
+                .map(|target| Step::Remove {
+                    target: target.clone(),
+                    mode: RemoveMode::File,
+                    depends_on: None,
+                })
+                .collect(),
+            PlanOptions::default(),
+        );
+        let started = std::time::Instant::now();
+        let plan = skip_write_protected(plan, &paths);
+        let took = started.elapsed();
+        assert!(plan.steps.iter().all(|s| matches!(s, Step::Skip { .. })));
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
     /// Only file removals are turned into skips: a directory's recursive

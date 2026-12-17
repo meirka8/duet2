@@ -93,7 +93,23 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
     // positional-ordering step kinds depend on.
     let mut redo: BTreeSet<u32> = BTreeSet::new();
     redo.extend(report.errors.iter().map(|failure| failure.step_index));
-    redo.extend(report.skipped.iter().map(|skip| skip.step_index));
+    // A write-protected file the user chose to skip stays skipped: that
+    // was an answer, not a failure, and only a new delete -- which asks
+    // again -- may overturn it. Re-running the `Skip` would only report it
+    // again; it is left out instead (the report's reason says how to
+    // delete the file after all).
+    redo.extend(
+        report
+            .skipped
+            .iter()
+            .filter(|skip| {
+                !original
+                    .steps
+                    .get(skip.step_index as usize)
+                    .is_some_and(crate::deleter::is_write_protected_skip)
+            })
+            .map(|skip| skip.step_index),
+    );
 
     include_consequences(original, &mut redo);
 
@@ -331,6 +347,34 @@ mod tests {
         let redo = plan_from_report(&original, &report);
 
         assert_eq!(redo.steps, vec![copy_file("b.txt", 200)]);
+    }
+
+    /// A write-protected file the user chose to skip (T-5.1.8) is not
+    /// part of "re-run the skipped items": that was the user's answer, and
+    /// only a new delete, which asks again, may overturn it. A failed
+    /// removal in the same job is still re-run.
+    #[test]
+    fn a_skipped_write_protected_file_is_not_rerun() {
+        let original = crate::deleter::skip_write_protected(
+            Plan::new(
+                vec![remove("/d/ro", None), remove("/d/locked", None)],
+                PlanOptions::default(),
+            ),
+            &[vpath("/d/ro")],
+        );
+        let report = JobReport {
+            skipped: vec![SkipEntry {
+                step_index: 0,
+                path: vpath("/d/ro"),
+                reason: crate::deleter::WRITE_PROTECTED_SKIP_REASON.to_string(),
+            }],
+            errors: vec![failure(1)],
+            ..JobReport::default()
+        };
+
+        let redo = plan_from_report(&original, &report);
+
+        assert_eq!(redo.steps, vec![remove("/d/locked", None)]);
     }
 
     /// `docs/commands.md`'s own title for this command is "re-run the
