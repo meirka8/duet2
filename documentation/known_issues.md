@@ -596,14 +596,29 @@ come first for that reason; the first of them is closed.
   still differs from TC is listed in "FR-SEL-03: what the mask dialog
   does differently from TC" below.
 - **FR-SEL-02: Space toggles the selection but does not compute a
-  directory's size.** `duet-index`'s `DirSizeService` is built and
-  tested and has no caller in `duet-ui`; its cache is also not
-  persisted (T-3.2.8).
-- **FR-SEL-04: the selection is cleared when a job finishes.** The
-  post-job reread loads a fresh model. `selection.restore_selection_after_operation`
-  is in `docs/config-schema.md` and is read nowhere. Related: the
-  directory watcher (T-3.2.5) is not connected to the UI, so a change
-  made outside Duet appears only after a reread.
+  directory's size.** *Closed 2026-12-17 (branch
+  `feature/G3-selection-refresh-dirsize`)*: Space on a directory toggles
+  its selection and computes its recursive size on a worker thread; the
+  size cell reads "computing…" meanwhile, then the size, and the footer's
+  selected and total bytes count it, as TC's do. Leaving the directory,
+  a reread or closing the tab cancels the walk. What differs from TC:
+  the size is apparent bytes (hard links counted each time, symlinks
+  not followed, other filesystems not skipped); sorting by size still
+  orders directories by their inode size, not the computed one; a
+  subdirectory that cannot be read adds nothing instead of being
+  reported; and computed sizes are not kept across a reread or a
+  restart (T-3.2.8: a persisted cache keyed on the top directory's
+  `(dev, ino, mtime)` would serve stale sizes after a change deep
+  inside it).
+- **FR-SEL-04: the selection is cleared when a job finishes.** *Closed
+  2026-12-17 (branch `feature/G3-selection-refresh-dirsize`)*: a reread
+  keeps the selected entries that still exist selected and the cursor on
+  its entry (on the same row if the entry is gone). The reread after a
+  finished job follows `selection.restore_selection_after_operation`
+  (default on); the reread after a command-line command always keeps
+  the selection. Still open: the directory watcher (T-3.2.5) is not
+  connected to the UI, so a change made outside Duet appears only after
+  a reread, and there is no reread key yet (`panel.reread` is unbound).
 - **FR-NAV-06: the sort settings are ignored and sorting needs the
   mouse.** `panels.sort_directories_first`, `natural_sort` and
   `case_sensitive_sort` are read nowhere (directories are always first,
