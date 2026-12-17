@@ -826,7 +826,10 @@ until it lands, none of this is visible in the app.
   opening it needs a passphrase prompt (udisks `Encrypted.Unlock`), which
   is not built. An unlocked volume is listed and mounts normally, but
   ejecting its drive fails: the volume is unmounted, the LUKS mapping is
-  not locked, and udisks refuses to power the drive off while it is open.
+  not locked, and udisks refuses to power the drive off while it is open
+  (reported as the drive still being in use, below). Eject is not offered
+  at all for a drive that carries `/` or another mount that may not be
+  unmounted.
 - **GVFS mounts are listed, not managed.** They are reachable through
   `gvfsd-fuse` (FR-VFS-07's minimum), but cannot be unmounted from Duet:
   that needs GVFS's own D-Bus unmount call, not built. If the GVFS
@@ -843,10 +846,22 @@ until it lands, none of this is visible in the app.
   and card readers, blank disks, swap. Nothing can be done with them in a
   file manager.
 - **The busy report sees only processes Duet may inspect.** Other users'
-  processes (and every process under `hidepid` `/proc`) are invisible to
-  an unprivileged scan; the message then says "and possibly processes of
-  other users" instead of claiming the list is complete. Only working
-  directories and open files are checked, not memory-mapped files.
+  processes are unreadable to an unprivileged scan, and with `/proc`
+  mounted `hidepid=` they are not even listed. Both are detected (a
+  refused read; the `hidepid` option in the mount table) and the message
+  then says "and possibly processes of other users" instead of claiming
+  the list is complete. The scan also stops after 2 s and says the same.
+  Checked: each thread's working directory and every open descriptor.
+  **Not seen**: memory-mapped files, a loop device backed by an image on
+  the mount, a swap file on it.
+- **A drive still in use after its volumes are unmounted** (open LUKS
+  mapping, active swap partition, a mount Duet does not list) makes eject
+  fail with "the drive is still in use (encrypted container, swap, or
+  another mount)", without naming a process: there is none to name.
+- **Losing the system bus is not recovered from.** If the D-Bus
+  connection to udisks closes (dbus-daemon restarted), udisks is reported
+  unavailable and stays so until Duet restarts; the mount table and GVFS
+  keep updating. A udisksd restart, by contrast, is followed.
 - **A GVFS mount can show up a moment late.** The list is re-read on
   GVFS's `MountTracker` signal, which can arrive before `gvfsd-fuse` shows
   the new directory; the next mount-table change or GVFS signal catches
