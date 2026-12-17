@@ -675,9 +675,35 @@ come first for that reason; the first of them is closed.
   *Closed 2026-12-17 (`feature/G3-stacked-panels`)*:
   `panel.toggle_horizontal_split` (palette) stacks the panels, left one
   on top, and back; the choice is saved as `panels.orientation`.
-  `Ctrl+Left`/`Ctrl+Right` resize in both arrangements (Left shrinks the
-  first panel, which is the top one when stacked). There is no default
-  key, as in TC 11, and no menu entry, since Duet has no menu bar.
+  `Ctrl+Shift+Left`/`Ctrl+Shift+Right` resize in both arrangements, and
+  `Ctrl+Shift+Up`/`Ctrl+Shift+Down` when stacked (Left/Up shrink the
+  first panel, which is the top one when stacked); stacked, each panel
+  keeps at least a quarter of the height. There is no default key for
+  the toggle, as in TC 11, and no menu entry, since Duet has no menu bar.
+- **`Ctrl+Left`/`Ctrl+Right` resized the splitter instead of TC's
+  transfer.** From d6646c4 these keys moved the splitter, undocumented,
+  shadowing TC's `cm_TransferLeft`/`cm_TransferRight`. *Closed
+  2026-12-17 (`feature/G3-stacked-panels`)*: they open the directory
+  under the cursor (the current directory on a file or `..`) in the left
+  or right panel (top or bottom when stacked), and the splitter moved to
+  `Ctrl+Shift` + arrow keys (design.md Appendix A.4). One difference
+  from TC remains: with text in the command line TC moves the
+  command-line cursor by a word, while in Duet the key does nothing
+  until the command line itself has the focus. The TC semantics come
+  from its documentation and have not been checked against a running
+  TC 11 (`uncertain` in `docs/keymap-tc.csv`).
+- **Settings written by the UI could replace a hand-edited
+  `settings.toml`.** Every save of the splitter ratio, a column layout
+  (and, on this branch, the orientation) fell back to an empty document
+  when the file failed to load, so one typo followed by one splitter
+  drag left a file with a single key; two saves at once could also lose
+  one of the changes. The hotlist save had the same fallback for
+  `hotlist.toml`. *Closed 2026-12-17 (`feature/G3-stacked-panels`)*: all
+  of these go through one writer (`duet_config::SettingsWriter`) that
+  coalesces changes and creates the file only when it is missing; a file
+  that does not parse is left alone, the user gets one notice, and the
+  change is written with the next one once the file is fixed. The
+  hotlist save also starts empty only when `hotlist.toml` is missing.
 - **FR-OPS-03: no current-file progress.** The operation manager shows
   the job's totals only; the per-file fields are always 0.
 - **FR-OPS-02: queued jobs could not be reordered from the UI.**
@@ -687,9 +713,9 @@ come first for that reason; the first of them is closed.
 - **Smaller**: the cursor row looked the same in the active and the
   target panel (FR-NAV-02; *closed 2026-12-17*, branch
   `feature/G3-stacked-panels`: the target panel draws its cursor as a
-  dashed `cursor_inactive` frame; while the command line or a dialog has
-  the focus, the panel the user came from keeps the filled cursor, but
-  its header and border show it inactive); "lock with directory changes allowed" has
+  2 px `cursor_inactive` frame; while the command line or a dialog has
+  the focus, the panel the user came from stays the active one, cursor,
+  header and border alike); "lock with directory changes allowed" has
   no behaviour of its own (FR-NAV-03); the footer counted directories in
   "m files" and added a selected directory's inode size to x so x could
   exceed y (FR-SEL-05; *closed 2026-12-17*, branch
