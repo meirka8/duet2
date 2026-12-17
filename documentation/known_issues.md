@@ -675,9 +675,12 @@ come first for that reason; the first of them is closed.
   "≥ size" and a notice says how many folders were skipped. A directory
   that cannot be read at all shows `<DIR>` again and a notice says why.
   What differs from TC: TC enters mount points and counts each hard link;
-  computed sizes are not kept across a reread or a restart (T-3.2.8: a
-  persisted cache keyed on the top directory's `(dev, ino, mtime)` would
-  serve stale sizes after a change deep inside it).
+  computed sizes are not kept across a restart (T-3.2.8: a persisted
+  cache keyed on the top directory's `(dev, ino, mtime)` would serve
+  stale sizes after a change deep inside it). Across a reread (F2, a
+  finished job, a live refresh) they are kept unless the folder's own
+  modification time moved -- see "T-3.2.5: what live refresh does not
+  do".
 - **FR-SEL-04: the selection is cleared when a job finishes.** *Closed
   2026-12-17 (branch `feature/G3-selection-refresh-dirsize`)*: a reread
   keeps the selected entries that still exist selected and the cursor on
@@ -846,42 +849,72 @@ come first for that reason; the first of them is closed.
 **Found during:** connecting `duet-index`'s watcher to the panels
 (branch `feature/G3-live-refresh`, 2026-12-18; G3 audit "not blocking"
 note). The visible tab of each panel follows changes other programs
-make to its directory (`panels.auto_refresh`, default on). What it
+make to its directory (`panels.auto_refresh`, default on). When the
+shown directory is deleted, renamed away or replaced by a file, the
+panel moves up to the nearest directory that still exists, with the
+cursor on the vanished name if an entry of that name is there, and a
+notice says so (TC's behaviour); one that can no longer be read keeps
+its listing, says so once and stops being watched. What live refresh
 does not do:
 
-- **It rereads the whole directory, not a diff.** `DirectoryModel::apply_diff`
-  (T-3.2.7) is not built, so each refresh lists the directory again and
-  rebuilds the model on the UI thread. Rereads are throttled to one per
-  500 ms, and to eight times what the last one cost (up to 5 s) for a
-  very large directory under constant change, so the UI thread spends at
-  most about an eighth of its time on them; such a directory updates
-  less often than a small one. *To close:* T-3.2.7's diff path.
+- **It rereads the whole directory, not a diff, and not within 100 ms
+  of every change.** `DirectoryModel::apply_diff` (T-3.2.7) is not
+  built, so each refresh lists the directory again and rebuilds the
+  model on the UI thread. The first change after a quiet spell shows
+  after the 50 ms debounce plus one listing; changes that keep coming
+  show at most every 500 ms, and a very large directory under constant
+  change (where a rebuild itself is slow) every 8× the rebuild's cost,
+  up to every 5 s, so the UI thread spends at most about an eighth of
+  its time on them. *To close:* T-3.2.7's diff path.
 - **A computed folder size is not dropped when something deep inside the
   folder changes.** The watch is non-recursive: it sees a folder created,
   deleted, renamed or touched, and drops that folder's computed size
   then (and whenever the folder's own modification time moved), but a
   file growing two levels down leaves the old size showing until Space
-  or F2.
-- **When the shown directory itself is deleted, the panel keeps showing
-  its last listing.** TC goes up to the nearest existing parent; Duet
-  logs the failed reread (debug level) and waits for the user to
-  navigate.
+  is pressed on it again. F2 and the reread after a job keep computed
+  sizes by the same rule (the folder's own modification time), so they
+  do not clear such a size either.
 - **Network and FUSE mounts are polled every 1 to 30 seconds** (faster
   while they change), in addition to inotify, which only sees changes
   made through this machine. A directory on such a mount shows a change
-  made elsewhere up to 30 s late.
-- **Out of inotify watches, the panel polls instead** (same interval),
-  and one warning is logged per session. Raising
-  `fs.inotify.max_user_watches` / `max_user_instances` restores immediate
-  updates.
+  made elsewhere up to 30 s late; the panel's footer says "polling for
+  changes".
+- **Out of inotify watches or instances, the panel polls instead** (same
+  interval; the footer says "polling for changes"), and one warning per
+  session names the limit: `fs.inotify.max_user_watches`,
+  `fs.inotify.max_user_instances`, or Duet's own open-file limit
+  (`ulimit -n`). Raising it restores immediate updates.
+- **A hung network mount can stall live refresh for its panel.** Pointing
+  the watch (`statfs`, `inotify_add_watch`) runs on the core runtime's
+  blocking pool, one job per panel; on a hard NFS mount whose server is
+  gone those calls may not return, and that panel's watch then stays on
+  the previous directory (one blocked thread per panel, not per
+  navigation). Listing such a directory hangs the same way, so the panel
+  shows it loading anyway.
 - **A quick search or filter holds refreshes back** until it ends (a
   refresh would drop the filter or move the match); the listing then
   catches up within half a second.
+- **Symlinks:** a symlink in the directory that is pointed elsewhere by
+  removing and recreating it shows as such; one retargeted in place
+  (`ln -sfn` replaces it, which is seen) is fine, but a change inside the
+  symlink's target is not seen. A panel showing a directory reached
+  through a symlink watches the directory the link pointed to when the
+  watch was set up; if the link is retargeted, the panel follows the new
+  target only on the next navigation or F2.
+- **Names that are not valid UTF-8** are compared as the listing stores
+  them (with invalid bytes replaced), so two names in one directory that
+  differ only in invalid bytes are one name to live refresh: selecting
+  one and refreshing may select both, and a computed size may land on
+  either.
 - **Not refreshed live:** the Tree view's own directory tree, a fed search
   listing (it is not the directory's listing; F2 re-stats its entries),
-  and hidden tabs (each rereads, if its directory changed, when shown).
+  and hidden tabs (each compares what it shows with the disk when shown
+  again and rereads if they differ). In Brief and Thumbnails views a
+  refresh does not keep the view's scroll position anchored as the Full
+  view does.
 - **`panels.auto_refresh` is read at startup**, like the other panel
-  settings; changing it takes effect at the next start.
+  settings; changing it takes effect at the next start. With it off the
+  footer says "auto-refresh off".
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 
