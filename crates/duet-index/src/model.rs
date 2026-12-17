@@ -34,6 +34,47 @@ impl SelectionStats {
     }
 }
 
+/// See [`DirectoryModel::visible_names`]: what a worker thread needs to
+/// match names without touching the model.
+#[derive(Debug, Clone)]
+pub struct VisibleNames {
+    generation: u64,
+    ids: Vec<u32>,
+    is_dir: Vec<bool>,
+    ends: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+impl VisibleNames {
+    /// The model's [`DirectoryModel::generation`] when this was taken.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The ids, ascending, of the entries whose `(name, is_directory)`
+    /// satisfies `pred` -- ready for [`DirectoryModel::set_selected_ids`].
+    /// Ascending without a sort: the snapshot is taken in id order.
+    pub fn matching_ids(&self, mut pred: impl FnMut(&[u8], bool) -> bool) -> Vec<u32> {
+        let mut start = 0;
+        let mut ids = Vec::new();
+        for (i, &end) in self.ends.iter().enumerate() {
+            if pred(&self.bytes[start..end], self.is_dir[i]) {
+                ids.push(self.ids[i]);
+            }
+            start = end;
+        }
+        ids
+    }
+}
+
 /// The panel model a single tab owns (design.md §9.2):
 ///
 /// ```text
@@ -234,11 +275,10 @@ impl DirectoryModel {
 
     /// Selects (`select == true`) or deselects every *visible* entry
     /// (`order()`) for which `pred` holds, and returns how many entries
-    /// changed state -- what select/unselect by mask (FR-SEL-03, Num + /
-    /// Num −) runs over a 100k-entry listing. The matches are gathered and
-    /// sorted by id before they touch the bitmap: `order()` is in display
-    /// order, and `RoaringBitmap` takes ascending ids several times faster
-    /// than scattered ones (`benches/benches/mask_select.rs`).
+    /// changed state. Runs on the caller's thread; for a whole-listing
+    /// match that must not block the UI (select by mask on a 1M-entry
+    /// listing), take a [`Self::visible_names`] snapshot, match it on a
+    /// worker and hand the result to [`Self::set_selected_ids`].
     pub fn set_selected_where(
         &mut self,
         select: bool,
@@ -251,9 +291,27 @@ impl DirectoryModel {
             .filter(|&ix| pred(&self.entries, EntryId::new(ix)))
             .collect();
         ids.sort_unstable();
+        self.set_selected_ids(select, &ids)
+    }
+
+    /// Selects or deselects `ids` and returns how many changed state.
+    /// `ids` should be ascending: `RoaringBitmap` takes ascending ids
+    /// several times faster than scattered ones
+    /// (`benches/benches/mask_select.rs`). Ids no longer live (the
+    /// listing changed since they were computed) are skipped; callers that
+    /// matched against a snapshot should still compare
+    /// [`VisibleNames::generation`] with [`Self::generation`] first, since
+    /// a re-sort or filter can change what is visible.
+    pub fn set_selected_ids(&mut self, select: bool, ids: &[u32]) -> u64 {
         let mut changed = 0;
-        for ix in ids {
+        for &ix in ids {
+            if ix as usize >= self.entries.len() {
+                continue;
+            }
             let id = EntryId::new(ix);
+            if self.entries.is_tombstoned(id) {
+                continue;
+            }
             if select {
                 if self.selection.insert(ix) {
                     changed += 1;
@@ -265,6 +323,41 @@ impl DirectoryModel {
             }
         }
         changed
+    }
+
+    /// An owned copy of the visible entries' names and kinds, to match
+    /// against off the UI thread: one contiguous byte buffer plus an end
+    /// offset per entry. Walked in id order, which is the order the names
+    /// sit in the arena, rather than display order: a 1M-entry listing
+    /// copies in a fraction of the time a display-order walk takes
+    /// (`benches/benches/mask_select.rs`, `snapshot`), and the matches
+    /// come out ascending, as [`Self::set_selected_ids`] wants them.
+    pub fn visible_names(&self) -> VisibleNames {
+        let total = self.entries.len();
+        let mut visible = vec![false; total];
+        for &ix in &self.order {
+            visible[ix as usize] = true;
+        }
+        let len = self.order.len();
+        let mut snapshot = VisibleNames {
+            generation: self.generation,
+            ids: Vec::with_capacity(len),
+            is_dir: Vec::with_capacity(len),
+            ends: Vec::with_capacity(len),
+            bytes: Vec::with_capacity(len * 16),
+        };
+        for (ix, _) in visible.iter().enumerate().filter(|(_, v)| **v) {
+            let id = EntryId::new(ix as u32);
+            snapshot.ids.push(ix as u32);
+            snapshot
+                .is_dir
+                .push(self.entries.kind(id) == EntryKind::Directory);
+            snapshot
+                .bytes
+                .extend_from_slice(self.entries.name(id).as_bytes());
+            snapshot.ends.push(snapshot.bytes.len());
+        }
+        snapshot
     }
 
     pub fn clear_selection(&mut self) {
@@ -852,5 +945,36 @@ mod tests {
         assert_eq!(model.set_selected_where(false, not_dir), 2);
         let stats = model.selection_stats();
         assert_eq!((stats.count, stats.dirs, stats.total_bytes), (1, 1, 0));
+    }
+
+    #[test]
+    fn a_visible_names_snapshot_matches_like_set_selected_where() {
+        let mut model = DirectoryModel::new();
+        let mut meta = Metadata::minimal(EntryKind::File);
+        meta.size = 10;
+        for name in ["b.rs", "a.rs", "c.txt"] {
+            model.entries_mut().push(name, &meta);
+        }
+        let mut dir = Metadata::minimal(EntryKind::Directory);
+        dir.size = 4096;
+        model.entries_mut().push("d.rs", &dir);
+        model.sort_by(SortColumn::Name, true);
+
+        let snapshot = model.visible_names();
+        assert_eq!(snapshot.len(), 4);
+        assert_eq!(snapshot.generation(), model.generation());
+        let ids = snapshot.matching_ids(|name, is_dir| !is_dir && name.ends_with(b".rs"));
+        assert_eq!(
+            ids,
+            [0, 1],
+            "ascending ids of b.rs and a.rs, not the directory"
+        );
+        assert_eq!(model.set_selected_ids(true, &ids), 2);
+        assert_eq!(model.selection_stats().total_bytes, 20);
+        assert_eq!(
+            model.set_selected_ids(false, &[1, 99]),
+            1,
+            "an unknown id is skipped"
+        );
     }
 }
