@@ -3416,7 +3416,7 @@ impl Default for TabRestore {
 ///
 /// Read once from `settings.toml`'s `[selection] mouse_mode`
 /// (`duet_config::settings::Selection::mouse_mode`) by
-/// `workspace::load_mouse_mode` and threaded down through
+/// `workspace::file_table_settings` and threaded down through
 /// `Panel`/`FileTable::new` to every `FileTableDelegate` in the
 /// workspace -- there is no live-reload path yet (same as
 /// `splitter_ratio`'s initial value), so this is fixed for the process's
@@ -3750,7 +3750,7 @@ impl FileTable {
     /// out of the live model instead, per `navigate_to`'s doc comment).
     ///
     /// `mouse_mode`: FR-SEL-06, see [`MouseMode`]'s doc comment -- read
-    /// once from `settings.toml` by `workspace::load_mouse_mode` and
+    /// once from `settings.toml` by `workspace::file_table_settings` and
     /// passed down unchanged from every tab-creating call in `Panel`.
     ///
     /// `pub(crate)`, not `pub`: only `Panel::add_tab_entry` ever

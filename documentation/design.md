@@ -337,6 +337,7 @@ Dependency rule (CI-enforced by `cargo-deny`-style graph lint): `duet-ui` and `d
 ### 8.2 Process and thread model
 
 - **Main/UI thread.** Runs GPUI's event loop and the foreground executor. Does no I/O, no `stat`, no hashing, no syscalls that can block on a network filesystem. Ever. This one rule is most of NFR-02.
+- **Startup sequence.** `duet_ui::run` reads every config document the shell needs to start (`settings.toml`, `session.json` and a `stat` per restored tab, `hotlist.toml`, the interrupted-operation journal scan, both theme files) once, as `StartupConfig`, *before* it marks the UI thread and opens the window; the workspace and the app-wide installs read fields of it, never files. Later changes arrive through `duet_config::watch` on a background thread, or are written by the app itself through the settings and state writers; anything else read after startup (mask and command-line history, icon tables, sort settings, a theme file after a light/dark switch) is read on the core runtime and handed back over a channel.
 - **I/O runtime.** A multi-threaded Tokio runtime for VFS work: listings, remote protocols, archive reads. Sized to `min(8, cpus)`.
 - **Operation workers.** Separate from the I/O runtime so that a saturated copy queue cannot starve interactive listing. Default concurrency: one worker per distinct *device* for rotational media (detected via `/sys/block/*/queue/rotational`), up to four for NVMe, configurable.
 - **CPU pool.** Rayon for hashing, thumbnail decode, bulk sort, and content search.
@@ -677,7 +678,7 @@ shell = "$SHELL"
 
 The NFR targets in §6.8 are met by five specific decisions, each with an owning task:
 
-1. **Nothing blocking on the UI thread.** Enforced by a debug-build assertion: a guard on the UI thread that panics if a syscall wrapper from `duet-vfs` is entered (T-3.1.6).
+1. **Nothing blocking on the UI thread.** Enforced by a debug-build assertion: a guard on the UI thread that panics if a syscall wrapper from `duet-vfs` is entered (T-3.1.6), mirrored in `duet-config` (`duet_config::guard`) for config reads, writes and migration backups, which use `std::fs` below `duet-vfs`.
 2. **Struct-of-arrays entry storage with an interned name arena** (§9.2) — kills allocation pressure and cache misses on the sort/scan path.
 3. **Streaming listings with frame-cadence flushes** — decouples "directory is huge" from "UI is stuck".
 4. **Virtualised rendering** — the table renders O(visible), not O(entries), and formats strings only for visible rows.

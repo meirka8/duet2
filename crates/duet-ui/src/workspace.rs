@@ -67,7 +67,7 @@ use crate::panel::{Panel, bind_panel_keys};
 use crate::recovery_dialog::{RecoveryDialogState, bind_recovery_dialog_keys};
 use crate::rename_dialog::RenameDialogState;
 use crate::search_dialog::{SearchDialogState, SearchMemory, bind_search_dialog_keys};
-use crate::theme_controller::ThemeController;
+use crate::theme_controller::{ThemeController, ThemeFiles};
 use crate::trash_dialog::{TrashDialogState, bind_trash_dialog_keys};
 use crate::view_mode::ViewMode;
 use crate::viewer::{QuickTarget, ViewerState};
@@ -386,8 +386,86 @@ fn bind_workspace_keys(cx: &mut App) {
     ]);
 }
 
+/// Everything the shell reads from disk to start: `settings.toml`, the
+/// session's tabs, the hotlist, the interrupted-operation scan and both
+/// theme files. [`run`] loads it once, before the window opens and before
+/// the UI thread is marked ("the UI thread does no I/O"); `run` and
+/// [`Workspace::new`] then read fields instead of files. Later changes
+/// reach the running app through `duet_config::watch` (sort settings,
+/// theme files) or are written by the app itself.
+pub(crate) struct StartupConfig {
+    settings_path: Option<PathBuf>,
+    settings: duet_config::Settings,
+    session_path: Option<PathBuf>,
+    /// Each panel's restored tabs and active index
+    /// ([`resolve_panel_session`]: tabs whose directory is gone are
+    /// dropped, which takes a `stat` each, so it is done here too; the
+    /// fallback tab opens in the process's working directory).
+    left_tabs: (Vec<SessionTab>, usize),
+    right_tabs: (Vec<SessionTab>, usize),
+    /// A `session.json` that exists but did not load (T-4.3.7).
+    session_notice: Option<String>,
+    hotlist_path: Option<PathBuf>,
+    hotlist_entries: Vec<HotlistEntry>,
+    state_dir: Option<PathBuf>,
+    /// T-5.2.5's startup recovery scan (FR-OPS-07).
+    recovery_reports: Vec<RecoveryReport>,
+    recovery_scan_notice: Option<String>,
+    themes: ThemeFiles,
+}
+
+impl StartupConfig {
+    /// Reads every startup document from its XDG location. Blocking I/O:
+    /// call it before marking the UI thread, or off it. Never fails: each
+    /// document degrades to its default the way its loader documents.
+    pub(crate) fn load() -> Self {
+        let settings_path = duet_config::paths::settings_path().ok();
+        let settings = settings_path
+            .as_deref()
+            .map(read_settings)
+            .unwrap_or_default();
+        let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let session_path = duet_config::paths::session_path().ok();
+        let (session, session_notice) = session_path
+            .as_deref()
+            .map(load_session_with_notice)
+            .unwrap_or((None, None));
+        let left_tabs = resolve_panel_session(session.as_ref().map(|s| &s.left), &initial_dir);
+        let right_tabs = resolve_panel_session(session.as_ref().map(|s| &s.right), &initial_dir);
+        let hotlist_path = duet_config::paths::hotlist_path().ok();
+        let hotlist_entries = hotlist_path
+            .as_deref()
+            .map(load_hotlist_entries)
+            .unwrap_or_default();
+        let state_dir = duet_config::paths::duet_state_dir().ok();
+        let (recovery_reports, recovery_scan_notice) = state_dir
+            .as_deref()
+            .map(scan_startup_recovery_reports)
+            .unwrap_or_default();
+        Self {
+            settings_path,
+            settings,
+            session_path,
+            left_tabs,
+            right_tabs,
+            session_notice,
+            hotlist_path,
+            hotlist_entries,
+            state_dir,
+            recovery_reports,
+            recovery_scan_notice,
+            themes: ThemeFiles::load(),
+        }
+    }
+}
+
 /// Opens the Duet application window.
 pub fn run() {
+    // Every config document the shell needs to start, read here, before
+    // the UI thread is marked below: `Workspace::new` and the app-wide
+    // installs read fields of this, not files.
+    let mut startup = StartupConfig::load();
+
     // T-3.1.6's UI-thread blocking guard, armed. `duet-vfs`'s every
     // `LocalFs` syscall wrapper `debug_assert!`s that it is *not* on the
     // thread flagged here, so a directory listing, `stat`, or copy that
@@ -399,6 +477,10 @@ pub fn run() {
     // drives the UI on this same thread, so marking it here is marking
     // the UI thread.
     duet_vfs::local::mark_ui_thread();
+    // The same guard for `duet-config`, which reads and writes with
+    // `std::fs` below `duet-vfs`: config I/O on this thread from here on
+    // panics in a debug build.
+    duet_config::guard::mark_ui_thread();
 
     // Kept alive for the whole process lifetime by living in this
     // function's stack frame, which does not return until
@@ -434,11 +516,7 @@ pub fn run() {
 
         // T-4.2.6: the icon tables load on the Tokio runtime; every
         // window refreshes once they are in.
-        let (icon_theme, show_icons) = duet_config::paths::settings_path()
-            .ok()
-            .as_deref()
-            .map(load_icon_settings)
-            .unwrap_or((None, true));
+        let (icon_theme, show_icons) = icon_settings(&startup.settings);
         crate::icons::IconCache::install(cx, tokio_handle.clone(), icon_theme, show_icons);
         // FR-NAV-06: the three sort settings, read and watched off the UI
         // thread; tables re-sort when they arrive or change.
@@ -446,21 +524,12 @@ pub fn run() {
         // T-5.3.3: which cut markers to emit, read once like the rest.
         CutMarks::install(
             cx,
-            duet_config::paths::settings_path()
-                .ok()
-                .as_deref()
-                .map(load_cut_marker_convention)
-                .unwrap_or_default(),
+            CutMarkerConvention::from_settings_str(
+                &startup.settings.clipboard.cut_marker_convention,
+            ),
         );
         // T-5.3.4: `[associations.overrides]`, read once like the rest.
-        LaunchSettings::install(
-            cx,
-            duet_config::paths::settings_path()
-                .ok()
-                .as_deref()
-                .map(load_association_overrides)
-                .unwrap_or_default(),
-        );
+        LaunchSettings::install(cx, startup.settings.associations.overrides.clone());
 
         let bounds = Bounds::centered(None, size(px(1024.0), px(700.0)), cx);
         // The window's own titlebar text/traffic-light metadata --
@@ -491,8 +560,16 @@ pub fn run() {
                 // behaviour this one-shot call cannot provide on its own.
                 duet_widgets::compat::sync_theme_with_window(window, cx);
 
-                let workspace = cx.new(|cx| Workspace::new(window, cx, tokio_handle.clone()));
-                let theme = ThemeController::install(window, cx, workspace.clone());
+                let themes = std::mem::take(&mut startup.themes);
+                let workspace =
+                    cx.new(|cx| Workspace::new(window, cx, tokio_handle.clone(), startup));
+                let theme = ThemeController::install(
+                    window,
+                    cx,
+                    workspace.clone(),
+                    themes,
+                    tokio_handle.clone(),
+                );
                 workspace.update(cx, |ws, cx| {
                     ws.theme = Some(theme);
                     cx.notify();
@@ -1156,7 +1233,7 @@ pub struct Workspace {
     /// `operations.confirm_delete` (`"always"` | `"non_empty_dirs"` |
     /// `"never"`), read once at startup the same way every other
     /// `settings.toml`-derived field in this struct is (see
-    /// `load_confirm_delete_policy`). Kept as the raw string, matching
+    /// `StartupConfig`). Kept as the raw string, matching
     /// `duet_config::Operations`'s own representation -- there is no
     /// `duet-ui`-side enum for it and one value's worth of `match` doesn't
     /// earn one.
@@ -1169,7 +1246,7 @@ pub struct Workspace {
     /// Shift+F8, which forces permanent regardless.
     delete_default_permanent: bool,
     /// `operations.default_conflict_policy`, read once at startup (see
-    /// `load_default_conflict_choice`): the choice the F5/F6 dialog opens
+    /// `StartupConfig`): the choice the F5/F6 dialog opens
     /// with.
     default_conflict_choice: ConflictChoice,
 
@@ -1364,18 +1441,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
         tokio_handle: tokio::runtime::Handle,
+        startup: StartupConfig,
     ) -> Self {
-        let settings_path = duet_config::paths::settings_path().ok();
-        let orientation = settings_path
-            .as_deref()
-            .map(load_panel_orientation)
-            .unwrap_or_default();
+        let StartupConfig {
+            settings_path,
+            settings,
+            session_path,
+            left_tabs: (left_tabs, left_active),
+            right_tabs: (right_tabs, right_active),
+            session_notice: pending_notice,
+            hotlist_path,
+            hotlist_entries,
+            state_dir,
+            recovery_reports,
+            recovery_scan_notice,
+            themes: _,
+        } = startup;
+        let orientation = panel_orientation(&settings);
         // The stored ratio, raw; the stacked range applies when drawing
         // (`Self::effective_ratio`), so stacking never rewrites it.
-        let splitter_ratio = settings_path
-            .as_deref()
-            .map(load_splitter_ratio)
-            .unwrap_or(0.5)
+        let splitter_ratio = settings
+            .panels
+            .splitter_ratio
             .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
         // The app-wide writers (one per app, not per window, so windows
         // never race each other on the same file); a failed settings save
@@ -1403,46 +1490,14 @@ impl Workspace {
             }
         })
         .detach();
-        let file_table_settings = FileTableSettings {
-            mouse_mode: settings_path
-                .as_deref()
-                .map(load_mouse_mode)
-                .unwrap_or_default(),
-            quick_search_default_mode: settings_path
-                .as_deref()
-                .map(load_quick_search_default_mode)
-                .unwrap_or_default(),
-            quick_search_idle_timeout: settings_path
-                .as_deref()
-                .map(load_quick_search_idle_timeout)
-                .unwrap_or(Duration::from_millis(1200)),
-            default_view: settings_path
-                .as_deref()
-                .map(load_default_view)
-                .unwrap_or_default(),
-            remember_view_per_tab: settings_path
-                .as_deref()
-                .map(load_remember_view_per_tab)
-                .unwrap_or(true),
-            auto_refresh: settings_path
-                .as_deref()
-                .map(load_auto_refresh)
-                .unwrap_or(true),
-        };
+        let file_table_settings = file_table_settings(&settings);
         // T-4.2.4: the one column layout every tab in both panels renders
         // from (see `columns.rs`), read once from `[panels.layouts.full]`
         // (built-in default when absent or unusable). Owned by the two
         // `Panel`s (every tab holds a handle); observed here to persist
         // each change any table publishes to `settings.toml` through the
         // settings writer, like `splitter_ratio`.
-        let column_layouts = cx.new(|_| {
-            ColumnLayoutStore::new(
-                settings_path
-                    .as_deref()
-                    .map(load_column_layout)
-                    .unwrap_or_default(),
-            )
-        });
+        let column_layouts = cx.new(|_| ColumnLayoutStore::new(column_layout(&settings)));
         cx.observe(&column_layouts, |this, store, cx| {
             let layout = store.read(cx).full().to_config();
             this.persist_column_layout(layout);
@@ -1450,29 +1505,16 @@ impl Workspace {
         .detach();
         // T-5.2.6: the two `[operations]`/`[trash]` values F8 needs, read
         // once here alongside every other `settings.toml`-derived default.
-        let confirm_delete = settings_path
-            .as_deref()
-            .map(load_confirm_delete_policy)
-            .unwrap_or_else(|| duet_config::Settings::default().operations.confirm_delete);
-        let delete_default_permanent = settings_path
-            .as_deref()
-            .map(load_delete_default_permanent)
-            .unwrap_or(false);
-        let default_conflict_choice = settings_path
-            .as_deref()
-            .map(load_default_conflict_choice)
-            .unwrap_or(ConflictChoice::Ask);
-        let restore_selection_after_operation = settings_path
-            .as_deref()
-            .map(load_restore_selection_after_operation)
-            .unwrap_or(true);
+        let confirm_delete = settings.operations.confirm_delete.clone();
+        let delete_default_permanent = delete_default_permanent(&settings);
+        let default_conflict_choice =
+            ConflictChoice::from_setting(&settings.operations.default_conflict_policy);
+        let restore_selection_after_operation =
+            settings.selection.restore_selection_after_operation;
 
         // T-5.3.5: the command line runs `terminal.shell` with the active
         // panel's directory as cwd; its history lives under the state dir.
-        let shell = settings_path
-            .as_deref()
-            .map(load_shell)
-            .unwrap_or_else(|| crate::command_line::resolve_shell("$SHELL"));
+        let shell = crate::command_line::resolve_shell(&settings.terminal.shell);
         let history_path = duet_config::paths::cmdline_history_path().ok();
         let mask_history =
             crate::mask_dialog::MaskHistoryStore::new(duet_config::paths::mask_history_path().ok());
@@ -1519,11 +1561,10 @@ impl Workspace {
         });
 
         // T-4.2.1: the process's current directory is every fallback tab's
-        // fallback directory -- same directory the T-4.1.1 executor-wiring
-        // demo below counts, so the status bar's "N entries in <dir>" line
-        // and a freshly-installed left panel's actual row count are
-        // checkable against each other.
-        let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // fallback directory (`StartupConfig::load`) -- same directory the
+        // T-4.1.1 executor-wiring demo below counts, so the status bar's
+        // "N entries in <dir>" line and a freshly-installed left panel's
+        // actual row count are checkable against each other.
 
         // T-4.3.2: both panels are real now (the right one was still
         // `placeholder_panel` through T-4.2.x -- closing that gap landed
@@ -1540,16 +1581,8 @@ impl Workspace {
         // failed to load (corrupt JSON, a schema version this build
         // predates, permission denied, ...) is a real "we lost your
         // session" event, surfaced via `pending_notice` once a window
-        // exists to show it in (see that field's doc comment).
-        let session_path = duet_config::paths::session_path().ok();
-        let (session, pending_notice) = session_path
-            .as_deref()
-            .map(load_session_with_notice)
-            .unwrap_or((None, None));
-        let (left_tabs, left_active) =
-            resolve_panel_session(session.as_ref().map(|s| &s.left), &initial_dir);
-        let (right_tabs, right_active) =
-            resolve_panel_session(session.as_ref().map(|s| &s.right), &initial_dir);
+        // exists to show it in (see that field's doc comment). All of it
+        // was read by `StartupConfig::load`, before the window opened.
 
         let left_panel = cx.new(|cx| {
             Panel::new(
@@ -1625,11 +1658,7 @@ impl Workspace {
         // story as `palette_index` -- every add/remove/reorder updates
         // `hotlist_entries` and `hotlist_path` in lockstep from then on
         // (see `Self::persist_hotlist`), so there's nothing to re-read.
-        let hotlist_path = duet_config::paths::hotlist_path().ok();
-        let hotlist_entries = hotlist_path
-            .as_deref()
-            .map(load_hotlist_entries)
-            .unwrap_or_default();
+        // Read by `StartupConfig::load`.
 
         // T-4.3.7's original notice (see `pending_notice`'s doc comment)
         // becomes the queue's first, possible entry.
@@ -1653,22 +1682,13 @@ impl Workspace {
             queue_events_tx,
             tokio_handle.clone(),
         ));
-        let state_dir = duet_config::paths::duet_state_dir().ok();
 
         // T-5.2.5: the startup interrupted-operation recovery scan
-        // (FR-OPS-07) -- synchronous, like every other startup-time load
-        // in this constructor (`load_session_with_notice`,
-        // `load_hotlist_entries`, ...): `JournalReader::scan` only ever
-        // reads a handful of small journal files, and there is no live
-        // `Window` yet for an async round-trip to hand a result back into
-        // anyway. Folded into `pending_notice` exactly the way T-4.3.7's
+        // (FR-OPS-07), run by `StartupConfig::load` before the window
+        // opened. Folded into `pending_notice` exactly the way T-4.3.7's
         // own `session.json` load failure is -- "a file that exists and
         // failed to load is a real event" applies just as much to a
         // corrupt journal as to a corrupt session file.
-        let (recovery_reports, recovery_scan_notice) = state_dir
-            .as_deref()
-            .map(scan_startup_recovery_reports)
-            .unwrap_or_default();
         if let Some(message) = recovery_scan_notice {
             pending_notice.push(PendingNotice {
                 level: NoticeLevel::Error,
@@ -1922,6 +1942,17 @@ impl Workspace {
         self.theme
             .as_mut()
             .expect("ThemeController::install must run before any live theme callback fires")
+    }
+
+    /// `mode`'s theme file as last read, for the theme controller's
+    /// light/dark switch.
+    pub(crate) fn theme_files(
+        &self,
+        mode: duet_widgets::theme::ThemeMode,
+    ) -> Option<&crate::theme_controller::ThemeFile> {
+        self.theme
+            .as_ref()
+            .and_then(|theme| theme.files().get(mode))
     }
 
     /// `Ctrl+Shift+Left`/`Ctrl+Shift+Right` (and `Up`/`Down`): nudges
@@ -6460,281 +6491,87 @@ fn resolve_panel_session(
     )
 }
 
-/// Reads `panels.splitter_ratio` from `settings.toml` at `path`. Any
-/// failure (missing file on first run, malformed TOML, ...) falls back to
-/// `Settings::default()`'s documented `0.5` -- this is the *initial*,
-/// synchronous, before-the-window-opens read `duet-config`'s own docs
-/// carve out as safe for the UI thread (a settings-UI-triggered reload
-/// after startup would instead go through `duet_config::watch`, not this
-/// function).
-fn load_splitter_ratio(path: &std::path::Path) -> f32 {
+/// Reads `settings.toml` at `path`, once, for [`StartupConfig::load`].
+/// Any failure (missing file on first run, malformed TOML, a schema this
+/// build predates, ...) falls back to `Settings::default()`'s documented
+/// values and is logged once. Blocking I/O: it runs before the window
+/// opens, never on the UI thread (`duet_config::guard`); a change made
+/// while Duet runs arrives through `duet_config::watch` instead.
+fn read_settings(path: &Path) -> duet_config::Settings {
     duet_config::settings::load(path)
         .and_then(|file| file.typed())
-        .map(|settings| settings.panels.splitter_ratio)
         .unwrap_or_else(|err| {
             tracing::info!(
                 target: "duet_ui::workspace",
-                "using default splitter ratio (settings.toml not loaded yet: {err})"
-            );
-            duet_config::Settings::default().panels.splitter_ratio
-        })
-}
-
-/// Reads `panels.orientation` (FR-NAV-01) from `settings.toml` at
-/// `path`, same fallback tolerance as [`load_splitter_ratio`].
-fn load_panel_orientation(path: &std::path::Path) -> PanelOrientation {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| PanelOrientation::from_settings_str(&settings.panels.orientation))
-        .unwrap_or_default()
-}
-
-/// Reads `[panels.layouts.full]` (T-4.2.4) from `settings.toml` at
-/// `path`, same fallback tolerance as [`load_splitter_ratio`]; a section
-/// that is absent or unusable (see `ColumnLayout::from_config`) yields
-/// the built-in default layout.
-fn load_column_layout(path: &std::path::Path) -> ColumnLayout {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| {
-            settings
-                .panels
-                .layouts
-                .get(crate::columns::FULL_VIEW)
-                .and_then(ColumnLayout::from_config)
-                .unwrap_or_default()
-        })
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default column layout (settings.toml not loaded yet: {err})"
-            );
-            ColumnLayout::default()
-        })
-}
-
-/// Reads `terminal.shell` (T-5.3.5) from `settings.toml` at `path` and
-/// resolves it (`$SHELL` expanded, `/bin/sh` fallback); same tolerance as
-/// [`load_splitter_ratio`].
-fn load_shell(path: &std::path::Path) -> String {
-    let setting = duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.terminal.shell)
-        .unwrap_or_else(|_| duet_config::Settings::default().terminal.shell);
-    crate::command_line::resolve_shell(&setting)
-}
-
-/// Reads `clipboard.cut_marker_convention` (T-5.3.3) from `settings.toml`
-/// at `path`, same fallback tolerance as [`load_splitter_ratio`].
-fn load_cut_marker_convention(path: &std::path::Path) -> CutMarkerConvention {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| {
-            CutMarkerConvention::from_settings_str(&settings.clipboard.cut_marker_convention)
-        })
-        .unwrap_or_default()
-}
-
-/// Reads `[associations.overrides]` (T-5.3.4) from `settings.toml` at
-/// `path`, same fallback tolerance as [`load_splitter_ratio`].
-fn load_association_overrides(
-    path: &std::path::Path,
-) -> std::collections::BTreeMap<String, String> {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.associations.overrides)
-        .unwrap_or_default()
-}
-
-/// Reads `panels.default_view` (T-4.2.5) from `settings.toml` at `path`,
-/// same fallback tolerance as [`load_splitter_ratio`].
-fn load_default_view(path: &std::path::Path) -> ViewMode {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| ViewMode::from_settings_str(&settings.panels.default_view))
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default view mode (settings.toml not loaded yet: {err})"
-            );
-            ViewMode::Full
-        })
-}
-
-/// Reads `panels.remember_view_per_tab` (T-4.2.5), same tolerance.
-fn load_remember_view_per_tab(path: &std::path::Path) -> bool {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.panels.remember_view_per_tab)
-        .unwrap_or(true)
-}
-
-/// Reads `panels.auto_refresh` (T-3.2.5), same tolerance.
-fn load_auto_refresh(path: &std::path::Path) -> bool {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.panels.auto_refresh)
-        .unwrap_or(true)
-}
-
-/// Reads `appearance.icon_theme` (`None` for `"system"`) and
-/// `appearance.show_icons` (T-4.2.6) from `settings.toml` at `path`, same
-/// fallback tolerance as [`load_splitter_ratio`].
-fn load_icon_settings(path: &std::path::Path) -> (Option<String>, bool) {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| {
-            let theme = settings.appearance.icon_theme.trim().to_string();
-            (
-                (!theme.is_empty() && theme != "system").then_some(theme),
-                settings.appearance.show_icons,
-            )
-        })
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default icon settings (settings.toml not loaded yet: {err})"
-            );
-            (None, true)
-        })
-}
-
-/// Reads `selection.mouse_mode` (FR-SEL-06) from `settings.toml` at
-/// `path`, same "missing/malformed file falls back to
-/// `Settings::default()`" tolerance as [`load_splitter_ratio`] --
-/// there's nothing to persist here (unlike `splitter_ratio`, this never
-/// changes at runtime yet), so this is the only place it's ever read.
-fn load_mouse_mode(path: &std::path::Path) -> MouseMode {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| MouseMode::from_settings_str(&settings.selection.mouse_mode))
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default mouse selection mode (settings.toml not loaded yet: {err})"
-            );
-            MouseMode::from_settings_str(&duet_config::Settings::default().selection.mouse_mode)
-        })
-}
-
-/// Reads `navigation.quick_search_mode` (FR-NAV-07) from `settings.toml`
-/// at `path`, same fallback tolerance as [`load_mouse_mode`].
-fn load_quick_search_default_mode(path: &std::path::Path) -> QuickSearchMode {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| QuickSearchMode::from_settings_str(&settings.navigation.quick_search_mode))
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default quick-search mode (settings.toml not loaded yet: {err})"
-            );
-            QuickSearchMode::from_settings_str(
-                &duet_config::Settings::default()
-                    .navigation
-                    .quick_search_mode,
-            )
-        })
-}
-
-/// Reads `navigation.quick_search_idle_timeout_ms` (FR-NAV-13) from
-/// `settings.toml` at `path`, same fallback tolerance as
-/// [`load_mouse_mode`]. Clamped to `docs/config-schema.md`'s documented
-/// `200..=5000` range so a hand-edited out-of-range value can't produce a
-/// timer that fires instantly or never.
-fn load_quick_search_idle_timeout(path: &std::path::Path) -> Duration {
-    let ms = duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.navigation.quick_search_idle_timeout_ms)
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default quick-search idle timeout (settings.toml not loaded yet: {err})"
+                "using default settings (settings.toml not loaded: {err})"
             );
             duet_config::Settings::default()
+        })
+}
+
+/// `panels.orientation` (FR-NAV-01); anything unknown is side by side.
+fn panel_orientation(settings: &duet_config::Settings) -> PanelOrientation {
+    PanelOrientation::from_settings_str(&settings.panels.orientation)
+}
+
+/// `[panels.layouts.full]` (T-4.2.4); a section that is absent or
+/// unusable (see `ColumnLayout::from_config`) yields the built-in default
+/// layout.
+fn column_layout(settings: &duet_config::Settings) -> ColumnLayout {
+    settings
+        .panels
+        .layouts
+        .get(crate::columns::FULL_VIEW)
+        .and_then(ColumnLayout::from_config)
+        .unwrap_or_default()
+}
+
+/// `appearance.icon_theme` (`None` for `"system"`) and
+/// `appearance.show_icons` (T-4.2.6).
+fn icon_settings(settings: &duet_config::Settings) -> (Option<String>, bool) {
+    let theme = settings.appearance.icon_theme.trim().to_string();
+    (
+        (!theme.is_empty() && theme != "system").then_some(theme),
+        settings.appearance.show_icons,
+    )
+}
+
+/// The per-tab table settings (FR-SEL-06, FR-NAV-07, FR-NAV-13,
+/// T-4.2.5). The quick-search idle timeout is clamped to
+/// `docs/config-schema.md`'s documented `200..=5000` ms so a hand-edited
+/// out-of-range value can't produce a timer that fires instantly or never.
+fn file_table_settings(settings: &duet_config::Settings) -> FileTableSettings {
+    FileTableSettings {
+        mouse_mode: MouseMode::from_settings_str(&settings.selection.mouse_mode),
+        quick_search_default_mode: QuickSearchMode::from_settings_str(
+            &settings.navigation.quick_search_mode,
+        ),
+        quick_search_idle_timeout: Duration::from_millis(
+            settings
                 .navigation
                 .quick_search_idle_timeout_ms
-        });
-    Duration::from_millis(ms.clamp(200, 5000) as u64)
+                .clamp(200, 5000) as u64,
+        ),
+        default_view: ViewMode::from_settings_str(&settings.panels.default_view),
+        remember_view_per_tab: settings.panels.remember_view_per_tab,
+        auto_refresh: settings.panels.auto_refresh,
+    }
 }
 
-/// Reads `operations.confirm_delete` (T-5.2.6, FR-OPS-01) from
-/// `settings.toml` at `path`, same fallback tolerance as
-/// [`load_mouse_mode`]. Returned as the raw string; an unrecognized value
-/// is *not* rejected here -- `Workspace::open_delete_dialog`'s own `match`
-/// treats anything that isn't `"never"`/`"non_empty_dirs"` as `"always"`,
-/// the safest of the three (confirm rather than silently delete).
-fn load_confirm_delete_policy(path: &std::path::Path) -> String {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.operations.confirm_delete)
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using the default delete-confirmation policy (settings.toml not loaded yet: {err})"
-            );
-            duet_config::Settings::default().operations.confirm_delete
-        })
-}
-
-/// Reads `operations.default_conflict_policy` (FR-OPS-04) from
-/// `settings.toml` at `path`, same fallback tolerance as
-/// [`load_confirm_delete_policy`]: anything unreadable or unrecognised
-/// gives [`ConflictChoice::Ask`], the choice that never changes a file
-/// without asking.
-fn load_default_conflict_choice(path: &std::path::Path) -> ConflictChoice {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| ConflictChoice::from_setting(&settings.operations.default_conflict_policy))
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using the default conflict choice (settings.toml not loaded yet: {err})"
-            );
-            ConflictChoice::Ask
-        })
-}
-
-/// Reads `selection.restore_selection_after_operation` (FR-SEL-04) from
-/// `settings.toml` at `path`, same fallback tolerance as
-/// [`load_splitter_ratio`].
-fn load_restore_selection_after_operation(path: &std::path::Path) -> bool {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.selection.restore_selection_after_operation)
-        .unwrap_or_else(|_| {
-            duet_config::Settings::default()
-                .selection
-                .restore_selection_after_operation
-        })
-}
-
-/// Reads `operations.delete_default` (T-5.2.6, FR-OPS-01/FR-CFG-07) from
-/// `settings.toml` at `path` and folds in `trash.enabled`, same fallback
-/// tolerance as [`load_mouse_mode`]. `docs/config-schema.md` documents that
+/// `operations.delete_default` (T-5.2.6, FR-OPS-01/FR-CFG-07) with
+/// `trash.enabled` folded in. `docs/config-schema.md` documents that
 /// "when `trash.enabled == false`, `delete_default` cannot be `trash`" --
 /// honored defensively here (that combination degrades to permanent)
 /// rather than treated as a config error: a delete must still work when
 /// someone hand-edits the two keys into disagreement.
-fn load_delete_default_permanent(path: &std::path::Path) -> bool {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| {
-            settings.operations.delete_default == "permanent" || !settings.trash.enabled
-        })
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using the default delete target (settings.toml not loaded yet: {err})"
-            );
-            let defaults = duet_config::Settings::default();
-            defaults.operations.delete_default == "permanent" || !defaults.trash.enabled
-        })
+fn delete_default_permanent(settings: &duet_config::Settings) -> bool {
+    settings.operations.delete_default == "permanent" || !settings.trash.enabled
 }
 
-/// Reads `hotlist.toml`'s `entries` from `path` (T-4.3.5, FR-NAV-08).
-/// Same fallback tolerance as [`load_mouse_mode`] -- a missing file (no
-/// bookmarks saved yet, the ordinary case on first launch) or a malformed
-/// one both degrade to an empty hotlist rather than failing startup.
+/// Reads `hotlist.toml`'s `entries` from `path` (T-4.3.5, FR-NAV-08), for
+/// [`StartupConfig::load`]. A missing file (no bookmarks saved yet, the
+/// ordinary case on first launch) or a malformed one both degrade to an
+/// empty hotlist rather than failing startup.
 fn load_hotlist_entries(path: &std::path::Path) -> Vec<HotlistEntry> {
     duet_config::hotlist::load(path)
         .and_then(|file| file.typed())
@@ -7010,6 +6847,50 @@ mod tests {
 
     use super::*;
 
+    /// Marks the calling thread as the UI thread for both guards
+    /// (`duet_vfs::local` and `duet_config::guard`) until dropped.
+    struct UiThreadGuards;
+
+    impl UiThreadGuards {
+        fn arm() -> Self {
+            duet_vfs::local::mark_ui_thread();
+            duet_config::guard::mark_ui_thread();
+            Self
+        }
+    }
+
+    impl Drop for UiThreadGuards {
+        fn drop(&mut self) {
+            duet_vfs::local::unmark_ui_thread();
+            duet_config::guard::unmark_ui_thread();
+        }
+    }
+
+    /// `panels.splitter_ratio` as `settings.toml` at `path` has it now.
+    fn load_splitter_ratio(path: &Path) -> f32 {
+        read_settings(path).panels.splitter_ratio
+    }
+
+    /// `panels.orientation` as `settings.toml` at `path` has it now.
+    fn load_panel_orientation(path: &Path) -> PanelOrientation {
+        panel_orientation(&read_settings(path))
+    }
+
+    /// `[panels.layouts.full]` as `settings.toml` at `path` has it now.
+    fn load_column_layout(path: &Path) -> ColumnLayout {
+        column_layout(&read_settings(path))
+    }
+
+    /// `operations.confirm_delete` as `settings.toml` at `path` has it now.
+    fn load_confirm_delete_policy(path: &Path) -> String {
+        read_settings(path).operations.confirm_delete
+    }
+
+    /// The delete target as `settings.toml` at `path` has it now.
+    fn load_delete_default_permanent(path: &Path) -> bool {
+        delete_default_permanent(&read_settings(path))
+    }
+
     /// Serializes every test that touches `$XDG_CONFIG_HOME`/
     /// `$XDG_STATE_HOME` (env vars are process-global state, and `cargo
     /// test` runs tests concurrently across threads by default) --
@@ -7020,7 +6901,7 @@ mod tests {
     /// Builds a real `Workspace` (both panels, the palette index, the
     /// works) inside a real test window, with `$XDG_CONFIG_HOME`/
     /// `$XDG_STATE_HOME` pointed at a fresh tempdir for the duration of
-    /// `f` -- without this, `Workspace::new`'s `settings_path()`/
+    /// `f` -- without this, `StartupConfig::load`'s `settings_path()`/
     /// `session_path()` calls would read whatever the *real* machine
     /// running the test happens to have at `~/.config/duet`/
     /// `~/.local/state/duet`, making the test's behavior depend on the
@@ -7036,8 +6917,8 @@ mod tests {
 
     /// [`with_workspace`] plus two things only T-5.2.6's own tests need:
     /// a `settings.toml` written into the temporary `$XDG_CONFIG_HOME`
-    /// *before* `Workspace::new` reads it (the delete policy/default are
-    /// loaded exactly once, at construction), and the temporary
+    /// *before* `StartupConfig::load` reads it (the delete policy/default
+    /// are loaded exactly once, before construction), and the temporary
     /// `$XDG_DATA_HOME` handed to the closure so a trash-mode test can
     /// assert against `duet_config::paths::trash_files_dir()`'s real
     /// result without ever touching the machine's own
@@ -7056,7 +6937,7 @@ mod tests {
 
     /// [`with_configured_workspace`] plus one thing only T-5.2.5's own
     /// recovery tests need: a `pre_construct` hook that runs after
-    /// `$XDG_STATE_HOME` is redirected but *before* `Workspace::new`'s own
+    /// `$XDG_STATE_HOME` is redirected but *before* `StartupConfig::load`'s
     /// startup `JournalReader::scan` runs against it -- the one thing no
     /// existing helper offers, since every other test only ever needs to
     /// touch the redirected directories *after* construction (`with_
@@ -7065,7 +6946,7 @@ mod tests {
     /// (not the bare `$XDG_STATE_HOME` tempdir root -- i.e. exactly the
     /// path `Journal::open`/`JournalReader::scan` themselves use), so a
     /// test can write real journal files with `duet_ops::Journal` directly
-    /// and have `Workspace::new`'s scan see exactly what it wrote.
+    /// and have the startup scan see exactly what it wrote.
     ///
     /// A sibling function rather than a new parameter threaded through
     /// [`with_configured_workspace`] itself: every one of that function's
@@ -7130,7 +7011,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("settings.toml"), body).unwrap();
         }
-        // Runs after the redirect above but before `Workspace::new`'s own
+        // Runs after the redirect above but before `StartupConfig::load`'s
         // startup recovery scan -- see this function's own doc comment.
         // `duet_state_dir()` cannot fail here: `$XDG_STATE_HOME` was just
         // set, unconditionally, two lines above.
@@ -7166,12 +7047,18 @@ mod tests {
             bind_mask_dialog_keys(cx);
         });
 
+        // Read on this thread before it is marked, as `run` does.
+        let startup = StartupConfig::load();
         let mut workspace_cell: Option<Entity<Workspace>> = None;
+        // Construction runs with both UI-thread guards armed, as in `run`:
+        // a file read creeping back into `Workspace::new` panics here.
+        let armed = UiThreadGuards::arm();
         let (_root, vcx) = cx.add_window_view(|window, cx| {
-            let workspace = cx.new(|cx| Workspace::new(window, cx, tokio_handle.clone()));
+            let workspace = cx.new(|cx| Workspace::new(window, cx, tokio_handle.clone(), startup));
             workspace_cell = Some(workspace.clone());
             Root::new(workspace, window, cx)
         });
+        drop(armed);
         let workspace = workspace_cell.expect("the window-build closure always constructs one");
         // The per-mount half of the trash browser's scan reads the real
         // mount table, which no `$XDG_*` redirect above can touch -- so
@@ -9477,6 +9364,82 @@ mod tests {
             unsorted: false,
             view: "full".to_string(),
         }
+    }
+
+    /// Startup reads every config document before the window opens:
+    /// `Workspace::new`, run with both UI-thread guards armed (the
+    /// harness arms them), still picks up an existing `settings.toml`,
+    /// `session.json`, `hotlist.toml` and mask history.
+    #[gpui::test]
+    fn startup_config_reaches_the_workspace_with_the_ui_thread_guard_armed(
+        cx: &mut TestAppContext,
+    ) {
+        let restored = tempfile::tempdir().unwrap();
+        let restored_dir = restored.path().to_path_buf();
+        let settings = "schema_version = 1\n\
+                        [panels]\norientation = \"stacked\"\nsplitter_ratio = 0.3\n\
+                        [operations]\nconfirm_delete = \"never\"\n\
+                        default_conflict_policy = \"skip\"\n";
+        with_configured_workspace_inner(
+            cx,
+            Some(settings),
+            |state_dir| {
+                let tab = session_tab(restored_dir.clone(), false);
+                let session = duet_config::Session {
+                    schema_version: duet_config::session::SESSION_SCHEMA_VERSION,
+                    left: duet_config::SessionPanel {
+                        tabs: vec![tab.clone()],
+                        active_tab: 0,
+                    },
+                    right: duet_config::SessionPanel {
+                        tabs: vec![tab],
+                        active_tab: 0,
+                    },
+                };
+                duet_config::session::save(&state_dir.join("session.json"), &session).unwrap();
+                let hotlist = duet_config::paths::hotlist_path().unwrap();
+                std::fs::write(
+                    &hotlist,
+                    "schema_version = 1\n[[entries]]\npath = \"/srv/bookmark\"\n",
+                )
+                .unwrap();
+                let history = duet_config::MaskHistory::from_newest_first(["*.rs"]);
+                duet_config::mask_history::save(&state_dir.join("mask_history.toml"), &history)
+                    .unwrap();
+            },
+            |workspace, vcx, _| {
+                workspace.read_with(vcx, |ws, cx| {
+                    assert_eq!(ws.orientation, PanelOrientation::Stacked);
+                    assert_eq!(ws.splitter_ratio, 0.3);
+                    assert_eq!(ws.confirm_delete, "never");
+                    assert_eq!(
+                        ws.default_conflict_choice,
+                        ConflictChoice::Policy(ConflictPolicy::Skip)
+                    );
+                    assert_eq!(ws.hotlist_entries.len(), 1);
+                    assert_eq!(ws.hotlist_entries[0].path, "/srv/bookmark");
+                    let left = ws.left_panel.read(cx).snapshot(cx);
+                    assert_eq!(left.tabs[0].dir, restored_dir);
+                });
+                // The mask history still loads on the core runtime.
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| !ws.mask_history.is_empty())
+                });
+            },
+        );
+    }
+
+    /// The guard the harness arms does catch a config read: what
+    /// `Workspace::new` used to do on the UI thread now panics there.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "config file I/O on the UI thread")]
+    fn a_settings_read_with_the_guard_armed_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+        let _armed = UiThreadGuards::arm();
+        let _ = read_settings(&path);
     }
 
     /// T-4.3.7: a missing `session.json` (first launch) is silent -- no
