@@ -6,19 +6,26 @@
 # writing to a filesystem somebody else mounted -- and call this script
 # through `sudo -n` for the handful of operations that need root:
 #
-#   loop-up     <image> <mountpoint> <size-mb>
+#   loop-up     <image> <mountpoint> <size-mb> [eager]
 #       A small ext4 filesystem on a loop device, owned by the caller.
+#       `eager`: inode tables and journal are written out by mkfs, not
+#       lazily by the kernel after mounting (whose background writes would
+#       otherwise land in the middle of a test).
 #   loop-down   <mountpoint>
 #
 #   flakey-up   <name> <image> <mountpoint> <size-mb>
 #       The same, but through a device-mapper `flakey` target, so the
 #       device can be made to fail.
-#   flakey-mode <name> allow|drop|error
+#   flakey-up-extjournal <name> <image> <journal-image> <mountpoint> <size-mb>
+#       The same, with the ext4 journal on a separate, healthy loop device:
+#       the data device can then fail writes without the journal aborting.
+#   flakey-mode <name> allow|drop|error|error_writes
 #       allow  normal operation
 #       drop   every write from now on is silently discarded -- what a
 #              power cut does to everything not yet on the platter
 #       error  every read and write fails with EIO -- a device that has
 #              gone away
+#       error_writes  every write fails with EIO, reads still work
 #   flakey-remount <name> <mountpoint>
 #       Unmount, restore normal operation, mount again (replaying the
 #       filesystem journal): the machine coming back up.
@@ -48,6 +55,7 @@ make_image() {
 
 allow_table()  { echo "0 $1 flakey $2 0 180 0"; }
 drop_table()   { echo "0 $1 flakey $2 0 0 180 1 drop_writes"; }
+error_writes_table() { echo "0 $1 flakey $2 0 0 180 1 error_writes"; }
 error_table()  { echo "0 $1 error"; }
 
 load_table() {
@@ -60,11 +68,15 @@ load_table() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
 loop-up)
-    image=$1; mnt=$2; size_mb=$3
+    image=$1; mnt=$2; size_mb=$3; init=${4:-lazy}
     make_image "$image" "$size_mb"
     # -m 0: no blocks reserved for root, so "full" means full for the
     # unprivileged caller at the same point it does for anyone.
-    mkfs.ext4 -q -F -m 0 "$image"
+    if [ "$init" = eager ]; then
+        mkfs.ext4 -q -F -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$image"
+    else
+        mkfs.ext4 -q -F -m 0 "$image"
+    fi
     mkdir -p "$mnt"
     mount -o loop "$image" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
@@ -90,26 +102,52 @@ flakey-up)
     mount "/dev/mapper/$name" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
     ;;
+flakey-up-extjournal)
+    name=$1; image=$2; jimage=$3; mnt=$4; size_mb=$5
+    check_name "$name"
+    modprobe dm-flakey 2>/dev/null || true
+    dmsetup targets | grep -q '^flakey' \
+        || die "the dm-flakey target is not available (try: apt-get install linux-modules-extra-\$(uname -r))"
+    make_image "$image" "$size_mb"
+    make_image "$jimage" 16
+    loopdev=$(losetup --find --show "$image")
+    jloop=$(losetup --find --show "$jimage")
+    sectors=$(blockdev --getsz "$loopdev")
+    mkdir -p "$state_dir"
+    printf '%s %s %s\n' "$loopdev" "$sectors" "$jloop" > "$state_dir/$name"
+    dmsetup create "$name" --table "$(allow_table "$sectors" "$loopdev")"
+    mke2fs -q -F -O journal_dev -b 4096 "$jloop"
+    mkfs.ext4 -q -F -m 0 -b 4096 -J device="$jloop" \
+        -E lazy_itable_init=0,lazy_journal_init=0 "/dev/mapper/$name"
+    mkdir -p "$mnt"
+    mount "/dev/mapper/$name" "$mnt"
+    chown "$owner_uid:$owner_gid" "$mnt"
+    ;;
 flakey-mode)
     name=$1; mode=$2
     check_name "$name"
-    read -r loopdev sectors < "$state_dir/$name"
+    read -r loopdev sectors _ < "$state_dir/$name"
     case "$mode" in
     allow) load_table "$name" "$(allow_table "$sectors" "$loopdev")" ;;
     drop)  load_table "$name" "$(drop_table "$sectors" "$loopdev")" ;;
     error) load_table "$name" "$(error_table "$sectors")" ;;
+    error_writes) load_table "$name" "$(error_writes_table "$sectors" "$loopdev")" ;;
     *) die "unknown mode '$mode'" ;;
     esac
     ;;
 flakey-remount)
     name=$1; mnt=$2
     check_name "$name"
-    read -r loopdev sectors < "$state_dir/$name"
+    read -r loopdev sectors jloop < "$state_dir/$name"
     umount "$mnt" 2>/dev/null || umount -l "$mnt"
     load_table "$name" "$(allow_table "$sectors" "$loopdev")"
     # A filesystem that saw I/O errors is flagged; let e2fsck replay the
     # journal and clear the flag the way a boot would, then mount.
-    e2fsck -p "/dev/mapper/$name" >/dev/null 2>&1 || true
+    if [ -n "${jloop:-}" ]; then
+        e2fsck -p -j "$jloop" "/dev/mapper/$name" >/dev/null 2>&1 || true
+    else
+        e2fsck -p "/dev/mapper/$name" >/dev/null 2>&1 || true
+    fi
     mount "/dev/mapper/$name" "$mnt"
     ;;
 flakey-down)
@@ -117,13 +155,14 @@ flakey-down)
     check_name "$name"
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     if [ -f "$state_dir/$name" ]; then
-        read -r loopdev _ < "$state_dir/$name"
+        read -r loopdev _ jloop < "$state_dir/$name"
         dmsetup remove --retry "$name" 2>/dev/null || dmsetup remove --force "$name" 2>/dev/null || true
         losetup -d "$loopdev" 2>/dev/null || true
+        if [ -n "${jloop:-}" ]; then losetup -d "$jloop" 2>/dev/null || true; fi
         rm -f "$state_dir/$name"
     fi
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|flakey-up|flakey-mode|flakey-remount|flakey-down ..."
+    die "usage: $0 loop-up|loop-down|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down ..."
     ;;
 esac

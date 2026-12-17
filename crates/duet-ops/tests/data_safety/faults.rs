@@ -25,10 +25,13 @@
 //!
 //! The sweeps run under the default batched durability. `FaultFs` has no
 //! whole-filesystem flush there, so the sync window falls back to one
-//! numbered `sync` per staged file and per published entry -- the same
-//! number of calls on every run, whichever way the windows happen to be
-//! cut, which is what keeps "call number k" stable. The window's own flush
-//! failing is tested separately ([`FaultFs::with_flush_faults`]).
+//! numbered `sync` per staged file and one per *distinct* directory a
+//! window renamed into. How many of the latter a run makes depends on how
+//! its windows happened to be cut, so "call number k" can name a different
+//! call from one run to the next, and a late k may not be reached at all;
+//! the checks below hold whichever call fails, and a sweep run whose fault
+//! never fired is not held to "the device vanished". The window's own
+//! flush failing is tested separately ([`FaultFs::with_flush_faults`]).
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -78,6 +81,8 @@ struct Shared {
     calls: AtomicU64,
     fault: Fault,
     reconnected: AtomicBool,
+    /// Some call has failed.
+    fired: AtomicBool,
 }
 
 impl Shared {
@@ -91,6 +96,7 @@ impl Shared {
             Fault::BlipAt { from, len } => (n >= from && n < from + len, 104), // ECONNRESET
         };
         if fails {
+            self.fired.store(true, Ordering::SeqCst);
             Err(std::io::Error::from_raw_os_error(errno))
         } else {
             Ok(())
@@ -128,6 +134,7 @@ impl FaultFs {
                 calls: AtomicU64::new(0),
                 fault,
                 reconnected: AtomicBool::new(false),
+                fired: AtomicBool::new(false),
             }),
             buffered,
             flush_faults: None,
@@ -142,6 +149,7 @@ impl FaultFs {
                 calls: AtomicU64::new(0),
                 fault: Fault::None,
                 reconnected: AtomicBool::new(false),
+                fired: AtomicBool::new(false),
             }),
             buffered: false,
             flush_faults: Some(FlushFaults {
@@ -157,6 +165,11 @@ impl FaultFs {
         self.flush_faults
             .as_ref()
             .map_or(0, |faults| faults.calls.load(Ordering::SeqCst))
+    }
+
+    /// Whether the fault was injected at all in this run.
+    pub fn fired(&self) -> bool {
+        self.shared.fired.load(Ordering::SeqCst)
     }
 
     pub fn calls(&self) -> u64 {
@@ -500,6 +513,12 @@ fn device_gone_sweep(
         let before = world.capture();
         let fs = FaultFs::new(Fault::GoneFrom { from: k }, buffered);
         let report = run_with(&world, &scenario, Arc::clone(&fs), JOB);
+        if !fs.fired() {
+            // This run made fewer calls than the clean one counted (its
+            // windows were cut differently); the device never went away.
+            check_after_fault(&world, &scenario, &before, &scenario.plan, JOB, &context);
+            return;
+        }
         assert!(
             !report.errors.is_empty(),
             "{context}: a job whose device vanished cannot report a clean finish: {report:?}"

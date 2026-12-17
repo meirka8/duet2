@@ -111,28 +111,37 @@ struct LoopFs {
 
 impl LoopFs {
     fn new(size_mb: u32) -> LoopFs {
-        LoopFs::with_scratch(scratch(), size_mb)
+        LoopFs::with_scratch(scratch(), size_mb, false)
     }
 
     /// The same, with its image and mount point inside `dir`: a loop
     /// device whose backing file lives on another (small) filesystem.
+    ///
+    /// Its inode tables and journal are written by `mkfs`, not lazily by
+    /// the kernel after mounting, so no background initialisation eats
+    /// into the small filesystem underneath during the test.
     fn new_in(dir: &Path, size_mb: u32) -> LoopFs {
         let scratch = tempfile::Builder::new()
             .prefix("duet-data-safety-dev-")
             .tempdir_in(dir)
             .unwrap();
-        LoopFs::with_scratch(scratch, size_mb)
+        LoopFs::with_scratch(scratch, size_mb, true)
     }
 
-    fn with_scratch(scratch: TempDir, size_mb: u32) -> LoopFs {
+    fn with_scratch(scratch: TempDir, size_mb: u32, eager_init: bool) -> LoopFs {
         let image = scratch.path().join("fs.img");
         let mnt = scratch.path().join("mnt");
-        device(&[
+        let size = size_mb.to_string();
+        let mut args = vec![
             "loop-up",
             image.to_str().unwrap(),
             mnt.to_str().unwrap(),
-            &size_mb.to_string(),
-        ]);
+            &size,
+        ];
+        if eager_init {
+            args.push("eager");
+        }
+        device(&args);
         LoopFs {
             _scratch: scratch,
             mnt,
@@ -157,6 +166,18 @@ struct FlakeyFs {
 
 impl FlakeyFs {
     fn new(size_mb: u32) -> FlakeyFs {
+        FlakeyFs::create(size_mb, false)
+    }
+
+    /// The same, with the `ext4` journal on a separate, healthy device:
+    /// writes to the data device can fail without the journal aborting
+    /// and the filesystem going read-only -- the case where a failed
+    /// writeback is reported only through the writeback error mechanism.
+    fn with_external_journal(size_mb: u32) -> FlakeyFs {
+        FlakeyFs::create(size_mb, true)
+    }
+
+    fn create(size_mb: u32, external_journal: bool) -> FlakeyFs {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let scratch = scratch();
         let name = format!(
@@ -165,14 +186,27 @@ impl FlakeyFs {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let image = scratch.path().join("fs.img");
+        let journal = scratch.path().join("journal.img");
         let mnt = scratch.path().join("mnt");
-        device(&[
-            "flakey-up",
-            &name,
-            image.to_str().unwrap(),
-            mnt.to_str().unwrap(),
-            &size_mb.to_string(),
-        ]);
+        let size = size_mb.to_string();
+        if external_journal {
+            device(&[
+                "flakey-up-extjournal",
+                &name,
+                image.to_str().unwrap(),
+                journal.to_str().unwrap(),
+                mnt.to_str().unwrap(),
+                &size,
+            ]);
+        } else {
+            device(&[
+                "flakey-up",
+                &name,
+                image.to_str().unwrap(),
+                mnt.to_str().unwrap(),
+                &size,
+            ]);
+        }
         FlakeyFs {
             _scratch: scratch,
             name,
@@ -286,6 +320,12 @@ fn read_from_device(path: &Path) -> Option<Vec<u8>> {
 /// durability must then (a) not report a clean finish, (b) never journal
 /// a copy as done whose bytes did not reach the device, and (c) never
 /// leave a file under its final name that is not whole on the device.
+///
+/// What this probably does *not* exercise is a writeback error consumed by
+/// an earlier flush (the case the per-file check exists for): with the
+/// journal on the failing device, `jbd2` aborts at the first failed write
+/// and every later flush reports the abort. That case is
+/// `dm_flakey_a_writeback_error_reported_to_another_flush_still_fails_the_copy`.
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn loop_device_enospc_at_writeback_surfaces_at_the_window_flush_and_publishes_no_short_copy() {
@@ -327,7 +367,9 @@ fn loop_device_enospc_at_writeback_surfaces_at_the_window_flush_and_publishes_no
         .unwrap_or(0);
     assert!(
         paused || !report.errors.is_empty(),
-        "40 MiB were copied onto a device that holds less, and the job reported a clean          finish ({report:?}). Either the flush did not report the failed writeback, or the rig          did not run out of space ({outer_free} bytes still free under the image)"
+        "40 MiB were copied onto a device that holds less, and the job reported a clean \
+         finish ({report:?}). Either the flush did not report the failed writeback, or the rig \
+         did not run out of space ({outer_free} bytes still free under the image)"
     );
 
     let statuses = step_statuses(&plan, &read_journal(&world.state, JOB));
@@ -743,4 +785,90 @@ fn dm_flakey_power_loss_mid_plain_copy_never_leaves_a_short_file_under_its_final
             }
         }
     }
+}
+
+/// The per-file check (review finding F1). A copy is staged and held in
+/// the sync window before its flush. Meanwhile the data device starts
+/// failing writes, and an outside `sync -f` writes the copy's content back
+/// -- which fails, and is reported to that `sync -f`, not to Duet: `ext4`
+/// marks the failed pages clean and the superblock's error as seen. The
+/// device recovers and the window is released; its own `syncfs` now
+/// succeeds. The copy must still not be published or journaled as done --
+/// its own descriptor, opened before the error, reports it -- and nothing
+/// under a final name may be short on the device. The journal is on a
+/// separate, healthy device, so it does not abort and hide the case.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_writeback_error_reported_to_another_flush_still_fails_the_copy() {
+    let fs = FlakeyFs::with_external_journal(64);
+    let world = World::new();
+    let src = world.root.join("src");
+    let content = pattern(4242, 1024 * 1024);
+    write_file(&src.join("f.bin"), &content);
+    let dst = fs.mnt.join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    fs.settle();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &[vp(&src.join("f.bin"))],
+        &vp(&dst),
+        PlanOptions::default(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(plan.options.durability, Durability::Batched);
+    let scenario = Scenario::planned(JobKind::Copy, plan.clone());
+    let hold = tempfile::tempdir().unwrap();
+    let child = Child::spawn_holding(
+        &world,
+        &scenario.spec(&world, Backend::Local),
+        Some("sync_window.before_flush@0"),
+        Some(hold.path()),
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !hold.path().join("reached").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the window never reached its flush"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The copy is staged and dirty in the page cache, its descriptor open.
+    fs.mode("error_writes");
+    let outside = Command::new("sync")
+        .arg("-f")
+        .arg(&fs.mnt)
+        .status()
+        .expect("run sync -f");
+    assert!(
+        !outside.success(),
+        "the outside sync -f did not see the failed writeback -- the rig did not fail it, so \
+         this run proves nothing"
+    );
+    fs.mode("allow");
+    std::fs::write(hold.path().join("release"), b"").unwrap();
+    let report = match child.wait() {
+        ChildEnd::Finished(report) => report,
+        ChildEnd::Killed => panic!("the child was killed"),
+    };
+    assert!(
+        !report.errors.is_empty(),
+        "the copy whose writeback failed was reported done: {report:?}"
+    );
+    let statuses = step_statuses(&plan, &read_journal(&world.state, JOB));
+    for (i, step) in plan.steps.iter().enumerate() {
+        if let Step::CopyFile { dest, .. } = step {
+            assert!(
+                !matches!(statuses[i], StepStatus::Succeeded),
+                "step {i} is journaled as copied although its content never reached the device"
+            );
+            if let Some(got) = read_from_device(&real(dest)) {
+                assert!(
+                    got == content,
+                    "{dest} is under its final name but not whole on the device"
+                );
+            }
+        }
+    }
+    drop(fs);
 }
