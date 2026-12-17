@@ -96,6 +96,17 @@ That is a 100–200× improvement where it mattered, and it puts the whole per-f
 
 `plans_100k_files_within_two_seconds_with_accurate_totals` (release, tmpfs corpus): the whole test, corpus creation included, completes in **1.44 s**, so the planning walk it asserts on is comfortably under the 2 s budget. In a debug build the same test is a known contention flake (it is isolated in `.config/nextest.toml` for that reason), which is a property of debug-build speed under a full-parallel test run, not of the planner.
 
+### T-3.2.2 — 1M-entry name sort ≤ 400 ms, re-measured for FR-NAV-06 (2026-12-17): **met, unchanged**
+
+`sort::tests::one_million_entry_sort_completes_within_budget` (release, key generation plus sort of 1 000 000 names, timed with a temporary `eprintln!` of the test's own `elapsed`), before and after G3 audit item 5 made the collator's numeric ordering and case strength configurable (default now secondary strength, case-insensitive, where it was tertiary):
+
+| Build | Runs (ms) |
+|---|---|
+| `main` before the change | 65, 67, 71, 80, 67, 75 |
+| `feature/G3-sorting` | 69, 62, 59, 64, 68 |
+
+No measurable difference; both are about a sixth of the budget. The machine was shared with other builds (load average 8 to 15 on 24 cores), and five runs of the new build during a load spike read 210 to 330 ms (the same build read 59 to 69 ms minutes later); re-run on a quiet machine before treating any single figure as a regression. There is no criterion bench for sorting, so `bench_gate` does not cover it.
+
 ### T-4.2.1 / NFR-05 — 1M-row table at 120 Hz, zero allocations per frame: **not measurable headlessly**
 
 `cargo run -p duet-ui --release --example bench_file_table` opens a real GPUI window and samples frame times from the compositor's frame callbacks. Run from a headless shell the window receives no frames and the benchmark parks forever (18 minutes at 2% CPU in `epoll_wait` on 2026-09-06); it needs to be run from a desktop session with the window visible, which the author must do. What it printed before parking: 1 000 000 synthetic rows generated, pushed into `EntryStore` and sorted in **754 ms**, ~**66 MB** (NFR-06's ≤ 120 MB for 1M entries holds for the model); GPUI framework baseline RSS 248 MB before any data.

@@ -224,7 +224,7 @@ A crash writes a file to `$XDG_STATE_HOME/duet/crashes` (normally `~/.local/stat
 | 2 | **Preserve holes on the `copy_file_range` path** (FR-OPS-05), and give ACL and SELinux preservation a test that can fail. | Implementation |
 | 3 | **Show the out-of-space pause and let the user lift it** (FR-OPS-02, T-5.1.10's AC). | Implementation |
 | 4 | **Selection**: select and unselect by mask with history (FR-SEL-03), Space computes directory size (FR-SEL-02), selection kept across a reread and `restore_selection_after_operation` honoured (FR-SEL-04). | Implementation |
-| 5 | **Sorting**: read `sort_directories_first` (and the two settings beside it), and give sorting a keyboard path (FR-NAV-06). | Implementation |
+| 5 | ~~**Sorting**: read `sort_directories_first` (and the two settings beside it), and give sorting a keyboard path (FR-NAV-06).~~ **Done**, branch `feature/G3-sorting` (2026-12-17): the settings are read off the UI thread and followed on hot reload; Ctrl+F3..F7 per TC 11, repeat reverses; palette commands. Remaining gaps in `known_issues.md`. | — |
 | 6 | **Smaller P0 clauses**: stacked panel arrangement (FR-NAV-01); current-file progress (FR-OPS-03); queue reordering in the operation manager (FR-OPS-02); select all with same name (FR-SEL-03). Each is either built or moved out of P0 by amending `design.md` §6. That choice changes the requirements baseline, so it is the owner's. | Owner decides; then implementation |
 | 7 | **The `fsync` decision** for plain copies (option a, b or c above), then T-10.2.1 can be marked done or reworded. | Owner |
 | 8 | **The dogfooding day**, after items 2 to 5, so the day tests the build that will pass the gate. | Owner |

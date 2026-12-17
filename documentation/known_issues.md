@@ -604,11 +604,16 @@ come first for that reason; the first of them is closed.
   is in `docs/config-schema.md` and is read nowhere. Related: the
   directory watcher (T-3.2.5) is not connected to the UI, so a change
   made outside Duet appears only after a reread.
-- **FR-NAV-06: the sort settings are ignored and sorting needs the
-  mouse.** `panels.sort_directories_first`, `natural_sort` and
-  `case_sensitive_sort` are read nowhere (directories are always first,
-  natural order always on). No key or palette command sorts; a header
-  click is the only way, and Brief and Thumbnails have no header.
+- **FR-NAV-06: the sort settings were ignored and sorting needed the
+  mouse.** *Closed 2026-12-17 (branch `feature/G3-sorting`)*:
+  `panels.sort_directories_first`, `natural_sort` and
+  `case_sensitive_sort` are read off the UI thread at startup and
+  followed when `settings.toml` changes (open listings re-sort);
+  Ctrl+F3 name, Ctrl+F4 extension, Ctrl+F5 date, Ctrl+F6 size and
+  Ctrl+F7 unsorted sort in every view mode, the key of the active sort
+  again reverses it, and the five commands are in the command palette.
+  What still differs is in "FR-NAV-06: what sorting does not do yet"
+  below.
 - **FR-NAV-01: no stacked panel arrangement.**
   `panel.toggle_horizontal_split` is in `docs/commands.md` and answers
   "isn't wired up yet".
@@ -638,6 +643,39 @@ come first for that reason; the first of them is closed.
   a `Skip` the window includes the `Skip`'s own record, which can be
   committed together with `JobFinished`. *To close:* decide whether a
   finished job with skips or errors should be listed once at startup.
+
+## FR-NAV-06: what sorting does not do yet
+
+**Found during:** G3 audit item 5 (branch `feature/G3-sorting`,
+2026-12-17), while closing the audit's FR-NAV-06 entry above.
+
+- **Ctrl+F3 and Ctrl+F4 do nothing on a stock KDE Plasma or Xfce
+  session.** Those desktops bind them to "switch to desktop 3 / 4", and
+  a window-manager shortcut never reaches the application. Xfce binds
+  Ctrl+F1 to Ctrl+F12 by default, so Ctrl+F5 to Ctrl+F7 can be taken
+  too. The keys are TC 11's and are kept by owner decision (design.md
+  Appendix A.3). Workarounds: free the keys in the desktop's shortcut
+  settings, use the command palette ("Sort the panel by name", ...), or
+  click a column header in Full view.
+- **`panels.default_sort_column` and `default_sort_order` are read
+  nowhere.** A new tab takes the active tab's sort; a first start, or a
+  tab whose session has none, sorts by name ascending.
+- **Directories-first and natural order have no key.**
+  `sort.toggle_dirs_first`, `sort.toggle_natural` and
+  `sort.toggle_direction` are in the catalogue but not wired; the
+  settings file is the only way to change the first two.
+- **Collation is ICU's root locale**, not the user's: names in a
+  language whose order differs from the root order (Swedish `å`, for
+  instance) sort as the root order puts them.
+- **Case-insensitive sorting leaves case variants in listing order.**
+  With `case_sensitive_sort = false` (the default) `readme` and
+  `README` compare equal, so they appear in the order the directory
+  listed them, which can differ between filesystems.
+- **Unsorted (Ctrl+F7) shows no header arrow** (no column is the sort
+  key), still puts directories first when `sort_directories_first` is
+  on, and is the order the filesystem returned, not creation order.
+- **A `session.json` saved with a tab in unsorted order cannot be read
+  by an older build**, which then starts with its default session.
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 

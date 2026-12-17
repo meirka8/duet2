@@ -171,13 +171,13 @@ Validated with Python's `tomllib` — parses cleanly.
 | `general.startup_behavior` | enum | `"restore_session"` | `restore_session` \| `open_home` \| `open_last_cwd` \| `open_specified` | What each panel shows on launch absent CLI args (FR-CFG-09 args always win). |
 | `general.confirm_quit_with_running_jobs` | bool | `true` | — | Prompt before quitting while the operation queue is non-empty. |
 | `general.single_instance` | bool | `true` | — | Second launch forwards its CLI to the running instance (FR-CFG-08); `--new-instance` overrides. |
-| `panels.sort_directories_first` | bool | `true` | — | FR-NAV-06 directories-first policy. |
-| `panels.natural_sort` | bool | `true` | — | Natural (version) sort for numeric runs in names. |
-| `panels.case_sensitive_sort` | bool | `false` | — | Case sensitivity of the name comparator; collation is always locale-aware. |
+| `panels.sort_directories_first` | bool | `true` | — | FR-NAV-06 directories-first policy: directories lead in either direction, and in the unsorted order (Ctrl+F7) too. Followed on hot reload: open listings re-sort. |
+| `panels.natural_sort` | bool | `true` | — | Natural (version) sort for numeric runs in names: `file2` before `file10`. Off compares digits one by one (`file10` before `file2`). Followed on hot reload. |
+| `panels.case_sensitive_sort` | bool | `false` | — | Case sensitivity of the name comparator; collation is always locale-aware (ICU root locale), so `apple` sorts before `Banana` either way. Off: names differing only in case are equal and keep their listing order. On: the uppercase form sorts first (`Readme` before `readme`). Followed on hot reload. |
 | `panels.show_hidden` | bool | `false` | — | Show dotfiles / hidden-attribute entries by default. |
 | `panels.default_view` | enum | `"full"` | `full` \| `brief` \| `thumbnails` \| `tree` | FR-NAV-04 column mode for newly opened tabs. |
-| `panels.default_sort_column` | enum | `"name"` | `name` \| `ext` \| `size` \| `date` \| `attrs` | Initial sort key for newly opened tabs. |
-| `panels.default_sort_order` | enum | `"ascending"` | `ascending` \| `descending` | Initial sort direction. |
+| `panels.default_sort_column` | enum | `"name"` | `name` \| `ext` \| `size` \| `date` \| `attrs` | Initial sort key for newly opened tabs. Not read yet: a new tab takes the active tab's sort, and a first start sorts by name (`known_issues.md`, FR-NAV-06). |
+| `panels.default_sort_order` | enum | `"ascending"` | `ascending` \| `descending` | Initial sort direction. Not read yet, as `default_sort_column`. |
 | `panels.remember_view_per_tab` | bool | `true` | — | Whether view/sort changes persist per tab in `session.json` or reset to these defaults each launch. |
 | `panels.splitter_ratio` | float | `0.5` | 0.1–0.9 | The dual-pane splitter's left-panel fraction of the window width (FR-NAV-01). Written back by the UI after every splitter drag or keyboard resize (T-4.1.4). |
 | `panels.layouts.<view>.columns` | array of inline tables | *(absent; built-in default `name`, `size`, `modified`)* | each `{ key = <col>, width = <px> }`, `key` ∈ `name` \| `ext` \| `size` \| `modified` \| `attrs` | FR-NAV-05 / T-4.2.4: the column set, display order and widths of view mode `<view>` (`full` today; `brief`/`thumbnails`/`tree` once T-4.2.5 gives them columns). `width` is in logical pixels and is ignored for `name`, which always takes whatever the other columns leave. Unknown keys are skipped, duplicates collapse to the first, a missing `name` is put back in front, and an empty or unusable list falls back to the default. Written back by the UI whenever a column is added, removed, reordered or drag-resized from the table header. |
