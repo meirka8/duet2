@@ -23,6 +23,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+use futures_util::FutureExt;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
@@ -77,7 +78,7 @@ pub fn parse_mountinfo(data: &[u8]) -> Vec<MountEntry> {
             let parsed = parse_line(line);
             if parsed.is_none() {
                 tracing::debug!(
-                    line = %String::from_utf8_lossy(line),
+                    line = ?String::from_utf8_lossy(line),
                     "skipping malformed mountinfo line"
                 );
             }
@@ -97,20 +98,20 @@ fn parse_line(line: &[u8]) -> Option<MountEntry> {
     };
     let root = PathBuf::from(OsString::from_vec(unescape(fields.next()?)));
     let mount_point = PathBuf::from(OsString::from_vec(unescape(fields.next()?)));
-    let mount_options = utf8_field(fields.next()?)?;
+    let mount_options = text_field(fields.next()?);
     let mut optional_fields = Vec::new();
     loop {
         let field = fields.next()?;
         if field == b"-" {
             break;
         }
-        optional_fields.push(utf8_field(field)?);
+        optional_fields.push(text_field(field));
     }
-    let fs_type = String::from_utf8(unescape(fields.next()?)).ok()?;
+    let fs_type = text_field(fields.next()?);
     let source = OsString::from_vec(unescape(fields.next()?));
     // (11) is always present on current kernels; tolerate its absence.
     let super_options = match fields.next() {
-        Some(f) => utf8_field(f)?,
+        Some(f) => text_field(f),
         None => String::new(),
     };
     if fields.next().is_some() || fs_type.is_empty() || !mount_point.is_absolute() {
@@ -138,8 +139,11 @@ fn parse_u32(field: &[u8]) -> Option<u32> {
     std::str::from_utf8(field).ok()?.parse().ok()
 }
 
-fn utf8_field(field: &[u8]) -> Option<String> {
-    String::from_utf8(unescape(field)).ok()
+/// Option and type fields as text. They are not paths, so a non-UTF-8 byte
+/// (a FUSE subtype or a `subvol=` option naming a non-UTF-8 directory) is
+/// replaced rather than costing the whole line.
+fn text_field(field: &[u8]) -> String {
+    String::from_utf8_lossy(&unescape(field)).into_owned()
 }
 
 /// Undo the kernel's `\ooo` octal escaping. Only a backslash followed by
@@ -381,6 +385,17 @@ impl MountinfoWatcher {
         guard.clear_ready();
         Ok(())
     }
+
+    /// Forget a change reported since the last [`Self::changed`] without
+    /// waiting: the caller is about to [`Self::read`] anyway, which sees it.
+    /// Used after a settle delay so a burst costs one read, not two.
+    pub fn clear_pending(&mut self) {
+        if let Some(fd) = &self.fd
+            && let Some(Ok(mut guard)) = fd.ready(Interest::PRIORITY).now_or_never()
+        {
+            guard.clear_ready();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +570,16 @@ mod tests {
             entries[0].mount_point.as_os_str().as_encoded_bytes(),
             b"/mnt/\xe9t\xe9"
         );
+    }
+
+    #[test]
+    fn non_utf8_options_keep_the_line() {
+        let entries =
+            parse_mountinfo(b"50 22 0:21 /@\xe9 /mnt/x rw - fuse.my\xff fs rw,subvol=/@\xe9\n");
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].super_options.starts_with("rw,subvol=/@"));
+        assert!(entries[0].fs_type.starts_with("fuse.my"));
+        assert_eq!(entries[0].root.as_os_str().as_encoded_bytes(), b"/@\xe9");
     }
 
     #[test]

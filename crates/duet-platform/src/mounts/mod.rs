@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, OnceCell, mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
@@ -47,6 +47,9 @@ const MAX_DISPLAY_CHARS: usize = 256;
 /// A GVFS directory listing that takes longer than this is abandoned (the
 /// FUSE daemon is hung); the previous list stays.
 const GVFS_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+/// After a change notification, wait this long before re-reading, so a
+/// burst of notifications costs one re-read (well inside the 1 s AC).
+const SETTLE: Duration = Duration::from_millis(75);
 
 /// Make an untrusted string safe to show: control characters and Unicode
 /// bidi overrides/isolates (which can disguise text, e.g. a label that
@@ -58,8 +61,16 @@ pub fn display_text(s: &str) -> String {
             !c.is_control()
                 && !matches!(
                     c,
+                    // Bidi marks, embeddings, overrides and isolates.
                     '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
                         | '\u{2066}'..='\u{2069}'
+                        // Zero-width space/joiners and the BOM: invisible
+                        // padding that makes two labels look identical.
+                        | '\u{200B}'..='\u{200D}' | '\u{FEFF}'
+                        // Line and paragraph separators.
+                        | '\u{2028}' | '\u{2029}'
+                        // Tag characters (invisible, used to smuggle text).
+                        | '\u{E0000}'..='\u{E007F}'
                 )
         })
         .take(MAX_DISPLAY_CHARS)
@@ -255,6 +266,11 @@ pub enum DriveError {
         /// Processes found holding it.
         report: BusyReport,
     },
+    /// Ejecting or powering off failed because the drive is still in use
+    /// after its listed filesystems were unmounted: an open encrypted
+    /// container, active swap, or a mount Duet does not list.
+    #[error("the drive is still in use (encrypted container, swap, or another mount)")]
+    DriveBusy,
     /// Authorization (polkit) was refused or dismissed.
     #[error("not authorized")]
     NotAuthorized,
@@ -526,7 +542,6 @@ impl Drives {
         let Some(drive) = vol.drive.clone().filter(|_| vol.actions.eject) else {
             return Err(DriveError::NotSupported("ejected"));
         };
-        let conn = self.connection().await?;
         let siblings: Vec<Volume> = self
             .snapshot()
             .volumes
@@ -538,6 +553,13 @@ impl Drives {
             })
             .cloned()
             .collect();
+        // A drive carrying `/` or another system mount is never ejected,
+        // and nothing on it is unmounted trying (re-checked here against
+        // the current snapshot, not only the flag the caller saw).
+        if siblings.iter().any(|s| !s.actions.unmount) {
+            return Err(DriveError::NotSupported("ejected"));
+        }
+        let conn = self.connection().await?;
         for sibling in &siblings {
             match self.unmount_on(&conn, sibling).await {
                 Ok(()) | Err(DriveError::NotMounted) => {}
@@ -552,6 +574,10 @@ impl Drives {
         };
         match result {
             Ok(()) => Ok(()),
+            // Every listed filesystem is unmounted by now: what holds the
+            // drive is something the list does not show, so a /proc scan
+            // of mount points would name the wrong culprit.
+            Err(CallFailure::Busy) => Err(DriveError::DriveBusy),
             Err(f) => Err(failure(f, &vol).await),
         }
     }
@@ -732,6 +758,10 @@ async fn mountinfo_task(path: PathBuf, tx: mpsc::Sender<Update>, gvfs_kick: Arc<
             tracing::warn!(%e, "mountinfo watch failed; mount changes will not be noticed");
             return;
         }
+        // Let a burst of mount changes (a container starting, a disk with
+        // many partitions) settle into one re-read.
+        tokio::time::sleep(SETTLE).await;
+        watcher.clear_pending();
     }
 }
 
@@ -756,23 +786,44 @@ async fn udisks_task(
             return;
         }
     };
+    // Only signals from the connection that currently owns udisks' name
+    // count; any other peer on the bus can emit a signal with udisks'
+    // path and interface. The owner is learnt now and then followed
+    // through NameOwnerChanged, itself accepted only from the bus daemon.
+    let mut owner_name = udisks::name_owner(&conn).await;
+
     // The signal streams are drained *while* a fetch is in flight, not
     // only between fetches: zbus's reader waits for room in a full stream
     // before it reads further, so a burst larger than the stream's queue
     // during `GetManagedObjects` would otherwise hold back the reply that
-    // ends the fetch. A burst collapses into one stored `Notify` permit,
-    // i.e. one re-read.
-    let dirty = Notify::new();
+    // ends the fetch. Each accepted signal bumps a generation; the
+    // refresher waits for a bump, lets the burst settle, and re-reads once.
+    let (dirty_tx, mut dirty_rx) = watch::channel(0u64);
     let pump = async {
         loop {
-            let ended = tokio::select! {
-                m = changes.next() => m.is_none(),
-                m = owner.next() => m.is_none(),
-            };
-            if ended {
-                return;
+            tokio::select! {
+                m = changes.next() => match m {
+                    None => return,
+                    Some(Ok(msg)) => {
+                        let from_owner = msg.header().sender().map(|s| s.as_str())
+                            == owner_name.as_deref();
+                        if from_owner {
+                            dirty_tx.send_modify(|g| *g += 1);
+                        }
+                    }
+                    Some(Err(_)) => {}
+                },
+                m = owner.next() => match m {
+                    None => return,
+                    Some(Ok(msg)) => {
+                        if let Some(new_owner) = udisks::owner_change(&msg) {
+                            owner_name = new_owner;
+                            dirty_tx.send_modify(|g| *g += 1);
+                        }
+                    }
+                    Some(Err(_)) => {}
+                },
             }
-            dirty.notify_one();
         }
     };
     let refresh = async {
@@ -781,7 +832,11 @@ async fn udisks_task(
             if tx.send(Update::Udisks(fetched)).await.is_err() {
                 return false;
             }
-            dirty.notified().await;
+            if dirty_rx.changed().await.is_err() {
+                return true;
+            }
+            tokio::time::sleep(SETTLE).await;
+            dirty_rx.borrow_and_update();
         }
     };
     let connection_lost = tokio::select! {
@@ -823,6 +878,10 @@ async fn gvfs_task(dir: PathBuf, tx: mpsc::Sender<Update>, kick: Arc<Notify>) {
             }
         }
         kick.notified().await;
+        // Settle, then drop a kick that arrived meanwhile: this listing
+        // covers it.
+        tokio::time::sleep(SETTLE).await;
+        let _ = kick.notified().now_or_never();
     }
 }
 
@@ -1040,6 +1099,19 @@ fn gvfs_to_volume(g: &GvfsMount) -> Volume {
 /// mount points) is not listed twice.
 fn merge(mounts: &[MountEntry], udisks: &[UdisksVolume], gvfs: &[GvfsMount]) -> Vec<Volume> {
     let mut volumes: Vec<Volume> = udisks.iter().map(|u| udisks_to_volume(u, mounts)).collect();
+    // Eject unmounts everything on the drive first, so it is offered only
+    // when every mounted volume on the drive may be unmounted: a USB disk
+    // carrying `/` (or `/boot/efi`) is never ejectable from the bar.
+    let pinned: Vec<DriveId> = volumes
+        .iter()
+        .filter(|v| !v.mount_points.is_empty() && !v.actions.unmount)
+        .filter_map(|v| v.drive.as_ref().map(|d| d.id.clone()))
+        .collect();
+    for v in &mut volumes {
+        if v.drive.as_ref().is_some_and(|d| pinned.contains(&d.id)) {
+            v.actions.eject = false;
+        }
+    }
     for entry in mountinfo::visible_mounts(mounts) {
         let covered = volumes.iter().any(|v| {
             v.mount_points.contains(&entry.mount_point)
@@ -1110,6 +1182,22 @@ mod tests {
         assert_eq!(display_text("evil\u{202E}txt.exe"), "eviltxt.exe");
         assert_eq!(display_text("  x\n"), "x");
         assert_eq!(display_text(&"x".repeat(1000)).len(), MAX_DISPLAY_CHARS);
+        assert_eq!(
+            display_text("S\u{200B}T\u{200C}I\u{200D}C\u{FEFF}K\u{2028}\u{2029}\u{E0041}\u{E007F}"),
+            "STICK"
+        );
+    }
+
+    #[test]
+    fn eject_not_offered_for_a_drive_holding_a_system_mount() {
+        // Same USB drive: one partition is `/`, the other a data volume.
+        let root = udisks_vol("sdb2", "/dev/sdb2", 0, &["/"]);
+        let data = udisks_vol("sdb1", "/dev/sdb1", 0, &["/run/media/me/DATA"]);
+        let vols = merge(&[], &[root, data.clone()], &[]);
+        assert!(vols.iter().all(|v| !v.actions.eject), "{vols:#?}");
+        // Alone, the data volume's drive is ejectable.
+        let vols = merge(&[], &[data], &[]);
+        assert!(vols[0].actions.eject);
     }
 
     #[test]

@@ -52,6 +52,8 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.12"
+# busy.rs's per-thread cwd test gives one thread its own cwd (CLONE_FS).
+rustix = { workspace = true, features = ["thread"] }
 # The mock udisks2 service in tests/drives.rs serves interfaces and an
 # ObjectManager on a private dbus-daemon.
 zbus = { version = ">=6.6, <6.7", default-features = false, features = ["tokio", "proxy", "service", "object-manager"] }

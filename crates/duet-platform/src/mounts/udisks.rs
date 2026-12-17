@@ -359,6 +359,27 @@ pub(crate) async fn change_streams(
     ))
 }
 
+/// The unique name of the connection owning udisks' well-known name, or
+/// `None` when nobody owns it (udisksd not running).
+pub(crate) async fn name_owner(conn: &Connection) -> Option<String> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    let name = zbus::names::BusName::try_from(SERVICE).ok()?;
+    let owner = dbus.get_name_owner(name).await.ok()?;
+    Some(owner.as_str().to_owned())
+}
+
+/// If `msg` is a genuine NameOwnerChanged for udisks -- sent by the bus
+/// daemon itself, not by a peer imitating it -- the new owner (`None`
+/// when the name was released).
+pub(crate) fn owner_change(msg: &zbus::Message) -> Option<Option<String>> {
+    let header = msg.header();
+    if header.sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus") {
+        return None;
+    }
+    let (name, _old, new): (String, String, String) = msg.body().deserialize().ok()?;
+    (name == SERVICE).then(|| Some(new).filter(|n| !n.is_empty()))
+}
+
 /// How a udisks call failed, before `mod.rs` attaches context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallFailure {
@@ -644,6 +665,35 @@ mod tests {
         assert_eq!(path_from_bytes(b"/a\0\0".to_vec()), None);
         assert_eq!(path_from_bytes(b"\0".to_vec()), None);
         assert_eq!(path_from_bytes(b"a\0".to_vec()), None);
+    }
+
+    #[test]
+    fn owner_change_only_from_the_bus_daemon() {
+        let signal = |sender: &str, name: &str, new: &str| {
+            zbus::Message::signal(
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+            )
+            .sender(sender)
+            .build(&(name, ":1.1", new))
+            .unwrap()
+        };
+        assert_eq!(
+            owner_change(&signal("org.freedesktop.DBus", SERVICE, ":1.7")),
+            Some(Some(":1.7".to_owned()))
+        );
+        assert_eq!(
+            owner_change(&signal("org.freedesktop.DBus", SERVICE, "")),
+            Some(None)
+        );
+        // A peer forging the daemon's signal is ignored.
+        assert_eq!(owner_change(&signal(":1.66", SERVICE, ":1.66")), None);
+        // Another name's change is not ours.
+        assert_eq!(
+            owner_change(&signal("org.freedesktop.DBus", "org.example.X", ":1.9")),
+            None
+        );
     }
 
     #[test]

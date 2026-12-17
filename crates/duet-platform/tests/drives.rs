@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -250,6 +251,7 @@ impl MockFilesystem {
 
 struct MockDrive {
     log: CallLog,
+    busy: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.freedesktop.UDisks2.Drive")]
@@ -281,8 +283,14 @@ impl MockDrive {
     fn eject(&self, _options: HashMap<String, OwnedVariant>) {
         self.log.lock().unwrap().push("eject".into());
     }
-    fn power_off(&self, _options: HashMap<String, OwnedVariant>) {
+    fn power_off(&self, _options: HashMap<String, OwnedVariant>) -> Result<(), UdisksError> {
         self.log.lock().unwrap().push("power-off".into());
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(UdisksError::DeviceBusy(
+                "Error powering off drive: device is in use".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -290,14 +298,22 @@ struct Mock {
     conn: zbus::Connection,
     log: CallLog,
     sdb1: Arc<Mutex<FsState>>,
+    drive_busy: Arc<AtomicBool>,
 }
 
 async fn start_mock(address: &str, mount_target: &Path) -> Mock {
     let log = CallLog::default();
     let sdb1 = Arc::new(Mutex::new(FsState::default()));
+    let drive_busy = Arc::new(AtomicBool::new(false));
     let conn = zbus::connection::Builder::address(address)
         .serve_at(ROOT, ObjectManager)
-        .serve_at(DRIVE, MockDrive { log: log.clone() })
+        .serve_at(
+            DRIVE,
+            MockDrive {
+                log: log.clone(),
+                busy: drive_busy.clone(),
+            },
+        )
         .serve_at(
             SDB1,
             MockBlock {
@@ -319,7 +335,12 @@ async fn start_mock(address: &str, mount_target: &Path) -> Mock {
         .build()
         .await
         .expect("mock udisks2 on the private bus");
-    Mock { conn, log, sdb1 }
+    Mock {
+        conn,
+        log,
+        sdb1,
+        drive_busy,
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -529,14 +550,25 @@ async fn mock_udisks_lifecycle() {
     holder.wait().unwrap();
 
     // Eject: unmounts the drive's mounted volumes, then powers the
-    // (non-ejectable) USB stick off.
+    // (non-ejectable) USB stick off. First the drive is still held by
+    // something the list does not show: a drive-level error, no scan.
     mock.sdb1.lock().unwrap().busy = false;
+    mock.drive_busy.store(true, Ordering::SeqCst);
     mock.log.lock().unwrap().clear();
-    drives.eject(&stick_id).await.expect("eject");
+    assert_eq!(drives.eject(&stick_id).await, Err(DriveError::DriveBusy));
     assert_eq!(
         *mock.log.lock().unwrap(),
         vec!["unmount sdb1".to_owned(), "power-off".to_owned()]
     );
+    mock.drive_busy.store(false, Ordering::SeqCst);
+    wait_for(&mut sub, "the stick unmounted", |s| {
+        s.volume(&stick_id)
+            .is_some_and(|v| v.mount_points.is_empty())
+    })
+    .await;
+    mock.log.lock().unwrap().clear();
+    drives.eject(&stick_id).await.expect("eject");
+    assert_eq!(*mock.log.lock().unwrap(), vec!["power-off".to_owned()]);
 
     // A mount-table volume is listed but not managed.
     let snap = drives.snapshot();
