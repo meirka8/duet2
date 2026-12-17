@@ -791,3 +791,49 @@ come first for that reason; the first of them is closed.
   names, see T-4.2.3 in `task.md`); if the listing is re-read, re-sorted or re-filtered in
   that window nothing is applied and a notice asks to press the key
   again.
+
+## FR-NAV-11 / T-6.1.14: what the drives backend does not do yet
+
+**Found during:** T-6.1.14 backend (branch `feature/phase-6-drives-platform`,
+2026-12-17, Phase 6 plan B3). The drive bar that shows this list is B18;
+until it lands, none of this is visible in the app.
+
+- **Locked encrypted volumes are not listed, and there is no unlock.** A
+  LUKS partition that is not open has no filesystem for udisks to report;
+  opening it needs a passphrase prompt (udisks `Encrypted.Unlock`), which
+  is not built. An unlocked volume is listed and mounts normally, but
+  ejecting its drive fails: the volume is unmounted, the LUKS mapping is
+  not locked, and udisks refuses to power the drive off while it is open.
+- **GVFS mounts are listed, not managed.** They are reachable through
+  `gvfsd-fuse` (FR-VFS-07's minimum), but cannot be unmounted from Duet:
+  that needs GVFS's own D-Bus unmount call, not built. If the GVFS
+  directory stops answering (a hung `gvfsd-fuse`), the listing is
+  abandoned after 3 s and the previous list stays until it recovers.
+- **Mounts udisks does not know are listed, not managed.** NFS, CIFS,
+  sshfs, rclone and other FUSE mounts come from the mount table with no
+  unmount action (a user's own FUSE mount could later use
+  `fusermount3 -u`).
+- **The root filesystem and system volumes mounted outside `/run/media`,
+  `/media` and `/mnt` (`/boot/efi`, `/home`) are never offered for
+  unmount.** Deliberate.
+- **Drives without a filesystem are not listed**: empty optical drives
+  and card readers, blank disks, swap. Nothing can be done with them in a
+  file manager.
+- **The busy report sees only processes Duet may inspect.** Other users'
+  processes (and every process under `hidepid` `/proc`) are invisible to
+  an unprivileged scan; the message then says "and possibly processes of
+  other users" instead of claiming the list is complete. Only working
+  directories and open files are checked, not memory-mapped files.
+- **A GVFS mount can show up a moment late.** The list is re-read on
+  GVFS's `MountTracker` signal, which can arrive before `gvfsd-fuse` shows
+  the new directory; the next mount-table change or GVFS signal catches
+  up.
+- **A mount or unmount has no timeout.** It can wait on a polkit dialog
+  for as long as the user leaves it open; dropping the future cancels the
+  wait (B18 decides how the bar offers that).
+- **"A USB stick shows within 1 s" is verified on a mock, not on
+  hardware.** On the mock the volume is listed about 1 ms after udisks
+  announces it; the hardware check is owner UAT with
+  `cargo run -p duet-platform --example drives_watch`.
+  `udisksctl loop-setup` would automate it but needs polkit
+  authorisation, which an unattended run does not have.
