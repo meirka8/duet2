@@ -955,6 +955,75 @@ mod tests {
         assert_eq!(report.last_outcome, None);
     }
 
+    /// A job killed after a step was durably recorded as `Skipped` (or
+    /// `Failed`) but before `JobFinished` has nothing dangling -- every
+    /// `Intent` has its `Completion` -- and must still be offered for
+    /// recovery: the report that named the entry died with the process,
+    /// and `needs_attention` is what the startup pass filters on. The
+    /// data-safety suite reaches this state only with a further step
+    /// still owed (see `skip_special_then_symlink` there for why), so the
+    /// one-step case is pinned here, without a process to race.
+    #[test]
+    fn scan_offers_an_unfinished_job_whose_only_step_was_skipped() {
+        let dir = TempDir::new().unwrap();
+        let plan = Plan::new(
+            vec![Step::Skip {
+                path: test_vpath(0),
+                reason: "special file".to_string(),
+            }],
+            PlanOptions::default(),
+        );
+        let mut journal = Journal::open(JobId(9), dir.path()).unwrap();
+        journal
+            .append(&JournalRecord::JobStarted {
+                job_id: JobId(9),
+                started_at: Timestamp::EPOCH,
+                plan: plan.clone(),
+                kind: JobKind::Copy,
+            })
+            .unwrap();
+        journal
+            .append(&JournalRecord::Intent {
+                step_index: 0,
+                step: plan.steps[0].clone(),
+                partial_name: None,
+            })
+            .unwrap();
+        journal
+            .append(&JournalRecord::Completion {
+                step_index: 0,
+                outcome: StepOutcome::Skipped {
+                    reason: "special file".to_string(),
+                },
+            })
+            .unwrap();
+        // No JobFinished.
+
+        let reports = JournalReader::scan(dir.path()).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert!(report.incomplete_steps.is_empty());
+        assert!(report.orphaned_partials.is_empty());
+        assert_eq!(report.unsuccessful_steps, vec![0]);
+        assert!(report.was_interrupted());
+        assert_eq!(report.remaining_steps(), vec![0]);
+        assert!(report.needs_attention());
+
+        // The same journal with `JobFinished`: the job said what it had
+        // to say and ended; nothing is owed.
+        journal
+            .append(&JournalRecord::JobFinished {
+                outcome: JobOutcome::CompletedWithSkips,
+                finished_at: Timestamp::EPOCH,
+            })
+            .unwrap();
+        let reports = JournalReader::scan(dir.path()).unwrap();
+        let report = &reports[0];
+        assert!(!report.was_interrupted());
+        assert!(report.remaining_steps().is_empty());
+        assert!(!report.needs_attention());
+    }
+
     /// T-5.2.5: `JournalRecord::JobStarted`'s new `kind` field must survive
     /// a real serde round-trip, not just compile -- the wire format is
     /// newline-delimited JSON (see the module doc comment's "Wire format"

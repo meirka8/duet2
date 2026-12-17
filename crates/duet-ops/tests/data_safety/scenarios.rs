@@ -597,6 +597,33 @@ pub fn skip_special(world: &World) -> Scenario {
     scenario
 }
 
+/// [`skip_special`] followed by a `Symlink` -- a job that is *not* over
+/// once its `Skip` is journaled.
+///
+/// With the `Skip` alone the job's last two records are the `Skip`'s
+/// `Completion`, which is not awaited (`redo_safe`), and `JobFinished`. The
+/// journal writer commits whatever is queued when it wakes, so whether
+/// those two share one `write`+`fsync` is a race: a crash point "after the
+/// `Completion` is durable" then lands sometimes on an interrupted job and
+/// sometimes on a finished one. A step after the `Skip` whose `Intent` *is*
+/// awaited removes the race: `JobFinished` cannot be queued until that
+/// intent's batch is acknowledged, and the crash point fires before that
+/// batch or any later one is acknowledged.
+pub fn skip_special_then_symlink(world: &World) -> Scenario {
+    let mut scenario = skip_special(world);
+    let target = world.root.join("src/a.bin");
+    write_file(&target, &pattern(5, 100));
+    set_mtime(&target, T0);
+    let mut steps = scenario.plan.steps.clone();
+    steps.push(Step::Symlink {
+        target: target.to_str().unwrap().to_string(),
+        link_path: vp(&world.root.join("dst/a.sym")),
+        depends_on: None,
+    });
+    scenario.plan = Plan::new(steps, PlanOptions::default());
+    scenario
+}
+
 /// F6 within one filesystem: a single rename per source.
 pub fn move_tree_same_device(world: &World) -> Scenario {
     let src = world.root.join("src");
