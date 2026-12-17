@@ -43,7 +43,9 @@ pub use poll::{
     AdaptivePoller, DirFingerprint, LocalDirPoller, PollConfig, PollStats, PollableDir,
     needs_polling,
 };
-pub use size_service::{DirSizeKey, DirSizeService, SizeCancel, SizeHandle, SizeOutcome};
+pub use size_service::{
+    DirSize, DirSizeKey, DirSizeQueue, DirSizeService, SizeCancel, SizeHandle, SizeOutcome,
+};
 pub use sort::{SortColumn, SortOptions, Sorter, extension_of};
 pub use watch::{DirWatcher, RecursiveMode, WatchUpdate};
 

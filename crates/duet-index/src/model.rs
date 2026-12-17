@@ -381,8 +381,10 @@ impl DirectoryModel {
     /// Records directory `id`'s computed recursive size (FR-SEL-02), and
     /// keeps the selection's byte total right if `id` is selected. A no-op
     /// for an entry that is not a live directory. Like the selection
-    /// methods it does not bump `generation`: order, names and filter are
-    /// unchanged, so a caller showing cached row text patches the one row.
+    /// methods it does not bump `generation` or re-sort, so a caller
+    /// showing cached row text can patch the one row; while sorted by
+    /// Size, the caller re-sorts ([`Self::sort_by`]) to move it into
+    /// place.
     pub fn set_dir_size(&mut self, id: EntryId, size: u64) {
         if id.index() as usize >= self.entries.len()
             || self.entries.is_tombstoned(id)
@@ -468,9 +470,16 @@ impl DirectoryModel {
     /// generation, sorting) never re-run just because the filter changes;
     /// see [`Self::set_filter`].
     fn resort(&mut self) {
-        let keys = self
+        let mut keys = self
             .sorter
             .build_keys(&self.entries, self.sort_options.column);
+        // Sorting by Size orders a directory by its computed size, once
+        // Space has computed one (FR-SEL-02), as TC does.
+        if self.sort_options.column == SortColumn::Size {
+            for (&ix, &size) in &self.dir_sizes {
+                keys.override_size(ix, size);
+            }
+        }
         let mut full_order: Vec<u32> = (0..self.entries.len() as u32)
             .filter(|&ix| !self.entries.is_tombstoned(EntryId::new(ix)))
             .collect();
@@ -868,6 +877,21 @@ mod tests {
         model.set_dir_size(file, 1);
         assert_eq!(model.dir_size(file), None);
         assert_eq!(model.selection_stats().total_bytes, 6100);
+    }
+
+    #[test]
+    fn sorting_by_size_uses_computed_directory_sizes() {
+        let mut model = DirectoryModel::new();
+        let mut dir_meta = Metadata::minimal(EntryKind::Directory);
+        dir_meta.size = 4096;
+        let small = model.entries_mut().push("small", &dir_meta);
+        let big = model.entries_mut().push("big", &dir_meta);
+        model.entries_mut().push("unsized", &dir_meta);
+        model.set_dir_size(small, 10);
+        model.set_dir_size(big, 1_000_000);
+        model.sort_by(SortColumn::Size, false);
+        let order: Vec<&str> = model.ordered_names().map(|(_, n)| n).collect();
+        assert_eq!(order, ["big", "unsized", "small"]);
     }
 
     #[test]

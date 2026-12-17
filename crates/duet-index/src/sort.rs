@@ -171,6 +171,17 @@ pub struct SortKeys {
     columns: Vec<ColumnKey>,
 }
 
+impl SortKeys {
+    /// Replaces entry `ix`'s size key with `size` -- a directory's
+    /// computed recursive size (FR-SEL-02), which sorting by Size uses in
+    /// place of its inode size. A no-op for keys of any other column.
+    pub(crate) fn override_size(&mut self, ix: u32, size: u64) {
+        if let Some(key @ ColumnKey::Size(_)) = self.columns.get_mut(ix as usize) {
+            *key = ColumnKey::Size(size);
+        }
+    }
+}
+
 /// Owns the ICU collator used for [`SortColumn::Name`] keys.
 ///
 /// Constructing a `Collator` does real work (loading the compiled

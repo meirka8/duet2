@@ -10,9 +10,21 @@
 //! async/cancellable, not a blocking call dressed up" is T-3.2.8's AC in
 //! so many words), and [`DirSizeService::handle_watch_update`] wires
 //! T-3.2.5/T-3.2.6's [`WatchUpdate`]s in to purge stale cache entries.
-
-use std::collections::HashMap;
+//!
+//! [`DirSizeQueue`] is the panel's runner (FR-SEL-02, Space): one worker
+//! thread that walks the queued directories one at a time, in order, as
+//! Total Commander computes them, and reports each through a callback, so
+//! nothing waits parked on a result.
+//!
+//! What a size counts (both runners, see `walk`): the apparent size of
+//! every non-directory entry below the root, on the root's own filesystem
+//! only (like `du -x`: a mount point inside -- `/proc`, a network share,
+//! another disk -- is not entered), a file with several hard links once,
+//! symlinks as themselves (never followed). A subdirectory that cannot be
+//! read adds nothing and is counted in [`DirSize::unreadable`].
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,10 +80,20 @@ struct CacheEntry {
     size: u64,
 }
 
-/// Outcome of one [`DirSizeService::compute`] job.
+/// A finished walk's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirSize {
+    /// Bytes counted (see the module doc comment for what counts).
+    pub bytes: u64,
+    /// Subdirectories that could not be read and so added nothing:
+    /// when non-zero, `bytes` is a lower bound.
+    pub unreadable: u64,
+}
+
+/// Outcome of one [`DirSizeService::compute`] or [`DirSizeQueue`] job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SizeOutcome {
-    Done(u64),
+    Done(DirSize),
     /// Stopped early via [`SizeHandle::cancel`] -- not an error, just an
     /// incomplete answer the caller asked for.
     Cancelled,
@@ -101,11 +123,15 @@ impl SizeHandle {
     }
 
     /// A cloneable token that cancels this computation, for a caller that
-    /// hands the handle itself to another thread to wait on (the panel
-    /// waits on the core runtime and keeps the token to cancel on
-    /// navigation).
+    /// hands the handle itself to another thread to wait on.
     pub fn canceller(&self) -> SizeCancel {
         SizeCancel(Arc::clone(&self.cancel_flag))
+    }
+
+    /// Whether cancellation has been requested, through this handle or
+    /// any of its [`Self::canceller`] tokens.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Relaxed)
     }
 
     pub fn recv(&self) -> SizeOutcome {
@@ -119,7 +145,9 @@ impl SizeHandle {
     }
 }
 
-/// See [`SizeHandle::canceller`].
+/// Cancels one walk: from [`SizeHandle::canceller`] or
+/// [`DirSizeQueue::submit`]. A walk still waiting in the queue is skipped
+/// when its turn comes; a running one stops within a few entries.
 #[derive(Clone)]
 pub struct SizeCancel(Arc<AtomicBool>);
 
@@ -127,6 +155,68 @@ impl SizeCancel {
     /// Same as [`SizeHandle::cancel`].
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+type SizeCallback = Box<dyn FnOnce(SizeOutcome) + Send>;
+
+struct QueuedWalk {
+    path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    done: SizeCallback,
+}
+
+/// One worker thread walking queued directories one at a time, in the
+/// order they were submitted (FR-SEL-02: Space on several directories
+/// computes them in turn, as TC does, rather than starting a thread
+/// each). Dropping the queue lets the worker finish the walk in hand and
+/// exit; cancel that walk first to stop it sooner.
+pub struct DirSizeQueue {
+    tx: mpsc::Sender<QueuedWalk>,
+}
+
+impl DirSizeQueue {
+    /// Starts the worker thread. Fails only if the thread cannot be
+    /// spawned (a process or memory limit), which the caller reports.
+    pub fn new() -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<QueuedWalk>();
+        thread::Builder::new()
+            .name("duet-dir-size-queue".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let outcome = if job.cancel.load(Ordering::Relaxed) {
+                        SizeOutcome::Cancelled
+                    } else {
+                        walk(&job.path, &job.cancel)
+                    };
+                    (job.done)(outcome);
+                }
+            })?;
+        Ok(DirSizeQueue { tx })
+    }
+
+    /// Queues a walk of `path`; `done` runs on the worker thread with the
+    /// outcome (`Cancelled` if cancelled before or during the walk). If
+    /// the worker is gone, `done` runs at once, here, with an error.
+    pub fn submit(
+        &self,
+        path: PathBuf,
+        done: impl FnOnce(SizeOutcome) + Send + 'static,
+    ) -> SizeCancel {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = QueuedWalk {
+            path,
+            cancel: Arc::clone(&cancel),
+            done: Box::new(done),
+        };
+        if let Err(mpsc::SendError(job)) = self.tx.send(job) {
+            (job.done)(SizeOutcome::Error("directory-size worker is gone".into()));
+        }
+        SizeCancel(cancel)
     }
 }
 
@@ -154,11 +244,12 @@ impl DirSizeService {
         (entry.key == key).then_some(entry.size)
     }
 
-    /// Starts a cancellable background walk of `path`, returning
-    /// immediately. `self` must be held as an `Arc` (see [`Self::new`])
-    /// since the background thread needs to outlive this call to populate
-    /// the cache on completion.
-    pub fn compute(self: &Arc<Self>, path: PathBuf) -> SizeHandle {
+    /// Starts a cancellable background walk of `path` on a thread of its
+    /// own, returning immediately. `self` must be held as an `Arc` (see
+    /// [`Self::new`]) since the background thread needs to outlive this
+    /// call to populate the cache on completion. Fails if the thread
+    /// cannot be spawned. For many walks, use a [`DirSizeQueue`].
+    pub fn compute(self: &Arc<Self>, path: PathBuf) -> io::Result<SizeHandle> {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let service = Arc::clone(self);
@@ -169,23 +260,25 @@ impl DirSizeService {
             .spawn(move || {
                 let outcome = walk(&path, &thread_cancel);
                 if let SizeOutcome::Done(size) = outcome
+                    && size.unreadable == 0
                     && let Ok(meta) = fs::metadata(&path)
                 {
                     let key = DirSizeKey::from_metadata(&meta);
-                    service
-                        .cache
-                        .lock()
-                        .unwrap()
-                        .insert(path.clone(), CacheEntry { key, size });
+                    service.cache.lock().unwrap().insert(
+                        path.clone(),
+                        CacheEntry {
+                            key,
+                            size: size.bytes,
+                        },
+                    );
                 }
                 let _ = tx.send(outcome);
-            })
-            .expect("failed to spawn directory-size worker thread");
+            })?;
 
-        SizeHandle {
+        Ok(SizeHandle {
             cancel_flag,
             result: rx,
-        }
+        })
     }
 
     /// Drops any cached entry for exactly `path`.
@@ -224,20 +317,34 @@ impl DirSizeService {
 /// not just claimed.
 ///
 /// Only an unreadable *root* is an error. A subdirectory that cannot be
-/// read (no permission, removed mid-walk) adds nothing and the walk goes
-/// on, as `du` and Total Commander do: one unreadable folder deep inside
-/// a home directory must not make the whole size unavailable.
+/// read (no permission, removed mid-walk) adds nothing and is counted in
+/// [`DirSize::unreadable`], as `du` and Total Commander go on: one
+/// unreadable folder deep inside a home directory must not make the whole
+/// size unavailable. Directories on another filesystem than the root's
+/// are not entered, and a file with several hard links counts once (see
+/// the module doc comment).
 fn walk(root: &Path, cancel: &AtomicBool) -> SizeOutcome {
-    let mut total: u64 = 0;
+    let root_dev = match fs::metadata(root) {
+        Ok(meta) => meta.dev(),
+        Err(e) => return SizeOutcome::Error(format!("{}: {e}", root.display())),
+    };
+    let mut size = DirSize::default();
+    let mut linked: HashSet<(u64, u64)> = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return SizeOutcome::Cancelled;
+        }
         let read_dir = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if dir == root => {
                 return SizeOutcome::Error(format!("{}: {e}", dir.display()));
             }
-            Err(_) => continue,
+            Err(_) => {
+                size.unreadable += 1;
+                continue;
+            }
         };
         for entry in read_dir {
             if cancel.load(Ordering::Relaxed) {
@@ -246,13 +353,15 @@ fn walk(root: &Path, cancel: &AtomicBool) -> SizeOutcome {
             let Ok(entry) = entry else { continue };
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
-                stack.push(entry.path());
-            } else {
-                total += meta.len();
+                if meta.dev() == root_dev {
+                    stack.push(entry.path());
+                }
+            } else if meta.nlink() <= 1 || linked.insert((meta.dev(), meta.ino())) {
+                size.bytes = size.bytes.saturating_add(meta.len());
             }
         }
     }
-    SizeOutcome::Done(total)
+    SizeOutcome::Done(size)
 }
 
 #[cfg(test)]
@@ -260,6 +369,13 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    fn bytes(bytes: u64) -> SizeOutcome {
+        SizeOutcome::Done(DirSize {
+            bytes,
+            unreadable: 0,
+        })
+    }
 
     #[test]
     fn computes_total_size_of_a_small_tree() {
@@ -269,9 +385,9 @@ mod tests {
         fs::write(dir.path().join("sub/b.txt"), vec![b'y'; 250]).unwrap();
 
         let service = DirSizeService::new();
-        let handle = service.compute(dir.path().to_path_buf());
+        let handle = service.compute(dir.path().to_path_buf()).unwrap();
         let outcome = handle.recv();
-        assert_eq!(outcome, SizeOutcome::Done(350));
+        assert_eq!(outcome, bytes(350));
     }
 
     #[test]
@@ -289,9 +405,20 @@ mod tests {
 
         let outcome = DirSizeService::new()
             .compute(dir.path().to_path_buf())
+            .unwrap()
             .recv();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-        let expected = if readable { 350 } else { 100 };
+        let expected = if readable {
+            DirSize {
+                bytes: 350,
+                unreadable: 0,
+            }
+        } else {
+            DirSize {
+                bytes: 100,
+                unreadable: 1,
+            }
+        };
         assert_eq!(outcome, SizeOutcome::Done(expected));
     }
 
@@ -300,27 +427,100 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outcome = DirSizeService::new()
             .compute(dir.path().join("missing"))
+            .unwrap()
             .recv();
         assert!(matches!(outcome, SizeOutcome::Error(_)), "{outcome:?}");
     }
 
     #[test]
-    fn the_canceller_stops_the_walk_like_the_handle() {
+    fn the_canceller_shares_the_handles_flag() {
         let dir = tempfile::tempdir().unwrap();
-        for d in 0..50 {
-            let sub = dir.path().join(format!("d{d}"));
-            fs::create_dir(&sub).unwrap();
-            for f in 0..200 {
-                fs::write(sub.join(format!("f{f}")), b"x").unwrap();
-            }
-        }
-        let handle = DirSizeService::new().compute(dir.path().to_path_buf());
-        handle.canceller().cancel();
-        let outcome = handle.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Either it was stopped, or it had already finished the 10k files.
+        let handle = DirSizeService::new()
+            .compute(dir.path().to_path_buf())
+            .unwrap();
+        let canceller = handle.canceller();
+        assert!(!handle.is_cancelled());
+        canceller.cancel();
         assert!(
-            outcome == SizeOutcome::Cancelled || outcome == SizeOutcome::Done(10_000),
-            "{outcome:?}"
+            handle.is_cancelled(),
+            "the token must set the walk's own flag"
+        );
+        assert!(canceller.is_cancelled());
+    }
+
+    #[test]
+    fn a_walk_with_its_flag_already_set_is_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"x").unwrap();
+        let cancel = AtomicBool::new(true);
+        assert_eq!(walk(dir.path(), &cancel), SizeOutcome::Cancelled);
+        let go = AtomicBool::new(false);
+        assert_eq!(walk(dir.path(), &go), bytes(1));
+    }
+
+    #[test]
+    fn a_hard_linked_file_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.bin"), vec![b'x'; 100]).unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::hard_link(dir.path().join("a.bin"), dir.path().join("sub/b.bin")).unwrap();
+        fs::write(dir.path().join("c.bin"), vec![b'y'; 7]).unwrap();
+        assert_eq!(walk(dir.path(), &AtomicBool::new(false)), bytes(107));
+    }
+
+    #[test]
+    fn a_symlinked_directory_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("big.bin"), vec![b'x'; 5000]).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        let link_len = fs::symlink_metadata(dir.path().join("link")).unwrap().len();
+        assert_eq!(walk(dir.path(), &AtomicBool::new(false)), bytes(link_len));
+    }
+
+    /// The queue walks in submission order on one worker and reports
+    /// through the callback; a walk cancelled while still queued is
+    /// skipped.
+    #[test]
+    fn the_queue_runs_walks_in_order_and_skips_cancelled_ones() {
+        let a = tempfile::tempdir().unwrap();
+        fs::write(a.path().join("f"), vec![b'x'; 10]).unwrap();
+        let b = tempfile::tempdir().unwrap();
+        fs::write(b.path().join("f"), vec![b'x'; 20]).unwrap();
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("f"), vec![b'x'; 30]).unwrap();
+
+        let queue = DirSizeQueue::new().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        // The first job blocks the worker until the others are queued and
+        // the middle one is cancelled.
+        let first_gate = Arc::clone(&gate);
+        let tx1 = tx.clone();
+        queue.submit(a.path().to_path_buf(), move |outcome| {
+            first_gate.wait();
+            tx1.send(("a", outcome)).unwrap();
+        });
+        let tx2 = tx.clone();
+        let cancel_b = queue.submit(b.path().to_path_buf(), move |outcome| {
+            tx2.send(("b", outcome)).unwrap();
+        });
+        queue.submit(c.path().to_path_buf(), move |outcome| {
+            tx.send(("c", outcome)).unwrap();
+        });
+        cancel_b.cancel();
+        gate.wait();
+
+        let got: Vec<_> = (0..3)
+            .map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", bytes(10)),
+                ("b", SizeOutcome::Cancelled),
+                ("c", bytes(30))
+            ]
         );
     }
 
@@ -332,8 +532,8 @@ mod tests {
         let service = DirSizeService::new();
         assert!(service.cached_size(dir.path()).is_none());
 
-        let outcome = service.compute(dir.path().to_path_buf()).recv();
-        assert_eq!(outcome, SizeOutcome::Done(42));
+        let outcome = service.compute(dir.path().to_path_buf()).unwrap().recv();
+        assert_eq!(outcome, bytes(42));
 
         // T-3.2.8's AC: "cache hit <= 1ms."
         let start = Instant::now();
@@ -351,7 +551,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), vec![b'x'; 10]).unwrap();
         let service = DirSizeService::new();
-        service.compute(dir.path().to_path_buf()).recv();
+        service.compute(dir.path().to_path_buf()).unwrap().recv();
         assert_eq!(service.cached_size(dir.path()), Some(10));
 
         // A new file changes the directory's own mtime.
@@ -371,7 +571,7 @@ mod tests {
         fs::write(sub.join("a.txt"), vec![b'x'; 10]).unwrap();
 
         let service = DirSizeService::new();
-        service.compute(dir.path().to_path_buf()).recv();
+        service.compute(dir.path().to_path_buf()).unwrap().recv();
         assert!(service.cached_size(dir.path()).is_some());
 
         // A change deep under the cached root (not the root's own mtime)
@@ -389,7 +589,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), vec![b'x'; 10]).unwrap();
         let service = DirSizeService::new();
-        service.compute(dir.path().to_path_buf()).recv();
+        service.compute(dir.path().to_path_buf()).unwrap().recv();
         assert!(service.cached_size(dir.path()).is_some());
 
         service.handle_watch_update(&WatchUpdate::RescanNeeded);
@@ -432,7 +632,7 @@ mod tests {
         let service = DirSizeService::new();
 
         let call_start = Instant::now();
-        let handle = service.compute(dir.path().to_path_buf());
+        let handle = service.compute(dir.path().to_path_buf()).unwrap();
         let call_elapsed = call_start.elapsed();
         // `compute` itself must return essentially immediately (spawning
         // a thread), not after walking 100k entries synchronously.
