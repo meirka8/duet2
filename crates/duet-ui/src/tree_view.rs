@@ -77,7 +77,7 @@ pub(crate) struct TreeView {
     /// generation is dropped.
     generation: u64,
     /// FR-NAV-02: whether this tree's panel is the active one -- a
-    /// filled cursor row, or a dashed `cursor_inactive` frame. Set by
+    /// filled cursor row, or a `cursor_inactive` frame. Set by
     /// the owning `FileTable` (see `FileTable::set_panel_active`).
     panel_active: bool,
 }

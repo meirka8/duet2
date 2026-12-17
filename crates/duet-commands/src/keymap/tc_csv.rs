@@ -390,9 +390,11 @@ mod tests {
         // Snapshot count: if this drifts, either docs/commands.md grew the
         // missing ids (great -- lower this number) or docs/keymap-tc.csv
         // changed (update the count deliberately, don't just bump it).
+        // 71 since G3 item 6: `panel.pull_from_other` (never catalogued)
+        // became `panel.transfer_left`, catalogued with its mirror.
         assert_eq!(
             unique_unresolved.len(),
-            72,
+            71,
             "unique commands referenced by the TC keymap but not in the catalogue \
              changed from the last verified count -- update deliberately, not blindly: {unique_unresolved:?}"
         );

@@ -72,9 +72,14 @@ use crate::trash_dialog::{TrashDialogState, bind_trash_dialog_keys};
 use crate::view_mode::ViewMode;
 use crate::viewer::{QuickTarget, ViewerState};
 
-// FR-NAV-01's "keyboard resize": while the workspace has focus, adjust the
-// splitter ratio without touching the mouse. Bound below to `ctrl-left`/
-// `ctrl-right`. `gpui-component`'s `ResizablePanelGroup` (T-4.1.2's
+// FR-NAV-01's "keyboard resize": while a panel has focus, adjust the
+// splitter ratio without touching the mouse. Bound below to
+// `ctrl-shift-left`/`ctrl-shift-right` (and `ctrl-shift-up`/`-down`, which
+// act only when the panels are stacked) -- a Duet addition (design.md
+// Appendix A.4): TC 11 has no splitter keys, and the plain `ctrl-left`/
+// `ctrl-right` these first used belong to TC's `cm_TransferLeft`/
+// `cm_TransferRight` (`TransferLeft`/`TransferRight` below).
+// `gpui-component`'s `ResizablePanelGroup` (T-4.1.2's
 // `duet_widgets::resizable` façade) has no keyboard-resize API of its own
 // to call into (verified by reading `gpui-component-0.5.1`'s
 // `resizable/mod.rs`: every size-mutating method is `pub(crate)`, so even
@@ -103,10 +108,21 @@ actions!(
     [
         ResizeSplitterLeft,
         ResizeSplitterRight,
+        ResizeSplitterUp,
+        ResizeSplitterDown,
         FocusOtherPanel,
         OpenCommandPalette
     ]
 );
+
+// TC 11's `cm_TransferLeft`/`cm_TransferRight` (`Ctrl+Left`/`Ctrl+Right`,
+// `panel.transfer_left`/`_right`): open the directory under the cursor --
+// or the panel's current directory, when the cursor is on a file or `..`
+// -- in the left (top, when stacked) or right (bottom) panel. The
+// direction is absolute, not "the other panel". Handled here because it
+// needs both panels; bound in the `"FileTable"` context, so a focused
+// command line keeps `Ctrl+Left`/`Right` for word movement.
+actions!(duet_workspace, [TransferLeft, TransferRight]);
 
 // T-4.3.5's directory hotlist (FR-NAV-08). `OpenHotlist` (`Ctrl+D`) is the
 // one binding `docs/keymap-tc.csv` actually documents (`hotlist.open`,
@@ -315,8 +331,12 @@ actions!(duet_workspace, [OpenSearchDialog]);
 /// view's `.key_context("Workspace")` in [`Workspace::render`].
 fn bind_workspace_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-left", ResizeSplitterLeft, Some("Workspace")),
-        KeyBinding::new("ctrl-right", ResizeSplitterRight, Some("Workspace")),
+        KeyBinding::new("ctrl-left", TransferLeft, Some("FileTable")),
+        KeyBinding::new("ctrl-right", TransferRight, Some("FileTable")),
+        KeyBinding::new("ctrl-shift-left", ResizeSplitterLeft, Some("FileTable")),
+        KeyBinding::new("ctrl-shift-right", ResizeSplitterRight, Some("FileTable")),
+        KeyBinding::new("ctrl-shift-up", ResizeSplitterUp, Some("FileTable")),
+        KeyBinding::new("ctrl-shift-down", ResizeSplitterDown, Some("FileTable")),
         KeyBinding::new("tab", FocusOtherPanel, Some("FileTable")),
         KeyBinding::new("ctrl-shift-p", OpenCommandPalette, Some("Workspace")),
         KeyBinding::new("ctrl-d", OpenHotlist, Some("Workspace")),
@@ -620,7 +640,23 @@ impl PanelOrientation {
             Self::Stacked => Self::SideBySide,
         }
     }
+
+    /// `ratio` narrowed to what this arrangement allows. Stacked panels
+    /// share the window's height, which is much less than its width, so
+    /// each keeps at least a quarter of it -- room for the header, the
+    /// footer and a few rows in a window of ordinary height.
+    fn clamp_ratio(self, ratio: f32) -> f32 {
+        match self {
+            Self::SideBySide => ratio.clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO),
+            Self::Stacked => ratio.clamp(STACKED_MIN_RATIO, STACKED_MAX_RATIO),
+        }
+    }
 }
+
+/// The stacked arrangement's ratio range -- see
+/// [`PanelOrientation::clamp_ratio`].
+const STACKED_MIN_RATIO: f32 = 0.25;
+const STACKED_MAX_RATIO: f32 = 0.75;
 
 /// T-4.3.7's "kill -9 restores the full workspace": cursor position and
 /// sort state change far more often (every arrow key, every header
@@ -738,13 +774,16 @@ pub struct Workspace {
     /// command line is being typed into. Updated in `render`.
     last_active_side: PanelSide,
 
-    /// `~/.config/duet/settings.toml` (or `None` if `$HOME`/
-    /// `$XDG_CONFIG_HOME` can't be resolved -- splitter-ratio persistence
-    /// is then skipped, not fatal).
-    settings_path: Option<PathBuf>,
+    /// The one writer of `~/.config/duet/settings.toml` while the app
+    /// runs (`duet_config::SettingsWriter`): the splitter ratio, the
+    /// panel orientation and column layouts go through it as patches, so
+    /// overlapping saves cannot lose a change and a file that does not
+    /// parse is never replaced. `None` if `$HOME`/`$XDG_CONFIG_HOME`
+    /// can't be resolved -- persistence is then skipped, not fatal.
+    settings_writer: Option<duet_config::SettingsWriter>,
 
     /// `~/.local/state/duet/session.json` (or `None` for the same reason
-    /// `settings_path` can be) -- T-4.3.2's tab-list persistence. Every
+    /// `settings_writer` can be) -- T-4.3.2's tab-list persistence. Every
     /// structural tab change and every real directory change in either
     /// panel re-saves this (see [`Self::new`]'s `cx.observe` calls and
     /// `crate::file_table::FileTableEvent::DirectoryChanged`'s doc
@@ -1194,15 +1233,56 @@ impl Workspace {
         tokio_handle: tokio::runtime::Handle,
     ) -> Self {
         let settings_path = duet_config::paths::settings_path().ok();
-        let splitter_ratio = settings_path
-            .as_deref()
-            .map(load_splitter_ratio)
-            .unwrap_or(0.5)
-            .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
         let orientation = settings_path
             .as_deref()
             .map(load_panel_orientation)
             .unwrap_or_default();
+        let splitter_ratio = orientation.clamp_ratio(
+            settings_path
+                .as_deref()
+                .map(load_splitter_ratio)
+                .unwrap_or(0.5),
+        );
+        // The one writer of settings.toml from here on; a failed save is
+        // surfaced once as a notice (the loop below), and the change is
+        // kept for the next try.
+        let settings_writer = settings_path.clone().and_then(|path| {
+            let (errors_tx, mut errors_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let writer = duet_config::SettingsWriter::spawn(path, move |err| {
+                let _ = errors_tx.send(err.to_string());
+            });
+            match writer {
+                Ok(writer) => {
+                    cx.spawn(async move |this, cx| {
+                        while let Some(err) = errors_rx.recv().await {
+                            let alive = this.update(cx, |ws, cx| {
+                                ws.push_pending_notice(
+                                    NoticeLevel::Warning,
+                                    format!(
+                                        "Settings could not be saved, and settings.toml was \
+                                         left as it is. Fix it and the change is saved with \
+                                         the next one: {err}"
+                                    ),
+                                    cx,
+                                );
+                            });
+                            if alive.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    Some(writer)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "duet_ui::workspace",
+                        "settings writer not started; changes will not be saved: {err}"
+                    );
+                    None
+                }
+            }
+        });
         let file_table_settings = FileTableSettings {
             mouse_mode: settings_path
                 .as_deref()
@@ -1241,7 +1321,7 @@ impl Workspace {
         });
         cx.observe(&column_layouts, |this, store, cx| {
             let layout = store.read(cx).full().to_config();
-            this.persist_column_layout(layout, cx);
+            this.persist_column_layout(layout);
         })
         .detach();
         // T-5.2.6: the two `[operations]`/`[trash]` values F8 needs, read
@@ -1641,7 +1721,7 @@ impl Workspace {
             function_keys: function_bar::build_function_bar(),
             command_line,
             last_active_side: PanelSide::Left,
-            settings_path,
+            settings_writer,
             session_path,
             pending_notice,
             pending_focus_restore: None,
@@ -1713,41 +1793,36 @@ impl Workspace {
             .expect("ThemeController::install must run before any live theme callback fires")
     }
 
-    /// `Ctrl+Left`/`Ctrl+Right`: nudges `splitter_ratio` by
-    /// `SPLITTER_KEYBOARD_STEP` and forces a fresh `resizable_state` (see
-    /// that field's doc comment for why a fresh entity is required).
+    /// `Ctrl+Shift+Left`/`Ctrl+Shift+Right` (and `Up`/`Down`): nudges
+    /// `splitter_ratio` by `SPLITTER_KEYBOARD_STEP` and forces a fresh
+    /// `resizable_state` (see that field's doc comment for why a fresh
+    /// entity is required).
     fn resize_splitter_by(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let new_ratio = (self.splitter_ratio + delta).clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
+        let new_ratio = self.orientation.clamp_ratio(self.splitter_ratio + delta);
         if (new_ratio - self.splitter_ratio).abs() < f32::EPSILON {
             return;
         }
         self.splitter_ratio = new_ratio;
         self.resizable_state = cx.new(|_| ResizableState::default());
-        self.persist_splitter_ratio(cx);
+        self.persist_splitter_ratio();
         cx.notify();
     }
 
     /// `panel.toggle_horizontal_split` (FR-NAV-01): switches between
-    /// side-by-side and stacked panels, keeping the ratio. The widget's
-    /// stored pixel sizes belong to the old axis, so `resizable_state` is
-    /// replaced the same way a keyboard resize replaces it. Saved to
-    /// `settings.toml` off the UI thread.
+    /// side-by-side and stacked panels, keeping the ratio (narrowed to
+    /// the stacked range when needed). The widget's stored pixel sizes
+    /// belong to the old axis, so `resizable_state` is replaced the same
+    /// way a keyboard resize replaces it. Saved through the settings
+    /// writer.
     fn toggle_panel_orientation(&mut self, cx: &mut Context<Self>) {
         self.orientation = self.orientation.toggled();
         self.resizable_state = cx.new(|_| ResizableState::default());
-        if let Some(path) = self.settings_path.clone() {
-            let orientation = self.orientation;
-            cx.background_executor()
-                .spawn(async move {
-                    if let Err(err) = save_panel_orientation(&path, orientation) {
-                        tracing::warn!(
-                            target: "duet_ui::workspace",
-                            "failed to persist panel orientation: {err}"
-                        );
-                    }
-                })
-                .detach();
+        let ratio = self.orientation.clamp_ratio(self.splitter_ratio);
+        if (ratio - self.splitter_ratio).abs() >= f32::EPSILON {
+            self.splitter_ratio = ratio;
+            self.persist_splitter_ratio();
         }
+        self.save_setting(orientation_patch(self.orientation));
         cx.notify();
     }
 
@@ -1760,51 +1835,31 @@ impl Workspace {
         if let [left, right] = sizes[..] {
             let total = left + right;
             if f32::from(total) > 0.0 {
-                self.splitter_ratio = (left / total).clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
-                self.persist_splitter_ratio(cx);
+                self.splitter_ratio = self.orientation.clamp_ratio(left / total);
+                self.persist_splitter_ratio();
             }
         }
     }
 
-    /// Saves `splitter_ratio` to `settings.toml` off the UI thread
-    /// (design.md §8.2: "main thread does no I/O, ever"). Best-effort: a
-    /// failure is logged, never surfaced as a crash -- losing the
-    /// persisted ratio for one session is not worth interrupting the user
-    /// over.
-    fn persist_splitter_ratio(&self, cx: &mut Context<Self>) {
-        let Some(path) = self.settings_path.clone() else {
-            return;
-        };
-        let ratio = self.splitter_ratio;
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = save_splitter_ratio(&path, ratio) {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "failed to persist splitter ratio: {err}"
-                    );
-                }
-            })
-            .detach();
+    /// Queues `patch` on the settings writer (`duet_config::writer`):
+    /// no I/O here (design.md §8.2, "main thread does no I/O, ever"). A
+    /// failed save is reported once as a notice and retried with the
+    /// next change; without a resolvable `settings.toml` path nothing is
+    /// saved.
+    fn save_setting(&self, patch: duet_config::SettingsPatch) {
+        if let Some(writer) = &self.settings_writer {
+            writer.send(patch);
+        }
     }
 
-    /// Saves the Full-view column layout to `settings.toml` off the UI
-    /// thread -- same best-effort contract as
-    /// [`Self::persist_splitter_ratio`].
-    fn persist_column_layout(&self, layout: duet_config::ColumnLayout, cx: &mut Context<Self>) {
-        let Some(path) = self.settings_path.clone() else {
-            return;
-        };
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = save_column_layout(&path, crate::columns::FULL_VIEW, &layout) {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "failed to persist column layout: {err}"
-                    );
-                }
-            })
-            .detach();
+    /// Saves `splitter_ratio` -- see [`Self::save_setting`].
+    fn persist_splitter_ratio(&self) {
+        self.save_setting(splitter_ratio_patch(self.splitter_ratio));
+    }
+
+    /// Saves the Full-view column layout -- see [`Self::save_setting`].
+    fn persist_column_layout(&self, layout: duet_config::ColumnLayout) {
+        self.save_setting(column_layout_patch(crate::columns::FULL_VIEW, &layout));
     }
 
     /// `Tab` (`focus.other_panel`): moves keyboard focus to whichever
@@ -2002,6 +2057,22 @@ impl Workspace {
             }
             "panel.toggle_horizontal_split" => {
                 self.toggle_panel_orientation(cx);
+                true
+            }
+            "panel.resize_splitter_left" => {
+                self.resize_splitter_by(-SPLITTER_KEYBOARD_STEP, cx);
+                true
+            }
+            "panel.resize_splitter_right" => {
+                self.resize_splitter_by(SPLITTER_KEYBOARD_STEP, cx);
+                true
+            }
+            "panel.transfer_left" => {
+                self.transfer_from(self.palette_target_panel, PanelSide::Left, window, cx);
+                true
+            }
+            "panel.transfer_right" => {
+                self.transfer_from(self.palette_target_panel, PanelSide::Right, window, cx);
                 true
             }
             "tool.search" => {
@@ -4498,24 +4569,18 @@ impl Workspace {
         let right_w = total * (1.0 - self.splitter_ratio);
 
         // FR-NAV-02's "active panel indicated by cursor rendering and
-        // header treatment": derived directly from real keyboard focus
-        // (`FocusHandle::is_focused`) rather than a separately-tracked
-        // `active_panel` field, so there's exactly one source of truth
-        // and no way for the two to drift apart. Both panels are real now
-        // (T-4.3.2) -- the header/footer text is always the *active tab's*
-        // path/stats within whichever panel, since that's the only thing
+        // header treatment": one rule, [`Self::active_side`], for the
+        // header, the border and the cursor (`sync_panel_cursors`), so
+        // they always agree. Both panels are real now (T-4.3.2) -- the
+        // header/footer text is always the *active tab's* path/stats
+        // within whichever panel, since that's the only thing
         // meaningfully "this panel's" state once a panel can hold more
         // than one directory at a time.
-        let (left_dir, left_footer, left_focused) =
-            panel_header_footer_active(&self.left_panel, window, cx);
-        let (right_dir, right_footer, right_focused) =
-            panel_header_footer_active(&self.right_panel, window, cx);
-        // T-4.3.4: while a panel's path bar is being edited, keyboard focus
-        // is in the bar's input, not the table -- the panel is still the
-        // active one as far as its chrome is concerned.
-        let editing = self.path_bar.as_ref().map(|bar| bar.read(cx).side());
-        let left_active = left_focused || editing == Some(PanelSide::Left);
-        let right_active = right_focused || editing == Some(PanelSide::Right);
+        let (left_dir, left_footer) = panel_header_footer(&self.left_panel, cx);
+        let (right_dir, right_footer) = panel_header_footer(&self.right_panel, cx);
+        let active_side = self.active_side(cx);
+        let left_active = active_side == PanelSide::Left;
+        let right_active = active_side == PanelSide::Right;
         let left_header = self.panel_header(PanelSide::Left, left_dir, tokens, cx);
         let right_header = self.panel_header(PanelSide::Right, right_dir, tokens, cx);
 
@@ -4618,21 +4683,68 @@ impl Workspace {
         }
     }
 
-    /// FR-NAV-02: tells each panel's visible table whether it is the
-    /// active panel, which decides whether its cursor row is filled or
-    /// framed. Called from `render` after `last_active_side` is updated,
-    /// so it reads: the panel whose path bar is being edited, else the
-    /// panel that last held focus. While a dialog, the palette or the
-    /// command line has the focus, the panel the user came from keeps
-    /// the filled cursor (TC keeps the source panel's cursor while its
-    /// command line is typed into), so the source of an F5 stays
-    /// visible behind the dialog.
-    fn sync_panel_cursors(&self, cx: &mut Context<Self>) {
-        let active_side = self
-            .path_bar
+    /// `Ctrl+Left`/`Ctrl+Right` from a focused panel: TC's
+    /// `cm_TransferLeft`/`cm_TransferRight` (see the actions' comment).
+    /// With text in the command line TC moves the command-line cursor
+    /// instead; Duet's panel cannot reach the line's cursor, so the key
+    /// does nothing then (`known_issues.md`).
+    fn transfer_to(&mut self, target: PanelSide, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = self.panel_side_with_focus(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if !self.command_line.read(cx).value(cx).is_empty() {
+            return;
+        }
+        self.transfer_from(source, target, window, cx);
+    }
+
+    /// Opens `source`'s transfer directory (`FileTable::transfer_dir`) in
+    /// `target`'s visible tab. Focus stays where it is, as in TC.
+    fn transfer_from(
+        &mut self,
+        source: PanelSide,
+        target: PanelSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = |side: PanelSide| match side {
+            PanelSide::Left => self.left_panel.read(cx).active_table().clone(),
+            PanelSide::Right => self.right_panel.read(cx).active_table().clone(),
+        };
+        let (source_table, target_table) = (panel(source), panel(target));
+        let dir = source_table.read(cx).transfer_dir(cx);
+        if target_table.read(cx).current_dir() == dir {
+            return;
+        }
+        target_table.update(cx, |table, cx| table.navigate_to_path(dir, window, cx));
+    }
+
+    /// FR-NAV-02: the active panel, as both its chrome (header, border,
+    /// background) and its cursor show it. T-4.3.4: while a panel's path
+    /// bar is being edited the focus is in the bar, and that panel is the
+    /// active one; otherwise it is the panel that last held focus, which
+    /// stays active while a dialog, the palette or the command line has
+    /// the focus (TC keeps the source panel's cursor and header while its
+    /// command line is typed into), so the source of an F5 stays visible
+    /// behind the dialog. Called after `render` updates
+    /// `last_active_side`.
+    fn active_side(&self, cx: &App) -> PanelSide {
+        self.path_bar
             .as_ref()
             .map(|bar| bar.read(cx).side())
-            .unwrap_or(self.last_active_side);
+            .unwrap_or(self.last_active_side)
+    }
+
+    /// FR-NAV-02: tells each panel's visible table whether it is the
+    /// active panel, which decides whether its cursor row is filled or
+    /// framed ([`Self::active_side`]). Only each panel's visible tab is
+    /// told; a hidden tab keeps the value it had when it was last shown,
+    /// and is corrected on the first frame it is visible again, before
+    /// its rows are drawn (this runs in the workspace's `render`, ahead
+    /// of the panels').
+    fn sync_panel_cursors(&self, cx: &mut Context<Self>) {
+        let active_side = self.active_side(cx);
         for (side, panel) in [
             (PanelSide::Left, &self.left_panel),
             (PanelSide::Right, &self.right_panel),
@@ -4907,6 +5019,26 @@ impl Render for Workspace {
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .on_action(cx.listener(|this, _: &TransferLeft, window, cx| {
+                this.transfer_to(PanelSide::Left, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TransferRight, window, cx| {
+                this.transfer_to(PanelSide::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResizeSplitterUp, _window, cx| {
+                if this.orientation == PanelOrientation::Stacked {
+                    this.resize_splitter_by(-SPLITTER_KEYBOARD_STEP, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ResizeSplitterDown, _window, cx| {
+                if this.orientation == PanelOrientation::Stacked {
+                    this.resize_splitter_by(SPLITTER_KEYBOARD_STEP, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ResizeSplitterLeft, _window, cx| {
                 this.resize_splitter_by(-SPLITTER_KEYBOARD_STEP, cx);
             }))
@@ -5981,14 +6113,9 @@ fn panel_chrome(
 /// `Panel` method) because it needs `Window` for the focus check, which
 /// `Panel`'s own read-only accessors deliberately don't take (nothing
 /// inside `panel.rs` itself needs to know about focus).
-fn panel_header_footer_active(
-    panel: &Entity<Panel>,
-    window: &Window,
-    cx: &App,
-) -> (PanelHeader, SharedString, bool) {
+fn panel_header_footer(panel: &Entity<Panel>, cx: &App) -> (PanelHeader, SharedString) {
     let panel = panel.read(cx);
     let table = panel.active_table().read(cx);
-    let active = table.focus_handle(cx).is_focused(window);
     let header = PanelHeader {
         dir: table.current_dir().to_path_buf(),
         fed: table
@@ -5996,7 +6123,7 @@ fn panel_header_footer_active(
             .map(|fed| SharedString::from(format!("Search results: {}", fed.label))),
     };
     let footer = panel_footer_text(table, cx);
-    (header, footer, active)
+    (header, footer)
 }
 
 /// What a panel header shows: the directory, plus -- for a tab showing
@@ -6437,19 +6564,27 @@ fn load_hotlist_entries(path: &std::path::Path) -> Vec<HotlistEntry> {
 /// `schema_version` at the documented current version) if this is the
 /// first write. Round-trip preserving for every other key, per
 /// `duet-config`'s `ConfigFile::set` contract -- same pattern
-/// `save_splitter_ratio` already establishes for `settings.toml`.
+/// the settings writer (`duet_config::writer`) also follows: only a
+/// missing file starts from an empty document.
 fn save_hotlist_entries(
     path: &std::path::Path,
     entries: &[HotlistEntry],
 ) -> duet_config::Result<()> {
+    // Only a missing file starts from an empty list: a hotlist.toml that
+    // does not parse (a hand-edit typo) is left alone, not replaced.
     let mut file = match duet_config::hotlist::load(path) {
         Ok(file) => file,
-        Err(_) => duet_config::HotlistFile::from_str(
-            path,
-            "schema_version = 1\nentries = []\n",
-            &duet_config::MigrationRegistry::generic_v0_to_v1(),
-            duet_config::hotlist::HOTLIST_SCHEMA_VERSION,
-        )?,
+        Err(duet_config::ConfigError::Read { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            duet_config::HotlistFile::from_str(
+                path,
+                "schema_version = 1\nentries = []\n",
+                &duet_config::MigrationRegistry::generic_v0_to_v1(),
+                duet_config::hotlist::HOTLIST_SCHEMA_VERSION,
+            )?
+        }
+        Err(err) => return Err(err),
     };
     file.set(
         &["entries"],
@@ -6458,63 +6593,25 @@ fn save_hotlist_entries(
     file.save()
 }
 
-/// Writes `panels.splitter_ratio = ratio` to `settings.toml` at `path`,
-/// creating the file (with every other field at its documented default)
-/// if this is the first write. Round-trip preserving for every *other*
-/// key, per `duet-config`'s `ConfigFile::set` contract.
-fn save_splitter_ratio(path: &std::path::Path, ratio: f32) -> duet_config::Result<()> {
-    let mut file = match duet_config::settings::load(path) {
-        Ok(file) => file,
-        Err(_) => duet_config::SettingsFile::from_str(
-            path,
-            "schema_version = 1\n",
-            &duet_config::MigrationRegistry::settings(),
-            duet_config::settings::SETTINGS_SCHEMA_VERSION,
-        )?,
-    };
-    file.set(&["panels", "splitter_ratio"], ratio as f64);
-    file.save()
+/// `panels.splitter_ratio = ratio`, for the settings writer.
+fn splitter_ratio_patch(ratio: f32) -> duet_config::SettingsPatch {
+    duet_config::SettingsPatch::new(&["panels", "splitter_ratio"], f64::from(ratio))
 }
 
-/// The orientation counterpart of [`save_splitter_ratio`]: writes
-/// `panels.orientation`, creating the file if needed and leaving every
-/// other key alone.
-fn save_panel_orientation(
-    path: &std::path::Path,
-    orientation: PanelOrientation,
-) -> duet_config::Result<()> {
-    let mut file = match duet_config::settings::load(path) {
-        Ok(file) => file,
-        Err(_) => duet_config::SettingsFile::from_str(
-            path,
-            "schema_version = 1\n",
-            &duet_config::MigrationRegistry::settings(),
-            duet_config::settings::SETTINGS_SCHEMA_VERSION,
-        )?,
-    };
-    file.set(&["panels", "orientation"], orientation.as_settings_str());
-    file.save()
+/// `panels.orientation`, for the settings writer.
+fn orientation_patch(orientation: PanelOrientation) -> duet_config::SettingsPatch {
+    duet_config::SettingsPatch::new(&["panels", "orientation"], orientation.as_settings_str())
 }
 
-/// The column-layout counterpart of [`save_splitter_ratio`]: writes
-/// `[panels.layouts.<view>]`, creating the file if needed and leaving
-/// every other key alone.
-fn save_column_layout(
-    path: &std::path::Path,
+/// `[panels.layouts.<view>].columns`, for the settings writer.
+fn column_layout_patch(
     view: &str,
     layout: &duet_config::ColumnLayout,
-) -> duet_config::Result<()> {
-    let mut file = match duet_config::settings::load(path) {
-        Ok(file) => file,
-        Err(_) => duet_config::SettingsFile::from_str(
-            path,
-            "schema_version = 1\n",
-            &duet_config::MigrationRegistry::settings(),
-            duet_config::settings::SETTINGS_SCHEMA_VERSION,
-        )?,
-    };
-    duet_config::settings::set_column_layout(&mut file, view, layout);
-    file.save()
+) -> duet_config::SettingsPatch {
+    duet_config::SettingsPatch::new(
+        &["panels", "layouts", view, "columns"],
+        duet_config::settings::column_layout_value(layout),
+    )
 }
 
 /// Turns a finished T-5.2.1 copy/move job's outcome/report into one
@@ -7874,6 +7971,24 @@ mod tests {
         });
     }
 
+    /// Writes `patch` to `path` through a settings writer of its own and
+    /// waits for it; panics if the writer reports an error.
+    fn save_now(path: &Path, patch: duet_config::SettingsPatch) {
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = failed.clone();
+        let writer = duet_config::SettingsWriter::spawn(path.to_path_buf(), move |err| {
+            tracing::error!("settings writer failed: {err}");
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .unwrap();
+        writer.send(patch);
+        writer.flush();
+        assert!(
+            !failed.load(std::sync::atomic::Ordering::SeqCst),
+            "save failed"
+        );
+    }
+
     /// FR-NAV-01's "ratio persists per session", exercised end to end
     /// against real files: no `settings.toml` exists yet (fresh install,
     /// matching a real first launch), a ratio is saved, and a fresh load
@@ -7889,12 +8004,12 @@ mod tests {
 
         assert_eq!(load_splitter_ratio(&path), 0.5, "documented default");
 
-        save_splitter_ratio(&path, 0.27).expect("first save must create the file");
+        save_now(&path, splitter_ratio_patch(0.27));
         assert_eq!(load_splitter_ratio(&path), 0.27);
 
         // A second save (the "user dragged again" case) must not lose the
         // first write or any other section's defaults.
-        save_splitter_ratio(&path, 0.63).expect("second save must succeed");
+        save_now(&path, splitter_ratio_patch(0.63));
         assert_eq!(load_splitter_ratio(&path), 0.63);
 
         let on_disk = std::fs::read_to_string(&path).unwrap();
@@ -7915,7 +8030,7 @@ mod tests {
         )
         .unwrap();
 
-        save_splitter_ratio(&path, 0.8).unwrap();
+        save_now(&path, splitter_ratio_patch(0.8));
 
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("show_hidden = true"), "{on_disk}");
@@ -7934,12 +8049,12 @@ mod tests {
             "documented default"
         );
 
-        save_splitter_ratio(&path, 0.3).unwrap();
-        save_panel_orientation(&path, PanelOrientation::Stacked).unwrap();
+        save_now(&path, splitter_ratio_patch(0.3));
+        save_now(&path, orientation_patch(PanelOrientation::Stacked));
         assert_eq!(load_panel_orientation(&path), PanelOrientation::Stacked);
         assert_eq!(load_splitter_ratio(&path), 0.3, "the ratio is left alone");
 
-        save_panel_orientation(&path, PanelOrientation::SideBySide).unwrap();
+        save_now(&path, orientation_patch(PanelOrientation::SideBySide));
         assert_eq!(load_panel_orientation(&path), PanelOrientation::SideBySide);
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(
@@ -8012,7 +8127,7 @@ mod tests {
             assert_stacked(vcx);
 
             let path = workspace
-                .read_with(vcx, |ws, _| ws.settings_path.clone())
+                .read_with(vcx, |_, _| duet_config::paths::settings_path().ok())
                 .expect("the test redirects $XDG_CONFIG_HOME");
             wait_until(vcx, |_| {
                 load_panel_orientation(&path) == PanelOrientation::Stacked
@@ -8034,9 +8149,10 @@ mod tests {
     }
 
     /// FR-NAV-01 "keyboard-adjustable splitter", as real keystrokes from
-    /// a focused panel, in both arrangements: Ctrl+Right grows the first
-    /// panel (wider side by side, taller stacked), Ctrl+Left shrinks it,
-    /// and the ratio is saved.
+    /// a focused panel, in both arrangements: Ctrl+Shift+Right grows the
+    /// first panel and Ctrl+Shift+Left shrinks it (wider side by side,
+    /// taller stacked); when stacked Ctrl+Shift+Down/Up do the same, and
+    /// the stacked ratio stops at its narrower range. The ratio is saved.
     #[gpui::test]
     fn keyboard_splitter_resize_works_side_by_side_and_stacked(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
@@ -8046,7 +8162,7 @@ mod tests {
             let start = ratio(vcx);
             let (before, _) = panel_bounds(vcx);
 
-            vcx.simulate_keystrokes("ctrl-right");
+            vcx.simulate_keystrokes("ctrl-shift-right");
             assert!((ratio(vcx) - (start + SPLITTER_KEYBOARD_STEP)).abs() < 1e-4);
             let (grown, _) = panel_bounds(vcx);
             assert!(
@@ -8054,7 +8170,7 @@ mod tests {
                 "{before:?} -> {grown:?}"
             );
 
-            vcx.simulate_keystrokes("ctrl-left ctrl-left");
+            vcx.simulate_keystrokes("ctrl-shift-left ctrl-shift-left");
             assert!((ratio(vcx) - (start - SPLITTER_KEYBOARD_STEP)).abs() < 1e-4);
             let (shrunk, _) = panel_bounds(vcx);
             assert!(
@@ -8062,13 +8178,18 @@ mod tests {
                 "{before:?} -> {shrunk:?}"
             );
 
+            // Up/Down only move a stacked splitter.
+            let side_by_side = ratio(vcx);
+            vcx.simulate_keystrokes("ctrl-shift-down");
+            assert_eq!(ratio(vcx), side_by_side);
+
             toggle_horizontal_split(&workspace, vcx);
             focus_left_panel(&workspace, vcx);
             assert_stacked(vcx);
             let (top_before, _) = panel_bounds(vcx);
             let stacked_start = ratio(vcx);
 
-            vcx.simulate_keystrokes("ctrl-right ctrl-right");
+            vcx.simulate_keystrokes("ctrl-shift-down ctrl-shift-right");
             assert!((ratio(vcx) - (stacked_start + 2.0 * SPLITTER_KEYBOARD_STEP)).abs() < 1e-4);
             let (top_grown, _) = panel_bounds(vcx);
             assert!(
@@ -8077,15 +8198,25 @@ mod tests {
             );
             assert_stacked(vcx);
 
-            vcx.simulate_keystrokes("ctrl-left ctrl-left ctrl-left ctrl-left");
+            vcx.simulate_keystrokes("ctrl-shift-up ctrl-shift-up ctrl-shift-left ctrl-shift-left");
             let (top_shrunk, _) = panel_bounds(vcx);
             assert!(
                 top_shrunk.size.height < top_before.size.height,
                 "{top_before:?} -> {top_shrunk:?}"
             );
 
+            for _ in 0..30 {
+                vcx.simulate_keystrokes("ctrl-shift-up");
+            }
+            assert_eq!(
+                ratio(vcx),
+                STACKED_MIN_RATIO,
+                "a stacked panel keeps a quarter"
+            );
+            assert_stacked(vcx);
+
             let path = workspace
-                .read_with(vcx, |ws, _| ws.settings_path.clone())
+                .read_with(vcx, |_, _| duet_config::paths::settings_path().ok())
                 .expect("the test redirects $XDG_CONFIG_HOME");
             let expected = ratio(vcx);
             wait_until(vcx, |_| {
@@ -8094,18 +8225,167 @@ mod tests {
         });
     }
 
+    /// Toggling with a side-by-side ratio outside the stacked range
+    /// narrows it, so neither stacked panel starts as a sliver.
+    #[gpui::test]
+    fn stacking_narrows_an_extreme_ratio(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            for _ in 0..30 {
+                vcx.simulate_keystrokes("ctrl-shift-left");
+            }
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.splitter_ratio),
+                SPLITTER_MIN_RATIO
+            );
+            toggle_horizontal_split(&workspace, vcx);
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.splitter_ratio),
+                STACKED_MIN_RATIO
+            );
+            let (top, bottom) = panel_bounds(vcx);
+            assert!(
+                top.size.height > bottom.size.height / 4.0,
+                "{top:?} / {bottom:?}"
+            );
+        });
+    }
+
+    /// A Brief-view panel lays out again for the new arrangement: after
+    /// stacking, its measured body spans the full window width and fits
+    /// in the (now shorter) panel.
+    #[gpui::test]
+    fn a_brief_view_lays_out_again_after_stacking(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            table.update(vcx, |table, cx| table.set_view_mode(ViewMode::Brief, cx));
+            let (side_panel, _) = panel_bounds(vcx);
+            let side_viewport = table.read_with(vcx, |table, _| table.viewport());
+            assert!(side_viewport.width <= side_panel.size.width);
+
+            toggle_horizontal_split(&workspace, vcx);
+            let _ = panel_bounds(vcx);
+            let (top, _) = panel_bounds(vcx);
+            let (mode, viewport) =
+                table.read_with(vcx, |table, _| (table.view_mode(), table.viewport()));
+            assert_eq!(mode, ViewMode::Brief);
+            assert!(
+                viewport.width > side_viewport.width,
+                "{side_viewport:?} -> {viewport:?}"
+            );
+            assert!(viewport.height > px(0.) && viewport.height < top.size.height);
+        });
+    }
+
+    // -- TC's cm_TransferLeft / cm_TransferRight ---------------------------
+
+    /// `root` holding a directory `a` and a file `f.txt`, listed in the
+    /// left panel with the focus there and the cursor on `name`.
+    fn transfer_fixture(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        name: &str,
+    ) -> (tempfile::TempDir, Entity<FileTable>, Entity<FileTable>) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+        std::fs::write(root.path().join("f.txt"), b"f").unwrap();
+        focus_left_panel_at(workspace, vcx, root.path());
+        let (left, right) = workspace.read_with(vcx, |ws, cx| {
+            (
+                ws.left_panel.read(cx).active_table().clone(),
+                ws.right_panel.read(cx).active_table().clone(),
+            )
+        });
+        left.update(vcx, |table, cx| {
+            table.state_entity().update(cx, |state, _| {
+                assert!(state.delegate_mut().select_row_by_name_row(name).is_some());
+            });
+        });
+        (root, left, right)
+    }
+
+    fn current_dir_of(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> PathBuf {
+        table.read_with(vcx, |table, _| table.current_dir().to_path_buf())
+    }
+
+    /// Ctrl+Right opens the directory under the cursor in the right
+    /// panel and leaves the focus and the left panel where they were;
+    /// on a file it opens the left panel's own directory there.
+    #[gpui::test]
+    fn ctrl_right_opens_the_cursor_directory_in_the_right_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (root, left, right) = transfer_fixture(&workspace, vcx, "a");
+            vcx.simulate_keystrokes("ctrl-right");
+            let a = root.path().join("a");
+            wait_until(vcx, |vcx| current_dir_of(vcx, &right) == a);
+            assert_eq!(current_dir_of(vcx, &left), root.path());
+            assert_eq!(
+                workspace.update_in(vcx, |ws, window, cx| ws.panel_side_with_focus(window, cx)),
+                Some(PanelSide::Left),
+                "the focus stays in the source panel, as in TC"
+            );
+
+            left.update(vcx, |table, cx| {
+                table.state_entity().update(cx, |state, _| {
+                    assert!(
+                        state
+                            .delegate_mut()
+                            .select_row_by_name_row("f.txt")
+                            .is_some()
+                    );
+                });
+            });
+            vcx.simulate_keystrokes("ctrl-right");
+            wait_until(vcx, |vcx| current_dir_of(vcx, &right) == root.path());
+        });
+    }
+
+    /// The direction is absolute: Ctrl+Left from the left panel opens
+    /// the directory under the cursor in the left panel itself.
+    #[gpui::test]
+    fn ctrl_left_opens_the_cursor_directory_in_the_left_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (root, left, right) = transfer_fixture(&workspace, vcx, "a");
+            let right_before = current_dir_of(vcx, &right);
+            vcx.simulate_keystrokes("ctrl-left");
+            let a = root.path().join("a");
+            wait_until(vcx, |vcx| current_dir_of(vcx, &left) == a);
+            assert_eq!(current_dir_of(vcx, &right), right_before);
+        });
+    }
+
+    /// With text in the command line Ctrl+Left/Right do not transfer (TC
+    /// moves the command-line cursor then).
+    #[gpui::test]
+    fn ctrl_right_does_nothing_while_the_command_line_has_text(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_root, _left, right) = transfer_fixture(&workspace, vcx, "a");
+            let right_before = current_dir_of(vcx, &right);
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.command_line
+                    .update(cx, |cl, cx| cl.replace_text("ls ".into(), window, cx));
+            });
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-right");
+            vcx.run_until_parked();
+            assert_eq!(current_dir_of(vcx, &right), right_before);
+        });
+    }
+
     // -- FR-NAV-02: the active panel's cursor -----------------------------
 
     /// Only the active panel fills its cursor row; the other draws a
-    /// frame. Tab moves the filled cursor across, and the command line
-    /// taking the focus leaves it on the panel the user came from.
+    /// frame, and the header follows the same rule. Tab moves both
+    /// across, and the command line taking the focus leaves them on the
+    /// panel the user came from.
     #[gpui::test]
     fn only_the_active_panel_fills_its_cursor(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let active = |vcx: &mut VisualTestContext| {
                 let _ = vcx.update(|window, cx| window.draw(cx));
                 workspace.read_with(vcx, |ws, cx| {
-                    (
+                    let (left, right) = (
                         ws.left_panel
                             .read(cx)
                             .active_table()
@@ -8116,7 +8396,14 @@ mod tests {
                             .active_table()
                             .read(cx)
                             .panel_active(cx),
-                    )
+                    );
+                    let header = ws.active_side(cx);
+                    assert_eq!(
+                        header == PanelSide::Left,
+                        left,
+                        "the header and the cursor agree"
+                    );
+                    (left, right)
                 })
             };
             focus_left_panel(&workspace, vcx);
@@ -8131,7 +8418,7 @@ mod tests {
             assert_eq!(
                 active(vcx),
                 (false, true),
-                "the command line keeps the source panel's cursor filled"
+                "the command line keeps the source panel active"
             );
         });
     }
@@ -8197,12 +8484,12 @@ mod tests {
         let mut layout = ColumnLayout::default();
         layout.toggle(ColumnKind::Extension);
         layout.set_widths(&[0.0, 64.0, 120.0, 180.0]);
-        save_column_layout(&path, FULL_VIEW, &layout.to_config()).unwrap();
+        save_now(&path, column_layout_patch(FULL_VIEW, &layout.to_config()));
         assert_eq!(load_column_layout(&path), layout);
 
         // A second save (the user dragged again) replaces, never appends.
         layout.toggle(ColumnKind::Extension);
-        save_column_layout(&path, FULL_VIEW, &layout.to_config()).unwrap();
+        save_now(&path, column_layout_patch(FULL_VIEW, &layout.to_config()));
         assert_eq!(load_column_layout(&path), layout);
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(!on_disk.contains("\"ext\""), "{on_disk}");
@@ -8218,12 +8505,13 @@ mod tests {
             "schema_version = 1\n\n[panels]\nshow_hidden = true\nsplitter_ratio = 0.4\n",
         )
         .unwrap();
-        save_column_layout(
+        save_now(
             &path,
-            crate::columns::FULL_VIEW,
-            &ColumnLayout::default().to_config(),
-        )
-        .unwrap();
+            column_layout_patch(
+                crate::columns::FULL_VIEW,
+                &ColumnLayout::default().to_config(),
+            ),
+        );
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("show_hidden = true"), "{on_disk}");
         assert!(on_disk.contains("splitter_ratio = 0.4"), "{on_disk}");

@@ -300,7 +300,7 @@ struct RowText {
 /// How a row shows the cursor (FR-NAV-02: "active panel indicated by
 /// cursor rendering"). Total Commander fills the cursor row only in the
 /// active panel and draws a dotted frame in the other; Duet does the
-/// same with a dashed `cursor_inactive` frame, so the row keeps its own
+/// same with a `cursor_inactive` frame, so the row keeps its own
 /// background (plain, or `selection_bg` when selected) and text colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CursorPaint {
@@ -308,7 +308,7 @@ enum CursorPaint {
     None,
     /// The active panel's cursor: `cursor_bg` fill, `cursor_fg` text.
     Filled,
-    /// The inactive panel's cursor: a dashed frame only.
+    /// The inactive panel's cursor: a frame only.
     Frame,
 }
 
@@ -322,17 +322,14 @@ impl CursorPaint {
     }
 }
 
-/// The inactive cursor's dashed frame: an absolutely positioned overlay,
-/// so it takes no layout space and the row's cells do not shift by the
-/// border width when the panel loses focus. The row it is added to must
-/// be `relative()`.
+/// The inactive cursor's frame: a solid 2 px border (a dashed one breaks
+/// up at fractional scale factors, and a 1 px line is too faint to find
+/// at a glance), as an absolutely positioned overlay, so it takes no
+/// layout space and the row's cells do not shift when the panel loses
+/// focus. The row it is added to must be `relative()`; a rounded cell
+/// (Thumbnails) rounds the frame to match.
 pub(crate) fn inactive_cursor_frame(color: gpui::Hsla) -> gpui::Div {
-    div()
-        .absolute()
-        .inset_0()
-        .border_1()
-        .border_dashed()
-        .border_color(color)
+    div().absolute().inset_0().border_2().border_color(color)
 }
 
 /// `duet_widgets::table::TableDelegate` (gpui-component's `TableDelegate`,
@@ -476,7 +473,7 @@ pub struct FileTableDelegate {
     cut_names: Option<Arc<HashSet<String>>>,
     /// FR-NAV-02: whether this table's panel is the active one. The
     /// active panel fills its cursor row (`cursor_bg`); the other draws
-    /// it as a dashed `cursor_inactive` frame (see [`CursorPaint`]).
+    /// it as a `cursor_inactive` frame (see [`CursorPaint`]).
     /// Pushed by the workspace every frame through
     /// [`FileTable::set_panel_active`]; `true` for a table outside a
     /// workspace (tests, the row benchmark).
@@ -1916,9 +1913,12 @@ impl FileTableDelegate {
             cell = cell.bg(selection_bg);
         }
         if paint == CursorPaint::Frame {
-            cell = cell
-                .relative()
-                .child(inactive_cursor_frame(cursor_inactive));
+            let frame = inactive_cursor_frame(cursor_inactive);
+            let frame = match style {
+                CellStyle::Thumbnail => frame.rounded_sm(),
+                CellStyle::Brief => frame,
+            };
+            cell = cell.relative().child(frame);
         }
         if paint != CursorPaint::Filled
             && !(self.has_parent_row && row_ix == 0)
@@ -2063,7 +2063,7 @@ impl TableDelegate for FileTableDelegate {
     /// where keyboard commands (T-4.2.2 movement now, T-4.2.3 selection
     /// commands next) actually act. A row can be both -- the cursor's
     /// stronger fill wins in that case, same as TC's own rendering. In
-    /// the inactive panel the cursor is a dashed frame instead of a fill
+    /// the inactive panel the cursor is a frame instead of a fill
     /// ([`CursorPaint::Frame`], FR-NAV-02).
     fn render_tr(
         &mut self,
@@ -3248,6 +3248,12 @@ impl FileTable {
         self.view_mode
     }
 
+    /// The table body's last measured size -- see the `viewport` field.
+    #[cfg(test)]
+    pub(crate) fn viewport(&self) -> Size<Pixels> {
+        self.viewport
+    }
+
     #[cfg(test)]
     pub(crate) fn tree_for_test(&self) -> Option<Entity<TreeView>> {
         self.tree.clone()
@@ -3576,8 +3582,24 @@ impl FileTable {
         &self.current_dir
     }
 
+    /// What TC's `cm_TransferLeft`/`cm_TransferRight` open in a panel:
+    /// the directory under the cursor (the tree's cursor node in Tree
+    /// view), or this panel's own directory when the cursor is on a file
+    /// or on `..`.
+    pub(crate) fn transfer_dir(&self, cx: &App) -> PathBuf {
+        if self.view_mode == ViewMode::Tree
+            && let Some(tree) = &self.tree
+        {
+            return tree.read(cx).cursor_path();
+        }
+        match self.state.read(cx).delegate().cursor_dir_name() {
+            Some(name) => self.current_dir.join(name),
+            None => self.current_dir.clone(),
+        }
+    }
+
     /// FR-NAV-02: tells the table whether its panel is the active one,
-    /// which decides how its cursor row is drawn (a fill, or a dashed
+    /// which decides how its cursor row is drawn (a fill, or a
     /// frame -- see `CursorPaint`). The workspace calls this for both
     /// panels' visible tabs on every render; it repaints only on a
     /// change.

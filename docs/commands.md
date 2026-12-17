@@ -23,7 +23,7 @@ Preconditions are boolean predicates over UI-state context terms, evaluated by t
 
 ## Summary
 
-Total entries: **308**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.push_to_other`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
+Total entries: **309**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
 
 ---
 
@@ -108,7 +108,8 @@ Total entries: **308**, across 23 categories. Every id named in `design.md` §9.
 | focus.other_panel | Move keyboard focus to the other panel | Panel & view | `app` | Tab |
 | panel.reread | Refresh/reread the panel listing | Panel & view | `panel` | F2 |
 | panel.swap | Swap left and right panel contents | Panel & view | `app` | Ctrl+U |
-| panel.push_to_other | Copy the active panel's path to the other panel | Panel & view | `panel` | Ctrl+←/→ |
+| panel.transfer_left | Open the directory under the cursor (or the current directory, on a file or `..`) in the left panel (top when stacked) | Panel & view | `panel` | Ctrl+←; TC `cm_TransferLeft` |
+| panel.transfer_right | Open the directory under the cursor (or the current directory, on a file or `..`) in the right panel (bottom when stacked) | Panel & view | `panel` | Ctrl+→; TC `cm_TransferRight` |
 | panel.branch_view | Toggle branch view (flat recursive listing) | Panel & view | `panel` | Ctrl+B; FR-NAV-10 |
 | panel.quick_view | Toggle quick-view preview in the inactive panel | Panel & view | `panel` | Ctrl+Q; FR-TOOL-02 |
 | panel.sync_to_other | Change the other panel's directory to match active | Panel & view | `panel` | |
@@ -121,8 +122,8 @@ Total entries: **308**, across 23 categories. Every id named in `design.md` §9.
 | panel.view_tree | Switch to Tree view mode | Panel & view | `panel` | FR-NAV-04 |
 | panel.toggle_hidden | Toggle display of hidden files | Panel & view | `panel` | |
 | panel.toggle_horizontal_split | Toggle side-by-side vs. stacked panel layout | Panel & view | `app` | FR-NAV-01 |
-| panel.resize_splitter_left | Move the splitter left (keyboard resize) | Panel & view | `app` | FR-NAV-01 |
-| panel.resize_splitter_right | Move the splitter right (keyboard resize) | Panel & view | `app` | FR-NAV-01 |
+| panel.resize_splitter_left | Move the splitter left, or up when stacked (keyboard resize) | Panel & view | `app` | Ctrl+Shift+← (Ctrl+Shift+↑ when stacked); FR-NAV-01 |
+| panel.resize_splitter_right | Move the splitter right, or down when stacked (keyboard resize) | Panel & view | `app` | Ctrl+Shift+→ (Ctrl+Shift+↓ when stacked); FR-NAV-01 |
 | panel.toggle_tree_sidebar | Toggle the synchronised directory-tree sidebar | Panel & view | `panel` | FR-NAV-12 |
 | panel.calculate_all_sizes | Calculate directory sizes for all entries | Panel & view | `panel` | FR-SEL-02 |
 | panel.cancel_size_calc | Cancel an in-progress directory-size calculation | Panel & view | `panel && sizejob.running` | |
@@ -467,7 +468,7 @@ Every binding in `design.md` §9.4's default-keymap extract table resolves to an
 | Ins | `sel.toggle_and_advance` | Space | `sel.toggle_and_size` |
 | Num + | `sel.by_mask` | Num − | `unsel.by_mask` |
 | Num * | `sel.invert` | Ctrl+U | `panel.swap` |
-| Ctrl+←/→ | `panel.push_to_other` | Ctrl+PgUp | `nav.parent` |
+| Ctrl+←/→ | `panel.transfer_left` / `panel.transfer_right` | Ctrl+PgUp | `nav.parent` |
 | Ctrl+\\ | `nav.root` | Ctrl+D | `hotlist.open` |
 | Ctrl+T | `tab.new` | Ctrl+W | `tab.close` |
 | Ctrl+B | `panel.branch_view` | Ctrl+M | `tool.multi_rename` |
