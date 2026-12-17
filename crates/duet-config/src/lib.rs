@@ -84,4 +84,4 @@ pub use session::{Session, SessionPanel, SessionSortColumn, SessionTab};
 pub use settings::{ColumnLayout, ColumnSpec, Settings, SettingsFile};
 pub use theme::{ThemeDocument, ThemeTokensDocument};
 pub use watch::{ConfigWatcher, watch};
-pub use writer::{SettingsPatch, SettingsWriter};
+pub use writer::{SerialWriter, SettingsPatch, SettingsWriter};

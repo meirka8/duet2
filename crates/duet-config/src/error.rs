@@ -134,6 +134,31 @@ pub enum ConfigError {
         segment: String,
     },
 
+    /// A value could not be written because its key already holds a
+    /// table (e.g. a hand-edited `[panels.orientation]` section). The table
+    /// is left as it is rather than replaced.
+    #[error("cannot write {key} in {path}: it is a table in the file")]
+    KeyIsATable {
+        /// The file being written.
+        path: PathBuf,
+        /// The dotted key being written.
+        key: String,
+    },
+
+    /// The file declares a `schema_version` newer than this build knows,
+    /// so it was written by a newer Duet: this build will not rewrite it.
+    #[error(
+        "{path} has schema_version {found}, newer than this build supports ({supported}); not written"
+    )]
+    NewerSchema {
+        /// The file that was not written.
+        path: PathBuf,
+        /// The file's `schema_version`.
+        found: u32,
+        /// The newest version this build supports.
+        supported: u32,
+    },
+
     /// A miscellaneous OS-level failure with no more specific variant above
     /// (e.g. the watcher's background thread failed to spawn).
     #[error("I/O error: {0}")]
