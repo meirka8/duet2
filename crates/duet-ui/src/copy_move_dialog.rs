@@ -247,13 +247,17 @@ impl ConflictChoice {
     /// `QueueManager::enqueue` for this choice: the live prompt only for
     /// [`Self::Ask`] (the default policy is then never consulted, since a
     /// resolver always answers first), otherwise no resolver and the
-    /// chosen policy as the default.
+    /// chosen policy as the default. `Policy(RenameTarget)` is treated as
+    /// Ask: without a prompt there is no new name, and the executor would
+    /// fail every conflicting step.
     fn engine_inputs(
         self,
         live_resolver: &Arc<dyn ConflictResolver>,
     ) -> (ConflictPolicy, Option<Arc<dyn ConflictResolver>>) {
         match self {
-            Self::Ask => (ConflictPolicy::Skip, Some(Arc::clone(live_resolver))),
+            Self::Ask | Self::Policy(ConflictPolicy::RenameTarget) => {
+                (ConflictPolicy::Skip, Some(Arc::clone(live_resolver)))
+            }
             Self::Policy(policy) => (policy, None),
         }
     }
@@ -364,6 +368,11 @@ impl CopyMoveDialogState {
     #[cfg(test)]
     pub(crate) fn conflict_choice(&self) -> ConflictChoice {
         self.conflict_choice
+    }
+
+    #[cfg(test)]
+    pub(crate) fn destination_is_focused(&self, window: &Window, cx: &App) -> bool {
+        gpui::Focusable::focus_handle(self.destination.read(cx), cx).is_focused(window)
     }
 
     #[cfg(test)]
@@ -583,7 +592,7 @@ impl Render for CopyMoveDialogState {
         );
         let conflict_label = self.conflict_choice.label();
         let conflict_color = if self.conflict_choice.overwrites_unasked() {
-            tokens.color.warning
+            tokens.color.warning_fg
         } else {
             tokens.color.statusbar_fg
         };
@@ -604,9 +613,14 @@ impl Render for CopyMoveDialogState {
                     .text_size(px(11.))
                     .text_color(conflict_color)
                     .child(format!(
-                        "If a name exists: {conflict_label}    (Ctrl+0 Ask, Ctrl+1 Skip, \
-                         Ctrl+2 Overwrite, Ctrl+3 Auto-rename)"
+                        "If a name exists: {conflict_label} (Ctrl+0\u{2013}3)"
                     )),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(tokens.color.statusbar_fg)
+                    .child("Ctrl+0 Ask, Ctrl+1 Skip, Ctrl+2 Overwrite, Ctrl+3 Auto-rename"),
             )
             .child(
                 div()
@@ -936,6 +950,17 @@ mod tests {
                 "{policy:?}: a resolver would be asked before the default ever applies"
             );
         }
+    }
+
+    #[test]
+    fn a_rename_target_choice_still_gets_the_prompt() {
+        let live: Arc<dyn ConflictResolver> = Arc::new(NeverAsked);
+        let (_default, resolver) =
+            ConflictChoice::Policy(ConflictPolicy::RenameTarget).engine_inputs(&live);
+        assert!(
+            resolver.is_some(),
+            "RenameTarget needs a typed name; it must never reach the engine as a bare default"
+        );
     }
 
     #[test]
