@@ -45,8 +45,8 @@
 //!
 //! # A snapshot, not a live handle
 //!
-//! [`JobReportDialogState`] clones the job's `kind`, `plan`, and `report`
-//! out of the `Job` at open time rather than holding a `JobId` and
+//! [`JobReportDialogState`] takes the job's `kind`, `plan` (a shared
+//! `Arc`), and `report` out of the `Job` at open time rather than holding a `JobId` and
 //! re-reading `QueueManager::job` each render. That is safe here in a way
 //! it would not be for an in-progress job: this dialog only ever opens on
 //! a `JobState::Terminal` job, and a terminal state never changes again
@@ -141,8 +141,9 @@ pub(crate) struct JobReportDialogState {
     kind: JobKind,
     /// The finished job's whole plan -- the step list
     /// `duet_ops::plan_from_report` clones the redo set out of. See the
-    /// module doc comment on why this is a snapshot.
-    plan: Plan,
+    /// module doc comment on why this is a snapshot. Shared with the
+    /// queue's `Job`, never copied.
+    plan: Arc<Plan>,
     report: JobReport,
     focus_handle: FocusHandle,
     /// Guards against a double-Enter re-entering [`Self::rerun`] while a
@@ -171,7 +172,7 @@ impl JobReportDialogState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         kind: JobKind,
-        plan: Plan,
+        plan: Arc<Plan>,
         report: JobReport,
         workspace: WeakEntity<Workspace>,
         tokio_handle: tokio::runtime::Handle,

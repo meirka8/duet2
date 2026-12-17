@@ -222,7 +222,7 @@ impl QueueManager {
             let job = Job {
                 id,
                 kind,
-                plan,
+                plan: Arc::new(plan),
                 state: JobState::Queued,
                 priority,
             };
@@ -413,7 +413,8 @@ impl QueueManager {
     /// A point-in-time snapshot of every job the queue knows about — the
     /// "tray in the status bar showing aggregate progress" view — sorted
     /// by the scheduler's own `(priority, submission order)` key, so the
-    /// `Queued` jobs in it are in the order they will start.
+    /// `Queued` jobs in it are in the order they will start. Cheap per
+    /// job: the plan is shared (`Job::plan` is an `Arc`), not copied.
     pub fn snapshot(&self) -> Vec<Job> {
         let state = self.state.lock().unwrap();
         let mut entries: Vec<&JobEntry> = state.jobs.values().collect();
@@ -459,7 +460,7 @@ fn try_start_next(
                     (
                         id,
                         entry.job.kind,
-                        entry.job.plan.clone(),
+                        Plan::clone(&entry.job.plan),
                         Arc::clone(&entry.fs),
                         entry.state_dir.clone(),
                         entry.concurrency,
