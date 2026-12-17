@@ -127,6 +127,53 @@ pub enum PlannerError {
     /// `duet-platform` as more than the one call site
     /// (`crate::deleter::plan_delete`) that constructs this variant.
     Trash { target: VPath, message: String },
+    /// `source` and its would-be destination `dest` are the same file or
+    /// directory: the same `(dev, ino)`, reached through the same path, a
+    /// second hardlink or a bind mount. Copying or moving an entry onto
+    /// itself is refused at plan time, as Total Commander does ("cannot
+    /// copy a file onto itself"): with an overwrite answer, a cross-mount
+    /// move would copy the entry onto itself and then remove the only
+    /// copy. Boxed to keep `PlannerError` small.
+    SameFile {
+        source: Box<VPath>,
+        dest: Box<VPath>,
+    },
+}
+
+/// Refuses to plan `source` onto `dest` when both name the same inode --
+/// see [`PlannerError::SameFile`]. Only a top-level source is checked:
+/// below it, an entry and its destination are the same inode only if
+/// their parents already were, or if a second hardlink of a source file
+/// already sits at exactly its destination path (not guarded; see
+/// `known_issues.md`). A `dest` that does not exist, or cannot be
+/// stat'ed, is left to the executor's own conflict handling. `lstat` on
+/// both sides: a destination that is a symlink *to* the source is
+/// replaced, not followed, by an overwrite.
+pub(crate) async fn refuse_same_file(
+    fs: &dyn FileSystem,
+    source: &VPath,
+    source_meta: &Metadata,
+    dest: &VPath,
+) -> Result<(), PlannerError> {
+    let Ok(dest_meta) = fs.stat(dest, false).await else {
+        return Ok(());
+    };
+    if same_inode(source_meta, &dest_meta) {
+        return Err(PlannerError::SameFile {
+            source: Box::new(source.clone()),
+            dest: Box::new(dest.clone()),
+        });
+    }
+    Ok(())
+}
+
+/// Whether `a` and `b` describe the same inode. Unknown `dev`/`ino` (a
+/// backend that does not report them) never matches.
+fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+    matches!(
+        (a.dev, a.ino, b.dev, b.ino),
+        (Some(ad), Some(ai), Some(bd), Some(bi)) if ad == bd && ai == bi
+    )
 }
 
 /// One directory still to descend into: `source` is where to read entries
@@ -400,6 +447,7 @@ pub async fn plan_copy(
             .join(name)
             .map_err(|_| PlannerError::NoFileName(source.clone()))?;
         let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
+        refuse_same_file(fs, source, &meta, &dest).await?;
         match meta.kind {
             EntryKind::Directory => {
                 steps.push(Step::CreateDir {

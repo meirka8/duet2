@@ -22,7 +22,8 @@ Per `design.md` §10:
     plugins/<id>/            # installed plugin bundles + per-plugin config
 ~/.local/state/duet/
     session.json             # panes, tabs, cwds, cursor positions, sort state (NOT config; excluded here)
-    history/                 # command line, masks, search, paths
+    history/                 # command line, search, paths
+    mask_history.toml        # Select/Unselect group masks, newest first (FR-SEL-03; NOT config)
     jobs/*.journal            # operation journals (§9.3, FR-OPS-07)
 ~/.cache/duet/
     dirsize.db                # directory size cache
@@ -195,7 +196,7 @@ Validated with Python's `tomllib` — parses cleanly.
 | `operations.concurrency` | string or int | `"auto"` | `"auto"` \| 1–32 | Operation-worker pool size; `"auto"` = one worker per rotational device, up to four for NVMe (§8.2). |
 | `operations.delete_default` | enum | `"trash"` | `trash` \| `permanent` | Default target of the delete command. |
 | `operations.confirm_delete` | enum | `"always"` | `always` \| `non_empty_dirs` \| `never` | Confirmation prompt policy for deletes. |
-| `operations.default_conflict_policy` | enum | `"ask"` | `ask` \| `skip` \| `overwrite` \| `overwrite_if_older` \| `overwrite_if_different_size` \| `rename` \| `auto_rename` \| `abort` | Job-level default before any interactive "apply to all" answer (FR-OPS-04). |
+| `operations.default_conflict_policy` | enum | `"ask"` | `ask` \| `skip` \| `overwrite` \| `overwrite_if_older` \| `overwrite_if_different_size` \| `rename` \| `auto_rename` \| `abort` | The choice the F5/F6 dialog opens with for an existing destination name (FR-OPS-04); the dialog can change it per job (Ctrl+0 Ask, Ctrl+1 Skip, Ctrl+2 Overwrite, Ctrl+3 Auto-rename). `ask` opens the conflict prompt for each conflict, where "apply to all" is offered; any other value resolves every conflict of the job that way, with no prompt. `rename` behaves as `ask`, since the new name is typed into the prompt; an unrecognised value also behaves as `ask`. With `overwrite` (or `overwrite_if_older` / `overwrite_if_different_size`) the dialog opens on that choice, shown in `warning_fg`, and a plain Enter overwrites without a prompt. Paste (Ctrl+V) and drag-and-drop do not read this setting yet: they always ask. Read once at startup: a change takes effect on the next start, not on hot reload. |
 | `operations.copy_durability` | enum | `"batched"` | `batched` \| `per_file` \| `none` | FR-OPS-07 under power loss: when a copied file is made durable before the copy is reported done. `batched` collects up to 4096 files / 64 MiB / 400 ms, makes them durable with one `syncfs` per filesystem plus a check of each file (or, on a busy disk or a backend without `syncfs`, by flushing just those files) before renaming them into place, then makes the renames durable before reporting success; `per_file` `fsync`s each file and its directory (much slower on a rotating disk, `docs/perf-baseline.md`); `none` is `cp`'s behaviour -- after a power cut a file can exist under its final name with less than its content. A cross-device move always runs `per_file`. Recorded in each job's plan (`PlanOptions::durability`); see `docs/crash-safety.md`. Not yet read by the copy/move dialog, which uses the default (`known_issues.md`). |
 | `operations.journal_retention_days` | int | `7` | 0–3650 (0 = forever) | Age after which completed job journals under `~/.local/state/duet/jobs/` are pruned. |
 | `trash.enabled` | bool | `true` | — | Master switch for freedesktop trash (FR-CFG-07); when `false`, `delete_default` cannot be `trash`. |
@@ -443,6 +444,7 @@ scrollbar_track    = "#181825"
 accent             = "#89b4fa"
 error              = "#f38ba8"
 warning            = "#f9e2af"
+warning_fg         = "#f9e2af"
 success            = "#a6e3a1"
 info               = "#89dceb"
 link               = "#74c7ec"
@@ -499,6 +501,7 @@ not baked into the theme).
 | `scrollbar_thumb` / `scrollbar_track` | color | Scrollbar chrome. |
 | `accent` | color | Primary interactive accent (focus rings, active tab underline, progress default). |
 | `error` / `warning` / `success` / `info` | color | Status/severity colors used across dialogs, the operation tray, and inline diagnostics. |
+| `warning_fg` | color | Warning-coloured *text* (e.g. the F5/F6 dialog's conflict line when the choice overwrites without asking). Kept at WCAG AA (4.5:1) on `panel_bg_active`/`dialog_bg`; the light built-in uses `#7f5400`, since `warning` (`#df8e1d`) reads at about 2.3:1 there. |
 | `link` | color | Hyperlink-like text (e.g. paths in error messages). |
 | `dialog_bg` / `dialog_fg` | color | Modal overlay background/text (§9.5 dialogs). |
 | `tooltip_bg` / `tooltip_fg` | color | Tooltips and the pending-chord indicator (§9.4). |

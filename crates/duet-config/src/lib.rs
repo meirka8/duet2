@@ -56,6 +56,8 @@ pub mod hotlist;
 mod io;
 /// `keymap.toml` / `keymaps/*.toml` loading.
 pub mod keymap;
+/// `mask_history.toml`: the Select/Unselect group dialogs' mask history.
+pub mod mask_history;
 /// Schema-versioned migration registry.
 pub mod migrate;
 /// XDG config path resolution.
@@ -75,6 +77,7 @@ pub use hotlist::{Hotlist, HotlistEntry, HotlistFile};
 /// callers that keep their own plain-text state files (the command-line
 /// history, T-5.3.5).
 pub use io::atomic_write;
+pub use mask_history::MaskHistory;
 pub use migrate::{Migration, MigrationRegistry};
 pub use session::{Session, SessionPanel, SessionSortColumn, SessionTab};
 pub use settings::{ColumnLayout, ColumnSpec, Settings, SettingsFile};

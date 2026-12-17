@@ -146,7 +146,9 @@ End,text.cursor_line_end,menu_equiv,cmdline,Move text cursor to the end of the c
 Ctrl+Left,text.word_left,menu_equiv,cmdline,Move text cursor one word left -- distinct from the panel-level Ctrl+Left (pull path from other panel),known,
 Ctrl+Right,text.word_right,menu_equiv,cmdline,Move text cursor one word right -- distinct from the panel-level Ctrl+Right (push path to other panel),known,
 Alt+Down,cmdline.open_history_dropdown,menu_equiv,cmdline,Open the command line's history as a dropdown (standard Windows combo-box convention),uncertain,Presence of this exact chord in TC's command line not confidently verified
-Shift+Num +,sel.by_same_ext,selection,panel,Select all files sharing the extension of the entry under cursor,uncertain,Recalled loosely from the Mark menu; not confidently distinguished from plain Num+ mask-select
+Shift+Num +,sel.by_mask,selection,panel,"Open the Select group dialog with its files-only/include-directories choice flipped",inferred,"TC 11 parity supplied by the project owner for G3 audit item 4a (2026-12-17), replacing an earlier uncertain sel.by_same_ext guess; not hand-checked against a TC 11 install"
+Alt+Num +,sel.same_extension,selection,panel,Select all files with the same extension as the entry under cursor,inferred,"TC 11 parity supplied by the project owner for G3 audit item 4a (2026-12-17); not hand-checked against a TC 11 install"
+Alt+Num -,unsel.same_extension,selection,panel,Unselect all files with the same extension as the entry under cursor,inferred,"TC 11 parity supplied by the project owner for G3 audit item 4a (2026-12-17); not hand-checked against a TC 11 install"
 Ctrl+Home,nav.cursor_top,navigation,panel,Possible alternate for Home (jump to first entry),uncertain,May be redundant with plain Home; not certain TC binds this separately
 Ctrl+End,nav.cursor_bottom,navigation,panel,Possible alternate for End (jump to last entry),uncertain,May be redundant with plain End; not certain TC binds this separately
 Num Enter,nav.open_or_enter,navigation,panel,Numeric-keypad Enter behaves the same as the main Enter key,known,

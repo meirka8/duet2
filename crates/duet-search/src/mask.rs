@@ -10,7 +10,9 @@
 //! - `*` (any run of characters), `?` (one character), and `[a-z]` /
 //!   `[!0-9]` character classes;
 //! - a word with no wildcard at all means "contains": `report` finds
-//!   `q3-report.ods` (TC searches `*report*` for it);
+//!   `q3-report.ods` (TC searches `*report*` for it). The Select group
+//!   dialog compiles with [`NameMask::parse_exact`] instead, where such a
+//!   word is the exact name;
 //! - `*.*` matches every name, extension or not, as on Windows;
 //! - everything after a `|` excludes: `*.* | *.bak *.tmp`. An excluded
 //!   mask ending in `/` names *directories* to skip altogether, contents
@@ -45,6 +47,19 @@ impl NameMask {
     /// Compiles `text`. Never fails for ordinary input: every character
     /// either is mask syntax or is matched literally.
     pub fn parse(text: &str, case_sensitive: bool) -> Result<Self, MaskError> {
+        Self::parse_with(text, case_sensitive, true)
+    }
+
+    /// Like [`Self::parse`], except that a word without a wildcard matches
+    /// that exact name instead of every name containing it -- what TC's
+    /// Select group dialog (Num +) does: `readme` selects `readme` only,
+    /// never `readme.md` and `old_readme`. Selecting too much is the risk
+    /// there (the next key may well be F8), so the dialog asks for this.
+    pub fn parse_exact(text: &str, case_sensitive: bool) -> Result<Self, MaskError> {
+        Self::parse_with(text, case_sensitive, false)
+    }
+
+    fn parse_with(text: &str, case_sensitive: bool, widen: bool) -> Result<Self, MaskError> {
         let (include_part, exclude_part) = match split_unquoted(text, '|') {
             Some((inc, exc)) => (inc, exc),
             None => (text, ""),
@@ -58,7 +73,7 @@ impl NameMask {
             None
         } else {
             Some(compile(
-                includes.iter().map(|t| glob_to_regex(t, true)),
+                includes.iter().map(|t| glob_to_regex(t, widen)),
                 case_sensitive,
             )?)
         };
@@ -70,7 +85,7 @@ impl NameMask {
                 Some(dir) if !dir.is_empty() => dirs.push(glob_to_regex(dir, false)),
                 Some(_) => {}
                 None if term.is_empty() => {}
-                None => excludes.push(glob_to_regex(&term, true)),
+                None => excludes.push(glob_to_regex(&term, widen)),
             }
         }
         let exclude = if excludes.is_empty() {
@@ -337,5 +352,27 @@ mod tests {
         let name = b"caf\xe9.txt";
         assert!(m("*.txt").matches(name));
         assert!(m("caf*").matches(name));
+    }
+
+    #[test]
+    fn parse_exact_takes_a_word_without_wildcards_literally() {
+        let m = NameMask::parse_exact("readme", false).unwrap();
+        assert!(m.matches(b"readme"));
+        assert!(m.matches(b"README"), "still case-insensitive");
+        assert!(!m.matches(b"readme.md"));
+        assert!(!m.matches(b"old_readme"));
+
+        let m = NameMask::parse_exact("*.* | thumbs", false).unwrap();
+        assert!(m.matches(b"thumbs.db"), "the exclusion is exact too");
+        assert!(!m.matches(b"thumbs"));
+
+        let m = NameMask::parse_exact("*.jpg", false).unwrap();
+        assert!(m.matches(b"a.JPG"));
+        assert!(
+            NameMask::parse("readme", false)
+                .unwrap()
+                .matches(b"old_readme"),
+            "Find Files keeps its contains widening"
+        );
     }
 }

@@ -403,6 +403,69 @@ fn loop_device_enospc_at_writeback_surfaces_at_the_window_flush_and_publishes_no
     );
 }
 
+// ----------------------------------------------------------- bind mount
+
+/// A directory bind-mounted at a second path, unmounted on drop.
+struct BindMount {
+    mnt: PathBuf,
+}
+
+impl BindMount {
+    fn new(src: &Path, mnt: &Path) -> BindMount {
+        std::fs::create_dir_all(mnt).unwrap();
+        device(&["bind-up", src.to_str().unwrap(), mnt.to_str().unwrap()]);
+        BindMount {
+            mnt: mnt.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for BindMount {
+    fn drop(&mut self) {
+        let _ = Command::new("sudo")
+            .args(["-n", SCRIPT, "bind-down", self.mnt.to_str().unwrap()])
+            .status();
+    }
+}
+
+/// A move from a directory onto the same directory bind-mounted
+/// elsewhere, with Overwrite: `rename(2)` across the two mount points
+/// fails with `EXDEV`, so without the planner's same-file guard the move
+/// would copy each file onto itself and then remove the source -- the only
+/// copy. The plan must be refused and the files left alone.
+#[test]
+#[ignore = "needs root (bind mount): run by CI's data-safety (privileged) job"]
+fn bind_mount_move_of_a_file_onto_itself_is_refused_and_loses_nothing() {
+    let scratch = scratch();
+    let src = scratch.path().join("src");
+    write_file(&src.join("a.bin"), &pattern(30, 4096));
+    write_file(&src.join("tree/b.bin"), &pattern(31, 4096));
+    let bind = BindMount::new(&src, &scratch.path().join("bind"));
+    let overwrite = || PlanOptions {
+        default_conflict: duet_ops::ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    for source in [src.join("a.bin"), src.join("tree")] {
+        let result = block_on(plan_move(
+            &LocalFs,
+            std::slice::from_ref(&vp(&source)),
+            &vp(&bind.mnt),
+            overwrite(),
+            &CancelToken::new(),
+        ));
+        assert!(
+            matches!(result, Err(duet_ops::PlannerError::SameFile { .. })),
+            "{}: a move onto itself through a bind mount must be refused, got {result:?}",
+            source.display()
+        );
+    }
+    assert_eq!(std::fs::read(src.join("a.bin")).unwrap(), pattern(30, 4096));
+    assert_eq!(
+        std::fs::read(src.join("tree/b.bin")).unwrap(),
+        pattern(31, 4096)
+    );
+}
+
 // ------------------------------------------------------------- dm-flakey
 
 /// Forty 256 KiB files in a few directories, to be moved onto the device.

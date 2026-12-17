@@ -333,6 +333,7 @@ was first run, and each is now pinned by the test named:
 | 11 | "Re-run failed" did not re-apply directory metadata. | Destination directories stamped "now" instead of with the source's times. | `faults::*_survives_an_io_error_*` |
 | 12 | A failed commit in the buffered copy kept its progress credit. | A retried file counted twice in the job's byte total. | (fixed alongside 9) |
 | 13 | Steps that had *failed* before a crash counted as finished. | A job that hit an error and was then killed was not offered for recovery, or resumed to "completed" over files never copied; the error reached nobody. | `permissions::a_crash_after_a_reported_failure_does_not_bury_the_failure` |
+| 14 | Nothing refused a copy or move of an entry onto itself (same path, second hardlink, or the same directory through a bind mount or symlink). Found by review, not by the suite. | **Data loss with Overwrite.** A move across a bind mount (`rename(2)` fails with `EXDEV`) copies the file onto itself, then removes the source -- the only copy. The planner now refuses the plan. | `conflicts::*_is_refused`, `privileged::bind_mount_move_of_a_file_onto_itself_is_refused_and_loses_nothing` |
 
 ### What recovery does with a row's journal state
 

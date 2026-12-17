@@ -385,6 +385,76 @@ take symlink targets as bytes end to end; for special files, decide
 whether recreating fifos (`mkfifo`, no content involved) is wanted --
 sockets and device nodes should stay reported.
 
+## FR-OPS-04: the default conflict policy applies to F5/F6 only
+
+**Found during:** the G3 fold-in (2026-12-17) that made the F5/F6
+dialog's conflict choice reach the engine. Before it, the dialog always
+handed the job the live prompt, which the engine asks before the
+job-level default, so the choice in the dialog and
+`operations.default_conflict_policy` never applied. Fixed for F5/F6:
+Ask (the default) prompts, any other choice applies without a prompt.
+What remains:
+
+- **Paste (Ctrl+V) and drag-and-drop always ask.** They do not read
+  `operations.default_conflict_policy`; every conflict opens the prompt.
+- **`rename` in settings behaves as `ask`.** The new name is typed into
+  the prompt, so there is nothing to apply without one.
+- **A policy from settings that has no dialog key cannot be picked again
+  in the same dialog.** With `overwrite_if_older`,
+  `overwrite_if_different_size` or `abort` configured, the dialog opens
+  on it; Ctrl+0..3 switch to Ask, Skip, Overwrite or Auto-rename, and
+  going back means reopening the dialog.
+
+- **The setting is read once at startup.** Unlike most of
+  `settings.toml`, a change to `operations.default_conflict_policy` is
+  not hot-reloaded; it takes effect on the next start (the same holds for
+  `operations.confirm_delete` and `delete_default`).
+- **A configured `overwrite` makes a plain Enter in F5/F6 overwrite.**
+  That is what the setting asks for; the dialog shows the choice in the
+  warning text colour, and Ctrl+0 switches that job back to Ask.
+
+**Why deferred:** each errs on the side of asking, which never changes
+a file unasked; the dialog keeps one key per common choice. Hot reload
+needs a `duet_config::watch` subscription for `[operations]`, which no
+operations setting has yet.
+
+**To close this out:** read the setting in `Workspace::enqueue_transfer`
+the same way the dialog does (`ConflictChoice::engine_inputs`), give the
+dialog a cycling key or a dropdown over every policy, and refresh
+`[operations]` from a settings watch.
+
+## FR-OPS-04: an entry cannot be copied or moved onto itself
+
+**Found during:** review of the G3 fold-in above (2026-12-17). Nothing
+stopped a copy or move whose destination is the source itself -- the
+same path (both panels in one directory), a second hardlink, or the same
+directory through a bind mount or a symlinked directory. With Overwrite,
+a move across a bind mount (`rename(2)` fails with `EXDEV` there, though
+`st_dev` is the same) would copy the file onto itself and then remove the
+source: the only copy.
+
+**Now:** the planner compares each top-level source's `(dev, ino)` with
+its destination's and refuses the whole plan with "… are the same file;
+nothing can be copied or moved onto itself" (the dialog stays open), as
+Total Commander does. What this changes and what is left:
+
+- **Duplicating a file in its own directory is refused.** F5 with both
+  panels on one directory used to reach the conflict prompt, where
+  Auto-rename made a copy named `a (2).txt`; it is now an error. TC
+  duplicates in place by typing a new *file* name in the F5 field, which
+  Duet's destination (a directory only) cannot take yet.
+- **Only top-level sources are checked.** Below them, an entry and its
+  destination are the same inode only if their parents already were (and
+  the plan was refused), or if a second hardlink of a file in the source
+  tree already sits at exactly the matching destination path. That last
+  case is not guarded.
+- **A directory copied or moved into its own subtree is not refused
+  here.** That is a separate guard (TC: "cannot copy a directory into
+  itself"), not yet built.
+
+**To close this out:** accept a file name in the F5/F6 destination for an
+in-place duplicate; add the into-its-own-subtree guard.
+
 ## FR-OPS-07 / T-10.2.1: a plain copy's durability against power loss -- what remains
 
 **Closed 2026-12-17** (G3 audit item 7, the owner's option (c), branch
@@ -542,10 +612,17 @@ come first for that reason; the first of them is closed.
   name is found by `st_dev`, so on btrfs it may be a subvolume's root
   rather than the mount point.
 - **FR-SEL-03: no select or unselect by mask, no mask history, no
-  select-same-name.** Num + and Num − are unbound; `sel.by_mask` and
-  `unsel.by_mask` are catalogue ids with no handler. *To close:* a mask
-  prompt (the search engine's mask matcher in `duet-search` already
-  parses TC masks) and a history list.
+  select-same-name.** *Closed 2026-12-17 (branch
+  `feature/G3-selection-masks`)*: Num + / Num − open a Select group /
+  Unselect group dialog (TC mask syntax via `duet-search`, a word without
+  wildcards is the exact name, files only unless Alt+D or Shift+Num +
+  includes directories), the masks are kept newest first in
+  `$XDG_STATE_HOME/duet/mask_history.toml` and recalled with Up/Down,
+  Alt+Num + / Alt+Num − select and unselect the cursor file's extension
+  (TC 11), and Alt+Shift+Num + selects every file with the cursor file's
+  name without its extension (Duet's own key: TC 11 has none). What
+  still differs from TC is listed in "FR-SEL-03: what the mask dialog
+  does differently from TC" below.
 - **FR-SEL-02: Space toggles the selection but does not compute a
   directory's size.** `duet-index`'s `DirSizeService` is built and
   tested and has no caller in `duet-ui`; its cache is also not
@@ -571,8 +648,11 @@ come first for that reason; the first of them is closed.
   moved and the manager says so.
 - **Smaller**: the cursor row looks the same in the active and the
   target panel (FR-NAV-02); "lock with directory changes allowed" has
-  no behaviour of its own (FR-NAV-03); the footer counts directories in
-  "m files" (FR-SEL-05); a removal denied by permissions goes to the
+  no behaviour of its own (FR-NAV-03); the footer counted directories in
+  "m files" and added a selected directory's inode size to x so x could
+  exceed y (FR-SEL-05; *closed 2026-12-17*, branch
+  `feature/G3-selection-masks`: files and folders are counted apart and
+  no byte figure includes a directory); a removal denied by permissions goes to the
   error report without the prompt T-5.1.8's AC describes; metadata that
   could not be applied to a copy (xattrs, ACL, ownership) is written to
   stderr, not to the job report (FR-OPS-05).
@@ -586,3 +666,34 @@ come first for that reason; the first of them is closed.
   a `Skip` the window includes the `Skip`'s own record, which can be
   committed together with `JobFinished`. *To close:* decide whether a
   finished job with skips or errors should be listed once at startup.
+
+## FR-SEL-03: what the mask dialog does differently from TC
+
+**Found during:** G3 audit item 4a (branch `feature/G3-selection-masks`,
+2026-12-17), building the Select group / Unselect group dialog.
+
+- **The top-row `+` / `-` also open the dialogs when no quick search is
+  running.** gpui reports the keypad keys under their own names (`add`,
+  `subtract`), so the keypad keys are bound apart and always open the
+  dialog, even during a quick search or filter. The top-row keys type
+  into an active quick search or filter (names contain dashes) and
+  otherwise open the dialog too, for keyboards without a keypad. TC sends
+  top-row characters to its command line. Recorded as a deviation in
+  design.md Appendix A.4.
+- **Alt+Shift+Num + for "select all with same name" is Duet's own key.**
+  TC 11 has no default key for the command. It is also in the row context
+  menu and the command palette.
+- **The field opens with the last mask with the cursor at its end, not
+  with the text selected.** TC selects it so typing replaces it.
+  `gpui-component`'s input has no public way to select a range (the
+  same limit the rename dialog documents); Ctrl+A in the field selects
+  all.
+- **A mask ending in `/` does not select directories.** TC's Num +
+  takes `name\` to mean a directory; here directories are included with
+  the dialog's Alt+D switch (or Shift+Num +) instead, and `name/` matches
+  nothing.
+- **On a very large listing the selection appears a moment after the
+  dialog closes.** Matching runs on the core runtime (25-75 ms for 1M
+  names, see T-4.2.3 in `task.md`); if the listing is re-read, re-sorted or re-filtered in
+  that window nothing is applied and a notice asks to press the key
+  again.

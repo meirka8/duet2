@@ -31,6 +31,11 @@
 #       filesystem journal): the machine coming back up.
 #   flakey-down <name> <mountpoint>
 #
+#   bind-up     <directory> <mountpoint>
+#       Bind-mount <directory> at <mountpoint>: the same files under a
+#       second path. Both must be existing directories owned by the caller.
+#   bind-down   <mountpoint>
+#
 # <name> must match duet-ds-[a-z0-9-]+ ; nothing outside that namespace is
 # ever touched.
 set -euo pipefail
@@ -162,7 +167,19 @@ flakey-down)
         rm -f "$state_dir/$name"
     fi
     ;;
+bind-up)
+    src=$1; mnt=$2
+    for dir in "$src" "$mnt"; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || die "not a directory: '$dir'"
+        [ "$(stat -c %u "$dir")" = "$owner_uid" ] || die "not owned by the caller: '$dir'"
+    done
+    mount --bind "$src" "$mnt"
+    ;;
+bind-down)
+    mnt=$1
+    umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+    ;;
 *)
-    die "usage: $0 loop-up|loop-down|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down ..."
+    die "usage: $0 loop-up|loop-down|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
     ;;
 esac

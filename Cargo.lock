@@ -1625,6 +1625,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "duet-index",
+ "duet-search",
  "duet-types",
  "rand 0.9.5",
  "rayon",
