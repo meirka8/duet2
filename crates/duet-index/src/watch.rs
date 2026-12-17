@@ -18,8 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub use notify::RecursiveMode;
-use notify::event::Flag;
-use notify::{Event, RecommendedWatcher, Watcher};
+use notify::event::{AccessKind, AccessMode, Flag};
+use notify::{Event, EventKind, RecommendedWatcher, Watcher};
 
 /// "50 ms debounce" per T-3.2.5's brief and design.md §9.2: once the first
 /// event of a batch arrives, keep collecting more as long as they keep
@@ -113,6 +113,22 @@ impl DirWatcher {
     }
 }
 
+/// Whether `err`, from [`DirWatcher::watch`], means the system ran out of
+/// inotify watches or instances (`fs.inotify.max_user_watches` /
+/// `max_user_instances`: `ENOSPC` from `inotify_add_watch`, `EMFILE` from
+/// `inotify_init`) rather than something about the directory itself. A
+/// caller falls back to polling (T-3.2.6) for the former; for the latter
+/// (gone, unreadable) there is nothing to poll either.
+pub fn is_watch_limit_error(err: &notify::Error) -> bool {
+    const ENOSPC: i32 = 28;
+    const EMFILE: i32 = 24;
+    match &err.kind {
+        notify::ErrorKind::MaxFilesWatch => true,
+        notify::ErrorKind::Io(io) => matches!(io.raw_os_error(), Some(ENOSPC | EMFILE)),
+        _ => false,
+    }
+}
+
 /// Runs on a dedicated background thread (never the UI thread -- this
 /// crate has no UI thread of its own to block, but the whole point of
 /// debouncing off-thread is that whoever eventually drives this from
@@ -150,6 +166,9 @@ fn debounce_loop(raw_rx: Receiver<notify::Result<Event>>, update_tx: Sender<Watc
 
         let update = if rescan {
             WatchUpdate::RescanNeeded
+        } else if changed.is_empty() {
+            // Only reads (see `is_read_only_access`): nothing changed.
+            continue;
         } else {
             WatchUpdate::Changed(changed.into_iter().collect())
         };
@@ -157,6 +176,17 @@ fn debounce_loop(raw_rx: Receiver<notify::Result<Event>>, update_tx: Sender<Watc
             return; // caller dropped its receiver
         }
     }
+}
+
+/// `notify`'s inotify backend also reports opening a file or the watched
+/// directory and closing it unwritten (`IN_OPEN`, `IN_CLOSE_NOWRITE`).
+/// Those change nothing, and passing them on would make a watcher of a
+/// directory react to its own reads: a panel rereading its directory on a
+/// change opens it, which would be reported as the next change, forever.
+/// Closing a file that was open for writing (`IN_CLOSE_WRITE`) is a
+/// change and is kept.
+fn is_read_only_access(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Access(access) if *access != AccessKind::Close(AccessMode::Write))
 }
 
 /// Folds one raw `notify` result into an in-progress batch.
@@ -169,6 +199,8 @@ fn ingest(result: notify::Result<Event>, changed: &mut HashSet<PathBuf>, rescan:
             // failed operation.
             if event.flag() == Some(Flag::Rescan) {
                 *rescan = true;
+            } else if is_read_only_access(&event.kind) {
+                return;
             }
             changed.extend(event.paths);
         }
@@ -310,6 +342,51 @@ mod tests {
             "coalescing 10k rapid changes took {drain_elapsed:?} \
              (writes alone took {write_elapsed:?}) -- looks stalled"
         );
+    }
+
+    /// Reading the directory or a file in it is not a change: a caller
+    /// that rereads the directory on every update must not be woken by its
+    /// own reread. A write is still reported.
+    #[test]
+    fn reads_are_not_reported_as_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        let watcher = DirWatcher::watch(dir.path(), RecursiveMode::NonRecursive).unwrap();
+
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1);
+        assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"a");
+        // Long enough for a batch to close (debounce, then the hold).
+        assert_eq!(
+            watcher.recv_timeout(MAX_BATCH_HOLD + Duration::from_millis(250)),
+            None,
+            "reads were reported as a change"
+        );
+
+        fs::write(dir.path().join("a.txt"), b"changed").unwrap();
+        assert!(matches!(
+            watcher.recv_timeout(Duration::from_secs(60)),
+            Some(WatchUpdate::Changed(_) | WatchUpdate::RescanNeeded)
+        ));
+    }
+
+    /// Running out of inotify watches or instances is told apart from a
+    /// directory that cannot be watched at all.
+    #[test]
+    fn watch_limit_errors_are_recognised() {
+        let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        assert!(is_watch_limit_error(&limit));
+        let enospc = notify::Error::io(std::io::Error::from_raw_os_error(28));
+        assert!(is_watch_limit_error(&enospc));
+        let emfile = notify::Error::io(std::io::Error::from_raw_os_error(24));
+        assert!(is_watch_limit_error(&emfile));
+        let missing = DirWatcher::watch(
+            Path::new("/nonexistent-duet-watch-test"),
+            RecursiveMode::NonRecursive,
+        )
+        .err()
+        .expect("watching a missing directory fails");
+        assert!(!is_watch_limit_error(&missing));
     }
 
     #[test]
