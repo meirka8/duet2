@@ -23,7 +23,7 @@ Preconditions are boolean predicates over UI-state context terms, evaluated by t
 
 ## Summary
 
-Total entries: **308**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.push_to_other`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
+Total entries: **309**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.push_to_other`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
 
 ---
 
@@ -137,6 +137,7 @@ Total entries: **308**, across 23 categories. Every id named in `design.md` §9.
 | sort.by_extension | Sort the panel by extension | Panel & view | `panel` | FR-NAV-06 |
 | sort.by_size | Sort the panel by size | Panel & view | `panel` | FR-NAV-06 |
 | sort.by_date | Sort the panel by modification date | Panel & view | `panel` | FR-NAV-06 |
+| sort.unsorted | Show the panel in listing order (unsorted) | Panel & view | `panel` | FR-NAV-06; TC Ctrl+F7 |
 | sort.by_column | Sort by the clicked column header | Panel & view | `panel` | FR-NAV-06 |
 | sort.toggle_direction | Toggle ascending/descending sort | Panel & view | `panel` | FR-NAV-06 |
 | sort.toggle_dirs_first | Toggle directories-first policy | Panel & view | `panel` | FR-NAV-06 |
