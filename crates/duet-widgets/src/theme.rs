@@ -704,6 +704,31 @@ mod tests {
         }
     }
 
+    /// The operation manager's progress bars (FR-OPS-03) are a track and a
+    /// fill inside a 1 px frame in `statusbar_fg`. The frame must stand
+    /// out (WCAG 1.4.11, 3:1) on a plain row (`dialog_bg`) and on the
+    /// selected row (`selection_bg`), where track and fill alone do not
+    /// in the light theme; inside the frame, the fill must stand out
+    /// against the track.
+    #[test]
+    fn progress_bar_stands_out_on_a_row_and_a_selected_row() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let color = TokenPalette::built_in(mode).color;
+            for (what, bg) in [
+                ("dialog_bg", color.dialog_bg),
+                ("selection_bg", color.selection_bg),
+            ] {
+                let ratio = contrast(color.statusbar_fg, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{mode:?}: bar frame on {what} is {ratio:.2}:1"
+                );
+            }
+            let ratio = contrast(color.progress_bar, color.progress_track);
+            assert!(ratio >= 3.0, "{mode:?}: fill on track is {ratio:.2}:1");
+        }
+    }
+
     #[test]
     fn apply_overrides_replaces_only_named_tokens() {
         let mut palette = TokenPalette::built_in(ThemeMode::Dark);

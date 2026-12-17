@@ -17,6 +17,8 @@
 //! non-atomic counters, populated by sampling the real atomics — see
 //! [`crate::event::ProgressSnapshot`], which is exactly that sample.
 
+use std::sync::Arc;
+
 use duet_types::{ErrorKind, Timestamp, VPath};
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +78,10 @@ pub enum JobKind {
 pub struct Job {
     pub id: JobId,
     pub kind: JobKind,
-    pub plan: Plan,
+    /// Shared, not owned: [`crate::QueueManager::snapshot`] hands out a
+    /// `Job` per render of the operation manager, and a plan can hold a
+    /// step per file of the job. Cloning a `Job` copies a pointer.
+    pub plan: Arc<Plan>,
     pub state: JobState,
     /// Manual queue ordering weight (T-5.1.13: "job ordering, priorities,
     /// reordering"). Lower runs first; ties broken by queue-insertion
