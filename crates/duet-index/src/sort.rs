@@ -226,6 +226,18 @@ pub struct SortKeys {
     columns: Vec<ColumnKey>,
 }
 
+impl SortKeys {
+    /// Replaces entry `ix`'s size key with `size` -- a directory's
+    /// computed recursive size (FR-SEL-02), which sorting by Size uses in
+    /// place of its inode size. A no-op for keys of any other column.
+    pub(crate) fn override_size(&mut self, ix: u32, size: u64) {
+        // Only the size changes: the name tie-break prefix stays.
+        if let Some(ColumnKey::Size(key, _)) = self.columns.get_mut(ix as usize) {
+            *key = size;
+        }
+    }
+}
+
 /// The first 8 bytes of `name`, big-endian, zero-padded: the tie-break
 /// prefix the plain-value keys carry (see [`ColumnKey::tie_prefix`]).
 /// Names never contain NUL, so the padding orders a shorter name first,
