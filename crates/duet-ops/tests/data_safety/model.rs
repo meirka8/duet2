@@ -144,6 +144,12 @@ pub struct Tree {
     /// hardlinked file changes what every other name shows. Not part of
     /// node comparison.
     pub inodes: BTreeMap<PathBuf, (u64, u64)>,
+    /// `st_blocks` (512-byte units allocated) per regular file, as
+    /// captured from disk -- what tells a sparse file from one with its
+    /// holes filled in, which content and length cannot. Read only by
+    /// [`check_carried_over`]; not maintained by [`Tree::apply`] and not
+    /// part of node comparison.
+    pub blocks: BTreeMap<PathBuf, u64>,
     next_synthetic_inode: u64,
 }
 
@@ -211,6 +217,7 @@ impl Tree {
             );
             self.inodes
                 .insert(path.to_path_buf(), (meta.dev(), meta.ino()));
+            self.blocks.insert(path.to_path_buf(), meta.blocks());
         }
     }
 
@@ -889,7 +896,9 @@ pub fn compare(expected: &Tree, actual: &Tree) -> Result<(), String> {
 /// before the job must be at the same relative path under `dest` after
 /// it: a directory as a directory with the same mode, a file with the
 /// same bytes, mode and mtime, a symlink as a symlink with the same text.
-/// For a move, the source must be gone. The only exceptions are the
+/// A sparse file (fewer bytes allocated than its length) must arrive with
+/// no more blocks allocated than the source had: its holes kept, not
+/// written out as zeros (FR-OPS-05). For a move, the source must be gone. The only exceptions are the
 /// entries the fixture declares `left_behind` -- special files, which
 /// must still be at the source exactly as they were and must not exist at
 /// the destination -- and, in a move, the directories above them.
@@ -937,6 +946,18 @@ pub fn check_carried_over(
                 "{}: the source held {node:?}, the destination holds {got:?}",
                 arrived.display()
             )),
+        }
+        if let (Node::File { len, .. }, Some(&source_blocks)) = (node, before.blocks.get(path))
+            && source_blocks * 512 < *len
+        {
+            match after.blocks.get(&arrived) {
+                Some(&dest_blocks) if dest_blocks <= source_blocks => {}
+                dest_blocks => problems.push(format!(
+                    "{}: the source is sparse ({len} bytes long, {source_blocks} blocks \
+                     allocated) and the copy is not: {dest_blocks:?} blocks allocated",
+                    arrived.display()
+                )),
+            }
         }
         if moved {
             let still_there = after.get(path).is_some();

@@ -473,6 +473,51 @@ pub fn copy_tree(world: &World, verify: bool) -> Scenario {
     scenario
 }
 
+/// F5 on a directory holding a sparse file (FR-OPS-05): `sparse.img` is
+/// 16 MiB long with 8 KiB of data -- a leading 4 KiB run, one at 8 MiB,
+/// and a trailing hole -- beside an ordinary dense file. The copy must keep
+/// the holes; `model::check_carried_over` compares allocated blocks for
+/// every sparse source.
+pub fn sparse_copy(world: &World) -> Scenario {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let src = world.root.join("src");
+    write_file(&src.join("dense.bin"), &pattern(50, 40_000));
+    let image = src.join("sparse.img");
+    let len: u64 = 16 * 1024 * 1024;
+    {
+        let file = std::fs::File::create(&image).unwrap();
+        file.set_len(len).unwrap();
+        file.write_all_at(&pattern(51, 4096), 0).unwrap();
+        file.write_all_at(&pattern(52, 4096), 8 * 1024 * 1024)
+            .unwrap();
+    }
+    // A filesystem that cannot hold a hole would make this fixture test
+    // nothing; the suite fails rather than skips.
+    let allocated = std::fs::metadata(&image).unwrap().blocks() * 512;
+    assert!(
+        allocated < len / 2,
+        "the world's filesystem allocated {allocated} bytes for a {len}-byte file with 8 KiB \
+         of data: it cannot hold the sparse fixture"
+    );
+    set_mtime(&image, T0);
+    set_mtime(&src.join("dense.bin"), T0 + 60);
+    let dst = world.root.join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &[vp(&src)],
+        &vp(&dst),
+        options(false),
+        &CancelToken::new(),
+    ))
+    .expect("plan_copy");
+    let mut scenario = Scenario::planned(JobKind::Copy, plan);
+    scenario
+        .carried
+        .push(Carried::copied(&src, &dst.join("src")));
+    scenario
+}
+
 /// The tree fixtures exist so the sweeps reach the steps a real plan is
 /// made of. If the planner stopped planning the links, the sweeps would
 /// go on passing over a smaller plan -- so say so here instead.
