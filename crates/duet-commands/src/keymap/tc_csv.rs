@@ -55,7 +55,7 @@
 //! the "may actually collide... needs reconciling by hand" the source data
 //! calls out. Expanding the ranges lets this crate's existing
 //! [`KeymapDiagnostic::Shadowed`] detection catch that collision for real,
-//! at the 152-row scale T-3.3.2 asks for, instead of taking the
+//! at the 153-row scale T-3.3.2 asks for, instead of taking the
 //! CSV author's word for it.
 
 use std::sync::OnceLock;
@@ -242,7 +242,7 @@ fn tc_key_to_chord_syntax(raw: &str) -> String {
 }
 
 /// A lazily-built, process-wide [`TcKeymapLoad`] of the shipped
-/// `docs/keymap-tc.csv`. Parsing 152 rows is cheap, but there is no reason
+/// `docs/keymap-tc.csv`. Parsing 153 rows is cheap, but there is no reason
 /// to redo it on every call from `duet-ui`/tests when the source text is
 /// `'static`.
 static LOADED: OnceLock<TcKeymapLoad> = OnceLock::new();
@@ -258,17 +258,17 @@ mod tests {
     use crate::keymap::resolve_with_locations;
     use crate::registry::CommandRegistry;
 
-    /// `docs/keymap-tc.csv` has 152 data rows (T-1.5.1's 151 plus the
-    /// owner-chosen `Alt+Num +` for `sel.same_name`, G3 audit item 4a): 6
-    /// that can't become a literal key (5 `"(none)"` + 1 `"[a-z0-9]"`
-    /// wildcard) plus 144 that can
+    /// `docs/keymap-tc.csv` has 153 data rows (T-1.5.1's 151 plus the
+    /// owner-supplied TC 11 `Alt+Num +`/`Alt+Num -` same-extension rows,
+    /// G3 audit item 4a): 6 that can't become a literal key (5 `"(none)"`
+    /// + 1 `"[a-z0-9]"` wildcard) plus 145 that can
     /// directly, plus 2 range rows that expand into 9 + 6 = 15 bindings each
-    /// keyed individually -- 144 + 15 = 159 real `Binding`s total.
+    /// keyed individually -- 145 + 15 = 160 real `Binding`s total.
     #[test]
-    fn loads_152_rows_into_159_bindings_and_6_skips() {
+    fn loads_153_rows_into_160_bindings_and_6_skips() {
         let loaded = load();
         assert_eq!(loaded.skipped.len(), 6, "{:#?}", loaded.skipped);
-        assert_eq!(loaded.layer.bindings.len(), 159);
+        assert_eq!(loaded.layer.bindings.len(), 160);
     }
 
     #[test]
@@ -292,7 +292,7 @@ mod tests {
         }
     }
 
-    /// The AC: "the TC keymap loads" -- feeding all 159 real bindings
+    /// The AC: "the TC keymap loads" -- feeding all 160 real bindings
     /// through the shared resolver must not panic, and must produce the
     /// exact conflict diagnostics the raw data predicts (see this module's
     /// doc comment): the genuine `panel`/`enter` collision between
@@ -304,9 +304,9 @@ mod tests {
         let loaded = load();
         let resolved = resolve_with_locations([loaded.layer]);
 
-        // 159 bindings in, 10 shadowed away (1 genuine `enter` collision +
-        // 9 range-vs-explicit `ctrl-N` collisions), 149 survive.
-        assert_eq!(resolved.bindings.len(), 149);
+        // 160 bindings in, 10 shadowed away (1 genuine `enter` collision +
+        // 9 range-vs-explicit `ctrl-N` collisions), 150 survive.
+        assert_eq!(resolved.bindings.len(), 150);
         assert_eq!(resolved.diagnostics.len(), 10);
 
         let shadowed_pairs: Vec<(String, String)> = resolved
@@ -341,7 +341,7 @@ mod tests {
 
     /// Every diagnostic produced from this loader carries file/line -- the
     /// T-3.3.2 AC ("binding conflicts produce diagnostics with file/line"),
-    /// exercised against the real 152-row file rather than a toy fixture.
+    /// exercised against the real 153-row file rather than a toy fixture.
     #[test]
     fn shadow_diagnostics_carry_file_and_line() {
         let loaded = load();
@@ -392,16 +392,15 @@ mod tests {
         // changed (update the count deliberately, don't just bump it).
         assert_eq!(
             unique_unresolved.len(),
-            73,
+            72,
             "unique commands referenced by the TC keymap but not in the catalogue \
              changed from the last verified count -- update deliberately, not blindly: {unique_unresolved:?}"
         );
     }
 
-    /// FR-SEL-03's three mask-selection commands are bound in the panel
-    /// context and each names a registered catalogue command: Num + / Num −
-    /// (TC's own) and Alt+Num + for select-same-name (the owner's choice,
-    /// `uncertain` in the CSV until checked against TC 11).
+    /// FR-SEL-03's keypad keys, TC 11 parity (G3 audit item 4a), each
+    /// name a registered catalogue command. Select-same-name has no TC
+    /// key, so it is not in this file (design.md Appendix A.4).
     #[test]
     fn the_fr_sel_03_mask_bindings_resolve_to_catalogue_commands() {
         let mut registry = CommandRegistry::new();
@@ -409,8 +408,10 @@ mod tests {
         let resolved = resolve_with_locations([load().layer]);
         for (key, command) in [
             ("kpplus", "sel.by_mask"),
+            ("shift-kpplus", "sel.by_mask"),
             ("kpminus", "unsel.by_mask"),
-            ("alt-kpplus", "sel.same_name"),
+            ("alt-kpplus", "sel.same_extension"),
+            ("alt-kpminus", "unsel.same_extension"),
         ] {
             let chord = KeyChord::parse(key).unwrap();
             let binding = resolved
