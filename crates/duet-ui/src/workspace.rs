@@ -8088,6 +8088,57 @@ mod tests {
         });
     }
 
+    // -- FR-NAV-08: back/forward history -----------------------------------
+
+    /// Enter, Alt+Left and Alt+Right as real keystrokes across three
+    /// directories (`root` -> `root/a` -> `root/a/b`): back twice, then
+    /// forward twice, and a further Alt+Right at the newest entry does
+    /// nothing. Replaces the manual UAT check the G3 audit found.
+    #[gpui::test]
+    fn history_back_forward_across_three_dirs(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let a = root.path().join("a");
+            let b = a.join("b");
+            std::fs::create_dir_all(&b).unwrap();
+            focus_left_panel_at(&workspace, vcx, root.path());
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+
+            let settle_in = |vcx: &mut VisualTestContext, dir: &Path| {
+                wait_until(vcx, |vcx| {
+                    table.read_with(vcx, |table, cx| {
+                        table.current_dir() == dir && !table.state().read(cx).delegate().loading(cx)
+                    })
+                });
+            };
+
+            // Row 0 is "..", row 1 the only subdirectory.
+            vcx.simulate_keystrokes("down enter");
+            settle_in(vcx, &a);
+            vcx.simulate_keystrokes("down enter");
+            settle_in(vcx, &b);
+
+            vcx.simulate_keystrokes("alt-left");
+            settle_in(vcx, &a);
+            vcx.simulate_keystrokes("alt-left");
+            settle_in(vcx, root.path());
+
+            vcx.simulate_keystrokes("alt-right");
+            settle_in(vcx, &a);
+            vcx.simulate_keystrokes("alt-right");
+            settle_in(vcx, &b);
+
+            vcx.simulate_keystrokes("alt-right");
+            vcx.run_until_parked();
+            assert_eq!(
+                table.read_with(vcx, |table, _| table.current_dir().to_path_buf()),
+                b,
+                "forward at the newest entry stays put"
+            );
+        });
+    }
+
     #[test]
     fn column_layout_round_trips_through_settings_toml_from_a_fresh_install() {
         use crate::columns::{ColumnKind, FULL_VIEW};
