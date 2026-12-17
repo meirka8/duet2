@@ -870,3 +870,23 @@ come first for that reason; the first of them is closed.
   names, see T-4.2.3 in `task.md`); if the listing is re-read, re-sorted or re-filtered in
   that window nothing is applied and a notice asks to press the key
   again.
+
+## UI-thread I/O left after the startup-config change
+
+**Found during:** the startup-config review fix (branch
+`refactor/settings-load-once`, 2026-12-18), which moved every config
+read out of `Workspace::new` into `StartupConfig::load`, run before the
+window opens, and armed a debug guard on config I/O (`duet_config::guard`).
+
+- **Starting the theme-file watch still touches the filesystem on the UI
+  thread.** `theme_controller::spawn_file_watch` creates `themes/` with
+  `std::fs::create_dir_all` and registers an inotify watch, at startup and
+  on every desktop light/dark switch. Both are single metadata syscalls
+  on the config directory, not reads, and neither goes through
+  `duet-config`'s guarded I/O, so the guard does not see them. Moving the
+  watch start to the core runtime (as `SortPrefs::install_from` does)
+  would close it.
+- **A slow config directory now delays the window instead of freezing
+  it.** The startup reads take as long as before; they simply run before
+  the window opens (a home directory on a stalled network mount shows no
+  window until they finish or fail).
