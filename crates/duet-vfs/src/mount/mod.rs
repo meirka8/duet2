@@ -15,15 +15,24 @@
 //! display and parsing live in `duet-types` and round-trip without a live
 //! table.
 
+mod blocking;
+mod canon;
 mod leased;
 mod provider;
 mod router;
 mod spill;
 mod table;
 
-pub use provider::{MountProvider, MountSource, ParsedIndex};
+pub use blocking::BlockingSource;
+pub use canon::{canonical_mount, canonical_path};
+pub use provider::{
+    CancelToken, MountOptions, MountProvider, MountSource, ParsedIndex, Secret, SecretSource,
+    TypedProvider,
+};
 pub use router::Vfs;
-pub use spill::{default_spill_root, sweep_stale as sweep_stale_spills};
+pub use spill::{
+    default_spill_root, host_tag as spill_host_tag, sweep_stale as sweep_stale_spills,
+};
 pub use table::{
     DEFAULT_INDEX_CACHE, DEFAULT_MAX_NESTING, LiveMount, MountLease, MountTable, MountTableConfig,
 };

@@ -34,7 +34,7 @@ use crate::{
 /// # Error semantics, generally
 ///
 /// Every fallible method returns `duet_types::Result<T>` = `Result<T,
-/// VfsError>`, where `VfsError::kind()` is one of the six
+/// VfsError>`, where `VfsError::kind()` is one of the
 /// [`duet_types::ErrorKind`] buckets. Each method's doc comment below lists
 /// which buckets it can legitimately return and why; a `VfsError` should
 /// always carry `.with_path(...)` set to the operand path so callers (in

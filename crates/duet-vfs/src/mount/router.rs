@@ -1,12 +1,11 @@
 //! `Vfs` — the router: one `FileSystem` over every mount.
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, VPath, VfsError};
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 
+use super::canon::canonical_path;
 use super::leased::{LeasedReader, LeasedSyncHandle, LeasedWriter, drive};
 use super::table::{MountLease, MountTable};
 use crate::{
@@ -19,6 +18,11 @@ const CALL: &str = "call";
 
 /// A [`FileSystem`] that serves every path by handing it to the backend of
 /// the path's mount (design.md §9.1, T-6.1.1).
+///
+/// Every path is canonicalised first: container paths in its mount chain
+/// lose their `.`/`..`, and inside a nested mount `..` cannot climb above
+/// the archive's root (`NotFound`), so no backend ever sees an escaping
+/// path and one container is one mount.
 ///
 /// Nested mounts are opened on first use through the [`MountTable`], and
 /// each call holds a lease on its mount for as long as it runs; a reader,
@@ -51,15 +55,27 @@ impl Vfs {
         &self.table
     }
 
-    async fn lease(&self, p: &VPath) -> Result<MountLease> {
-        self.table
+    /// The canonical form of `p` and a lease on its mount.
+    async fn lease(&self, p: &VPath) -> Result<(VPath, MountLease)> {
+        let p = canonical_path(p)?;
+        let lease = self
+            .table
             .mount(p.mount(), CALL)
             .await
-            .map_err(|e| attach_path(e, p))
+            .map_err(|e| attach_path(e, &p))?;
+        Ok((p, lease))
     }
 
-    fn local_root(&self) -> Option<Arc<dyn FileSystem>> {
-        self.table.lookup(&duet_types::MountId::local())
+    /// A lease on an already-open mount (or root), for synchronous
+    /// questions; never opens anything.
+    fn open_lease(&self, p: &VPath) -> Option<(VPath, MountLease)> {
+        let p = canonical_path(p).ok()?;
+        let lease = self.table.try_lease(p.mount(), CALL)?;
+        Some((p, lease))
+    }
+
+    fn local_root(&self) -> Option<MountLease> {
+        self.table.try_lease(&duet_types::MountId::local(), CALL)
     }
 }
 
@@ -75,7 +91,7 @@ fn attach_path(e: Box<VfsError>, p: &VPath) -> Box<VfsError> {
 fn cross_mount(what: &str, from: &VPath) -> Box<VfsError> {
     Box::new(
         VfsError::new(
-            ErrorKind::Fatal,
+            ErrorKind::CrossMount,
             format!("cannot {what} across mounts; copy and remove instead"),
         )
         .with_path(from.clone()),
@@ -96,24 +112,24 @@ impl FileSystem for Vfs {
         // Synchronous: answered for mounts that are open (and roots). A
         // nested mount nobody holds is closed and claims nothing; the
         // caller opens it (any call does) before relying on its caps.
-        self.table
-            .lookup(p.mount())
-            .map(|fs| fs.caps_for(p))
+        self.open_lease(p)
+            .map(|(p, lease)| lease.fs().caps_for(&p))
             .unwrap_or_else(Caps::empty)
     }
 
     fn read_locality(&self, p: &VPath) -> Option<u64> {
-        self.table.lookup(p.mount())?.read_locality(p)
+        let (p, lease) = self.open_lease(p)?;
+        lease.fs().read_locality(&p)
     }
 
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
-        let table = self.table.clone();
+        let me = self.clone();
         let p = p.clone();
         drive(move |tx| async move {
-            let lease = match table.mount(p.mount(), CALL).await {
-                Ok(l) => l,
+            let (p, lease) = match me.lease(&p).await {
+                Ok(v) => v,
                 Err(e) => {
-                    let _ = tx.send(Err(attach_path(e, &p))).await;
+                    let _ = tx.send(Err(e)).await;
                     return;
                 }
             };
@@ -130,17 +146,20 @@ impl FileSystem for Vfs {
     }
 
     async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         lease.fs().stat(p, follow).await
     }
 
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         lease.fs().volume_stats(p).await
     }
 
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         let inner = lease.fs().open_read(p).await?;
         Ok(Box::new(LeasedReader {
             inner,
@@ -149,7 +168,8 @@ impl FileSystem for Vfs {
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         let inner = lease.fs().open_write(p, o).await?;
         Ok(Box::new(LeasedWriter {
             inner,
@@ -158,58 +178,74 @@ impl FileSystem for Vfs {
     }
 
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> Result<()> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         lease.fs().create_dir(p, mode).await
     }
 
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         lease.fs().remove(p, kind).await
     }
 
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
+        let (from, lease) = self.lease(from).await?;
+        let to = canonical_path(to)?;
         if from.mount() != to.mount() {
-            return Err(cross_mount("rename", from));
+            return Err(cross_mount("rename", &from));
         }
-        let lease = self.lease(from).await?;
-        lease.fs().rename(from, to, flags).await
+        lease.fs().rename(&from, &to, flags).await
     }
 
     async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
+        let (source, lease) = self.lease(source).await?;
+        let dest = canonical_path(dest)?;
         if source.mount() != dest.mount() {
-            return Err(cross_mount("hard-link", source));
+            return Err(cross_mount("hard-link", &source));
         }
-        let lease = self.lease(source).await?;
-        lease.fs().link(source, dest).await
+        lease.fs().link(&source, &dest).await
     }
 
     async fn symlink(&self, target: &str, link_path: &VPath) -> Result<()> {
-        let lease = self.lease(link_path).await?;
-        lease.fs().symlink(target, link_path).await
+        let (link_path, lease) = self.lease(link_path).await?;
+        lease.fs().symlink(target, &link_path).await
     }
 
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         lease.fs().set_meta(p, m).await
     }
 
     /// Validates the subscription synchronously (so an unsupported or
     /// missing path is an immediate `Err`, as the trait asks), then serves
     /// the events from a second subscription owned by the returned stream.
-    /// Only for an open mount or a root: a nested mount nobody holds is
-    /// reported `NotFound`.
+    /// The stream starts with [`ChangeEvent::Overflow`], since events
+    /// between the two subscriptions are lost and the consumer must
+    /// rescan; if the second subscription fails, it yields `Overflow` and
+    /// ends rather than ending silently. Only for an open mount or a root:
+    /// a nested mount nobody holds is `NotFound`.
     fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
-        let lease = self.table.try_lease(p.mount(), CALL).ok_or_else(|| {
+        let (p, lease) = self.open_lease(p).ok_or_else(|| {
             Box::new(
                 VfsError::new(ErrorKind::NotFound, "this location is not open")
                     .with_path(p.clone()),
             )
         })?;
-        drop(lease.fs().watch(p)?);
-        let p = p.clone();
+        drop(lease.fs().watch(&p)?);
         Ok(drive(move |tx| async move {
+            if tx.send(ChangeEvent::Overflow).await.is_err() {
+                return;
+            }
             let fs = lease.fs().clone();
-            let Ok(mut inner) = fs.watch(&p) else { return };
+            let mut inner = match fs.watch(&p) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = tx.send(ChangeEvent::Overflow).await;
+                    return;
+                }
+            };
             while let Some(ev) = inner.next().await {
                 if tx.send(ev).await.is_err() {
                     break;
@@ -226,25 +262,30 @@ impl FileSystem for Vfs {
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> Result<CopyOutcome> {
+        let from = canonical_path(from)?;
+        let to = canonical_path(to)?;
         if from.mount() != to.mount() {
             return Ok(CopyOutcome::Unsupported);
         }
-        let lease = self.lease(from).await?;
-        lease.fs().server_side_copy(from, to, on_progress).await
+        let (from, lease) = self.lease(&from).await?;
+        lease.fs().server_side_copy(&from, &to, on_progress).await
     }
 
     async fn sync(&self, p: &VPath) -> Result<()> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         lease.fs().sync(p).await
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         lease.fs().sync_fs(p).await
     }
 
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
-        let lease = self.lease(p).await?;
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
         let inner = lease.fs().sync_handle(p).await?;
         Ok(inner.map(|inner| {
             Box::new(LeasedSyncHandle {
@@ -256,10 +297,10 @@ impl FileSystem for Vfs {
 
     fn sync_handles_supported(&self) -> bool {
         self.local_root()
-            .is_some_and(|fs| fs.sync_handles_supported())
+            .is_some_and(|l| l.fs().sync_handles_supported())
     }
 
     fn pending_writeback_bytes(&self) -> Option<u64> {
-        self.local_root()?.pending_writeback_bytes()
+        self.local_root()?.fs().pending_writeback_bytes()
     }
 }

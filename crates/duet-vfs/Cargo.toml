@@ -15,9 +15,10 @@ workspace = true
 duet-types = { path = "../duet-types" }
 bitflags.workspace = true
 async-trait.workspace = true
-# `sync`: the one-slot channel the router's streams forward through
-# (`mount/leased.rs`); no runtime is started by this crate.
-tokio = { workspace = true, features = ["sync"] }
+# `sync`: the one-slot channel the router's streams forward through and
+# the per-mount open gate; `rt`: `Handle`/`spawn_blocking` for the mount
+# table's blocking work (`mount/`). No runtime is started by this crate.
+tokio = { workspace = true, features = ["sync", "rt"] }
 futures-core.workspace = true
 futures-util.workspace = true
 # `local` module only (T-3.1.x) -- see workspace Cargo.toml for the
@@ -36,7 +37,7 @@ failpoints = []
 test-backends = []
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "io-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util"] }
 tempfile = "3.12"
 proptest.workspace = true
 # Integration tests (`tests/`) need `MemFs`, which is behind a feature.

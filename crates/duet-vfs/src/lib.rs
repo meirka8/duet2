@@ -38,7 +38,7 @@ pub use fs::FileSystem;
 pub use io::{AsyncReadSeek, AsyncWriteCommit, CommitOutcome};
 pub use list_opts::{ListFields, ListOpts};
 pub use local::LocalFs;
-pub use mount::{MountLease, MountProvider, MountTable, MountTableConfig, Vfs};
+pub use mount::{MountLease, MountProvider, MountTable, MountTableConfig, TypedProvider, Vfs};
 pub use null::NullFs;
 pub use ops::{RemoveKind, RenameFlags};
 pub use sync_outcome::{SyncFsOutcome, SyncHandle};
