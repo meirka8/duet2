@@ -452,6 +452,16 @@ impl Default for Plugins {
 /// one inline table (`{ key = "size", width = 110.0 }`; `width` omitted
 /// when `None`), which is what [`ColumnLayout`] deserializes back from.
 pub fn set_column_layout(file: &mut SettingsFile, view: &str, layout: &ColumnLayout) {
+    file.set(
+        &["panels", "layouts", view, "columns"],
+        column_layout_value(layout),
+    );
+}
+
+/// `layout` as the TOML value of `[panels.layouts.<view>].columns` -- what
+/// [`set_column_layout`] writes, and what a
+/// [`crate::writer::SettingsPatch`] for it carries.
+pub fn column_layout_value(layout: &ColumnLayout) -> toml_edit::Value {
     let mut array = toml_edit::Array::new();
     for spec in &layout.columns {
         let mut table = toml_edit::InlineTable::new();
@@ -461,10 +471,7 @@ pub fn set_column_layout(file: &mut SettingsFile, view: &str, layout: &ColumnLay
         }
         array.push(toml_edit::Value::InlineTable(table));
     }
-    file.set(
-        &["panels", "layouts", view, "columns"],
-        toml_edit::Value::Array(array),
-    );
+    toml_edit::Value::Array(array)
 }
 
 #[cfg(test)]

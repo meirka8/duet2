@@ -69,6 +69,7 @@ pub mod settings;
 /// `themes/*.toml` loading (color/spacing token files).
 pub mod theme;
 mod watch;
+pub mod writer;
 
 pub use document::ConfigFile;
 pub use error::{ConfigError, Result};
@@ -83,3 +84,4 @@ pub use session::{Session, SessionPanel, SessionSortColumn, SessionTab};
 pub use settings::{ColumnLayout, ColumnSpec, Settings, SettingsFile};
 pub use theme::{ThemeDocument, ThemeTokensDocument};
 pub use watch::{ConfigWatcher, watch};
+pub use writer::{SettingsPatch, SettingsWriter};

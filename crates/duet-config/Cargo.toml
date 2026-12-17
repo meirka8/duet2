@@ -41,6 +41,9 @@ rustix = { version = "1", features = ["fs"] }
 # preservation requirement (`toml_edit`'s whole reason for existing here),
 # so plain `serde_json` is the right tool for it specifically.
 serde_json = "1"
+# `SettingsWriter` logs a save it had to put off (the file did not parse,
+# say) before the notice reaches the user.
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

@@ -141,6 +141,31 @@ impl<T: DeserializeOwned> ConfigFile<T> {
         table[*leaf] = toml_edit::value(value);
     }
 
+    /// As [`Self::set`], but returns [`ConfigError::NotATable`] instead of
+    /// panicking when a parent key exists and is not a table, so a
+    /// long-lived writer (see [`crate::writer::SettingsWriter`]) survives a
+    /// hand-edited file. On error the in-memory document may hold empty
+    /// intermediate tables; discard it rather than saving.
+    pub fn try_set(&mut self, key_path: &[&str], value: impl Into<Value>) -> Result<()> {
+        let (leaf, ancestors) = key_path.split_last().expect("key_path must be non-empty");
+        let mut table: &mut Table = self.doc.as_table_mut();
+        for segment in ancestors {
+            let entry = table.entry(segment).or_insert(Item::Table(Table::new()));
+            table = match entry.as_table_mut() {
+                Some(next) => next,
+                None => {
+                    return Err(ConfigError::NotATable {
+                        path: self.path.clone(),
+                        key: key_path.join("."),
+                        segment: (*segment).to_string(),
+                    });
+                }
+            };
+        }
+        table[*leaf] = toml_edit::value(value);
+        Ok(())
+    }
+
     /// Serializes the current document and atomically overwrites `path`
     /// with it (see [`crate::io::atomic_write`]).
     pub fn save(&self) -> Result<()> {

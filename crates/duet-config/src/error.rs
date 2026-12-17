@@ -121,6 +121,19 @@ pub enum ConfigError {
         source: serde_json::Error,
     },
 
+    /// A key could not be written because one of its parent keys exists
+    /// in the file but is not a table (e.g. a hand-edited `panels = 5`
+    /// when writing `panels.orientation`). The file is left untouched.
+    #[error("cannot write {key} in {path}: {segment} is not a table")]
+    NotATable {
+        /// The file being written.
+        path: PathBuf,
+        /// The dotted key being written.
+        key: String,
+        /// The parent key that is not a table.
+        segment: String,
+    },
+
     /// A miscellaneous OS-level failure with no more specific variant above
     /// (e.g. the watcher's background thread failed to spawn).
     #[error("I/O error: {0}")]
