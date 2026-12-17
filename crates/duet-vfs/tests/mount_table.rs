@@ -11,16 +11,16 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use duet_types::{
     Authority, Caps, ErrorKind, MountId, Result, Scheme, UnixPathBuf, VPath, VfsError,
 };
 use duet_vfs::memfs::MemFs;
-use duet_vfs::mount::{MountSource, ParsedIndex};
+use duet_vfs::mount::{MountOptions, MountSource, Secret, SecretSource};
 use duet_vfs::{
-    CopyOutcome, FileSystem, ListOpts, MountProvider, MountTable, MountTableConfig, RenameFlags,
+    CopyOutcome, FileSystem, ListOpts, MountTable, MountTableConfig, RenameFlags, TypedProvider,
     Vfs,
 };
 use futures_util::StreamExt;
@@ -52,14 +52,17 @@ struct ToyProvider {
     scheme: &'static str,
     needs: Caps,
     parses: AtomicUsize,
+    /// Makes `revalidate` reject cached indexes.
+    distrust: AtomicBool,
 }
 
 impl ToyProvider {
     fn new(scheme: &'static str) -> Arc<Self> {
         Arc::new(ToyProvider {
             scheme,
-            needs: Caps::RANDOM_READ,
+            needs: Caps::RANDOM_READ | Caps::CHEAP_SEEK,
             parses: AtomicUsize::new(0),
+            distrust: AtomicBool::new(false),
         })
     }
 
@@ -68,6 +71,7 @@ impl ToyProvider {
             scheme,
             needs: Caps::empty(),
             parses: AtomicUsize::new(0),
+            distrust: AtomicBool::new(false),
         })
     }
 
@@ -76,8 +80,12 @@ impl ToyProvider {
     }
 }
 
+type Members = BTreeMap<String, Vec<u8>>;
+
 #[async_trait]
-impl MountProvider for ToyProvider {
+impl TypedProvider for ToyProvider {
+    type Index = Members;
+
     fn scheme(&self) -> &'static str {
         self.scheme
     }
@@ -86,7 +94,7 @@ impl MountProvider for ToyProvider {
         self.needs
     }
 
-    async fn open_index(&self, src: &MountSource) -> Result<ParsedIndex> {
+    async fn open_index(&self, src: &MountSource) -> Result<Arc<Members>> {
         self.parses.fetch_add(1, Ordering::SeqCst);
         let mut r = src.fs.open_read(&src.path).await?;
         if self.needs.contains(Caps::RANDOM_READ) {
@@ -111,13 +119,29 @@ impl MountProvider for ToyProvider {
                 .ok_or_else(|| VfsError::new(ErrorKind::Fatal, "toyzip: bad line"))?;
             members.insert(p.to_string(), unhex(h));
         }
+        if let Some(pw) = members.get(".password") {
+            // An "encrypted" toy archive: ask for the secret.
+            let source = src
+                .options
+                .secrets
+                .as_ref()
+                .ok_or_else(|| VfsError::new(ErrorKind::NeedsPassword, "toyzip: encrypted"))?;
+            let secret = source
+                .secret(&src.id, 0)
+                .await
+                .ok_or_else(|| VfsError::new(ErrorKind::NeedsPassword, "toyzip: declined"))?;
+            if secret.expose() != pw.as_slice() {
+                return Err(Box::new(VfsError::new(ErrorKind::BadPassword, "toyzip")));
+            }
+        }
         Ok(Arc::new(members))
     }
 
-    fn instantiate(&self, _src: MountSource, index: ParsedIndex) -> Result<Arc<dyn FileSystem>> {
-        let members = index
-            .downcast::<BTreeMap<String, Vec<u8>>>()
-            .map_err(|_| VfsError::new(ErrorKind::Fatal, "toyzip: foreign index"))?;
+    async fn revalidate(&self, _src: &MountSource, _index: &Arc<Members>) -> Result<bool> {
+        Ok(!self.distrust.load(Ordering::SeqCst))
+    }
+
+    fn instantiate(&self, _src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
         let fs = MemFs::new();
         for (p, c) in members.iter() {
             fs.put(&format!("/{p}"), c);
@@ -153,7 +177,7 @@ fn world_with(config: impl FnOnce(&mut MountTableConfig), remote: MemFs) -> Worl
     let table = MountTable::new(cfg);
     table.register_root(sftp_root(), Arc::new(remote.clone()));
     let zip = ToyProvider::new("zip");
-    table.register_provider(zip.clone());
+    table.register_provider(zip.clone()).unwrap();
     World {
         vfs: Vfs::new(table.clone()),
         table,
@@ -554,7 +578,7 @@ async fn without_random_read_and_without_spilling_the_provider_sees_the_failure(
 async fn a_streaming_provider_is_not_spilled() {
     let w = world_with(|_| {}, MemFs::new().with_caps(Caps::empty()));
     let tar = ToyProvider::streaming("tar");
-    w.table.register_provider(tar.clone());
+    w.table.register_provider(tar.clone()).unwrap();
     w.remote.put("/a.tar", &toy(&[("f", b"streamed")]));
     let p = vp("tar:sftp://host/a.tar!/f");
     let lease = w.table.mount(p.mount(), "tab").await.unwrap();
@@ -566,10 +590,11 @@ async fn a_streaming_provider_is_not_spilled() {
 async fn startup_sweep_through_the_table() {
     let w = world();
     let root = w.table.spill_root().unwrap().to_path_buf();
-    std::fs::create_dir_all(root.join("4242-0")).unwrap();
-    std::fs::write(root.join("4242-0").join("spill-0.bin"), b"old").unwrap();
+    let stale = root.join(format!("{}-4242-0", duet_vfs::mount::spill_host_tag()));
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("spill-0.bin"), b"old").unwrap();
     assert_eq!(w.table.sweep_stale_spills().unwrap(), 1);
-    assert!(!root.join("4242-0").exists());
+    assert!(!stale.exists());
 }
 
 // ------------------------------------------------------------ router
@@ -607,7 +632,11 @@ async fn router_refuses_cross_mount_rename_and_declines_cross_mount_copy() {
         .rename(&inside, &outside, RenameFlags::empty())
         .await
         .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Fatal);
+    assert_eq!(
+        err.kind(),
+        ErrorKind::CrossMount,
+        "recognisable, like EXDEV"
+    );
     let outcome = w
         .vfs
         .server_side_copy(&inside, &outside, &|_| false)
@@ -640,6 +669,254 @@ async fn router_writes_through_to_the_backend() {
         w.remote.get("/dir/new.txt").as_deref(),
         Some(&b"written"[..])
     );
+}
+
+// ------------------------------------------------------------ review fixes
+
+/// Conformance rule for every nested mount (moves to `duet_vfs::conformance`
+/// with B4): `..` never climbs out of an archive, and one container file is
+/// one mount however its path is spelled.
+#[tokio::test]
+async fn dotdot_cannot_escape_a_nested_mount_and_spellings_share_one_mount() {
+    let w = world();
+    w.remote.put("/srv/a.zip", &toy(&[("d/f", b"in")]));
+    w.remote.put("/srv/secret", b"outside");
+
+    let escape = vp("zip:sftp://host/srv/a.zip!/../secret");
+    assert_eq!(
+        expect_err(w.vfs.open_read(&escape).await).kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        expect_err(
+            w.vfs
+                .stat(&vp("zip:sftp://host/srv/a.zip!/d/../../x"), false)
+                .await
+        )
+        .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        read(&w.vfs, &vp("zip:sftp://host/srv/a.zip!/d/../d/f")).await,
+        b"in"
+    );
+
+    let a = w
+        .table
+        .mount(vp("zip:sftp://host/srv/a.zip!/").mount(), "tab")
+        .await
+        .unwrap();
+    let b = w
+        .table
+        .mount(vp("zip:sftp://host/srv/x/../a.zip!/").mount(), "tab")
+        .await
+        .unwrap();
+    assert_eq!(a.id(), b.id());
+    assert_eq!(w.table.live().len(), 1);
+    assert_eq!(w.table.live()[0].leases, 2);
+}
+
+#[tokio::test]
+async fn register_provider_validates_the_scheme_and_drops_its_cached_indexes() {
+    let w = world();
+    let err = w
+        .table
+        .register_provider(ToyProvider::new("7z"))
+        .err()
+        .expect("7z is not a URI scheme");
+    assert_eq!(err.kind(), ErrorKind::Fatal);
+    assert!(
+        w.table
+            .register_provider(ToyProvider::new("sevenz"))
+            .is_ok()
+    );
+
+    w.remote.put("/a.zip", &toy(&[("f", b"1")]));
+    read(&w.vfs, &vp("zip:sftp://host/a.zip!/f")).await;
+    assert_eq!(w.table.cached_indexes(), 1);
+    let replacement = ToyProvider::new("zip");
+    let old = w.table.register_provider(replacement.clone()).unwrap();
+    assert!(old.is_some());
+    assert_eq!(w.table.cached_indexes(), 0, "a new provider parses afresh");
+    read(&w.vfs, &vp("zip:sftp://host/a.zip!/f")).await;
+    assert_eq!(replacement.parses(), 1);
+}
+
+#[tokio::test]
+async fn a_cached_index_is_reused_only_for_the_same_file_and_a_fine_mtime() {
+    let w = world();
+    w.remote.put("/a.zip", &toy(&[("f", b"1")]));
+    let p = vp("zip:sftp://host/a.zip!/f");
+    read(&w.vfs, &p).await;
+    // Same size and content, but a new file (new inode): parse again.
+    w.remote.put("/a.zip", &toy(&[("f", b"1")]));
+    read(&w.vfs, &p).await;
+    assert_eq!(w.zip.parses(), 2);
+
+    // A whole-second mtime cannot tell two writes in one second apart.
+    w.vfs
+        .set_meta(
+            &vp("sftp://host/a.zip"),
+            &duet_types::MetaPatch::default()
+                .with_modified(duet_types::Timestamp::new(1_700_000_000, 0)),
+        )
+        .await
+        .unwrap();
+    read(&w.vfs, &p).await;
+    read(&w.vfs, &p).await;
+    assert_eq!(w.zip.parses(), 4, "no reuse with a coarse mtime");
+
+    // A provider's anchor re-check can refuse an index the fingerprint allows.
+    w.remote.put("/b.zip", &toy(&[("f", b"1")]));
+    let q = vp("zip:sftp://host/b.zip!/f");
+    read(&w.vfs, &q).await;
+    w.zip.distrust.store(true, Ordering::SeqCst);
+    read(&w.vfs, &q).await;
+    assert_eq!(w.zip.parses(), 6);
+}
+
+#[tokio::test]
+async fn a_missing_capability_a_spill_cannot_provide_is_a_clear_error() {
+    let w = world();
+    let picky = Arc::new(ToyProvider {
+        scheme: "picky",
+        needs: Caps::RANDOM_READ | Caps::WATCH,
+        parses: AtomicUsize::new(0),
+        distrust: AtomicBool::new(false),
+    });
+    w.table.register_provider(picky.clone()).unwrap();
+    w.remote.put("/a.picky", &toy(&[("f", b"1")]));
+    let err = expect_err(w.vfs.stat(&vp("picky:sftp://host/a.picky!/f"), false).await);
+    assert_eq!(err.kind(), ErrorKind::Fatal);
+    assert!(err.to_string().contains("WATCH"), "{err}");
+    assert_eq!(picky.parses(), 0);
+}
+
+#[tokio::test]
+async fn a_parent_without_cheap_seek_is_spilled_too() {
+    let w = world_with(|_| {}, MemFs::new().with_caps(Caps::RANDOM_READ));
+    w.remote.put("/a.zip", &toy(&[("f", b"x")]));
+    let lease = w
+        .table
+        .mount(vp("zip:sftp://host/a.zip!/").mount(), "tab")
+        .await
+        .unwrap();
+    assert!(w.table.live()[0].spilled);
+    drop(lease);
+}
+
+#[tokio::test]
+async fn spills_stay_within_the_budget_and_cached_copies_make_room() {
+    let one = toy(&[("f", &[7u8; 100])]);
+    let size = one.len() as u64;
+    let w = world_with(
+        |c| c.spill_budget = Some(size + size / 2),
+        MemFs::new().with_caps(Caps::empty()),
+    );
+    w.remote.put("/a.zip", &one);
+    w.remote.put("/b.zip", &one);
+    let a = vp("zip:sftp://host/a.zip!/f");
+    let b = vp("zip:sftp://host/b.zip!/f");
+
+    let held = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert_eq!(w.table.spill_bytes(), size);
+    let err = expect_err(w.table.mount(b.mount(), "tab").await);
+    assert_eq!(err.kind(), ErrorKind::Space);
+    assert!(err.to_string().contains("allowance"), "{err}");
+
+    drop(held); // a's copy now belongs to its cached index only
+    let held_b = w.table.mount(b.mount(), "tab").await.unwrap();
+    assert_eq!(
+        w.table.spill_bytes(),
+        size,
+        "a's cached copy was dropped for b"
+    );
+    drop(held_b);
+    // a's index is still cached: re-entering re-spills without re-parsing.
+    let before = w.zip.parses();
+    assert_eq!(read(&w.vfs, &a).await, [7u8; 100]);
+    assert_eq!(w.zip.parses(), before);
+}
+
+#[test]
+fn mounting_on_the_ui_thread_is_refused() {
+    let w = world();
+    w.remote.put("/a.zip", &toy(&[("f", b"1")]));
+    let err = std::thread::scope(|s| {
+        s.spawn(|| {
+            duet_vfs::local::mark_ui_thread();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(w.table.mount(vp("zip:sftp://host/a.zip!/").mount(), "tab"))
+                .unwrap_err()
+        })
+        .join()
+        .unwrap()
+    });
+    assert_eq!(err.kind(), ErrorKind::Fatal);
+    assert!(err.to_string().contains("UI thread"), "{err}");
+}
+
+struct Answer(Option<&'static [u8]>);
+
+#[async_trait]
+impl SecretSource for Answer {
+    async fn secret(&self, _mount: &MountId, _attempt: u32) -> Option<Secret> {
+        self.0.map(Secret::new)
+    }
+}
+
+#[tokio::test]
+async fn encrypted_containers_ask_for_a_secret_through_mount_options() {
+    let w = world();
+    w.remote.put(
+        "/e.zip",
+        &toy(&[(".password", b"hunter2"), ("f", b"plain")]),
+    );
+    let id = vp("zip:sftp://host/e.zip!/").mount().clone();
+
+    let err = expect_err(w.table.mount(&id, "tab").await);
+    assert_eq!(err.kind(), ErrorKind::NeedsPassword);
+
+    let with = |answer| MountOptions {
+        secrets: Some(Arc::new(Answer(answer))),
+        ..MountOptions::default()
+    };
+    let err = expect_err(w.table.mount_with(&id, "tab", with(Some(b"nope"))).await);
+    assert_eq!(err.kind(), ErrorKind::BadPassword);
+    let err = expect_err(w.table.mount_with(&id, "tab", with(None)).await);
+    assert_eq!(err.kind(), ErrorKind::NeedsPassword);
+    let lease = w
+        .table
+        .mount_with(&id, "tab", with(Some(b"hunter2")))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(lease.fs().as_ref(), &vp("zip:sftp://host/e.zip!/f")).await,
+        b"plain"
+    );
+    assert_eq!(
+        format!("{:?}", Secret::new(b"x".to_vec())),
+        "Secret(<redacted>)"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_open_fails_retryably_and_leaves_nothing_behind() {
+    let w = world_with(|_| {}, MemFs::new().with_caps(Caps::empty()));
+    w.remote.put("/a.zip", &toy(&[("f", b"1")]));
+    let options = MountOptions::default();
+    options.cancel.cancel();
+    let err = expect_err(
+        w.table
+            .mount_with(vp("zip:sftp://host/a.zip!/").mount(), "tab", options)
+            .await,
+    );
+    assert_eq!(err.kind(), ErrorKind::Retryable);
+    assert!(w.table.live().is_empty());
+    assert_eq!(w.table.spill_bytes(), 0);
+    assert_eq!(w.zip.parses(), 0);
 }
 
 // ------------------------------------------------------------ path display
