@@ -129,7 +129,10 @@ pub use conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
 pub use creators::{plan_hardlink, plan_mkdir, plan_rename_in_place, plan_symlink};
-pub use deleter::{DeleteMode, plan_delete};
+pub use deleter::{
+    DeleteMode, WRITE_PROTECTED_SKIP_REASON, plan_delete, skip_write_protected,
+    write_protected_targets,
+};
 // T-5.3.2 phase 1: re-exported here (rather than making `duet-ui` add its
 // own direct `duet-platform` dependency) since every other trash-planning
 // type already crosses this same `duet-ops` boundary -- `duet-ui` already
