@@ -6187,7 +6187,7 @@ mod tests {
             }],
             PlanOptions {
                 default_conflict: ConflictPolicy::Overwrite,
-                verify: false,
+                ..PlanOptions::default()
             },
         );
 

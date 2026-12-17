@@ -294,6 +294,7 @@ mod tests {
             PlanOptions {
                 default_conflict: ConflictPolicy::OverwriteIfOlder,
                 verify: true,
+                ..PlanOptions::default()
             },
         )
     }

@@ -28,15 +28,80 @@ pub struct PlanOptions {
     pub default_conflict: ConflictPolicy,
     /// FR-OPS-08: run post-copy verification (BLAKE3) as part of this job.
     pub verify: bool,
+    /// When a copied file is made durable before it is published under its
+    /// final name (FR-OPS-07; `docs/crash-safety.md`). Absent from journals
+    /// written before the field existed, which therefore resume with the
+    /// default.
+    #[serde(default)]
+    pub durability: Durability,
 }
 
 impl Default for PlanOptions {
     /// The conservative default: never clobber silently, no extra
-    /// verification pass unless the caller opts in.
+    /// verification pass unless the caller opts in, every copy durable
+    /// before it is published.
     fn default() -> Self {
         PlanOptions {
             default_conflict: ConflictPolicy::Skip,
             verify: false,
+            durability: Durability::default(),
+        }
+    }
+}
+
+/// How a copied file is made durable before the step that wrote it is
+/// reported done (FR-OPS-07: never a silently truncated destination, power
+/// loss included). Applies to plain copies: a plan that removes sources on
+/// the strength of its copies (a cross-device move) always runs as
+/// [`Durability::PerFile`], whatever this says.
+///
+/// The setting `operations.copy_durability` (`docs/config-schema.md`)
+/// selects it; its values are this type's [`std::str::FromStr`] spellings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Durability {
+    /// `cp` semantics: published by rename with no flush. After a power cut
+    /// a file can exist under its final name with less than its content
+    /// while the journal says it was copied. Kept for a user who chooses
+    /// speed over that guarantee, explicitly.
+    None,
+    /// Group commit (the default). Staged copies are collected into a
+    /// window -- up to 256 files, 64 MiB or 100 ms, or until every copy in
+    /// flight is waiting -- and made durable with one whole-filesystem
+    /// flush (`syncfs`); then each is renamed into place, and the renames
+    /// are made durable by the next flush before the step reports success.
+    /// A backend without a trustworthy whole-filesystem flush gets one
+    /// `fsync` per file and per directory entry, issued together for the
+    /// window. Same guarantee as `PerFile`, at roughly the cost of one
+    /// flush per window (`docs/perf-baseline.md`).
+    #[default]
+    Batched,
+    /// One `fsync` of each file before its rename and one of its directory
+    /// after, inline in the step. What a cross-device move uses.
+    PerFile,
+}
+
+impl Durability {
+    /// The spelling `operations.copy_durability` uses.
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Durability::None => "none",
+            Durability::Batched => "batched",
+            Durability::PerFile => "per_file",
+        }
+    }
+}
+
+impl std::str::FromStr for Durability {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Durability::None),
+            "batched" => Ok(Durability::Batched),
+            "per_file" => Ok(Durability::PerFile),
+            other => Err(format!(
+                "copy_durability must be \"batched\", \"per_file\" or \"none\", not {other:?}"
+            )),
         }
     }
 }
@@ -189,6 +254,21 @@ mod tests {
         assert!(json.contains("a.txt"));
         assert!(json.contains("CopyFile"));
         assert!(json.contains("AutoRename"));
+    }
+
+    #[test]
+    fn a_plan_journaled_before_durability_existed_loads_as_batched() {
+        let json = r#"{"steps":[],"totals":{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0},"options":{"default_conflict":"Skip","verify":false}}"#;
+        let plan: Plan = serde_json::from_str(json).expect("an old journal's plan still loads");
+        assert_eq!(plan.options.durability, Durability::Batched);
+    }
+
+    #[test]
+    fn durability_setting_spellings_round_trip() {
+        for durability in [Durability::None, Durability::Batched, Durability::PerFile] {
+            assert_eq!(durability.as_setting().parse(), Ok(durability));
+        }
+        assert!("fsync".parse::<Durability>().is_err());
     }
 
     #[test]

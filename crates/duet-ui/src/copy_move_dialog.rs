@@ -406,6 +406,7 @@ impl CopyMoveDialogState {
         let options = PlanOptions {
             default_conflict: self.conflict_policy,
             verify: self.verify,
+            ..PlanOptions::default()
         };
         let priority = if self.queued { 10 } else { 0 };
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
