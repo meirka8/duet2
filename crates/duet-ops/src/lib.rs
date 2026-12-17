@@ -114,6 +114,7 @@ mod attributes;
 mod conflict;
 mod creators;
 mod deleter;
+mod durability;
 mod event;
 mod executor;
 mod job;
@@ -150,7 +151,7 @@ pub use executor::{ControlState, ExecutionControl, execute, suggested_concurrenc
 pub use job::{Job, JobId, JobKind, JobOutcome, JobReport, JobState, SkipEntry, StepFailure};
 pub use journal::{Journal, JournalReader, JournalRecord, RecoveryReport, StepOutcome};
 pub use mover::plan_move;
-pub use plan::{Plan, PlanOptions, PlanTotals};
+pub use plan::{Durability, Plan, PlanOptions, PlanTotals};
 pub use planner::{CancelToken, PlannerError, plan_copy};
 pub use queue::{QueueError, QueueManager, QueueMove};
 pub use recovery::{

@@ -14,6 +14,16 @@ fn main() {
     let ring = diagnostics::init_tracing();
     diagnostics::install_panic_hook(ring, diagnostics::crash_dir());
 
+    // Before anything opens files: batched durability keeps a descriptor
+    // per staged copy it vouches for (up to 4096), and a default soft
+    // limit of 1024 would leave room for 256.
+    match duet_vfs::local::raise_open_file_limit() {
+        Ok((before, after)) if before != after => {
+            tracing::info!(before, after, "duet: raised the open-file limit")
+        }
+        Ok((limit, _)) => tracing::info!(limit, "duet: open-file limit unchanged"),
+        Err(e) => tracing::warn!(error = %e, "duet: could not raise the open-file limit"),
+    }
     tracing::info!("duet: starting GPUI shell");
     duet_ui::run();
 }

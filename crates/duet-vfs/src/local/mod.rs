@@ -32,6 +32,6 @@ mod rw;
 mod statx;
 mod traverse;
 
-pub use fs::LocalFs;
+pub use fs::{LocalFs, raise_open_file_limit};
 pub use guard::{assert_not_ui_thread, is_ui_thread, mark_ui_thread, unmark_ui_thread};
 pub use probe::{FsKind, FsProps};

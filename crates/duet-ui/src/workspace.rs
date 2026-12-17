@@ -2271,7 +2271,7 @@ impl Workspace {
         };
         let options = PlanOptions {
             default_conflict: ConflictPolicy::Skip,
-            verify: false,
+            ..PlanOptions::default()
         };
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let queue = self.queue.clone();

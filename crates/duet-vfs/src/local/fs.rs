@@ -9,7 +9,7 @@ use rustix::fs::{CWD, Mode as RustixMode};
 
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
+    Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
 };
 
 use super::pathutil::real_path;
@@ -205,19 +205,224 @@ impl FileSystem for LocalFs {
 
     async fn sync(&self, p: &VPath) -> Result<()> {
         super::guard::assert_not_ui_thread();
-        let path = real_path(p);
-        // `O_NOFOLLOW`: sync the entry named, never whatever a symlink
-        // there points at. `O_RDONLY` is enough for `fsync(2)` on Linux,
-        // for a regular file and a directory alike.
-        let fd = rustix::fs::openat(
-            CWD,
-            &path,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            RustixMode::empty(),
-        )
-        .map_err(|e| super::pathutil::rustix_err("openat(sync)", p, e))?;
+        let fd = open_for_sync(p, "openat(sync)")?;
         rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))
     }
+
+    async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
+        super::guard::assert_not_ui_thread();
+        if !kernel_reports_syncfs_errors() {
+            return Ok(SyncFsOutcome::Unsupported);
+        }
+        let fd = open_for_sync(p, "openat(syncfs)")?;
+        let statfs =
+            rustix::fs::fstatfs(&fd).map_err(|e| super::pathutil::rustix_err("fstatfs", p, e))?;
+        if !syncfs_is_trusted_on(statfs.f_type) {
+            return Ok(SyncFsOutcome::Unsupported);
+        }
+        // The device of what was actually flushed, as this descriptor
+        // sees it -- a mount can change between a caller's `stat` and here.
+        let device = rustix::fs::fstat(&fd).ok().map(|st| st.st_dev);
+        rustix::fs::syncfs(&fd).map_err(|e| super::pathutil::rustix_err("syncfs", p, e))?;
+        Ok(SyncFsOutcome::Synced { device })
+    }
+
+    async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
+        super::guard::assert_not_ui_thread();
+        let Some(slot) = HandleSlot::take() else {
+            return Ok(None);
+        };
+        match rustix::fs::openat(
+            CWD,
+            real_path(p),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            RustixMode::empty(),
+        ) {
+            Ok(fd) => Ok(Some(Box::new(LocalSyncHandle {
+                fd,
+                path: p.clone(),
+                _slot: slot,
+            }))),
+            // Out of descriptors after all: the caller syncs by path.
+            Err(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE) => Ok(None),
+            Err(e) => Err(super::pathutil::rustix_err("openat(sync handle)", p, e)),
+        }
+    }
+
+    fn sync_handles_supported(&self) -> bool {
+        true
+    }
+
+    fn pending_writeback_bytes(&self) -> Option<u64> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kib = |key: &str| {
+            meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .and_then(|rest| {
+                    rest.trim()
+                        .trim_end_matches("kB")
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+        };
+        Some((kib("Dirty:")? + kib("Writeback:")?) * 1024)
+    }
+}
+
+/// Raises this process's soft `RLIMIT_NOFILE` to its hard limit, as long
+/// as the hard limit is finite. Returns the soft limit before and after.
+/// Meant for the application's start, before anything opens files: the
+/// sync window keeps one descriptor per staged file it vouches for (up to
+/// 4096), and the common default soft limit of 1024 would allow only 256.
+pub fn raise_open_file_limit() -> std::io::Result<(u64, u64)> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let (Some(soft), Some(hard)) = (limit.current, limit.maximum) else {
+        // An infinite soft or hard limit: nothing to raise to safely.
+        let soft = limit.current.unwrap_or(u64::MAX);
+        return Ok((soft, soft));
+    };
+    if soft >= hard {
+        return Ok((soft, soft));
+    }
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(hard),
+            maximum: Some(hard),
+        },
+    )
+    .map_err(std::io::Error::from)?;
+    Ok((soft, hard))
+}
+
+/// [`SyncHandle`] for `LocalFs`: the file's own descriptor, opened right
+/// after it was written and held until its durability is decided.
+struct LocalSyncHandle {
+    fd: rustix::fd::OwnedFd,
+    path: VPath,
+    _slot: HandleSlot,
+}
+
+impl SyncHandle for LocalSyncHandle {
+    fn start_writeback(&self) {
+        // `POSIX_FADV_DONTNEED` starts writeback of the dirty range on
+        // Linux (what `sync_file_range(SYNC_FILE_RANGE_WRITE)` does)
+        // without waiting, and drops pages that are already clean. Best
+        // effort: `sync_data` reports what matters.
+        let _ = rustix::fs::fadvise(&self.fd, 0, None, rustix::fs::Advice::DontNeed);
+    }
+
+    fn sync_data(&self) -> Result<()> {
+        rustix::fs::fdatasync(&self.fd)
+            .map_err(|e| super::pathutil::rustix_err("fdatasync", &self.path, e))
+    }
+}
+
+/// One of the descriptors [`LocalFs::sync_handle`] may keep open at once,
+/// process-wide: a quarter of the soft `RLIMIT_NOFILE`, at most 4096, so a
+/// large sync window never starves the rest of the program of descriptors.
+/// The cap is read once, at the first handle; the application raises the
+/// soft limit before that ([`raise_open_file_limit`]), since the usual
+/// default of 1024 would cap it at 256.
+struct HandleSlot;
+
+static OPEN_SYNC_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl HandleSlot {
+    fn take() -> Option<HandleSlot> {
+        use std::sync::atomic::Ordering;
+        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cap = *CAP.get_or_init(|| {
+            let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+                .current
+                .unwrap_or(4096 * 4);
+            usize::try_from(soft / 4).unwrap_or(4096).clamp(16, 4096)
+        });
+        OPEN_SYNC_HANDLES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < cap).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| HandleSlot)
+    }
+}
+
+impl Drop for HandleSlot {
+    fn drop(&mut self) {
+        OPEN_SYNC_HANDLES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Opens `p` for `fsync`/`syncfs`. `O_RDONLY` is enough for both on Linux,
+/// for a regular file and a directory alike. `O_NOFOLLOW`: a symlink in the
+/// last component is not flushed through -- except one that leads to a
+/// directory. A destination folder that is a link to a folder on another
+/// disk is an ordinary thing to copy into; the entries the caller created
+/// "in" it are in the folder it points at, which is the one to flush.
+fn open_for_sync(p: &VPath, op: &str) -> Result<rustix::fd::OwnedFd> {
+    let path = real_path(p);
+    let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC;
+    match rustix::fs::openat(
+        CWD,
+        &path,
+        flags | rustix::fs::OFlags::NOFOLLOW,
+        RustixMode::empty(),
+    ) {
+        Ok(fd) => Ok(fd),
+        Err(rustix::io::Errno::LOOP) => rustix::fs::openat(
+            CWD,
+            &path,
+            flags | rustix::fs::OFlags::DIRECTORY,
+            RustixMode::empty(),
+        )
+        .map_err(|e| super::pathutil::rustix_err(op, p, e)),
+        Err(e) => Err(super::pathutil::rustix_err(op, p, e)),
+    }
+}
+
+/// `syncfs(2)` returned 0 even when writeback had failed until Linux 5.8,
+/// which made it report the superblock's writeback error (`errseq`, sampled
+/// when the descriptor is opened: an error nobody has reported yet is
+/// reported to a descriptor opened after it happened). On an older kernel a
+/// successful `syncfs` proves nothing, so `LocalFs` declines and the caller
+/// falls back to one `fsync` per path, whose error reporting is older.
+fn kernel_reports_syncfs_errors() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let uname = rustix::system::uname();
+        release_at_least(&uname.release().to_string_lossy(), (5, 8))
+    })
+}
+
+/// Whether a kernel release string (`"6.18.63-3-MANJARO"`) is at least
+/// `major.minor`. Unparseable means no.
+fn release_at_least(release: &str, (major, minor): (u32, u32)) -> bool {
+    let mut parts = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(have_major), Some(have_minor)) => (have_major, have_minor) >= (major, minor),
+        _ => false,
+    }
+}
+
+/// Filesystems whose `syncfs` is known to make every file's data and every
+/// directory entry durable and to surface a failed writeback: the
+/// journalling and copy-on-write block filesystems `local::probe` already
+/// recognises, and `tmpfs` (nothing to flush). Anything else -- network
+/// filesystems (whose `syncfs` does not commit to the server everywhere),
+/// FUSE (no `syncfs` before 5.15, and then only where the server
+/// implements it), FAT, NTFS -- gets [`SyncFsOutcome::Unsupported`] and so
+/// one `fsync` per path: slower, never weaker.
+fn syncfs_is_trusted_on(f_type: i64) -> bool {
+    use super::probe::{FsKind, magic_to_kind};
+    matches!(
+        magic_to_kind(f_type),
+        FsKind::Ext | FsKind::Btrfs | FsKind::Xfs | FsKind::F2fs | FsKind::Tmpfs
+    )
 }
 
 #[cfg(test)]
@@ -488,6 +693,79 @@ mod tests {
             std::fs::read(dir.path().join("dst.txt")).unwrap(),
             b"already here"
         );
+    }
+
+    #[tokio::test]
+    async fn sync_fs_flushes_a_trusted_filesystem_and_names_a_missing_path() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"data").unwrap();
+        let fs = LocalFs;
+        // `$TMPDIR` is tmpfs or ext4 on every machine this suite runs on,
+        // both trusted, on a kernel newer than 5.8.
+        let dev = std::fs::metadata(dir.path()).unwrap().dev();
+        assert_eq!(
+            fs.sync_fs(&vp(&dir, "a.txt")).await.unwrap(),
+            SyncFsOutcome::Synced { device: Some(dev) }
+        );
+        let root = VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap());
+        assert_eq!(
+            fs.sync_fs(&root).await.unwrap(),
+            SyncFsOutcome::Synced { device: Some(dev) }
+        );
+        let handle = fs.sync_handle(&vp(&dir, "a.txt")).await.unwrap().unwrap();
+        handle.start_writeback();
+        handle.sync_data().unwrap();
+        assert!(fs.sync_handle(&vp(&dir, "missing")).await.is_err());
+        assert!(fs.pending_writeback_bytes().is_some());
+        let err = fs.sync_fs(&vp(&dir, "missing")).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn sync_follows_a_symlink_only_to_a_directory() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("to-dir")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("file"), dir.path().join("to-file")).unwrap();
+        let fs = LocalFs;
+        fs.sync(&vp(&dir, "to-dir")).await.unwrap();
+        assert!(matches!(
+            fs.sync_fs(&vp(&dir, "to-dir")).await.unwrap(),
+            SyncFsOutcome::Synced { device: Some(_) }
+        ));
+        assert!(fs.sync(&vp(&dir, "to-file")).await.is_err());
+        assert!(fs.sync_fs(&vp(&dir, "to-file")).await.is_err());
+    }
+
+    #[test]
+    fn the_open_file_limit_is_raised_to_the_hard_limit() {
+        let (before, after) = raise_open_file_limit().unwrap();
+        assert!(after >= before);
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        if let (Some(soft), Some(hard)) = (limit.current, limit.maximum) {
+            assert_eq!(soft, hard);
+        }
+    }
+
+    #[test]
+    fn kernel_release_parsing_needs_both_major_and_minor() {
+        assert!(release_at_least("6.18.63-3-MANJARO", (5, 8)));
+        assert!(release_at_least("5.8.0", (5, 8)));
+        assert!(!release_at_least("5.7.19-generic", (5, 8)));
+        assert!(!release_at_least("4.19.0", (5, 8)));
+        assert!(!release_at_least("garbage", (5, 8)));
+        assert!(!release_at_least("6", (5, 8)));
+    }
+
+    #[test]
+    fn only_known_filesystems_are_trusted_with_syncfs() {
+        assert!(syncfs_is_trusted_on(0xEF53)); // ext4
+        assert!(syncfs_is_trusted_on(0x9123_683e)); // btrfs
+        assert!(syncfs_is_trusted_on(0x0102_1994)); // tmpfs
+        assert!(!syncfs_is_trusted_on(0x6969)); // NFS
+        assert!(!syncfs_is_trusted_on(0x6573_5546)); // FUSE
+        assert!(!syncfs_is_trusted_on(0x4d44)); // FAT
     }
 
     /// `$TMPDIR` is tmpfs on a workstation but the ext4 root disk on a CI

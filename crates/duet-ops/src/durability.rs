@@ -1,0 +1,1450 @@
+// SPDX-License-Identifier: MIT
+//! Batched durability: [`SyncWindow`], the group-commit coordinator behind
+//! [`crate::Durability::Batched`] (FR-OPS-07; `docs/crash-safety.md`).
+//!
+//! A copy is not reported done until its content and the directory entry
+//! naming it would survive a power cut. One `fsync` per file buys that at
+//! 50-115 ms a file on a rotating disk (`documentation/G3-gate-report.md`);
+//! one `syncfs` for a few hundred files buys it at about the price of one.
+//! This module is the second, shaped like the journal's own group commit
+//! (`executor::JournalHandle`): copy tasks *park* a request -- "make this
+//! staged file durable", "make this directory's entries durable" -- and
+//! wait; a dedicated thread collects the requests into a window, makes the
+//! whole window durable at once, and answers every waiter with the same
+//! result.
+//!
+//! # When a window is flushed
+//!
+//! Whichever comes first:
+//!
+//! - it holds [`WINDOW_MAX_FILES`] staged files or [`WINDOW_MAX_BYTES`] of
+//!   staged data (so an idle coordinator does not hold a fast copy back
+//!   for the whole deadline);
+//! - [`WINDOW_MAX_WAIT`] has passed since its first request (bounding how
+//!   long a copy waits, and -- the deadlock argument -- making the flush
+//!   independent of every other task: a copy held up by a conflict prompt
+//!   the user has not answered, by a pause, or by a slow source never
+//!   holds up the copies already waiting);
+//! - every copy of the batch that is still running is waiting in it (the
+//!   batch is *drained*: nothing more can arrive until somebody is
+//!   answered, so waiting longer is pure latency).
+//!
+//! The third rule needs to know who could still arrive, which is why a
+//! batch's copy tasks [`SyncWindow::join`] up front, before any of them
+//! has a slot to run in, and why each [`Participant`] says when it leaves.
+//!
+//! The limits decide when a coordinator that is *waiting* for requests
+//! stops waiting. They do not split requests that are already queued:
+//! everything that arrived while the previous flush ran goes into the next
+//! one, however many (group commit). A flush costs a filesystem commit
+//! whatever its size, and `syncfs` writes back everything dirty on the
+//! filesystem anyway -- the copies' data and any other program's -- so a
+//! window cut into limit-sized pieces would only queue the rest behind
+//! extra commits. This is what keeps the cost down when one flush is slow:
+//! on a disk another program is filling with dirty data, a `syncfs` can
+//! take seconds, and the copies staged meanwhile then share the next one
+//! instead of paying one slow flush per 256 files.
+//!
+//! # How a window is made durable
+//!
+//! The requests are grouped by filesystem (`st_dev` of their directories,
+//! so a mount point inside the destination is flushed too), and each group
+//! is made durable in one of two ways:
+//!
+//! - **Whole-filesystem flush, then a per-file check.** One
+//!   [`FileSystem::sync_fs`] (`syncfs`) writes back and commits everything,
+//!   which makes every directory entry durable. It does *not* settle each
+//!   file's content on its own: `syncfs` reports a writeback error once,
+//!   to whoever asks first, so an earlier window's flush or another
+//!   program's `sync -f` can have taken the error that belongs to one of
+//!   this window's files (`ext4` and XFS mark the failed pages clean, so
+//!   nothing retries them). So each staged file is then asked itself --
+//!   `fdatasync` on the descriptor the copy task opened right after
+//!   writing it ([`FileSystem::sync_handle`]), which reports the file's
+//!   own error to every descriptor open when it happened. After the flush
+//!   that check costs little; it is what each file's answer is. The flush
+//!   is an accelerator, the check is the proof.
+//! - **Window-scoped flush.** Writeback of the window's files is started,
+//!   each is `fdatasync`'d, [`PER_PATH_PARALLELISM`] at a time, and each
+//!   *distinct* directory the window renamed into is `fsync`'d once. Used
+//!   when the backend has no whole-filesystem flush for that filesystem
+//!   ([`SyncFsOutcome::Unsupported`]: every non-local backend; `LocalFs` on
+//!   a filesystem whose `syncfs` it does not trust, or on a kernel older
+//!   than 5.8), and whenever a `syncfs` would cost more than the window:
+//!
+//!   - `syncfs` writes back every program's dirty data on the filesystem.
+//!     When the backend reports more unflushed data than
+//!     max(8 x the window's bytes, [`BUSY_FLOOR_BYTES`]), the group skips
+//!     it.
+//!   - A `syncfs` runs on a helper thread with a budget of
+//!     max([`SYNCFS_BUDGET_FLOOR`], the window's bytes at
+//!     [`SYNCFS_BUDGET_RATE`]). If it overruns, the window goes on with a
+//!     window-scoped flush; the `syncfs` is left to finish on its own, and
+//!     no second one is started on that filesystem until it has. The next
+//!     window after that tries `syncfs` again.
+//!
+//! A failed whole-filesystem flush fails every request in its group: it
+//! says *some* writeback failed, not which. A failed per-file check fails
+//! that file. Either way the copy task removes its staged file and goes
+//! through the executor's ordinary error handling (`ENOSPC` pauses the
+//! job, the rest fail the step), and no `Completion { Succeeded }` is
+//! journaled for it. An unrelated program's unreported writeback error on
+//! the same filesystem can therefore fail a window of Duet's: safe, but
+//! the error names Duet's files.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use duet_types::{ErrorKind, Result, VPath, VfsError};
+use duet_vfs::{FileSystem, SyncFsOutcome, SyncHandle};
+use tokio::sync::oneshot;
+
+/// A window is flushed once it holds this many staged files ...
+///
+/// The plan was 256 files and 100 ms. Measured on a rotating disk
+/// (`docs/perf-baseline.md`), every window costs a pass over the disk and
+/// a journal commit, and a copy that stages ~2000 small files a second
+/// cut its 10 000 files into some thirty windows that way; 4096 and
+/// 400 ms brought it within the target (unsynced + one `syncfs` + 20%)
+/// at no cost on NVMe. The drained rule still flushes the tail at once.
+pub(crate) const WINDOW_MAX_FILES: usize = 4096;
+/// ... or this much staged file content ...
+pub(crate) const WINDOW_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// ... or once its first request has waited this long.
+pub(crate) const WINDOW_MAX_WAIT: Duration = Duration::from_millis(400);
+/// How many per-file and per-directory flushes run at once. After a
+/// `syncfs` each per-file check is cheap but still costs a disk cache
+/// flush on `ext4`; many at once let the block layer merge those.
+pub(crate) const PER_PATH_PARALLELISM: usize = 64;
+/// A `syncfs` may take at least this long before the window stops
+/// waiting for it ...
+pub(crate) const SYNCFS_BUDGET_FLOOR: Duration = Duration::from_secs(2);
+/// ... or as long as writing the window's own bytes at this rate takes.
+pub(crate) const SYNCFS_BUDGET_RATE: u64 = 50 * 1000 * 1000;
+/// `syncfs` is skipped while the backend holds more unflushed data than
+/// this, or than 8 times the window's own bytes.
+pub(crate) const BUSY_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The thresholds above, as one value, so tests can shrink them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub max_files: usize,
+    pub max_bytes: u64,
+    pub max_wait: Duration,
+    pub budget_floor: Duration,
+    pub budget_rate: u64,
+    pub busy_floor: u64,
+}
+
+impl Limits {
+    pub(crate) const DEFAULT: Limits = Limits {
+        max_files: WINDOW_MAX_FILES,
+        max_bytes: WINDOW_MAX_BYTES,
+        max_wait: WINDOW_MAX_WAIT,
+        budget_floor: SYNCFS_BUDGET_FLOOR,
+        budget_rate: SYNCFS_BUDGET_RATE,
+        busy_floor: BUSY_FLOOR_BYTES,
+    };
+}
+
+/// What a copy task asks to have made durable.
+#[derive(Debug, Clone)]
+pub(crate) enum SyncTarget {
+    /// A staged file's content.
+    Data(VPath),
+    /// The entries of a directory: what makes a rename into it durable.
+    Entry(VPath),
+}
+
+impl SyncTarget {
+    fn path(&self) -> &VPath {
+        match self {
+            SyncTarget::Data(path) | SyncTarget::Entry(path) => path,
+        }
+    }
+
+    /// The directory whose filesystem has to be flushed.
+    fn dir(&self) -> VPath {
+        match self {
+            SyncTarget::Data(file) => file.parent().unwrap_or_else(|| file.clone()),
+            SyncTarget::Entry(dir) => dir.clone(),
+        }
+    }
+}
+
+enum Message {
+    /// Participants `first .. first + count` exist and are running.
+    Join { first: u64, count: u64 },
+    /// Participant `id` waits for `target` to be durable.
+    Park {
+        id: u64,
+        target: SyncTarget,
+        bytes: u64,
+        handle: Option<Box<dyn SyncHandle>>,
+        /// A staged file that wanted a handle and got none (the backend's
+        /// cap on open handles is reached).
+        starved: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Participant `id` is finished and will not park again.
+    Leave { id: u64 },
+    /// Flush what is waiting without waiting for more (the job paused).
+    FlushSoon,
+}
+
+/// Handle to one job's group-commit coordinator. Cheap to clone; the
+/// coordinator thread ends once every handle and every [`Participant`] is
+/// gone.
+#[derive(Clone)]
+pub(crate) struct SyncWindow {
+    tx: std_mpsc::Sender<Message>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl SyncWindow {
+    /// Starts a coordinator for `fs`. Must be called from inside a Tokio
+    /// runtime, whose handle the coordinator uses to call the backend.
+    /// `None` if its thread cannot be started; the caller then makes each
+    /// copy durable on its own (`Durability::PerFile`).
+    pub(crate) fn spawn(fs: Arc<dyn FileSystem>) -> Option<SyncWindow> {
+        SyncWindow::spawn_with(fs, Limits::DEFAULT)
+    }
+
+    pub(crate) fn spawn_with(fs: Arc<dyn FileSystem>, limits: Limits) -> Option<SyncWindow> {
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = std_mpsc::channel();
+        // A thread of its own, not a task: the flush deadline must fire
+        // even when every runtime worker is blocked -- a conflict prompt
+        // is answered synchronously on a worker thread -- and the flush
+        // itself is a blocking syscall. Not a `spawn_blocking` thread
+        // either: a `syncfs` on a disk busy with another program's writes
+        // can take minutes and cannot be interrupted, and the runtime's
+        // shutdown (the application quitting) waits for its blocking
+        // threads but not for this one.
+        let coordinator = Coordinator {
+            fs,
+            handle: handle.clone(),
+            limits,
+            members: HashMap::new(),
+            unparked: 0,
+            window: Vec::new(),
+            files: 0,
+            bytes: 0,
+            opened: None,
+            states: HashMap::new(),
+            flushes: 0,
+            flush_soon: false,
+            starved: false,
+            devices: HashMap::new(),
+        };
+        // Detached: it ends once every sender is gone.
+        std::thread::Builder::new()
+            .name("duet-sync-window".into())
+            .spawn(move || coordinator.run(rx))
+            .ok()?;
+        Some(SyncWindow {
+            tx,
+            next_id: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Asks for the current window to be flushed without waiting for more
+    /// requests: the job has paused, and nothing more will arrive until it
+    /// resumes.
+    pub(crate) fn flush_soon(&self) {
+        // A dead coordinator has nothing waiting to flush.
+        let _ = self.tx.send(Message::FlushSoon);
+    }
+
+    /// Registers `count` copy tasks that may park in this window. Done
+    /// before the tasks start, so that a task still waiting for a slot to
+    /// run in counts as "may still arrive" and the window does not flush
+    /// early for want of it.
+    pub(crate) fn join(&self, count: usize) -> Vec<Participant> {
+        let count = count as u64;
+        let first = self.next_id.fetch_add(count, Ordering::Relaxed);
+        // A dead coordinator answers every later park with an error, which
+        // is where a failure to send here surfaces.
+        let _ = self.tx.send(Message::Join { first, count });
+        (first..first + count)
+            .map(|id| Participant {
+                id,
+                tx: self.tx.clone(),
+            })
+            .collect()
+    }
+}
+
+/// One copy task's membership of a [`SyncWindow`]. Dropping it tells the
+/// coordinator the task is done.
+pub(crate) struct Participant {
+    id: u64,
+    tx: std_mpsc::Sender<Message>,
+}
+
+impl Participant {
+    /// Puts `target` into the current window and returns what resolves
+    /// once it is durable (`Ok`) or known not to be (`Err`). The request
+    /// is queued before this returns, so a crash point right after it
+    /// lands with the request in the window. `handle`, for a staged file,
+    /// is the descriptor its durability is finally checked through (see
+    /// the module doc comment); without one, its path is synced.
+    pub(crate) fn park(
+        &self,
+        target: SyncTarget,
+        bytes: u64,
+        handle: Option<Box<dyn SyncHandle>>,
+    ) -> Durable {
+        self.send_park(target, bytes, handle, false)
+    }
+
+    /// [`Self::park`] for a staged file whose backend hands out handles
+    /// but could not spare one: the window is flushed now, before more
+    /// files have to be checked by path (see [`FileSystem::sync_handle`]),
+    /// and its handles come free again.
+    pub(crate) fn park_without_handle(&self, target: SyncTarget, bytes: u64) -> Durable {
+        self.send_park(target, bytes, None, true)
+    }
+
+    fn send_park(
+        &self,
+        target: SyncTarget,
+        bytes: u64,
+        handle: Option<Box<dyn SyncHandle>>,
+        starved: bool,
+    ) -> Durable {
+        let (reply, rx) = oneshot::channel();
+        // A dead coordinator drops the message, and with it the reply
+        // channel: the copy is then answered "not made durable".
+        let _ = self.tx.send(Message::Park {
+            id: self.id,
+            target,
+            bytes,
+            handle,
+            starved,
+            reply,
+        });
+        Durable(rx)
+    }
+}
+
+impl Drop for Participant {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Message::Leave { id: self.id });
+    }
+}
+
+/// The answer to one [`Participant::park`].
+pub(crate) struct Durable(oneshot::Receiver<Result<()>>);
+
+impl Future for Durable {
+    type Output = Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx).map(|answer| {
+            answer.unwrap_or_else(|_| {
+                Err(Box::new(VfsError::new(
+                    ErrorKind::Fatal,
+                    "the sync window stopped before making this copy durable",
+                )))
+            })
+        })
+    }
+}
+
+struct Waiter {
+    id: u64,
+    target: SyncTarget,
+    bytes: u64,
+    handle: Option<Arc<dyn SyncHandle>>,
+    reply: oneshot::Sender<Result<()>>,
+}
+
+/// What the coordinator has learned about one filesystem (one [`Group`])
+/// during the job.
+#[derive(Default)]
+struct FlushState {
+    /// The backend has no whole-filesystem flush for it: not asked again.
+    no_whole_flush: bool,
+    /// A `syncfs` that overran its budget, still running on its own
+    /// thread (`true` until it returns). No second one is started meanwhile.
+    overrun: Option<Arc<AtomicBool>>,
+}
+
+/// How a group's whole-filesystem flush went.
+enum WholeFlush {
+    /// Done in budget: entries are durable, content is to be checked.
+    Done,
+    /// Not done (unsupported, skipped, overran, or flushed a different
+    /// filesystem than expected): flush the window's own paths.
+    Skipped,
+    /// It failed: nothing in the group can be vouched for.
+    Failed(Box<VfsError>),
+}
+
+/// How the requests of one window are grouped for flushing.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Group {
+    Device(u64),
+    /// The backend reports no device for this directory (or it could not
+    /// be `stat`ed): flushed on its own.
+    Dir(VPath),
+}
+
+struct Coordinator {
+    fs: Arc<dyn FileSystem>,
+    handle: tokio::runtime::Handle,
+    limits: Limits,
+    /// Every joined participant still running, and whether it is parked.
+    members: HashMap<u64, bool>,
+    /// How many of `members` are not parked.
+    unparked: usize,
+    window: Vec<Waiter>,
+    /// Staged files (`SyncTarget::Data`) in `window`: what the file limit
+    /// counts. Directory-entry requests ride along uncounted -- they add
+    /// no data to write, only a few metadata blocks.
+    files: usize,
+    bytes: u64,
+    /// When the window's first request arrived.
+    opened: Option<Instant>,
+    /// Per filesystem, decided as the job goes (not once for the job).
+    states: HashMap<Group, FlushState>,
+    /// Windows flushed so far.
+    flushes: u64,
+    /// Flush the window now (the job paused).
+    flush_soon: bool,
+    /// The window holds a staged file that got no handle: flush now, so
+    /// the handles held by the rest come free.
+    starved: bool,
+    /// `st_dev` of each directory seen, for grouping.
+    devices: HashMap<VPath, Option<u64>>,
+}
+
+impl Coordinator {
+    fn run(mut self, rx: std_mpsc::Receiver<Message>) {
+        loop {
+            let message = match self.opened {
+                None => match rx.recv() {
+                    Ok(message) => Some(message),
+                    Err(_) => return,
+                },
+                Some(opened) => {
+                    let left =
+                        (opened + self.limits.max_wait).saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(left) {
+                        Ok(message) => Some(message),
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => None,
+                        // Nobody is left to answer.
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            };
+            if let Some(message) = message {
+                self.receive(message);
+                // Everything already queued joins this window -- all of
+                // it, see "When a window is flushed" -- before the "is
+                // anybody still running" question is asked. Bounded by the
+                // deadline, in case requests keep arriving as fast as this
+                // loop takes them.
+                while !self.overdue() {
+                    let Ok(message) = rx.try_recv() else {
+                        break;
+                    };
+                    self.receive(message);
+                }
+            }
+            if self.due() {
+                self.flush();
+            }
+        }
+    }
+
+    fn receive(&mut self, message: Message) {
+        match message {
+            Message::Join { first, count } => {
+                for id in first..first + count {
+                    self.members.insert(id, false);
+                }
+                self.unparked += count as usize;
+            }
+            Message::Park {
+                id,
+                target,
+                bytes,
+                handle,
+                starved,
+                reply,
+            } => {
+                self.starved |= starved;
+                if let Some(parked) = self.members.get_mut(&id)
+                    && !*parked
+                {
+                    *parked = true;
+                    self.unparked -= 1;
+                }
+                if self.window.is_empty() {
+                    self.opened = Some(Instant::now());
+                }
+                self.bytes = self.bytes.saturating_add(bytes);
+                if matches!(target, SyncTarget::Data(_)) {
+                    self.files += 1;
+                }
+                self.window.push(Waiter {
+                    id,
+                    target,
+                    bytes,
+                    handle: handle.map(Arc::from),
+                    reply,
+                });
+            }
+            Message::Leave { id } => {
+                if let Some(parked) = self.members.remove(&id)
+                    && !parked
+                {
+                    self.unparked -= 1;
+                }
+            }
+            // Only something already waiting is flushed early; a request
+            // that arrives later starts an ordinary window.
+            Message::FlushSoon => self.flush_soon = !self.window.is_empty(),
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.files >= self.limits.max_files || self.bytes >= self.limits.max_bytes || self.starved
+    }
+
+    fn overdue(&self) -> bool {
+        self.opened
+            .is_some_and(|opened| opened.elapsed() >= self.limits.max_wait)
+    }
+
+    fn due(&self) -> bool {
+        self.opened.is_some()
+            && (self.full() || self.unparked == 0 || self.overdue() || self.flush_soon)
+    }
+
+    fn flush(&mut self) {
+        self.flush_soon = false;
+        self.starved = false;
+        if self.window.is_empty() {
+            return;
+        }
+        let waiters = std::mem::take(&mut self.window);
+        self.bytes = 0;
+        self.files = 0;
+        self.opened = None;
+        // T-10.2.1 point: a window is about to be made durable, keyed by
+        // its number in the job (0 for the first).
+        duet_vfs::failpoint::hit("sync_window.before_flush", self.flushes);
+        self.flushes += 1;
+        let results = self.make_durable(&waiters);
+        for (waiter, result) in waiters.into_iter().zip(results) {
+            if let Some(parked) = self.members.get_mut(&waiter.id)
+                && *parked
+            {
+                *parked = false;
+                self.unparked += 1;
+            }
+            // A waiter that stopped listening (its job was cancelled) has
+            // already removed its staged file.
+            let _ = waiter.reply.send(result);
+        }
+    }
+
+    /// One result per waiter, in order.
+    fn make_durable(&mut self, waiters: &[Waiter]) -> Vec<Result<()>> {
+        let mut groups: Vec<(Group, VPath, Vec<usize>)> = Vec::new();
+        for (i, waiter) in waiters.iter().enumerate() {
+            let dir = waiter.target.dir();
+            let group = match self.device_of(&dir) {
+                Some(dev) => Group::Device(dev),
+                None => Group::Dir(dir.clone()),
+            };
+            match groups.iter_mut().find(|(g, _, _)| *g == group) {
+                Some((_, _, members)) => members.push(i),
+                None => groups.push((group, dir, vec![i])),
+            }
+        }
+        let mut results: Vec<Option<Result<()>>> = waiters.iter().map(|_| None).collect();
+        for (group, dir, indices) in groups {
+            let bytes = indices.iter().map(|&i| waiters[i].bytes).sum();
+            let members: Vec<&Waiter> = indices.iter().map(|&i| &waiters[i]).collect();
+            let answers = match self.whole_flush(&group, &dir, bytes) {
+                WholeFlush::Done => self.flush_paths(&members, false),
+                WholeFlush::Skipped => self.flush_paths(&members, true),
+                WholeFlush::Failed(e) => {
+                    members.iter().map(|w| Err(failed(&w.target, &e))).collect()
+                }
+            };
+            for (i, answer) in indices.into_iter().zip(answers) {
+                results[i] = Some(answer);
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.expect("every waiter is in exactly one group"))
+            .collect()
+    }
+
+    /// Tries one `syncfs` for `group`, within budget -- see the module doc
+    /// comment for when it is not tried at all.
+    fn whole_flush(&mut self, group: &Group, dir: &VPath, bytes: u64) -> WholeFlush {
+        let state = self.states.entry(group.clone()).or_default();
+        if state.no_whole_flush {
+            return WholeFlush::Skipped;
+        }
+        if let Some(running) = &state.overrun {
+            if running.load(Ordering::Acquire) {
+                return WholeFlush::Skipped;
+            }
+            state.overrun = None;
+        }
+        if let Group::Device(dev) = group
+            && overrun_elsewhere(self.fs.scheme(), *dev)
+        {
+            return WholeFlush::Skipped;
+        }
+        if let Some(pending) = self.fs.pending_writeback_bytes()
+            && pending > bytes.saturating_mul(8).max(self.limits.busy_floor)
+        {
+            return WholeFlush::Skipped;
+        }
+        let budget = self.limits.budget_floor.max(Duration::from_secs_f64(
+            bytes as f64 / self.limits.budget_rate.max(1) as f64,
+        ));
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = std_mpsc::channel();
+        let flush = {
+            let (fs, handle, dir, running) = (
+                Arc::clone(&self.fs),
+                self.handle.clone(),
+                dir.clone(),
+                Arc::clone(&running),
+            );
+            move || {
+                let outcome = handle.block_on(fs.sync_fs(&dir));
+                running.store(false, Ordering::Release);
+                // The window may have stopped waiting (overrun).
+                let _ = tx.send(outcome);
+            }
+        };
+        if std::thread::Builder::new()
+            .name("duet-syncfs".into())
+            .spawn(flush)
+            .is_err()
+        {
+            return WholeFlush::Skipped;
+        }
+        match rx.recv_timeout(budget) {
+            Ok(Ok(SyncFsOutcome::Synced { device })) => match (group, device) {
+                // The flush went to another filesystem than the one this
+                // group was grouped under (a mount changed in between):
+                // it proves nothing for the group. Regroup next time.
+                (Group::Device(expected), Some(actual)) if *expected != actual => {
+                    self.devices.remove(dir);
+                    WholeFlush::Skipped
+                }
+                _ => WholeFlush::Done,
+            },
+            Ok(Ok(SyncFsOutcome::Unsupported)) => {
+                self.states.entry(group.clone()).or_default().no_whole_flush = true;
+                WholeFlush::Skipped
+            }
+            Ok(Err(e)) => WholeFlush::Failed(e),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                if let Group::Device(dev) = group {
+                    OVERRUN_SYNCFS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(HashMap::new)
+                        .insert((self.fs.scheme(), *dev), Arc::clone(&running));
+                }
+                self.states.entry(group.clone()).or_default().overrun = Some(running);
+                WholeFlush::Skipped
+            }
+            // The helper thread died without answering.
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => WholeFlush::Skipped,
+        }
+    }
+
+    /// `st_dev` of `dir`, following a symlink: a destination folder that
+    /// is a link to another disk is on that disk.
+    fn device_of(&mut self, dir: &VPath) -> Option<u64> {
+        if let Some(dev) = self.devices.get(dir) {
+            return *dev;
+        }
+        let dev = self
+            .handle
+            .block_on(self.fs.stat(dir, true))
+            .ok()
+            .and_then(|meta| meta.dev);
+        self.devices.insert(dir.clone(), dev);
+        dev
+    }
+
+    /// Each staged file's own check (`fdatasync` through its handle, or
+    /// `sync` of its path), [`PER_PATH_PARALLELISM`] at a time. When the
+    /// whole-filesystem flush was skipped (`skipped_whole_flush`), the
+    /// files' writeback is started first, all together, and each distinct
+    /// directory renamed into is `sync`'d once; after a whole-filesystem
+    /// flush the entries are already durable.
+    fn flush_paths(&self, waiters: &[&Waiter], skipped_whole_flush: bool) -> Vec<Result<()>> {
+        enum Task {
+            Data(usize),
+            Dir(VPath),
+        }
+        let mut tasks: Vec<Task> = Vec::new();
+        let mut dirs: Vec<VPath> = Vec::new();
+        for (i, waiter) in waiters.iter().enumerate() {
+            match &waiter.target {
+                SyncTarget::Data(_) => {
+                    if skipped_whole_flush && let Some(handle) = &waiter.handle {
+                        handle.start_writeback();
+                    }
+                    tasks.push(Task::Data(i));
+                }
+                SyncTarget::Entry(dir) if skipped_whole_flush && !dirs.contains(dir) => {
+                    dirs.push(dir.clone());
+                    tasks.push(Task::Dir(dir.clone()));
+                }
+                SyncTarget::Entry(_) => {}
+            }
+        }
+        let next = AtomicU64::new(0);
+        let answers: Mutex<Vec<Option<Result<()>>>> =
+            Mutex::new(tasks.iter().map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..PER_PATH_PARALLELISM.min(tasks.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                        let Some(task) = tasks.get(i) else {
+                            return;
+                        };
+                        let answer = match task {
+                            Task::Data(w) => {
+                                let waiter = waiters[*w];
+                                match &waiter.handle {
+                                    Some(handle) => handle.sync_data(),
+                                    None => {
+                                        self.handle.block_on(self.fs.sync(waiter.target.path()))
+                                    }
+                                }
+                                .map_err(|e| failed(&waiter.target, &e))
+                            }
+                            Task::Dir(dir) => self
+                                .handle
+                                .block_on(self.fs.sync(dir))
+                                .map_err(|e| failed(&SyncTarget::Entry(dir.clone()), &e)),
+                        };
+                        answers.lock().unwrap()[i] = Some(answer);
+                    }
+                });
+            }
+        });
+        // A worker that panicked leaves its slots `None`: never durable.
+        let not_done = |path: &VPath| -> Result<()> {
+            Err(Box::new(
+                VfsError::new(ErrorKind::Fatal, "the flush did not complete")
+                    .with_path(path.clone()),
+            ))
+        };
+        let mut answers = answers.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut task_answer = |i: usize, path: &VPath| -> Result<()> {
+            answers[i].take().unwrap_or_else(|| not_done(path))
+        };
+        let dir_answers: Vec<(VPath, Result<()>)> = tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, task)| match task {
+                Task::Dir(dir) => Some((dir.clone(), task_answer(i, dir))),
+                Task::Data(_) => None,
+            })
+            .collect();
+        let mut data_answers: HashMap<usize, Result<()>> = HashMap::new();
+        for (i, task) in tasks.iter().enumerate() {
+            if let Task::Data(w) = task {
+                data_answers.insert(*w, task_answer(i, waiters[*w].target.path()));
+            }
+        }
+        waiters
+            .iter()
+            .enumerate()
+            .map(|(i, waiter)| match &waiter.target {
+                SyncTarget::Data(path) => data_answers.remove(&i).unwrap_or_else(|| not_done(path)),
+                SyncTarget::Entry(dir) if skipped_whole_flush => {
+                    match dir_answers.iter().find(|(d, _)| d == dir) {
+                        Some((_, Ok(()))) => Ok(()),
+                        Some((_, Err(e))) => Err(Box::new(
+                            VfsError::new(e.kind(), e.to_string()).with_path(dir.clone()),
+                        )),
+                        None => not_done(dir),
+                    }
+                }
+                // The whole-filesystem flush committed every entry.
+                SyncTarget::Entry(_) => Ok(()),
+            })
+            .collect()
+    }
+}
+
+/// `syncfs` calls that overran their budget and are still running, by
+/// backend scheme and device, process-wide: a second job copying to the
+/// same filesystem (the queue runs several) must not start another one
+/// behind it. Such a call also holds up the process's exit until it
+/// returns -- a thread inside `syncfs` cannot be interrupted, and the
+/// kernel tears a process down only once every thread has left the
+/// kernel -- which on a disk busy with other programs' writes can take
+/// as long as writing all of that data back.
+static OVERRUN_SYNCFS: Mutex<Option<OverrunMap>> = Mutex::new(None);
+
+/// `(backend scheme, st_dev)` -> "still running".
+type OverrunMap = HashMap<(&'static str, u64), Arc<AtomicBool>>;
+
+/// Whether an overrunning `syncfs` on `(scheme, dev)` is still running,
+/// forgetting it once it has returned.
+fn overrun_elsewhere(scheme: &'static str, dev: u64) -> bool {
+    let mut map = OVERRUN_SYNCFS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    match map.get(&(scheme, dev)) {
+        Some(running) if running.load(Ordering::Acquire) => true,
+        Some(_) => {
+            map.remove(&(scheme, dev));
+            false
+        }
+        None => false,
+    }
+}
+
+/// The error one waiter gets for a failed flush: the flush's kind (so
+/// `ENOSPC` still pauses the job), naming the waiter's own path.
+fn failed(target: &SyncTarget, e: &VfsError) -> Box<VfsError> {
+    let what = match target {
+        SyncTarget::Data(_) => "could not be made durable",
+        SyncTarget::Entry(_) => "could not have its entries made durable",
+    };
+    Box::new(
+        VfsError::new(e.kind(), format!("{} {what}: {e}", target.path()))
+            .with_path(target.path().clone()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use async_trait::async_trait;
+    use duet_types::{Caps, MetaPatch, Metadata, UnixPathBuf};
+    use duet_vfs::{
+        AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, ListOpts, Mode,
+        RemoveKind, RenameFlags, VolumeStats, WriteOpts,
+    };
+    use futures_util::stream::BoxStream;
+
+    use super::*;
+
+    fn vp(p: &str) -> VPath {
+        VPath::local(UnixPathBuf::new(p).unwrap())
+    }
+
+    /// Counts flushes; `whole` decides whether it has a whole-filesystem
+    /// flush, `fail` makes every flush fail with that kind. `/b/...` is on
+    /// device 2, everything else on device 1.
+    #[derive(Default)]
+    struct CountingFs {
+        whole: bool,
+        fail: Option<ErrorKind>,
+        sync_fs_calls: Mutex<Vec<VPath>>,
+        sync_calls: AtomicUsize,
+        /// While set, a flush does not return.
+        hold: Arc<std::sync::atomic::AtomicBool>,
+        /// What `pending_writeback_bytes` reports.
+        pending: Option<u64>,
+        /// The flush reports a device other than the one `stat` gave.
+        other_device: bool,
+        /// Files whose own check fails although the flush succeeded: their
+        /// writeback error went to someone else's flush.
+        lost: Vec<VPath>,
+        /// Hand out a `SyncHandle` for every file.
+        handles: bool,
+        handle_syncs: Arc<AtomicUsize>,
+    }
+
+    struct CountingHandle {
+        path: VPath,
+        lost: bool,
+        syncs: Arc<AtomicUsize>,
+    }
+
+    impl SyncHandle for CountingHandle {
+        fn start_writeback(&self) {}
+        fn sync_data(&self) -> Result<()> {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+            if self.lost {
+                return Err(Box::new(
+                    VfsError::new(ErrorKind::Fatal, "EIO").with_path(self.path.clone()),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn device(p: &VPath) -> u64 {
+        if p.inner().as_str().starts_with("/b") {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn unused<T>() -> Result<T> {
+        Err(Box::new(VfsError::new(ErrorKind::Fatal, "not used")))
+    }
+
+    #[async_trait]
+    impl FileSystem for CountingFs {
+        fn scheme(&self) -> &'static str {
+            "file"
+        }
+        fn caps(&self) -> Caps {
+            Caps::empty()
+        }
+        fn read_dir(&self, _: &VPath, _: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
+            Box::pin(futures_util::stream::empty())
+        }
+        async fn stat(&self, p: &VPath, _: bool) -> Result<Metadata> {
+            let mut meta = Metadata::minimal(duet_types::EntryKind::Directory);
+            meta.dev = Some(device(p));
+            Ok(meta)
+        }
+        async fn volume_stats(&self, _: &VPath) -> Result<VolumeStats> {
+            unused()
+        }
+        async fn open_read(&self, _: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
+            unused()
+        }
+        async fn open_write(&self, _: &VPath, _: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
+            unused()
+        }
+        async fn create_dir(&self, _: &VPath, _: Option<Mode>) -> Result<()> {
+            unused()
+        }
+        async fn remove(&self, _: &VPath, _: RemoveKind) -> Result<()> {
+            unused()
+        }
+        async fn rename(&self, _: &VPath, _: &VPath, _: RenameFlags) -> Result<()> {
+            unused()
+        }
+        async fn link(&self, _: &VPath, _: &VPath) -> Result<()> {
+            unused()
+        }
+        async fn symlink(&self, _: &str, _: &VPath) -> Result<()> {
+            unused()
+        }
+        async fn set_meta(&self, _: &VPath, _: &MetaPatch) -> Result<()> {
+            unused()
+        }
+        fn watch(&self, _: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
+            unused()
+        }
+        async fn server_side_copy(
+            &self,
+            _: &VPath,
+            _: &VPath,
+            _: &(dyn Fn(u64) -> bool + Send + Sync),
+        ) -> Result<CopyOutcome> {
+            Ok(CopyOutcome::Unsupported)
+        }
+        async fn sync(&self, p: &VPath) -> Result<()> {
+            self.sync_calls.fetch_add(1, Ordering::SeqCst);
+            match self.fail {
+                Some(kind) => Err(Box::new(
+                    VfsError::new(kind, "flush failed").with_path(p.clone()),
+                )),
+                None => Ok(()),
+            }
+        }
+        async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
+            if !self.whole {
+                return Ok(SyncFsOutcome::Unsupported);
+            }
+            self.sync_fs_calls.lock().unwrap().push(p.clone());
+            while self.hold.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            match self.fail {
+                Some(kind) => Err(Box::new(
+                    VfsError::new(kind, "flush failed").with_path(p.clone()),
+                )),
+                None => Ok(SyncFsOutcome::Synced {
+                    device: Some(device(p) + u64::from(self.other_device) * 10),
+                }),
+            }
+        }
+        async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
+            Ok(self.handles.then(|| {
+                Box::new(CountingHandle {
+                    path: p.clone(),
+                    lost: self.lost.contains(p),
+                    syncs: Arc::clone(&self.handle_syncs),
+                }) as Box<dyn SyncHandle>
+            }))
+        }
+        fn pending_writeback_bytes(&self) -> Option<u64> {
+            self.pending
+        }
+    }
+
+    /// What a test parks for a staged file: a handle when the double hands
+    /// them out, as the executor does.
+    fn staged(fs: &CountingFs, i: usize) -> (SyncTarget, Option<Box<dyn SyncHandle>>) {
+        let path = vp(&format!("/a/f{i}"));
+        let handle = fs.handles.then(|| {
+            Box::new(CountingHandle {
+                lost: fs.lost.contains(&path),
+                path: path.clone(),
+                syncs: Arc::clone(&fs.handle_syncs),
+            }) as Box<dyn SyncHandle>
+        });
+        (SyncTarget::Data(path), handle)
+    }
+
+    fn data(i: usize) -> SyncTarget {
+        SyncTarget::Data(vp(&format!("/a/f{i}")))
+    }
+
+    const LONG: Limits = Limits {
+        max_files: 1000,
+        max_bytes: u64::MAX,
+        max_wait: Duration::from_secs(3600),
+        budget_floor: Duration::from_secs(3600),
+        budget_rate: 1,
+        busy_floor: u64::MAX,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drained_batch_is_flushed_at_once_with_one_sync_per_filesystem() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let members = window.join(3);
+        let waits = vec![
+            members[0].park(data(0), 10, None),
+            members[1].park(SyncTarget::Data(vp("/b/f1")), 10, None),
+            members[2].park(SyncTarget::Entry(vp("/a")), 0, None),
+        ];
+        // The deadline is an hour away: only "everybody is waiting" can
+        // have flushed this.
+        for wait in waits {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .expect("a drained window flushes without waiting for its deadline")
+                .unwrap();
+        }
+        let mut calls: Vec<String> = fs
+            .sync_fs_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.inner().as_str().to_string())
+            .collect();
+        // One per device -- the first window's included (no separate
+        // probe) -- and then each staged file's own check (by path: this
+        // double hands out no handles); the entry needs nothing more.
+        calls.sort();
+        assert_eq!(calls, vec!["/a", "/b"]);
+        assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_still_running_holds_the_window_until_its_deadline() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(
+            fs.clone(),
+            Limits {
+                max_wait: Duration::from_millis(300),
+                ..LONG
+            },
+        )
+        .unwrap();
+        let members = window.join(2);
+        let started = Instant::now();
+        // Member 1 is still copying (or stuck behind a prompt): the window
+        // must not wait for it beyond its deadline -- and must not flush
+        // before it either, since member 1 could still arrive.
+        members[0].park(data(0), 1, None).await.unwrap();
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(300),
+            "flushed after {waited:?}, before its deadline, with a member still running"
+        );
+        assert!(waited < Duration::from_secs(10));
+        drop(members);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_leaving_drains_the_window() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let mut members = window.join(2);
+        let waiting = members[0].park(data(0), 1, None);
+        // The other copy finishes without anything to sync (it was
+        // skipped on a conflict): the waiter is now alone, and drained.
+        drop(members.pop());
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the window must flush once the only other member left")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_window_flushes_without_waiting_for_the_rest() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(
+            fs.clone(),
+            Limits {
+                max_files: 2,
+                ..LONG
+            },
+        )
+        .unwrap();
+        let members = window.join(5);
+        let a = members[0].park(data(0), 1, None);
+        let b = members[1].park(data(1), 1, None);
+        for wait in [a, b] {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .expect("two requests fill a window of two")
+                .unwrap();
+        }
+        let bytes = Limits {
+            max_bytes: 100,
+            ..LONG
+        };
+        let window = SyncWindow::spawn_with(fs.clone(), bytes).unwrap();
+        let members = window.join(5);
+        tokio::time::timeout(Duration::from_secs(10), members[0].park(data(0), 100, None))
+            .await
+            .expect("100 bytes fill a window of 100 bytes")
+            .unwrap();
+    }
+
+    /// Group commit: what queues up while a flush runs is flushed next, in
+    /// one go, not cut into limit-sized windows each paying a commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_that_queue_during_a_flush_share_the_next_one() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        fs.hold.store(true, Ordering::SeqCst);
+        let window = SyncWindow::spawn_with(
+            fs.clone(),
+            Limits {
+                max_files: 2,
+                ..LONG
+            },
+        )
+        .unwrap();
+        let members = window.join(10);
+        let first: Vec<_> = (0..2).map(|i| members[i].park(data(i), 1, None)).collect();
+        // The first window (two files) is being flushed, and the flush
+        // does not return yet.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs.sync_fs_calls.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the first window never flushed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let rest: Vec<_> = (2..10).map(|i| members[i].park(data(i), 1, None)).collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fs.hold.store(false, Ordering::SeqCst);
+        for wait in first.into_iter().chain(rest) {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .expect("every request is answered")
+                .unwrap();
+        }
+        // The first window: one flush. The eight that queued meanwhile:
+        // one more, not four.
+        assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_flush_fails_every_request_in_the_window_with_its_kind() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            fail: Some(ErrorKind::Space),
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let members = window.join(3);
+        let waits: Vec<_> = (0..3).map(|i| members[i].park(data(i), 1, None)).collect();
+        for (i, wait) in waits.into_iter().enumerate() {
+            let err = wait
+                .await
+                .expect_err("nothing in a failed window is durable");
+            assert_eq!(err.kind(), ErrorKind::Space);
+            assert_eq!(err.path(), Some(&vp(&format!("/a/f{i}"))));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_a_whole_filesystem_flush_each_file_and_each_distinct_directory_is_synced() {
+        let fs = Arc::new(CountingFs::default());
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let members = window.join(40);
+        let waits: Vec<_> = (0..40)
+            .map(|i| {
+                members[i].park(
+                    if i % 2 == 0 {
+                        data(i)
+                    } else {
+                        SyncTarget::Entry(vp("/a"))
+                    },
+                    1,
+                    None,
+                )
+            })
+            .collect();
+        for wait in waits {
+            wait.await.unwrap();
+        }
+        // Twenty files, and the one directory the twenty entries are in.
+        assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 21);
+        assert!(fs.sync_fs_calls.lock().unwrap().is_empty());
+
+        let failing = Arc::new(CountingFs {
+            fail: Some(ErrorKind::Fatal),
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(failing, LONG).unwrap();
+        let members = window.join(1);
+        assert_eq!(
+            members[0].park(data(0), 1, None).await.unwrap_err().kind(),
+            ErrorKind::Fatal
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiter_that_stops_listening_does_not_upset_the_count() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let mut members = window.join(3);
+        // Member 2 parks, gives up (its job was cancelled) and leaves
+        // while still in the window.
+        drop(members[2].park(data(2), 1, None));
+        drop(members.pop());
+        // Member 0 parks; member 1 is still running, so nothing flushes.
+        let a = members[0].park(data(0), 1, None);
+        // Member 1 parks: now everybody still running is waiting.
+        let b = members[1].park(data(1), 1, None);
+        for wait in [a, b] {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .expect("the window must flush once every remaining member waits")
+                .unwrap();
+        }
+        // And they can park again, in a new window.
+        let a = members[0].park(SyncTarget::Entry(vp("/a")), 0, None);
+        let b = members[1].park(SyncTarget::Entry(vp("/a")), 0, None);
+        for wait in [a, b] {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    /// F1: a file whose writeback failed while someone else flushed (and
+    /// was told) is not vouched for by a later successful flush: its own
+    /// check decides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_successful_flush_does_not_vouch_for_a_file_whose_own_check_fails() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            handles: true,
+            lost: vec![vp("/a/f1")],
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let members = window.join(3);
+        let waits: Vec<_> = (0..3)
+            .map(|i| {
+                let (target, handle) = staged(&fs, i);
+                members[i].park(target, 1, handle)
+            })
+            .collect();
+        let answers: Vec<_> = futures_util::future::join_all(waits).await;
+        assert!(answers[0].is_ok());
+        assert!(answers[1].is_err(), "f1's own writeback failed");
+        assert!(answers[2].is_ok());
+        assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 1);
+        assert_eq!(fs.handle_syncs.load(Ordering::SeqCst), 3);
+        assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// F2: a `syncfs` that overruns its budget is left running; the window
+    /// is answered by flushing its own files, no second `syncfs` is
+    /// started on that filesystem while the first runs, and `syncfs` is
+    /// used again once it has returned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overrunning_syncfs_is_left_behind_and_the_window_flushes_its_own_files() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            handles: true,
+            ..CountingFs::default()
+        });
+        fs.hold.store(true, Ordering::SeqCst);
+        let limits = Limits {
+            budget_floor: Duration::from_millis(200),
+            max_wait: Duration::from_millis(50),
+            ..LONG
+        };
+        let window = SyncWindow::spawn_with(fs.clone(), limits).unwrap();
+        let members = window.join(4);
+        let started = Instant::now();
+        let (target, handle) = staged(&fs, 0);
+        tokio::time::timeout(Duration::from_secs(10), members[0].park(target, 1, handle))
+            .await
+            .expect("answered without the stuck syncfs")
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!(fs.handle_syncs.load(Ordering::SeqCst), 1);
+        // A second window while the first syncfs is still stuck: no new
+        // syncfs, its own files flushed, a directory once.
+        let (target, handle) = staged(&fs, 1);
+        let a = members[1].park(target, 1, handle);
+        let b = members[2].park(SyncTarget::Entry(vp("/a")), 0, None);
+        let c = members[3].park(SyncTarget::Entry(vp("/a")), 0, None);
+        for wait in [a, b, c] {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 1);
+        assert_eq!(fs.handle_syncs.load(Ordering::SeqCst), 2);
+        assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 1);
+        // The stuck one returns; the next window uses syncfs again.
+        fs.hold.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let more = window.join(1);
+        let (target, handle) = staged(&fs, 2);
+        more[0].park(target, 1, handle).await.unwrap();
+        assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 2);
+    }
+
+    /// F2: with much more unflushed data around than the window's own, a
+    /// `syncfs` would mostly write other programs' data: skipped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_filesystem_skips_syncfs() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            handles: true,
+            pending: Some(10 * 1024 * 1024 * 1024),
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(
+            fs.clone(),
+            Limits {
+                busy_floor: 256 * 1024 * 1024,
+                ..LONG
+            },
+        )
+        .unwrap();
+        let members = window.join(1);
+        let (target, handle) = staged(&fs, 0);
+        members[0].park(target, 4096, handle).await.unwrap();
+        assert!(fs.sync_fs_calls.lock().unwrap().is_empty());
+        assert_eq!(fs.handle_syncs.load(Ordering::SeqCst), 1);
+    }
+
+    /// F5: a flush that reports a different filesystem than the group's
+    /// proves nothing for the group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flush_of_another_filesystem_than_expected_does_not_count() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            other_device: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let members = window.join(2);
+        let a = members[0].park(data(0), 1, None);
+        let b = members[1].park(SyncTarget::Entry(vp("/a")), 0, None);
+        for wait in [a, b] {
+            wait.await.unwrap();
+        }
+        assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 1);
+        // The file and the directory, each synced on its own.
+        assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A paused job's waiting copies are flushed at once, not at the
+    /// deadline: they should not sit on space while the job waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pause_flushes_what_is_waiting_without_the_deadline() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let members = window.join(2);
+        let waiting = members[0].park(data(0), 1, None);
+        window.flush_soon();
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("flushed although member 1 is still running and the deadline is far")
+            .unwrap();
+    }
+
+    /// A staged file that could not get a handle (the backend's cap is
+    /// reached) cuts the window at once, so the handles come free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_without_a_handle_cuts_the_window() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            handles: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let members = window.join(5);
+        let waits: Vec<_> = (0..2)
+            .map(|i| {
+                let (target, handle) = staged(&fs, i);
+                members[i].park(target, 1, handle)
+            })
+            .collect();
+        let cut = members[2].park_without_handle(data(2), 1);
+        for wait in waits.into_iter().chain([cut]) {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .expect("cut although two members still run and the deadline is far")
+                .unwrap();
+        }
+        // The two with handles checked through them, the third by path.
+        assert_eq!(fs.handle_syncs.load(Ordering::SeqCst), 2);
+        assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 1);
+    }
+}

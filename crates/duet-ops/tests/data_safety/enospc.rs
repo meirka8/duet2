@@ -98,12 +98,32 @@ impl Running {
         }
         // The pause is requested before the event is sent; let the step
         // loop settle into it.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while self.control.state() != ControlState::Paused {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    /// Blocks until the job either pauses itself for lack of space
+    /// (`true`) or finishes (`false`).
+    pub fn paused_for_space_or_finished(&mut self) -> bool {
+        let events = &mut self.events;
+        self.runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(120), async {
+                    loop {
+                        match events.recv().await {
+                            Some(JobEvent::QueuePausedForSpace { .. }) => return true,
+                            Some(JobEvent::Finished { .. }) | None => return false,
+                            Some(_) => {}
+                        }
+                    }
+                })
+                .await
+            })
+            .expect("the job neither paused for space nor finished within 120 s")
     }
 
     /// Lets a job that paused for space run on, now that space has been
@@ -230,7 +250,19 @@ pub mod cases {
         let mut job = Running::start(&world.state, JOB, JobKind::Copy, plan.clone()).unwrap();
         job.wait_until_paused_for_space();
 
-        let paused = Tree::capture(&roots(&world, small));
+        // Copies that were already staged when the job paused are still
+        // being made durable and renamed (batched durability flushes them
+        // at once on a pause, but the flush and the rename take a moment
+        // on a loaded machine); nothing new is staged while paused, so
+        // scratch files only go away. Give them up to ten seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let paused = loop {
+            let tree = Tree::capture(&roots(&world, small));
+            if tree.partials().is_empty() || std::time::Instant::now() >= deadline {
+                break tree;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         let statuses = step_statuses(&plan, &read_journal(&world.state, JOB));
         check_interrupted(&before, &plan, &statuses, &paused)
             .unwrap_or_else(|why| panic!("while paused for space:\n{why}"));
