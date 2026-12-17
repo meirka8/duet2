@@ -48,6 +48,11 @@ pub struct Carried {
     /// `source`: each must still be at the source, untouched, and must
     /// not have been approximated at the destination.
     pub left_behind: Vec<PathBuf>,
+    /// Files, relative to `source`, the fixture made sparse on purpose:
+    /// each must arrive with no more blocks allocated than the source
+    /// (FR-OPS-05). Only declared files are compared, so a filesystem's
+    /// own allocation choices for ordinary files cannot fail a fixture.
+    pub sparse: Vec<PathBuf>,
 }
 
 impl Carried {
@@ -57,6 +62,7 @@ impl Carried {
             dest: dest.to_path_buf(),
             moved: false,
             left_behind: Vec::new(),
+            sparse: Vec::new(),
         }
     }
 
@@ -260,6 +266,42 @@ pub fn set_meta(world: &World) -> Scenario {
             patch: MetaPatch {
                 mode: Some(SET_META_NEW_MODE),
                 modified: Some(Timestamp::new(SET_META_NEW_MTIME, 0)),
+                ..MetaPatch::default()
+            },
+            depends_on: None,
+        }],
+    )
+}
+
+pub const SET_META_RO_OLD_MODE: u32 = 0o600;
+pub const SET_META_RO_NEW_MODE: u32 = 0o444;
+/// What a read-only mode is applied as while the xattrs go on.
+pub const SET_META_RO_TRANSIENT_MODE: u32 = 0o644;
+pub const SET_META_RO_XATTR: &str = "user.duet.kept";
+
+/// `SetMeta` making a file read-only and giving it a `user.` xattr: the
+/// mode goes on with owner-write first (the kernel refuses a `user.` xattr
+/// on a file its owner cannot write), then exactly after the xattr.
+pub fn set_meta_read_only_with_xattr(world: &World) -> Scenario {
+    use std::os::unix::fs::PermissionsExt;
+    let target = world.root.join("dst/a.bin");
+    write_file(&target, &pattern(7, 5000));
+    std::fs::set_permissions(
+        &target,
+        std::fs::Permissions::from_mode(SET_META_RO_OLD_MODE),
+    )
+    .unwrap();
+    set_mtime(&target, T0);
+    Scenario::new(
+        JobKind::ChangeAttributes,
+        vec![Step::SetMeta {
+            target: vp(&target),
+            patch: MetaPatch {
+                mode: Some(SET_META_RO_NEW_MODE),
+                set_xattrs: std::collections::BTreeMap::from([(
+                    SET_META_RO_XATTR.to_string(),
+                    b"kept".to_vec(),
+                )]),
                 ..MetaPatch::default()
             },
             depends_on: None,
@@ -477,7 +519,7 @@ pub fn copy_tree(world: &World, verify: bool) -> Scenario {
 /// 16 MiB long with 8 KiB of data -- a leading 4 KiB run, one at 8 MiB,
 /// and a trailing hole -- beside an ordinary dense file. The copy must keep
 /// the holes; `model::check_carried_over` compares allocated blocks for
-/// every sparse source.
+/// the file the fixture declares sparse.
 pub fn sparse_copy(world: &World) -> Scenario {
     use std::os::unix::fs::{FileExt, MetadataExt};
     let src = world.root.join("src");
@@ -512,9 +554,10 @@ pub fn sparse_copy(world: &World) -> Scenario {
     ))
     .expect("plan_copy");
     let mut scenario = Scenario::planned(JobKind::Copy, plan);
-    scenario
-        .carried
-        .push(Carried::copied(&src, &dst.join("src")));
+    scenario.carried.push(Carried {
+        sparse: vec![PathBuf::from("sparse.img")],
+        ..Carried::copied(&src, &dst.join("src"))
+    });
     scenario
 }
 

@@ -654,10 +654,18 @@ impl Allowed {
                 // "mode applied, times not yet" is a legal crash state.
                 // Metadata lives on the inode: every name of it shows the
                 // change.
+                // A patch carrying xattrs has its mode applied with the
+                // owner-write bit first and exactly after the xattrs, so a
+                // crash in between shows that transient mode.
+                let has_xattrs = !patch.set_xattrs.is_empty() || !patch.remove_xattrs.is_empty();
+                let transient_mode = patch.mode.filter(|_| has_xattrs).map(|m| m | 0o200);
                 for name in self.names_of(&real(target)) {
                     for option in self.options(&name).into_iter().flatten() {
                         self.allow(&name, Some(patched(&option, patch.mode, None)));
                         self.allow(&name, Some(patched(&option, patch.mode, patch.modified)));
+                        if transient_mode.is_some() {
+                            self.allow(&name, Some(patched(&option, transient_mode, None)));
+                        }
                     }
                 }
             }
@@ -896,9 +904,12 @@ pub fn compare(expected: &Tree, actual: &Tree) -> Result<(), String> {
 /// before the job must be at the same relative path under `dest` after
 /// it: a directory as a directory with the same mode, a file with the
 /// same bytes, mode and mtime, a symlink as a symlink with the same text.
-/// A sparse file (fewer bytes allocated than its length) must arrive with
-/// no more blocks allocated than the source had: its holes kept, not
-/// written out as zeros (FR-OPS-05). For a move, the source must be gone. The only exceptions are the
+/// Each file in `sparse` (relative to `source`; the fixture made it sparse
+/// on purpose) must be sparse at the source and arrive with no more blocks
+/// allocated than the source had: its holes kept, not written out as zeros
+/// (FR-OPS-05). Only declared files are compared, so how a filesystem
+/// allocates ordinary files cannot fail a fixture. For a move, the source
+/// must be gone. The only exceptions are the
 /// entries the fixture declares `left_behind` -- special files, which
 /// must still be at the source exactly as they were and must not exist at
 /// the destination -- and, in a move, the directories above them.
@@ -909,6 +920,7 @@ pub fn check_carried_over(
     dest: &Path,
     moved: bool,
     left_behind: &[PathBuf],
+    sparse: &[PathBuf],
 ) -> Result<(), String> {
     let mut problems: Vec<String> = Vec::new();
     for (path, node) in &before.nodes {
@@ -947,9 +959,22 @@ pub fn check_carried_over(
                 arrived.display()
             )),
         }
-        if let (Node::File { len, .. }, Some(&source_blocks)) = (node, before.blocks.get(path))
-            && source_blocks * 512 < *len
-        {
+        if sparse.iter().any(|declared| declared == relative) {
+            let (Node::File { len, .. }, Some(&source_blocks)) = (node, before.blocks.get(path))
+            else {
+                problems.push(format!(
+                    "{}: declared sparse, but not a file",
+                    path.display()
+                ));
+                continue;
+            };
+            if source_blocks * 512 >= *len {
+                problems.push(format!(
+                    "{}: declared sparse, but the source has {source_blocks} blocks allocated \
+                     for {len} bytes -- the fixture tests nothing",
+                    path.display()
+                ));
+            }
             match after.blocks.get(&arrived) {
                 Some(&dest_blocks) if dest_blocks <= source_blocks => {}
                 dest_blocks => problems.push(format!(
