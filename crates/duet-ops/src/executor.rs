@@ -1178,9 +1178,10 @@ async fn run_step_with_retry(
                     // *this* job, not a queue that doesn't exist yet
                     // (T-5.1.13).
                     ctx.control.pause();
-                    let _ = ctx
-                        .events
-                        .send(JobEvent::QueuePausedForSpace { job_id: ctx.job_id });
+                    let _ = ctx.events.send(JobEvent::QueuePausedForSpace {
+                        job_id: ctx.job_id,
+                        path: e.path().cloned(),
+                    });
                     abandoned_partials.extend(partial_name);
                     continue;
                 }
