@@ -151,3 +151,91 @@ fn cross_device_move_of_a_tree_moves_everything_but_the_skipped_conflict() {
     // And the directories still holding the unmoved file are still there.
     assert!(src.join("keep").is_dir());
 }
+
+// -- An entry onto itself ---------------------------------------------------
+//
+// With an overwrite answer, a copy or move whose destination is the source
+// itself (the same path, a second hardlink, or the same directory reached
+// another way: a symlinked directory here, a bind mount in `privileged::`)
+// would replace the file with itself -- and a move that falls back to copy
+// and remove would then delete the only copy. The planner refuses it.
+
+fn overwrite() -> PlanOptions {
+    PlanOptions {
+        default_conflict: duet_ops::ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    }
+}
+
+#[track_caller]
+fn assert_same_file(result: Result<duet_ops::Plan, duet_ops::PlannerError>) {
+    match result {
+        Err(duet_ops::PlannerError::SameFile { .. }) => {}
+        other => panic!("an entry onto itself must be refused at plan time, got {other:?}"),
+    }
+}
+
+#[test]
+fn copy_of_a_file_into_its_own_directory_is_refused() {
+    let world = World::new();
+    let src = world.root.join("src");
+    write_file(&src.join("a.bin"), &pattern(20, 3000));
+    let before = world.capture();
+    assert_same_file(block_on(plan_copy(
+        &LocalFs,
+        &[vp(&src.join("a.bin"))],
+        &vp(&src),
+        overwrite(),
+        &CancelToken::new(),
+    )));
+    compare(&before, &world.capture()).unwrap();
+}
+
+#[test]
+fn move_onto_a_second_hardlink_of_the_same_file_is_refused() {
+    let world = World::new();
+    let src = world.root.join("src");
+    let dst = world.root.join("dst");
+    write_file(&src.join("a.bin"), &pattern(21, 3000));
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::hard_link(src.join("a.bin"), dst.join("a.bin")).unwrap();
+    let before = world.capture();
+    assert_same_file(block_on(plan_move(
+        &LocalFs,
+        &[vp(&src.join("a.bin"))],
+        &vp(&dst),
+        overwrite(),
+        &CancelToken::new(),
+    )));
+    assert_same_file(block_on(plan_copy(
+        &LocalFs,
+        &[vp(&src.join("a.bin"))],
+        &vp(&dst),
+        overwrite(),
+        &CancelToken::new(),
+    )));
+    compare(&before, &world.capture()).unwrap();
+}
+
+/// The unprivileged stand-in for a bind mount: the destination directory
+/// is the source's own directory under a second path.
+#[test]
+fn move_through_a_second_path_to_the_same_directory_is_refused() {
+    let world = World::new();
+    let src = world.root.join("src");
+    write_file(&src.join("a.bin"), &pattern(22, 3000));
+    write_file(&src.join("tree/b.bin"), &pattern(23, 3000));
+    let alias = world.root.join("alias");
+    std::os::unix::fs::symlink(&src, &alias).unwrap();
+    let before = world.capture();
+    for source in [src.join("a.bin"), src.join("tree")] {
+        assert_same_file(block_on(plan_move(
+            &LocalFs,
+            std::slice::from_ref(&vp(&source)),
+            &vp(&alias),
+            overwrite(),
+            &CancelToken::new(),
+        )));
+    }
+    compare(&before, &world.capture()).unwrap();
+}

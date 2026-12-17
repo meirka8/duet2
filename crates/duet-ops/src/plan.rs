@@ -22,9 +22,10 @@ use crate::step::Step;
 /// "the default" meant at plan time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PlanOptions {
-    /// Falls back to this policy for any conflict the user hasn't already
-    /// answered (design.md §9.3: "job-level default → per-conflict user
-    /// answer → apply to all answers" — this is the first tier).
+    /// The policy for any conflict nothing else has answered. The executor
+    /// asks a live resolver, when the job has one, *before* falling back
+    /// to this, so it applies to every conflict only in a job enqueued
+    /// without a resolver (see the crate doc's `conflict` entry).
     pub default_conflict: ConflictPolicy,
     /// FR-OPS-08: run post-copy verification (BLAKE3) as part of this job.
     pub verify: bool,

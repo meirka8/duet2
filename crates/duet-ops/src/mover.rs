@@ -99,6 +99,7 @@ use futures_util::StreamExt;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{
     CancelToken, Carry, HardlinkGraph, PlannerError, metadata_to_patch, non_regular_step,
+    refuse_same_file,
 };
 use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
@@ -189,6 +190,7 @@ pub async fn plan_move(
             .join(name)
             .map_err(|_| PlannerError::NoFileName(source.clone()))?;
         let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
+        refuse_same_file(fs, source, &meta, &dest).await?;
 
         // Whatever kind of entry this is: a rename carries a symlink (as
         // the link itself), a fifo, a socket or a device node as readily
