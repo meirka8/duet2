@@ -76,9 +76,21 @@ pub(crate) struct TreeView {
     /// Bumped by [`Self::reset`]; a listing that comes back for an older
     /// generation is dropped.
     generation: u64,
+    /// FR-NAV-02: whether this tree's panel is the active one -- a
+    /// filled cursor row, or a dashed `cursor_inactive` frame. Set by
+    /// the owning `FileTable` (see `FileTable::set_panel_active`).
+    panel_active: bool,
 }
 
 impl TreeView {
+    /// See the `panel_active` field; repaints only on a change.
+    pub(crate) fn set_panel_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.panel_active != active {
+            self.panel_active = active;
+            cx.notify();
+        }
+    }
+
     /// A tree rooted at `root` (normally `/`), nothing loaded yet.
     pub(crate) fn new(
         root: PathBuf,
@@ -102,6 +114,7 @@ impl TreeView {
                 Arc::new(vec!["folder".to_string(), "inode-directory".to_string()]),
             ),
             generation: 0,
+            panel_active: true,
         };
         tree.nodes.push(TreeNode {
             path: root,
@@ -410,9 +423,13 @@ impl TreeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let (cursor_bg, cursor_fg) = {
+        let (cursor_bg, cursor_fg, cursor_inactive) = {
             let tokens = TokenPalette::current(cx);
-            (tokens.color.cursor_bg, tokens.color.cursor_fg)
+            (
+                tokens.color.cursor_bg,
+                tokens.color.cursor_fg,
+                tokens.color.cursor_inactive,
+            )
         };
         let node_ix = self.visible[pos];
         let node = &self.nodes[node_ix];
@@ -469,8 +486,12 @@ impl TreeView {
                     }),
             )
             .child(div().flex_1().min_w_0().truncate().child(name));
-        if is_cursor {
+        if is_cursor && self.panel_active {
             row = row.bg(cursor_bg).text_color(cursor_fg);
+        } else if is_cursor {
+            row = row
+                .relative()
+                .child(crate::file_table::inactive_cursor_frame(cursor_inactive));
         }
         row.into_any_element()
     }

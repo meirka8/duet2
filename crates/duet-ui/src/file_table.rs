@@ -326,7 +326,7 @@ impl CursorPaint {
 /// so it takes no layout space and the row's cells do not shift by the
 /// border width when the panel loses focus. The row it is added to must
 /// be `relative()`.
-fn inactive_cursor_frame(color: gpui::Hsla) -> gpui::Div {
+pub(crate) fn inactive_cursor_frame(color: gpui::Hsla) -> gpui::Div {
     div()
         .absolute()
         .inset_0()
@@ -3589,6 +3589,9 @@ impl FileTable {
                 cx.notify();
             }
         });
+        if let Some(tree) = &self.tree {
+            tree.update(cx, |tree, cx| tree.set_panel_active(active, cx));
+        }
     }
 
     /// See [`Self::set_panel_active`].
