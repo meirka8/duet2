@@ -1,12 +1,19 @@
-//! Select by mask (FR-SEL-03, Num +) over a 100k-entry listing -- the M1
-//! exit demo's "select 100k files by mask".
+//! Select by mask (FR-SEL-03, Num +) over 100k- and 1M-entry listings --
+//! the M1 exit demo's "select 100k files by mask", and the largest listing
+//! NFR-06 sizes the panel for.
 //!
-//! Measures exactly what the panel runs on Enter in the Select group
-//! dialog: `DirectoryModel::set_selected_where` with a
-//! `duet_search::NameMask` predicate over every visible entry, plus the
-//! `clear_selection` that resets it between iterations. In-memory only,
-//! like `entry_store.rs`: the listing is already loaded when the user
-//! presses Num +, so filesystem cost is not part of this path.
+//! Measures the three steps `duet_ui::file_table::FileTable::apply_mask`
+//! runs, separately, because they run on different threads:
+//!
+//! - `snapshot` -- `DirectoryModel::visible_names`, on the UI thread;
+//! - `match/<mask>` -- `VisibleNames::matching_ids` with a
+//!   `duet_search::NameMask` (exact-name parse, as the dialog uses), on
+//!   the core runtime;
+//! - `apply` -- `DirectoryModel::set_selected_ids` with every id (the
+//!   worst case, `*.*`), back on the UI thread, after `clear_selection`.
+//!
+//! In-memory only, like `entry_store.rs`: the listing is already loaded
+//! when the user presses Num +.
 
 use std::time::Duration;
 
@@ -14,7 +21,6 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use duet_bench::corpus::{self, CorpusScale};
 use duet_index::{DirectoryModel, SortColumn};
 use duet_search::NameMask;
-use duet_types::EntryKind;
 
 const SEED: u64 = 0xD0E7_B3A5_C0DE_5EED;
 
@@ -27,31 +33,42 @@ const MASKS: [(&str, &str); 3] = [
 ];
 
 fn bench_select_by_mask(c: &mut Criterion) {
-    let plan = corpus::plan(CorpusScale::HundredK, SEED);
-    let mut model = DirectoryModel::new();
-    for e in &plan.entries {
-        model.entries_mut().push(&e.name, &e.metadata);
-    }
-    model.sort_by(SortColumn::Name, true);
+    for scale in [CorpusScale::HundredK, CorpusScale::OneM] {
+        let plan = corpus::plan(scale, SEED);
+        let mut model = DirectoryModel::new();
+        for e in &plan.entries {
+            model.entries_mut().push(&e.name, &e.metadata);
+        }
+        model.sort_by(SortColumn::Name, true);
+        let snapshot = model.visible_names();
 
-    let mut group = c.benchmark_group("select_by_mask_100k");
-    group.sample_size(20);
-    group.measurement_time(Duration::from_secs(5));
-    group.throughput(Throughput::Elements(model.order().len() as u64));
-    for (label, text) in MASKS {
-        let mask = NameMask::parse(text, false).expect("bench masks compile");
-        group.bench_with_input(BenchmarkId::from_parameter(label), &mask, |b, mask| {
+        let mut group = c.benchmark_group(format!("select_by_mask_{}", scale.label()));
+        group.sample_size(10);
+        group.measurement_time(Duration::from_secs(5));
+        group.throughput(Throughput::Elements(snapshot.len() as u64));
+
+        group.bench_function("snapshot", |b| {
+            b.iter(|| std::hint::black_box(model.visible_names()));
+        });
+        for (label, text) in MASKS {
+            let mask = NameMask::parse_exact(text, false).expect("bench masks compile");
+            group.bench_with_input(BenchmarkId::new("match", label), &mask, |b, mask| {
+                b.iter(|| {
+                    std::hint::black_box(
+                        snapshot.matching_ids(|name, is_dir| !is_dir && mask.matches(name)),
+                    )
+                });
+            });
+        }
+        let all = snapshot.matching_ids(|_, is_dir| !is_dir);
+        group.bench_function("apply", |b| {
             b.iter(|| {
                 model.clear_selection();
-                let changed = model.set_selected_where(true, |entries, id| {
-                    entries.kind(id) != EntryKind::Directory
-                        && mask.matches(entries.name(id).as_bytes())
-                });
-                std::hint::black_box(changed)
+                std::hint::black_box(model.set_selected_ids(true, &all))
             });
         });
+        group.finish();
     }
-    group.finish();
 }
 
 criterion_group!(benches, bench_select_by_mask);
