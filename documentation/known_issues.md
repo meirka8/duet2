@@ -659,28 +659,35 @@ come first for that reason; the first of them is closed.
   does differently from TC" below.
 - **FR-SEL-02: Space toggles the selection but does not compute a
   directory's size.** *Closed 2026-12-17 (branch
-  `feature/G3-selection-refresh-dirsize`)*: Space on a directory toggles
-  its selection and computes its recursive size on a worker thread; the
-  size cell reads "computing…" meanwhile, then the size, and the footer's
-  selected and total bytes count it, as TC's do. Leaving the directory,
-  a reread or closing the tab cancels the walk. What differs from TC:
-  the size is apparent bytes (hard links counted each time, symlinks
-  not followed, other filesystems not skipped); sorting by size still
-  orders directories by their inode size, not the computed one; a
-  subdirectory that cannot be read adds nothing instead of being
-  reported; and computed sizes are not kept across a reread or a
-  restart (T-3.2.8: a persisted cache keyed on the top directory's
-  `(dev, ino, mtime)` would serve stale sizes after a change deep
-  inside it).
+  `feature/G3-selection-refresh-dirsize`)*: Space on a directory selects
+  it and computes its recursive size; Space on a selected directory
+  deselects it without walking again. Walks run one at a time on one
+  worker per panel, in the order asked. The size cell reads "computing…"
+  meanwhile, then the size; the footer's selected and total bytes count
+  it, and sorting by Size orders directories by it, as TC's do.
+  Navigating away, a reread, Esc or closing the tab cancels pending
+  walks. **What a size counts (chosen semantics):** the apparent size of
+  the files below the directory, on the directory's own filesystem only
+  (like `du -x`: a mount point inside, such as `/proc`, a network share or
+  another disk, is not entered and adds nothing), a file with several
+  hard links once, symlinks as themselves (never followed). A
+  subdirectory that cannot be read adds nothing: the cell then reads
+  "≥ size" and a notice says how many folders were skipped. A directory
+  that cannot be read at all shows `<DIR>` again and a notice says why.
+  What differs from TC: TC enters mount points and counts each hard link;
+  computed sizes are not kept across a reread or a restart (T-3.2.8: a
+  persisted cache keyed on the top directory's `(dev, ino, mtime)` would
+  serve stale sizes after a change deep inside it).
 - **FR-SEL-04: the selection is cleared when a job finishes.** *Closed
   2026-12-17 (branch `feature/G3-selection-refresh-dirsize`)*: a reread
   keeps the selected entries that still exist selected and the cursor on
   its entry (on the same row if the entry is gone). The reread after a
   finished job follows `selection.restore_selection_after_operation`
-  (default on); the reread after a command-line command always keeps
+  (default on); every other reread -- F2 or Ctrl+R (`panel.reread`, as
+  in TC), the palette, the reread after a command-line command -- keeps
   the selection. Still open: the directory watcher (T-3.2.5) is not
   connected to the UI, so a change made outside Duet appears only after
-  a reread, and there is no reread key yet (`panel.reread` is unbound).
+  a reread.
 - **FR-NAV-06: the sort settings are ignored and sorting needs the
   mouse.** `panels.sort_directories_first`, `natural_sort` and
   `case_sensitive_sort` are read nowhere (directories are always first,
