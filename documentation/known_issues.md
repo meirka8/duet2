@@ -497,13 +497,13 @@ come first for that reason; the first of them is closed.
   Content is identical; the destination can run out of space. *To
   close:* walk `SEEK_DATA`/`SEEK_HOLE` on that rung too, with a test
   that compares allocated blocks.
-- **FR-OPS-02 / T-5.1.10: running out of space pauses the queue without
-  saying why, and nothing lifts the pause.** The engine pauses every
-  job and emits `JobEvent::QueuePausedForSpace`; `duet-ui` ignores the
-  event and never calls `QueueManager::resume_queue`. The job shows
-  "Paused"; `R` resumes that one job, but jobs still queued do not
-  start again until Duet is restarted. *To close:* one notice naming
-  the full filesystem, and a "resume queue" action.
+- **FR-OPS-02 / T-5.1.10: running out of space paused the queue without
+  saying why, and nothing lifted the pause.** *Closed 2026-12-17
+  (`feature/G3-queue-controls`)*: one persistent notice names the full
+  filesystem by its mount point, the operation manager shows the same
+  in a banner, and `Shift+R` there resumes the queue. Duet does not
+  watch free space itself: the user frees space, then resumes. A job
+  paused by hand before the disk filled stays paused on resume.
 - **FR-SEL-03: no select or unselect by mask, no mask history, no
   select-same-name.** Num + and Num − are unbound; `sel.by_mask` and
   `unsel.by_mask` are catalogue ids with no handler. *To close:* a mask
@@ -528,8 +528,10 @@ come first for that reason; the first of them is closed.
   "isn't wired up yet".
 - **FR-OPS-03: no current-file progress.** The operation manager shows
   the job's totals only; the per-file fields are always 0.
-- **FR-OPS-02: queued jobs cannot be reordered from the UI.** The
-  engine supports it for queued jobs and refuses it for running ones.
+- **FR-OPS-02: queued jobs could not be reordered from the UI.**
+  *Closed 2026-12-17 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
+  in the operation manager move a waiting job; a started job cannot be
+  moved and the manager says so.
 - **Smaller**: the cursor row looks the same in the active and the
   target panel (FR-NAV-02); "lock with directory changes allowed" has
   no behaviour of its own (FR-NAV-03); the footer counts directories in
