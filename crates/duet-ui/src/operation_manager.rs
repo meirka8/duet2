@@ -115,6 +115,14 @@
 //!   recomputed -- the whole point of `Workspace::job_progress` existing
 //!   as a cache is that this module (and the tray) can be O(job count)
 //!   per render instead of O(job count × sample history).
+//! - **The current-file line (FR-OPS-03) adds one `String` per live
+//!   row.** [`current_file_line`] writes the name (borrowed from the job's
+//!   plan by index, `O(1)`), the byte counts and the "(+N more)" count
+//!   into a single preallocated buffer; the two bars are plain `div`s
+//!   sized by a fraction and allocate nothing. The row's text work
+//!   (summary line, current-file line, bar fractions) measured at about
+//!   1 µs per row in a release build (`docs/perf-baseline.md`, T-5.2.2);
+//!   layout and paint are not in that figure.
 //!
 //! With realistically small job counts (a handful of concurrent
 //! operations, matching `COPY_MOVE_QUEUE_MAX_CONCURRENT`'s own
@@ -162,9 +170,11 @@
 
 use std::sync::Arc;
 
+use std::fmt::Write as _;
+
 use duet_ops::{
     Job, JobId, JobKind, JobOutcome, JobState, ProgressSnapshot, QueueError, QueueManager,
-    QueueMove,
+    QueueMove, Step,
 };
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
@@ -845,6 +855,99 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
     }
 }
 
+/// The row's current-file line (FR-OPS-03's "current file" half), for a
+/// `Running`/`Paused` job with a sample: the file the executor reports as
+/// current, how far into it the copy is, and how many other copies run
+/// beside it -- "report.pdf: 1.0 MB of 4.0 MB (+2 more)". The executor
+/// picks the *oldest-started* copy in flight as current, so the name holds
+/// steady while small files come and go next to a large one
+/// (`duet_ops::executor`'s "Current-file progress" section). Files that
+/// finished copying and wait only for a batched durability flush are not
+/// current; they add "syncing N", or make the whole line when nothing else
+/// is moving. `None` when there is nothing to say (between steps, paused).
+///
+/// One `String`, written in place: called once per live row per frame.
+fn current_file_line(job: &Job, progress: Option<ProgressSnapshot>) -> Option<String> {
+    if !matches!(
+        job.state,
+        JobState::Running { .. } | JobState::Paused { .. }
+    ) {
+        return None;
+    }
+    let sample = progress?;
+    let syncing = sample.files_awaiting_sync;
+    let Some(step) = sample.current_file_step else {
+        return (syncing > 0).then(|| {
+            format!(
+                "Syncing {syncing} file{} to disk\u{2026}",
+                if syncing == 1 { "" } else { "s" }
+            )
+        });
+    };
+    let mut line = String::with_capacity(96);
+    line.push_str(current_file_name(job, step).unwrap_or("Current file"));
+    line.push_str(": ");
+    write_byte_count(&mut line, sample.current_file_bytes_done);
+    line.push_str(" of ");
+    write_byte_count(&mut line, sample.current_file_bytes_total);
+    if sample.files_in_flight > 1 {
+        let _ = write!(line, " (+{} more)", sample.files_in_flight - 1);
+    }
+    if syncing > 0 {
+        let _ = write!(line, " \u{2022} syncing {syncing}");
+    }
+    Some(line)
+}
+
+/// The name of the file `step` copies, borrowed from the job's own plan --
+/// the source's name, which is what the user selected. `None` for an index
+/// the plan does not have or a step that is not a copy (neither should
+/// happen; the line then says "Current file").
+fn current_file_name(job: &Job, step: u32) -> Option<&str> {
+    match job.plan.steps.get(usize::try_from(step).ok()?)? {
+        Step::CopyFile { source, .. } | Step::Reflink { source, .. } => source.inner().file_name(),
+        _ => None,
+    }
+}
+
+/// `done / total` as a bar width in `0.0..=1.0`; an empty total reads as
+/// no progress rather than dividing by zero.
+fn fraction(done: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// How far a live job is overall: by bytes, or by files for a plan with
+/// no bytes to move (empty files, a delete).
+fn overall_fraction(job: &Job, sample: &ProgressSnapshot) -> f32 {
+    let totals = &job.plan.totals;
+    if totals.bytes > 0 {
+        fraction(sample.bytes_done, totals.bytes)
+    } else {
+        fraction(sample.files_done, totals.files)
+    }
+}
+
+/// A thin horizontal bar filled to `fraction`, in the theme's progress
+/// colours. Two `div`s and no text: nothing here allocates.
+fn progress_bar(fraction: f32, tokens: &TokenPalette) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(4.))
+        .rounded_sm()
+        .bg(tokens.color.progress_track)
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(fraction))
+                .rounded_sm()
+                .bg(tokens.color.progress_bar),
+        )
+}
+
 /// `mm:ss`, or `h:mm:ss` once an hour is reached -- a plain, dependency-
 /// free formatter; no existing formatter in this crate covers a duration
 /// in seconds (`file_table::write_byte_count` is bytes, not time).
@@ -866,12 +969,32 @@ fn format_eta_secs(total_secs: u64) -> String {
 /// `selected`, the current theme), the same "no reason for this to be a
 /// method" shape `crate::hotlist::HotlistRow` already establishes for its
 /// own per-row rendering.
+///
+/// A live job (`Running`/`Paused` with a sample) gets FR-OPS-03's two
+/// levels: a bar for the whole job under the summary line, then the
+/// current file's line and its own bar (see [`current_file_line`]).
 fn render_job_row(
     job: &Job,
     progress: Option<ProgressSnapshot>,
     selected: bool,
     tokens: &TokenPalette,
 ) -> impl IntoElement {
+    let live_sample = progress.filter(|_| {
+        matches!(
+            job.state,
+            JobState::Running { .. } | JobState::Paused { .. }
+        )
+    });
+    let overall = live_sample.map(|sample| overall_fraction(job, &sample));
+    let current_file = live_sample
+        .filter(|sample| sample.current_file_step.is_some())
+        .map(|sample| {
+            fraction(
+                sample.current_file_bytes_done,
+                sample.current_file_bytes_total,
+            )
+        });
+    let current_line = current_file_line(job, progress);
     div()
         .id(("operation-manager-row", job.id.0 as usize))
         .flex()
@@ -903,6 +1026,22 @@ fn render_job_row(
                 .text_color(tokens.color.statusbar_fg)
                 .child(progress_line(job, progress)),
         )
+        .when_some(overall, |this, overall| {
+            this.child(progress_bar(overall, tokens))
+        })
+        .when_some(current_line, |this, line| {
+            this.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(tokens.color.statusbar_fg)
+                    .child(line),
+            )
+        })
+        .when_some(current_file, |this, current| {
+            this.child(progress_bar(current, tokens))
+        })
 }
 
 #[cfg(test)]
@@ -1096,6 +1235,109 @@ mod tests {
         let line = progress_line(&j, Some(snapshot(3, 512, 256, Some(5))));
         assert!(line.starts_with("3/10 files"), "line was: {line}");
         assert!(line.contains("ETA 0:05"), "line was: {line}");
+    }
+
+    // -- current_file_line -----------------------------------------------------
+
+    fn local(path: &str) -> VPath {
+        VPath::local(duet_types::UnixPathBuf::new(path).unwrap())
+    }
+
+    /// A running copy job whose step 1 copies `/src/report.pdf`.
+    fn copy_job(state: JobState) -> Job {
+        let mut j = job(1, JobKind::Copy, state);
+        j.plan.steps = vec![
+            Step::CreateDir {
+                dest: local("/dst"),
+                mode: None,
+            },
+            Step::CopyFile {
+                source: local("/src/report.pdf"),
+                dest: local("/dst/report.pdf"),
+                size: 4 * 1024 * 1024,
+                conflict: None,
+            },
+        ];
+        j
+    }
+
+    fn current(step: u32, done: u64, total: u64, in_flight: u32) -> ProgressSnapshot {
+        ProgressSnapshot {
+            current_file_step: Some(step),
+            current_file_bytes_done: done,
+            current_file_bytes_total: total,
+            files_in_flight: in_flight,
+            ..snapshot(0, done, 0, None)
+        }
+    }
+
+    #[test]
+    fn current_file_line_names_the_file_and_its_progress() {
+        let j = copy_job(running(1));
+        let sample = current(1, 1024 * 1024, 4 * 1024 * 1024, 1);
+        assert_eq!(
+            current_file_line(&j, Some(sample)).as_deref(),
+            Some("report.pdf: 1.0 MB of 4.0 MB")
+        );
+    }
+
+    #[test]
+    fn current_file_line_counts_the_other_copies_in_flight() {
+        let j = copy_job(running(1));
+        let sample = current(1, 0, 4 * 1024 * 1024, 3);
+        let line = current_file_line(&j, Some(sample)).unwrap();
+        assert!(line.ends_with(" (+2 more)"), "line was: {line}");
+    }
+
+    #[test]
+    fn current_file_line_reports_files_waiting_for_their_flush() {
+        let j = copy_job(running(1));
+        let syncing_only = ProgressSnapshot {
+            files_awaiting_sync: 5,
+            ..snapshot(0, 0, 0, None)
+        };
+        assert_eq!(
+            current_file_line(&j, Some(syncing_only)).as_deref(),
+            Some("Syncing 5 files to disk\u{2026}")
+        );
+        let both = ProgressSnapshot {
+            files_awaiting_sync: 1,
+            ..current(1, 10, 100, 1)
+        };
+        let line = current_file_line(&j, Some(both)).unwrap();
+        assert!(line.ends_with(" \u{2022} syncing 1"), "line was: {line}");
+    }
+
+    #[test]
+    fn current_file_line_is_absent_with_nothing_to_say() {
+        // Between steps or paused: no current file, nothing syncing.
+        let j = copy_job(JobState::Paused { current_step: 1 });
+        assert_eq!(current_file_line(&j, Some(snapshot(0, 0, 0, None))), None);
+        // No sample yet.
+        assert_eq!(current_file_line(&j, None), None);
+        // A finished job never shows one, whatever the last sample said.
+        let done = copy_job(completed());
+        assert_eq!(current_file_line(&done, Some(current(1, 1, 2, 1))), None);
+    }
+
+    #[test]
+    fn current_file_line_falls_back_when_the_step_is_not_a_copy() {
+        let j = copy_job(running(0));
+        let line = current_file_line(&j, Some(current(0, 0, 10, 1))).unwrap();
+        assert!(line.starts_with("Current file: "), "line was: {line}");
+        let line = current_file_line(&j, Some(current(99, 0, 10, 1))).unwrap();
+        assert!(line.starts_with("Current file: "), "line was: {line}");
+    }
+
+    #[test]
+    fn bar_fractions_are_clamped_and_never_divide_by_zero() {
+        assert_eq!(fraction(0, 0), 0.0);
+        assert_eq!(fraction(5, 10), 0.5);
+        assert_eq!(fraction(20, 10), 1.0);
+        // A plan with no bytes (empty files) moves the bar by files.
+        let mut j = job(1, JobKind::Copy, running(0));
+        j.plan.totals.bytes = 0;
+        assert_eq!(overall_fraction(&j, &snapshot(5, 0, 0, None)), 0.5);
     }
 
     #[test]
