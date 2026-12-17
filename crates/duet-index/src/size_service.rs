@@ -311,7 +311,7 @@ mod tests {
             let sub = dir.path().join(format!("d{d}"));
             fs::create_dir(&sub).unwrap();
             for f in 0..200 {
-                fs::write(sub.join(format!("f{f}")), [b'x']).unwrap();
+                fs::write(sub.join(format!("f{f}")), b"x").unwrap();
             }
         }
         let handle = DirSizeService::new().compute(dir.path().to_path_buf());

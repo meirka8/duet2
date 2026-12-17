@@ -756,6 +756,15 @@ pub struct Workspace {
     /// `Failed`/`Cancelled` job can have made real, partial progress
     /// before stopping).
     pending_panel_refresh: bool,
+    /// Whether the pending reread keeps each panel's selection (FR-SEL-04):
+    /// set by every refresh that is not a job's, and by a finished job when
+    /// `restore_selection_after_operation` is on. A frame that has both
+    /// keeps it.
+    pending_refresh_keeps_selection: bool,
+    /// `selection.restore_selection_after_operation` (FR-SEL-04), read
+    /// once at startup: whether the reread after a finished job keeps the
+    /// selection. The cursor stays on its entry either way.
+    restore_selection_after_operation: bool,
 
     /// T-4.3.6's command palette: the fuzzy-searchable index over every
     /// registered command (`docs/commands.md`'s 302-entry catalogue) plus
@@ -1212,6 +1221,10 @@ impl Workspace {
             .as_deref()
             .map(load_default_conflict_choice)
             .unwrap_or(ConflictChoice::Ask);
+        let restore_selection_after_operation = settings_path
+            .as_deref()
+            .map(load_restore_selection_after_operation)
+            .unwrap_or(true);
 
         // T-5.3.5: the command line runs `terminal.shell` with the active
         // panel's directory as cwd; its history lives under the state dir.
@@ -1530,7 +1543,7 @@ impl Workspace {
                             if let Some((level, message)) = notice {
                                 this.push_pending_notice(level, message, cx);
                             }
-                            this.pending_panel_refresh = true;
+                            this.request_panel_refresh_after_job();
                             // A finished job stops sampling `Progress` for
                             // good -- see `job_progress`'s own doc comment
                             // for why this eviction matters (an
@@ -1599,6 +1612,8 @@ impl Workspace {
             pending_notice,
             pending_focus_restore: None,
             pending_panel_refresh: false,
+            pending_refresh_keeps_selection: false,
+            restore_selection_after_operation,
             palette_index,
             command_palette: None,
             palette_previous_focus: None,
@@ -4484,10 +4499,19 @@ impl Workspace {
         )
     }
 
+    /// The reread after a finished job (T-5.2.1): both panels, on the next
+    /// frame, keeping the selection only if
+    /// `selection.restore_selection_after_operation` says so (FR-SEL-04).
+    fn request_panel_refresh_after_job(&mut self) {
+        self.pending_panel_refresh = true;
+        self.pending_refresh_keeps_selection |= self.restore_selection_after_operation;
+    }
+
     /// Both panels reread on the next frame (a command, like a finished
-    /// job, may have changed either directory).
+    /// job, may have changed either directory), keeping their selection.
     pub(crate) fn request_panel_refresh(&mut self, cx: &mut Context<Self>) {
         self.pending_panel_refresh = true;
+        self.pending_refresh_keeps_selection = true;
         cx.notify();
     }
 
@@ -4717,9 +4741,10 @@ impl Render for Workspace {
             self.last_active_side = side;
         }
         if std::mem::take(&mut self.pending_panel_refresh) {
+            let keep_selection = std::mem::take(&mut self.pending_refresh_keeps_selection);
             for panel in [&self.left_panel, &self.right_panel] {
                 let table = panel.read(cx).active_table().clone();
-                table.update(cx, |table, cx| table.reread_current_dir(cx));
+                table.update(cx, |table, cx| table.reread_current_dir(keep_selection, cx));
             }
         }
 
@@ -5626,8 +5651,8 @@ fn conflict_dialog_overlay(
 /// FR-SEL-05's footer statistics. Files and directories are counted
 /// apart, as TC's footer does; neither byte figure includes a directory's
 /// own inode size (`SelectionStats::total_bytes`, `total_bytes_in_view`),
-/// so x never exceeds y. Directory bytes stay out until Space computes a
-/// directory's size (FR-SEL-02, T-3.2.8).
+/// so x never exceeds y. A directory whose size Space has computed
+/// (FR-SEL-02, T-3.2.8) counts with that size in both, as in TC.
 ///
 /// Shaped for Fluent (T-9.1.14): one whole message per variant, every
 /// number an argument, the noun chosen by a plural selector on the count
@@ -6208,6 +6233,20 @@ fn load_default_conflict_choice(path: &std::path::Path) -> ConflictChoice {
         })
 }
 
+/// Reads `selection.restore_selection_after_operation` (FR-SEL-04) from
+/// `settings.toml` at `path`, same fallback tolerance as
+/// [`load_splitter_ratio`].
+fn load_restore_selection_after_operation(path: &std::path::Path) -> bool {
+    duet_config::settings::load(path)
+        .and_then(|file| file.typed())
+        .map(|settings| settings.selection.restore_selection_after_operation)
+        .unwrap_or_else(|_| {
+            duet_config::Settings::default()
+                .selection
+                .restore_selection_after_operation
+        })
+}
+
 /// Reads `operations.delete_default` (T-5.2.6, FR-OPS-01/FR-CFG-07) from
 /// `settings.toml` at `path` and folds in `trash.enabled`, same fallback
 /// tolerance as [`load_mouse_mode`]. `docs/config-schema.md` documents that
@@ -6512,7 +6551,7 @@ mod tests {
         ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictScope, Journal, JournalRecord,
         StepOutcome,
     };
-    use duet_types::{EntryKind, Metadata, Timestamp};
+    use duet_types::{EntryId, EntryKind, Metadata, Timestamp};
     use duet_widgets::input::IndentInline;
 
     use super::*;
@@ -14195,11 +14234,227 @@ mod tests {
             let table = feed_rs_files(&workspace, vcx, dir.path());
             std::fs::remove_file(dir.path().join("sub/b.rs")).unwrap();
 
-            table.update(vcx, |table, cx| table.reread_current_dir(cx));
+            table.update(vcx, |table, cx| table.reread_current_dir(true, cx));
             wait_until(vcx, |vcx| table_names(vcx, &table) == ["a.rs"]);
             table.read_with(vcx, |table, _| {
                 assert!(table.fed_listing().is_some());
                 assert_eq!(table.current_dir(), dir.path());
+            });
+        });
+    }
+
+    /// FR-SEL-04 fixture: `keep.txt`, `gone.txt` and `cursor.txt` in a
+    /// fresh directory shown in the left panel, `keep.txt` and `gone.txt`
+    /// selected, the cursor on `cursor.txt`; then `gone.txt` is deleted
+    /// and `new.txt` created behind the panel's back.
+    fn selection_reread_fixture(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> (tempfile::TempDir, Entity<FileTable>) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["keep.txt", "gone.txt", "cursor.txt"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        focus_left_panel_at(workspace, vcx, dir.path());
+        let table =
+            workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+        table.update(vcx, |table, cx| {
+            table.state().update(cx, |state, _| {
+                let delegate = state.delegate_mut();
+                delegate.select_row_by_name_row("cursor.txt");
+                let model = delegate.model_mut();
+                let ids: Vec<EntryId> = model
+                    .ordered_names()
+                    .filter(|(_, name)| ["keep.txt", "gone.txt"].contains(name))
+                    .map(|(id, _)| id)
+                    .collect();
+                model.select_many(ids);
+            });
+        });
+        std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        std::fs::write(dir.path().join("new.txt"), b"new").unwrap();
+        (dir, table)
+    }
+
+    fn selected_names_of(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> Vec<String> {
+        table.read_with(vcx, |table, cx| {
+            let mut names: Vec<String> = table
+                .state()
+                .read(cx)
+                .delegate()
+                .selected_names()
+                .into_iter()
+                .collect();
+            names.sort();
+            names
+        })
+    }
+
+    fn wait_for_reread(vcx: &mut VisualTestContext, table: &Entity<FileTable>) {
+        wait_until(vcx, |vcx| {
+            table_names(vcx, table) == ["cursor.txt", "keep.txt", "new.txt"]
+                && table.read_with(vcx, |t, cx| !t.state().read(cx).delegate().loading(cx))
+        });
+    }
+
+    /// FR-SEL-04, `restore_selection_after_operation = true` (the
+    /// default): the reread after a job keeps what is still there
+    /// selected, drops what is gone, and the cursor stays on its entry.
+    #[gpui::test]
+    fn reread_keeps_surviving_selection(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_dir, table) = selection_reread_fixture(&workspace, vcx);
+            workspace.update(vcx, |ws, cx| {
+                ws.request_panel_refresh_after_job();
+                cx.notify();
+            });
+            wait_for_reread(vcx, &table);
+            assert_eq!(selected_names_of(vcx, &table), ["keep.txt"]);
+            let cursor = table.read_with(vcx, |t, cx| t.cursor_entry_name(cx));
+            assert_eq!(cursor.as_deref(), Some("cursor.txt"));
+            table.read_with(vcx, |t, cx| {
+                let stats = t.state().read(cx).delegate().model().selection_stats();
+                assert_eq!(
+                    (stats.count, stats.total_bytes),
+                    (1, "keep.txt".len() as u64)
+                );
+            });
+        });
+    }
+
+    /// FR-SEL-04 with `restore_selection_after_operation = false`: the
+    /// reread after a job clears the selection, but the cursor still stays
+    /// on its entry.
+    #[gpui::test]
+    fn post_job_reread_drops_the_selection_when_restore_is_off(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some("schema_version = 1\n\n[selection]\nrestore_selection_after_operation = false\n"),
+            |workspace, vcx, _data_dir| {
+                let (_dir, table) = selection_reread_fixture(&workspace, vcx);
+                workspace.update(vcx, |ws, cx| {
+                    ws.request_panel_refresh_after_job();
+                    cx.notify();
+                });
+                wait_for_reread(vcx, &table);
+                assert!(selected_names_of(vcx, &table).is_empty());
+                let cursor = table.read_with(vcx, |t, cx| t.cursor_entry_name(cx));
+                assert_eq!(cursor.as_deref(), Some("cursor.txt"));
+            },
+        );
+    }
+
+    /// FR-SEL-04: the setting governs only the reread after a job; any
+    /// other reread (here the one after a command-line command) keeps the
+    /// selection even with it off.
+    #[gpui::test]
+    fn other_rereads_keep_the_selection_when_restore_is_off(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some("schema_version = 1\n\n[selection]\nrestore_selection_after_operation = false\n"),
+            |workspace, vcx, _data_dir| {
+                let (_dir, table) = selection_reread_fixture(&workspace, vcx);
+                workspace.update(vcx, |ws, cx| ws.request_panel_refresh(cx));
+                wait_for_reread(vcx, &table);
+                assert_eq!(selected_names_of(vcx, &table), ["keep.txt"]);
+            },
+        );
+    }
+
+    /// FR-SEL-02: Space on a directory selects it and computes its
+    /// recursive size off the UI thread; the size cell, the panel's
+    /// "of y bytes" and the selected bytes all take it in.
+    #[gpui::test]
+    fn space_on_a_directory_shows_its_computed_size(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("file.txt"), vec![b'x'; 10]).unwrap();
+            let sub = dir.path().join("sub");
+            std::fs::create_dir_all(sub.join("deeper")).unwrap();
+            std::fs::write(sub.join("a.bin"), vec![b'a'; 1000]).unwrap();
+            std::fs::write(sub.join("deeper/b.bin"), vec![b'b'; 24]).unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            table.update(vcx, |t, cx| {
+                t.state().update(cx, |state, _| {
+                    state.delegate_mut().select_row_by_name_row("sub");
+                })
+            });
+            let size_cell = |vcx: &mut VisualTestContext| {
+                table.read_with(vcx, |t, cx| t.state().read(cx).delegate().size_cell("sub"))
+            };
+            assert_eq!(size_cell(vcx).as_deref(), Some("<DIR>"));
+
+            vcx.dispatch_action(crate::file_table::ToggleSelection);
+            wait_until(vcx, |vcx| {
+                table.read_with(vcx, |t, cx| {
+                    !t.state().read(cx).delegate().dir_size_pending()
+                })
+            });
+            assert_eq!(size_cell(vcx).as_deref(), Some("1.0 KB"));
+            table.read_with(vcx, |t, cx| {
+                let delegate = t.state().read(cx).delegate();
+                let stats = delegate.model().selection_stats();
+                assert_eq!((stats.count, stats.dirs, stats.total_bytes), (1, 1, 1024));
+                assert_eq!(delegate.total_bytes_in_view(), 1034);
+                // Space toggles in place, as before: the cursor stays.
+                assert_eq!(delegate.cursor_entry_name().as_deref(), Some("sub"));
+            });
+
+            // A second Space unselects it and computes afresh; the size stays.
+            vcx.dispatch_action(crate::file_table::ToggleSelection);
+            wait_until(vcx, |vcx| {
+                table.read_with(vcx, |t, cx| {
+                    !t.state().read(cx).delegate().dir_size_pending()
+                })
+            });
+            assert_eq!(size_cell(vcx).as_deref(), Some("1.0 KB"));
+            table.read_with(vcx, |t, cx| {
+                let stats = t.state().read(cx).delegate().model().selection_stats();
+                assert_eq!((stats.count, stats.total_bytes), (0, 0));
+            });
+        });
+    }
+
+    /// FR-SEL-02: leaving the directory while a size is being computed
+    /// cancels the walk and drops its pending state; a result that still
+    /// arrives is discarded by the listing generation check (and by
+    /// `finish_dir_size`, `a_directory_size_cell_goes_computing_then_computed`).
+    #[gpui::test]
+    fn navigating_away_cancels_a_directory_size(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let big = dir.path().join("big");
+            for d in 0..40 {
+                let sub = big.join(format!("d{d}"));
+                std::fs::create_dir_all(&sub).unwrap();
+                for f in 0..250 {
+                    std::fs::write(sub.join(format!("f{f}")), b"x").unwrap();
+                }
+            }
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::fs::create_dir(elsewhere.path().join("big")).unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            table.update(vcx, |t, cx| {
+                t.state().update(cx, |state, _| {
+                    state.delegate_mut().select_row_by_name_row("big");
+                })
+            });
+
+            vcx.dispatch_action(crate::file_table::ToggleSelection);
+            assert_eq!(table.read_with(vcx, |t, _| t.dir_size_jobs()), 1);
+
+            // Same name in the next directory: a stale result must not be
+            // applied to it.
+            navigate_panel_to(vcx, &table, elsewhere.path().to_path_buf());
+            table.read_with(vcx, |t, cx| {
+                let delegate = t.state().read(cx).delegate();
+                assert_eq!(t.dir_size_jobs(), 0);
+                assert!(!delegate.dir_size_pending());
+                assert_eq!(delegate.size_cell("big").as_deref(), Some("<DIR>"));
             });
         });
     }
