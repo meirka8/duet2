@@ -174,13 +174,13 @@ Row 3 is about a job that still has work to do, and its fixture is a `Skip` foll
 | `CreateDir` | 5 |
 | `Rename` | 5 |
 | `Link` | 5 |
-| `SetMeta` | 5 |
+| `SetMeta` | 6 (5 + the read-only-with-xattr mid-apply split 3b) |
 | `Remove` | 6 (5 + the `Recursive`-only mid-removal split into 3a/3b) |
 | `Verify` | 5 |
 | `Symlink` | 4 |
 | `WriteTrashInfo` | 5 |
 | `Skip` | 3 |
-| **Total rows** | **57** |
+| **Total rows** | **58** |
 
 Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own. Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
