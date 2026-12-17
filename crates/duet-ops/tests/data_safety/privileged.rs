@@ -686,6 +686,11 @@ fn dm_flakey_power_loss_mid_plain_copy_never_leaves_a_short_file_under_its_final
 
         // No short file under a final name.
         let check_destination = |context: &str| {
+            // A cut before the destination folder's own creation was
+            // flushed takes the folder away too; nothing in it to check.
+            if !arrived.exists() {
+                return;
+            }
             let after = Tree::capture(std::slice::from_ref(&arrived));
             for path in after.nodes.keys() {
                 if is_partial(path) || !path.is_file() {

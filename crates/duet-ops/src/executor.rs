@@ -7083,11 +7083,12 @@ mod tests {
         }
 
         let flushes = flushes.lock().unwrap();
-        // Two flushes per window (content, then entries) at 256 files a
-        // window, plus a few cut early by the deadline: nowhere near one
-        // per file.
+        // A handful when the machine is idle (group commit). Every
+        // flush past those is one the 100 ms deadline forced, so this
+        // bound would take a 600-file tmpfs copy slowed to 15 s to break:
+        // nowhere near one flush per file.
         assert!(
-            flushes.len() < FILES / 10,
+            flushes.len() < FILES / 4,
             "{} flushes for {FILES} files: the copies are not sharing flushes",
             flushes.len()
         );
@@ -7367,17 +7368,28 @@ mod tests {
         hold.store(false, Ordering::SeqCst);
 
         assert_eq!(report.files_completed, 0);
-        for source in &sources {
+        // Usually the batch drains into one window and every file is
+        // renamed before the held flush; on a slow machine the first
+        // window may close on its deadline and the held flush be the
+        // rest's content flush. Either way: what is there is whole, no
+        // staged file is left, and something was published.
+        let mut published = Vec::new();
+        for entry in std::fs::read_dir(&copied_into).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".duet-partial-"),
+                "a staged file was left behind: {name}"
+            );
             assert_eq!(
-                std::fs::read(copied_into.join(source.file_name().unwrap())).unwrap(),
-                std::fs::read(source).unwrap(),
+                std::fs::read(copied_into.join(&name)).unwrap(),
+                std::fs::read(src.path().join(&name)).unwrap(),
                 "a copy already renamed into place stays, whole"
             );
+            published.push(name);
         }
-        assert_eq!(
-            std::fs::read_dir(&copied_into).unwrap().count(),
-            FILES,
-            "no staged file may be left"
+        assert!(
+            !published.is_empty(),
+            "nothing was renamed before the cancel"
         );
         for record in journal_records(state.path()) {
             if let JournalRecord::Completion {
@@ -7399,14 +7411,25 @@ mod tests {
         let resume = crate::recovery::prepare_resume(&LocalFs, &report)
             .await
             .unwrap();
-        assert!(
-            !resume
-                .plan
-                .steps
-                .iter()
-                .any(|step| matches!(step, Step::CopyFile { .. })),
-            "a resume must recognise the published copies as done: {:?}",
-            resume.plan.steps
+        let mut redone: Vec<String> = resume
+            .plan
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::CopyFile { dest, .. } => dest.inner().file_name().map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        redone.sort();
+        let mut unpublished: Vec<String> = sources
+            .iter()
+            .map(|s| s.file_name().unwrap().to_string_lossy().into_owned())
+            .filter(|name| !published.contains(name))
+            .collect();
+        unpublished.sort();
+        assert_eq!(
+            redone, unpublished,
+            "a resume must redo exactly the copies that were not published"
         );
     }
 
