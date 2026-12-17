@@ -48,7 +48,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use duet_index::{
-    DirSizeService, DirectoryModel, FilterSpec, SizeCancel, SizeOutcome, SortColumn, extension_of,
+    DirSize, DirSizeQueue, DirectoryModel, FilterSpec, SizeCancel, SizeOutcome, SortColumn,
+    extension_of,
 };
 use duet_meta::EntryClass;
 use duet_search::NameMask;
@@ -458,9 +459,40 @@ pub struct FileTableDelegate {
     icons_unresolved: bool,
     /// FR-SEL-02: directories (`EntryId::index()`) whose size Space asked
     /// for and that have not come back yet -- their size cell reads
-    /// [`DIR_SIZE_COMPUTING`]. The computed sizes themselves live in the
-    /// model (`DirectoryModel::dir_size`).
-    dir_size_pending: HashSet<u32>,
+    /// [`DIR_SIZE_COMPUTING`] -- with the request each result must match
+    /// and the token that cancels its walk. The computed sizes themselves
+    /// live in the model (`DirectoryModel::dir_size`).
+    dir_size_pending: HashMap<u32, PendingDirSize>,
+    /// Computed sizes that are lower bounds (some subdirectory could not
+    /// be read): their cell reads "≥ …".
+    dir_size_partial: HashSet<u32>,
+    /// Source of [`PendingDirSize::request`]: never reset, so a result
+    /// can only ever match the one request that started it, whatever
+    /// listing is showing by the time it lands.
+    next_dir_size_request: u64,
+}
+
+/// One size walk Space started (FR-SEL-02).
+struct PendingDirSize {
+    request: u64,
+    /// `None` until the walk is queued
+    /// ([`FileTableDelegate::attach_dir_size_cancel`]).
+    cancel: Option<SizeCancel>,
+}
+
+/// What Space asks the panel to size: see
+/// [`FileTableDelegate::begin_cursor_dir_size`].
+pub(crate) struct DirSizeRequest {
+    pub(crate) id: EntryId,
+    pub(crate) name: String,
+    pub(crate) request: u64,
+}
+
+impl Drop for FileTableDelegate {
+    /// The listing is gone with its panel: stop its walks.
+    fn drop(&mut self) {
+        self.cancel_dir_sizes();
+    }
 }
 
 /// The size cell of a directory whose size is being computed (FR-SEL-02).
@@ -516,7 +548,9 @@ impl FileTableDelegate {
             icon_slots: Vec::new(),
             icon_by_key: HashMap::new(),
             icons_unresolved: false,
-            dir_size_pending: HashSet::new(),
+            dir_size_pending: HashMap::new(),
+            dir_size_partial: HashSet::new(),
+            next_dir_size_request: 0,
         };
         delegate.rebuild_row_text();
         delegate.set_cursor_row(Some(0));
@@ -685,8 +719,10 @@ impl FileTableDelegate {
     /// against an entirely new entry set.
     pub fn set_model(&mut self, model: DirectoryModel) {
         self.model = model;
-        // Pending sizes were for the old listing's ids.
-        self.dir_size_pending.clear();
+        // Pending and partial sizes were for the old listing's ids; their
+        // walks are of no use any more.
+        self.cancel_dir_sizes();
+        self.dir_size_partial.clear();
         self.cached_generation = u64::MAX;
         self.rebuild_row_text();
         // The new model carries its own sort (a restored session's, an
@@ -1590,7 +1626,8 @@ impl FileTableDelegate {
                 kind,
                 entries.size(id),
                 self.model.dir_size(id),
-                self.dir_size_pending.contains(&ix),
+                self.dir_size_partial.contains(&ix),
+                self.dir_size_pending.contains_key(&ix),
             );
             let size = SharedString::new(self.scratch.as_str());
             if kind == EntryKind::Directory {
@@ -1629,38 +1666,103 @@ impl FileTableDelegate {
         self.cached_generation = self.model.generation();
     }
 
-    /// Space on a directory (FR-SEL-02): the cursor entry's id and name if
-    /// it is a directory whose size is not already being computed, marked
-    /// pending so its size cell reads [`DIR_SIZE_COMPUTING`]. `None` on the
-    /// ".." row, on a file, or while that directory's size is in flight.
-    pub(crate) fn begin_cursor_dir_size(&mut self) -> Option<(EntryId, String)> {
+    /// Space on a directory (FR-SEL-02), called right after Space toggled
+    /// the cursor entry: if that entry is a directory Space has just
+    /// *selected*, marks it pending (its size cell reads
+    /// [`DIR_SIZE_COMPUTING`]) and returns what to walk. `None` -- no walk
+    /// -- on the ".." row, on a file, on a directory Space just
+    /// deselected, while that directory's size is already in flight, and
+    /// while the listing is still loading (the cursor entry may be about
+    /// to be replaced).
+    pub(crate) fn begin_cursor_dir_size(&mut self) -> Option<DirSizeRequest> {
+        if self.loading {
+            return None;
+        }
         let name = self.cursor_dir_name()?;
         let row = self.cursor_row?;
         let ix = *self.model.order().get(row)?;
-        if !self.dir_size_pending.insert(ix) {
+        let id = EntryId::new(ix);
+        if !self.model.is_selected(id) || self.dir_size_pending.contains_key(&ix) {
             return None;
         }
-        self.patch_size_cell(EntryId::new(ix));
-        Some((EntryId::new(ix), name))
+        self.next_dir_size_request += 1;
+        let request = self.next_dir_size_request;
+        self.dir_size_pending.insert(
+            ix,
+            PendingDirSize {
+                request,
+                cancel: None,
+            },
+        );
+        self.patch_size_cell(id);
+        Some(DirSizeRequest { id, name, request })
     }
 
-    /// A size computation finished: `Some(size)` records it in the model
-    /// (the footer totals follow), `None` (failed or cancelled) puts the
-    /// cell back to what it showed before.
-    pub(crate) fn finish_dir_size(&mut self, id: EntryId, size: Option<u64>) {
-        if !self.dir_size_pending.remove(&id.index()) {
-            return;
+    /// Hands request `request`'s cancel token to the pending entry; if
+    /// that request is no longer pending, cancels the walk at once.
+    pub(crate) fn attach_dir_size_cancel(&mut self, id: EntryId, request: u64, cancel: SizeCancel) {
+        match self.dir_size_pending.get_mut(&id.index()) {
+            Some(pending) if pending.request == request => pending.cancel = Some(cancel),
+            _ => cancel.cancel(),
         }
+    }
+
+    /// Request `request` finished: `Some(size)` records it in the model
+    /// (the footer totals follow; sorted by Size, the listing re-sorts with
+    /// the cursor kept on its entry), `None` (failed or cancelled) puts
+    /// the cell back to what it showed before. Returns whether the result
+    /// applied: a result whose request is no longer the pending one for
+    /// `id` (cancelled, superseded, another listing) is dropped.
+    pub(crate) fn finish_dir_size(
+        &mut self,
+        id: EntryId,
+        request: u64,
+        size: Option<DirSize>,
+    ) -> bool {
+        match self.dir_size_pending.get(&id.index()) {
+            Some(pending) if pending.request == request => {}
+            _ => return false,
+        }
+        self.dir_size_pending.remove(&id.index());
         if let Some(size) = size {
             let old = self.model.dir_size(id).unwrap_or(0);
-            self.model.set_dir_size(id, size);
+            self.model.set_dir_size(id, size.bytes);
+            if size.unreadable > 0 {
+                self.dir_size_partial.insert(id.index());
+            } else {
+                self.dir_size_partial.remove(&id.index());
+            }
+            let options = self.model.sort_options();
+            if options.column == SortColumn::Size {
+                self.model.sort_by(options.column, options.ascending);
+                self.rebuild_row_text();
+                self.sync_cursor_row_from_model();
+                return true;
+            }
             if self.cached_generation == self.model.generation()
                 && self.model.order().contains(&id.index())
             {
-                self.total_bytes_in_view = self.total_bytes_in_view - old + size;
+                self.total_bytes_in_view = self.total_bytes_in_view - old + size.bytes;
             }
         }
         self.patch_size_cell(id);
+        true
+    }
+
+    /// Cancels every pending size walk and puts their cells back (FR-SEL-02:
+    /// navigation, a reread, Esc). Returns whether there were any.
+    pub(crate) fn cancel_dir_sizes(&mut self) -> bool {
+        if self.dir_size_pending.is_empty() {
+            return false;
+        }
+        let pending: Vec<(u32, PendingDirSize)> = self.dir_size_pending.drain().collect();
+        for (ix, walk) in pending {
+            if let Some(cancel) = walk.cancel {
+                cancel.cancel();
+            }
+            self.patch_size_cell(EntryId::new(ix));
+        }
+        true
     }
 
     /// The size cell text of the entry named `name`, as drawn.
@@ -1674,19 +1776,20 @@ impl FileTableDelegate {
         self.row_text.get(row).map(|text| text.size.to_string())
     }
 
-    /// Whether a directory size is still being computed (FR-SEL-02).
+    /// How many directory sizes are being computed (FR-SEL-02).
     #[cfg(test)]
-    pub(crate) fn dir_size_pending(&self) -> bool {
-        !self.dir_size_pending.is_empty()
+    pub(crate) fn dir_sizes_in_flight(&self) -> usize {
+        self.dir_size_pending.len()
     }
 
-    /// Drops every pending size (navigation cancelled them), putting
-    /// their cells back.
-    pub(crate) fn abandon_dir_sizes(&mut self) {
-        let pending: Vec<u32> = self.dir_size_pending.drain().collect();
-        for ix in pending {
-            self.patch_size_cell(EntryId::new(ix));
-        }
+    /// The cancel tokens of the walks in flight, to check they were
+    /// cancelled.
+    #[cfg(test)]
+    pub(crate) fn dir_size_cancels(&self) -> Vec<SizeCancel> {
+        self.dir_size_pending
+            .values()
+            .filter_map(|pending| pending.cancel.clone())
+            .collect()
     }
 
     /// Rewrites the cached size text of `id`'s row, if it is in view --
@@ -1705,7 +1808,8 @@ impl FileTableDelegate {
             entries.kind(id),
             entries.size(id),
             self.model.dir_size(id),
-            self.dir_size_pending.contains(&id.index()),
+            self.dir_size_partial.contains(&id.index()),
+            self.dir_size_pending.contains_key(&id.index()),
         );
         if let Some(text) = self.row_text.get_mut(row) {
             text.size = SharedString::new(self.scratch.as_str());
@@ -2507,13 +2611,15 @@ pub(crate) fn write_size(out: &mut String, kind: EntryKind, bytes: u64) {
 }
 
 /// A row's size cell: [`write_size`], except that a directory shows its
-/// computed size once Space has computed one (FR-SEL-02) and
+/// computed size once Space has computed one (FR-SEL-02) -- prefixed
+/// "≥ " when `partial` (some subdirectory could not be read) -- and
 /// [`DIR_SIZE_COMPUTING`] while that is under way.
 fn write_entry_size(
     out: &mut String,
     kind: EntryKind,
     bytes: u64,
     computed: Option<u64>,
+    partial: bool,
     pending: bool,
 ) {
     if kind == EntryKind::Directory {
@@ -2522,6 +2628,9 @@ fn write_entry_size(
             return;
         }
         if let Some(size) = computed {
+            if partial {
+                out.push_str("\u{2265} ");
+            }
             write_byte_count(out, size);
             return;
         }
@@ -2741,7 +2850,10 @@ actions!(
 // (Escape) and `QuickFilterToggle` (`Ctrl+P`, this codebase's own choice
 // -- see `QuickSearchMode`'s doc comment) are the only two regime
 // -related *actions*.
-actions!(duet_file_table, [QuickSearchCancel, QuickFilterToggle]);
+actions!(
+    duet_file_table,
+    [QuickSearchCancel, QuickFilterToggle, Reread]
+);
 
 /// Registers [`FileTable`]'s keybindings. Called once from
 /// `workspace::run`, before any window opens -- see `bind_workspace_keys`
@@ -2810,6 +2922,10 @@ pub fn bind_file_table_keys(cx: &mut App) {
         KeyBinding::new("alt-left", HistoryBack, Some("FileTable")),
         KeyBinding::new("alt-right", HistoryForward, Some("FileTable")),
         KeyBinding::new("escape", QuickSearchCancel, Some("FileTable")),
+        // `panel.reread` (docs/keymap-tc.csv rows 14-15, TC's F2 and
+        // Ctrl+R): rereads the listing, keeping the selection (FR-SEL-04).
+        KeyBinding::new("f2", Reread, Some("FileTable")),
+        KeyBinding::new("ctrl-r", Reread, Some("FileTable")),
         KeyBinding::new("ctrl-p", QuickFilterToggle, Some("FileTable")),
         // T-4.2.5 view modes (`view.mode_*` in docs/keymap-tc.csv; Ctrl+3
         // is TC's Wide view, which FR-NAV-04 doesn't list -- Thumbnails
@@ -2895,27 +3011,15 @@ pub struct FileTable {
     /// T-5.3.7: set while this tab shows a fed search result set instead
     /// of `current_dir`'s own listing -- see [`FedListing`].
     fed: Option<FedListing>,
-    /// FR-SEL-02: cancel tokens of the directory sizes Space started in
-    /// this listing; [`Self::cancel_dir_sizes`] stops them when the
-    /// listing goes away (navigation, a reread, the tab closing).
-    dir_size_jobs: Vec<SizeCancel>,
-}
-
-impl Drop for FileTable {
-    fn drop(&mut self) {
-        for job in self.dir_size_jobs.drain(..) {
-            job.cancel();
-        }
-    }
-}
-
-/// The one directory-size service every panel shares (T-3.2.8). Its
-/// in-memory cache is not consulted: nothing feeds it watch events yet, and
-/// a top directory's `(dev, ino, mtime)` does not change when a file deep
-/// inside it grows, so Space always walks afresh, as TC does.
-fn dir_size_service() -> &'static Arc<DirSizeService> {
-    static SERVICE: OnceLock<Arc<DirSizeService>> = OnceLock::new();
-    SERVICE.get_or_init(DirSizeService::new)
+    /// FR-SEL-02: this panel's directory-size worker, started by the
+    /// first Space on a directory. One per panel, walking one directory at
+    /// a time in the order Space asked for them, as TC does. The walks in
+    /// flight and their cancel tokens live on the delegate
+    /// (`FileTableDelegate::dir_size_pending`). Not `DirSizeService`'s
+    /// cache: nothing feeds it watch events yet, and a top directory's
+    /// `(dev, ino, mtime)` does not change when a file deep inside it
+    /// grows, so Space always walks afresh, as TC does.
+    dir_size_queue: Option<DirSizeQueue>,
 }
 
 /// Where a fresh listing puts the cursor and what it selects: the cursor
@@ -3364,7 +3468,7 @@ impl FileTable {
             grid_scrolled_cursor: None,
             cut_sync: (u64::MAX, PathBuf::new(), false),
             fed: None,
-            dir_size_jobs: Vec::new(),
+            dir_size_queue: None,
         };
         this.set_view_mode(initial_view, cx);
         this
@@ -3846,7 +3950,9 @@ impl FileTable {
         });
     }
 
-    /// Space: toggle the cursor entry's selection in place.
+    /// Toggles the cursor entry's selection in place, nothing else: the
+    /// mouse's Ctrl+click and Windows-mode click. Space is
+    /// [`Self::toggle_selection_and_size`].
     fn toggle_selection(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
             state.delegate_mut().toggle_cursor_selection();
@@ -3855,77 +3961,169 @@ impl FileTable {
     }
 
     /// Space (`sel.toggle_and_size`, FR-SEL-02): toggles the cursor
-    /// entry's selection in place and, on a directory, computes its
-    /// recursive size. The walk runs on its own worker thread
-    /// (`DirSizeService::compute`); the core runtime waits for it and the
-    /// result comes back here, where it lands only if the listing is still
-    /// the one it was started for. Meanwhile the size cell reads
-    /// "computing…". Navigating away, a reread or closing the tab cancels
-    /// it ([`Self::cancel_dir_sizes`]). A failed walk (the directory
-    /// itself unreadable) puts `<DIR>` back and logs why.
-    fn toggle_selection_and_size(&mut self, cx: &mut Context<Self>) {
-        let (target, generation) = self.state.update(cx, |state, cx| {
+    /// entry's selection in place and, when that just selected a
+    /// directory, computes its recursive size (deselecting does not walk
+    /// again). The walk is queued on this panel's worker
+    /// ([`DirSizeQueue`]), which reports through a oneshot channel --
+    /// nothing waits parked -- and the result applies only if it is still
+    /// the pending request for that entry. Meanwhile the size cell reads
+    /// "computing…". Navigation, a reread, Esc or closing the tab cancels
+    /// it. A failed walk puts `<DIR>` back and says why in a notice; a walk
+    /// that had to skip unreadable subdirectories shows "≥ size" and says
+    /// so.
+    fn toggle_selection_and_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.state.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
             delegate.toggle_cursor_selection();
             let target = delegate.begin_cursor_dir_size();
             cx.notify();
-            (target, delegate.nav_generation())
+            target
         });
-        let Some((id, name)) = target else {
+        let Some(DirSizeRequest { id, name, request }) = target else {
             return;
         };
-        let handle = dir_size_service().compute(self.current_dir.join(&name));
-        self.dir_size_jobs.push(handle.canceller());
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.tokio_handle.spawn_blocking(move || {
-            let _ = tx.send(handle.recv());
-        });
-        let state = self.state.clone();
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await.unwrap_or(SizeOutcome::Cancelled);
-            let size = match outcome {
-                SizeOutcome::Done(size) => Some(size),
-                SizeOutcome::Cancelled => None,
-                SizeOutcome::Error(err) => {
-                    tracing::warn!(
-                        target: "duet_ui::file_table",
-                        "directory size of {name} not computed: {err}"
-                    );
-                    None
-                }
-            };
-            let _ = state.update(cx, |state, cx| {
-                let delegate = state.delegate_mut();
-                if delegate.nav_generation() != generation {
-                    return;
-                }
-                delegate.finish_dir_size(id, size);
+        let path = self.current_dir.join(&name);
+        if let Err(err) = self.dir_size_queue() {
+            self.state.update(cx, |state, cx| {
+                state.delegate_mut().finish_dir_size(id, request, None);
                 cx.notify();
+            });
+            window.push_notification(
+                Notification::error(format!(
+                    "Could not compute the size of \u{201c}{name}\u{201d}: {err}"
+                )),
+                cx,
+            );
+            return;
+        }
+        let Some(queue) = &self.dir_size_queue else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cancel = queue.submit(path, move |outcome| {
+            let _ = tx.send(outcome);
+        });
+        self.state.update(cx, |state, _| {
+            state
+                .delegate_mut()
+                .attach_dir_size_cancel(id, request, cancel);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.await.unwrap_or(SizeOutcome::Cancelled);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.dir_size_landed(id, request, &name, outcome, window, cx);
             });
         })
         .detach();
     }
 
-    /// How many directory sizes this listing has running (FR-SEL-02).
+    /// This panel's size worker, started on first use.
+    fn dir_size_queue(&mut self) -> std::io::Result<&DirSizeQueue> {
+        if self.dir_size_queue.is_none() {
+            self.dir_size_queue = Some(DirSizeQueue::new()?);
+        }
+        Ok(self.dir_size_queue.as_ref().expect("just set"))
+    }
+
+    /// Occupies this panel's size worker until the returned sender is
+    /// dropped or sent to, so a test can see a Space walk still queued.
     #[cfg(test)]
-    pub(crate) fn dir_size_jobs(&self) -> usize {
-        self.dir_size_jobs.len()
+    pub(crate) fn hold_dir_size_worker(&mut self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        self.dir_size_queue().expect("size worker").submit(
+            PathBuf::from("/nonexistent-duet-test-hold"),
+            move |_| {
+                let _ = rx.recv();
+            },
+        );
+        tx
+    }
+
+    /// A Space walk's outcome is back on the UI thread: applies it if it
+    /// is still wanted (see `FileTableDelegate::finish_dir_size`) and
+    /// tells the user about a failed or partial one.
+    fn dir_size_landed(
+        &mut self,
+        id: EntryId,
+        request: u64,
+        name: &str,
+        outcome: SizeOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let size = match &outcome {
+            SizeOutcome::Done(size) => Some(*size),
+            SizeOutcome::Cancelled | SizeOutcome::Error(_) => None,
+        };
+        let applied = self.state.update(cx, |state, cx| {
+            let applied = state.delegate_mut().finish_dir_size(id, request, size);
+            if applied
+                && size.is_some()
+                && let Some(row) = state.delegate().display_row()
+            {
+                state.scroll_to_row(row, cx);
+            }
+            cx.notify();
+            applied
+        });
+        if !applied {
+            return;
+        }
+        match outcome {
+            SizeOutcome::Done(size) if size.unreadable > 0 => {
+                let mut bytes = String::new();
+                write_byte_count(&mut bytes, size.bytes);
+                let message = if size.unreadable == 1 {
+                    format!(
+                        "\u{201c}{name}\u{201d} is at least {bytes}: 1 folder inside it \
+                         could not be read."
+                    )
+                } else {
+                    format!(
+                        "\u{201c}{name}\u{201d} is at least {bytes}: {} folders inside it \
+                         could not be read.",
+                        size.unreadable
+                    )
+                };
+                window.push_notification(Notification::warning(message), cx);
+            }
+            SizeOutcome::Error(err) => {
+                tracing::warn!(
+                    target: "duet_ui::file_table",
+                    "directory size of {name} not computed: {err}"
+                );
+                window.push_notification(
+                    Notification::error(format!(
+                        "Could not compute the size of \u{201c}{name}\u{201d}: {err}"
+                    )),
+                    cx,
+                );
+            }
+            SizeOutcome::Done(_) | SizeOutcome::Cancelled => {}
+        }
     }
 
     /// Stops every directory size Space started in this listing and puts
-    /// their cells back (FR-SEL-02: the computation is cancelled on
-    /// navigation).
-    fn cancel_dir_sizes(&mut self, cx: &mut Context<Self>) {
-        if self.dir_size_jobs.is_empty() {
-            return;
-        }
-        for job in self.dir_size_jobs.drain(..) {
-            job.cancel();
-        }
+    /// their cells back (FR-SEL-02: cancelled on navigation, a reread and
+    /// Esc). Returns whether there were any.
+    fn cancel_dir_sizes(&mut self, cx: &mut Context<Self>) -> bool {
         self.state.update(cx, |state, cx| {
-            state.delegate_mut().abandon_dir_sizes();
-            cx.notify();
-        });
+            let cancelled = state.delegate_mut().cancel_dir_sizes();
+            if cancelled {
+                cx.notify();
+            }
+            cancelled
+        })
+    }
+
+    /// Esc in the panel: ends a quick search if one runs, else cancels the
+    /// directory sizes being computed (FR-SEL-02).
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).delegate().quick_search.is_some() {
+            self.exit_quick_search(cx);
+        } else {
+            self.cancel_dir_sizes(cx);
+        }
     }
 
     /// Ins: toggle the cursor entry's selection, then advance -- the
@@ -5005,7 +5203,7 @@ impl Render for FileTable {
                 this.move_cursor_by_page(1, cx);
             }))
             .on_action(cx.listener(|this, _: &QuickSearchCancel, _window, cx| {
-                this.exit_quick_search(cx);
+                this.escape(cx);
             }))
             .on_action(cx.listener(|this, _: &QuickFilterToggle, _window, cx| {
                 this.toggle_quick_filter(cx);
@@ -5015,8 +5213,11 @@ impl Render for FileTable {
                     this.toggle_selection_and_advance(cx);
                 }),
             )
-            .on_action(cx.listener(|this, _: &ToggleSelection, _window, cx| {
-                this.toggle_selection_and_size(cx);
+            .on_action(cx.listener(|this, _: &ToggleSelection, window, cx| {
+                this.toggle_selection_and_size(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Reread, _window, cx| {
+                this.reread_current_dir(true, cx);
             }))
             .on_action(cx.listener(|this, _: &InvertSelection, _window, cx| {
                 this.with_selection(cx, FileTableDelegate::invert_selection);
@@ -6354,11 +6555,13 @@ mod tests {
         );
     }
 
-    /// FR-SEL-02's size cell: "computing…" while Space's walk runs, the
-    /// computed size once it lands (counted in the panel total), `<DIR>`
-    /// again if it is abandoned before it lands.
-    #[test]
-    fn a_directory_size_cell_goes_computing_then_computed() {
+    fn size_test_delegate() -> FileTableDelegate {
+        let mut delegate = FileTableDelegate::new(size_test_model());
+        delegate.set_loading(false);
+        delegate
+    }
+
+    fn size_test_model() -> DirectoryModel {
         let mut model = DirectoryModel::new();
         model
             .entries_mut()
@@ -6366,48 +6569,129 @@ mod tests {
         model
             .entries_mut()
             .push("dir", &meta(EntryKind::Directory, 4096, 0));
+        model
+            .entries_mut()
+            .push("other", &meta(EntryKind::Directory, 4096, 0));
         model.sort_by(SortColumn::Name, true);
-        let mut delegate = FileTableDelegate::new(model);
+        model
+    }
+
+    /// Space's toggle followed by its size request, as
+    /// `FileTable::toggle_selection_and_size` does it.
+    fn space(delegate: &mut FileTableDelegate) -> Option<DirSizeRequest> {
+        delegate.toggle_cursor_selection();
+        delegate.begin_cursor_dir_size()
+    }
+
+    fn done(bytes: u64, unreadable: u64) -> Option<DirSize> {
+        Some(DirSize { bytes, unreadable })
+    }
+
+    /// FR-SEL-02's size cell: "computing…" while Space's walk runs, the
+    /// computed size once it lands (counted in the panel total), back to
+    /// what it was if cancelled, "≥" when partial.
+    #[test]
+    fn a_directory_size_cell_goes_computing_then_computed() {
+        let mut delegate = size_test_delegate();
         assert!(delegate.select_row_by_name("dir"));
 
-        let (id, name) = delegate.begin_cursor_dir_size().expect("a directory");
-        assert_eq!(name, "dir");
+        let req = space(&mut delegate).expect("Space selected a directory");
+        assert_eq!(req.name, "dir");
         assert_eq!(
             delegate.size_cell("dir").as_deref(),
             Some(DIR_SIZE_COMPUTING)
         );
-        // Already in flight: a second Space does not start another.
-        assert!(delegate.begin_cursor_dir_size().is_none());
 
-        delegate.finish_dir_size(id, Some(2048));
+        assert!(delegate.finish_dir_size(req.id, req.request, done(2048, 0)));
         assert_eq!(delegate.size_cell("dir").as_deref(), Some("2.0 KB"));
         assert_eq!(delegate.total_bytes_in_view(), 2148);
+        assert_eq!(delegate.model().selection_stats().total_bytes, 2048);
 
-        // Recomputing replaces the size in the total, it does not add.
-        delegate
-            .begin_cursor_dir_size()
-            .expect("not pending any more");
+        // Space on the selected directory deselects it and does not walk.
+        assert!(space(&mut delegate).is_none());
+        assert_eq!(delegate.size_cell("dir").as_deref(), Some("2.0 KB"));
+        assert_eq!(delegate.model().selection_stats().total_bytes, 0);
+
+        // Selecting it again walks afresh; the new size replaces the old
+        // one in the total, and a partial result reads "≥".
+        let req = space(&mut delegate).expect("selected again");
+        assert!(delegate.finish_dir_size(req.id, req.request, done(1024, 2)));
         assert_eq!(
             delegate.size_cell("dir").as_deref(),
-            Some(DIR_SIZE_COMPUTING)
+            Some("\u{2265} 1.0 KB")
         );
-        delegate.finish_dir_size(id, Some(1024));
         assert_eq!(delegate.total_bytes_in_view(), 1124);
 
-        // Abandoned (navigation): back to what it showed before.
-        delegate
-            .begin_cursor_dir_size()
-            .expect("not pending any more");
-        delegate.abandon_dir_sizes();
-        assert_eq!(delegate.size_cell("dir").as_deref(), Some("1.0 KB"));
-        // A result for an abandoned computation is ignored.
-        delegate.finish_dir_size(id, Some(9999));
+        // Cancelled (navigation, Esc): back to what it showed before, and
+        // the token handed to the walk is cancelled.
+        delegate.toggle_cursor_selection();
+        let req = space(&mut delegate).expect("selected again");
+        let cancel = duet_index::DirSizeQueue::new()
+            .unwrap()
+            .submit(PathBuf::from("/nonexistent-duet-test"), |_| {});
+        delegate.attach_dir_size_cancel(req.id, req.request, cancel.clone());
+        assert!(delegate.cancel_dir_sizes());
+        assert!(cancel.is_cancelled());
+        assert_eq!(
+            delegate.size_cell("dir").as_deref(),
+            Some("\u{2265} 1.0 KB")
+        );
+        // Its result, arriving late, is dropped.
+        assert!(!delegate.finish_dir_size(req.id, req.request, done(9999, 0)));
         assert_eq!(delegate.total_bytes_in_view(), 1124);
 
         // Space on a file computes nothing.
         assert!(delegate.select_row_by_name("a"));
-        assert!(delegate.begin_cursor_dir_size().is_none());
+        assert!(space(&mut delegate).is_none());
         assert_eq!(delegate.size_cell("a").as_deref(), Some("100 B"));
+    }
+
+    /// A result applies only to the request that started it: not after
+    /// the listing was replaced (a reread), even if the new listing has an
+    /// entry at the same index, and no size is requested while a listing
+    /// loads.
+    #[test]
+    fn a_stale_size_result_never_lands_on_another_listing() {
+        let mut delegate = size_test_delegate();
+        assert!(delegate.select_row_by_name("dir"));
+        let req = space(&mut delegate).expect("a directory");
+
+        delegate.set_model(size_test_model());
+        delegate.set_loading(true);
+        assert_eq!(delegate.dir_sizes_in_flight(), 0);
+        assert!(!delegate.finish_dir_size(req.id, req.request, done(5000, 0)));
+        assert_eq!(delegate.model().dir_size(req.id), None);
+
+        // While loading, Space still toggles but asks for no size.
+        assert!(delegate.select_row_by_name("dir"));
+        assert!(space(&mut delegate).is_none());
+        assert!(delegate.model().is_selected(req.id));
+
+        // Loaded: a new request, and the old one still does not match it.
+        delegate.set_loading(false);
+        delegate.toggle_cursor_selection();
+        let fresh = space(&mut delegate).expect("a directory");
+        assert_ne!(fresh.request, req.request);
+        assert!(!delegate.finish_dir_size(req.id, req.request, done(5000, 0)));
+        assert!(delegate.finish_dir_size(fresh.id, fresh.request, done(7, 0)));
+        assert_eq!(delegate.model().dir_size(fresh.id), Some(7));
+    }
+
+    /// Sorted by Size, a landing size moves its directory into place and
+    /// the cursor stays on it.
+    #[test]
+    fn a_landing_size_resorts_when_sorted_by_size() {
+        let mut delegate = size_test_delegate();
+        delegate.model_mut().sort_by(SortColumn::Size, false);
+        delegate.rebuild_row_text();
+        delegate.sync_cursor_row_from_model();
+        assert!(delegate.select_row_by_name("other"));
+        let req = space(&mut delegate).expect("a directory");
+        assert!(delegate.finish_dir_size(req.id, req.request, done(1_000_000, 0)));
+        let order: Vec<&str> = delegate.model().ordered_names().map(|(_, n)| n).collect();
+        assert_eq!(order[0], "other");
+        assert_eq!(delegate.cursor_entry_name().as_deref(), Some("other"));
+        assert_eq!(delegate.size_cell("other").as_deref(), Some("976.6 KB"));
     }
 
     #[test]

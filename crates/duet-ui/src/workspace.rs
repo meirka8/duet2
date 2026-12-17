@@ -2045,6 +2045,11 @@ impl Workspace {
                 self.add_dir_to_hotlist_for_panel(self.palette_target_panel, window, cx);
                 true
             }
+            "panel.reread" => {
+                let table = panel.read(cx).active_table().clone();
+                table.update(cx, |table, cx| table.reread_current_dir(true, cx));
+                true
+            }
             "sel.same_name" | "sel.same_extension" => {
                 let f = if id.as_str() == "sel.same_name" {
                     file_table::FileTableDelegate::select_same_name
@@ -14780,7 +14785,7 @@ mod tests {
             vcx.dispatch_action(crate::file_table::ToggleSelection);
             wait_until(vcx, |vcx| {
                 table.read_with(vcx, |t, cx| {
-                    !t.state().read(cx).delegate().dir_size_pending()
+                    t.state().read(cx).delegate().dir_sizes_in_flight() == 0
                 })
             });
             assert_eq!(size_cell(vcx).as_deref(), Some("1.0 KB"));
@@ -14793,12 +14798,11 @@ mod tests {
                 assert_eq!(delegate.cursor_entry_name().as_deref(), Some("sub"));
             });
 
-            // A second Space unselects it and computes afresh; the size stays.
+            // A second Space deselects it without walking again; the size
+            // stays.
             vcx.dispatch_action(crate::file_table::ToggleSelection);
-            wait_until(vcx, |vcx| {
-                table.read_with(vcx, |t, cx| {
-                    !t.state().read(cx).delegate().dir_size_pending()
-                })
+            table.read_with(vcx, |t, cx| {
+                assert_eq!(t.state().read(cx).delegate().dir_sizes_in_flight(), 0);
             });
             assert_eq!(size_cell(vcx).as_deref(), Some("1.0 KB"));
             table.read_with(vcx, |t, cx| {
@@ -14808,46 +14812,114 @@ mod tests {
         });
     }
 
+    /// A directory `big` shown in the left panel with the cursor on it,
+    /// the panel's size worker held busy, and Space pressed: returns the
+    /// table, the cancel token of the walk Space queued (still waiting,
+    /// for certain) and the sender that frees the worker.
+    fn start_a_held_size_walk(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        dir: &Path,
+    ) -> (
+        Entity<FileTable>,
+        duet_index::SizeCancel,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        std::fs::create_dir(dir.join("big")).unwrap();
+        std::fs::write(dir.join("big/f"), b"x").unwrap();
+        focus_left_panel_at(workspace, vcx, dir);
+        let table =
+            workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+        let hold = table.update(vcx, |t, cx| {
+            t.state().update(cx, |state, _| {
+                state.delegate_mut().select_row_by_name_row("big");
+            });
+            t.hold_dir_size_worker()
+        });
+        vcx.dispatch_action(crate::file_table::ToggleSelection);
+        let cancels = table.read_with(vcx, |t, cx| {
+            t.state().read(cx).delegate().dir_size_cancels()
+        });
+        assert_eq!(cancels.len(), 1, "the walk must be queued");
+        assert!(!cancels[0].is_cancelled());
+        (table, cancels[0].clone(), hold)
+    }
+
+    /// Frees the held worker and lets anything it reports land.
+    fn release_size_worker(vcx: &mut VisualTestContext, hold: std::sync::mpsc::Sender<()>) {
+        hold.send(()).unwrap();
+        for _ in 0..5 {
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            vcx.background_executor.run_until_parked();
+        }
+    }
+
     /// FR-SEL-02: leaving the directory while a size is being computed
-    /// cancels the walk and drops its pending state; a result that still
-    /// arrives is discarded by the listing generation check (and by
-    /// `finish_dir_size`, `a_directory_size_cell_goes_computing_then_computed`).
+    /// cancels that walk's own token, and the next listing -- which has an
+    /// entry of the same name -- shows no size for it.
     #[gpui::test]
-    fn navigating_away_cancels_a_directory_size(cx: &mut TestAppContext) {
+    fn navigating_away_cancels_the_walk_and_drops_its_result(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let dir = tempfile::tempdir().unwrap();
-            let big = dir.path().join("big");
-            for d in 0..40 {
-                let sub = big.join(format!("d{d}"));
-                std::fs::create_dir_all(&sub).unwrap();
-                for f in 0..250 {
-                    std::fs::write(sub.join(format!("f{f}")), b"x").unwrap();
-                }
-            }
             let elsewhere = tempfile::tempdir().unwrap();
             std::fs::create_dir(elsewhere.path().join("big")).unwrap();
-            focus_left_panel_at(&workspace, vcx, dir.path());
-            let table =
-                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
-            table.update(vcx, |t, cx| {
-                t.state().update(cx, |state, _| {
-                    state.delegate_mut().select_row_by_name_row("big");
-                })
-            });
+            let (table, cancel, hold) = start_a_held_size_walk(&workspace, vcx, dir.path());
 
-            vcx.dispatch_action(crate::file_table::ToggleSelection);
-            assert_eq!(table.read_with(vcx, |t, _| t.dir_size_jobs()), 1);
-
-            // Same name in the next directory: a stale result must not be
-            // applied to it.
             navigate_panel_to(vcx, &table, elsewhere.path().to_path_buf());
+            assert!(cancel.is_cancelled());
+            release_size_worker(vcx, hold);
             table.read_with(vcx, |t, cx| {
                 let delegate = t.state().read(cx).delegate();
-                assert_eq!(t.dir_size_jobs(), 0);
-                assert!(!delegate.dir_size_pending());
+                assert_eq!(delegate.dir_sizes_in_flight(), 0);
                 assert_eq!(delegate.size_cell("big").as_deref(), Some("<DIR>"));
             });
         });
+    }
+
+    /// FR-SEL-02: Esc, with no quick search running, cancels the walk and
+    /// puts the cell back; the directory stays selected.
+    #[gpui::test]
+    fn esc_cancels_a_directory_size_walk(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let (table, cancel, hold) = start_a_held_size_walk(&workspace, vcx, dir.path());
+
+            vcx.dispatch_action(crate::file_table::QuickSearchCancel);
+            assert!(cancel.is_cancelled());
+            release_size_worker(vcx, hold);
+            table.read_with(vcx, |t, cx| {
+                let delegate = t.state().read(cx).delegate();
+                assert_eq!(delegate.dir_sizes_in_flight(), 0);
+                assert_eq!(delegate.size_cell("big").as_deref(), Some("<DIR>"));
+                assert_eq!(delegate.model().selection_stats().dirs, 1);
+            });
+        });
+    }
+
+    /// `panel.reread` (TC's F2): rereads the focused panel and keeps the
+    /// selection, whatever `restore_selection_after_operation` says.
+    #[gpui::test]
+    fn f2_rereads_and_keeps_the_selection(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some("schema_version = 1\n\n[selection]\nrestore_selection_after_operation = false\n"),
+            |workspace, vcx, _data_dir| {
+                let (_dir, table) = selection_reread_fixture(&workspace, vcx);
+                vcx.simulate_keystrokes("f2");
+                wait_for_reread(vcx, &table);
+                assert_eq!(selected_names_of(vcx, &table), ["keep.txt"]);
+                std::fs::write(table_dir(vcx, &table).join("later.txt"), b"l").unwrap();
+                vcx.simulate_keystrokes("ctrl-r");
+                wait_until(vcx, |vcx| {
+                    table_names(vcx, &table).contains(&"later.txt".to_string())
+                });
+                assert_eq!(selected_names_of(vcx, &table), ["keep.txt"]);
+            },
+        );
+    }
+
+    fn table_dir(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> PathBuf {
+        table.read_with(vcx, |t, _| t.current_dir().to_path_buf())
     }
 
     #[gpui::test]
