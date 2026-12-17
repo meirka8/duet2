@@ -10,8 +10,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::path::UnixPathBuf;
-
 /// A POSIX-style file type classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EntryKind {
@@ -113,8 +111,14 @@ pub struct Metadata {
     /// operations (design.md §9.3).
     pub dev: Option<u64>,
     pub ino: Option<u64>,
-    /// Symlink target, when `kind == Symlink` and the caller asked for it.
-    pub symlink_target: Option<UnixPathBuf>,
+    /// The text stored in the link, when `kind == Symlink` and the caller
+    /// asked for it: exactly what `readlink` returns, never resolved,
+    /// normalised or made absolute. `../sibling`, a dangling name and
+    /// `/a//b/../c` are all reported as written, because recreating a link
+    /// (a copy) or recognising one (crash recovery) needs the text itself
+    /// and not a path it may or may not resolve to. `None` when the target
+    /// was not asked for, could not be read, or is not valid UTF-8.
+    pub symlink_target: Option<String>,
     /// Extended attributes, lazily populated per `ListOpts`/FR-OPS-05.
     pub xattrs: Option<BTreeMap<String, Vec<u8>>>,
     /// Raw POSIX ACL text, when requested and available. Structured ACL

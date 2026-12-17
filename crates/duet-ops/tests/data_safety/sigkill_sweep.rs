@@ -29,7 +29,9 @@ use crate::harness::{
 };
 use crate::model::{check_finished, check_interrupted, check_no_content_lost};
 use crate::scenarios::{self, Scenario};
-use crate::sigkill_matrix::{finish_by_resume, inspect};
+use crate::sigkill_matrix::{
+    assert_reports_exactly, check_all_carried_over, finish_by_resume, inspect,
+};
 
 const STEP_BOUNDARIES: [&str; 4] = [
     "journal.intent.before_write",
@@ -57,13 +59,20 @@ fn model_matches_an_uninterrupted_run(
     let before = world.capture();
     let report = run_to_end(&world, &scenario.spec(&world, Backend::Local));
     assert!(
-        report.errors.is_empty() && report.skipped.is_empty(),
+        report.errors.is_empty(),
         "the fixture must run cleanly when nothing is injected: {report:?}"
     );
+    // Skips: none, unless the fixture holds something that cannot be
+    // carried over -- and then exactly those entries, each reported.
+    assert_reports_exactly(&report, &scenario.expected_skips, "an uninterrupted run");
     let after = world.capture();
     if let Err(why) = check_finished(&before, &scenario.plan, &after) {
         panic!("the model disagrees with an uninterrupted run:\n{why}");
     }
+    // And, not taking the plan's word for it: everything in the source is
+    // at the destination.
+    check_all_carried_over(&scenario, &before, &after)
+        .unwrap_or_else(|why| panic!("an uninterrupted run did not carry everything over:\n{why}"));
     assert!(after.partials().is_empty());
 }
 
@@ -139,6 +148,21 @@ fn cross_device_move_with_verification_survives_sigkill_at_every_step_boundary()
     });
 }
 
+/// A move across filesystems of a tree holding a fifo and a socket
+/// (FR-OPS-01), killed at every step boundary. Wherever the kill lands and
+/// however the job is then resumed: the two special files are still at
+/// the source, untouched, under the directories that hold them; nothing
+/// stands in for them at the destination; everything else has moved; and
+/// the resumed job reports all of it again, because the report the killed
+/// job would have shown died with it.
+#[test]
+fn cross_device_move_of_special_files_survives_sigkill_at_every_step_boundary() {
+    sweep(
+        World::with_second_device,
+        scenarios::move_special_tree_across_devices,
+    );
+}
+
 #[test]
 fn same_device_move_survives_sigkill_at_every_step_boundary() {
     sweep(World::new, scenarios::move_tree_same_device);
@@ -186,11 +210,7 @@ fn crash_during_recovery(new_world: fn() -> World, setup: impl Fn(&World) -> Sce
             if second_step >= decision.plan.steps.len() {
                 return;
             }
-            let remainder = Scenario {
-                plan: decision.plan.clone(),
-                kind: scenario.kind,
-                deletable: scenario.deletable.clone(),
-            };
+            let remainder = scenario.with_plan(decision.plan.clone());
             let before_second = world.capture();
             let spec = ChildSpec {
                 job_id: RESUME_JOB,

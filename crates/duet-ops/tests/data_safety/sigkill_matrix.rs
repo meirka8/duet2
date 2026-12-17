@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use duet_ops::{RecoveryReport, Step};
+use duet_ops::{JobReport, RecoveryReport, Step};
 use duet_vfs::LocalFs;
 
 use crate::harness::{
@@ -32,8 +32,8 @@ use crate::harness::{
     discard, resume, vp,
 };
 use crate::model::{
-    Node, StepStatus, Tree, check_finished, check_interrupted, check_no_content_lost, compare,
-    read_journal, real,
+    Node, StepStatus, Tree, check_carried_over, check_finished, check_interrupted,
+    check_no_content_lost, compare, read_journal, real,
 };
 use crate::scenarios::{self, CopyOpts, Scenario, StormKind};
 
@@ -149,6 +149,43 @@ pub fn inspect<'a>(world: &'a World, scenario: &'a Scenario, before: Tree) -> Cr
     }
 }
 
+/// The job reported exactly `expected` as skipped -- each entry once, and
+/// nothing else. For nearly every fixture `expected` is empty and this is
+/// "no skip at all"; for one holding special files it is "every one of
+/// them, and only them".
+#[track_caller]
+pub fn assert_reports_exactly(report: &JobReport, expected: &[PathBuf], context: &str) {
+    let mut reported: Vec<PathBuf> = report.skipped.iter().map(|skip| real(&skip.path)).collect();
+    reported.sort();
+    let mut expected = expected.to_vec();
+    expected.sort();
+    assert_eq!(
+        reported, expected,
+        "{context}: the entries reported as skipped are not the ones that were left out: \
+         {report:?}"
+    );
+}
+
+/// [`check_carried_over`] for every source the fixture's operation is
+/// supposed to carry across.
+pub fn check_all_carried_over(
+    scenario: &Scenario,
+    before: &Tree,
+    after: &Tree,
+) -> Result<(), String> {
+    for carried in &scenario.carried {
+        check_carried_over(
+            before,
+            after,
+            &carried.source,
+            &carried.dest,
+            carried.moved,
+            &carried.left_behind,
+        )?;
+    }
+    Ok(())
+}
+
 /// Resumes the crashed job the way the product does and requires the
 /// result to be exactly the finished job: every destination complete,
 /// every hardlink a hardlink, no scratch file, no journal left dangling,
@@ -167,9 +204,13 @@ pub fn finish_by_resume(crashed: &Crashed<'_>, backend: Backend) -> Option<Resum
     }) = &resumed
     {
         assert!(
-            report.errors.is_empty() && report.skipped.is_empty(),
+            report.errors.is_empty(),
             "a resume must finish the job cleanly, not report phantom failures: {report:?}"
         );
+        // No skip invented either -- and none swallowed: what the fixture
+        // cannot carry over is reported by the job that finishes it,
+        // since the interrupted job's own report died with the process.
+        assert_reports_exactly(report, &crashed.scenario.expected_skips, "the resumed job");
     }
     let finished = world.capture();
     let journal_has_the_job = !read_journal(&world.state, JOB).is_empty();
@@ -184,6 +225,9 @@ pub fn finish_by_resume(crashed: &Crashed<'_>, backend: Backend) -> Option<Resum
         panic!("after resume the tree is not the finished job:\n{why}");
     }
     if journal_has_the_job {
+        if let Err(why) = check_all_carried_over(crashed.scenario, &crashed.before, &finished) {
+            panic!("after resume, not everything in the source was carried over:\n{why}");
+        }
         for step in &plan.steps {
             if let Step::Link { source, dest, .. } = step {
                 assert_eq!(
@@ -945,6 +989,76 @@ fn symlink_sigkill_after_completion_record_step_is_stable() {
             assert_symlinked(c);
             assert!(!c.report().needs_attention());
         },
+    );
+}
+
+// -------------------------------------------------------------------- Skip
+
+/// The fifo is exactly what it was, and nothing was made in its place.
+#[track_caller]
+fn assert_left_alone(c: &Crashed<'_>) {
+    c.assert_unchanged("src/pipe");
+    assert_eq!(c.node("src/pipe"), Some(&Node::Special { kind: "fifo" }));
+    c.assert_absent("dst/pipe");
+    c.assert_no_partials();
+}
+
+/// The resume ran the `Skip` again, so the entry is in a report a user
+/// will actually see (`finish_by_resume` has already required that it is
+/// reported exactly once, with nothing else).
+#[track_caller]
+fn reported_again(resumed: &Option<Resumed>) {
+    let resumed = resumed.as_ref().expect("an interrupted job needs recovery");
+    assert!(resumed.decision.already_applied.is_empty());
+    let report = resumed
+        .report
+        .as_ref()
+        .expect("the skip must be run again, not inferred");
+    assert_eq!(report.skipped[0].reason, scenarios::SKIP_REASON);
+}
+
+#[test]
+fn skip_sigkill_before_intent_leaves_no_trace() {
+    row_then(
+        scenarios::skip_special,
+        Backend::Local,
+        "journal.intent.before_write@0",
+        |c| {
+            c.assert_status(0, "untouched");
+            assert_left_alone(c);
+        },
+        reported_again,
+    );
+}
+
+#[test]
+fn skip_sigkill_after_intent_before_completion_record_entry_untouched_and_reported_on_resume() {
+    row_then(
+        scenarios::skip_special,
+        Backend::Local,
+        "step.after_effect@0",
+        |c| {
+            c.assert_status(0, "in-flight");
+            assert_left_alone(c);
+        },
+        reported_again,
+    );
+}
+
+#[test]
+fn skip_sigkill_after_completion_record_resume_reports_the_entry_again() {
+    row_then(
+        scenarios::skip_special,
+        Backend::Local,
+        "journal.completion.after_fsync@0",
+        |c| {
+            c.assert_status(0, "skipped");
+            assert_left_alone(c);
+            // Not finished: `JobFinished` never made it, and the only
+            // report naming the fifo was in the process that died.
+            assert!(c.report().needs_attention());
+        },
+        reported_again,
     );
 }
 

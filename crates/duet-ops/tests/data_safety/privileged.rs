@@ -228,6 +228,16 @@ fn move_onto(world: &World, device_root: &Path) -> (Scenario, PathBuf) {
             &pattern(700 + i, 256 * 1024),
         );
     }
+    // And a link beside every tenth file (FR-OPS-01): a link has no
+    // content to lose, but it is an entry, and a move that removed the old
+    // one before the new one was on the platter would lose it.
+    for i in (0..40u64).step_by(10) {
+        std::os::unix::fs::symlink(
+            format!("f{i:02}.bin"),
+            src.join(format!("d{}/link{i:02}", i % 4)),
+        )
+        .unwrap();
+    }
     let dst = device_root.join("dst");
     std::fs::create_dir_all(&dst).unwrap();
     let plan = block_on(plan_move(
@@ -238,14 +248,7 @@ fn move_onto(world: &World, device_root: &Path) -> (Scenario, PathBuf) {
         &CancelToken::new(),
     ))
     .unwrap();
-    (
-        Scenario {
-            plan,
-            kind: JobKind::Move,
-            deletable: Vec::new(),
-        },
-        dst,
-    )
+    (Scenario::planned(JobKind::Move, plan), dst)
 }
 
 /// Blocks until the job's journal holds at least `records` records.
@@ -278,6 +281,26 @@ fn assert_every_file_survives(before: &Tree, world: &World, dst: &Path, context:
     roots.push(dst.to_path_buf());
     let after = Tree::capture(&roots);
     check_no_content_lost(before, &after, &[]).unwrap_or_else(|why| panic!("{context}: {why}"));
+    // Likewise every symlink: still at its source, or at its destination,
+    // with the text it had.
+    let src = world.root.join("src");
+    for (path, node) in &before.nodes {
+        if !matches!(node, crate::model::Node::Symlink { .. }) {
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(&src) else {
+            continue;
+        };
+        let arrived = dst.join("src").join(relative);
+        assert!(
+            after.get(path) == Some(node) || after.get(&arrived) == Some(node),
+            "{context}: the symlink {} is at neither its source nor its destination \
+             (source: {:?}, destination: {:?})",
+            path.display(),
+            after.get(path),
+            after.get(&arrived)
+        );
+    }
 }
 
 #[test]
