@@ -100,6 +100,14 @@ impl SizeHandle {
         self.cancel_flag.store(true, Ordering::Relaxed);
     }
 
+    /// A cloneable token that cancels this computation, for a caller that
+    /// hands the handle itself to another thread to wait on (the panel
+    /// waits on the core runtime and keeps the token to cancel on
+    /// navigation).
+    pub fn canceller(&self) -> SizeCancel {
+        SizeCancel(Arc::clone(&self.cancel_flag))
+    }
+
     pub fn recv(&self) -> SizeOutcome {
         self.result
             .recv()
@@ -108,6 +116,17 @@ impl SizeHandle {
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<SizeOutcome> {
         self.result.recv_timeout(timeout).ok()
+    }
+}
+
+/// See [`SizeHandle::canceller`].
+#[derive(Clone)]
+pub struct SizeCancel(Arc<AtomicBool>);
+
+impl SizeCancel {
+    /// Same as [`SizeHandle::cancel`].
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -203,6 +222,11 @@ impl DirSizeService {
 /// can't blow the worker thread's stack, checking `cancel` before every
 /// directory entry -- the promptness T-3.2.8's AC asks to be demonstrated,
 /// not just claimed.
+///
+/// Only an unreadable *root* is an error. A subdirectory that cannot be
+/// read (no permission, removed mid-walk) adds nothing and the walk goes
+/// on, as `du` and Total Commander do: one unreadable folder deep inside
+/// a home directory must not make the whole size unavailable.
 fn walk(root: &Path, cancel: &AtomicBool) -> SizeOutcome {
     let mut total: u64 = 0;
     let mut stack = vec![root.to_path_buf()];
@@ -210,7 +234,10 @@ fn walk(root: &Path, cancel: &AtomicBool) -> SizeOutcome {
     while let Some(dir) = stack.pop() {
         let read_dir = match fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(e) => return SizeOutcome::Error(format!("{}: {e}", dir.display())),
+            Err(e) if dir == root => {
+                return SizeOutcome::Error(format!("{}: {e}", dir.display()));
+            }
+            Err(_) => continue,
         };
         for entry in read_dir {
             if cancel.load(Ordering::Relaxed) {
@@ -245,6 +272,56 @@ mod tests {
         let handle = service.compute(dir.path().to_path_buf());
         let outcome = handle.recv();
         assert_eq!(outcome, SizeOutcome::Done(350));
+    }
+
+    #[test]
+    fn an_unreadable_subdirectory_is_skipped_not_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), vec![b'x'; 100]).unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("b.txt"), vec![b'y'; 250]).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root (or CAP_DAC_OVERRIDE) reads it anyway; then all 350 count.
+        let readable = fs::read_dir(&locked).is_ok();
+
+        let outcome = DirSizeService::new()
+            .compute(dir.path().to_path_buf())
+            .recv();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = if readable { 350 } else { 100 };
+        assert_eq!(outcome, SizeOutcome::Done(expected));
+    }
+
+    #[test]
+    fn an_unreadable_root_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = DirSizeService::new()
+            .compute(dir.path().join("missing"))
+            .recv();
+        assert!(matches!(outcome, SizeOutcome::Error(_)), "{outcome:?}");
+    }
+
+    #[test]
+    fn the_canceller_stops_the_walk_like_the_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in 0..50 {
+            let sub = dir.path().join(format!("d{d}"));
+            fs::create_dir(&sub).unwrap();
+            for f in 0..200 {
+                fs::write(sub.join(format!("f{f}")), [b'x']).unwrap();
+            }
+        }
+        let handle = DirSizeService::new().compute(dir.path().to_path_buf());
+        handle.canceller().cancel();
+        let outcome = handle.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Either it was stopped, or it had already finished the 10k files.
+        assert!(
+            outcome == SizeOutcome::Cancelled || outcome == SizeOutcome::Done(10_000),
+            "{outcome:?}"
+        );
     }
 
     #[test]
