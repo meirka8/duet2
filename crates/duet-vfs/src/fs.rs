@@ -7,7 +7,9 @@ use duet_types::{Caps, MetaPatch, Metadata, Result, VPath};
 use futures_core::stream::BoxStream;
 
 use crate::{AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry};
-use crate::{ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts};
+use crate::{
+    ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
+};
 
 /// A mounted filesystem backend: local disk, an archive opened as a
 /// directory, or a remote protocol (SFTP/FTP/WebDAV/S3/SMB).
@@ -409,5 +411,30 @@ pub trait FileSystem: Send + Sync {
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let _ = p;
         Ok(SyncFsOutcome::Unsupported)
+    }
+
+    /// Opens `p` (a regular file just written) for a later, authoritative
+    /// check of its content's durability -- see [`SyncHandle`]. `Ok(None)`
+    /// when the backend has no such handle (the provided implementation),
+    /// or cannot spare one right now (`LocalFs` caps how many it keeps
+    /// open): the caller then uses [`Self::sync`] on the path, which is
+    /// right unless the file's in-memory state was evicted or its error
+    /// already reported to someone else in between.
+    ///
+    /// # Errors
+    /// As for opening `p` for reading.
+    async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
+        let _ = p;
+        Ok(None)
+    }
+
+    /// How much written data the backend still holds unflushed, all
+    /// filesystems together, if it can tell (`LocalFs`: the kernel's
+    /// `Dirty` + `Writeback`). A whole-filesystem flush has to write all of
+    /// it that is on the flushed filesystem, so a caller with little data
+    /// of its own skips [`Self::sync_fs`] when this is large. `None` (the
+    /// provided implementation): unknown.
+    fn pending_writeback_bytes(&self) -> Option<u64> {
+        None
     }
 }

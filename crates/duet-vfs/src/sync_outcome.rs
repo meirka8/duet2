@@ -12,9 +12,42 @@
 /// attempted and failed is `Err`, never `Unsupported`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncFsOutcome {
-    /// Everything written to the filesystem containing the path before the
-    /// call -- file contents and directory entries alike -- is durable.
-    Synced,
+    /// The filesystem containing the path has been flushed: every directory
+    /// entry made before the call is durable, and so is file content
+    /// *unless* its writeback failed and some other caller (another
+    /// program's `syncfs`, an earlier flush) has already been told -- a
+    /// whole-filesystem flush reports each writeback error once, to
+    /// whoever asks first. A caller that must vouch for one file's content
+    /// asks that file ([`SyncHandle::sync_data`]) afterwards; the flush
+    /// has made that cheap.
+    Synced {
+        /// `st_dev` of the filesystem that was flushed, as the descriptor
+        /// the flush went through saw it; `None` if the backend cannot say.
+        device: Option<u64>,
+    },
     /// The backend cannot do this; fall back to per-path `sync`.
     Unsupported,
+}
+
+/// An open handle on a file whose content a caller is about to vouch for,
+/// from [`FileSystem::sync_handle`](crate::FileSystem::sync_handle).
+///
+/// Held from just after the file is written until its durability is
+/// decided. Two things make that the authoritative check, where a path
+/// opened later is not: a writeback error on the file is reported to every
+/// descriptor that was open when it happened, whoever else hears of it
+/// first; and an open descriptor keeps the file's in-memory state (where
+/// that error is recorded) from being evicted in between.
+///
+/// Both methods block: call them from a thread that may.
+pub trait SyncHandle: Send + Sync {
+    /// Asks for writeback of the file's dirty content to start, without
+    /// waiting for it. Best effort: a failure here is reported by
+    /// [`Self::sync_data`].
+    fn start_writeback(&self);
+
+    /// Waits until the file's content is durable (`fdatasync(2)`). `Err`
+    /// if it is not -- including a writeback that failed since the handle
+    /// was opened, or before and unreported.
+    fn sync_data(&self) -> duet_types::Result<()>;
 }

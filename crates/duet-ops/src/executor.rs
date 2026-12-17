@@ -762,10 +762,15 @@ pub async fn execute(
     let default_conflict = plan.options.default_conflict;
     let durable_publish =
         needs_durable_publish(&plan) || plan.options.durability == Durability::PerFile;
-    let sync_window = (plan.options.durability == Durability::Batched
+    let wants_window = plan.options.durability == Durability::Batched
         && !durable_publish
-        && plan.steps.iter().any(is_copy_class))
-    .then(|| SyncWindow::spawn(Arc::clone(&fs)));
+        && plan.steps.iter().any(is_copy_class);
+    let sync_window = wants_window
+        .then(|| SyncWindow::spawn(Arc::clone(&fs)))
+        .flatten();
+    // No window could be started: every copy is made durable on its own,
+    // which keeps the guarantee at the per-file price.
+    let durable_publish = durable_publish || (wants_window && sync_window.is_none());
     let ctx = ExecutorContext {
         fs,
         job_id,
@@ -970,6 +975,10 @@ async fn wait_out_pause(ctx: &ExecutorContext) -> ControlState {
             ControlState::Cancelled => return ControlState::Cancelled,
             ControlState::Paused => {
                 if !announced {
+                    // Nothing more will join the window while paused.
+                    if let Some(window) = &ctx.sync_window {
+                        window.flush_soon();
+                    }
                     let _ = ctx.events.send(JobEvent::Paused { job_id: ctx.job_id });
                     announced = true;
                 }
@@ -1254,6 +1263,12 @@ async fn run_step_with_retry(
                     // *this* job, not a queue that doesn't exist yet
                     // (T-5.1.13).
                     ctx.control.pause();
+                    // Copies already staged and waiting for the window
+                    // should not sit on space while the job waits for
+                    // some: flush them now rather than at the deadline.
+                    if let Some(window) = &ctx.sync_window {
+                        window.flush_soon();
+                    }
                     let _ = ctx.events.send(JobEvent::QueuePausedForSpace {
                         job_id: ctx.job_id,
                         path: e.path().cloned(),
@@ -2775,7 +2790,19 @@ async fn copy_file_step(
         // The buffered fallback's commit already `fsync`'d what it
         // staged; only the accelerated path leaves it in the page cache.
         if !is_fallback_copy {
-            let durable = participant.park(SyncTarget::Data(partial.clone()), expected_size);
+            // The descriptor the window checks this file's own writeback
+            // through: opened now, before anyone can flush and be told of
+            // an error that is this file's (`crate::durability`).
+            let handle = match ctx.fs.sync_handle(&partial).await {
+                Ok(handle) => handle,
+                Err(e) => {
+                    take_back_credit();
+                    let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
+                    return Err(e);
+                }
+            };
+            let durable =
+                participant.park(SyncTarget::Data(partial.clone()), expected_size, handle);
             // T-10.2.1 crash point: staged, waiting in the window, not
             // yet known durable.
             duet_vfs::failpoint::hit("copy.awaiting_data_sync", u64::from(step_index));
@@ -2832,7 +2859,7 @@ async fn copy_file_step(
     if let Some((_, participant)) = batched
         && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
     {
-        let durable = participant.park(SyncTarget::Entry(published_dir.clone()), 0);
+        let durable = participant.park(SyncTarget::Entry(published_dir.clone()), 0, None);
         // T-10.2.1 crash point: renamed into place, the directory entry not
         // yet known durable.
         duet_vfs::failpoint::hit("copy.awaiting_entry_sync", u64::from(step_index));
@@ -7165,6 +7192,9 @@ mod tests {
             self.per_path_syncs.fetch_add(1, Ordering::SeqCst);
             LocalFs.sync(p).await
         }
+        async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn duet_vfs::SyncHandle>>> {
+            LocalFs.sync_handle(p).await
+        }
         async fn sync_fs(&self, p: &VPath) -> Result<duet_vfs::SyncFsOutcome> {
             let present = std::fs::read_dir(&self.watch)
                 .map(|entries| {
@@ -7251,8 +7281,8 @@ mod tests {
 
         let flushes = flushes.lock().unwrap();
         // A handful when the machine is idle (group commit). Every
-        // flush past those is one the 100 ms deadline forced, so this
-        // bound would take a 600-file tmpfs copy slowed to 15 s to break:
+        // flush past those is one the window deadline forced, so this
+        // bound would take a 600-file tmpfs copy slowed to a minute to break:
         // nowhere near one flush per file.
         assert!(
             flushes.len() < FILES / 4,
@@ -7495,10 +7525,10 @@ mod tests {
         let state = TempDir::new().unwrap();
         let copied_into = dst.path().join(src.path().file_name().unwrap());
         let mut fs = FlushFs::new(&copied_into);
-        // The first window -- every staged file, since the batch drains
-        // into it -- is the probe and one flush; what follows is the
-        // entries' flush, which does not return.
-        fs.hold_from = 2;
+        // The first window -- usually every staged file, since the batch
+        // drains into it -- is one flush; what follows is the entries'
+        // flush, which does not return.
+        fs.hold_from = 1;
         fs.hold.store(true, Ordering::SeqCst);
         let hold = Arc::clone(&fs.hold);
         let flushes = Arc::clone(&fs.flushes);
@@ -7520,7 +7550,7 @@ mod tests {
             None,
         ));
         let deadline = Instant::now() + Duration::from_secs(20);
-        while flushes.lock().unwrap().len() < 3 {
+        while flushes.lock().unwrap().len() < 2 {
             assert!(
                 Instant::now() < deadline,
                 "the entries' flush never started"

@@ -65,7 +65,7 @@ pub enum Durability {
     /// speed over that guarantee, explicitly.
     None,
     /// Group commit (the default). Staged copies are collected into a
-    /// window -- up to 256 files, 64 MiB or 100 ms, or until every copy in
+    /// window -- up to 4096 files, 64 MiB or 400 ms, or until every copy in
     /// flight is waiting -- and made durable with one whole-filesystem
     /// flush (`syncfs`); then each is renamed into place, and the renames
     /// are made durable by the next flush before the step reports success.

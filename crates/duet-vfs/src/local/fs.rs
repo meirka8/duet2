@@ -9,7 +9,7 @@ use rustix::fs::{CWD, Mode as RustixMode};
 
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
+    Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
 };
 
 use super::pathutil::real_path;
@@ -220,8 +220,105 @@ impl FileSystem for LocalFs {
         if !syncfs_is_trusted_on(statfs.f_type) {
             return Ok(SyncFsOutcome::Unsupported);
         }
+        // The device of what was actually flushed, as this descriptor
+        // sees it -- a mount can change between a caller's `stat` and here.
+        let device = rustix::fs::fstat(&fd).ok().map(|st| st.st_dev);
         rustix::fs::syncfs(&fd).map_err(|e| super::pathutil::rustix_err("syncfs", p, e))?;
-        Ok(SyncFsOutcome::Synced)
+        Ok(SyncFsOutcome::Synced { device })
+    }
+
+    async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
+        super::guard::assert_not_ui_thread();
+        let Some(slot) = HandleSlot::take() else {
+            return Ok(None);
+        };
+        match rustix::fs::openat(
+            CWD,
+            real_path(p),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            RustixMode::empty(),
+        ) {
+            Ok(fd) => Ok(Some(Box::new(LocalSyncHandle {
+                fd,
+                path: p.clone(),
+                _slot: slot,
+            }))),
+            // Out of descriptors after all: the caller syncs by path.
+            Err(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE) => Ok(None),
+            Err(e) => Err(super::pathutil::rustix_err("openat(sync handle)", p, e)),
+        }
+    }
+
+    fn pending_writeback_bytes(&self) -> Option<u64> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kib = |key: &str| {
+            meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .and_then(|rest| {
+                    rest.trim()
+                        .trim_end_matches("kB")
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+        };
+        Some((kib("Dirty:")? + kib("Writeback:")?) * 1024)
+    }
+}
+
+/// [`SyncHandle`] for `LocalFs`: the file's own descriptor, opened right
+/// after it was written and held until its durability is decided.
+struct LocalSyncHandle {
+    fd: rustix::fd::OwnedFd,
+    path: VPath,
+    _slot: HandleSlot,
+}
+
+impl SyncHandle for LocalSyncHandle {
+    fn start_writeback(&self) {
+        // `POSIX_FADV_DONTNEED` starts writeback of the dirty range on
+        // Linux (what `sync_file_range(SYNC_FILE_RANGE_WRITE)` does)
+        // without waiting, and drops pages that are already clean. Best
+        // effort: `sync_data` reports what matters.
+        let _ = rustix::fs::fadvise(&self.fd, 0, None, rustix::fs::Advice::DontNeed);
+    }
+
+    fn sync_data(&self) -> Result<()> {
+        rustix::fs::fdatasync(&self.fd)
+            .map_err(|e| super::pathutil::rustix_err("fdatasync", &self.path, e))
+    }
+}
+
+/// One of the descriptors [`LocalFs::sync_handle`] may keep open at once,
+/// process-wide: a quarter of the soft `RLIMIT_NOFILE`, at most 4096, so a
+/// large sync window never starves the rest of the program of descriptors.
+struct HandleSlot;
+
+static OPEN_SYNC_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl HandleSlot {
+    fn take() -> Option<HandleSlot> {
+        use std::sync::atomic::Ordering;
+        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cap = *CAP.get_or_init(|| {
+            let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+                .current
+                .unwrap_or(4096 * 4);
+            usize::try_from(soft / 4).unwrap_or(4096).clamp(16, 4096)
+        });
+        OPEN_SYNC_HANDLES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < cap).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| HandleSlot)
+    }
+}
+
+impl Drop for HandleSlot {
+    fn drop(&mut self) {
+        OPEN_SYNC_HANDLES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -571,12 +668,21 @@ mod tests {
         let fs = LocalFs;
         // `$TMPDIR` is tmpfs or ext4 on every machine this suite runs on,
         // both trusted, on a kernel newer than 5.8.
+        let dev = std::fs::metadata(dir.path()).unwrap().dev();
         assert_eq!(
             fs.sync_fs(&vp(&dir, "a.txt")).await.unwrap(),
-            SyncFsOutcome::Synced
+            SyncFsOutcome::Synced { device: Some(dev) }
         );
         let root = VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap());
-        assert_eq!(fs.sync_fs(&root).await.unwrap(), SyncFsOutcome::Synced);
+        assert_eq!(
+            fs.sync_fs(&root).await.unwrap(),
+            SyncFsOutcome::Synced { device: Some(dev) }
+        );
+        let handle = fs.sync_handle(&vp(&dir, "a.txt")).await.unwrap().unwrap();
+        handle.start_writeback();
+        handle.sync_data().unwrap();
+        assert!(fs.sync_handle(&vp(&dir, "missing")).await.is_err());
+        assert!(fs.pending_writeback_bytes().is_some());
         let err = fs.sync_fs(&vp(&dir, "missing")).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }
@@ -590,10 +696,10 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("file"), dir.path().join("to-file")).unwrap();
         let fs = LocalFs;
         fs.sync(&vp(&dir, "to-dir")).await.unwrap();
-        assert_eq!(
+        assert!(matches!(
             fs.sync_fs(&vp(&dir, "to-dir")).await.unwrap(),
-            SyncFsOutcome::Synced
-        );
+            SyncFsOutcome::Synced { device: Some(_) }
+        ));
         assert!(fs.sync(&vp(&dir, "to-file")).await.is_err());
         assert!(fs.sync_fs(&vp(&dir, "to-file")).await.is_err());
     }
