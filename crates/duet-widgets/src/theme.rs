@@ -37,12 +37,14 @@ pub struct ColorTokens {
     pub panel_fg_inactive: Hsla,
     pub cursor_bg: Hsla,
     pub cursor_fg: Hsla,
-    /// The cursor row of the *inactive* (target) panel, drawn as a dashed
+    /// The cursor row of the *inactive* (target) panel, drawn as a
     /// frame in this colour over the row's own background (Total
     /// Commander draws a dotted frame there), so the active panel is the
     /// only one with a filled cursor (FR-NAV-02). A non-text indicator:
     /// kept at 3:1 or better against `panel_bg_active`,
-    /// `panel_bg_inactive` and `selection_bg` in both built-in themes.
+    /// `panel_bg_inactive`, `selection_bg` and the row hover colour in
+    /// both built-in themes. A theme file that sets `cursor_bg` but not
+    /// this token uses its `cursor_bg` here.
     pub cursor_inactive: Hsla,
     pub selection_bg: Hsla,
     pub selection_fg: Hsla,
@@ -516,6 +518,15 @@ impl TokenPalette {
                 *accessor(&mut self.color) = hsla;
             }
         }
+        // `cursor_inactive` is newer than most theme files: one that sets
+        // its own `cursor_bg` but not `cursor_inactive` gets its own cursor
+        // colour for the inactive frame, not the built-in blue.
+        let own = |name: &str| color.get(name).and_then(|h| parse_hex(h));
+        if own("cursor_inactive").is_none()
+            && let Some(cursor_bg) = own("cursor_bg")
+        {
+            self.color.cursor_inactive = cursor_bg;
+        }
         for &(name, accessor) in SYNTAX_FIELDS {
             if let Some(hsla) = syntax.get(name).and_then(|h| parse_hex(h)) {
                 *accessor(&mut self.syntax) = hsla;
@@ -718,7 +729,8 @@ mod tests {
     /// FR-NAV-02: the inactive panel's cursor frame is a non-text
     /// indicator, so WCAG 2.2 SC 1.4.11 asks for 3:1 against whatever it
     /// can sit on: either panel background (the active panel loses focus
-    /// without repainting first) and a selected row.
+    /// without repainting first), a selected row, and a hovered row
+    /// (`table_hover` is `tab_active_bg`, see `install`).
     #[test]
     fn inactive_cursor_frame_is_visible_in_both_built_in_themes() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
@@ -727,6 +739,7 @@ mod tests {
                 ("panel_bg_active", color.panel_bg_active),
                 ("panel_bg_inactive", color.panel_bg_inactive),
                 ("selection_bg", color.selection_bg),
+                ("tab_active_bg (row hover)", color.tab_active_bg),
             ] {
                 let ratio = contrast(color.cursor_inactive, bg);
                 assert!(
@@ -754,6 +767,28 @@ mod tests {
             palette.color.border_default, original_border,
             "un-overridden tokens must keep their built-in value"
         );
+    }
+
+    /// A theme file older than `cursor_inactive` that sets its own
+    /// `cursor_bg` frames the inactive cursor in that colour; one that
+    /// sets both keeps its own `cursor_inactive`.
+    #[test]
+    fn cursor_inactive_defaults_to_the_themes_own_cursor_bg() {
+        let mut palette = TokenPalette::built_in(ThemeMode::Dark);
+        let mut color = HashMap::new();
+        color.insert("cursor_bg".to_string(), "#ff8800".to_string());
+        palette.apply_overrides(&color, &HashMap::new(), &HashMap::new());
+        assert_eq!(palette.color.cursor_inactive, parse_hex("#ff8800").unwrap());
+
+        let mut palette = TokenPalette::built_in(ThemeMode::Dark);
+        color.insert("cursor_inactive".to_string(), "#00ff00".to_string());
+        palette.apply_overrides(&color, &HashMap::new(), &HashMap::new());
+        assert_eq!(palette.color.cursor_inactive, parse_hex("#00ff00").unwrap());
+
+        let mut palette = TokenPalette::built_in(ThemeMode::Dark);
+        let built_in = palette.color.cursor_inactive;
+        palette.apply_overrides(&HashMap::new(), &HashMap::new(), &HashMap::new());
+        assert_eq!(palette.color.cursor_inactive, built_in);
     }
 
     #[test]
