@@ -481,21 +481,14 @@ was recorded before; several sit under WBS rows that were marked done.
 They are grouped here rather than given a section each because they
 share one cause (a scope cut written in a code comment and never
 carried to this file) and one closing condition (G3). The first three
-produce a wrong result from an operation that reports success, and come
-first for that reason.
+produced a wrong result from an operation that reported success, and
+come first for that reason; the first of them is closed.
 
-- **FR-OPS-01: a copy or move leaves out symlinks and special files and
-  says nothing.** `plan_copy` and `plan_move` skip every entry that is
-  not a regular file or a directory (`crates/duet-ops/src/planner.rs`
-  and `mover.rs`, module comments), with no skip record. Copying a
-  directory that holds a symlink produces the directory without it and
-  a report of zero errors and zero skips; F5 or F6 on a symlink itself
-  does nothing and reports success. A same-filesystem move of a
-  directory is one rename and keeps its links. Nothing is destroyed (a
-  cross-device move leaves the links behind in the source), but the
-  copy is not the tree the user asked for. *To close:* plan a
-  `Step::Symlink` (it exists since T-5.2.7) for each link, report every
-  other omitted entry as a skip, and add a data-safety case.
+- **FR-OPS-01: a copy or move left out symlinks and special files and
+  said nothing.** *Closed 2026-12-17 by PR #85*: symlinks are recreated
+  and special files are reported as skips. What is still not carried
+  over is in "FR-OPS-01: what a copy or move does not carry over, and
+  says so" above.
 - **FR-OPS-05: a sparse file is filled in when copied on ext4 or
   tmpfs.** Only the buffered rung of the copy ladder seeks over holes.
   The `copy_file_range` rung, taken for a same-filesystem copy wherever

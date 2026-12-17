@@ -5,6 +5,7 @@
 | Document ID | DUET-G3-001 |
 | Gate | G3 (`design.md` approval gates table; `task.md` Phase 5 exit criteria) |
 | Audited | `main` at `052a0dc` (PR #83 merged 2026-12-02) |
+| Updated | 2026-12-17, against `main` at `c88342e` (PRs #85 and #86 merged); see "Update, 17 December" |
 | Covers | Phase 5 (T-5.1.1 … T-5.3.8), T-10.2.1 (brought forward), and the Phase 3/4 rows that trace to FR-NAV / FR-SEL P0 |
 | Date | 2026-12-02 |
 | Status | Not yet |
@@ -15,11 +16,21 @@ Gate G3's exit criteria (`task.md`, Phase 5): *"all FR-OPS P0 and FR-NAV/SEL P0 
 
 | Clause | Status |
 |---|---|
-| All FR-OPS P0 and FR-NAV/SEL P0 complete | **Not met.** Of the 20 P0 requirements, 4 are met, 7 are met with an exception, and 9 have at least one clause that is not implemented. Two of the gaps are silent wrong results from an operation that reports success: a copy or move leaves out every symlink and special file, and a sparse file is filled in when it is copied within ext4 or tmpfs. See "Requirement audit". |
-| The data-safety suite passes 100% | **Met, with one exception that is the owner's to decide.** 100 of 100 tests pass in the ordinary run and 6 of 6 root-only tests pass in CI, with no retries. The exception: a plain copy is not `fsync`'d, so FR-OPS-07's "never a silently truncated destination" holds under `SIGKILL` but not under power loss. The cost of closing it is measured below. |
+| All FR-OPS P0 and FR-NAV/SEL P0 complete | **Not met.** Of the 20 P0 requirements, 4 are met, 8 are met with an exception, and 8 have at least one clause that is not implemented. As audited on 2 December the count was 4, 7 and 9; PR #85 has since closed FR-OPS-01's gap (copy and move left out every symlink and special file and reported success). One silent wrong result remains: a sparse file is filled in when it is copied within ext4 or tmpfs. See "Requirement audit". |
+| The data-safety suite passes 100% | **Met, with one exception that is the owner's to decide.** On the current `main`, 104 of 104 tests pass in the ordinary run and 6 of 6 root-only tests pass in CI, with no retries (100 of 100 and 6 of 6 at the audit). The root-only tier failed once in between, on this PR's first run, because of a race in one test's own fixture; PR #86 fixed the test (see "Update, 17 December"). The exception: a plain copy is not `fsync`'d, so FR-OPS-07's "never a silently truncated destination" holds under `SIGKILL` but not under power loss. The cost of closing it is measured below. |
 | A full day of dogfooding produces no data loss and no crash | **Pending — owner.** Not started. Checklist below. |
 
 What remains, and who owns it, is listed under "What remains before G3 can pass". Phase 6 has not been started; its entry criterion is "G3 passed".
+
+## Update, 17 December
+
+The audit below describes `main` as it was on 2 December. Three things have changed since, and the tables are marked where they are affected.
+
+1. **FR-OPS-01's gap is closed** (PR #85, merged 2026-12-17). A copy or move now recreates each symlink with its own text and reports each fifo, socket or device node as a skip. Re-checked with the real engine on the merged code: a directory holding a relative link, a dangling link and a fifo came out with both links intact and `skipped=1`; a symlink selected on its own is copied as a link. What copy and move still do not carry over is recorded in `known_issues.md` ("FR-OPS-01: what a copy or move does not carry over, and says so"). FR-OPS-01 moves from "Not met" to "Met with exception".
+2. **One root-only data-safety test failed on this PR's first CI run** (2 December, run 46937444239): `privileged::dm_error_device_disappearing_mid_move_loses_no_file`. This PR changed only documents and the lock file. PR #86 traced it to the test: it created the destination directory on the device and never synced it, so cutting the device could lose the directory before the job began. The test now syncs its fixture first and gained a case where the device is gone before the job starts. That diagnosis comes from the log and the code; the tier cannot be run on the developer machine. The tier has passed on `main` since (run 50031497429). The suite's rule is "no flaky annotations", and none was added: the race was removed.
+3. **The suite grew** with #85: 104 tests in the ordinary run (was 100) over 57 rows of `docs/crash-safety.md` (was 54), and a check that starts from the tree, not from the plan (`model::check_carried_over`), so an entry the planner never planned is now caught.
+
+Still open on the merged code, re-checked: the sparse-file gap (4 KiB allocated became 256 MiB), no out-of-space message or queue release in the UI, no select by mask. The decision stays **Not yet**.
 
 ## How this audit was done
 
@@ -48,7 +59,7 @@ Where a requirement's text is ambiguous the reading is stated. FR-NAV-04 is mark
 | FR-SEL-03 mask selection | **Not met** | Select and unselect by mask, mask history and same-name are missing |
 | FR-SEL-04 selection persistence | **Not met** | Selection is dropped on every reread; the restore setting is never read |
 | FR-SEL-05 footer statistics | Met with exception | Footer text untested; two counting defects |
-| FR-OPS-01 copy, move, delete, links | **Not met** | Copy and move silently leave out symlinks and special files |
+| FR-OPS-01 copy, move, delete, links | Met with exception (was **Not met**; closed by PR #85) | Special files are reported, not copied; no prompt for a read-only delete |
 | FR-OPS-02 background queue | **Not met** | Reordering has no UI; an out-of-space pause shows no message and the queue is never released |
 | FR-OPS-03 progress and ETA | **Not met** | No current-file progress |
 | FR-OPS-04 conflict resolution | Met | |
@@ -85,7 +96,7 @@ Paths below are relative to `crates/`. `ws::` is a test in `duet-ui/src/workspac
 
 | ID | WBS rows | Evidence | Verdict |
 |---|---|---|---|
-| FR-OPS-01 | T-5.1.1, T-5.1.5, T-5.1.8, T-5.2.1, T-5.2.6, T-5.2.7 | Each verb has an engine test and an end-to-end UI test: copy (`ws::f5_copy_end_to_end_copies_a_real_file_to_the_other_panels_directory`), move (`ws::f6_move_end_to_end_refreshes_both_panels_without_manual_renavigation`, `mover::cross_device_move_copies_then_removes_the_entire_source_tree`), rename, mkdir, trash, permanent delete, symlink, hardlink (`ws::confirming_…` for each). **Copy and move leave out symlinks, fifos, sockets and device nodes, and say nothing.** Measured with the real engine: copying a directory holding a symlink produces the directory without the link, `errors=0, skipped=0`; copying a symlink selected on its own copies nothing and reports success. The planner documents the cut (`duet-ops/src/planner.rs` module comment; `planner::symlinks_are_excluded_from_the_plan` asserts it) from before `Step::Symlink` existed. A same-device move of a directory is one rename and carries its links; a move of a symlink selected on its own does nothing; a cross-device move leaves the links behind in the source (by reading: the source directory's `EmptyDir` removal then fails and is reported). Also: T-5.1.8's AC "read-only files prompt" is not met; the failure goes to the error report (`deleter::a_permission_denied_removal_surfaces_as_a_real_failure`). | **Not met** |
+| FR-OPS-01 | T-5.1.1, T-5.1.5, T-5.1.8, T-5.2.1, T-5.2.6, T-5.2.7 | Each verb has an engine test and an end-to-end UI test: copy (`ws::f5_copy_end_to_end_copies_a_real_file_to_the_other_panels_directory`), move (`ws::f6_move_end_to_end_refreshes_both_panels_without_manual_renavigation`, `mover::cross_device_move_copies_then_removes_the_entire_source_tree`), rename, mkdir, trash, permanent delete, symlink, hardlink (`ws::confirming_…` for each). **As audited, copy and move left out symlinks, fifos, sockets and device nodes, and said nothing.** Measured with the real engine at `052a0dc`: copying a directory holding a symlink produces the directory without the link, `errors=0, skipped=0`; copying a symlink selected on its own copies nothing and reports success. The planner documented the cut (`duet-ops/src/planner.rs` module comment, and a test that asserted it) from before `Step::Symlink` existed. A same-device move of a directory is one rename and carries its links; a move of a symlink selected on its own does nothing; a cross-device move leaves the links behind in the source (by reading: the source directory's `EmptyDir` removal then fails and is reported). Also: T-5.1.8's AC "read-only files prompt" is not met; the failure goes to the error report (`deleter::a_permission_denied_removal_surfaces_as_a_real_failure`). **Since closed by PR #85**: links are recreated and special files reported; the old planner test is gone. | Met with exception (was **Not met**) |
 | FR-OPS-02 | T-5.1.3, T-5.1.13, T-5.2.2, T-5.1.10 | Queue (`queue::ten_queued_jobs_never_exceed_max_concurrency_and_all_complete`), pause and resume (`executor::pausing_mid_copy_stops_within_200ms`, `ws::operation_manager_end_to_end_pause_resume_via_keyboard`), cancel (`executor::cancelling_mid_job_stops_promptly_and_leaves_incomplete_steps_in_the_journal`). **Reordering**: the engine reorders a queued job and refuses a running one (`queue::reordering_a_running_job_is_refused_but_a_queued_job_reorders_freely`); nothing in `duet-ui` calls it. **Out of space**: the engine pauses every job (`queue::a_space_failure_pauses_every_other_active_job_until_resume_queue`), but the UI ignores `JobEvent::QueuePausedForSpace` and never calls `QueueManager::resume_queue`: the job shows "Paused" with no reason, and queued jobs do not start again in that session. "The UI never blocks" rests on the debug-build guard (`duet-vfs` `guard::flagged_thread_panics_in_debug_build`). | **Not met** |
 | FR-OPS-03 | T-5.1.11, T-5.2.2 | Totals, throughput, ETA and files done/total (`executor::eta_accuracy_is_within_20_percent_after_ten_seconds`, `executor::eta_never_increases_for_more_than_one_consecutive_sample`, `operation_manager::progress_line_formats_a_live_sample`), sampled every 100 ms. **Current-file progress is always 0** (`executor.rs`, disclosed in the module comment; the sampler writes `current_file_bytes_done: 0`). | **Not met** |
 | FR-OPS-04 | T-5.1.9, T-5.2.3 | All six policies FR-OPS-04 names, each with an engine test (`executor::conflict_policy_…`) and a dialog test; apply-to-all (`sticky_apply_to_all_never_leaks_between_two_separate_jobs`, a property test); side-by-side prompt with on-demand hashes (`hashing_each_side_shows_a_spinner_then_the_correct_blake3_digest`). | Met |
@@ -105,8 +116,8 @@ Paths below are relative to `crates/`. `ws::` is a test in `duet-ui/src/workspac
 
 | Tier | Tests | Result | Where |
 |---|---|---|---|
-| Ordinary run (`cargo nextest run -p duet-ops --test data_safety`) | 100 | 100 passed (6 skipped: the root-only tier) | Developer machine, this audit |
-| Root-only (`--run-ignored ignored-only`, loop device and `dm-flakey`) | 6 | 6 passed | CI job `data-safety (privileged -- loop device, dm-flakey)`: PR #83 (run 45058949636) and the merge commit on `main` (run 46928853809) |
+| Ordinary run (`cargo nextest run -p duet-ops --test data_safety`) | 100 at the audit, 104 now | 100 passed on 2 December; 104 passed on 17 December on the merged branch (6 skipped each time: the root-only tier) | Developer machine |
+| Root-only (`--run-ignored ignored-only`, loop device and `dm-flakey`) | 6 | 6 passed on PR #83 (run 45058949636) and on `main` (runs 46928853809 and 50031497429); 5 passed and 1 failed on this PR's first run (46937444239), a test race fixed by PR #86 | CI job `data-safety (privileged -- loop device, dm-flakey)` |
 
 The suite runs with `retries = 0` (`.config/nextest.toml`), so a pass is a pass on the first attempt. The root-only tier cannot run on the developer machine (no passwordless sudo); CI runs it on every PR.
 
@@ -114,8 +125,8 @@ The suite runs with `retries = 0` (`.config/nextest.toml`), so a pass is a pass 
 
 From `docs/crash-safety.md` and the suite's modules:
 
-- **`SIGKILL` at every row of the crash-safety table** (`sigkill_matrix.rs`, 54 tests, one per row, for all ten `Step` kinds). `checklist.rs` fails if a row has no test or a test no row.
-- **`SIGKILL` at four boundaries of every step of real copy, move and delete plans**, and a second kill during recovery (`sigkill_sweep.rs`, 11 tests).
+- **`SIGKILL` at every row of the crash-safety table** (`sigkill_matrix.rs`, one test per row: 54 rows over ten `Step` kinds at the audit, 57 over eleven now). `checklist.rs` fails if a row has no test or a test no row.
+- **`SIGKILL` at four boundaries of every step of real copy, move and delete plans**, and a second kill during recovery (`sigkill_sweep.rs`, 11 tests at the audit, 12 now).
 - **An I/O error or a disconnect at every backend call** (`faults.rs`, 16 tests).
 - **Real `EACCES`** (`permissions.rs`, 8), **real `ENOSPC`** on a size-limited tmpfs (`enospc.rs`, 5), **name conflicts on a cross-device move** (`conflicts.rs`, 3).
 - **As root in CI** (`privileged.rs`, 6): `ENOSPC` on an ext4 loop device, a journal that cannot be written or fills up, device loss under `dm-error`, and power loss under `dm-flakey` during a cross-device move.
@@ -128,11 +139,11 @@ After every fault the suite checks `design.md` §14.4's sentence against an inde
 2. **A remote backend disconnecting mid-transfer.** The disconnect is injected at the VFS trait and by `dm` device loss; no remote backend exists until Phase 7.
 3. **Scratch files whose own cleanup fails.** When a step fails for good and its `.duet-partial-*` file cannot be removed either, the file stays, marked, and no later recovery offers to discard it (`known_issues.md`).
 4. **Three narrower recovery limits** (`known_issues.md`): a resumed symlink with a relative target is reported as a skip; one unreadable journal fails the whole startup scan; a crash in the microseconds between enqueueing a resumed job and closing the old journal lists both.
-5. **The two silent-result gaps found by this audit** (symlinks left out, sparse files filled in). The suite's model is built from the plan, so it cannot see what the planner never planned. Neither loses data: the source is intact in both.
+5. **The two silent-result gaps found by this audit** (symlinks left out, sparse files filled in). At the audit the suite's model was built from the plan alone, so it could not see what the planner never planned; PR #85 added a check that starts from the tree. It compares content, mode and times, not allocated blocks, so it still does not see a sparse file being filled in. Neither gap loses data: the source is intact in both.
 
 ### T-10.2.1's status
 
-The row was "partial" for three reasons. Reason (1), that the root-only tier had not been shown to pass, is closed: 6 of 6 passed on PR #83 and again on `main`. Reason (2), no remote backend to disconnect, belongs to Phase 7. Reason (3) is the decision below. The row stays "partial" until (3) is decided.
+The row was "partial" for three reasons. Reason (1), that the root-only tier had not been shown to pass, is closed: 6 of 6 passed on PR #83 and on `main`, and the one failure since was a test race that PR #86 removed. Reason (2), no remote backend to disconnect, belongs to Phase 7. Reason (3) is the decision below. The row stays "partial" until (3) is decided.
 
 ## The open decision: should a plain copy be `fsync`'d?
 
@@ -196,7 +207,7 @@ Exercise these on purpose. The first five are the operations whose defects PR #8
 
 Know these before starting, so they are not mistaken for new defects, and so nothing is lost to them:
 
-- Copying or moving a folder that holds symlinks leaves the links out without saying so. Check with `find <src> -type l` before trusting a copy of a tree that may have them.
+- A fifo, socket or device node is not copied; the job ends "completed with skips" and lists it. (Symlinks are recreated since PR #85. On a build older than that, a copy leaves links out without saying so.)
 - Copying a sparse file (a VM image) on ext4 fills it in, and can run the destination out of space.
 - If a disk fills during a job, the job shows "Paused" without a reason and queued jobs wait until restart.
 - There is no select-by-mask (Num +), and the selection is cleared when a job finishes.
@@ -207,14 +218,14 @@ A crash writes a file to `$XDG_STATE_HOME/duet/crashes` (normally `~/.local/stat
 
 | # | Item | Owner |
 |---|---|---|
-| 1 | **Copy and move must not drop symlinks and special files silently** (FR-OPS-01). Either recreate symlinks with `Step::Symlink`, which now exists, and report anything else as a skip, or at minimum report every omission. | Implementation; needs a data-safety case |
+| 1 | ~~Copy and move must not drop symlinks and special files silently (FR-OPS-01).~~ **Done**, PR #85, merged 2026-12-17, with data-safety cases. | — |
 | 2 | **Preserve holes on the `copy_file_range` path** (FR-OPS-05), and give ACL and SELinux preservation a test that can fail. | Implementation |
 | 3 | **Show the out-of-space pause and let the user lift it** (FR-OPS-02, T-5.1.10's AC). | Implementation |
 | 4 | **Selection**: select and unselect by mask with history (FR-SEL-03), Space computes directory size (FR-SEL-02), selection kept across a reread and `restore_selection_after_operation` honoured (FR-SEL-04). | Implementation |
 | 5 | **Sorting**: read `sort_directories_first` (and the two settings beside it), and give sorting a keyboard path (FR-NAV-06). | Implementation |
 | 6 | **Smaller P0 clauses**: stacked panel arrangement (FR-NAV-01); current-file progress (FR-OPS-03); queue reordering in the operation manager (FR-OPS-02); select all with same name (FR-SEL-03). Each is either built or moved out of P0 by amending `design.md` §6. That choice changes the requirements baseline, so it is the owner's. | Owner decides; then implementation |
 | 7 | **The `fsync` decision** for plain copies (option a, b or c above), then T-10.2.1 can be marked done or reworded. | Owner |
-| 8 | **The dogfooding day**, after items 1 to 5, so the day tests the build that will pass the gate. | Owner |
+| 8 | **The dogfooding day**, after items 2 to 5, so the day tests the build that will pass the gate. | Owner |
 | 9 | **Trash and clipboard interop**, live (items 6 and 7 of the checklist). | Owner |
 
 Not blocking G3, recorded so they are not lost: the "met with exception" rows above (cursor rendering in the inactive panel, the lock-with-directory-changes semantics, the footer's counting, tests for history and for the splitter); live directory watching is built in `duet-index` and not connected to the UI, which the M1 exit demo assumed; T-5.1.8's "read-only files prompt"; the F5 dialog's default conflict policy may never apply because a live resolver is always consulted first (seen by reading, not confirmed by a test); and Duet's small-file copy path is 3 to 6 times slower than `cp -r` before any `fsync` is added (NFR-07 asks for at least 80% of `cp -a`).
@@ -228,12 +239,17 @@ Not blocking G3, recorded so they are not lost: the "met with exception" rows ab
 | T-5.1.10 | partial (elevation stubbed) | partial: the out-of-space message is missing in the UI; elevation is FR-OPS-13 (P1), T-9.1.13 |
 | T-3.2.5, T-3.2.8 | done | done, with a note: the service is not used by the UI (and the size cache is not persisted) |
 | T-4.1.4, T-4.2.4, T-4.2.7, T-4.3.2 | done | done, with the deviation found here |
-| T-5.1.1, T-5.1.4, T-5.1.8, T-5.1.11, T-5.2.2 | done | done, with the deviation found here |
+| T-5.1.4, T-5.1.8, T-5.1.11, T-5.2.2 | done | done, with the deviation found here |
+| T-5.1.1 | done | (note dropped on merging `main`: PR #85 fixed the gap and rewrote the cell) |
 
 The user-visible ones are also in `documentation/known_issues.md` under "G3 audit".
 
 ## State of CI and the local gate
 
-Local gate on this branch, all green: `cargo build`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all --check`; `cargo nextest run --workspace` (1171 passed, 10 skipped); `scripts/check-gpui-isolation.sh`; `scripts/check-gpui-component-facade.sh`; `cargo deny check` (after the lock-file bump below). No smoke run of the binary: this change touches no code.
+Local gate on this branch after merging `main` at `c88342e` (17 December), all green: `cargo build`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all --check`; `cargo nextest run --workspace` (1195 passed, 10 skipped; 1171 and 10 on 2 December before the merge); `scripts/check-gpui-isolation.sh`; `scripts/check-gpui-component-facade.sh`; `cargo deny check`. No smoke run of the binary: this branch changes documents and the lock file only.
 
-PR #83's run was green on all eight checks. The run on `main` for its merge commit (46928853809, 2026-12-02) is **red**: `cargo-deny` fails because `pin-project-lite` 0.2.17 was yanked from crates.io after the PR's run. Nothing in the repository changed; every PR will fail the same check until the lock file moves to 0.2.19. This PR carries that bump as a separate commit.
+CI history that matters for the gate:
+
+- PR #83's run was green on all eight checks.
+- This PR's first run (2 December) failed one check, the root-only data-safety test described under "Update, 17 December". PR #86 fixed it.
+- `cargo-deny` has failed on `main` twice for reasons outside the repository: on 2 December because `pin-project-lite` 0.2.17 was yanked (fixed on `main` by #85 and #86), and on 17 December because three advisories were published against `serde_json` 1.0.151 (RUSTSEC-2026-0649, -0650, -0659) and `serde` 1.0.229 was yanked. This PR moves the lock file to `serde_json` 1.0.157 and `serde` 1.0.230 as a separate commit; until that or an equivalent lands, every PR fails that check.
