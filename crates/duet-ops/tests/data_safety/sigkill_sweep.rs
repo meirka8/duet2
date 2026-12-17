@@ -129,6 +129,15 @@ fn copy_tree_survives_sigkill_at_every_step_boundary() {
     sweep(World::new, |w| scenarios::copy_tree(w, false));
 }
 
+/// FR-OPS-05: a copy keeps a sparse file sparse -- uninterrupted, and
+/// after a kill at any step boundary and a resume (both go through
+/// `check_carried_over`, which compares allocated blocks for a sparse
+/// source).
+#[test]
+fn sparse_copy_keeps_holes() {
+    sweep(World::new, scenarios::sparse_copy);
+}
+
 #[test]
 fn copy_tree_with_verification_survives_sigkill_at_every_step_boundary() {
     sweep(World::new, |w| scenarios::copy_tree(w, true));

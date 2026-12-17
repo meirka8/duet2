@@ -25,11 +25,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use duet_ops::{JobReport, RecoveryReport, Step};
-use duet_vfs::LocalFs;
+use duet_vfs::{FileSystem, LocalFs};
 
 use crate::harness::{
-    Backend, Child, ChildEnd, JOB, Resumed, World, assert_nothing_left_to_recover, crash_at,
-    discard, resume, vp,
+    Backend, Child, ChildEnd, JOB, Resumed, World, assert_nothing_left_to_recover, block_on,
+    crash_at, discard, resume, vp,
 };
 use crate::model::{
     Node, StepStatus, Tree, check_carried_over, check_finished, check_interrupted,
@@ -181,6 +181,7 @@ pub fn check_all_carried_over(
             &carried.dest,
             carried.moved,
             &carried.left_behind,
+            &carried.sparse,
         )?;
     }
     Ok(())
@@ -1134,6 +1135,50 @@ fn setmeta_sigkill_mid_apply_content_untouched_and_reapply_is_idempotent() {
             assert_meta(c, scenarios::SET_META_NEW_MODE, SET_META_OLD_MTIME);
         },
     );
+}
+
+#[test]
+fn setmeta_sigkill_mid_apply_read_only_with_xattr_owner_write_is_transient() {
+    // Killed with the mode on but the xattr not: the file shows the
+    // transient owner-writable mode, and a resume ends at the exact mode
+    // with the xattr.
+    for resume_it in [true, false] {
+        let world = World::new();
+        let scenario = scenarios::set_meta_read_only_with_xattr(&world);
+        let before = world.capture();
+        crash_at(
+            &world,
+            &scenario.spec(&world, Backend::Local),
+            "vfs.set_meta.phase_done@1",
+        );
+        let crashed = inspect(&world, &scenario, before);
+        crashed.assert_status(0, "in-flight");
+        assert_meta(
+            &crashed,
+            scenarios::SET_META_RO_TRANSIENT_MODE,
+            SET_META_OLD_MTIME,
+        );
+        if !resume_it {
+            finish_by_discard(&crashed, Backend::Local);
+            continue;
+        }
+        finish_by_resume(&crashed, Backend::Local);
+        let target = crashed.path("dst/a.bin");
+        let meta = block_on(LocalFs.stat(&vp(&target), false)).unwrap();
+        assert_eq!(
+            meta.mode.map(|m| m & 0o7777),
+            Some(scenarios::SET_META_RO_NEW_MODE)
+        );
+        assert_eq!(
+            meta.xattrs
+                .unwrap_or_default()
+                .get(scenarios::SET_META_RO_XATTR)
+                .map(Vec::as_slice),
+            Some(b"kept".as_slice()),
+            "the resumed SetMeta must have set the xattr (this filesystem must store user. \
+             xattrs: tmpfs does from Linux 6.6)"
+        );
+    }
 }
 
 #[test]
