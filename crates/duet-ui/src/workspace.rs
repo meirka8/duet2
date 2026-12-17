@@ -477,6 +477,10 @@ pub fn run() {
     // drives the UI on this same thread, so marking it here is marking
     // the UI thread.
     duet_vfs::local::mark_ui_thread();
+    // The same guard for `duet-config`, which reads and writes with
+    // `std::fs` below `duet-vfs`: config I/O on this thread from here on
+    // panics in a debug build.
+    duet_config::guard::mark_ui_thread();
 
     // Kept alive for the whole process lifetime by living in this
     // function's stack frame, which does not return until
@@ -6834,6 +6838,25 @@ mod tests {
 
     use super::*;
 
+    /// Marks the calling thread as the UI thread for both guards
+    /// (`duet_vfs::local` and `duet_config::guard`) until dropped.
+    struct UiThreadGuards;
+
+    impl UiThreadGuards {
+        fn arm() -> Self {
+            duet_vfs::local::mark_ui_thread();
+            duet_config::guard::mark_ui_thread();
+            Self
+        }
+    }
+
+    impl Drop for UiThreadGuards {
+        fn drop(&mut self) {
+            duet_vfs::local::unmark_ui_thread();
+            duet_config::guard::unmark_ui_thread();
+        }
+    }
+
     /// `panels.splitter_ratio` as `settings.toml` at `path` has it now.
     fn load_splitter_ratio(path: &Path) -> f32 {
         read_settings(path).panels.splitter_ratio
@@ -7015,14 +7038,18 @@ mod tests {
             bind_mask_dialog_keys(cx);
         });
 
-        // Read on this thread, as `run` does before the window opens.
+        // Read on this thread before it is marked, as `run` does.
         let startup = StartupConfig::load();
         let mut workspace_cell: Option<Entity<Workspace>> = None;
+        // Construction runs with both UI-thread guards armed, as in `run`:
+        // a file read creeping back into `Workspace::new` panics here.
+        let armed = UiThreadGuards::arm();
         let (_root, vcx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| Workspace::new(window, cx, tokio_handle.clone(), startup));
             workspace_cell = Some(workspace.clone());
             Root::new(workspace, window, cx)
         });
+        drop(armed);
         let workspace = workspace_cell.expect("the window-build closure always constructs one");
         // The per-mount half of the trash browser's scan reads the real
         // mount table, which no `$XDG_*` redirect above can touch -- so
@@ -9328,6 +9355,82 @@ mod tests {
             unsorted: false,
             view: "full".to_string(),
         }
+    }
+
+    /// Startup reads every config document before the window opens:
+    /// `Workspace::new`, run with both UI-thread guards armed (the
+    /// harness arms them), still picks up an existing `settings.toml`,
+    /// `session.json`, `hotlist.toml` and mask history.
+    #[gpui::test]
+    fn startup_config_reaches_the_workspace_with_the_ui_thread_guard_armed(
+        cx: &mut TestAppContext,
+    ) {
+        let restored = tempfile::tempdir().unwrap();
+        let restored_dir = restored.path().to_path_buf();
+        let settings = "schema_version = 1\n\
+                        [panels]\norientation = \"stacked\"\nsplitter_ratio = 0.3\n\
+                        [operations]\nconfirm_delete = \"never\"\n\
+                        default_conflict_policy = \"skip\"\n";
+        with_configured_workspace_inner(
+            cx,
+            Some(settings),
+            |state_dir| {
+                let tab = session_tab(restored_dir.clone(), false);
+                let session = duet_config::Session {
+                    schema_version: duet_config::session::SESSION_SCHEMA_VERSION,
+                    left: duet_config::SessionPanel {
+                        tabs: vec![tab.clone()],
+                        active_tab: 0,
+                    },
+                    right: duet_config::SessionPanel {
+                        tabs: vec![tab],
+                        active_tab: 0,
+                    },
+                };
+                duet_config::session::save(&state_dir.join("session.json"), &session).unwrap();
+                let hotlist = duet_config::paths::hotlist_path().unwrap();
+                std::fs::write(
+                    &hotlist,
+                    "schema_version = 1\n[[entries]]\npath = \"/srv/bookmark\"\n",
+                )
+                .unwrap();
+                let history = duet_config::MaskHistory::from_newest_first(["*.rs"]);
+                duet_config::mask_history::save(&state_dir.join("mask_history.toml"), &history)
+                    .unwrap();
+            },
+            |workspace, vcx, _| {
+                workspace.read_with(vcx, |ws, cx| {
+                    assert_eq!(ws.orientation, PanelOrientation::Stacked);
+                    assert_eq!(ws.splitter_ratio, 0.3);
+                    assert_eq!(ws.confirm_delete, "never");
+                    assert_eq!(
+                        ws.default_conflict_choice,
+                        ConflictChoice::Policy(ConflictPolicy::Skip)
+                    );
+                    assert_eq!(ws.hotlist_entries.len(), 1);
+                    assert_eq!(ws.hotlist_entries[0].path, "/srv/bookmark");
+                    let left = ws.left_panel.read(cx).snapshot(cx);
+                    assert_eq!(left.tabs[0].dir, restored_dir);
+                });
+                // The mask history still loads on the core runtime.
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| !ws.mask_history.is_empty())
+                });
+            },
+        );
+    }
+
+    /// The guard the harness arms does catch a config read: what
+    /// `Workspace::new` used to do on the UI thread now panics there.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "config file I/O on the UI thread")]
+    fn a_settings_read_with_the_guard_armed_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+        let _armed = UiThreadGuards::arm();
+        let _ = read_settings(&path);
     }
 
     /// T-4.3.7: a missing `session.json` (first launch) is silent -- no
