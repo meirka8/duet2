@@ -45,7 +45,19 @@ pub enum PathParseError {
     MissingNestSeparator,
     #[error("percent-encoding is malformed or does not decode to valid UTF-8")]
     InvalidPercentEncoding,
+    /// More nested mounts than [`MAX_PARSE_NESTING`]. Far above any
+    /// `vfs.max_nesting` a user can configure; it exists so a hostile or
+    /// corrupted string (a session file, a pasted path) cannot drive the
+    /// recursive parser into a stack overflow.
+    #[error("path nests more than {MAX_PARSE_NESTING} mounts")]
+    TooDeep,
 }
+
+/// The deepest mount nesting [`VPath`]'s parser accepts. The mount table
+/// enforces the real, configurable limit (`vfs.max_nesting`, default 5)
+/// with its own error when a mount is opened; this bound only keeps parsing
+/// itself safe.
+pub const MAX_PARSE_NESTING: usize = 32;
 
 /// An owned, always-absolute, `/`-separated Unix-style path.
 ///
@@ -295,6 +307,13 @@ impl FromStr for VPath {
 }
 
 fn parse_vpath(s: &str) -> Result<VPath, PathParseError> {
+    parse_vpath_at(s, 0)
+}
+
+fn parse_vpath_at(s: &str, depth: usize) -> Result<VPath, PathParseError> {
+    if depth > MAX_PARSE_NESTING {
+        return Err(PathParseError::TooDeep);
+    }
     let colon = s.find(':').ok_or(PathParseError::MissingSchemeSeparator)?;
     let scheme = Scheme::new(&s[..colon])?;
     let rest = &s[colon + 1..];
@@ -323,7 +342,7 @@ fn parse_vpath(s: &str) -> Result<VPath, PathParseError> {
             .ok_or(PathParseError::MissingNestSeparator)?;
         let parent_str = &rest[..bang];
         let path_str = &rest[bang + 1..];
-        let parent = parse_vpath(parent_str)?;
+        let parent = parse_vpath_at(parent_str, depth + 1)?;
         let inner = decode_path(path_str)?;
         Ok(VPath {
             mount: MountId::Nested {
@@ -430,6 +449,27 @@ mod tests {
     fn path_normalises_dot_and_repeated_slashes() {
         let p = UnixPathBuf::new("/a//b/./c/").unwrap();
         assert_eq!(p.as_str(), "/a/b/c");
+    }
+
+    #[test]
+    fn nesting_beyond_the_parse_cap_is_rejected_not_a_stack_overflow() {
+        let mut s = String::from("file:///a");
+        for _ in 0..=MAX_PARSE_NESTING {
+            s = format!("zip:{s}!/a");
+        }
+        assert_eq!(VPath::from_str(&s), Err(PathParseError::TooDeep));
+
+        let mut ok = String::from("file:///a");
+        for _ in 0..MAX_PARSE_NESTING {
+            ok = format!("zip:{ok}!/a");
+        }
+        let v = VPath::from_str(&ok).unwrap();
+        assert_eq!(v.mount().depth(), MAX_PARSE_NESTING);
+
+        // A long run of nesting without a valid root still terminates
+        // quickly with the depth error rather than recursing per byte.
+        let hostile = "z:".repeat(100_000);
+        assert!(VPath::from_str(&hostile).is_err());
     }
 
     #[test]
