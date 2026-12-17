@@ -234,32 +234,34 @@ impl DirectoryModel {
 
     /// Selects (`select == true`) or deselects every *visible* entry
     /// (`order()`) for which `pred` holds, and returns how many entries
-    /// changed state. One pass over `order()` with no intermediate
-    /// allocation -- what select/unselect by mask (FR-SEL-03, Num + /
-    /// Num −) runs over a 100k-entry listing.
+    /// changed state -- what select/unselect by mask (FR-SEL-03, Num + /
+    /// Num −) runs over a 100k-entry listing. The matches are gathered and
+    /// sorted by id before they touch the bitmap: `order()` is in display
+    /// order, and `RoaringBitmap` takes ascending ids several times faster
+    /// than scattered ones (`benches/benches/mask_select.rs`).
     pub fn set_selected_where(
         &mut self,
         select: bool,
         mut pred: impl FnMut(&EntryStore, EntryId) -> bool,
     ) -> u64 {
+        let mut ids: Vec<u32> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|&ix| pred(&self.entries, EntryId::new(ix)))
+            .collect();
+        ids.sort_unstable();
         let mut changed = 0;
-        for i in 0..self.order.len() {
-            let id = EntryId::new(self.order[i]);
-            if !pred(&self.entries, id) {
-                continue;
-            }
-            let flipped = if select {
-                self.selection.insert(id.index())
-            } else {
-                self.selection.remove(id.index())
-            };
-            if flipped {
-                changed += 1;
-                if select {
+        for ix in ids {
+            let id = EntryId::new(ix);
+            if select {
+                if self.selection.insert(ix) {
+                    changed += 1;
                     self.count_in(id);
-                } else {
-                    self.count_out(id);
                 }
+            } else if self.selection.remove(ix) {
+                changed += 1;
+                self.count_out(id);
             }
         }
         changed
