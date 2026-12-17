@@ -955,10 +955,9 @@ mod tests {
         ProgressSnapshot {
             files_done,
             bytes_done,
-            current_file_bytes_done: 0,
-            current_file_bytes_total: 0,
             throughput_bytes_per_sec: throughput,
             eta_secs: eta,
+            ..ProgressSnapshot::default()
         }
     }
 

@@ -25,11 +25,30 @@ use crate::step::StepKind;
 pub struct ProgressSnapshot {
     pub files_done: u64,
     pub bytes_done: u64,
-    /// Progress within the file currently being copied — the "current
-    /// file" half of FR-OPS-03's "two-level progress (current file +
-    /// total)".
+    /// The `plan.steps` index of the file currently being copied — the
+    /// "current file" half of FR-OPS-03's "two-level progress (current
+    /// file + total)". With several copies in flight (`concurrency > 1`)
+    /// it is the one that started first, so the name shown does not flick
+    /// between files every sample; `files_in_flight` says how many others
+    /// run beside it. `None` when no bytes are moving: between steps,
+    /// while paused, or while every staged file is only waiting for its
+    /// durability flush (`files_awaiting_sync`).
+    #[serde(default)]
+    pub current_file_step: Option<u32>,
+    /// Bytes of `current_file_step` copied so far (never more than
+    /// `current_file_bytes_total`); both `0` when there is no current file.
     pub current_file_bytes_done: u64,
+    /// `current_file_step`'s planned size.
     pub current_file_bytes_total: u64,
+    /// How many copies are moving bytes right now, the current file
+    /// included.
+    #[serde(default)]
+    pub files_in_flight: u32,
+    /// Staged copies parked in the job's batched-durability window
+    /// (`Durability::Batched`), waiting for a flush before or after they
+    /// are published. They are done copying, not yet done.
+    #[serde(default)]
+    pub files_awaiting_sync: u32,
     pub throughput_bytes_per_sec: u64,
     /// `None` until the dual-regime EMA (design.md §9.3) has enough samples
     /// to estimate; never negative, and the executor is responsible for the
