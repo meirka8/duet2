@@ -121,6 +121,7 @@ delete_default                  = "trash"  # trash | permanent
 confirm_delete                  = "always" # always | non_empty_dirs | never
 default_conflict_policy         = "ask"    # ask | skip | overwrite | overwrite_if_older | overwrite_if_different_size | rename | auto_rename | abort
 journal_retention_days          = 7        # 0 = keep forever; completed-job journals older than this are pruned
+copy_durability                 = "batched" # batched | per_file | none; when a copy is made durable before it is reported done
 
 [trash]
 enabled                        = true
@@ -195,6 +196,7 @@ Validated with Python's `tomllib` — parses cleanly.
 | `operations.delete_default` | enum | `"trash"` | `trash` \| `permanent` | Default target of the delete command. |
 | `operations.confirm_delete` | enum | `"always"` | `always` \| `non_empty_dirs` \| `never` | Confirmation prompt policy for deletes. |
 | `operations.default_conflict_policy` | enum | `"ask"` | `ask` \| `skip` \| `overwrite` \| `overwrite_if_older` \| `overwrite_if_different_size` \| `rename` \| `auto_rename` \| `abort` | Job-level default before any interactive "apply to all" answer (FR-OPS-04). |
+| `operations.copy_durability` | enum | `"batched"` | `batched` \| `per_file` \| `none` | FR-OPS-07 under power loss: when a copied file is made durable before the copy is reported done. `batched` collects up to 256 files / 64 MiB / 100 ms and flushes them with one `syncfs` per filesystem before renaming them into place, then flushes the renames before reporting success; `per_file` `fsync`s each file and its directory (much slower on a rotating disk, `docs/perf-baseline.md`); `none` is `cp`'s behaviour -- after a power cut a file can exist under its final name with less than its content. A cross-device move always runs `per_file`. Recorded in each job's plan (`PlanOptions::durability`); see `docs/crash-safety.md`. Not yet read by the copy/move dialog, which uses the default (`known_issues.md`). |
 | `operations.journal_retention_days` | int | `7` | 0–3650 (0 = forever) | Age after which completed job journals under `~/.local/state/duet/jobs/` are pruned. |
 | `trash.enabled` | bool | `true` | — | Master switch for freedesktop trash (FR-CFG-07); when `false`, `delete_default` cannot be `trash`. |
 | `trash.use_top_level_on_other_mounts` | bool | `true` | — | Use `$topdir/.Trash-$uid` for deletes on non-home filesystems, per spec. |
