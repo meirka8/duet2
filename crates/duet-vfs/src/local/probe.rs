@@ -88,6 +88,38 @@ pub struct FsProps {
 
 static CACHE: RwLock<Option<HashMap<u64, FsProps>>> = RwLock::new(None);
 
+/// `statfs` magic numbers of filesystems whose content can change without
+/// the local kernel seeing it: network filesystems and FUSE (sshfs,
+/// rclone, gvfs). inotify reports only the changes made through this
+/// machine's kernel, so a panel showing such a directory polls as well
+/// (T-3.2.6). Values from `linux/magic.h` and the filesystems' sources.
+const CHANGES_BYPASS_INOTIFY: &[i64] = &[
+    0x6969,                // NFS_SUPER_MAGIC
+    0x517B,                // SMB_SUPER_MAGIC
+    0xFF53_4D42u32 as i64, // CIFS_SUPER_MAGIC
+    0xFE53_4D42u32 as i64, // SMB2_SUPER_MAGIC
+    0x6573_5546,           // FUSE_SUPER_MAGIC
+    0x0102_1997,           // V9FS_MAGIC
+    0x00C3_6400,           // CEPH_SUPER_MAGIC
+    0x5346_414F,           // AFS_FS_MAGIC
+    0x7375_7245,           // CODA_SUPER_MAGIC
+    0x564C,                // NCP_SUPER_MAGIC
+    0x0BD0_0BD0,           // LUSTRE_SUPER_MAGIC
+    0x4750_4653,           // GPFS
+    0x1373_9001u32 as i64, // ORANGEFS (pvfs2)
+];
+
+/// Whether the filesystem holding `dir` can change behind the local
+/// kernel's back (a network filesystem or FUSE), so that an inotify watch
+/// on it misses changes made elsewhere. One `statfs`, nothing written --
+/// unlike [`probe`], safe to call on a directory the user is looking at.
+/// Blocking: never on the UI thread.
+pub fn changes_may_bypass_inotify(dir: &Path) -> std::io::Result<bool> {
+    guard::assert_not_ui_thread();
+    let statfs = fs::statfs(dir).map_err(std::io::Error::from)?;
+    Ok(CHANGES_BYPASS_INOTIFY.contains(&statfs.f_type))
+}
+
 /// Probes (or returns the cached result for) the filesystem containing
 /// `dir`, which must be a directory this process can write into --
 /// [`FsProps::reflink_supported`]/[`FsProps::case_sensitive`] are
@@ -835,6 +867,16 @@ mod tests {
         // tmpfs does not implement FICLONE.
         assert!(!props.reflink_supported);
         assert_eq!(props.case_sensitive, Some(true));
+    }
+
+    /// A local filesystem (tmpfs, or whatever holds the temp directory on
+    /// a machine without one) is not one whose changes bypass inotify; a
+    /// missing directory is an error, not a guess.
+    #[test]
+    fn a_local_directory_does_not_bypass_inotify() {
+        let dir = tmpfs_tempdir().unwrap_or_else(|| TempDir::new().unwrap());
+        assert!(!changes_may_bypass_inotify(dir.path()).unwrap());
+        assert!(changes_may_bypass_inotify(&dir.path().join("missing")).is_err());
     }
 
     #[test]
