@@ -2519,11 +2519,11 @@ async fn copy_file_step(
         Ok(duet_vfs::CopyOutcome::Copied { .. }) => {
             // Top up to `expected_size` for whatever this rung didn't (or
             // structurally can't) report incrementally. This is a no-op
-            // for FICLONE and copy_file_range, which already report the
-            // full size via `on_progress` above; it's not a no-op for
-            // `sparse_buffered_copy`, whose hole-skipping means its own
-            // reported total can fall short of the file's logical size by
-            // design (see that function's own doc comment).
+            // for FICLONE and for a dense file; for a sparse one, both
+            // the copy_file_range and the buffered rung skip the holes
+            // and report only the data they moved, so their total falls
+            // short of the file's logical size by design (see
+            // `sparse_buffered_copy`'s doc comment).
             let remainder =
                 expected_size.saturating_sub(credited_this_attempt.load(Ordering::Relaxed));
             if remainder > 0 {
@@ -6540,6 +6540,149 @@ mod tests {
             Some(b"payload".as_slice()),
             "xattrs must survive the copy"
         );
+    }
+
+    /// Copies `name` from `src` into `dst` through the real planner and
+    /// executor on `LocalFs`, and returns the destination's metadata.
+    async fn copy_one_through_the_engine(
+        src: &Path,
+        dst: &Path,
+        name: &str,
+    ) -> duet_types::Metadata {
+        let state = TempDir::new().unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = crate::planner::plan_copy(
+            &*fs,
+            &[vpath_for(&src.join(name))],
+            &vpath_for(dst),
+            PlanOptions::default(),
+            &crate::planner::CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        let (report, _events) = run(fs.clone(), plan, state.path(), 1).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        fs.stat(&vpath_for(&dst.join(name)), false).await.unwrap()
+    }
+
+    /// FR-OPS-05: a read-only file (`0444`) carrying a `user.` xattr
+    /// copies, with both. The kernel refuses a `user.` xattr on a file its
+    /// owner cannot write, and the mode used to go on first: the copy
+    /// failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copying_a_read_only_file_keeps_its_xattrs() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let source_path = src.path().join("ro.txt");
+        std::fs::write(&source_path, b"read only").unwrap();
+        LocalFs
+            .set_meta(
+                &vpath_for(&source_path),
+                &MetaPatch {
+                    set_xattrs: BTreeMap::from([("user.duet.test".to_string(), b"kept".to_vec())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let dest_meta = copy_one_through_the_engine(src.path(), dst.path(), "ro.txt").await;
+        assert_eq!(dest_meta.mode.map(|m| m & 0o7777), Some(0o444));
+        assert_eq!(
+            dest_meta
+                .xattrs
+                .unwrap_or_default()
+                .get("user.duet.test")
+                .map(Vec::as_slice),
+            Some(b"kept".as_slice())
+        );
+    }
+
+    /// FR-OPS-05 end to end: a non-trivial POSIX access ACL on the source
+    /// is byte-identical on the copy. On tmpfs (`/dev/shm`); skips only
+    /// when the kernel cannot store an ACL there and `DUET_REQUIRE_ACL` is
+    /// unset (CI sets it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copying_preserves_a_posix_acl() {
+        use std::os::unix::fs::MetadataExt;
+        let required = std::env::var_os("DUET_REQUIRE_ACL").is_some_and(|v| v == "1");
+        let (Ok(src), Ok(dst)) = (TempDir::new_in("/dev/shm"), TempDir::new_in("/dev/shm")) else {
+            assert!(!required, "DUET_REQUIRE_ACL=1 but /dev/shm is not usable");
+            eprintln!("skipping copying_preserves_a_posix_acl: no /dev/shm");
+            return;
+        };
+        let source_path = src.path().join("acl.txt");
+        std::fs::write(&source_path, b"acl").unwrap();
+        let uid = std::fs::metadata(&source_path).unwrap().uid();
+        // linux/posix_acl_xattr.h: version 2, then {tag, perm, id} sorted
+        // by tag -- owner rw-, user:<uid> r--, group r--, mask r--, other
+        // ---. The named entry keeps the kernel from folding it into the
+        // mode.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 4, uid),
+            (0x04, 4, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        LocalFs
+            .set_meta(
+                &vpath_for(&source_path),
+                &MetaPatch {
+                    set_xattrs: BTreeMap::from([(
+                        "system.posix_acl_access".to_string(),
+                        acl.clone(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let source_meta = LocalFs.stat(&vpath_for(&source_path), false).await.unwrap();
+        if source_meta.acl.is_none() {
+            assert!(
+                !required,
+                "DUET_REQUIRE_ACL=1 but tmpfs here did not store a POSIX ACL"
+            );
+            eprintln!("skipping copying_preserves_a_posix_acl: tmpfs here stores no POSIX ACLs");
+            return;
+        }
+        assert_eq!(source_meta.acl.as_deref(), Some(acl.as_slice()));
+
+        let dest_meta = copy_one_through_the_engine(src.path(), dst.path(), "acl.txt").await;
+        assert_eq!(
+            dest_meta.acl, source_meta.acl,
+            "the copy's ACL must be byte-identical to the source's"
+        );
+        assert_eq!(dest_meta.mode, source_meta.mode);
+    }
+
+    /// FR-OPS-05: a SELinux label on the source is on the copy. Planting
+    /// one needs privilege, so this checks the label the system gave the
+    /// source; without SELinux there is none and the implication holds
+    /// vacuously (said on stderr).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copying_carries_the_sources_selinux_label() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let source_path = src.path().join("labelled.txt");
+        std::fs::write(&source_path, b"label").unwrap();
+        let source_meta = LocalFs.stat(&vpath_for(&source_path), false).await.unwrap();
+        let dest_meta = copy_one_through_the_engine(src.path(), dst.path(), "labelled.txt").await;
+        match source_meta.selinux_label {
+            Some(label) => assert_eq!(dest_meta.selinux_label, Some(label)),
+            None => eprintln!(
+                "copying_carries_the_sources_selinux_label: the source has no SELinux label \
+                 here; nothing to carry"
+            ),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
