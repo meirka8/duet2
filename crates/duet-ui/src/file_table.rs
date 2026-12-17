@@ -234,16 +234,34 @@ fn build_columns(layout: &ColumnLayout, widths: &[f32], sort: (SortColumn, bool)
         .collect()
 }
 
-/// TC's header-click rule, applied by [`FileTableDelegate::perform_sort`]
-/// instead of the widget's own three-state cycle: a click on the column
-/// the listing is already sorted by flips its direction; a click on any
-/// other column sorts by it ascending. Pure, so it's unit-testable.
+/// The sort rule shared by a header click ([`FileTableDelegate::perform_sort`],
+/// instead of the widget's own three-state cycle) and the sort keys
+/// (Ctrl+F3..F7, [`FileTable::sort_by_key`]):
+///
+/// - the column the listing is already sorted by flips its direction;
+/// - any other column starts in its natural direction: size and date
+///   largest / newest first, name, extension and attributes A to Z
+///   (TC's behaviour as the owner describes it; not hand-verified on a
+///   TC 11 install);
+/// - `Unsorted` is always listing order, ascending, never reversed: the
+///   key has no hidden second state.
+///
+/// Pure, so it's unit-testable.
 fn next_sort(current: (SortColumn, bool), clicked: SortColumn) -> (SortColumn, bool) {
-    if current.0 == clicked {
+    if clicked == SortColumn::Unsorted {
+        (SortColumn::Unsorted, true)
+    } else if current.0 == clicked {
         (clicked, !current.1)
     } else {
-        (clicked, true)
+        (clicked, first_direction(clicked))
     }
+}
+
+/// The direction a column starts in when first chosen: `false`
+/// (descending) for size and date, so the largest / newest entries come
+/// first; `true` for everything else.
+fn first_direction(column: SortColumn) -> bool {
+    !matches!(column, SortColumn::Size | SortColumn::Modified)
 }
 
 /// The header right-click menu (T-4.2.4's add/remove): one checkable
@@ -2621,10 +2639,10 @@ actions!(duet_file_table, [QuickSearchCancel, QuickFilterToggle]);
 
 // FR-NAV-06's keyboard sorting, `docs/keymap-tc.csv`'s `sort.*` rows (TC
 // 11: Ctrl+F3 name, Ctrl+F4 extension, Ctrl+F5 date, Ctrl+F6 size,
-// Ctrl+F7 unsorted). Pressing the key of the active sort again reverses
-// it, the header-click rule ([`next_sort`]). Ctrl+F3/F4 are taken by
-// "switch to desktop 3/4" on stock KDE and Xfce, which then never pass
-// them on; kept anyway, see design.md Appendix A.3.
+// Ctrl+F7 unsorted; the mapping is not hand-verified on TC 11). The
+// direction follows [`next_sort`], the header-click rule. Ctrl+F3/F4 are
+// taken by "switch to desktop 3/4" on stock KDE and Xfce, which then
+// never pass them on; kept by owner decision, design.md Appendix A.3.
 actions!(
     duet_file_table,
     [
@@ -3060,9 +3078,10 @@ pub(crate) struct FileTableSettings {
 /// column and direction are the tab's, and persist in `session.json`).
 ///
 /// A GPUI global: [`SortPrefs::install`] puts the defaults in at startup,
-/// reads the file on the core runtime and watches it for edits; every
-/// [`FileTable`] observes the global and re-sorts when it changes, and
-/// every directory load reads it when it sorts. Before the first read
+/// reads the file on the core runtime and watches it for edits; each
+/// `Panel` observes the global and re-sorts its visible tab when it
+/// changes (hidden tabs catch up when shown), and every directory load
+/// reads it when it sorts. Before the first read
 /// lands (or in a test that never installs it) the defaults apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SortPrefs {
@@ -3113,37 +3132,57 @@ impl SortPrefs {
         }
     }
 
-    /// Installs the defaults, then reads `settings.toml` and starts a
-    /// `duet_config::watch` on it, both on the core runtime's blocking
-    /// pool (the UI thread does no I/O). The first read and every later
-    /// edit arrive over a channel; the global is replaced only when the
-    /// three values actually changed, so Duet's own writes to the file
-    /// (splitter ratio, column layout) do not re-sort anything. A
-    /// missing or malformed file keeps the values in effect (the
-    /// defaults, at startup), as every other setting does.
+    /// [`Self::install_from`] for the real `settings.toml`, with the
+    /// watcher kept in a process-lifetime static: it is never dropped, so
+    /// quitting does not wait for the watch thread to notice a stop flag
+    /// (`ConfigWatcher`'s drop joins it, up to its 200 ms poll).
     pub(crate) fn install(cx: &mut App, tokio_handle: &tokio::runtime::Handle) {
+        static WATCHER: OnceLock<std::sync::Mutex<duet_config::ConfigWatcher>> = OnceLock::new();
+        let path = duet_config::paths::settings_path().ok();
+        Self::install_from(cx, tokio_handle, path, |watcher| {
+            let _ = WATCHER.set(std::sync::Mutex::new(watcher));
+        });
+    }
+
+    /// Installs the defaults, then, on the core runtime's blocking pool
+    /// (the UI thread does no I/O): creates `path`'s directory if needed
+    /// (`duet_config::watch` watches the directory, so the file may be
+    /// created later), starts a `duet_config::watch` on `path`, and only
+    /// then reads it, so an edit made during startup is not missed. The
+    /// watcher goes to `keep`. The first read and every later edit
+    /// arrive over a channel; the global is replaced only when the three
+    /// values actually changed, so Duet's own writes to the file
+    /// (splitter ratio, column layout) do not re-sort anything. A missing
+    /// file keeps the defaults; a malformed edit keeps the values in
+    /// effect and is only logged (`known_issues.md`, FR-NAV-06).
+    pub(crate) fn install_from(
+        cx: &mut App,
+        tokio_handle: &tokio::runtime::Handle,
+        path: Option<PathBuf>,
+        keep: impl FnOnce(duet_config::ConfigWatcher) + Send + 'static,
+    ) {
         cx.set_global(Self::default());
+        let Some(path) = path else {
+            return;
+        };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SortPrefs>();
-        let (watch_tx, watch_rx) = tokio::sync::oneshot::channel::<duet_config::ConfigWatcher>();
         tokio_handle.spawn_blocking(move || {
-            let Ok(path) = duet_config::paths::settings_path() else {
-                return;
-            };
-            match duet_config::settings::load(&path).and_then(|file| file.typed()) {
-                Ok(settings) => {
-                    let _ = tx.send(Self::from_settings(&settings));
-                }
-                Err(err) => tracing::info!(
+            if let Some(dir) = path.parent()
+                && let Err(err) = std::fs::create_dir_all(dir)
+            {
+                tracing::warn!(
                     target: "duet_ui::file_table",
-                    "using default sort settings (settings.toml not loaded: {err})"
-                ),
+                    dir = %dir.display(),
+                    "could not create the config directory: {err}"
+                );
             }
+            let on_change = tx.clone();
             let watched = duet_config::watch::<duet_config::Settings>(
-                path,
+                path.clone(),
                 duet_config::MigrationRegistry::settings(),
                 duet_config::settings::SETTINGS_SCHEMA_VERSION,
                 move |settings| {
-                    let _ = tx.send(Self::from_settings(&settings));
+                    let _ = on_change.send(Self::from_settings(&settings));
                 },
                 |err| {
                     tracing::warn!(
@@ -3153,19 +3192,23 @@ impl SortPrefs {
                 },
             );
             match watched {
-                Ok(watcher) => {
-                    let _ = watch_tx.send(watcher);
-                }
+                Ok(watcher) => keep(watcher),
                 Err(err) => tracing::warn!(
                     target: "duet_ui::file_table",
                     "sort settings will not follow edits to settings.toml: {err}"
                 ),
             }
+            match duet_config::settings::load(&path).and_then(|file| file.typed()) {
+                Ok(settings) => {
+                    let _ = tx.send(Self::from_settings(&settings));
+                }
+                Err(err) => tracing::info!(
+                    target: "duet_ui::file_table",
+                    "using default sort settings (settings.toml not loaded: {err})"
+                ),
+            }
         });
         cx.spawn(async move |cx| {
-            // Owned by this loop, which lives as long as the app: dropping
-            // the watcher would stop it.
-            let _watcher = watch_rx.await.ok();
             while let Some(prefs) = rx.recv().await {
                 let applied = cx.update(|cx| {
                     if Self::current(cx) != prefs {
@@ -3249,9 +3292,6 @@ impl FileTable {
             });
         })
         .detach();
-        // FR-NAV-06: follow `settings.toml`'s sort settings when they change.
-        cx.observe_global::<SortPrefs>(|this, cx| this.apply_sort_prefs(cx))
-            .detach();
         spawn_directory_load(
             dir.clone(),
             tokio_handle.clone(),
@@ -3745,8 +3785,7 @@ impl FileTable {
     }
 
     /// FR-NAV-06's sort keys (`sort.by_name` and its siblings): sorts by
-    /// `column` ascending, or reverses the direction when the listing is
-    /// already sorted by it, the same rule as a header click. The cursor
+    /// `column` per [`next_sort`], the same rule as a header click. The cursor
     /// stays on its entry and is scrolled into view.
     pub(crate) fn sort_by_key(&mut self, column: SortColumn, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
@@ -3767,8 +3806,9 @@ impl FileTable {
     }
 
     /// Re-sorts with the installed [`SortPrefs`] if they differ from the
-    /// ones the listing was sorted with. Called when the global changes.
-    fn apply_sort_prefs(&mut self, cx: &mut Context<Self>) {
+    /// ones the listing was sorted with. `Panel` calls it for its visible
+    /// tab when the global changes and for a tab when it is shown.
+    pub(crate) fn apply_sort_prefs(&mut self, cx: &mut Context<Self>) {
         let prefs = SortPrefs::current(cx);
         self.state.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
@@ -6474,7 +6514,7 @@ mod tests {
     }
 
     #[test]
-    fn header_click_flips_the_current_column_and_starts_others_ascending() {
+    fn header_click_flips_the_current_column_and_starts_others_in_their_natural_direction() {
         assert_eq!(
             next_sort((SortColumn::Name, true), SortColumn::Name),
             (SortColumn::Name, false)
@@ -6483,14 +6523,42 @@ mod tests {
             next_sort((SortColumn::Name, false), SortColumn::Name),
             (SortColumn::Name, true)
         );
+        // Size and date start largest / newest first...
         assert_eq!(
             next_sort((SortColumn::Name, false), SortColumn::Size),
+            (SortColumn::Size, false)
+        );
+        assert_eq!(
+            next_sort((SortColumn::Name, true), SortColumn::Modified),
+            (SortColumn::Modified, false)
+        );
+        // ...and still flip on a second press.
+        assert_eq!(
+            next_sort((SortColumn::Size, false), SortColumn::Size),
             (SortColumn::Size, true)
         );
         assert_eq!(
             next_sort((SortColumn::Size, true), SortColumn::Attributes),
             (SortColumn::Attributes, true)
         );
+        assert_eq!(
+            next_sort((SortColumn::Size, false), SortColumn::Extension),
+            (SortColumn::Extension, true)
+        );
+    }
+
+    #[test]
+    fn unsorted_is_idempotent() {
+        for current in [
+            (SortColumn::Name, false),
+            (SortColumn::Unsorted, true),
+            (SortColumn::Unsorted, false),
+        ] {
+            assert_eq!(
+                next_sort(current, SortColumn::Unsorted),
+                (SortColumn::Unsorted, true)
+            );
+        }
     }
 
     #[test]

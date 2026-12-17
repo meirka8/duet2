@@ -6049,6 +6049,7 @@ fn resolve_panel_session(
             cursor_name: None,
             sort_column: duet_config::SessionSortColumn::Name,
             sort_ascending: true,
+            unsorted: false,
             view: "full".to_string(),
         }],
         0,
@@ -8566,6 +8567,7 @@ mod tests {
             cursor_name: None,
             sort_column: duet_config::SessionSortColumn::Name,
             sort_ascending: true,
+            unsorted: false,
             view: "full".to_string(),
         }
     }
