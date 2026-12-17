@@ -1,5 +1,7 @@
 //! [`DirectoryModel`]: the per-tab panel model (design.md §9.2).
 
+use std::collections::HashMap;
+
 use duet_types::{EntryId, EntryKind};
 use roaring::RoaringBitmap;
 
@@ -21,9 +23,11 @@ pub struct SelectionStats {
     /// How many of `count` are directories (FR-SEL-05's footer counts
     /// files and directories separately, as TC does).
     pub dirs: u64,
-    /// Summed size of the selected entries that are not directories. A
-    /// directory's stored size is its inode's, not its contents', so it is
-    /// left out -- the same rule the panel's "of y bytes" total follows.
+    /// Summed size of the selected entries. A directory counts only once
+    /// its recursive size has been computed ([`DirectoryModel::set_dir_size`],
+    /// Space -- FR-SEL-02), as TC counts it: its stored size is its inode's,
+    /// not its contents', so until then it adds nothing -- the same rule the
+    /// panel's "of y bytes" total follows.
     pub total_bytes: u64,
 }
 
@@ -134,7 +138,8 @@ pub struct DirectoryModel {
     /// live entry.
     selection: RoaringBitmap,
     /// Sum of `entries.size(id)` for every non-directory `id` in
-    /// `selection` (see [`SelectionStats::total_bytes`]), maintained
+    /// `selection`, plus the computed size (`dir_sizes`) of every selected
+    /// directory that has one (see [`SelectionStats::total_bytes`]), maintained
     /// incrementally by every method that mutates `selection` (never
     /// recomputed by scanning the whole selection). This is what makes
     /// [`Self::selection_stats`] an `O(1)` read regardless of selection
@@ -146,6 +151,10 @@ pub struct DirectoryModel {
     /// How many ids in `selection` are directories, maintained alongside
     /// `selected_bytes`.
     selected_dirs: u64,
+    /// Recursive sizes computed for directories in this listing
+    /// (FR-SEL-02, Space), keyed by `EntryId::index()`. Sparse: only the
+    /// directories the user asked about. A fresh listing starts empty.
+    dir_sizes: HashMap<u32, u64>,
     cursor: Option<EntryId>,
     /// Bumped on every mutation (population, sort, filter, watch-driven
     /// update). Cheap diffing and stale-batch detection (see
@@ -168,6 +177,7 @@ impl DirectoryModel {
             selection: RoaringBitmap::new(),
             selected_bytes: 0,
             selected_dirs: 0,
+            dir_sizes: HashMap::new(),
             cursor: None,
             generation: 0,
         }
@@ -242,6 +252,7 @@ impl DirectoryModel {
     fn count_in(&mut self, id: EntryId) {
         if self.entries.kind(id) == EntryKind::Directory {
             self.selected_dirs += 1;
+            self.selected_bytes += self.dir_size(id).unwrap_or(0);
         } else {
             self.selected_bytes += self.entries.size(id);
         }
@@ -250,6 +261,7 @@ impl DirectoryModel {
     fn count_out(&mut self, id: EntryId) {
         if self.entries.kind(id) == EntryKind::Directory {
             self.selected_dirs -= 1;
+            self.selected_bytes -= self.dir_size(id).unwrap_or(0);
         } else {
             self.selected_bytes -= self.entries.size(id);
         }
@@ -360,6 +372,32 @@ impl DirectoryModel {
         snapshot
     }
 
+    /// The recursive size computed for directory `id`, if one has been
+    /// ([`Self::set_dir_size`]).
+    pub fn dir_size(&self, id: EntryId) -> Option<u64> {
+        self.dir_sizes.get(&id.index()).copied()
+    }
+
+    /// Records directory `id`'s computed recursive size (FR-SEL-02), and
+    /// keeps the selection's byte total right if `id` is selected. A no-op
+    /// for an entry that is not a live directory. Like the selection
+    /// methods it does not bump `generation` or re-sort, so a caller
+    /// showing cached row text can patch the one row; while sorted by
+    /// Size, the caller re-sorts ([`Self::sort_by`]) to move it into
+    /// place.
+    pub fn set_dir_size(&mut self, id: EntryId, size: u64) {
+        if id.index() as usize >= self.entries.len()
+            || self.entries.is_tombstoned(id)
+            || self.entries.kind(id) != EntryKind::Directory
+        {
+            return;
+        }
+        let old = self.dir_sizes.insert(id.index(), size).unwrap_or(0);
+        if self.is_selected(id) {
+            self.selected_bytes = self.selected_bytes - old + size;
+        }
+    }
+
     pub fn clear_selection(&mut self) {
         self.selection.clear();
         self.selected_bytes = 0;
@@ -447,9 +485,16 @@ impl DirectoryModel {
         if !self.sorter.matches(self.sort_options) {
             self.sorter = Sorter::for_options(self.sort_options);
         }
-        let keys = self
+        let mut keys = self
             .sorter
             .build_keys(&self.entries, self.sort_options.column);
+        // Sorting by Size orders a directory by its computed size, once
+        // Space has computed one (FR-SEL-02), as TC does.
+        if self.sort_options.column == SortColumn::Size {
+            for (&ix, &size) in &self.dir_sizes {
+                keys.override_size(ix, size);
+            }
+        }
         let mut full_order: Vec<u32> = (0..self.entries.len() as u32)
             .filter(|&ix| !self.entries.is_tombstoned(EntryId::new(ix)))
             .collect();
@@ -805,6 +850,63 @@ mod tests {
 
         model.clear_selection();
         assert_eq!(model.selection_stats(), SelectionStats::default());
+    }
+
+    #[test]
+    fn a_computed_directory_size_counts_toward_the_selected_bytes() {
+        let mut model = DirectoryModel::new();
+        let mut meta = Metadata::minimal(EntryKind::File);
+        meta.size = 100;
+        let file = model.entries_mut().push("f", &meta);
+        let mut dir_meta = Metadata::minimal(EntryKind::Directory);
+        dir_meta.size = 4096;
+        let dir = model.entries_mut().push("d", &dir_meta);
+
+        // Before Space: the directory's inode size is not counted.
+        model.select(dir);
+        model.select(file);
+        assert_eq!(model.selection_stats().total_bytes, 100);
+        assert_eq!(model.dir_size(dir), None);
+
+        // Computed while selected: the total follows at once.
+        model.set_dir_size(dir, 5000);
+        assert_eq!(model.dir_size(dir), Some(5000));
+        assert_eq!(model.selection_stats().total_bytes, 5100);
+        // Recomputed: the old size is replaced, not added to.
+        model.set_dir_size(dir, 6000);
+        assert_eq!(model.selection_stats().total_bytes, 6100);
+
+        model.deselect(dir);
+        assert_eq!(model.selection_stats().total_bytes, 100);
+        model.toggle_selection(dir);
+        assert_eq!(
+            model.selection_stats(),
+            SelectionStats {
+                count: 2,
+                dirs: 1,
+                total_bytes: 6100
+            }
+        );
+
+        // Files have no computed size; the call is ignored.
+        model.set_dir_size(file, 1);
+        assert_eq!(model.dir_size(file), None);
+        assert_eq!(model.selection_stats().total_bytes, 6100);
+    }
+
+    #[test]
+    fn sorting_by_size_uses_computed_directory_sizes() {
+        let mut model = DirectoryModel::new();
+        let mut dir_meta = Metadata::minimal(EntryKind::Directory);
+        dir_meta.size = 4096;
+        let small = model.entries_mut().push("small", &dir_meta);
+        let big = model.entries_mut().push("big", &dir_meta);
+        model.entries_mut().push("unsized", &dir_meta);
+        model.set_dir_size(small, 10);
+        model.set_dir_size(big, 1_000_000);
+        model.sort_by(SortColumn::Size, false);
+        let order: Vec<&str> = model.ordered_names().map(|(_, n)| n).collect();
+        assert_eq!(order, ["big", "unsized", "small"]);
     }
 
     #[test]

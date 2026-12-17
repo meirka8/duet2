@@ -99,7 +99,9 @@
 //!   row's text is built with `format!`/`String` (unavoidable -- GPUI
 //!   elements are text, not pre-shaped strings) but nothing here retains,
 //!   caches, or re-parses anything; the job list itself
-//!   (`QueueManager::snapshot`) is already `O(job count)`, and this
+//!   (`QueueManager::snapshot`) is `O(job count)` -- each `Job` shares its
+//!   plan through an `Arc` (`Job::plan`), so a snapshot copies no step
+//!   lists however large the jobs are -- and this
 //!   module never duplicates or re-derives it into a second, parallel
 //!   structure -- see the module doc comment's "this view never mutates
 //!   the queue engine" section.
@@ -115,6 +117,15 @@
 //!   recomputed -- the whole point of `Workspace::job_progress` existing
 //!   as a cache is that this module (and the tray) can be O(job count)
 //!   per render instead of O(job count × sample history).
+//! - **The current-file line (FR-OPS-03) adds two `String`s per live
+//!   row.** [`current_file_line`] writes the label (the name, borrowed
+//!   from the job's plan by index, `O(1)`, sanitised and elided) and the
+//!   figures into two preallocated buffers -- two, so the name can shrink
+//!   and the figures cannot; the bars are plain `div`s sized by a fraction
+//!   and allocate nothing. The row's text work measured at about 1 µs per
+//!   row in a release build before the label and figures were split
+//!   (`docs/perf-baseline.md`, T-5.2.2); layout and paint are not in that
+//!   figure.
 //!
 //! With realistically small job counts (a handful of concurrent
 //! operations, matching `COPY_MOVE_QUEUE_MAX_CONCURRENT`'s own
@@ -162,9 +173,11 @@
 
 use std::sync::Arc;
 
+use std::fmt::Write as _;
+
 use duet_ops::{
     Job, JobId, JobKind, JobOutcome, JobState, ProgressSnapshot, QueueError, QueueManager,
-    QueueMove,
+    QueueMove, Step,
 };
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
@@ -845,6 +858,222 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
     }
 }
 
+/// What a live job's current-file line says (FR-OPS-03's "current file"
+/// half), split in two so the name can shrink and the figures cannot:
+/// `label` is "Copying report.pdf" (the name bidi-isolated, see
+/// [`push_isolated_name`]; "Verifying …" for a BLAKE3 verify
+/// step), `figures` is "1.0 MB of 4.0 MB (25%)", then " • +2 copying
+/// alongside" when other copies run beside it and " • writing 1 to disk"
+/// when copies wait for a batched durability flush. With no current file,
+/// `label` is empty and `figures` is either "Writing N files to disk…" or
+/// empty: the line is still drawn (see [`render_job_row`]), so a row never
+/// changes height at the sampler's 10 Hz.
+///
+/// The executor reports the *oldest-started* copy in flight as current, so
+/// the name holds steady while small files come and go next to a large one
+/// (`duet_ops::executor`'s "Current-file progress" section).
+///
+/// Only the source's name is shown, not "source → target directory" as
+/// TC's copy dialog has on a second line: a job's target directory is the
+/// same for every file and the row has one line for this, which the name
+/// and figures already fill in a narrow manager.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct CurrentFileLine {
+    label: String,
+    figures: String,
+    /// The current file's bar fill, `0.0..=1.0`; `0.0` with no current
+    /// file.
+    fraction: f32,
+}
+
+/// Characters of a file name shown before the middle is elided -- rough,
+/// like `crate::path_bar::elide_segments`' budget; the label's own
+/// `truncate()` handles whatever this misjudges.
+const CURRENT_FILE_NAME_BUDGET: usize = 40;
+
+/// The live job's current-file line, or `None` for a job that is not
+/// `Running`/`Paused` (no line at all). A live job always gets `Some`, if
+/// only an empty one -- see [`CurrentFileLine`]. Two `String`s per live
+/// row per frame, written in place.
+fn current_file_line(job: &Job, progress: Option<ProgressSnapshot>) -> Option<CurrentFileLine> {
+    if !matches!(
+        job.state,
+        JobState::Running { .. } | JobState::Paused { .. }
+    ) {
+        return None;
+    }
+    let Some(sample) = progress else {
+        return Some(CurrentFileLine::default());
+    };
+    let syncing = sample.files_awaiting_sync;
+    let Some(step) = sample.current_file_step else {
+        return Some(CurrentFileLine {
+            figures: if syncing > 0 {
+                writing_files_to_disk(syncing)
+            } else {
+                String::new()
+            },
+            ..CurrentFileLine::default()
+        });
+    };
+
+    let step_ref = usize::try_from(step)
+        .ok()
+        .and_then(|index| job.plan.steps.get(index));
+    let (verb, name) = match step_ref {
+        Some(Step::CopyFile { source, .. } | Step::Reflink { source, .. }) => {
+            ("Copying", source.inner().file_name())
+        }
+        Some(Step::Verify { source, .. }) => ("Verifying", source.inner().file_name()),
+        // Neither should happen: an index the plan does not have, or a step
+        // that takes no slot.
+        _ => ("Copying", None),
+    };
+    let mut label = String::with_capacity(CURRENT_FILE_NAME_BUDGET + 16);
+    label.push_str(verb);
+    label.push(' ');
+    match name {
+        Some(name) => push_isolated_name(&mut label, name, CURRENT_FILE_NAME_BUDGET),
+        None => label.push_str("current file"),
+    }
+
+    let done = sample.current_file_bytes_done;
+    let total = sample.current_file_bytes_total;
+    let mut figures = String::with_capacity(64);
+    write_byte_count(&mut figures, done);
+    figures.push_str(" of ");
+    write_byte_count(&mut figures, total);
+    let _ = write!(figures, " ({}%)", percent(done, total));
+    if sample.files_in_flight > 1 {
+        let _ = write!(
+            figures,
+            " \u{2022} +{} copying alongside",
+            sample.files_in_flight - 1
+        );
+    }
+    if syncing > 0 {
+        let _ = write!(figures, " \u{2022} writing {syncing} to disk");
+    }
+    Some(CurrentFileLine {
+        label,
+        figures,
+        fraction: fraction(done, total),
+    })
+}
+
+/// "Writing N files to disk…" as whole-sentence variants per count, not a
+/// pasted-on plural suffix, so each maps onto one Fluent message
+/// (T-9.1.14).
+fn writing_files_to_disk(count: u32) -> String {
+    match count {
+        1 => "Writing 1 file to disk\u{2026}".to_string(),
+        count => format!("Writing {count} files to disk\u{2026}"),
+    }
+}
+
+/// Appends `name` for display inside running text: control characters
+/// and bidi formatting characters removed (a name may hold anything but
+/// `/` and NUL, and an override in it could reorder the figures that
+/// follow), the middle elided past `budget` characters with the extension
+/// kept, and the result wrapped in FIRST STRONG ISOLATE / POP DIRECTIONAL
+/// ISOLATE so a right-to-left name cannot pull the surrounding words into
+/// its direction.
+fn push_isolated_name(out: &mut String, name: &str, budget: usize) {
+    fn shown(c: char) -> bool {
+        !c.is_control()
+            && !matches!(
+                c,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }
+    let len = name.chars().filter(|&c| shown(c)).count();
+    out.push('\u{2068}');
+    if len <= budget || budget < 8 {
+        out.extend(name.chars().filter(|&c| shown(c)));
+    } else {
+        // Keep the extension (a short final `.xyz`, not a leading dot)
+        // and at least a third of the budget at the end; the rest from
+        // the start, one character given to the ellipsis.
+        let ext_len = name
+            .rfind('.')
+            .filter(|&dot| dot > 0)
+            .map(|dot| name[dot..].chars().filter(|&c| shown(c)).count())
+            .filter(|&n| n <= 10)
+            .unwrap_or(0);
+        let keep = budget - 1;
+        let tail = ext_len.max(keep / 3).min(keep - 1);
+        let head = keep - tail;
+        out.extend(name.chars().filter(|&c| shown(c)).take(head));
+        out.push('\u{2026}');
+        out.extend(name.chars().filter(|&c| shown(c)).skip(len - tail));
+    }
+    out.push('\u{2069}');
+}
+
+/// `done` as a whole percentage of `total`, rounded down; a file with no
+/// bytes is complete.
+fn percent(done: u64, total: u64) -> u64 {
+    if total == 0 {
+        100
+    } else {
+        // u128: `done * 100` must not overflow for any file size.
+        (u128::from(done.min(total)) * 100 / u128::from(total)) as u64
+    }
+}
+
+/// `done / total` as a bar width in `0.0..=1.0`; an empty total is full
+/// (there is nothing left to do), never a division by zero.
+fn fraction(done: u64, total: u64) -> f32 {
+    if total == 0 {
+        1.0
+    } else {
+        (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// How far a live job is overall: by bytes, or by files for a plan with
+/// no bytes to move (empty files, a delete); `0.0` before the first
+/// sample.
+fn overall_fraction(job: &Job, sample: Option<&ProgressSnapshot>) -> f32 {
+    let Some(sample) = sample else {
+        return 0.0;
+    };
+    let totals = &job.plan.totals;
+    if totals.bytes > 0 {
+        fraction(sample.bytes_done, totals.bytes)
+    } else {
+        fraction(sample.files_done, totals.files)
+    }
+}
+
+/// Height of a progress bar, its 1 px frame included.
+const PROGRESS_BAR_HEIGHT: f32 = 6.;
+
+/// A thin horizontal bar filled to `fraction`, in the theme's progress
+/// colours, inside a 1 px frame in the row's text colour. The frame is
+/// what keeps the bar visible on a selected row: the track and fill alone
+/// come within 1.2:1 and 2.7:1 of `selection_bg` in the light theme, the
+/// text colour reaches at least 3:1 against both the dialog and the
+/// selection background (`duet_widgets::theme`'s
+/// `progress_bar_stands_out_on_a_row_and_a_selected_row`). Two `div`s and
+/// no text: nothing here allocates.
+fn progress_bar(fraction: f32, tokens: &TokenPalette) -> impl IntoElement {
+    div()
+        .flex_none()
+        .w_full()
+        .h(px(PROGRESS_BAR_HEIGHT))
+        .border_1()
+        .border_color(tokens.color.statusbar_fg)
+        .bg(tokens.color.progress_track)
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(fraction))
+                .bg(tokens.color.progress_bar),
+        )
+}
+
 /// `mm:ss`, or `h:mm:ss` once an hour is reached -- a plain, dependency-
 /// free formatter; no existing formatter in this crate covers a duration
 /// in seconds (`file_table::write_byte_count` is bytes, not time).
@@ -866,14 +1095,26 @@ fn format_eta_secs(total_secs: u64) -> String {
 /// `selected`, the current theme), the same "no reason for this to be a
 /// method" shape `crate::hotlist::HotlistRow` already establishes for its
 /// own per-row rendering.
+///
+/// A live job (`Running`/`Paused`) gets FR-OPS-03's two levels: a bar for
+/// the whole job under the summary line, then the current file's line and
+/// its own bar ([`CurrentFileLine`]). Both are drawn whether or not there
+/// is a sample or a current file, at a fixed height, so the row keeps its
+/// height while samples come and go.
 fn render_job_row(
     job: &Job,
     progress: Option<ProgressSnapshot>,
     selected: bool,
     tokens: &TokenPalette,
 ) -> impl IntoElement {
+    let id = job.id.0;
+    let current_line = current_file_line(job, progress);
+    let overall = current_line
+        .is_some()
+        .then(|| overall_fraction(job, progress.as_ref()));
     div()
-        .id(("operation-manager-row", job.id.0 as usize))
+        .id(("operation-manager-row", id as usize))
+        .debug_selector(move || format!("operation-manager-row-{id}"))
         .flex()
         .flex_col()
         .gap_px()
@@ -903,7 +1144,41 @@ fn render_job_row(
                 .text_color(tokens.color.statusbar_fg)
                 .child(progress_line(job, progress)),
         )
+        .when_some(overall, |this, overall| {
+            this.child(progress_bar(overall, tokens))
+        })
+        .when_some(current_line, |this, line| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(CURRENT_FILE_LINE_HEIGHT))
+                    .gap_1()
+                    .text_size(px(11.))
+                    .text_color(tokens.color.statusbar_fg)
+                    .child(
+                        div()
+                            .debug_selector(move || format!("operation-manager-file-{id}"))
+                            .min_w_0()
+                            .truncate()
+                            .child(line.label),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("operation-manager-figures-{id}"))
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(line.figures),
+                    ),
+            )
+            .child(progress_bar(line.fraction, tokens))
+        })
 }
+
+/// The current-file line's fixed height: one 11 px line of text.
+const CURRENT_FILE_LINE_HEIGHT: f32 = 16.;
 
 #[cfg(test)]
 mod tests {
@@ -929,7 +1204,7 @@ mod tests {
         Job {
             id: JobId(id),
             kind,
-            plan: plan_with_totals(10, 1024),
+            plan: Arc::new(plan_with_totals(10, 1024)),
             state,
             priority: 0,
         }
@@ -955,10 +1230,9 @@ mod tests {
         ProgressSnapshot {
             files_done,
             bytes_done,
-            current_file_bytes_done: 0,
-            current_file_bytes_total: 0,
             throughput_bytes_per_sec: throughput,
             eta_secs: eta,
+            ..ProgressSnapshot::default()
         }
     }
 
@@ -1097,6 +1371,294 @@ mod tests {
         let line = progress_line(&j, Some(snapshot(3, 512, 256, Some(5))));
         assert!(line.starts_with("3/10 files"), "line was: {line}");
         assert!(line.contains("ETA 0:05"), "line was: {line}");
+    }
+
+    // -- current_file_line -----------------------------------------------------
+
+    fn local(path: &str) -> VPath {
+        VPath::local(duet_types::UnixPathBuf::new(path).unwrap())
+    }
+
+    /// A copy job whose step 1 copies `/src/{name}` and whose step 2
+    /// verifies it.
+    fn copy_job_named(id: u64, name: &str, state: JobState) -> Job {
+        let mut plan = plan_with_totals(10, 1024);
+        plan.steps = vec![
+            Step::CreateDir {
+                dest: local("/dst"),
+                mode: None,
+            },
+            Step::CopyFile {
+                source: local(&format!("/src/{name}")),
+                dest: local(&format!("/dst/{name}")),
+                size: 4 * 1024 * 1024,
+                conflict: None,
+            },
+            Step::Verify {
+                source: local(&format!("/src/{name}")),
+                dest: local(&format!("/dst/{name}")),
+                algorithm: duet_ops::VerifyAlgorithm::Blake3,
+                depends_on: Some(1),
+            },
+        ];
+        Job {
+            id: JobId(id),
+            plan: Arc::new(plan),
+            ..job(id, JobKind::Copy, state)
+        }
+    }
+
+    fn copy_job(state: JobState) -> Job {
+        copy_job_named(1, "report.pdf", state)
+    }
+
+    fn current(step: u32, done: u64, total: u64, in_flight: u32) -> ProgressSnapshot {
+        ProgressSnapshot {
+            current_file_step: Some(step),
+            current_file_bytes_done: done,
+            current_file_bytes_total: total,
+            files_in_flight: in_flight,
+            ..snapshot(0, done, 0, None)
+        }
+    }
+
+    fn line(job: &Job, sample: Option<ProgressSnapshot>) -> CurrentFileLine {
+        current_file_line(job, sample).expect("a live job always has a line")
+    }
+
+    #[test]
+    fn current_file_line_names_the_file_and_its_progress() {
+        let j = copy_job(running(1));
+        let l = line(&j, Some(current(1, 1024 * 1024, 4 * 1024 * 1024, 1)));
+        assert_eq!(l.label, "Copying \u{2068}report.pdf\u{2069}");
+        assert_eq!(l.figures, "1.0 MB of 4.0 MB (25%)");
+        assert_eq!(l.fraction, 0.25);
+    }
+
+    #[test]
+    fn a_verify_step_reads_as_verifying() {
+        let j = copy_job(running(2));
+        let l = line(&j, Some(current(2, 0, 10, 1)));
+        assert_eq!(l.label, "Verifying \u{2068}report.pdf\u{2069}");
+    }
+
+    #[test]
+    fn current_file_line_counts_the_other_copies_in_flight() {
+        let j = copy_job(running(1));
+        let l = line(&j, Some(current(1, 0, 4 * 1024 * 1024, 3)));
+        assert!(
+            l.figures.ends_with(" \u{2022} +2 copying alongside"),
+            "{l:?}"
+        );
+    }
+
+    #[test]
+    fn current_file_line_reports_files_waiting_for_their_flush() {
+        let j = copy_job(running(1));
+        for (count, sentence) in [
+            (1, "Writing 1 file to disk\u{2026}"),
+            (5, "Writing 5 files to disk\u{2026}"),
+        ] {
+            let syncing_only = ProgressSnapshot {
+                files_awaiting_sync: count,
+                ..snapshot(0, 0, 0, None)
+            };
+            let l = line(&j, Some(syncing_only));
+            assert_eq!((l.label.as_str(), l.figures.as_str()), ("", sentence));
+            assert_eq!(l.fraction, 0.0);
+        }
+        let both = ProgressSnapshot {
+            files_awaiting_sync: 1,
+            ..current(1, 10, 100, 1)
+        };
+        let l = line(&j, Some(both));
+        assert!(l.figures.ends_with(" \u{2022} writing 1 to disk"), "{l:?}");
+    }
+
+    #[test]
+    fn a_live_job_always_has_a_line_and_a_finished_one_never() {
+        // Paused, between steps, nothing syncing: an empty line, still drawn.
+        let j = copy_job(JobState::Paused { current_step: 1 });
+        assert_eq!(
+            current_file_line(&j, Some(snapshot(0, 0, 0, None))),
+            Some(CurrentFileLine::default())
+        );
+        // No sample yet.
+        assert_eq!(
+            current_file_line(&j, None),
+            Some(CurrentFileLine::default())
+        );
+        // A finished job never shows one, whatever the last sample said.
+        let done = copy_job(completed());
+        assert_eq!(current_file_line(&done, Some(current(1, 1, 2, 1))), None);
+    }
+
+    #[test]
+    fn current_file_line_falls_back_when_the_step_takes_no_slot() {
+        let j = copy_job(running(0));
+        assert_eq!(
+            line(&j, Some(current(0, 0, 10, 1))).label,
+            "Copying current file"
+        );
+        assert_eq!(
+            line(&j, Some(current(99, 0, 10, 1))).label,
+            "Copying current file"
+        );
+    }
+
+    #[test]
+    fn an_empty_file_is_complete_not_empty() {
+        let j = copy_job(running(1));
+        let l = line(&j, Some(current(1, 0, 0, 1)));
+        assert_eq!(l.figures, "0 B of 0 B (100%)");
+        assert_eq!(l.fraction, 1.0);
+    }
+
+    #[test]
+    fn bar_fractions_are_clamped_and_never_divide_by_zero() {
+        assert_eq!(fraction(0, 0), 1.0);
+        assert_eq!(fraction(5, 10), 0.5);
+        assert_eq!(fraction(20, 10), 1.0);
+        assert_eq!(percent(1, 3), 33);
+        assert_eq!(percent(u64::MAX, u64::MAX), 100);
+        // A plan with no bytes (empty files) moves the bar by files.
+        let mut plan = plan_with_totals(10, 0);
+        plan.steps.clear();
+        let j = Job {
+            plan: Arc::new(plan),
+            ..job(1, JobKind::Copy, running(0))
+        };
+        assert_eq!(overall_fraction(&j, Some(&snapshot(5, 0, 0, None))), 0.5);
+        assert_eq!(overall_fraction(&j, None), 0.0);
+    }
+
+    // -- file names in running text -------------------------------------------
+
+    fn shown_name(name: &str, budget: usize) -> String {
+        let mut out = String::new();
+        push_isolated_name(&mut out, name, budget);
+        out
+    }
+
+    #[test]
+    fn a_long_name_is_elided_in_the_middle_and_keeps_its_extension() {
+        let name = "a_very_long_holiday_video_from_the_summer_of_2026_final_cut.mkv";
+        let shown = shown_name(name, 24);
+        let inner = shown
+            .trim_start_matches('\u{2068}')
+            .trim_end_matches('\u{2069}');
+        assert_eq!(inner.chars().count(), 24, "{shown}");
+        assert!(inner.starts_with("a_very_long"), "{shown}");
+        assert!(inner.contains('\u{2026}'), "{shown}");
+        assert!(inner.ends_with("cut.mkv"), "{shown}");
+        // A name within the budget is left alone.
+        assert_eq!(shown_name("short.txt", 24), "\u{2068}short.txt\u{2069}");
+    }
+
+    #[test]
+    fn a_name_is_isolated_and_cannot_carry_controls_or_overrides() {
+        // An RLO, an LRI/PDI pair, a newline and a tab in the name: all
+        // removed; the name sits inside one FSI ... PDI pair.
+        let shown = shown_name("evil\u{202E}fdp.exe\u{2066}x\u{2069}\n\t.txt", 40);
+        assert_eq!(shown, "\u{2068}evilfdp.exex.txt\u{2069}");
+        assert_eq!(shown.matches('\u{2068}').count(), 1);
+        assert_eq!(shown.matches('\u{2069}').count(), 1);
+        // A right-to-left name is kept as is, isolated.
+        assert_eq!(
+            shown_name("\u{05E9}\u{05DC}\u{05D5}\u{05DD}.txt", 40),
+            "\u{2068}\u{05E9}\u{05DC}\u{05D5}\u{05DD}.txt\u{2069}"
+        );
+    }
+
+    // -- row layout -------------------------------------------------------------
+
+    /// A window holding job rows at a fixed width, for measuring them.
+    struct Rows {
+        width: f32,
+        rows: Vec<(Job, Option<ProgressSnapshot>, bool)>,
+    }
+
+    impl Render for Rows {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let tokens = TokenPalette::built_in(duet_widgets::theme::ThemeMode::Dark);
+            div().w(px(self.width)).flex().flex_col().children(
+                self.rows.iter().map(|(job, sample, selected)| {
+                    render_job_row(job, *sample, *selected, &tokens)
+                }),
+            )
+        }
+    }
+
+    fn draw_rows(
+        cx: &mut gpui::TestAppContext,
+        width: f32,
+        rows: Vec<(Job, Option<ProgressSnapshot>, bool)>,
+    ) -> &mut gpui::VisualTestContext {
+        let (_view, vcx) = cx.add_window_view(|_, _| Rows { width, rows });
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx
+    }
+
+    /// A name far longer than the row gives way; the figures after it are
+    /// drawn whole and inside the row.
+    #[gpui::test]
+    fn a_long_name_never_pushes_the_figures_out_of_the_row(cx: &mut gpui::TestAppContext) {
+        let long = "x".repeat(400) + ".iso";
+        let sample = current(1, 1024 * 1024, 4 * 1024 * 1024, 3);
+        let vcx = draw_rows(
+            cx,
+            360.,
+            vec![
+                (copy_job_named(1, "a.iso", running(1)), Some(sample), false),
+                (copy_job_named(2, &long, running(1)), Some(sample), false),
+            ],
+        );
+        let short_figures = vcx.debug_bounds("operation-manager-figures-1").unwrap();
+        let long_figures = vcx.debug_bounds("operation-manager-figures-2").unwrap();
+        let long_row = vcx.debug_bounds("operation-manager-row-2").unwrap();
+        let long_name = vcx.debug_bounds("operation-manager-file-2").unwrap();
+        assert_eq!(
+            long_figures.size.width, short_figures.size.width,
+            "the figures were squeezed"
+        );
+        assert!(
+            long_figures.right() <= long_row.right(),
+            "figures {long_figures:?} outside the row {long_row:?}"
+        );
+        assert!(long_name.right() <= long_figures.left(), "{long_name:?}");
+    }
+
+    /// A live row is as tall with no sample, with no current file, with
+    /// one, and with one waiting for the disk; selected or not.
+    #[gpui::test]
+    fn a_live_row_keeps_its_height_whatever_the_sample_says(cx: &mut gpui::TestAppContext) {
+        let samples = [
+            None,
+            Some(snapshot(0, 0, 0, None)),
+            Some(current(1, 10, 100, 2)),
+            Some(ProgressSnapshot {
+                files_awaiting_sync: 3,
+                ..snapshot(1, 10, 0, None)
+            }),
+        ];
+        // Each case in its own window, so every row starts at the same y
+        // and pixel snapping cannot tell them apart.
+        let mut heights = Vec::new();
+        for sample in samples {
+            for selected in [false, true] {
+                let vcx = draw_rows(
+                    cx,
+                    480.,
+                    vec![(copy_job_named(1, "f.bin", running(1)), sample, selected)],
+                );
+                let row = vcx.debug_bounds("operation-manager-row-1").unwrap();
+                heights.push(row.size.height);
+            }
+        }
+        assert!(
+            heights.windows(2).all(|pair| pair[0] == pair[1]),
+            "row heights differ: {heights:?}"
+        );
     }
 
     #[test]
