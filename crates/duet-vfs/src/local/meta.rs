@@ -32,6 +32,13 @@
 //!   position. See [`set_meta`]'s own doc comment for the full
 //!   explanation.
 //!
+//! Two refinements keep a read-only source copyable (the kernel refuses
+//! `user.` xattrs on a file its owner cannot write): when the patch
+//! carries xattrs, the mode is applied with the owner-write bit first and
+//! exactly as asked once the xattrs are in, and the POSIX ACL xattrs are
+//! applied after the others, because setting an ACL rewrites the mode's
+//! permission bits too.
+//!
 //! # Degrade, don't fail (T-3.1.5's AC)
 //!
 //! A filesystem that doesn't support a given field (tmpfs commonly lacks
@@ -64,6 +71,14 @@ use crate::ListFields;
 const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
 /// The well-known xattr name the SELinux label lives under.
 const SELINUX_XATTR: &str = "security.selinux";
+
+/// Whether `name` is one of the POSIX ACL xattrs (access or default).
+fn is_posix_acl(name: &str) -> bool {
+    name.starts_with("system.posix_acl_")
+}
+
+/// `S_IWUSR`: see step 1 of [`set_meta`].
+const OWNER_WRITE: u32 = 0o200;
 
 const XATTR_INITIAL_BUF: usize = 4096;
 const XATTR_MAX_BUF: usize = 1 << 20;
@@ -183,40 +198,88 @@ pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
     // in the last component (AtFlags::SYMLINK_NOFOLLOW is rejected with
     // ENOTSUP for chmod specifically -- there is no such thing as
     // permission bits on a symlink itself on Linux).
+    //
+    // When the patch also carries xattrs, the mode is applied with the
+    // owner-write bit added and then again exactly as asked once the
+    // xattrs are in (step 2b). The kernel refuses `setxattr`/`removexattr`
+    // in the `user.` namespace on a file its owner cannot write (`EACCES`),
+    // so a read-only mode applied first made step 2 fail for every
+    // read-only source carrying a user xattr; and setting a POSIX ACL
+    // rewrites the mode's permission bits (and can drop setgid), so the
+    // mode asked for is only certain if it goes on after the ACL. A crash
+    // in between leaves the owner able to write a file the source did not
+    // let it write -- one of the mixed states the `SetMeta` crash row
+    // allows, put right when the patch is applied again.
+    let has_xattr_work = !m.set_xattrs.is_empty() || !m.remove_xattrs.is_empty();
+    let reapplied_mode = m.mode.filter(|_| has_xattr_work);
     if let Some(mode_bits) = m.mode {
-        let mode = RustixMode::from_raw_mode(mode_bits);
-        fs::chmodat(CWD, &path, mode, AtFlags::empty()).map_err(|e| rustix_err("chmodat", p, e))?;
+        let first = if reapplied_mode.is_some() {
+            mode_bits | OWNER_WRITE
+        } else {
+            mode_bits
+        };
+        fs::chmodat(
+            CWD,
+            &path,
+            RustixMode::from_raw_mode(first),
+            AtFlags::empty(),
+        )
+        .map_err(|e| rustix_err("chmodat", p, e))?;
     }
     // T-10.2.1 crash point: mode applied, nothing after it yet.
     crate::failpoint::hit("vfs.set_meta.phase_done", 1);
 
     // 2. Xattrs -- ACL/SELinux included, via whatever name the caller put
-    // in `set_xattrs`/`remove_xattrs` (see module doc comment).
-    for (name, value) in &m.set_xattrs {
-        if let Err(e) = fs::lsetxattr(&path, name.as_str(), value, XattrFlags::empty()) {
-            if e == Errno::NOTSUP || e == Errno::PERM {
-                warnings.push(format!(
-                    "xattr {name:?} could not be set (unsupported or denied on this \
-                     filesystem): {e}"
-                ));
-                continue;
+    // in `set_xattrs`/`remove_xattrs` (see module doc comment). POSIX ACLs
+    // go last: setting one rewrites the mode's owner bits from its owner
+    // entry, which can take away the owner-write step 1 kept for the
+    // `user.` xattrs.
+    for acl_pass in [false, true] {
+        for (name, value) in m
+            .set_xattrs
+            .iter()
+            .filter(|(n, _)| is_posix_acl(n) == acl_pass)
+        {
+            if let Err(e) = fs::lsetxattr(&path, name.as_str(), value, XattrFlags::empty()) {
+                if e == Errno::NOTSUP || e == Errno::PERM {
+                    warnings.push(format!(
+                        "xattr {name:?} could not be set (unsupported or denied on this \
+                         filesystem): {e}"
+                    ));
+                    continue;
+                }
+                return Err(rustix_err("lsetxattr", p, e));
             }
-            return Err(rustix_err("lsetxattr", p, e));
+        }
+        for name in m
+            .remove_xattrs
+            .iter()
+            .filter(|n| is_posix_acl(n) == acl_pass)
+        {
+            if let Err(e) = fs::lremovexattr(&path, name.as_str()) {
+                if e == Errno::NODATA {
+                    continue; // Already absent -- removal is a no-op, not an error.
+                }
+                if e == Errno::NOTSUP {
+                    warnings.push(format!(
+                        "xattr {name:?} removal unsupported on this filesystem: {e}"
+                    ));
+                    continue;
+                }
+                return Err(rustix_err("lremovexattr", p, e));
+            }
         }
     }
-    for name in &m.remove_xattrs {
-        if let Err(e) = fs::lremovexattr(&path, name.as_str()) {
-            if e == Errno::NODATA {
-                continue; // Already absent -- removal is a no-op, not an error.
-            }
-            if e == Errno::NOTSUP {
-                warnings.push(format!(
-                    "xattr {name:?} removal unsupported on this filesystem: {e}"
-                ));
-                continue;
-            }
-            return Err(rustix_err("lremovexattr", p, e));
-        }
+
+    // 2b. The mode exactly as asked (see step 1).
+    if let Some(mode_bits) = reapplied_mode {
+        fs::chmodat(
+            CWD,
+            &path,
+            RustixMode::from_raw_mode(mode_bits),
+            AtFlags::empty(),
+        )
+        .map_err(|e| rustix_err("chmodat", p, e))?;
     }
 
     // T-10.2.1 crash point: mode and xattrs applied, timestamps not yet.
@@ -460,96 +523,270 @@ mod tests {
         );
     }
 
-    /// Best-effort round-trip of the ACL/SELinux *convenience* fields
-    /// through the same generic xattr mechanism, on whatever this
-    /// filesystem actually supports -- logs (doesn't fail the test) when
-    /// unsupported, satisfying the AC's "note if xattrs/ACLs behave
-    /// differently on tmpfs" instruction with a real, observed result
-    /// rather than an assumption.
+    /// A read-only source (mode `0444`) with a `user.*` xattr: `set_meta`
+    /// applies the mode first, and the kernel then refuses `setxattr` in
+    /// the `user.` namespace on a file its owner cannot write (`EACCES`).
+    /// Copying such a file used to fail outright; the xattr must land and
+    /// the mode must end up exactly as asked.
     #[test]
-    fn acl_xattr_round_trips_or_is_reported_unsupported() {
+    fn xattrs_land_on_a_file_whose_new_mode_is_read_only() {
         let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
-        let target = vp(&dir, "f.txt");
-        let path = real_path(&target);
-
-        // A minimal, syntactically-valid POSIX ACL access xattr isn't
-        // trivial to hand-construct without a dedicated ACL crate (this
-        // module deliberately doesn't add one -- see its module doc
-        // comment: Metadata::acl is documented as raw bytes, and setting
-        // is exposed via the generic xattr path). Exercise the round-trip
-        // with a value that's the right *shape* to be accepted by
-        // filesystems willing to store it, and report (not fail) if the
-        // kernel/filesystem rejects it as semantically invalid or
-        // unsupported -- both are legitimate, observed outcomes this test
-        // is explicitly designed to distinguish and record, per the AC.
-        let fake_acl_bytes: Vec<u8> = vec![0x02, 0x00, 0x00, 0x00]; // ACL version header only
-        match fs::lsetxattr(
-            &path,
-            ACL_ACCESS_XATTR,
-            &fake_acl_bytes,
-            XattrFlags::empty(),
+        if skip_without_user_xattrs(
+            dir.path(),
+            "xattrs_land_on_a_file_whose_new_mode_is_read_only",
         ) {
-            Ok(()) => {
-                let mut md = Metadata::minimal(duet_types::EntryKind::File);
-                enrich(&mut md, &path, ListFields::ACL);
-                match md.acl.as_deref() {
-                    Some(bytes) => assert_eq!(bytes, fake_acl_bytes.as_slice()),
-                    None => {
-                        // Real, observed Linux VFS behaviour (confirmed
-                        // via a direct os.setxattr/getxattr probe while
-                        // developing this test): a header-only ACL with
-                        // zero entries is "trivial" -- equivalent to
-                        // carrying no information beyond `st_mode` -- and
-                        // several filesystems' ACL xattr handlers
-                        // silently decline to persist a trivial ACL
-                        // rather than storing a redundant xattr, so the
-                        // immediately-following getxattr legitimately
-                        // returns ENODATA even though `set` reported
-                        // success. Recorded, not a test failure -- this
-                        // *is* the degrade-gracefully path in practice, on
-                        // a filesystem that "supports" ACLs in general but
-                        // optimizes this particular trivial case away.
-                        eprintln!(
-                            "acl_xattr_round_trips_or_is_reported_unsupported: {ACL_ACCESS_XATTR} \
-                             set() succeeded but the kernel did not persist this trivial \
-                             (entry-free) ACL -- a real, expected VFS optimization, not a bug in \
-                             this crate."
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "acl_xattr_round_trips_or_is_reported_unsupported: {ACL_ACCESS_XATTR} \
-                     rejected on this filesystem/kernel ({e}) -- recorded, not a test failure \
-                     (T-3.1.5 AC: degrade, don't hard-fail)."
-                );
-            }
+            return;
+        }
+        std::fs::write(dir.path().join("f"), b"x").unwrap();
+        let target = vp(&dir, "f");
+        set_meta(
+            &target,
+            &MetaPatch {
+                mode: Some(0o444),
+                set_xattrs: BTreeMap::from([("user.duet.test".to_string(), b"ro".to_vec())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let path = real_path(&target);
+        assert_eq!(
+            get_xattr_raw(&path, "user.duet.test").unwrap().as_deref(),
+            Some(b"ro".as_slice())
+        );
+        assert_eq!(fs::stat(&path).unwrap().st_mode & 0o7777, 0o444);
+    }
+
+    /// `DUET_REQUIRE_XATTRS=1` (set in CI) turns "this machine cannot store
+    /// a POSIX ACL or a `user.` xattr here" from a recorded skip into a
+    /// failure, so the tests that need them cannot pass by not running.
+    fn xattrs_required() -> bool {
+        std::env::var_os("DUET_REQUIRE_XATTRS").is_some_and(|v| v == "1")
+    }
+
+    /// Whether `dir`'s filesystem stores `user.` xattrs. tmpfs only does
+    /// from Linux 6.6; before that `setxattr` answers `EOPNOTSUPP`.
+    fn user_xattrs_supported(dir: &Path) -> bool {
+        let probe = dir.join(".user-xattr-probe");
+        std::fs::write(&probe, b"").unwrap();
+        let result = fs::lsetxattr(&probe, "user.duet.probe", b"1", XattrFlags::empty());
+        std::fs::remove_file(&probe).unwrap();
+        match result {
+            Ok(()) => true,
+            Err(Errno::NOTSUP) => false,
+            Err(e) => panic!("probing user xattr support in {}: {e}", dir.display()),
         }
     }
 
-    #[test]
-    fn selinux_xattr_round_trips_or_is_reported_unsupported() {
-        let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
-        let target = vp(&dir, "f.txt");
-        let path = real_path(&target);
-
-        match fs::lgetxattr(&path, SELINUX_XATTR, &mut vec![0u8; 256]) {
-            Ok(_) => {
-                let mut md = Metadata::minimal(duet_types::EntryKind::File);
-                enrich(&mut md, &path, ListFields::SELINUX);
-                assert!(md.selinux_label.is_some());
-            }
-            Err(e) => {
-                eprintln!(
-                    "selinux_xattr_round_trips_or_is_reported_unsupported: {SELINUX_XATTR} \
-                     not present/not supported on this system ({e}) -- recorded, not a test \
-                     failure (this dev environment is not running SELinux, per T-3.1.5's own \
-                     instruction to note rather than assume filesystem/LSM capabilities)."
-                );
-            }
+    /// Skips the calling test (returns `true`) when `dir` holds no `user.`
+    /// xattrs and `DUET_REQUIRE_XATTRS` does not demand them.
+    fn skip_without_user_xattrs(dir: &Path, test: &str) -> bool {
+        if user_xattrs_supported(dir) {
+            return false;
         }
+        assert!(
+            !xattrs_required(),
+            "DUET_REQUIRE_XATTRS=1 but {} stores no user. xattrs",
+            dir.display()
+        );
+        eprintln!(
+            "skipping {test}: {} stores no user. xattrs (tmpfs before Linux 6.6); set \
+             DUET_REQUIRE_XATTRS=1 to make this a failure",
+            dir.display()
+        );
+        true
+    }
+
+    /// A `TempDir` on tmpfs (`/dev/shm`), where ACL support is a kernel
+    /// build option (`CONFIG_TMPFS_POSIX_ACL`) that every mainstream
+    /// distribution and GitHub's runners enable.
+    fn tmpfs_tempdir() -> Option<TempDir> {
+        const TMPFS_MAGIC: i64 = 0x0102_1994;
+        let dir = TempDir::new_in("/dev/shm").ok()?;
+        (fs::statfs(dir.path()).ok()?.f_type == TMPFS_MAGIC).then_some(dir)
+    }
+
+    /// A non-trivial POSIX access ACL in the kernel's xattr encoding
+    /// (`linux/posix_acl_xattr.h`: a little-endian `u32` version 2, then
+    /// `{u16 tag, u16 perm, u32 id}` entries sorted by tag): owner
+    /// `owner_perm` (an `rwx` octal digit),
+    /// a named-user entry for `uid` with `r--`, group `r--`, mask `r--`,
+    /// other `---`. The named entry is what makes it non-trivial -- an ACL
+    /// with only the three base entries is just `st_mode`, and the kernel
+    /// folds it into the mode instead of storing it.
+    fn named_user_acl(uid: u32, owner_perm: u16) -> Vec<u8> {
+        const UNDEFINED_ID: u32 = u32::MAX;
+        let entries: [(u16, u16, u32); 5] = [
+            (0x01, owner_perm, UNDEFINED_ID), // ACL_USER_OBJ
+            (0x02, 4, uid),                   // ACL_USER
+            (0x04, 4, UNDEFINED_ID),          // ACL_GROUP_OBJ
+            (0x10, 4, UNDEFINED_ID),          // ACL_MASK
+            (0x20, 0, UNDEFINED_ID),          // ACL_OTHER
+        ];
+        let mut out = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&perm.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    /// The read-only case again, with an ACL whose owner entry is `r--`
+    /// as well: the ACL rewrites the owner bits when it is set, so it has
+    /// to land after the `user.` xattr, not in name order before it.
+    #[test]
+    fn a_read_only_acl_does_not_lock_out_the_user_xattrs() {
+        let Some(dir) = tmpfs_tempdir() else {
+            assert!(
+                !xattrs_required(),
+                "DUET_REQUIRE_XATTRS=1 but /dev/shm is not a tmpfs"
+            );
+            eprintln!("skipping a_read_only_acl_does_not_lock_out_the_user_xattrs: no tmpfs");
+            return;
+        };
+        if skip_without_user_xattrs(
+            dir.path(),
+            "a_read_only_acl_does_not_lock_out_the_user_xattrs",
+        ) {
+            return;
+        }
+        std::fs::write(dir.path().join("f"), b"x").unwrap();
+        let target = vp(&dir, "f");
+        let path = real_path(&target);
+        let acl = named_user_acl(rustix::process::getuid().as_raw(), 4);
+        let result = set_meta(
+            &target,
+            &MetaPatch {
+                mode: Some(0o440),
+                set_xattrs: BTreeMap::from([
+                    (ACL_ACCESS_XATTR.to_string(), acl.clone()),
+                    ("user.duet.test".to_string(), b"ro".to_vec()),
+                ]),
+                ..Default::default()
+            },
+        );
+        result.unwrap();
+        if get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap().is_none() && !xattrs_required() {
+            eprintln!(
+                "skipping a_read_only_acl_does_not_lock_out_the_user_xattrs: tmpfs here stores \
+                 no POSIX ACLs"
+            );
+            return;
+        }
+        assert_eq!(
+            get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap().as_deref(),
+            Some(acl.as_slice())
+        );
+        assert_eq!(
+            get_xattr_raw(&path, "user.duet.test").unwrap().as_deref(),
+            Some(b"ro".as_slice())
+        );
+        assert_eq!(fs::stat(&path).unwrap().st_mode & 0o7777, 0o440);
+    }
+
+    /// FR-OPS-05 / T-5.1.6: an access ACL survives the path a copy takes --
+    /// read the source with [`enrich`], hand its xattrs to [`set_meta`] on
+    /// the destination (`planner::metadata_to_patch` does exactly this),
+    /// and read the destination back. Unlike the test this replaces, every
+    /// outcome but "byte-identical ACL on the destination" fails: the ACL
+    /// is non-trivial, so the kernel cannot fold it away, and an
+    /// `EOPNOTSUPP` only skips when `DUET_REQUIRE_XATTRS` is unset.
+    #[test]
+    fn acl_survives_enrich_then_set_meta_on_tmpfs() {
+        let Some(dir) = tmpfs_tempdir() else {
+            assert!(
+                !xattrs_required(),
+                "DUET_REQUIRE_XATTRS=1 but /dev/shm is not a tmpfs"
+            );
+            eprintln!("skipping acl_survives_enrich_then_set_meta_on_tmpfs: no tmpfs at /dev/shm");
+            return;
+        };
+        std::fs::write(dir.path().join("src"), b"x").unwrap();
+        std::fs::write(dir.path().join("dst"), b"x").unwrap();
+        let src = real_path(&vp(&dir, "src"));
+        let acl = named_user_acl(rustix::process::getuid().as_raw(), 6);
+
+        match fs::lsetxattr(&src, ACL_ACCESS_XATTR, &acl, XattrFlags::empty()) {
+            Ok(()) => {}
+            Err(Errno::NOTSUP) if !xattrs_required() => {
+                eprintln!(
+                    "skipping acl_survives_enrich_then_set_meta_on_tmpfs: this kernel's tmpfs \
+                     has no POSIX ACL support (CONFIG_TMPFS_POSIX_ACL); set DUET_REQUIRE_XATTRS=1 \
+                     to make this a failure"
+                );
+                return;
+            }
+            Err(e) => panic!("setting a valid access ACL on tmpfs failed: {e}"),
+        }
+
+        let mut src_md = Metadata::minimal(duet_types::EntryKind::File);
+        enrich(&mut src_md, &src, ListFields::all());
+        assert_eq!(
+            src_md.acl.as_deref(),
+            Some(acl.as_slice()),
+            "enrich must report the ACL exactly as set"
+        );
+        let src_mode = fs::stat(&src).unwrap().st_mode & 0o7777;
+
+        let patch = MetaPatch {
+            mode: Some(src_mode),
+            set_xattrs: src_md.xattrs.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        assert!(
+            patch.set_xattrs.contains_key(ACL_ACCESS_XATTR),
+            "listxattr must include the ACL, or a copy never carries it: {:?}",
+            patch.set_xattrs.keys()
+        );
+        set_meta(&vp(&dir, "dst"), &patch).unwrap();
+
+        let dst = real_path(&vp(&dir, "dst"));
+        let mut dst_md = Metadata::minimal(duet_types::EntryKind::File);
+        enrich(&mut dst_md, &dst, ListFields::all());
+        assert_eq!(
+            dst_md.acl, src_md.acl,
+            "the destination's ACL must be byte-identical to the source's"
+        );
+        assert_eq!(fs::stat(&dst).unwrap().st_mode & 0o7777, src_mode);
+    }
+
+    /// FR-OPS-05: "label present on the source => the same label on the
+    /// destination". Setting `security.selinux` needs `CAP_SYS_ADMIN`
+    /// unless an SELinux policy allows the relabel, so this test cannot
+    /// plant a label; it checks whatever the system gave a fresh file. On
+    /// a machine without SELinux the source has no label, the implication
+    /// holds vacuously and the test says so; on an SELinux machine it
+    /// fails if the label is not carried.
+    #[test]
+    fn selinux_label_on_the_source_is_carried_to_the_destination() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("src"), b"x").unwrap();
+        std::fs::write(dir.path().join("dst"), b"x").unwrap();
+        let src = real_path(&vp(&dir, "src"));
+        let mut src_md = Metadata::minimal(duet_types::EntryKind::File);
+        enrich(&mut src_md, &src, ListFields::all());
+        let Some(label) = src_md.selinux_label.clone() else {
+            eprintln!(
+                "selinux_label_on_the_source_is_carried_to_the_destination: the source has no \
+                 {SELINUX_XATTR} label (no SELinux here); nothing to carry"
+            );
+            return;
+        };
+
+        set_meta(
+            &vp(&dir, "dst"),
+            &MetaPatch {
+                set_xattrs: src_md.xattrs.clone().unwrap_or_default(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut dst_md = Metadata::minimal(duet_types::EntryKind::File);
+        enrich(
+            &mut dst_md,
+            &real_path(&vp(&dir, "dst")),
+            ListFields::SELINUX,
+        );
+        assert_eq!(dst_md.selinux_label, Some(label));
     }
 }

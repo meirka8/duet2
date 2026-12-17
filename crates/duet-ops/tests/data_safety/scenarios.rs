@@ -48,6 +48,11 @@ pub struct Carried {
     /// `source`: each must still be at the source, untouched, and must
     /// not have been approximated at the destination.
     pub left_behind: Vec<PathBuf>,
+    /// Files, relative to `source`, the fixture made sparse on purpose:
+    /// each must arrive with no more blocks allocated than the source
+    /// (FR-OPS-05). Only declared files are compared, so a filesystem's
+    /// own allocation choices for ordinary files cannot fail a fixture.
+    pub sparse: Vec<PathBuf>,
 }
 
 impl Carried {
@@ -57,6 +62,7 @@ impl Carried {
             dest: dest.to_path_buf(),
             moved: false,
             left_behind: Vec::new(),
+            sparse: Vec::new(),
         }
     }
 
@@ -267,6 +273,42 @@ pub fn set_meta(world: &World) -> Scenario {
     )
 }
 
+pub const SET_META_RO_OLD_MODE: u32 = 0o600;
+pub const SET_META_RO_NEW_MODE: u32 = 0o444;
+/// What a read-only mode is applied as while the xattrs go on.
+pub const SET_META_RO_TRANSIENT_MODE: u32 = 0o644;
+pub const SET_META_RO_XATTR: &str = "user.duet.kept";
+
+/// `SetMeta` making a file read-only and giving it a `user.` xattr: the
+/// mode goes on with owner-write first (the kernel refuses a `user.` xattr
+/// on a file its owner cannot write), then exactly after the xattr.
+pub fn set_meta_read_only_with_xattr(world: &World) -> Scenario {
+    use std::os::unix::fs::PermissionsExt;
+    let target = world.root.join("dst/a.bin");
+    write_file(&target, &pattern(7, 5000));
+    std::fs::set_permissions(
+        &target,
+        std::fs::Permissions::from_mode(SET_META_RO_OLD_MODE),
+    )
+    .unwrap();
+    set_mtime(&target, T0);
+    Scenario::new(
+        JobKind::ChangeAttributes,
+        vec![Step::SetMeta {
+            target: vp(&target),
+            patch: MetaPatch {
+                mode: Some(SET_META_RO_NEW_MODE),
+                set_xattrs: std::collections::BTreeMap::from([(
+                    SET_META_RO_XATTR.to_string(),
+                    b"kept".to_vec(),
+                )]),
+                ..MetaPatch::default()
+            },
+            depends_on: None,
+        }],
+    )
+}
+
 /// Removes one file.
 pub fn remove_file(world: &World) -> Scenario {
     let target = world.root.join("src/a.bin");
@@ -470,6 +512,52 @@ pub fn copy_tree(world: &World, verify: bool) -> Scenario {
     scenario
         .carried
         .push(Carried::copied(&src, &dst.join("src")));
+    scenario
+}
+
+/// F5 on a directory holding a sparse file (FR-OPS-05): `sparse.img` is
+/// 16 MiB long with 8 KiB of data -- a leading 4 KiB run, one at 8 MiB,
+/// and a trailing hole -- beside an ordinary dense file. The copy must keep
+/// the holes; `model::check_carried_over` compares allocated blocks for
+/// the file the fixture declares sparse.
+pub fn sparse_copy(world: &World) -> Scenario {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let src = world.root.join("src");
+    write_file(&src.join("dense.bin"), &pattern(50, 40_000));
+    let image = src.join("sparse.img");
+    let len: u64 = 16 * 1024 * 1024;
+    {
+        let file = std::fs::File::create(&image).unwrap();
+        file.set_len(len).unwrap();
+        file.write_all_at(&pattern(51, 4096), 0).unwrap();
+        file.write_all_at(&pattern(52, 4096), 8 * 1024 * 1024)
+            .unwrap();
+    }
+    // A filesystem that cannot hold a hole would make this fixture test
+    // nothing; the suite fails rather than skips.
+    let allocated = std::fs::metadata(&image).unwrap().blocks() * 512;
+    assert!(
+        allocated < len / 2,
+        "the world's filesystem allocated {allocated} bytes for a {len}-byte file with 8 KiB \
+         of data: it cannot hold the sparse fixture"
+    );
+    set_mtime(&image, T0);
+    set_mtime(&src.join("dense.bin"), T0 + 60);
+    let dst = world.root.join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &[vp(&src)],
+        &vp(&dst),
+        options(false),
+        &CancelToken::new(),
+    ))
+    .expect("plan_copy");
+    let mut scenario = Scenario::planned(JobKind::Copy, plan);
+    scenario.carried.push(Carried {
+        sparse: vec![PathBuf::from("sparse.img")],
+        ..Carried::copied(&src, &dst.join("src"))
+    });
     scenario
 }
 

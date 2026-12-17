@@ -493,21 +493,30 @@ come first for that reason; the first of them is closed.
   and special files are reported as skips. What is still not carried
   over is in "FR-OPS-01: what a copy or move does not carry over, and
   says so" above.
-- **FR-OPS-05: a sparse file is filled in when copied on ext4 or
-  tmpfs.** Only the buffered rung of the copy ladder seeks over holes.
-  The `copy_file_range` rung, taken for a same-filesystem copy wherever
-  reflink is unavailable, writes the zeros out: a 256 MiB file with
-  8 KiB allocated comes out with 256 MiB allocated (`cp` keeps 8 KiB).
-  Content is identical; the destination can run out of space. *To
-  close:* walk `SEEK_DATA`/`SEEK_HOLE` on that rung too, with a test
-  that compares allocated blocks.
-- **FR-OPS-02 / T-5.1.10: running out of space pauses the queue without
-  saying why, and nothing lifts the pause.** The engine pauses every
-  job and emits `JobEvent::QueuePausedForSpace`; `duet-ui` ignores the
-  event and never calls `QueueManager::resume_queue`. The job shows
-  "Paused"; `R` resumes that one job, but jobs still queued do not
-  start again until Duet is restarted. *To close:* one notice naming
-  the full filesystem, and a "resume queue" action.
+- **FR-OPS-05: a sparse file was filled in when copied on ext4 or
+  tmpfs.** *Closed 2026-12-17 by `feature/G3-sparse-copy`*: the
+  `copy_file_range` rung walks the source's data extents with
+  `SEEK_DATA`/`SEEK_HOLE` and copies only those, so every rung of the
+  ladder keeps holes (`probe::copy_file_range_rung_preserves_holes`,
+  its ext4 variant, and the data-safety sweep `sparse_copy_keeps_holes`,
+  which compares allocated blocks after an uninterrupted run and after
+  every resume). What remains: a filesystem whose `lseek` does not
+  answer `SEEK_DATA` (some FUSE and network filesystems) gets a correct
+  but dense copy; and the buffered fallback a backend without
+  `server_side_copy` takes (no local copy uses it) writes holes out as
+  zeros. The same branch gave ACL preservation a test that can fail
+  (CI sets `DUET_REQUIRE_XATTRS=1`; SELinux preservation remains unverified, no SELinux machine runs the suite) and fixed a related failure: copying a
+  read-only file that carries a `user.` xattr failed with `EACCES`,
+  because the read-only mode was applied before the xattr.
+- **FR-OPS-02 / T-5.1.10: running out of space paused the queue without
+  saying why, and nothing lifted the pause.** *Closed 2026-12-17
+  (`feature/G3-queue-controls`)*: one persistent notice names the full
+  filesystem by its mount point, the operation manager shows the same
+  in a banner, and `Shift+R` there resumes the queue. Duet does not
+  watch free space itself: the user frees space, then resumes. A job
+  paused by hand before the disk filled stays paused on resume. The
+  name is found by `st_dev`, so on btrfs it may be a subvolume's root
+  rather than the mount point.
 - **FR-SEL-03: no select or unselect by mask, no mask history, no
   select-same-name.** Num + and Num − are unbound; `sel.by_mask` and
   `unsel.by_mask` are catalogue ids with no handler. *To close:* a mask
@@ -532,8 +541,10 @@ come first for that reason; the first of them is closed.
   "isn't wired up yet".
 - **FR-OPS-03: no current-file progress.** The operation manager shows
   the job's totals only; the per-file fields are always 0.
-- **FR-OPS-02: queued jobs cannot be reordered from the UI.** The
-  engine supports it for queued jobs and refuses it for running ones.
+- **FR-OPS-02: queued jobs could not be reordered from the UI.**
+  *Closed 2026-12-17 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
+  in the operation manager move a waiting job; a started job cannot be
+  moved and the manager says so.
 - **Smaller**: the cursor row looks the same in the active and the
   target panel (FR-NAV-02); "lock with directory changes allowed" has
   no behaviour of its own (FR-NAV-03); the footer counts directories in
