@@ -430,17 +430,24 @@ the entry used to describe is now only `operations.copy_durability =
   filesystem that nobody has reported yet fails the `syncfs`, and with
   it every file of Duet's window -- safe, but the report blames Duet's
   files. And when `LocalFs` cannot spare a descriptor (it keeps at most a
-  quarter of `RLIMIT_NOFILE`, 4096 at most), a file is checked by path
-  instead, which misses an error only if the kernel evicted the file's
-  in-memory state, or another program `fsync`'d it, in between.
+  quarter of `RLIMIT_NOFILE`, 4096 at most; Duet raises its soft limit
+  to the hard one at start, since the usual soft 1024 would cap it at
+  256), that file is checked by path and cuts its window, so the rest's
+  descriptors come free; checked by path, a file's error is missed only
+  if the kernel evicted its in-memory state, or another program
+  `fsync`'d it, in between -- a window that waits at most 400 ms plus a
+  flush. Where the hard limit itself is low (a container, a restrictive
+  `ulimit -Hn`), windows are cut at a quarter of it.
 - **A busy disk makes every durable mode slow.** On a filesystem holding
   gigabytes of other programs' unflushed data, `syncfs` waits for all of
   it, and on `ext4` (`data=ordered`) so does the journal commit behind
   every `fsync`. Batched durability skips `syncfs` while more than
   max(8 x its window, 256 MiB) is unflushed, and gives up waiting for one
-  after its budget, falling back to flushing just the window's files;
-  even so, the copy is as slow as that disk is busy
-  (`docs/perf-baseline.md`).
+  after its budget, falling back to flushing just the window's files.
+  That mitigates a busy disk, it does not bound the wait: the copy is as
+  slow as that disk is busy (`docs/perf-baseline.md`). A `syncfs` left
+  running past its budget also delays the process's exit until it
+  returns.
 - **A cancel leaves the files already renamed into place.** Cancelling
   while copies wait for their content to be flushed removes them; a copy
   already renamed into place stays, complete but with no `Completion` in

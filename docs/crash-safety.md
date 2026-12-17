@@ -403,15 +403,24 @@ there:
   happened, and the open descriptor keeps the file's in-memory record of
   it from being evicted. Or, when `syncfs` is unavailable or too costly,
   a window-scoped flush: writeback of the window's files is started,
-  each is `fdatasync`'d (16 at a time), and each distinct directory
+  each is `fdatasync`'d (64 at a time), and each distinct directory
   renamed into is `fsync`'d once. `syncfs` is skipped while the kernel
   holds more unflushed data (`Dirty` + `Writeback`) than eight times the
   window's own bytes or 256 MiB, because it would mostly be writing
   other programs' data; and a `syncfs` that runs past its budget (2 s,
   or the window's bytes at 50 MB/s) is left to finish on its own thread
   while the window goes on with a window-scoped flush, and no second one
-  is started on that filesystem until it returns. A cancel never waits
-  for any of it.
+  is started on that filesystem -- by this job or any other in the
+  process -- until it returns. These mitigate a busy disk; they do not
+  bound the wait: on `ext4` (`data=ordered`) an `fdatasync` waits for a
+  journal commit, which writes other programs' ordered data too. A
+  cancel never waits for any of it; the process's exit does wait for a
+  `syncfs` still running, since the kernel lets a process go only once
+  every thread has left the kernel. A copy whose backend could not spare
+  a descriptor for its check (`LocalFs` keeps at most a quarter of the
+  open-file limit, 4096 at most; the application raises the soft limit
+  to the hard one at start) is checked by path, and cuts its window so
+  the descriptors held by the rest come free.
 
   A failed flush (`EIO`, `ENOSPC` from writeback) fails every file in
   its group, a failed check that file: each removes its staged file and
