@@ -32,7 +32,9 @@ pub struct ProgressSnapshot {
     /// between files every sample; `files_in_flight` says how many others
     /// run beside it. `None` when no bytes are moving: between steps,
     /// while paused, or while every staged file is only waiting for its
-    /// durability flush (`files_awaiting_sync`).
+    /// durability flush (`files_awaiting_sync`). A `Step::Verify` with
+    /// `Blake3` is current while it hashes; its count is the source side's
+    /// bytes read.
     #[serde(default)]
     pub current_file_step: Option<u32>,
     /// Bytes of `current_file_step` copied so far (never more than

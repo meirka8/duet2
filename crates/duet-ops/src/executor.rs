@@ -187,7 +187,11 @@
 //! it parks in the [`SyncWindow`]: it has finished copying, and a bar
 //! sitting at 100% while a flush runs would claim a file is still being
 //! copied. Parked files are counted in `files_awaiting_sync` instead, for
-//! the UI to say "syncing N files". A per-file (`PerFile`/move) copy keeps
+//! the UI to say "writing N to disk" -- only while a flush is what they
+//! wait for: a file waiting for a publish slot or for the answer to a
+//! conflict prompt between its two flushes is counted in neither. A
+//! `Blake3` verify takes a slot too, for as long as it hashes (the UI
+//! says "Verifying"). A per-file (`PerFile`/move) copy keeps
 //! its slot, at 100%, through its own inline `fsync` and rename: that work
 //! is the copy's own and short.
 //!
@@ -507,6 +511,12 @@ impl CurrentCopyGuard<'_> {
 
     fn set(&self, bytes: u64) {
         self.done.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The slot's byte count, for a task that outlives this borrow (the
+    /// spawned hashing tasks of a `Blake3` verify).
+    fn counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.done)
     }
 }
 
@@ -922,13 +932,16 @@ pub async fn execute(
     };
 
     let (total_small_files, total_large_bytes) = regime_totals(&plan.steps);
-    let sampler = spawn_progress_sampler(
+    // Held in an abort-on-drop guard: if a worker panics (its `expect`
+    // below re-raises the panic here) or this future is dropped, the
+    // sampler must not live on, sending samples for a job that is gone.
+    let sampler = SamplerGuard(Some(spawn_progress_sampler(
         job_id,
         Arc::clone(&ctx.counters),
         events.clone(),
         total_small_files,
         total_large_bytes,
-    );
+    )));
 
     let mut report = JobReport {
         files_completed: 0,
@@ -1045,8 +1058,7 @@ pub async fn execute(
     // 2026-09-04: `operation_manager_end_to_end_pause_resume_via_keyboard`).
     // Awaiting the aborted handle (it resolves to `Err(cancelled)`) is
     // the ordering guarantee: nothing the sampler does can follow it.
-    sampler.abort();
-    let _ = sampler.await;
+    sampler.stop().await;
 
     let job_outcome = if cancelled {
         JobOutcome::Cancelled
@@ -1800,7 +1812,7 @@ async fn dispatch(
             dest,
             algorithm,
             ..
-        } => verify_step(ctx, source, dest, *algorithm).await,
+        } => verify_step(ctx, step_index, source, dest, *algorithm).await,
         Step::WriteTrashInfo { info_path, content } => {
             write_trash_info_step(&*ctx.fs, info_path, content).await
         }
@@ -2494,10 +2506,14 @@ enum HashAttempt {
 /// the same way it does for the copy-class worker pool: `LocalFs`'s reads
 /// block their thread inline (this module's own "Operational requirement"
 /// doc comment on [`execute`]).
+///
+/// `progress`, when given, is credited with every byte hashed -- the
+/// current-file count of the step's slot (see [`verify_step`]).
 async fn hash_file(
     fs: Arc<dyn FileSystem>,
     path: VPath,
     control: ExecutionControl,
+    progress: Option<Arc<AtomicU64>>,
 ) -> Result<HashAttempt> {
     let mut reader = fs.open_read(&path).await?;
     let mut hasher = blake3::Hasher::new();
@@ -2514,6 +2530,9 @@ async fn hash_file(
             break;
         }
         hasher.update(&buf[..n]);
+        if let Some(progress) = &progress {
+            progress.fetch_add(n as u64, Ordering::Relaxed);
+        }
         // T-10.2.1 crash point: part of one side has been read and hashed.
         duet_vfs::failpoint::hit("verify.mid_hash", 0);
     }
@@ -2525,8 +2544,16 @@ async fn hash_file(
 /// otherwise wrong-length copy; `Blake3` (T-5.1.12, FR-OPS-08) reads and
 /// hashes both sides in full, concurrently, and catches genuine content
 /// corruption `SizeOnly` cannot (a bit-flip that doesn't change length).
+///
+/// A `Blake3` verify can read for as long as the copy took, so it takes a
+/// current-file slot like a copy does (FR-OPS-03; the UI says
+/// "Verifying"). Its total is the source's size and its count is the bytes
+/// hashed on the source side: both sides are read at once at about the
+/// same pace, and one side's figure reads as "how far into this file",
+/// where a sum of both would show twice the file's size.
 async fn verify_step(
     ctx: &ExecutorContext,
+    step_index: u32,
     source: &VPath,
     dest: &VPath,
     algorithm: VerifyAlgorithm,
@@ -2550,15 +2577,26 @@ async fn verify_step(
             }
         }
         VerifyAlgorithm::Blake3 => {
+            // The size is only for the progress display; a failed `stat`
+            // is left for the read below to report.
+            let size = ctx
+                .fs
+                .stat(source, false)
+                .await
+                .map(|meta| meta.size)
+                .unwrap_or(0);
+            let current = ctx.counters.begin_copy(step_index, size);
             let source_task = tokio::spawn(hash_file(
                 Arc::clone(&ctx.fs),
                 source.clone(),
                 ctx.control.clone(),
+                Some(current.counter()),
             ));
             let dest_task = tokio::spawn(hash_file(
                 Arc::clone(&ctx.fs),
                 dest.clone(),
                 ctx.control.clone(),
+                None,
             ));
             let (source_result, dest_result) = tokio::join!(source_task, dest_task);
             let source_attempt = source_result.expect("hash task panicked")?;
@@ -2922,9 +2960,6 @@ async fn copy_file_step(
     // durable. See this function's doc comment.
     let batched = lane.and_then(|lane| lane.participant.as_ref().map(|p| (lane, p)));
     let mut publish_slot = None;
-    // Counts this file as "syncing" from the moment it parks until its
-    // directory entry is durable (or the attempt ends first).
-    let mut sync_guard = None;
     if let Some((lane, participant)) = batched {
         // Nothing is being copied while this task waits: the slot goes to
         // the next file, and the progress estimate stops counting this
@@ -2932,10 +2967,13 @@ async fn copy_file_step(
         lane.release_stage();
         drop(active_guard);
         drop(current);
-        sync_guard = Some(ActiveGuard::new(&ctx.counters.awaiting_sync));
         // The buffered fallback's commit already `fsync`'d what it
         // staged; only the accelerated path leaves it in the page cache.
         if !is_fallback_copy {
+            // Counted as waiting for the disk for exactly as long as it
+            // waits for this flush -- not while it waits for a publish
+            // slot or an answer to a conflict prompt below.
+            let _awaiting_sync = ActiveGuard::new(&ctx.counters.awaiting_sync);
             // The descriptor the window checks this file's own writeback
             // through: opened now, before anyone can flush and be told of
             // an error that is this file's (`crate::durability`).
@@ -3013,6 +3051,8 @@ async fn copy_file_step(
     if let Some((_, participant)) = batched
         && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
     {
+        // Waiting for the disk again, until the entry's flush answers.
+        let _awaiting_sync = ActiveGuard::new(&ctx.counters.awaiting_sync);
         let durable = participant.park(SyncTarget::Entry(published_dir.clone()), 0, None);
         // T-10.2.1 crash point: renamed into place, the directory entry not
         // yet known durable.
@@ -3045,7 +3085,6 @@ async fn copy_file_step(
             })));
         }
     }
-    drop(sync_guard);
     if ctx.durable_publish
         && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
         && let Err(e) = ctx.fs.sync(&published_dir).await
@@ -3435,6 +3474,30 @@ fn redo_safe(step: &Step) -> bool {
 /// more steps a recovery may redundantly redo after a crash; 64 keeps the
 /// worst-case redo to a fraction of a second of work.
 const INTENT_WINDOW: usize = 64;
+
+/// Owns the progress sampler's task and aborts it when dropped, on every
+/// way out of [`execute`] (a worker panic unwinding through it included).
+/// The normal end goes through [`SamplerGuard::stop`], which also awaits
+/// the task -- see the comment at its call site for why that ordering
+/// matters.
+struct SamplerGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl SamplerGuard {
+    async fn stop(mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for SamplerGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
 
 /// Spawns the 100ms-cadence progress-sampling task (design.md §9.3:
 /// "Updated on a 100 ms timer sampling atomic counters"). Returns its
@@ -7915,6 +7978,156 @@ mod tests {
             }
         }
         assert_eq!(report.files_completed, 0);
+    }
+
+    /// A BLAKE3 verify reads the whole file and takes a current-file slot
+    /// for it: its step, the source's size, and a count that only grows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_blake3_verify_reports_current_file_progress() {
+        const SIZE: u64 = 4 * 1024 * 1024;
+        let dir = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let payload = vec![9u8; SIZE as usize];
+        std::fs::write(dir.path().join("a.bin"), &payload).unwrap();
+        std::fs::write(dir.path().join("b.bin"), &payload).unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(PacedFs {
+            inner: LocalFs,
+            bytes_per_sec: 8 * 1024 * 1024,
+        });
+        let plan = Plan::new(
+            vec![Step::Verify {
+                source: vpath_for(&dir.path().join("a.bin")),
+                dest: vpath_for(&dir.path().join("b.bin")),
+                algorithm: VerifyAlgorithm::Blake3,
+                depends_on: None,
+            }],
+            PlanOptions::default(),
+        );
+        let (report, events) = run(fs, plan, state.path(), 1).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let snapshots = progress_snapshots(&events);
+        let mut last_done = 0;
+        let mut mid_file = 0;
+        for snapshot in &snapshots {
+            assert_current_file_consistent(snapshot);
+            if snapshot.current_file_step != Some(0) {
+                continue;
+            }
+            assert_eq!(snapshot.current_file_bytes_total, SIZE);
+            assert!(snapshot.current_file_bytes_done >= last_done);
+            last_done = snapshot.current_file_bytes_done;
+            if (1..SIZE).contains(&snapshot.current_file_bytes_done) {
+                mid_file += 1;
+            }
+        }
+        assert!(mid_file >= 1, "no mid-hash sample: {snapshots:?}");
+    }
+
+    /// A copy whose publish waits on an open conflict prompt is neither
+    /// the current file nor "writing to disk": it is waiting for the user.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_waiting_on_a_conflict_prompt_is_not_counted_as_syncing() {
+        let src = TempDir::new().unwrap();
+        small_files(src.path(), 1);
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let copied_into = dst.path().join(src.path().file_name().unwrap());
+        std::fs::create_dir(&copied_into).unwrap();
+        std::fs::write(copied_into.join("f0000"), b"already here").unwrap();
+
+        struct HeldPrompt {
+            opened: Arc<std::sync::atomic::AtomicBool>,
+            release: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl ConflictResolver for HeldPrompt {
+            fn resolve(&self, _prompt: &ConflictPrompt) -> ConflictResolution {
+                self.opened.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                ConflictResolution::once(ConflictPolicy::Skip)
+            }
+        }
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resolver: Arc<dyn ConflictResolver> = Arc::new(HeldPrompt {
+            opened: Arc::clone(&opened),
+            release: Arc::clone(&release),
+        });
+        let fs: Arc<dyn FileSystem> = Arc::new(FlushFs::new(&copied_into));
+        let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
+        assert_eq!(plan.options.durability, Durability::Batched);
+        let journal = Journal::open(JobIdT(1), state.path()).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let job = tokio::spawn(execute(
+            fs,
+            JobIdT(1),
+            JobKind::Copy,
+            plan,
+            journal,
+            1,
+            tx,
+            ExecutionControl::new(),
+            Some(resolver),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !opened.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the conflict prompt never opened"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Samples taken while the prompt is open (skip any queued before).
+        while rx.try_recv().is_ok() {}
+        let mut seen = 0;
+        while seen < 2 {
+            let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobEvent::Progress { snapshot, .. } = event {
+                assert_current_file_consistent(&snapshot);
+                assert_eq!(snapshot.files_awaiting_sync, 0, "{snapshot:?}");
+                assert_eq!(snapshot.current_file_step, None, "{snapshot:?}");
+                seen += 1;
+            }
+        }
+        release.store(true, Ordering::SeqCst);
+        let report = tokio::time::timeout(Duration::from_secs(20), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+
+    /// Dropping the sampler's guard -- what happens when a worker panic
+    /// unwinds through `execute` -- stops the sampler; it does not go on
+    /// sending samples for a job that is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_sampler_guard_stops_the_sampler() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let guard = SamplerGuard(Some(spawn_progress_sampler(
+            JobIdT(1),
+            Arc::new(ProgressCounters::default()),
+            tx,
+            0,
+            0,
+        )));
+        // It is running: a sample arrives.
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(guard);
+        // The aborted task drops the only sender, which ends the stream.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("the sampler kept running after its guard was dropped");
     }
 
     /// A batched copy waiting in the sync window is not the current file:
