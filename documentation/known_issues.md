@@ -674,8 +674,14 @@ come first for that reason; the first of them is closed.
 - **FR-NAV-01: no stacked panel arrangement.**
   `panel.toggle_horizontal_split` is in `docs/commands.md` and answers
   "isn't wired up yet".
-- **FR-OPS-03: no current-file progress.** The operation manager shows
-  the job's totals only; the per-file fields are always 0.
+- **FR-OPS-03: no current-file progress.** The operation manager showed
+  the job's totals only; the per-file fields were always 0.
+  *Closed 2026-12-17 (`feature/G3-current-file-progress`)*: a running
+  job's row shows the file being copied with its own bar. With several
+  copies in flight it names the one that started first and adds
+  "(+N more)"; files that finished copying and wait for a batched
+  durability flush are shown as "syncing N", not as current. The
+  status-bar tray still shows aggregates only.
 - **FR-OPS-02: queued jobs could not be reordered from the UI.**
   *Closed 2026-12-17 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
   in the operation manager move a waiting job; a started job cannot be
