@@ -6586,6 +6586,26 @@ mod tests {
             )
             .await
             .unwrap();
+        // `set_meta` degrades an unsupported xattr to a warning, so look:
+        // tmpfs stores `user.` xattrs only from Linux 6.6.
+        let source_meta = LocalFs.stat(&vpath_for(&source_path), false).await.unwrap();
+        if !source_meta
+            .xattrs
+            .unwrap_or_default()
+            .contains_key("user.duet.test")
+        {
+            assert!(
+                std::env::var_os("DUET_REQUIRE_XATTRS").is_none_or(|v| v != "1"),
+                "DUET_REQUIRE_XATTRS=1 but {} stores no user. xattrs",
+                src.path().display()
+            );
+            eprintln!(
+                "skipping copying_a_read_only_file_keeps_its_xattrs: {} stores no user. \
+                 xattrs (tmpfs before Linux 6.6)",
+                src.path().display()
+            );
+            return;
+        }
         std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o444)).unwrap();
 
         let dest_meta = copy_one_through_the_engine(src.path(), dst.path(), "ro.txt").await;
@@ -6602,14 +6622,17 @@ mod tests {
 
     /// FR-OPS-05 end to end: a non-trivial POSIX access ACL on the source
     /// is byte-identical on the copy. On tmpfs (`/dev/shm`); skips only
-    /// when the kernel cannot store an ACL there and `DUET_REQUIRE_ACL` is
+    /// when the kernel cannot store an ACL there and `DUET_REQUIRE_XATTRS` is
     /// unset (CI sets it).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn copying_preserves_a_posix_acl() {
         use std::os::unix::fs::MetadataExt;
-        let required = std::env::var_os("DUET_REQUIRE_ACL").is_some_and(|v| v == "1");
+        let required = std::env::var_os("DUET_REQUIRE_XATTRS").is_some_and(|v| v == "1");
         let (Ok(src), Ok(dst)) = (TempDir::new_in("/dev/shm"), TempDir::new_in("/dev/shm")) else {
-            assert!(!required, "DUET_REQUIRE_ACL=1 but /dev/shm is not usable");
+            assert!(
+                !required,
+                "DUET_REQUIRE_XATTRS=1 but /dev/shm is not usable"
+            );
             eprintln!("skipping copying_preserves_a_posix_acl: no /dev/shm");
             return;
         };
@@ -6649,7 +6672,7 @@ mod tests {
         if source_meta.acl.is_none() {
             assert!(
                 !required,
-                "DUET_REQUIRE_ACL=1 but tmpfs here did not store a POSIX ACL"
+                "DUET_REQUIRE_XATTRS=1 but tmpfs here did not store a POSIX ACL"
             );
             eprintln!("skipping copying_preserves_a_posix_acl: tmpfs here stores no POSIX ACLs");
             return;

@@ -531,6 +531,12 @@ mod tests {
     #[test]
     fn xattrs_land_on_a_file_whose_new_mode_is_read_only() {
         let dir = TempDir::new().unwrap();
+        if skip_without_user_xattrs(
+            dir.path(),
+            "xattrs_land_on_a_file_whose_new_mode_is_read_only",
+        ) {
+            return;
+        }
         std::fs::write(dir.path().join("f"), b"x").unwrap();
         let target = vp(&dir, "f");
         set_meta(
@@ -550,11 +556,44 @@ mod tests {
         assert_eq!(fs::stat(&path).unwrap().st_mode & 0o7777, 0o444);
     }
 
-    /// `DUET_REQUIRE_ACL=1` (set in CI) turns "this machine cannot store a
-    /// POSIX ACL" from a recorded skip into a failure, so the ACL tests
-    /// below cannot pass by not running.
-    fn acl_required() -> bool {
-        std::env::var_os("DUET_REQUIRE_ACL").is_some_and(|v| v == "1")
+    /// `DUET_REQUIRE_XATTRS=1` (set in CI) turns "this machine cannot store
+    /// a POSIX ACL or a `user.` xattr here" from a recorded skip into a
+    /// failure, so the tests that need them cannot pass by not running.
+    fn xattrs_required() -> bool {
+        std::env::var_os("DUET_REQUIRE_XATTRS").is_some_and(|v| v == "1")
+    }
+
+    /// Whether `dir`'s filesystem stores `user.` xattrs. tmpfs only does
+    /// from Linux 6.6; before that `setxattr` answers `EOPNOTSUPP`.
+    fn user_xattrs_supported(dir: &Path) -> bool {
+        let probe = dir.join(".user-xattr-probe");
+        std::fs::write(&probe, b"").unwrap();
+        let result = fs::lsetxattr(&probe, "user.duet.probe", b"1", XattrFlags::empty());
+        std::fs::remove_file(&probe).unwrap();
+        match result {
+            Ok(()) => true,
+            Err(Errno::NOTSUP) => false,
+            Err(e) => panic!("probing user xattr support in {}: {e}", dir.display()),
+        }
+    }
+
+    /// Skips the calling test (returns `true`) when `dir` holds no `user.`
+    /// xattrs and `DUET_REQUIRE_XATTRS` does not demand them.
+    fn skip_without_user_xattrs(dir: &Path, test: &str) -> bool {
+        if user_xattrs_supported(dir) {
+            return false;
+        }
+        assert!(
+            !xattrs_required(),
+            "DUET_REQUIRE_XATTRS=1 but {} stores no user. xattrs",
+            dir.display()
+        );
+        eprintln!(
+            "skipping {test}: {} stores no user. xattrs (tmpfs before Linux 6.6); set \
+             DUET_REQUIRE_XATTRS=1 to make this a failure",
+            dir.display()
+        );
+        true
     }
 
     /// A `TempDir` on tmpfs (`/dev/shm`), where ACL support is a kernel
@@ -599,12 +638,18 @@ mod tests {
     fn a_read_only_acl_does_not_lock_out_the_user_xattrs() {
         let Some(dir) = tmpfs_tempdir() else {
             assert!(
-                !acl_required(),
-                "DUET_REQUIRE_ACL=1 but /dev/shm is not a tmpfs"
+                !xattrs_required(),
+                "DUET_REQUIRE_XATTRS=1 but /dev/shm is not a tmpfs"
             );
             eprintln!("skipping a_read_only_acl_does_not_lock_out_the_user_xattrs: no tmpfs");
             return;
         };
+        if skip_without_user_xattrs(
+            dir.path(),
+            "a_read_only_acl_does_not_lock_out_the_user_xattrs",
+        ) {
+            return;
+        }
         std::fs::write(dir.path().join("f"), b"x").unwrap();
         let target = vp(&dir, "f");
         let path = real_path(&target);
@@ -621,7 +666,7 @@ mod tests {
             },
         );
         result.unwrap();
-        if get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap().is_none() && !acl_required() {
+        if get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap().is_none() && !xattrs_required() {
             eprintln!(
                 "skipping a_read_only_acl_does_not_lock_out_the_user_xattrs: tmpfs here stores \
                  no POSIX ACLs"
@@ -645,13 +690,13 @@ mod tests {
     /// and read the destination back. Unlike the test this replaces, every
     /// outcome but "byte-identical ACL on the destination" fails: the ACL
     /// is non-trivial, so the kernel cannot fold it away, and an
-    /// `EOPNOTSUPP` only skips when `DUET_REQUIRE_ACL` is unset.
+    /// `EOPNOTSUPP` only skips when `DUET_REQUIRE_XATTRS` is unset.
     #[test]
     fn acl_survives_enrich_then_set_meta_on_tmpfs() {
         let Some(dir) = tmpfs_tempdir() else {
             assert!(
-                !acl_required(),
-                "DUET_REQUIRE_ACL=1 but /dev/shm is not a tmpfs"
+                !xattrs_required(),
+                "DUET_REQUIRE_XATTRS=1 but /dev/shm is not a tmpfs"
             );
             eprintln!("skipping acl_survives_enrich_then_set_meta_on_tmpfs: no tmpfs at /dev/shm");
             return;
@@ -663,10 +708,10 @@ mod tests {
 
         match fs::lsetxattr(&src, ACL_ACCESS_XATTR, &acl, XattrFlags::empty()) {
             Ok(()) => {}
-            Err(Errno::NOTSUP) if !acl_required() => {
+            Err(Errno::NOTSUP) if !xattrs_required() => {
                 eprintln!(
                     "skipping acl_survives_enrich_then_set_meta_on_tmpfs: this kernel's tmpfs \
-                     has no POSIX ACL support (CONFIG_TMPFS_POSIX_ACL); set DUET_REQUIRE_ACL=1 \
+                     has no POSIX ACL support (CONFIG_TMPFS_POSIX_ACL); set DUET_REQUIRE_XATTRS=1 \
                      to make this a failure"
                 );
                 return;
