@@ -17,9 +17,9 @@
 //!
 //! Whichever comes first:
 //!
-//! - it holds [`WINDOW_MAX_FILES`] requests or [`WINDOW_MAX_BYTES`] of
-//!   staged data (bounding how much one flush has to write, and how much
-//!   one failed flush throws away);
+//! - it holds [`WINDOW_MAX_FILES`] staged files or [`WINDOW_MAX_BYTES`] of
+//!   staged data (so an idle coordinator does not hold a fast copy back
+//!   for the whole deadline);
 //! - [`WINDOW_MAX_WAIT`] has passed since its first request (bounding how
 //!   long a copy waits, and -- the deadlock argument -- making the flush
 //!   independent of every other task: a copy held up by a conflict prompt
@@ -32,6 +32,18 @@
 //! The third rule needs to know who could still arrive, which is why a
 //! batch's copy tasks [`SyncWindow::join`] up front, before any of them
 //! has a slot to run in, and why each [`Participant`] says when it leaves.
+//!
+//! The limits decide when a coordinator that is *waiting* for requests
+//! stops waiting. They do not split requests that are already queued:
+//! everything that arrived while the previous flush ran goes into the next
+//! one, however many (group commit). A flush costs a filesystem commit
+//! whatever its size, and `syncfs` writes back everything dirty on the
+//! filesystem anyway -- the copies' data and any other program's -- so a
+//! window cut into limit-sized pieces would only queue the rest behind
+//! extra commits. This is what keeps the cost down when one flush is slow:
+//! on a disk another program is filling with dirty data, a `syncfs` can
+//! take seconds, and the copies staged meanwhile then share the next one
+//! instead of paying one slow flush per 256 files.
 //!
 //! # How a window is made durable
 //!
@@ -150,8 +162,11 @@ impl SyncWindow {
         // A thread of its own, not a task: the flush deadline must fire
         // even when every runtime worker is blocked -- a conflict prompt
         // is answered synchronously on a worker thread -- and the flush
-        // itself is a blocking syscall. Same reasoning as the journal
-        // writer's `spawn_blocking`.
+        // itself is a blocking syscall. Not a `spawn_blocking` thread
+        // either: a `syncfs` on a disk busy with another program's writes
+        // can take minutes and cannot be interrupted, and the runtime's
+        // shutdown (the application quitting) waits for its blocking
+        // threads but not for this one.
         let coordinator = Coordinator {
             fs,
             handle: handle.clone(),
@@ -165,7 +180,15 @@ impl SyncWindow {
             mode: FlushMode::Unknown,
             devices: HashMap::new(),
         };
-        handle.spawn_blocking(move || coordinator.run(rx));
+        //
+        // If the thread cannot be started, the receiver goes with it: every
+        // park's reply channel is then dropped unanswered and every copy
+        // fails as "not made durable" -- never published on an unkept
+        // promise. The thread is detached; it ends once every sender is
+        // gone.
+        let _detached = std::thread::Builder::new()
+            .name("duet-sync-window".into())
+            .spawn(move || coordinator.run(rx));
         SyncWindow {
             tx,
             next_id: Arc::new(AtomicU64::new(0)),
@@ -306,13 +329,16 @@ impl Coordinator {
             };
             if let Some(message) = message {
                 self.receive(message);
-                // Everything already queued joins this window before the
-                // "is anybody still running" question is asked.
-                while let Ok(message) = rx.try_recv() {
+                // Everything already queued joins this window -- all of
+                // it, see "When a window is flushed" -- before the "is
+                // anybody still running" question is asked. Bounded by the
+                // deadline, in case requests keep arriving as fast as this
+                // loop takes them.
+                while !self.overdue() {
+                    let Ok(message) = rx.try_recv() else {
+                        break;
+                    };
                     self.receive(message);
-                    if self.full() {
-                        self.flush();
-                    }
                 }
             }
             if self.due() {
@@ -364,11 +390,13 @@ impl Coordinator {
         self.files >= self.limits.max_files || self.bytes >= self.limits.max_bytes
     }
 
+    fn overdue(&self) -> bool {
+        self.opened
+            .is_some_and(|opened| opened.elapsed() >= self.limits.max_wait)
+    }
+
     fn due(&self) -> bool {
-        let Some(opened) = self.opened else {
-            return false;
-        };
-        self.full() || self.unparked == 0 || opened.elapsed() >= self.limits.max_wait
+        self.opened.is_some() && (self.full() || self.unparked == 0 || self.overdue())
     }
 
     fn flush(&mut self) {
@@ -559,6 +587,8 @@ mod tests {
         fail: Option<ErrorKind>,
         sync_fs_calls: Mutex<Vec<VPath>>,
         sync_calls: AtomicUsize,
+        /// While set, a flush does not return.
+        hold: std::sync::atomic::AtomicBool,
     }
 
     fn unused<T>() -> Result<T> {
@@ -637,6 +667,9 @@ mod tests {
                 return Ok(SyncFsOutcome::Unsupported);
             }
             self.sync_fs_calls.lock().unwrap().push(p.clone());
+            while self.hold.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             match self.fail {
                 Some(kind) => Err(Box::new(
                     VfsError::new(kind, "flush failed").with_path(p.clone()),
@@ -768,6 +801,45 @@ mod tests {
             .await
             .expect("100 bytes fill a window of 100 bytes")
             .unwrap();
+    }
+
+    /// Group commit: what queues up while a flush runs is flushed next, in
+    /// one go, not cut into limit-sized windows each paying a commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_that_queue_during_a_flush_share_the_next_one() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        fs.hold.store(true, Ordering::SeqCst);
+        let window = SyncWindow::spawn_with(
+            fs.clone(),
+            Limits {
+                max_files: 2,
+                ..LONG
+            },
+        );
+        let members = window.join(10);
+        let first: Vec<_> = (0..2).map(|i| members[i].park(data(i), 1)).collect();
+        // The first window (two files) is being flushed, and the flush
+        // does not return yet.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs.sync_fs_calls.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the first window never flushed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let rest: Vec<_> = (2..10).map(|i| members[i].park(data(i), 1)).collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fs.hold.store(false, Ordering::SeqCst);
+        for wait in first.into_iter().chain(rest) {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .expect("every request is answered")
+                .unwrap();
+        }
+        // The first window: the probe, then its one filesystem. The eight
+        // that queued meanwhile: one more, not four.
+        assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 3);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

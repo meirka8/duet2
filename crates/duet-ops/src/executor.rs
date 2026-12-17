@@ -2483,10 +2483,10 @@ fn partial_collision(partial: &VPath) -> StepOutcome {
 ///   the step `Succeeded`, so a `Completion` is never journaled for a
 ///   rename that is not durable. A failed flush removes the staged file
 ///   and returns the error, as a failed copy would; a cancel while
-///   waiting for the first flush removes it and reports `Interrupted`.
-///   The wait for the second flush is not interruptible -- the file is
-///   already published -- but is bounded by the window's deadline plus
-///   one flush.
+///   waiting for the first flush removes it and reports `Interrupted`. A
+///   cancel while waiting for the second leaves the published file where
+///   it is and reports `Interrupted` too, with no `Completion`: the state
+///   a crash there would leave, which recovery recognises as done.
 /// - `None`: published by rename with nothing flushed.
 #[allow(clippy::too_many_arguments)]
 async fn copy_file_step(
@@ -2835,7 +2835,21 @@ async fn copy_file_step(
         // T-10.2.1 crash point: renamed into place, the directory entry not
         // yet known durable.
         duet_vfs::failpoint::hit("copy.awaiting_entry_sync", u64::from(step_index));
-        if let Err(e) = durable.await {
+        let answer = match wait_unless_cancelled(ctx, durable).await {
+            Some(answer) => answer,
+            None => {
+                // Cancelled while a flush that may take long (`syncfs`
+                // also writes back every other program's dirty data on
+                // that filesystem) is under way. The copy is complete and
+                // stays where it is; with no `Completion` journaled it is
+                // exactly crash-safety.md's `CopyFile` row 6a, which
+                // recovery recognises as done. `Interrupted` makes the
+                // retry loop see the cancel and stop.
+                take_back_credit();
+                return Ok(StepAttempt::Interrupted);
+            }
+        };
+        if let Err(e) = answer {
             // Same as the per-file path below: reported, never retried (a
             // redo would only collide with the file just published).
             return Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
@@ -6899,6 +6913,8 @@ mod tests {
     struct FlushFs {
         watch: PathBuf,
         hold: Arc<std::sync::atomic::AtomicBool>,
+        /// `hold` applies from this flush on (0: every flush).
+        hold_from: usize,
         flushes: Arc<Mutex<Vec<std::collections::BTreeSet<String>>>>,
         per_path_syncs: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -6908,6 +6924,7 @@ mod tests {
             FlushFs {
                 watch: watch.to_path_buf(),
                 hold: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hold_from: 0,
                 flushes: Arc::new(Mutex::new(Vec::new())),
                 per_path_syncs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
@@ -6990,9 +7007,16 @@ mod tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            self.flushes.lock().unwrap().push(present);
+            let call = {
+                let mut flushes = self.flushes.lock().unwrap();
+                flushes.push(present);
+                flushes.len() - 1
+            };
             let deadline = Instant::now() + Duration::from_secs(20);
-            while self.hold.load(Ordering::SeqCst) && Instant::now() < deadline {
+            while call >= self.hold_from
+                && self.hold.load(Ordering::SeqCst)
+                && Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             LocalFs.sync_fs(p).await
@@ -7287,6 +7311,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A cancel that lands once the copies are renamed into place, while
+    /// the flush of their directory entries does not return: the job
+    /// stops at once, the copies stay complete where they are, and none is
+    /// journaled as done -- the state a crash there leaves (`CopyFile`
+    /// row 6a), which recovery recognises as finished work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_while_entries_wait_for_a_flush_stops_at_once_and_keeps_the_copies() {
+        const FILES: usize = 20;
+        let src = TempDir::new().unwrap();
+        let sources = small_files(src.path(), FILES);
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let copied_into = dst.path().join(src.path().file_name().unwrap());
+        let mut fs = FlushFs::new(&copied_into);
+        // The first window -- every staged file, since the batch drains
+        // into it -- is the probe and one flush; what follows is the
+        // entries' flush, which does not return.
+        fs.hold_from = 2;
+        fs.hold.store(true, Ordering::SeqCst);
+        let hold = Arc::clone(&fs.hold);
+        let flushes = Arc::clone(&fs.flushes);
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
+
+        let journal = Journal::open(JobIdT(1), state.path()).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let control = ExecutionControl::new();
+        let job = tokio::spawn(execute(
+            fs,
+            JobIdT(1),
+            JobKind::Copy,
+            plan.clone(),
+            journal,
+            4,
+            tx,
+            control.clone(),
+            None,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while flushes.lock().unwrap().len() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "the entries' flush never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        control.cancel();
+        let report = tokio::time::timeout(Duration::from_secs(10), job)
+            .await
+            .expect("a cancel must not wait for a flush that does not return")
+            .unwrap();
+        hold.store(false, Ordering::SeqCst);
+
+        assert_eq!(report.files_completed, 0);
+        for source in &sources {
+            assert_eq!(
+                std::fs::read(copied_into.join(source.file_name().unwrap())).unwrap(),
+                std::fs::read(source).unwrap(),
+                "a copy already renamed into place stays, whole"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(&copied_into).unwrap().count(),
+            FILES,
+            "no staged file may be left"
+        );
+        for record in journal_records(state.path()) {
+            if let JournalRecord::Completion {
+                step_index,
+                outcome: StepOutcome::Succeeded,
+            } = record
+            {
+                assert!(
+                    !matches!(plan.steps[step_index as usize], Step::CopyFile { .. }),
+                    "copy step {step_index} was journaled as done before its entry was flushed"
+                );
+            }
+        }
+        // The cancelled job is offered for recovery, and a resume finds
+        // every copy already done.
+        let reports = crate::journal::JournalReader::scan(state.path()).unwrap();
+        let report = reports.into_iter().next().expect("the job's journal");
+        assert!(report.needs_attention());
+        let resume = crate::recovery::prepare_resume(&LocalFs, &report)
+            .await
+            .unwrap();
+        assert!(
+            !resume
+                .plan
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::CopyFile { .. })),
+            "a resume must recognise the published copies as done: {:?}",
+            resume.plan.steps
+        );
     }
 
     /// `PerFile` and `None` keep the window out of it entirely, and a plan
