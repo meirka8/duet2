@@ -161,6 +161,13 @@ pub struct Panels {
     /// splitter state (distinct ratios across restored tabs) is T-4.3.7's
     /// job ("Session persistence: panes, tabs, cwds, ..., splitter").
     pub splitter_ratio: f32,
+    /// `side_by_side` \| `stacked` (FR-NAV-01): the two panels left and
+    /// right of a vertical splitter, or one above the other (Total
+    /// Commander's "Horizontal panels"). `splitter_ratio` is the first
+    /// (left or top) panel's share in either arrangement. Written by the
+    /// UI when `panel.toggle_horizontal_split` runs; an unknown value
+    /// reads as `side_by_side`.
+    pub orientation: String,
     /// `[panels.layouts.<view>]` (FR-NAV-05, T-4.2.4): the column set,
     /// order and widths of each view mode, keyed by the view's name
     /// (`"full"` today; `brief`/`thumbnails`/`tree` once T-4.2.5 gives
@@ -202,6 +209,7 @@ impl Default for Panels {
             default_sort_order: "ascending".into(),
             remember_view_per_tab: true,
             splitter_ratio: 0.5,
+            orientation: "side_by_side".into(),
             layouts: BTreeMap::new(),
         }
     }

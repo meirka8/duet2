@@ -26,7 +26,7 @@ use duet_vfs::{FileSystem, ListOpts, LocalFs};
 use duet_widgets::{
     layout::{Root, TitleBar, WindowExt, h_flex, v_flex},
     list::{IndexPath, List, ListState},
-    resizable::{ResizableState, h_resizable, resizable_panel},
+    resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     theme::{ActiveTheme as _, TokenPalette},
     toast::Notification,
 };
@@ -583,6 +583,45 @@ const SPLITTER_MAX_RATIO: f32 = 0.85;
 /// `Ctrl+Left`/`Ctrl+Right`'s step size per keypress.
 const SPLITTER_KEYBOARD_STEP: f32 = 0.02;
 
+/// FR-NAV-01: how the two panels are arranged. `settings.toml`'s
+/// `panels.orientation`; `panel.toggle_horizontal_split` (TC 11's
+/// "Horizontal panels", palette only -- TC has no default key for it)
+/// switches between the two. `splitter_ratio` is the first panel's share
+/// in either arrangement, and `Ctrl+Left`/`Ctrl+Right` move the splitter
+/// in both: Left shrinks the first (left or top) panel, Right grows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PanelOrientation {
+    /// Left and right of a vertical splitter (the default).
+    #[default]
+    SideBySide,
+    /// One above the other, split by a horizontal bar.
+    Stacked,
+}
+
+impl PanelOrientation {
+    /// The `settings.toml` value; anything unknown reads as the default.
+    fn from_settings_str(value: &str) -> Self {
+        match value {
+            "stacked" => Self::Stacked,
+            _ => Self::SideBySide,
+        }
+    }
+
+    fn as_settings_str(self) -> &'static str {
+        match self {
+            Self::SideBySide => "side_by_side",
+            Self::Stacked => "stacked",
+        }
+    }
+
+    fn toggled(self) -> Self {
+        match self {
+            Self::SideBySide => Self::Stacked,
+            Self::Stacked => Self::SideBySide,
+        }
+    }
+}
+
 /// T-4.3.7's "kill -9 restores the full workspace": cursor position and
 /// sort state change far more often (every arrow key, every header
 /// click) than tab structure does. Hooking a dedicated event into every
@@ -650,8 +689,11 @@ pub struct Workspace {
     /// has to read the bar entity while it is leased.
     path_bar_previous_focus: Option<FocusHandle>,
 
-    /// The dual-pane splitter's current left-panel fraction of the
-    /// workspace width, `[SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO]`.
+    /// Side by side or stacked (FR-NAV-01); see [`PanelOrientation`].
+    orientation: PanelOrientation,
+    /// The dual-pane splitter's current first-panel (left, or top when
+    /// stacked) fraction of the workspace width (height),
+    /// `[SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO]`.
     /// Authoritative source of truth for the ratio; `resizable_state`
     /// below is rebuilt from it on every *programmatic* (keyboard) change
     /// -- see that field's doc comment for why.
@@ -1157,6 +1199,10 @@ impl Workspace {
             .map(load_splitter_ratio)
             .unwrap_or(0.5)
             .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
+        let orientation = settings_path
+            .as_deref()
+            .map(load_panel_orientation)
+            .unwrap_or_default();
         let file_table_settings = FileTableSettings {
             mouse_mode: settings_path
                 .as_deref()
@@ -1587,6 +1633,7 @@ impl Workspace {
             trash_mount_scan: MountScan::System,
             path_bar: None,
             path_bar_previous_focus: None,
+            orientation,
             splitter_ratio,
             resizable_state: cx.new(|_| ResizableState::default()),
             left_panel,
@@ -1677,6 +1724,30 @@ impl Workspace {
         self.splitter_ratio = new_ratio;
         self.resizable_state = cx.new(|_| ResizableState::default());
         self.persist_splitter_ratio(cx);
+        cx.notify();
+    }
+
+    /// `panel.toggle_horizontal_split` (FR-NAV-01): switches between
+    /// side-by-side and stacked panels, keeping the ratio. The widget's
+    /// stored pixel sizes belong to the old axis, so `resizable_state` is
+    /// replaced the same way a keyboard resize replaces it. Saved to
+    /// `settings.toml` off the UI thread.
+    fn toggle_panel_orientation(&mut self, cx: &mut Context<Self>) {
+        self.orientation = self.orientation.toggled();
+        self.resizable_state = cx.new(|_| ResizableState::default());
+        if let Some(path) = self.settings_path.clone() {
+            let orientation = self.orientation;
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = save_panel_orientation(&path, orientation) {
+                        tracing::warn!(
+                            target: "duet_ui::workspace",
+                            "failed to persist panel orientation: {err}"
+                        );
+                    }
+                })
+                .detach();
+        }
         cx.notify();
     }
 
@@ -1927,6 +1998,10 @@ impl Workspace {
             }
             "panel.quick_view" => {
                 self.toggle_quick_view(window, cx);
+                true
+            }
+            "panel.toggle_horizontal_split" => {
+                self.toggle_panel_orientation(cx);
                 true
             }
             "tool.search" => {
@@ -4361,11 +4436,16 @@ impl Workspace {
     fn dual_pane(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let theme = cx.theme();
-        let total = px(900.); // A reasonable initial estimate; the widget's own
-        // canvas-driven `adjust_to_container_size` immediately corrects this to
-        // the real measured width on first layout and on every subsequent
-        // window resize (see `gpui-component-0.5.1/src/resizable/mod.rs`), so
-        // this only affects the very first frame before layout has happened.
+        // A reasonable initial estimate of the split axis's length; the
+        // widget's own canvas-driven `adjust_to_container_size` immediately
+        // corrects this to the real measured width (height, when stacked)
+        // on first layout and on every subsequent window resize (see
+        // `gpui-component-0.5.1/src/resizable/mod.rs`), so this only
+        // affects the very first frame before layout has happened.
+        let total = match self.orientation {
+            PanelOrientation::SideBySide => px(900.),
+            PanelOrientation::Stacked => px(600.),
+        };
         let left_w = total * self.splitter_ratio;
         let right_w = total * (1.0 - self.splitter_ratio);
 
@@ -4391,43 +4471,64 @@ impl Workspace {
         let left_header = self.panel_header(PanelSide::Left, left_dir, tokens, cx);
         let right_header = self.panel_header(PanelSide::Right, right_dir, tokens, cx);
 
-        h_resizable("workspace-splitter")
+        let left_content = match self.quick_view_on(PanelSide::Left) {
+            Some(viewer) => {
+                quick_view_pane(viewer, window, cx, tokens, theme.border).into_any_element()
+            }
+            None => panel_view(
+                &self.left_panel,
+                left_header,
+                left_footer,
+                left_active,
+                tokens,
+                theme.border,
+            )
+            .into_any_element(),
+        };
+        let right_content = match self.quick_view_on(PanelSide::Right) {
+            Some(viewer) => {
+                quick_view_pane(viewer, window, cx, tokens, theme.border).into_any_element()
+            }
+            None => panel_view(
+                &self.right_panel,
+                right_header,
+                right_footer,
+                right_active,
+                tokens,
+                theme.border,
+            )
+            .into_any_element(),
+        };
+
+        // FR-NAV-01: side by side, or stacked (TC's "Horizontal panels").
+        // The left panel is the first one in both: on top when stacked.
+        let group = match self.orientation {
+            PanelOrientation::SideBySide => h_resizable("workspace-splitter"),
+            PanelOrientation::Stacked => v_resizable("workspace-splitter-stacked"),
+        };
+        group
             .with_state(&self.resizable_state)
             .child(
                 resizable_panel()
                     .size(left_w)
                     .size_range(px(160.)..Pixels::MAX)
-                    .child(match self.quick_view_on(PanelSide::Left) {
-                        Some(viewer) => quick_view_pane(viewer, window, cx, tokens, theme.border)
-                            .into_any_element(),
-                        None => panel_view(
-                            &self.left_panel,
-                            left_header,
-                            left_footer,
-                            left_active,
-                            tokens,
-                            theme.border,
-                        )
-                        .into_any_element(),
-                    }),
+                    .child(
+                        gpui::div()
+                            .size_full()
+                            .debug_selector(|| "workspace-left-panel".into())
+                            .child(left_content),
+                    ),
             )
             .child(
                 resizable_panel()
                     .size(right_w)
                     .size_range(px(160.)..Pixels::MAX)
-                    .child(match self.quick_view_on(PanelSide::Right) {
-                        Some(viewer) => quick_view_pane(viewer, window, cx, tokens, theme.border)
-                            .into_any_element(),
-                        None => panel_view(
-                            &self.right_panel,
-                            right_header,
-                            right_footer,
-                            right_active,
-                            tokens,
-                            theme.border,
-                        )
-                        .into_any_element(),
-                    }),
+                    .child(
+                        gpui::div()
+                            .size_full()
+                            .debug_selector(|| "workspace-right-panel".into())
+                            .child(right_content),
+                    ),
             )
             .on_resize(
                 cx.listener(|this, state: &Entity<ResizableState>, _window, cx| {
@@ -6038,6 +6139,15 @@ fn load_splitter_ratio(path: &std::path::Path) -> f32 {
         })
 }
 
+/// Reads `panels.orientation` (FR-NAV-01) from `settings.toml` at
+/// `path`, same fallback tolerance as [`load_splitter_ratio`].
+fn load_panel_orientation(path: &std::path::Path) -> PanelOrientation {
+    duet_config::settings::load(path)
+        .and_then(|file| file.typed())
+        .map(|settings| PanelOrientation::from_settings_str(&settings.panels.orientation))
+        .unwrap_or_default()
+}
+
 /// Reads `[panels.layouts.full]` (T-4.2.4) from `settings.toml` at
 /// `path`, same fallback tolerance as [`load_splitter_ratio`]; a section
 /// that is absent or unusable (see `ColumnLayout::from_config`) yields
@@ -6315,6 +6425,26 @@ fn save_splitter_ratio(path: &std::path::Path, ratio: f32) -> duet_config::Resul
         )?,
     };
     file.set(&["panels", "splitter_ratio"], ratio as f64);
+    file.save()
+}
+
+/// The orientation counterpart of [`save_splitter_ratio`]: writes
+/// `panels.orientation`, creating the file if needed and leaving every
+/// other key alone.
+fn save_panel_orientation(
+    path: &std::path::Path,
+    orientation: PanelOrientation,
+) -> duet_config::Result<()> {
+    let mut file = match duet_config::settings::load(path) {
+        Ok(file) => file,
+        Err(_) => duet_config::SettingsFile::from_str(
+            path,
+            "schema_version = 1\n",
+            &duet_config::MigrationRegistry::settings(),
+            duet_config::settings::SETTINGS_SCHEMA_VERSION,
+        )?,
+    };
+    file.set(&["panels", "orientation"], orientation.as_settings_str());
     file.save()
 }
 
@@ -7742,6 +7872,178 @@ mod tests {
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("show_hidden = true"), "{on_disk}");
         assert!(on_disk.contains("splitter_ratio = 0.8"), "{on_disk}");
+    }
+
+    // -- FR-NAV-01: stacked panels, keyboard splitter resize -------------
+
+    #[test]
+    fn panel_orientation_round_trips_through_settings_toml_from_a_fresh_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        assert_eq!(
+            load_panel_orientation(&path),
+            PanelOrientation::SideBySide,
+            "documented default"
+        );
+
+        save_splitter_ratio(&path, 0.3).unwrap();
+        save_panel_orientation(&path, PanelOrientation::Stacked).unwrap();
+        assert_eq!(load_panel_orientation(&path), PanelOrientation::Stacked);
+        assert_eq!(load_splitter_ratio(&path), 0.3, "the ratio is left alone");
+
+        save_panel_orientation(&path, PanelOrientation::SideBySide).unwrap();
+        assert_eq!(load_panel_orientation(&path), PanelOrientation::SideBySide);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("orientation = \"side_by_side\""),
+            "{on_disk}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_panel_orientation_reads_as_side_by_side() {
+        assert_eq!(
+            PanelOrientation::from_settings_str("diagonal"),
+            PanelOrientation::SideBySide
+        );
+        assert_eq!(
+            PanelOrientation::from_settings_str("stacked"),
+            PanelOrientation::Stacked
+        );
+    }
+
+    /// The two panels' on-screen bounds, from the last draw.
+    fn panel_bounds(vcx: &mut VisualTestContext) -> (gpui::Bounds<Pixels>, gpui::Bounds<Pixels>) {
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        (
+            vcx.debug_bounds("workspace-left-panel")
+                .expect("the left panel is drawn"),
+            vcx.debug_bounds("workspace-right-panel")
+                .expect("the right panel is drawn"),
+        )
+    }
+
+    fn assert_side_by_side(vcx: &mut VisualTestContext) {
+        let (left, right) = panel_bounds(vcx);
+        assert!(left.right() <= right.left(), "{left:?} / {right:?}");
+        assert_eq!(left.top(), right.top(), "{left:?} / {right:?}");
+    }
+
+    fn assert_stacked(vcx: &mut VisualTestContext) {
+        let (left, right) = panel_bounds(vcx);
+        assert!(left.bottom() <= right.top(), "{left:?} / {right:?}");
+        assert_eq!(left.left(), right.left(), "{left:?} / {right:?}");
+    }
+
+    fn toggle_horizontal_split(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+        workspace.update_in(vcx, |ws, window, cx| {
+            ws.dispatch_palette_command(
+                &CommandId::new("panel.toggle_horizontal_split").unwrap(),
+                "Toggle side-by-side vs. stacked panel layout",
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// FR-NAV-01 "side-by-side or stacked": the palette command stacks
+    /// the panels (left on top), the choice is written to
+    /// `settings.toml`, and a fresh workspace started on that file opens
+    /// stacked.
+    #[gpui::test]
+    fn toggle_horizontal_split_stacks_the_panels_and_survives_a_restart(cx: &mut TestAppContext) {
+        let mut saved_settings = String::new();
+        with_workspace(cx, |workspace, vcx| {
+            assert_side_by_side(vcx);
+
+            toggle_horizontal_split(&workspace, vcx);
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.orientation),
+                PanelOrientation::Stacked
+            );
+            assert_stacked(vcx);
+
+            let path = workspace
+                .read_with(vcx, |ws, _| ws.settings_path.clone())
+                .expect("the test redirects $XDG_CONFIG_HOME");
+            wait_until(vcx, |_| {
+                load_panel_orientation(&path) == PanelOrientation::Stacked
+            });
+            saved_settings = std::fs::read_to_string(&path).unwrap();
+        });
+
+        with_configured_workspace(cx, Some(&saved_settings), |workspace, vcx, _| {
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.orientation),
+                PanelOrientation::Stacked,
+                "the restarted workspace reads panels.orientation"
+            );
+            assert_stacked(vcx);
+
+            toggle_horizontal_split(&workspace, vcx);
+            assert_side_by_side(vcx);
+        });
+    }
+
+    /// FR-NAV-01 "keyboard-adjustable splitter", as real keystrokes from
+    /// a focused panel, in both arrangements: Ctrl+Right grows the first
+    /// panel (wider side by side, taller stacked), Ctrl+Left shrinks it,
+    /// and the ratio is saved.
+    #[gpui::test]
+    fn keyboard_splitter_resize_works_side_by_side_and_stacked(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let ratio =
+                |vcx: &mut VisualTestContext| workspace.read_with(vcx, |ws, _| ws.splitter_ratio);
+            focus_left_panel(&workspace, vcx);
+            let start = ratio(vcx);
+            let (before, _) = panel_bounds(vcx);
+
+            vcx.simulate_keystrokes("ctrl-right");
+            assert!((ratio(vcx) - (start + SPLITTER_KEYBOARD_STEP)).abs() < 1e-4);
+            let (grown, _) = panel_bounds(vcx);
+            assert!(
+                grown.size.width > before.size.width,
+                "{before:?} -> {grown:?}"
+            );
+
+            vcx.simulate_keystrokes("ctrl-left ctrl-left");
+            assert!((ratio(vcx) - (start - SPLITTER_KEYBOARD_STEP)).abs() < 1e-4);
+            let (shrunk, _) = panel_bounds(vcx);
+            assert!(
+                shrunk.size.width < before.size.width,
+                "{before:?} -> {shrunk:?}"
+            );
+
+            toggle_horizontal_split(&workspace, vcx);
+            focus_left_panel(&workspace, vcx);
+            assert_stacked(vcx);
+            let (top_before, _) = panel_bounds(vcx);
+            let stacked_start = ratio(vcx);
+
+            vcx.simulate_keystrokes("ctrl-right ctrl-right");
+            assert!((ratio(vcx) - (stacked_start + 2.0 * SPLITTER_KEYBOARD_STEP)).abs() < 1e-4);
+            let (top_grown, _) = panel_bounds(vcx);
+            assert!(
+                top_grown.size.height > top_before.size.height,
+                "{top_before:?} -> {top_grown:?}"
+            );
+            assert_stacked(vcx);
+
+            vcx.simulate_keystrokes("ctrl-left ctrl-left ctrl-left ctrl-left");
+            let (top_shrunk, _) = panel_bounds(vcx);
+            assert!(
+                top_shrunk.size.height < top_before.size.height,
+                "{top_before:?} -> {top_shrunk:?}"
+            );
+
+            let path = workspace
+                .read_with(vcx, |ws, _| ws.settings_path.clone())
+                .expect("the test redirects $XDG_CONFIG_HOME");
+            let expected = ratio(vcx);
+            wait_until(vcx, |_| {
+                (load_splitter_ratio(&path) - expected).abs() < 1e-4
+            });
+        });
     }
 
     // -- FR-NAV-02: the active panel's cursor -----------------------------
