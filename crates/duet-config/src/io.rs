@@ -39,55 +39,167 @@ pub fn read_to_string(path: &Path) -> Result<String> {
 /// Atomically overwrites (or creates) `path` with `contents`.
 ///
 /// See the module docs for the write-temp / fsync / renameat2 / fsync-dir
-/// sequence this performs. `path`'s parent directory must already exist.
+/// sequence this performs. Three details on top of it:
+///
+/// - **Symlinks are kept.** When `path` is a symlink (a dotfiles repo
+///   linking `settings.toml`, say) the link is followed to the real file,
+///   and the temp file is written in *that* file's directory and renamed
+///   over it, so the link still points at the new content instead of
+///   being replaced by a regular file. A link is followed only if every
+///   link on the way is owned by the effective user, and, for root, only
+///   if the final file exists and is root's (the kernel's
+///   `fs.protected_symlinks` rule): otherwise the link itself is replaced
+///   by a regular file, so a link planted by someone else cannot redirect
+///   the write.
+/// - **The existing file's permission bits are kept** (and its owner,
+///   where the process may set it): the temp file gets them before the
+///   rename, so a `0600` file stays `0600`. Setuid, setgid and sticky
+///   bits are not carried over.
+/// - **No temp file is left behind** on any error after it was created;
+///   after a successful write, temp files of this name left by a process
+///   that no longer runs are removed.
+///
+/// The target's parent directory is created if it does not exist --
+/// including the directories a dangling symlink points into.
 pub fn atomic_write(path: &Path, contents: &str) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    let file_name = path.file_name().ok_or_else(|| ConfigError::Write {
-        path: path.to_path_buf(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "config path has no file name",
-        ),
-    })?;
-    let tmp_name = tmp_file_name(file_name);
-
     let write_err = |source: std::io::Error| ConfigError::Write {
         path: path.to_path_buf(),
         source,
     };
+    let euid = rustix::process::geteuid().as_raw();
+    let target = resolve_symlinks(path, euid).map_err(write_err)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(write_err)?;
+
+    let file_name = target.file_name().ok_or_else(|| {
+        write_err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "config path has no file name",
+        ))
+    })?;
+    let tmp_name = tmp_file_name(file_name);
 
     let dir_fd = rustix::fs::open(parent, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| write_err(e.into()))?;
+    // The file being replaced, if any: its mode and owner carry over.
+    let existing = rustix::fs::statat(&dir_fd, file_name, rustix::fs::AtFlags::empty()).ok();
 
-    // Write + fsync the temp file, relative to the open directory fd.
-    {
-        let tmp_fd = rustix::fs::openat(
-            &dir_fd,
-            &tmp_name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
-        )
-        .map_err(|e| write_err(e.into()))?;
+    let tmp_fd = rustix::fs::openat(
+        &dir_fd,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+    )
+    .map_err(|e| write_err(e.into()))?;
+
+    // From here on the temp file exists: remove it on any failure.
+    let result = (|| -> std::io::Result<()> {
+        if let Some(stat) = &existing {
+            let mode = Mode::from_raw_mode(stat.st_mode) & Mode::from_raw_mode(0o777);
+            rustix::fs::fchmod(&tmp_fd, mode)?;
+            let (uid, gid) = (stat.st_uid, stat.st_gid);
+            // Best effort: an unprivileged process may only keep its own
+            // owner and groups it belongs to; EPERM leaves the defaults.
+            match rustix::fs::fchown(
+                &tmp_fd,
+                Some(rustix::fs::Uid::from_raw(uid)),
+                Some(rustix::fs::Gid::from_raw(gid)),
+            ) {
+                Ok(()) | Err(rustix::io::Errno::PERM) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         let mut file = std::fs::File::from(tmp_fd);
-        file.write_all(contents.as_bytes()).map_err(write_err)?;
-        file.sync_all().map_err(write_err)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        // Atomically replace the target with the temp file.
+        rustix::fs::renameat_with(&dir_fd, &tmp_name, &dir_fd, file_name, RenameFlags::empty())?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = rustix::fs::unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
+        return Err(write_err(err));
     }
-
-    // Atomically replace the target with the temp file, then make the
-    // directory-entry update itself durable.
-    rustix::fs::renameat_with(&dir_fd, &tmp_name, &dir_fd, file_name, RenameFlags::empty())
-        .map_err(|e| write_err(e.into()))?;
+    // Make the directory-entry update itself durable.
     rustix::fs::fsync(dir_fd.as_fd()).map_err(|e| write_err(e.into()))?;
-
+    remove_stale_temp_files(parent, &dir_fd, file_name);
     Ok(())
+}
+
+/// Removes `<file_name>.tmp-<pid>-*` siblings whose process no longer
+/// runs (a crash between creating and renaming the temp file). Best
+/// effort: anything unexpected is left alone.
+fn remove_stale_temp_files(
+    parent: &Path,
+    dir_fd: &rustix::fd::OwnedFd,
+    file_name: &std::ffi::OsStr,
+) {
+    let Some(file_name) = file_name.to_str() else {
+        return;
+    };
+    let prefix = format!("{file_name}.tmp-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = rustix::fs::unlinkat(dir_fd, name.as_os_str(), rustix::fs::AtFlags::empty());
+        }
+    }
+}
+
+/// `path` with the symlinks in its final component followed (up to 40
+/// hops, the kernel's own limit), so a write lands on the real file. A
+/// path that does not exist yet, or is not a link, comes back unchanged;
+/// a dangling link resolves to the file it names.
+///
+/// Links are followed only when it is safe to (see [`atomic_write`]):
+/// every link on the way owned by `euid`, and for `euid == 0` the final
+/// file existing and owned by root. Otherwise `path` itself comes back,
+/// and the write replaces the link with a regular file. `euid` is a
+/// parameter so the root rule can be tested without root.
+fn resolve_symlinks(path: &Path, euid: u32) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if meta.uid() != euid {
+                    return Ok(path.to_path_buf());
+                }
+                let link = std::fs::read_link(&current)?;
+                current = match current.parent() {
+                    Some(dir) if link.is_relative() => dir.join(link),
+                    _ => link,
+                };
+            }
+            Ok(meta) => {
+                if euid == 0 && current != path && meta.uid() != 0 {
+                    return Ok(path.to_path_buf());
+                }
+                return Ok(current);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if euid == 0 && current != path {
+                    return Ok(path.to_path_buf());
+                }
+                return Ok(current);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other("too many levels of symbolic links"))
 }
 
 /// Writes `contents` verbatim to a new backup file, fsync'd for durability,
@@ -151,6 +263,231 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temp file(s) leaked: {leftovers:?}");
+    }
+
+    /// A symlinked config file stays a symlink, and the file it points
+    /// at gets the new content.
+    #[test]
+    fn atomic_write_through_a_symlink_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("dotfiles");
+        std::fs::create_dir(&real_dir).unwrap();
+        let real = real_dir.join("settings.toml");
+        std::fs::write(&real, "old\n").unwrap();
+        let link = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink("dotfiles/settings.toml", &link).unwrap();
+
+        atomic_write(&link, "new\n").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new\n");
+        let leftovers = std::fs::read_dir(&real_dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    /// A link owned by someone other than the effective user is not
+    /// followed: the write replaces the link. Uses an injected euid, so
+    /// it runs unprivileged.
+    #[test]
+    fn a_link_owned_by_another_user_is_replaced_not_followed() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        std::fs::write(&real, "old\n").unwrap();
+        let link = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink("real.toml", &link).unwrap();
+        let me = std::fs::symlink_metadata(&link).unwrap().uid();
+
+        assert_eq!(resolve_symlinks(&link, me).unwrap(), real);
+        assert_eq!(resolve_symlinks(&link, me.wrapping_add(1)).unwrap(), link);
+    }
+
+    /// As root, a link is followed only to a file root owns: a link (even
+    /// root's own) to a user's file is replaced, not followed.
+    #[test]
+    fn as_root_a_link_to_a_file_root_does_not_own_is_not_followed() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        std::fs::write(&real, "old\n").unwrap();
+        let link = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink("real.toml", &link).unwrap();
+        if std::fs::metadata(&real).unwrap().uid() == 0 {
+            return; // running as root: the target is root's, nothing to check
+        }
+        // Pretend root: the link is not root's either, and the target is
+        // not root's -- both rules refuse; the result is the link itself.
+        assert_eq!(resolve_symlinks(&link, 0).unwrap(), link);
+    }
+
+    /// The real-uid case end to end: a link owned by someone else gets
+    /// replaced by a regular file. Only constructible as root (chown of
+    /// a symlink); skipped otherwise.
+    #[test]
+    fn a_foreign_link_is_replaced_by_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        std::fs::write(&real, "old\n").unwrap();
+        let link = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink("real.toml", &link).unwrap();
+        let chowned = rustix::fs::chownat(
+            rustix::fs::CWD,
+            &link,
+            Some(rustix::fs::Uid::from_raw(65534)),
+            None,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        );
+        if chowned.is_err() {
+            return; // not root: covered by the injected-euid test above
+        }
+        atomic_write(&link, "new\n").unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "old\n");
+    }
+
+    /// A dangling relative link: the file is created where it points,
+    /// relative to the link's directory, directories included.
+    #[test]
+    fn a_dangling_relative_link_creates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink("sub/dir/real.toml", &link).unwrap();
+        atomic_write(&link, "new\n").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sub/dir/real.toml")).unwrap(),
+            "new\n"
+        );
+    }
+
+    /// Two links in a row, the second one relative to its own directory.
+    #[test]
+    fn a_two_link_chain_with_a_relative_second_hop_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        let real = dir.path().join("a/b/real.toml");
+        std::fs::write(&real, "old\n").unwrap();
+        std::os::unix::fs::symlink("b/real.toml", dir.path().join("a/hop")).unwrap();
+        let link = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink(dir.path().join("a/hop"), &link).unwrap();
+        atomic_write(&link, "new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new\n");
+        assert!(
+            std::fs::symlink_metadata(dir.path().join("a/hop"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    /// A link loop is an error, and no temp file is left anywhere.
+    #[test]
+    fn a_link_loop_errors_without_a_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.toml");
+        let b = dir.path().join("b.toml");
+        std::os::unix::fs::symlink("b.toml", &a).unwrap();
+        std::os::unix::fs::symlink("a.toml", &b).unwrap();
+        assert!(atomic_write(&a, "new\n").is_err());
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    /// Setuid/setgid/sticky bits on the old file are not carried over.
+    #[test]
+    fn special_mode_bits_are_not_copied() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2640)).unwrap();
+        atomic_write(&path, "new\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640);
+    }
+
+    /// A temp file left by a process that is gone is cleaned up by the
+    /// next successful write; one of a live process is not.
+    #[test]
+    fn stale_temp_files_of_dead_processes_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let dead = dir.path().join("settings.toml.tmp-4194304999-1");
+        std::fs::write(&dead, "x").unwrap();
+        let live = dir
+            .path()
+            .join(format!("settings.toml.tmp-{}-1", std::process::id()));
+        std::fs::write(&live, "x").unwrap();
+        atomic_write(&path, "new\n").unwrap();
+        assert!(!dead.exists());
+        assert!(live.exists());
+    }
+
+    /// A `0600` file stays `0600` after a rewrite.
+    #[test]
+    fn atomic_write_keeps_the_existing_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write(&path, "new\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// A failed rename (the target name is a non-empty directory) leaves
+    /// no temp file behind.
+    #[test]
+    fn a_failed_write_removes_its_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), "x").unwrap();
+        assert!(atomic_write(&path, "new\n").is_err());
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]

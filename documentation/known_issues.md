@@ -701,8 +701,60 @@ come first for that reason; the first of them is closed.
   What still differs is in "FR-NAV-06: what sorting does not do yet"
   below.
 - **FR-NAV-01: no stacked panel arrangement.**
-  `panel.toggle_horizontal_split` is in `docs/commands.md` and answers
-  "isn't wired up yet".
+  *Closed 2026-12-17 (`feature/G3-stacked-panels`)*:
+  `panel.toggle_horizontal_split` (palette) stacks the panels, left one
+  on top, and back; the choice is saved as `panels.orientation`.
+  `Ctrl+Shift+Left`/`Ctrl+Shift+Right` resize in both arrangements, and
+  `Ctrl+Shift+Up`/`Ctrl+Shift+Down` when stacked (Left/Up shrink the
+  first panel, which is the top one when stacked); stacked, each panel
+  keeps at least a quarter of the height. There is no default key for
+  the toggle, as in TC 11, and no menu entry, since Duet has no menu bar.
+- **`Ctrl+Left`/`Ctrl+Right` resized the splitter instead of TC's
+  transfer.** From d6646c4 these keys moved the splitter, undocumented,
+  shadowing TC's `cm_TransferLeft`/`cm_TransferRight`. *Closed
+  2026-12-17 (`feature/G3-stacked-panels`)*: they open the directory
+  under the cursor (the current directory on a file or `..`) in the left
+  or right panel (top or bottom when stacked), and the splitter moved to
+  `Ctrl+Shift` + arrow keys (design.md Appendix A.4). One difference
+  from TC remains: with text in the command line TC moves the
+  command-line cursor by a word, while in Duet the key does nothing
+  until the command line itself has the focus. A symlink to a directory
+  under the cursor is treated as a file (the panel's own directory is
+  opened in the other panel), the same as Enter treats it today. The TC semantics come
+  from its documentation and have not been checked against a running
+  TC 11 (`uncertain` in `docs/keymap-tc.csv`).
+- **Settings written by the UI could replace a hand-edited
+  `settings.toml`.** Every save of the splitter ratio, a column layout
+  (and, on this branch, the orientation) fell back to an empty document
+  when the file failed to load, so one typo followed by one splitter
+  drag left a file with a single key; two saves at once could also lose
+  one of the changes. The hotlist save had the same fallback for
+  `hotlist.toml`. *Closed 2026-12-17 (`feature/G3-stacked-panels`)*:
+  `settings.toml` is written only by one settings writer
+  (`duet_config::SettingsWriter`), which coalesces changes and creates
+  the file only when it is missing. A file that cannot be read or
+  parsed, or that a newer Duet wrote (`schema_version` above 1), is not
+  changed: the change is dropped, the user sees once "Couldn't save the
+  setting -- settings.toml can't be read: ... Fix the file; Duet will not
+  change it until then.", and the next change after the fix is written.
+  A key the file holds as a table, or under a non-table parent, is left
+  out and reported; the other keys are still saved. `hotlist.toml` and
+  `session.json` are written by a second, serial writer that runs the
+  latest save of each file in order; the hotlist save also starts empty
+  only when the file is missing. Both writers are shared by all windows.
+  Quitting waits up to 500 ms (once, not per window) for queued saves; a
+  save queued after that wait, by a window closing later in the quit, is
+  best-effort and can be lost. Every config save keeps a symlinked file
+  a symlink when the link is the user's own (a link owned by someone
+  else, or, for root, one leading to a file root does not own, is
+  replaced by a regular file instead of followed), keeps the file's
+  permission bits (not setuid/setgid/sticky), and leaves no temp file
+  behind on failure.
+- **A setting changed by another program can be lost.** The settings
+  writer loads `settings.toml`, sets its keys and saves it; a change
+  another program (an editor, a dotfiles sync) writes between that load
+  and save is overwritten. The window is short (one save), and the file
+  watcher does not yet reload settings into the running app.
 - **FR-OPS-03: no current-file progress.** The operation manager showed
   the job's totals only; the per-file fields were always 0.
   *Closed 2026-12-17 (`feature/G3-current-file-progress`)*: a running
@@ -716,8 +768,12 @@ come first for that reason; the first of them is closed.
   *Closed 2026-12-17 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
   in the operation manager move a waiting job; a started job cannot be
   moved and the manager says so.
-- **Smaller**: the cursor row looks the same in the active and the
-  target panel (FR-NAV-02); "lock with directory changes allowed" has
+- **Smaller**: the cursor row looked the same in the active and the
+  target panel (FR-NAV-02; *closed 2026-12-17*, branch
+  `feature/G3-stacked-panels`: the target panel draws its cursor as a
+  2 px `cursor_inactive` frame; while the command line or a dialog has
+  the focus, the panel the user came from stays the active one, cursor,
+  header and border alike); "lock with directory changes allowed" has
   no behaviour of its own (FR-NAV-03); the footer counted directories in
   "m files" and added a selected directory's inode size to x so x could
   exceed y (FR-SEL-05; *closed 2026-12-17*, branch
