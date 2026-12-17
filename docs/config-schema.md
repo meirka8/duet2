@@ -28,6 +28,7 @@ Per `design.md` §10:
 ~/.cache/duet/
     dirsize.db                # directory size cache
     icons/                     # rasterised icon cache
+    mounts/                    # local copies of archives whose location cannot seek (T-6.1.1); per-instance, swept at startup
 ```
 
 Everything below documents the four config-file schemas in scope for T-1.6.1:
@@ -165,6 +166,9 @@ log_to_file = true
 enabled   = true
 directory = "~/.config/duet/plugins"
 
+[vfs]
+max_nesting = 5                    # 1-16; archives inside archives deeper than this are refused (FR-VFS-05)
+
 [associations.overrides]           # FR-TOOL-08 internal overrides (T-5.3.4); empty by default
 # "text/markdown" = "zed %f"        # MIME type, media class ("image/*") or extension glob ("*.tar.gz")
 # "*.tar.gz"      = "file-roller %f" # value: a command in desktop-entry Exec syntax (%f %F %u %U)
@@ -228,6 +232,7 @@ Validated with Python's `tomllib` — parses cleanly.
 | `logging.log_to_file` | bool | `true` | — | Persist the ring buffer / session log under `~/.local/state/duet/`. |
 | `plugins.enabled` | bool | `true` | — | Master switch for the plugin host (FR-PLUG-\*). |
 | `plugins.directory` | string | `"~/.config/duet/plugins"` | any path | Override for where installed plugin bundles are read from. |
+| `vfs.max_nesting` | int | `5` | 1–16 (outside values are clamped) | FR-VFS-05 / T-6.1.1: how many mounts deep a path may go — `zip:file:///a.zip!/` is 1, a zip inside it 2. Opening a deeper one fails with a clear error naming this key, before any of it is read. Not read yet: the mount table uses the default until the panels switch to it (Phase 6). |
 | `associations.overrides.<key>` | string | *(none)* | key: a MIME type (`"text/markdown"`), a media class (`"image/*"`) or an extension glob (`"*.tar.gz"`); value: a command in desktop-entry `Exec` syntax | FR-TOOL-08 / T-5.3.4: what Enter runs for matching files *before* the desktop's `mimeapps.list` is consulted. Exact type wins over glob over media class. `%f`/`%F` expand to the path, `%u`/`%U` to a `file://` URI; a command with no field code gets the path appended. |
 
 ---
