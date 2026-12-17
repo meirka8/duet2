@@ -15,7 +15,9 @@ workspace = true
 duet-types = { path = "../duet-types" }
 bitflags.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
+# `sync`: the one-slot channel the router's streams forward through
+# (`mount/leased.rs`); no runtime is started by this crate.
+tokio = { workspace = true, features = ["sync"] }
 futures-core.workspace = true
 futures-util.workspace = true
 # `local` module only (T-3.1.x) -- see workspace Cargo.toml for the
@@ -29,7 +31,13 @@ rayon.workspace = true
 # instead of an empty inline function. Off in every shipped build; only
 # `duet-ops`'s test builds enable it (see `src/failpoint.rs`).
 failpoints = []
+# T-6.1.1: `memfs::MemFs`, an in-memory backend for tests (it stands in for
+# `sftp:` until Phase 7). Never enabled in a shipped build.
+test-backends = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "io-util"] }
 tempfile = "3.12"
+proptest.workspace = true
+# Integration tests (`tests/`) need `MemFs`, which is behind a feature.
+duet-vfs = { path = ".", features = ["test-backends"] }

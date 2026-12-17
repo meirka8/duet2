@@ -5,9 +5,12 @@
 //! types (`ListOpts`/`ListFields`, `WriteOpts`/`Mode`, `DirEntry`,
 //! `RemoveKind`, `RenameFlags`, `ChangeEvent`, `CopyOutcome`,
 //! `AsyncReadSeek`, `AsyncWriteCommit`) and a trivial `NullFs`
-//! implementation proving the trait shape is usable. The mount table and
-//! path-resolution logic that consumes this trait land in later Phase 2/6
-//! tasks (see documentation/task.md).
+//! implementation proving the trait shape is usable. T-6.1.1: the mount
+//! table, mount providers and the router ([`mount`]).
+//!
+//! Feature `test-backends` adds [`memfs::MemFs`], an in-memory backend for
+//! tests elsewhere in the workspace (it stands in for a remote until
+//! Phase 7).
 
 mod copy;
 mod dir_entry;
@@ -24,6 +27,9 @@ mod write_opts;
 pub mod archive;
 pub mod failpoint;
 pub mod local;
+#[cfg(any(test, feature = "test-backends"))]
+pub mod memfs;
+pub mod mount;
 pub mod remote;
 
 pub use copy::CopyOutcome;
@@ -32,6 +38,7 @@ pub use fs::FileSystem;
 pub use io::{AsyncReadSeek, AsyncWriteCommit, CommitOutcome};
 pub use list_opts::{ListFields, ListOpts};
 pub use local::LocalFs;
+pub use mount::{MountLease, MountProvider, MountTable, MountTableConfig, Vfs};
 pub use null::NullFs;
 pub use ops::{RemoveKind, RenameFlags};
 pub use sync_outcome::{SyncFsOutcome, SyncHandle};
