@@ -106,6 +106,26 @@ impl Running {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    /// Blocks until the job either pauses itself for lack of space
+    /// (`true`) or finishes (`false`).
+    pub fn paused_for_space_or_finished(&mut self) -> bool {
+        let events = &mut self.events;
+        self.runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(120), async {
+                    loop {
+                        match events.recv().await {
+                            Some(JobEvent::QueuePausedForSpace { .. }) => return true,
+                            Some(JobEvent::Finished { .. }) | None => return false,
+                            Some(_) => {}
+                        }
+                    }
+                })
+                .await
+            })
+            .expect("the job neither paused for space nor finished within 120 s")
+    }
+
     /// Lets a job that paused for space run on, now that space has been
     /// freed -- resuming it again each time it pauses, because a
     /// filesystem may hand freed blocks back only at its next commit
