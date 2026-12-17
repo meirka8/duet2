@@ -90,7 +90,7 @@ Hardlink `dest` to `source` via `linkat`.
 
 ## `SetMeta`
 
-Applies a `MetaPatch` to `target`, in the order design.md §9.3 specifies: mode → xattrs/ACL/SELinux label → timestamps last. Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
+Applies a `MetaPatch` to `target`, in the order design.md §9.3 specifies: mode → xattrs/ACL/SELinux label → timestamps last. Two refinements keep a read-only file's xattrs applicable (the kernel refuses a `user.` xattr on a file its owner cannot write): when the patch carries xattrs, its mode is applied with the owner-write bit first and exactly as asked after the xattrs, and the POSIX ACLs go after the other xattrs. A crash between those leaves the owner able to write the file -- one of the mixed states row #3 allows, and re-applying the patch removes it. Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
