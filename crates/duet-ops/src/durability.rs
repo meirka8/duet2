@@ -159,6 +159,7 @@ impl SyncWindow {
             members: HashMap::new(),
             unparked: 0,
             window: Vec::new(),
+            files: 0,
             bytes: 0,
             opened: None,
             mode: FlushMode::Unknown,
@@ -272,6 +273,10 @@ struct Coordinator {
     /// How many of `members` are not parked.
     unparked: usize,
     window: Vec<Waiter>,
+    /// Staged files (`SyncTarget::Data`) in `window`: what the file limit
+    /// counts. Directory-entry requests ride along uncounted -- they add
+    /// no data to write, only a few metadata blocks.
+    files: usize,
     bytes: u64,
     /// When the window's first request arrived.
     opened: Option<Instant>,
@@ -340,6 +345,9 @@ impl Coordinator {
                     self.opened = Some(Instant::now());
                 }
                 self.bytes = self.bytes.saturating_add(bytes);
+                if matches!(target, SyncTarget::Data(_)) {
+                    self.files += 1;
+                }
                 self.window.push(Waiter { id, target, reply });
             }
             Message::Leave { id } => {
@@ -353,7 +361,7 @@ impl Coordinator {
     }
 
     fn full(&self) -> bool {
-        self.window.len() >= self.limits.max_files || self.bytes >= self.limits.max_bytes
+        self.files >= self.limits.max_files || self.bytes >= self.limits.max_bytes
     }
 
     fn due(&self) -> bool {
@@ -369,6 +377,7 @@ impl Coordinator {
         }
         let waiters = std::mem::take(&mut self.window);
         self.bytes = 0;
+        self.files = 0;
         self.opened = None;
         let results = self.make_durable(&waiters);
         for (waiter, result) in waiters.into_iter().zip(results) {

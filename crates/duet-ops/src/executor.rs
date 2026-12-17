@@ -762,8 +762,10 @@ pub async fn execute(
     let default_conflict = plan.options.default_conflict;
     let durable_publish =
         needs_durable_publish(&plan) || plan.options.durability == Durability::PerFile;
-    let sync_window = (plan.options.durability == Durability::Batched && !durable_publish)
-        .then(|| SyncWindow::spawn(Arc::clone(&fs)));
+    let sync_window = (plan.options.durability == Durability::Batched
+        && !durable_publish
+        && plan.steps.iter().any(is_copy_class))
+    .then(|| SyncWindow::spawn(Arc::clone(&fs)));
     let ctx = ExecutorContext {
         fs,
         job_id,
