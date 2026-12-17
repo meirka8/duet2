@@ -507,12 +507,15 @@ come first for that reason; the first of them is closed.
 - **FR-SEL-03: no select or unselect by mask, no mask history, no
   select-same-name.** *Closed 2026-12-17 (branch
   `feature/G3-selection-masks`)*: Num + / Num − open a Select group /
-  Unselect group dialog (TC mask syntax via `duet-search`, files only
-  unless Alt+D includes directories), the masks are kept newest first in
+  Unselect group dialog (TC mask syntax via `duet-search`, a word without
+  wildcards is the exact name, files only unless Alt+D or Shift+Num +
+  includes directories), the masks are kept newest first in
   `$XDG_STATE_HOME/duet/mask_history.toml` and recalled with Up/Down,
-  and Alt+Num + selects every file sharing the cursor file's name
-  without extension. What is still open is listed in "FR-SEL-03: what
-  the mask dialog does differently from TC" below.
+  Alt+Num + / Alt+Num − select and unselect the cursor file's extension
+  (TC 11), and Alt+Shift+Num + selects every file with the cursor file's
+  name without its extension (Duet's own key: TC 11 has none). What
+  still differs from TC is listed in "FR-SEL-03: what the mask dialog
+  does differently from TC" below.
 - **FR-SEL-02: Space toggles the selection but does not compute a
   directory's size.** `duet-index`'s `DirSizeService` is built and
   tested and has no caller in `duet-ui`; its cache is also not
@@ -560,27 +563,28 @@ come first for that reason; the first of them is closed.
 **Found during:** G3 audit item 4a (branch `feature/G3-selection-masks`,
 2026-12-17), building the Select group / Unselect group dialog.
 
-- **Num + / Num − are also the top-row `+` / `-`.** gpui 0.2.2 has no
-  separate keypad key names, so the keys that open the dialog are the
-  same ones the top row sends (as `*` already was for invert). While a
-  quick search is running they type into the query instead, so a name
-  with a dash can still be searched for; otherwise pressing `-` opens
-  the Unselect group dialog. TC tells the keypad apart. *To close:*
-  keypad-aware key names in gpui, or a setting to require the keypad.
-- **Alt+Num + for "select all with same name" is the owner's choice,
-  not a verified TC 11 default.** It is recorded as `uncertain` in
-  `docs/keymap-tc.csv` and design.md Appendix A.4 until checked against
-  a real TC 11.
+- **The top-row `+` / `-` also open the dialogs when no quick search is
+  running.** gpui reports the keypad keys under their own names (`add`,
+  `subtract`), so the keypad keys are bound apart and always open the
+  dialog, even during a quick search or filter. The top-row keys type
+  into an active quick search or filter (names contain dashes) and
+  otherwise open the dialog too, for keyboards without a keypad. TC sends
+  top-row characters to its command line. Recorded as a deviation in
+  design.md Appendix A.4.
+- **Alt+Shift+Num + for "select all with same name" is Duet's own key.**
+  TC 11 has no default key for the command. It is also in the row context
+  menu and the command palette.
 - **The field opens with the last mask with the cursor at its end, not
   with the text selected.** TC selects it so typing replaces it.
   `gpui-component`'s input has no public way to select a range (the
   same limit the rename dialog documents); Ctrl+A in the field selects
   all.
-- **A word with no wildcard matches names that contain it** (`report`
-  selects `q3-report.ods`), as in TC's Find Files, which `duet-search`'s
-  mask parser follows. Not verified against TC's own Select group
-  dialog, which may treat such a word as an exact name.
 - **A mask ending in `/` does not select directories.** TC's Num +
   takes `name\` to mean a directory; here directories are included with
-  the dialog's Alt+D switch instead, and `name/` matches nothing.
-
+  the dialog's Alt+D switch (or Shift+Num +) instead, and `name/` matches
+  nothing.
+- **On a very large listing the selection appears a moment after the
+  dialog closes.** Matching runs on the core runtime (25-75 ms for 1M
+  names, see T-4.2.3 in `task.md`); if the listing is re-read, re-sorted or re-filtered in
+  that window nothing is applied and a notice asks to press the key
+  again.
