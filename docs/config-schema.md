@@ -67,6 +67,16 @@ feasible. `schema_version = 0` is reserved for files predating this field (treat
 implicitly version 0 and migrated up on first load by the version that introduces this doc's
 schema, which is version 1).
 
+**Forward compatibility (reading a file written by a newer build).** An older build must
+degrade, not fail, on what a newer one added. Rules for every new field: (1) a new key is
+optional (`#[serde(default)]`) and an older build ignores keys it does not know (no
+`deny_unknown_fields`); (2) a new *value* of an existing enum is not written into the old
+key: the old key keeps a value older builds understand and the new meaning goes in a new
+optional key (example: `session.json`'s `unsorted: true` beside `sort_column: "Name"`,
+FR-NAV-06); (3) enum keys are read leniently where a whole file would otherwise be lost —
+an unknown value falls back to the default (`session.json`'s `sort_column`). A change
+that cannot follow these rules bumps `schema_version`.
+
 | File | Current `schema_version` |
 |---|---|
 | `settings.toml` | 1 |
@@ -172,9 +182,9 @@ Validated with Python's `tomllib` — parses cleanly.
 | `general.startup_behavior` | enum | `"restore_session"` | `restore_session` \| `open_home` \| `open_last_cwd` \| `open_specified` | What each panel shows on launch absent CLI args (FR-CFG-09 args always win). |
 | `general.confirm_quit_with_running_jobs` | bool | `true` | — | Prompt before quitting while the operation queue is non-empty. |
 | `general.single_instance` | bool | `true` | — | Second launch forwards its CLI to the running instance (FR-CFG-08); `--new-instance` overrides. |
-| `panels.sort_directories_first` | bool | `true` | — | FR-NAV-06 directories-first policy: directories lead in either direction, and in the unsorted order (Ctrl+F7) too. Followed on hot reload: open listings re-sort. |
+| `panels.sort_directories_first` | bool | `true` | — | FR-NAV-06 directories-first policy: directories lead in either direction, and in the unsorted order (Ctrl+F7) too. Followed on hot reload: the visible tab of each panel re-sorts, a hidden one when it is shown. |
 | `panels.natural_sort` | bool | `true` | — | Natural (version) sort for numeric runs in names: `file2` before `file10`. Off compares digits one by one (`file10` before `file2`). Followed on hot reload. |
-| `panels.case_sensitive_sort` | bool | `false` | — | Case sensitivity of the name comparator; collation is always locale-aware (ICU root locale), so `apple` sorts before `Banana` either way. Off: names differing only in case are equal and keep their listing order. On: the uppercase form sorts first (`Readme` before `readme`). Followed on hot reload. |
+| `panels.case_sensitive_sort` | bool | `false` | — | Which case comes first between names that differ only in case: uppercase when `true` (`README` before `readme`), lowercase when `false` (`readme` before `README`). Case never separates names further than that: collation is always locale-aware (ICU root locale), so `apple` sorts before `Banana` either way. Entries equal on the active column are ordered by their raw name bytes, so the order never depends on the filesystem's listing order. Followed on hot reload. |
 | `panels.show_hidden` | bool | `false` | — | Show dotfiles / hidden-attribute entries by default. |
 | `panels.default_view` | enum | `"full"` | `full` \| `brief` \| `thumbnails` \| `tree` | FR-NAV-04 column mode for newly opened tabs. |
 | `panels.default_sort_column` | enum | `"name"` | `name` \| `ext` \| `size` \| `date` \| `attrs` | Initial sort key for newly opened tabs. Not read yet: a new tab takes the active tab's sort, and a first start sorts by name (`known_issues.md`, FR-NAV-06). |
