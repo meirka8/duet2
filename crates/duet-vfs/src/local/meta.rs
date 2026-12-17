@@ -33,10 +33,11 @@
 //!   explanation.
 //!
 //! Two refinements keep a read-only source copyable (the kernel refuses
-//! `user.` xattrs on a file its owner cannot write): a mode without the
-//! owner-write bit is applied with it first and exactly once the xattrs
-//! are in, and the POSIX ACL xattrs are applied after the others, because
-//! setting an ACL rewrites the owner bits too.
+//! `user.` xattrs on a file its owner cannot write): when the patch
+//! carries xattrs, the mode is applied with the owner-write bit first and
+//! exactly as asked once the xattrs are in, and the POSIX ACL xattrs are
+//! applied after the others, because setting an ACL rewrites the mode's
+//! permission bits too.
 //!
 //! # Degrade, don't fail (T-3.1.5's AC)
 //!
@@ -198,20 +199,21 @@ pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
     // ENOTSUP for chmod specifically -- there is no such thing as
     // permission bits on a symlink itself on Linux).
     //
-    // The kernel refuses `setxattr`/`removexattr` in the `user.` namespace
-    // on a file its owner cannot write (`EACCES`), so a mode without the
-    // owner-write bit would make step 2 fail for every read-only source
-    // that carries a user xattr. Such a mode is applied with owner-write
-    // added, and exactly as asked once the xattrs are in (step 2b). A
-    // crash in between leaves the owner able to write a file the source
-    // did not let it write -- one of the mixed states the `SetMeta`
-    // crash row allows, put right when the patch is applied again.
+    // When the patch also carries xattrs, the mode is applied with the
+    // owner-write bit added and then again exactly as asked once the
+    // xattrs are in (step 2b). The kernel refuses `setxattr`/`removexattr`
+    // in the `user.` namespace on a file its owner cannot write (`EACCES`),
+    // so a read-only mode applied first made step 2 fail for every
+    // read-only source carrying a user xattr; and setting a POSIX ACL
+    // rewrites the mode's permission bits (and can drop setgid), so the
+    // mode asked for is only certain if it goes on after the ACL. A crash
+    // in between leaves the owner able to write a file the source did not
+    // let it write -- one of the mixed states the `SetMeta` crash row
+    // allows, put right when the patch is applied again.
     let has_xattr_work = !m.set_xattrs.is_empty() || !m.remove_xattrs.is_empty();
-    let deferred_mode = m
-        .mode
-        .filter(|bits| has_xattr_work && bits & OWNER_WRITE == 0);
+    let reapplied_mode = m.mode.filter(|_| has_xattr_work);
     if let Some(mode_bits) = m.mode {
-        let first = if deferred_mode.is_some() {
+        let first = if reapplied_mode.is_some() {
             mode_bits | OWNER_WRITE
         } else {
             mode_bits
@@ -269,8 +271,8 @@ pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
         }
     }
 
-    // 2b. The read-only mode step 1 held back.
-    if let Some(mode_bits) = deferred_mode {
+    // 2b. The mode exactly as asked (see step 1).
+    if let Some(mode_bits) = reapplied_mode {
         fs::chmodat(
             CWD,
             &path,
