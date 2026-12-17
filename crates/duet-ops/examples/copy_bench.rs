@@ -7,13 +7,18 @@
 //!   real job through the real planner and executor against a real
 //!   `LocalFs`, exactly as the queue does, and prints wall time and
 //!   throughput; the `cp` side is timed from the shell alongside it.
+//! - **G3 audit item 7** (batched durability): `copy --durability <mode>`
+//!   runs the same job under `none`, `batched` or `per_file`, and
+//!   `--no-syncfs` takes the backend's whole-filesystem flush away so a
+//!   batched window falls back to parallel per-file `fsync` -- the two
+//!   ways of making a window durable, compared in the same window.
 //! - **T-5.1.2**: journal write overhead ≤ 3% of copy time. `journal`
 //!   appends N `Intent`/`Completion` pairs (each `append` fsyncs, as in
 //!   production) and prints the per-record cost, which divided by the
 //!   per-file copy time of any real corpus gives the overhead.
 //!
 //! Usage:
-//!   cargo run -p duet-ops --release --example copy_bench -- copy <src-file-or-dir> <dest-dir> [--verify]
+//!   cargo run -p duet-ops --release --example copy_bench -- copy <src-file-or-dir> <dest-dir> [--verify] [--durability none|batched|per_file] [--no-syncfs] [--concurrency N]
 //!     (COPY_BENCH_STATE_DIR=<dir> puts the job's journal where production would, e.g. under $HOME)
 //!   cargo run -p duet-ops --release --example copy_bench -- journal <state-dir> <records>
 //!
@@ -23,12 +28,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
+use async_trait::async_trait;
 use duet_ops::{
-    CancelToken, ExecutionControl, JobEvent, JobId, JobKind, Journal, JournalRecord, Plan,
-    PlanOptions, Step, StepOutcome, execute, plan_copy,
+    CancelToken, Durability, ExecutionControl, JobEvent, JobId, JobKind, Journal, JournalRecord,
+    Plan, PlanOptions, Step, StepOutcome, execute, plan_copy,
 };
-use duet_types::{Timestamp, UnixPathBuf, VPath};
-use duet_vfs::{FileSystem, LocalFs};
+use duet_types::{Caps, MetaPatch, Metadata, Result, Timestamp, UnixPathBuf, VPath};
+use duet_vfs::{
+    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
+    LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
+};
+use futures_util::stream::BoxStream;
 
 fn vpath(p: &Path) -> VPath {
     VPath::local(UnixPathBuf::new(p.to_str().expect("utf-8 path")).expect("valid unix path"))
@@ -38,8 +48,23 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("copy") if args.len() >= 4 => {
-            let verify = args.iter().any(|a| a == "--verify");
-            copy(Path::new(&args[2]), Path::new(&args[3]), verify);
+            let flag_value = |name: &str| {
+                args.iter()
+                    .position(|a| a == name)
+                    .and_then(|i| args.get(i + 1))
+                    .cloned()
+            };
+            let settings = CopySettings {
+                verify: args.iter().any(|a| a == "--verify"),
+                durability: flag_value("--durability")
+                    .map(|v| v.parse().expect("--durability none|batched|per_file"))
+                    .unwrap_or_default(),
+                no_syncfs: args.iter().any(|a| a == "--no-syncfs"),
+                concurrency: flag_value("--concurrency")
+                    .map(|v| v.parse().expect("--concurrency N"))
+                    .unwrap_or(4),
+            };
+            copy(Path::new(&args[2]), Path::new(&args[3]), settings);
         }
         Some("journal") if args.len() == 4 => {
             let n: u32 = args[3].parse().expect("record count");
@@ -47,21 +72,38 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage:\n  copy_bench copy <src-file> <dest-dir> [--verify]\n  copy_bench journal <state-dir> <records>"
+                "usage:\n  copy_bench copy <src-file> <dest-dir> [--verify] [--durability none|batched|per_file] [--no-syncfs] [--concurrency N]\n  copy_bench journal <state-dir> <records>"
             );
             std::process::exit(2);
         }
     }
 }
 
-fn copy(src: &Path, dest_dir: &Path, verify: bool) {
+struct CopySettings {
+    verify: bool,
+    durability: Durability,
+    no_syncfs: bool,
+    concurrency: usize,
+}
+
+fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
+    let CopySettings {
+        verify,
+        durability,
+        no_syncfs,
+        concurrency,
+    } = settings;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
     rt.block_on(async move {
-        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let size = std::fs::metadata(src).expect("stat src").len();
+        let fs: Arc<dyn FileSystem> = if no_syncfs {
+            Arc::new(NoSyncFs)
+        } else {
+            Arc::new(LocalFs)
+        };
+        let size = tree_bytes(src);
         // Where the job's crash-safety journal lives matters as much as
         // where the files go: production uses `$XDG_STATE_HOME/duet`
         // (typically the home filesystem), and every journal record is
@@ -81,6 +123,7 @@ fn copy(src: &Path, dest_dir: &Path, verify: bool) {
             &vpath(dest_dir),
             PlanOptions {
                 verify,
+                durability,
                 ..PlanOptions::default()
             },
             &CancelToken::new(),
@@ -111,7 +154,7 @@ fn copy(src: &Path, dest_dir: &Path, verify: bool) {
             JobKind::Copy,
             plan,
             journal,
-            4,
+            concurrency,
             tx,
             ExecutionControl::new(),
             None,
@@ -122,13 +165,17 @@ fn copy(src: &Path, dest_dir: &Path, verify: bool) {
 
         let secs = elapsed.as_secs_f64();
         println!(
-            "copy_bench copy: {} bytes in {:.3}s = {:.1} MB/s (plan {:.1}ms, {} progress samples, verify={}, errors={}, skipped={})",
+            "copy_bench copy: {} bytes in {:.3}s = {:.1} MB/s (plan {:.1}ms, {} progress samples, verify={}, durability={}{}, concurrency={}, files={}, errors={}, skipped={})",
             size,
             secs,
             size as f64 / secs / 1e6,
             plan_elapsed.as_secs_f64() * 1e3,
             samples,
             verify,
+            durability.as_setting(),
+            if no_syncfs { " (no syncfs)" } else { "" },
+            concurrency,
+            report.files_completed,
             report.errors.len(),
             report.skipped.len()
         );
@@ -188,4 +235,81 @@ fn journal(state_dir: &Path, n: u32) {
         elapsed.as_secs_f64() * 1e6 / records as f64,
         elapsed.as_secs_f64() * 1e6 / f64::from(n)
     );
+}
+
+/// Total size of the regular files under `path` (or of `path` itself).
+fn tree_bytes(path: &Path) -> u64 {
+    let meta = std::fs::symlink_metadata(path).expect("stat src");
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    std::fs::read_dir(path)
+        .expect("read src dir")
+        .map(|entry| tree_bytes(&entry.expect("dir entry").path()))
+        .sum()
+}
+
+/// `LocalFs` without a whole-filesystem flush: a batched window then
+/// makes each file and each directory entry durable with its own `fsync`,
+/// up to 16 at a time -- the alternative to `syncfs` being measured.
+struct NoSyncFs;
+
+#[async_trait]
+impl FileSystem for NoSyncFs {
+    fn scheme(&self) -> &'static str {
+        LocalFs.scheme()
+    }
+    fn caps(&self) -> Caps {
+        LocalFs.caps()
+    }
+    fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
+        LocalFs.read_dir(p, opts)
+    }
+    async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
+        LocalFs.stat(p, follow).await
+    }
+    async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
+        LocalFs.volume_stats(p).await
+    }
+    async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
+        LocalFs.open_read(p).await
+    }
+    async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
+        LocalFs.open_write(p, o).await
+    }
+    async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> Result<()> {
+        LocalFs.create_dir(p, mode).await
+    }
+    async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
+        LocalFs.remove(p, kind).await
+    }
+    async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
+        LocalFs.rename(from, to, flags).await
+    }
+    async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
+        LocalFs.link(source, dest).await
+    }
+    async fn symlink(&self, target: &str, link_path: &VPath) -> Result<()> {
+        LocalFs.symlink(target, link_path).await
+    }
+    async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
+        LocalFs.set_meta(p, m).await
+    }
+    fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
+        LocalFs.watch(p)
+    }
+    async fn server_side_copy(
+        &self,
+        from: &VPath,
+        to: &VPath,
+        on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+    ) -> Result<CopyOutcome> {
+        LocalFs.server_side_copy(from, to, on_progress).await
+    }
+    async fn sync(&self, p: &VPath) -> Result<()> {
+        LocalFs.sync(p).await
+    }
+    async fn sync_fs(&self, _p: &VPath) -> Result<SyncFsOutcome> {
+        Ok(SyncFsOutcome::Unsupported)
+    }
 }
