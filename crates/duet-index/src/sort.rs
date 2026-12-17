@@ -86,11 +86,11 @@ pub struct SortOptions {
     /// `file10` when on, `file10` before `file2` (digit by digit) when
     /// off. `settings.toml` `panels.natural_sort`.
     pub natural: bool,
-    /// Whether names that differ only in case are told apart. Off: they
-    /// compare equal and keep their listing order (the sort is stable).
-    /// On: the uppercase form sorts first (`Readme` before `readme`).
-    /// Either way the comparison stays locale-aware, so `apple` sorts
-    /// before `Banana`; this is not byte order. `settings.toml`
+    /// Which case comes first between names that differ only in case.
+    /// On: uppercase (`Readme` before `readme`). Off: the root locale's
+    /// order, lowercase first (`readme` before `Readme`). Case never
+    /// outranks the letters themselves: `apple` sorts before `Banana`
+    /// either way; this is not byte order. `settings.toml`
     /// `panels.case_sensitive_sort`.
     pub case_sensitive: bool,
 }
@@ -136,12 +136,16 @@ struct Collation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ColumnKey {
     Name(Vec<u8>),
-    Size(u64),
+    /// Size, then the name's tie-break prefix ([`name_prefix`]). The
+    /// columns where ties are common (many files share a size, a second
+    /// or a kind) carry the prefix inline, so breaking a tie reads the
+    /// key already in cache instead of the name arena.
+    Size(u64, u64),
     /// Signed so entries with no mtime (`0`, epoch) sort predictably
     /// against real (possibly pre-epoch, per `Timestamp`'s doc comment)
     /// timestamps rather than wrapping.
-    Modified(i64),
-    Kind(u8),
+    Modified(i64, u64),
+    Kind(u8, u64),
     /// Collated extension key, then collated full-name key as the
     /// tie-breaker (see [`SortColumn::Extension`]).
     Extension {
@@ -158,12 +162,21 @@ enum ColumnKey {
 }
 
 impl ColumnKey {
+    /// The inline name tie-break prefix, or `0` for keys that carry none
+    /// (their ties are rare or impossible, and go straight to the bytes).
+    fn tie_prefix(&self) -> u64 {
+        match self {
+            ColumnKey::Size(_, p) | ColumnKey::Modified(_, p) | ColumnKey::Kind(_, p) => *p,
+            _ => 0,
+        }
+    }
+
     fn cmp(&self, other: &ColumnKey) -> Ordering {
         match (self, other) {
             (ColumnKey::Name(a), ColumnKey::Name(b)) => a.cmp(b),
-            (ColumnKey::Size(a), ColumnKey::Size(b)) => a.cmp(b),
-            (ColumnKey::Modified(a), ColumnKey::Modified(b)) => a.cmp(b),
-            (ColumnKey::Kind(a), ColumnKey::Kind(b)) => a.cmp(b),
+            (ColumnKey::Size(a, _), ColumnKey::Size(b, _)) => a.cmp(b),
+            (ColumnKey::Modified(a, _), ColumnKey::Modified(b, _)) => a.cmp(b),
+            (ColumnKey::Kind(a, _), ColumnKey::Kind(b, _)) => a.cmp(b),
             (
                 ColumnKey::Extension { ext: ea, name: na },
                 ColumnKey::Extension { ext: eb, name: nb },
@@ -213,6 +226,18 @@ pub struct SortKeys {
     columns: Vec<ColumnKey>,
 }
 
+/// The first 8 bytes of `name`, big-endian, zero-padded: the tie-break
+/// prefix the plain-value keys carry (see [`ColumnKey::tie_prefix`]).
+/// Names never contain NUL, so the padding orders a shorter name first,
+/// exactly as byte order does.
+fn name_prefix(name: &str) -> u64 {
+    let mut buf = [0u8; 8];
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(8);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    u64::from_be_bytes(buf)
+}
+
 /// Owns the ICU collator used for [`SortColumn::Name`] keys.
 ///
 /// Constructing a `Collator` does real work (loading the compiled
@@ -242,9 +267,11 @@ impl Sorter {
     }
 
     /// A sorter whose collator honours `options.natural` and
-    /// `options.case_sensitive`. Case-insensitive is secondary strength
-    /// (accents still count, case does not); case-sensitive is tertiary
-    /// strength with uppercase first.
+    /// `options.case_sensitive`. Both are tertiary strength, so case only
+    /// ever breaks ties between names that are otherwise equal (`apple`
+    /// before `Banana` either way). `case_sensitive` decides which case
+    /// wins such a tie: uppercase first when on (`README` before
+    /// `readme`), the root locale's lowercase first when off.
     pub fn for_options(options: SortOptions) -> Self {
         let collation = options.collation();
         let mut prefs = CollatorPreferences::default();
@@ -253,13 +280,13 @@ impl Sorter {
         } else {
             CollationNumericOrdering::False
         });
-        let mut collator_options = CollatorOptions::default();
-        if collation.case_sensitive {
-            prefs.case_first = Some(CollationCaseFirst::Upper);
-            collator_options.strength = Some(Strength::Tertiary);
+        prefs.case_first = Some(if collation.case_sensitive {
+            CollationCaseFirst::Upper
         } else {
-            collator_options.strength = Some(Strength::Secondary);
-        }
+            CollationCaseFirst::False
+        });
+        let mut collator_options = CollatorOptions::default();
+        collator_options.strength = Some(Strength::Tertiary);
         let collator = Collator::try_new(prefs, collator_options)
             .expect("root-locale collation data is baked in via the compiled_data feature");
         Sorter {
@@ -320,13 +347,22 @@ impl Sorter {
                 })
                 .collect(),
             SortColumn::Size => (0..n as u32)
-                .map(|ix| ColumnKey::Size(entries.size(EntryId::new(ix))))
+                .map(|ix| {
+                    let id = EntryId::new(ix);
+                    ColumnKey::Size(entries.size(id), name_prefix(entries.name(id)))
+                })
                 .collect(),
             SortColumn::Modified => (0..n as u32)
-                .map(|ix| ColumnKey::Modified(entries.mtime_secs(EntryId::new(ix))))
+                .map(|ix| {
+                    let id = EntryId::new(ix);
+                    ColumnKey::Modified(entries.mtime_secs(id), name_prefix(entries.name(id)))
+                })
                 .collect(),
             SortColumn::Kind => (0..n as u32)
-                .map(|ix| ColumnKey::Kind(kind_rank(entries.kind(EntryId::new(ix)))))
+                .map(|ix| {
+                    let id = EntryId::new(ix);
+                    ColumnKey::Kind(kind_rank(entries.kind(id)), name_prefix(entries.name(id)))
+                })
                 .collect(),
             SortColumn::Extension => (0..n as u32)
                 .into_par_iter()
@@ -361,18 +397,21 @@ impl Default for Sorter {
     }
 }
 
-/// Stably sorts `ids` (raw entry indices, e.g. `EntryId::index()` values)
-/// by `keys`, honoring `options.dirs_first`/`options.ascending`. `keys` must
+/// Sorts `ids` (raw entry indices, e.g. `EntryId::index()` values) by
+/// `keys`, honoring `options.dirs_first`/`options.ascending`. `keys` must
 /// have been built (via [`Sorter::build_keys`]) for the same `EntryStore`
-/// generation and `options.column` -- `SortKeys` doesn't self-describe which
-/// column it was built for, so that pairing is the caller's (`DirectoryModel`'s)
-/// responsibility to maintain.
+/// (`entries`) generation and `options.column` -- `SortKeys` doesn't
+/// self-describe which column it was built for, so that pairing is the
+/// caller's (`DirectoryModel`'s) responsibility to maintain.
 ///
-/// Uses [`slice::sort_by`], which is a stable sort (guaranteed by `std`),
-/// per T-3.2.2's AC: entries that compare equal on the active column keep
-/// their relative order from `ids`, so re-sorting a directory that hasn't
-/// changed doesn't perturb ties (e.g. same-mtime files) from run to run.
-pub fn sort_order(ids: &mut [u32], keys: &SortKeys, options: SortOptions) {
+/// The order is total, so it never depends on the order `ids` arrived in
+/// (the filesystem's listing order): entries equal on the active column
+/// (same size, same mtime, same collation key) are ordered by their raw
+/// name bytes, ascending in either direction -- names are unique within
+/// a directory, so nothing is left to chance. `Unsorted` keys are
+/// already unique. T-3.2.2's "stable" AC holds a fortiori: re-sorting an
+/// unchanged directory reproduces the same order.
+pub fn sort_order(ids: &mut [u32], keys: &SortKeys, entries: &EntryStore, options: SortOptions) {
     ids.sort_by(|&a, &b| {
         let (ai, bi) = (a as usize, b as usize);
         if options.dirs_first {
@@ -382,11 +421,21 @@ pub fn sort_order(ids: &mut [u32], keys: &SortKeys, options: SortOptions) {
             }
         }
         let by_column = keys.columns[ai].cmp(&keys.columns[bi]);
-        if options.ascending {
+        let by_column = if options.ascending {
             by_column
         } else {
             by_column.reverse()
-        }
+        };
+        by_column
+            .then_with(|| {
+                keys.columns[ai]
+                    .tie_prefix()
+                    .cmp(&keys.columns[bi].tie_prefix())
+            })
+            .then_with(|| {
+                let name = |ix: u32| entries.name(EntryId::new(ix)).as_bytes();
+                name(a).cmp(name(b))
+            })
     });
 }
 
@@ -421,7 +470,7 @@ mod tests {
         let sorter = Sorter::new();
         let keys = sorter.build_keys(&entries, SortColumn::Name);
         let mut order: Vec<u32> = (0..entries.len() as u32).collect();
-        sort_order(&mut order, &keys, SortOptions::default());
+        sort_order(&mut order, &keys, &entries, SortOptions::default());
         assert_eq!(
             names_in_order(&entries, &order),
             vec!["file1.txt", "file2.txt", "file10.txt"]
@@ -443,7 +492,7 @@ mod tests {
         let sorter = Sorter::new();
         let keys = sorter.build_keys(&entries, SortColumn::Name);
         let mut order: Vec<u32> = (0..entries.len() as u32).collect();
-        sort_order(&mut order, &keys, SortOptions::default());
+        sort_order(&mut order, &keys, &entries, SortOptions::default());
         let sorted = names_in_order(&entries, &order);
 
         // "apple" groups with "Ärger" (both A-ish) ahead of "Banane"
@@ -476,6 +525,7 @@ mod tests {
         sort_order(
             &mut ascending,
             &keys,
+            &entries,
             SortOptions {
                 column: SortColumn::Name,
                 ascending: true,
@@ -492,6 +542,7 @@ mod tests {
         sort_order(
             &mut descending,
             &keys,
+            &entries,
             SortOptions {
                 column: SortColumn::Name,
                 ascending: false,
@@ -507,28 +558,37 @@ mod tests {
     }
 
     #[test]
-    fn sort_is_stable_on_ties() {
-        let mut entries = EntryStore::new();
-        // Three entries with the same size (the active column) but
-        // distinct names, pushed in a specific order -- a stable sort must
-        // preserve that relative order among the ties.
-        entries.push("c", &meta(EntryKind::File, 10, 0));
-        entries.push("a", &meta(EntryKind::File, 10, 0));
-        entries.push("b", &meta(EntryKind::File, 10, 0));
-        let sorter = Sorter::new();
-        let keys = sorter.build_keys(&entries, SortColumn::Size);
-        let mut order: Vec<u32> = (0..entries.len() as u32).collect();
-        sort_order(
-            &mut order,
-            &keys,
-            SortOptions {
-                column: SortColumn::Size,
-                ascending: true,
-                dirs_first: false,
-                ..SortOptions::default()
-            },
-        );
-        assert_eq!(names_in_order(&entries, &order), vec!["c", "a", "b"]);
+    fn ties_on_the_column_break_by_name_whatever_the_listing_order() {
+        // Same size (the active column), distinct names: the result must
+        // not depend on the order the listing delivered them in, and the
+        // name tie-break stays ascending when the size order is reversed.
+        for listing in [["c", "a", "b"], ["b", "c", "a"]] {
+            let mut entries = EntryStore::new();
+            for name in listing {
+                entries.push(name, &meta(EntryKind::File, 10, 0));
+            }
+            entries.push("big", &meta(EntryKind::File, 99, 0));
+            let sorter = Sorter::new();
+            let keys = sorter.build_keys(&entries, SortColumn::Size);
+            for (ascending, expected) in [
+                (true, ["a", "b", "c", "big"]),
+                (false, ["big", "a", "b", "c"]),
+            ] {
+                let mut order: Vec<u32> = (0..entries.len() as u32).collect();
+                sort_order(
+                    &mut order,
+                    &keys,
+                    &entries,
+                    SortOptions {
+                        column: SortColumn::Size,
+                        ascending,
+                        dirs_first: false,
+                        ..SortOptions::default()
+                    },
+                );
+                assert_eq!(names_in_order(&entries, &order), expected);
+            }
+        }
     }
 
     #[test]
@@ -546,7 +606,7 @@ mod tests {
         let start = Instant::now();
         let keys = sorter.build_keys(&entries, SortColumn::Name);
         let mut order: Vec<u32> = (0..entries.len() as u32).collect();
-        sort_order(&mut order, &keys, SortOptions::default());
+        sort_order(&mut order, &keys, &entries, SortOptions::default());
         let elapsed = start.elapsed();
 
         assert_eq!(order.len(), N);
@@ -599,6 +659,7 @@ mod tests {
         sort_order(
             &mut ids,
             &keys,
+            &entries,
             SortOptions {
                 column: SortColumn::Extension,
                 ascending: true,
@@ -633,6 +694,7 @@ mod tests {
         sort_order(
             &mut ids,
             &keys,
+            &entries,
             SortOptions {
                 column: SortColumn::Attributes,
                 ascending: true,
@@ -662,7 +724,7 @@ mod tests {
         let sorter = Sorter::for_options(options);
         let keys = sorter.build_keys(&entries, options.column);
         let mut order: Vec<u32> = (0..entries.len() as u32).collect();
-        sort_order(&mut order, &keys, options);
+        sort_order(&mut order, &keys, &entries, options);
         names_in_order(&entries, &order)
     }
 
@@ -685,19 +747,20 @@ mod tests {
     }
 
     #[test]
-    fn case_insensitive_ties_case_variants_and_keeps_their_listing_order() {
+    fn case_insensitive_puts_lowercase_first_whatever_the_listing_order() {
         let options = SortOptions::default();
         assert!(!options.case_sensitive, "the settings default");
-        // `readme` arrives before `README` and stays there: the two are
-        // equal, and the sort is stable.
-        assert_eq!(
-            sorted_with(&["readme", "b", "README", "a"], options),
-            ["a", "b", "readme", "README"]
-        );
-        assert_eq!(
-            sorted_with(&["README", "b", "readme", "a"], options),
-            ["a", "b", "README", "readme"]
-        );
+        // Case only breaks the tie between `readme` and `README`; the
+        // listing order never decides it.
+        for listing in [
+            ["readme", "b", "README", "a"],
+            ["README", "b", "readme", "a"],
+        ] {
+            assert_eq!(
+                sorted_with(&listing, options),
+                ["a", "b", "readme", "README"]
+            );
+        }
     }
 
     #[test]
@@ -706,12 +769,10 @@ mod tests {
             case_sensitive: true,
             ..SortOptions::default()
         };
-        // Whatever the listing order, `README` comes before `readme`...
-        assert_eq!(
-            sorted_with(&["readme", "README"], options),
-            ["README", "readme"]
-        );
-        // ...but this is not byte order: `apple` still precedes `Banana`.
+        for listing in [["readme", "README"], ["README", "readme"]] {
+            assert_eq!(sorted_with(&listing, options), ["README", "readme"]);
+        }
+        // Not byte order: `apple` still precedes `Banana`.
         assert_eq!(
             sorted_with(&["Banana", "apple", "Apple"], options),
             ["Apple", "apple", "Banana"]
@@ -723,11 +784,10 @@ mod tests {
         let names = ["file10", "dir10/", "File2", "dir2/", "file2"];
         let base = SortOptions::default();
 
-        // Defaults: dirs first, natural, case-insensitive (`File2` and
-        // `file2` tie and keep their listing order).
+        // Defaults: dirs first, natural, lowercase before uppercase.
         assert_eq!(
             sorted_with(&names, base),
-            ["dir2", "dir10", "File2", "file2", "file10"]
+            ["dir2", "dir10", "file2", "File2", "file10"]
         );
         // Without dirs-first the directories mix in by name.
         assert_eq!(
@@ -738,9 +798,9 @@ mod tests {
                     ..base
                 }
             ),
-            ["dir2", "dir10", "File2", "file2", "file10"]
+            ["dir2", "dir10", "file2", "File2", "file10"]
         );
-        // Plain digits, case-sensitive, no grouping, descending.
+        // Plain digits, uppercase first, no grouping, descending.
         assert_eq!(
             sorted_with(
                 &names,
@@ -754,7 +814,8 @@ mod tests {
             ),
             ["file2", "File2", "file10", "dir2", "dir10"]
         );
-        // Descending with dirs-first: directories still lead.
+        // Descending with dirs-first: directories still lead, and the
+        // whole name order (case included) reverses.
         assert_eq!(
             sorted_with(
                 &names,

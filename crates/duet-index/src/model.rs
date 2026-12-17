@@ -453,7 +453,7 @@ impl DirectoryModel {
         let mut full_order: Vec<u32> = (0..self.entries.len() as u32)
             .filter(|&ix| !self.entries.is_tombstoned(EntryId::new(ix)))
             .collect();
-        sort::sort_order(&mut full_order, &keys, self.sort_options);
+        sort::sort_order(&mut full_order, &keys, &self.entries, self.sort_options);
 
         self.full_order = full_order;
         self.sort_keys = Some(keys);
