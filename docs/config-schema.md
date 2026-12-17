@@ -110,6 +110,7 @@ default_view             = "full"          # full | brief | thumbnails | tree
 default_sort_column      = "name"          # name | ext | size | date | attrs
 default_sort_order       = "ascending"     # ascending | descending
 remember_view_per_tab    = true
+auto_refresh             = true            # follow changes other programs make to the shown directory
 
 [selection]
 mouse_mode                        = "windows"  # windows | norton | none
@@ -190,6 +191,7 @@ Validated with Python's `tomllib` — parses cleanly.
 | `panels.default_sort_column` | enum | `"name"` | `name` \| `ext` \| `size` \| `date` \| `attrs` | Initial sort key for newly opened tabs. Not read yet: a new tab takes the active tab's sort, and a first start sorts by name (`known_issues.md`, FR-NAV-06). |
 | `panels.default_sort_order` | enum | `"ascending"` | `ascending` \| `descending` | Initial sort direction. Not read yet, as `default_sort_column`. |
 | `panels.remember_view_per_tab` | bool | `true` | — | Whether view/sort changes persist per tab in `session.json` or reset to these defaults each launch. |
+| `panels.auto_refresh` | bool | `true` | — | T-3.2.5, TC's "Automatically refresh file lists": the visible tab of each panel watches the directory it shows (inotify; network and FUSE mounts are polled as well, every 1–30 s depending on activity) and rereads it when another program changes it, at most twice a second, keeping the selection, the cursor and computed folder sizes. Hidden tabs do not watch; one that changed while hidden is reread when shown. `false`: a panel changes only when Duet itself rereads it (after a job, F2 / Ctrl+R, navigation). Read at startup. |
 | `panels.splitter_ratio` | float | `0.5` | 0.1–0.9 | The dual-pane splitter's left-panel fraction of the window width (FR-NAV-01). Written back by the UI after every splitter drag or keyboard resize (T-4.1.4). |
 | `panels.layouts.<view>.columns` | array of inline tables | *(absent; built-in default `name`, `size`, `modified`)* | each `{ key = <col>, width = <px> }`, `key` ∈ `name` \| `ext` \| `size` \| `modified` \| `attrs` | FR-NAV-05 / T-4.2.4: the column set, display order and widths of view mode `<view>` (`full` today; `brief`/`thumbnails`/`tree` once T-4.2.5 gives them columns). `width` is in logical pixels and is ignored for `name`, which always takes whatever the other columns leave. Unknown keys are skipped, duplicates collapse to the first, a missing `name` is put back in front, and an empty or unusable list falls back to the default. Written back by the UI whenever a column is added, removed, reordered or drag-resized from the table header. |
 | `selection.mouse_mode` | enum | `"windows"` | `windows` \| `norton` \| `none` | FR-SEL-06: left-click-select vs. right-click-select vs. mouse never changes selection. |
