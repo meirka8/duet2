@@ -1190,6 +1190,10 @@ impl Workspace {
                 .as_deref()
                 .map(load_remember_view_per_tab)
                 .unwrap_or(true),
+            auto_refresh: settings_path
+                .as_deref()
+                .map(load_auto_refresh)
+                .unwrap_or(true),
         };
         // T-4.2.4: the one column layout every tab in both panels renders
         // from (see `columns.rs`), read once from `[panels.layouts.full]`
@@ -6183,6 +6187,14 @@ fn load_remember_view_per_tab(path: &std::path::Path) -> bool {
     duet_config::settings::load(path)
         .and_then(|file| file.typed())
         .map(|settings| settings.panels.remember_view_per_tab)
+        .unwrap_or(true)
+}
+
+/// Reads `panels.auto_refresh` (T-3.2.5), same tolerance.
+fn load_auto_refresh(path: &std::path::Path) -> bool {
+    duet_config::settings::load(path)
+        .and_then(|file| file.typed())
+        .map(|settings| settings.panels.auto_refresh)
         .unwrap_or(true)
 }
 
@@ -14808,6 +14820,251 @@ mod tests {
                 workspace.update(vcx, |ws, cx| ws.request_panel_refresh(cx));
                 wait_for_reread(vcx, &table);
                 assert_eq!(selected_names_of(vcx, &table), ["keep.txt"]);
+            },
+        );
+    }
+
+    // -- T-3.2.5 live refresh ----------------------------------------------
+
+    /// [`wait_until`] for live refresh: each check also moves GPUI's fake
+    /// clock on by 100 ms, so the refresh throttle's timers (500 ms) come
+    /// due while the real watcher thread delivers its events. No draw
+    /// between checks: nothing here waits on `render`.
+    #[track_caller]
+    fn wait_until_live(
+        vcx: &mut VisualTestContext,
+        mut condition: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        wait_until_inner(vcx, false, std::panic::Location::caller(), |vcx| {
+            vcx.background_executor
+                .advance_clock(std::time::Duration::from_millis(100));
+            condition(vcx)
+        });
+    }
+
+    fn left_active_table(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> Entity<FileTable> {
+        workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone())
+    }
+
+    /// Waits until `table` watches `dir` with the watch in place, so a
+    /// change made after this is reported.
+    #[track_caller]
+    fn wait_for_watch(vcx: &mut VisualTestContext, table: &Entity<FileTable>, dir: &Path) {
+        wait_until_live(vcx, |vcx| {
+            table.read_with(vcx, |t, _| t.watching() == Some((dir, true)))
+        });
+    }
+
+    fn cursor_of(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> Option<String> {
+        table.read_with(vcx, |t, cx| t.cursor_entry_name(cx))
+    }
+
+    /// T-3.2.5: a file another program creates in the shown directory
+    /// appears, and one it deletes disappears, without the user doing
+    /// anything -- and the selection of the others and the cursor stay.
+    #[gpui::test]
+    fn changes_made_outside_duet_show_up_keeping_selection_and_cursor(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                std::fs::write(dir.path().join(name), name).unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, dir.path());
+            table.update(vcx, |table, cx| {
+                table.state().update(cx, |state, _| {
+                    let delegate = state.delegate_mut();
+                    delegate.select_row_by_name_row("c.txt");
+                    let model = delegate.model_mut();
+                    let ids: Vec<EntryId> = model
+                        .ordered_names()
+                        .filter(|(_, name)| ["a.txt", "c.txt"].contains(name))
+                        .map(|(id, _)| id)
+                        .collect();
+                    model.select_many(ids);
+                });
+            });
+
+            std::fs::write(dir.path().join("new.txt"), b"new").unwrap();
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &table) == ["a.txt", "b.txt", "c.txt", "new.txt"]
+            });
+            assert_eq!(selected_names_of(vcx, &table), ["a.txt", "c.txt"]);
+            assert_eq!(cursor_of(vcx, &table).as_deref(), Some("c.txt"));
+
+            std::fs::remove_file(dir.path().join("b.txt")).unwrap();
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &table) == ["a.txt", "c.txt", "new.txt"]
+            });
+            assert_eq!(selected_names_of(vcx, &table), ["a.txt", "c.txt"]);
+            assert_eq!(cursor_of(vcx, &table).as_deref(), Some("c.txt"));
+            table.read_with(vcx, |t, cx| {
+                assert!(
+                    !t.state().read(cx).delegate().loading(cx),
+                    "no loading flash"
+                );
+                assert!(t.live_rereads() >= 2);
+            });
+        });
+    }
+
+    /// T-3.2.5: a reread reads the directory, and reading it is not a
+    /// change -- otherwise every live reread would set off the next one
+    /// (found in the smoke run: a refresh every 500 ms on an idle
+    /// directory).
+    #[gpui::test]
+    fn a_reread_does_not_set_off_a_live_refresh(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, dir.path());
+
+            table.update(vcx, |t, cx| t.reread_current_dir(true, cx));
+            // A second of real time (the watcher's debounce is 50 ms)
+            // and ten seconds of the throttle's clock.
+            let start = std::time::Instant::now();
+            wait_until_live(vcx, |_| {
+                start.elapsed() >= std::time::Duration::from_secs(1)
+            });
+            table.read_with(vcx, |t, cx| {
+                assert!(!t.state().read(cx).delegate().loading(cx));
+                assert_eq!(
+                    t.live_rereads(),
+                    0,
+                    "the reread's own reads were taken as a change"
+                );
+            });
+        });
+    }
+
+    /// T-3.2.5: a burst of a thousand creates is a handful of rereads, not
+    /// a thousand, and the panel ends up showing every file.
+    #[gpui::test]
+    fn a_burst_of_creates_costs_a_few_rereads(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, dir.path());
+            let before = table.read_with(vcx, |t, _| t.live_rereads());
+
+            for i in 0..1000 {
+                std::fs::write(dir.path().join(format!("f{i:04}")), b"x").unwrap();
+            }
+            wait_until_live(vcx, |vcx| table_names(vcx, &table).len() == 1000);
+            let rereads = table.read_with(vcx, |t, _| t.live_rereads()) - before;
+            assert!(
+                (1..=5).contains(&rereads),
+                "1000 creates took {rereads} live rereads"
+            );
+        });
+    }
+
+    /// T-3.2.5: navigating points the watch at the new directory.
+    #[gpui::test]
+    fn navigation_points_the_watch_at_the_new_directory(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let one = tempfile::tempdir().unwrap();
+            let two = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, one.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, one.path());
+
+            navigate_panel_to(vcx, &table, two.path().to_path_buf());
+            wait_for_watch(vcx, &table, two.path());
+            std::fs::write(two.path().join("new.txt"), b"new").unwrap();
+            wait_until_live(vcx, |vcx| table_names(vcx, &table) == ["new.txt"]);
+        });
+    }
+
+    /// T-3.2.5: only the shown tab watches; a hidden tab misses changes
+    /// while hidden and rereads its directory when shown again.
+    #[gpui::test]
+    fn a_hidden_tab_does_not_watch_and_catches_up_when_shown(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let first = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &first, dir.path());
+
+            let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+            panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
+            let second = left_active_table(&workspace, vcx);
+            assert_ne!(first, second);
+            wait_for_watch(vcx, &second, dir.path());
+            wait_until_live(vcx, |vcx| {
+                first.read_with(vcx, |t, _| {
+                    t.watching().is_none() && t.has_hidden_fingerprint()
+                })
+            });
+
+            std::fs::write(dir.path().join("while-hidden.txt"), b"x").unwrap();
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &second) == ["a.txt", "while-hidden.txt"]
+            });
+            assert_eq!(
+                table_names(vcx, &first),
+                ["a.txt"],
+                "the hidden tab did not reread"
+            );
+
+            panel.update_in(vcx, |panel, window, cx| panel.switch_to(0, window, cx));
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &first) == ["a.txt", "while-hidden.txt"]
+            });
+            wait_for_watch(vcx, &first, dir.path());
+            second.read_with(vcx, |t, _| assert!(t.watching().is_none()));
+        });
+    }
+
+    /// T-3.2.5: a change does not reread the listing under a quick filter
+    /// (it would drop the filter); the reread follows once it ends.
+    #[gpui::test]
+    fn a_live_refresh_waits_for_the_quick_filter_to_end(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["alpha.txt", "beta.txt"] {
+                std::fs::write(dir.path().join(name), name).unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, dir.path());
+
+            vcx.simulate_keystrokes("ctrl-p");
+            vcx.simulate_input("al");
+            assert_eq!(table_names(vcx, &table), ["alpha.txt"]);
+            std::fs::write(dir.path().join("alpha2.txt"), b"x").unwrap();
+            wait_until_live(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.live_refresh_pending())
+            });
+            assert_eq!(table_names(vcx, &table), ["alpha.txt"]);
+            assert!(left_quick_search_text(&workspace, vcx).contains("filter: al"));
+
+            vcx.simulate_keystrokes("escape");
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &table) == ["alpha.txt", "alpha2.txt", "beta.txt"]
+            });
+        });
+    }
+
+    /// T-3.2.5: `panels.auto_refresh = false` -- no tab watches.
+    #[gpui::test]
+    fn auto_refresh_off_watches_nothing(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some("schema_version = 1\n\n[panels]\nauto_refresh = false\n"),
+            |workspace, vcx, _| {
+                let dir = tempfile::tempdir().unwrap();
+                focus_left_panel_at(&workspace, vcx, dir.path());
+                let table = left_active_table(&workspace, vcx);
+                table.read_with(vcx, |t, _| assert_eq!(t.watching(), None));
             },
         );
     }

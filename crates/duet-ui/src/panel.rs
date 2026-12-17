@@ -217,7 +217,19 @@ impl Panel {
             table.update(cx, |table, cx| table.apply_sort_prefs(cx));
         })
         .detach();
+        panel.sync_visibility(cx);
         panel
+    }
+
+    /// T-3.2.5: tells every tab whether it is the one shown, so that only
+    /// the active tab watches its directory. Called whenever the active
+    /// tab may have changed (`focus_active_tab`) and once at construction.
+    fn sync_visibility(&self, cx: &mut App) {
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let visible = ix == self.active;
+            tab.table
+                .update(cx, |table, cx| table.set_visible(visible, cx));
+        }
     }
 
     /// Creates a real, independent `FileTable` for `dir`, subscribes to
@@ -456,6 +468,9 @@ impl Panel {
             return;
         }
         let closed = self.tabs.remove(self.active);
+        closed
+            .table
+            .update(cx, |table, _| table.stop_live_refresh());
         self.closed_stack.push(ClosedTab {
             dir: closed.table.read(cx).current_dir().to_path_buf(),
             locked: closed.locked,
@@ -482,6 +497,7 @@ impl Panel {
         let keep = self.tabs.remove(self.active);
         let removed: Vec<TabEntry> = std::mem::take(&mut self.tabs);
         for t in removed {
+            t.table.update(cx, |table, _| table.stop_live_refresh());
             self.closed_stack.push(ClosedTab {
                 dir: t.table.read(cx).current_dir().to_path_buf(),
                 locked: t.locked,
@@ -575,6 +591,7 @@ impl Panel {
     /// `SortPrefs` observer in [`Self::new`]); a hidden one catches up
     /// here, when it is shown (a no-op when it is already current).
     fn focus_active_tab(&self, window: &mut Window, cx: &mut App) {
+        self.sync_visibility(cx);
         let table = self.active_table().clone();
         table.update(cx, |table, cx| table.apply_sort_prefs(cx));
         let handle = table.read(cx).focus_handle(cx);
@@ -842,6 +859,7 @@ mod tests {
             quick_search_idle_timeout: Duration::from_millis(1200),
             default_view: ViewMode::Full,
             remember_view_per_tab: true,
+            auto_refresh: true,
         };
         let mut panel_cell: Option<Entity<Panel>> = None;
         let (_root, vcx) = cx.add_window_view(|window, cx| {

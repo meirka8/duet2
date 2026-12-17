@@ -42,18 +42,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duet_index::{
-    DirSize, DirSizeQueue, DirectoryModel, FilterSpec, SizeCancel, SizeOutcome, SortColumn,
-    SortOptions, extension_of,
+    DirFingerprint, DirSize, DirSizeQueue, DirectoryModel, FilterSpec, LocalDirPoller,
+    PollableDir as _, SizeCancel, SizeOutcome, SortColumn, SortOptions, WatchUpdate, extension_of,
 };
 use duet_meta::EntryClass;
 use duet_search::NameMask;
-use duet_types::{EntryId, EntryKind, UnixPathBuf, VPath};
+use duet_types::{Caps, EntryId, EntryKind, UnixPathBuf, VPath};
 use duet_vfs::{DirEntry, FileSystem, ListFields, ListOpts, LocalFs};
 use duet_widgets::layout::WindowExt as _;
 use duet_widgets::layout::{h_flex, v_flex};
@@ -80,6 +80,7 @@ use crate::clipboard::CutMarks;
 use crate::columns::{ColumnKind, ColumnLayout, ColumnLayoutStore, write_mode};
 use crate::icons::{ICON_PX, IconCache, IconId, IconTables};
 use crate::launcher::{self, LaunchSettings, OpenTarget};
+use crate::live_refresh::{LiveWatch, PendingChanges, RefreshThrottle, ThrottleStep};
 use crate::tree_view::{EnterHandler, TreeView};
 use crate::view_mode::{
     BRIEF_COLUMN_WIDTH, BRIEF_ROW_HEIGHT, BriefGeometry, GridGeometry, THUMB_CELL_HEIGHT,
@@ -501,7 +502,6 @@ struct PendingDirSize {
 /// What Space asks the panel to size: see
 /// [`FileTableDelegate::begin_cursor_dir_size`].
 pub(crate) struct DirSizeRequest {
-    pub(crate) id: EntryId,
     pub(crate) name: String,
     pub(crate) request: u64,
 }
@@ -747,11 +747,24 @@ impl FileTableDelegate {
     /// there's no previous row position that would still mean anything
     /// against an entirely new entry set.
     pub fn set_model(&mut self, model: DirectoryModel) {
+        self.set_model_carrying(model, HashSet::new(), HashMap::new());
+    }
+
+    /// [`Self::set_model`], with the partial-size marks and the size walks
+    /// a live refresh carried over to `model`'s ids
+    /// ([`Self::apply_live_listing`]).
+    fn set_model_carrying(
+        &mut self,
+        model: DirectoryModel,
+        partial: HashSet<u32>,
+        pending: HashMap<u32, PendingDirSize>,
+    ) {
         self.model = model;
         // Pending and partial sizes were for the old listing's ids; their
         // walks are of no use any more.
         self.cancel_dir_sizes();
-        self.dir_size_partial.clear();
+        self.dir_size_partial = partial;
+        self.dir_size_pending = pending;
         self.cached_generation = u64::MAX;
         self.rebuild_row_text();
         // The new model carries its own sort (a restored session's, an
@@ -768,6 +781,88 @@ impl FileTableDelegate {
         self.cursor_on_parent = false;
         self.set_cursor_row(Some(0));
         self.range_anchor = None;
+    }
+
+    /// T-3.2.5: replaces the listing with `entries`, a fresh read of the
+    /// same directory, keeping what the user had in it, by name: the
+    /// selection, the cursor (on the same row if its entry is gone), the
+    /// walks still computing directory sizes, and the sizes already
+    /// computed -- except for a directory that is named in `changed` or
+    /// whose modification time moved (`changed` is `None` when the
+    /// watcher could not say what changed). Everything is read from the
+    /// delegate now, not when the reread started, so a key pressed while
+    /// the directory was being read is not undone.
+    pub(crate) fn apply_live_listing(
+        &mut self,
+        entries: Vec<DirEntry>,
+        changed: Option<&HashSet<String>>,
+        sort: SortOptions,
+        has_parent: bool,
+    ) {
+        let cursor_name = self.cursor_entry_name();
+        let cursor_row = self.display_row();
+        let selected = self.selected_names();
+        let old = self.model.entries();
+        // name -> (bytes, mtime, partial)
+        let sizes: HashMap<String, (u64, i64, bool)> = self
+            .model
+            .dir_sizes()
+            .map(|(id, bytes)| {
+                (
+                    old.name(id).to_string(),
+                    (
+                        bytes,
+                        old.mtime_secs(id),
+                        self.dir_size_partial.contains(&id.index()),
+                    ),
+                )
+            })
+            .collect();
+        let mut walks: HashMap<String, PendingDirSize> = self
+            .dir_size_pending
+            .drain()
+            .map(|(ix, walk)| (old.name(EntryId::new(ix)).to_string(), walk))
+            .collect();
+
+        let mut model = DirectoryModel::new();
+        let mut keep = Vec::new();
+        let mut partial = HashSet::new();
+        let mut pending = HashMap::new();
+        for entry in entries {
+            let id = model.entries_mut().push(&entry.name, &entry.metadata);
+            if selected.contains(&entry.name) {
+                keep.push(id);
+            }
+            if model.entries().kind(id) != EntryKind::Directory {
+                continue;
+            }
+            if let Some(walk) = walks.remove(&entry.name) {
+                pending.insert(id.index(), walk);
+            }
+            if let Some(&(bytes, mtime, was_partial)) = sizes.get(&entry.name)
+                && mtime == model.entries().mtime_secs(id)
+                && !changed.is_some_and(|changed| changed.contains(&entry.name))
+            {
+                model.set_dir_size(id, bytes);
+                if was_partial {
+                    partial.insert(id.index());
+                }
+            }
+        }
+        // Walks of directories that are gone (or are no longer directories).
+        for walk in walks.into_values() {
+            if let Some(cancel) = walk.cancel {
+                cancel.cancel();
+            }
+        }
+        model.set_sort_options(sort);
+        model.select_many(keep);
+        self.set_model_carrying(model, partial, pending);
+        self.set_has_parent_row(has_parent);
+        let found = cursor_name.is_some_and(|name| self.select_row_by_name(&name));
+        if !found && let Some(row) = cursor_row {
+            self.move_cursor_to(row);
+        }
     }
 
     pub fn set_loading(&mut self, loading: bool) {
@@ -1724,15 +1819,29 @@ impl FileTableDelegate {
             },
         );
         self.patch_size_cell(id);
-        Some(DirSizeRequest { id, name, request })
+        Some(DirSizeRequest { name, request })
+    }
+
+    /// The entry whose pending walk is request `request`, if it is still
+    /// pending. Looked up by request rather than remembered by entry id:
+    /// a live refresh (T-3.2.5) replaces the listing with the walk still
+    /// running, and the entry then has a new id.
+    fn pending_dir_size_entry(&self, request: u64) -> Option<u32> {
+        self.dir_size_pending
+            .iter()
+            .find(|(_, pending)| pending.request == request)
+            .map(|(&ix, _)| ix)
     }
 
     /// Hands request `request`'s cancel token to the pending entry; if
     /// that request is no longer pending, cancels the walk at once.
-    pub(crate) fn attach_dir_size_cancel(&mut self, id: EntryId, request: u64, cancel: SizeCancel) {
-        match self.dir_size_pending.get_mut(&id.index()) {
-            Some(pending) if pending.request == request => pending.cancel = Some(cancel),
-            _ => cancel.cancel(),
+    pub(crate) fn attach_dir_size_cancel(&mut self, request: u64, cancel: SizeCancel) {
+        match self
+            .pending_dir_size_entry(request)
+            .and_then(|ix| self.dir_size_pending.get_mut(&ix))
+        {
+            Some(pending) => pending.cancel = Some(cancel),
+            None => cancel.cancel(),
         }
     }
 
@@ -1740,19 +1849,14 @@ impl FileTableDelegate {
     /// (the footer totals follow; sorted by Size, the listing re-sorts with
     /// the cursor kept on its entry), `None` (failed or cancelled) puts
     /// the cell back to what it showed before. Returns whether the result
-    /// applied: a result whose request is no longer the pending one for
-    /// `id` (cancelled, superseded, another listing) is dropped.
-    pub(crate) fn finish_dir_size(
-        &mut self,
-        id: EntryId,
-        request: u64,
-        size: Option<DirSize>,
-    ) -> bool {
-        match self.dir_size_pending.get(&id.index()) {
-            Some(pending) if pending.request == request => {}
-            _ => return false,
-        }
-        self.dir_size_pending.remove(&id.index());
+    /// applied: a result whose request is no longer pending (cancelled,
+    /// superseded, another listing) is dropped.
+    pub(crate) fn finish_dir_size(&mut self, request: u64, size: Option<DirSize>) -> bool {
+        let Some(ix) = self.pending_dir_size_entry(request) else {
+            return false;
+        };
+        self.dir_size_pending.remove(&ix);
+        let id = EntryId::new(ix);
         if let Some(size) = size {
             let old = self.model.dir_size(id).unwrap_or(0);
             self.model.set_dir_size(id, size.bytes);
@@ -3072,6 +3176,35 @@ pub struct FileTable {
     /// `(dev, ino, mtime)` does not change when a file deep inside it
     /// grows, so Space always walks afresh, as TC does.
     dir_size_queue: Option<DirSizeQueue>,
+    /// T-3.2.5: following changes other programs make to `current_dir`.
+    live: LiveState,
+}
+
+/// A tab's live refresh (T-3.2.5, `panels.auto_refresh`): see
+/// `live_refresh.rs` for the watch and the throttle, and
+/// [`FileTable::set_visible`] for when a tab watches.
+#[derive(Default)]
+struct LiveState {
+    /// `panels.auto_refresh`.
+    enabled: bool,
+    /// Whether this is the tab its panel shows ([`FileTable::set_visible`]).
+    visible: bool,
+    /// The watch of `current_dir` and the task that hands its updates to
+    /// this table; both stop when dropped. `None` while hidden, disabled,
+    /// or showing a fed listing.
+    watch: Option<(PathBuf, LiveWatch, gpui::Task<()>)>,
+    throttle: RefreshThrottle,
+    changes: PendingChanges,
+    /// The listing generation of the live reread being read, if any.
+    in_flight: Option<u64>,
+    /// Set while a tab is hidden (and from the start), so showing it
+    /// checks whether its directory changed meanwhile.
+    was_hidden: bool,
+    /// `current_dir`'s fingerprint when the tab was hidden, taken off the
+    /// UI thread; compared with a fresh one when it is shown again.
+    hidden_fingerprint: Option<(PathBuf, DirFingerprint)>,
+    /// Live rereads started -- for the debug log and the tests.
+    rereads: u64,
 }
 
 /// Where a fresh listing puts the cursor and what it selects: the cursor
@@ -3352,6 +3485,9 @@ pub(crate) struct FileTableSettings {
     /// `panels.remember_view_per_tab`: whether a restored tab keeps the
     /// mode it was closed in.
     pub(crate) remember_view_per_tab: bool,
+    /// T-3.2.5: `panels.auto_refresh`, whether the visible tab follows
+    /// changes other programs make to its directory.
+    pub(crate) auto_refresh: bool,
 }
 
 /// FR-NAV-06: `settings.toml`'s `panels.sort_directories_first`,
@@ -3673,6 +3809,13 @@ impl FileTable {
             cut_sync: (u64::MAX, PathBuf::new(), false),
             fed: None,
             dir_size_queue: None,
+            live: LiveState {
+                enabled: settings.auto_refresh,
+                // A tab restored behind another one is first shown long
+                // after its listing was read.
+                was_hidden: true,
+                ..LiveState::default()
+            },
         };
         this.set_view_mode(initial_view, cx);
         this
@@ -4224,13 +4367,13 @@ impl FileTable {
             cx.notify();
             target
         });
-        let Some(DirSizeRequest { id, name, request }) = target else {
+        let Some(DirSizeRequest { name, request }) = target else {
             return;
         };
         let path = self.current_dir.join(&name);
         if let Err(err) = self.dir_size_queue() {
             self.state.update(cx, |state, cx| {
-                state.delegate_mut().finish_dir_size(id, request, None);
+                state.delegate_mut().finish_dir_size(request, None);
                 cx.notify();
             });
             window.push_notification(
@@ -4249,14 +4392,12 @@ impl FileTable {
             let _ = tx.send(outcome);
         });
         self.state.update(cx, |state, _| {
-            state
-                .delegate_mut()
-                .attach_dir_size_cancel(id, request, cancel);
+            state.delegate_mut().attach_dir_size_cancel(request, cancel);
         });
         cx.spawn_in(window, async move |this, cx| {
             let outcome = rx.await.unwrap_or(SizeOutcome::Cancelled);
             let _ = this.update_in(cx, |this, window, cx| {
-                this.dir_size_landed(id, request, &name, outcome, window, cx);
+                this.dir_size_landed(request, &name, outcome, window, cx);
             });
         })
         .detach();
@@ -4289,7 +4430,6 @@ impl FileTable {
     /// tells the user about a failed or partial one.
     fn dir_size_landed(
         &mut self,
-        id: EntryId,
         request: u64,
         name: &str,
         outcome: SizeOutcome,
@@ -4301,7 +4441,7 @@ impl FileTable {
             SizeOutcome::Cancelled | SizeOutcome::Error(_) => None,
         };
         let applied = self.state.update(cx, |state, cx| {
-            let applied = state.delegate_mut().finish_dir_size(id, request, size);
+            let applied = state.delegate_mut().finish_dir_size(request, size);
             if applied
                 && size.is_some()
                 && let Some(row) = state.delegate().display_row()
@@ -4430,6 +4570,11 @@ impl FileTable {
     ) -> tokio::sync::oneshot::Receiver<Option<u64>> {
         let snapshot = self.state.read(cx).delegate().model().visible_names();
         let generation = snapshot.generation();
+        // The model's own generation restarts with every listing, so a
+        // reread (a live refresh, T-3.2.5) landing while the match runs
+        // could carry the same number: the listing generation tells them
+        // apart.
+        let listing = self.state.read(cx).delegate().nav_generation();
         let (matched_tx, matched_rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn_blocking(move || {
             let _ = matched_tx.send(mask_matches(&snapshot, &mask, include_dirs));
@@ -4440,6 +4585,9 @@ impl FileTable {
                 Ok(ids) => this
                     .update(cx, |this, cx| {
                         this.state.update(cx, |state, cx| {
+                            if state.delegate().nav_generation() != listing {
+                                return None;
+                            }
                             let model = state.delegate_mut().model_mut();
                             if model.generation() != generation {
                                 return None;
@@ -4860,6 +5008,9 @@ impl FileTable {
     /// carried over -- the reread may be because their contents changed.
     pub(crate) fn reread_current_dir(&mut self, keep_selection: bool, cx: &mut Context<Self>) {
         self.cancel_dir_sizes(cx);
+        // The fresh listing shows whatever the watcher had reported.
+        self.live.throttle.clear();
+        self.live.changes.clear();
         if self.fed.is_some() {
             self.reread_fed_listing(keep_selection, cx);
             return;
@@ -4896,6 +5047,252 @@ impl FileTable {
         spawn_volume_stats_load(dir, self.tokio_handle.clone(), generation, cx);
     }
 
+    /// T-3.2.5: whether this is the tab its panel shows. Only the visible
+    /// tab of each panel watches its directory (one inotify watch per
+    /// panel, not per tab); a hidden tab drops its watch, and when it is
+    /// shown again it rereads its directory if that changed meanwhile.
+    /// Called by `Panel` whenever its active tab may have changed.
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.live.visible == visible {
+            return;
+        }
+        self.live.visible = visible;
+        if !self.live.enabled {
+            return;
+        }
+        self.restart_live_watch(cx);
+        if visible {
+            // A listing still loading is as fresh as it gets.
+            let loading = self.state.read(cx).delegate().loading;
+            if std::mem::take(&mut self.live.was_hidden) && !loading {
+                self.check_changed_while_hidden(cx);
+            }
+        } else {
+            self.live.was_hidden = true;
+            self.remember_hidden_state(cx);
+        }
+    }
+
+    /// T-3.2.5: stops this tab's live refresh for good -- its tab was
+    /// closed, whoever still holds the entity.
+    pub(crate) fn stop_live_refresh(&mut self) {
+        self.live.enabled = false;
+        self.live.watch = None;
+    }
+
+    /// Live rereads this tab has started (T-3.2.5).
+    #[cfg(test)]
+    pub(crate) fn live_rereads(&self) -> u64 {
+        self.live.rereads
+    }
+
+    /// The directory this tab watches (T-3.2.5) and whether the watch is
+    /// in place yet; `None` while it does not watch.
+    #[cfg(test)]
+    pub(crate) fn watching(&self) -> Option<(&Path, bool)> {
+        self.live
+            .watch
+            .as_ref()
+            .map(|(dir, watch, _)| (dir.as_path(), watch.is_ready()))
+    }
+
+    /// Whether the fingerprint taken when this tab was hidden is in
+    /// (T-3.2.5).
+    #[cfg(test)]
+    pub(crate) fn has_hidden_fingerprint(&self) -> bool {
+        self.live.hidden_fingerprint.is_some()
+    }
+
+    /// Whether this tab has a change waiting for a live reread (T-3.2.5).
+    #[cfg(test)]
+    pub(crate) fn live_refresh_pending(&self) -> bool {
+        self.live.throttle.is_dirty()
+    }
+
+    /// Points the live watch at `current_dir` -- or drops it, when this
+    /// tab is hidden, live refresh is off, or the tab shows a fed listing
+    /// -- and forgets changes reported for whatever it watched before.
+    /// The watch is set up on a thread of its own (`LiveWatch::start`);
+    /// its updates arrive here through [`Self::live_update`].
+    fn restart_live_watch(&mut self, cx: &mut Context<Self>) {
+        self.live.watch = None;
+        self.live.throttle.clear();
+        self.live.changes.clear();
+        if !self.live.enabled || !self.live.visible || self.fed.is_some() {
+            return;
+        }
+        let dir = self.current_dir.clone();
+        let (watch, mut updates) = LiveWatch::start(dir.clone());
+        let task = cx.spawn(async move |this, cx| {
+            while let Some(update) = updates.recv().await {
+                let alive = this.update(cx, |this, cx| this.live_update(&dir, update, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self.live.watch = Some((self.current_dir.clone(), watch, task));
+    }
+
+    /// The watch of `dir` reported a change.
+    fn live_update(&mut self, dir: &Path, update: WatchUpdate, cx: &mut Context<Self>) {
+        if dir != self.current_dir {
+            return;
+        }
+        self.live.changes.add(dir, update);
+        self.live_signal(cx);
+    }
+
+    /// Something changed in `current_dir`: reread now or later, per the
+    /// throttle.
+    fn live_signal(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let blocked = self.live_blocked(cx);
+        let step = self.live.throttle.signal(now, blocked);
+        self.live_step(step, cx);
+    }
+
+    fn live_step(&mut self, step: ThrottleStep, cx: &mut Context<Self>) {
+        match step {
+            ThrottleStep::Idle => {}
+            ThrottleStep::Refresh => self.live_reread(cx),
+            ThrottleStep::WaitUntil(at) => {
+                let delay = at.saturating_duration_since(cx.background_executor().now());
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = this.update(cx, |this, cx| {
+                        let now = cx.background_executor().now();
+                        let blocked = this.live_blocked(cx);
+                        let step = this.live.throttle.fired(now, blocked);
+                        this.live_step(step, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Whether a live reread now would disrupt something: a quick search
+    /// (its match and filter belong to this listing; the reread waits
+    /// until it ends), a listing already loading (navigation, F2 -- it
+    /// shows the change anyway, or the next reread does), or a live
+    /// reread still reading.
+    fn live_blocked(&self, cx: &App) -> bool {
+        let delegate = self.state.read(cx).delegate();
+        delegate.quick_search.is_some()
+            || delegate.loading
+            || self.live.in_flight == Some(delegate.nav_generation())
+    }
+
+    /// T-3.2.5's reread: lists `current_dir` again off the UI thread and
+    /// swaps the fresh listing in without the loading state, keeping the
+    /// selection, the cursor and directory sizes by name
+    /// ([`FileTableDelegate::apply_live_listing`]). Unlike
+    /// [`Self::reread_current_dir`] it ends no quick search (it never runs
+    /// during one), cancels no size walk, and is no `DirectoryChanged`
+    /// (nothing to persist).
+    fn live_reread(&mut self, cx: &mut Context<Self>) {
+        if !self.live.visible || self.fed.is_some() {
+            return;
+        }
+        let changed = self.live.changes.take();
+        let dir = self.current_dir.clone();
+        let generation = self
+            .state
+            .update(cx, |state, _| state.delegate_mut().bump_nav_generation());
+        self.live.in_flight = Some(generation);
+        self.live.rereads += 1;
+        tracing::debug!(
+            target: "duet_ui::file_table",
+            changed = changed.as_ref().map_or(-1, |names| names.len() as i64),
+            "live refresh of {}",
+            dir.display()
+        );
+        spawn_live_load(
+            dir.clone(),
+            self.tokio_handle.clone(),
+            self.state.clone(),
+            changed,
+            generation,
+            cx,
+        );
+        spawn_volume_stats_load(dir, self.tokio_handle.clone(), generation, cx);
+    }
+
+    /// The live reread of `generation` is over; `cost` is what applying it
+    /// took on the UI thread (`None`: it failed or was superseded).
+    fn live_reread_done(&mut self, generation: u64, cost: Option<Duration>) {
+        if self.live.in_flight == Some(generation) {
+            self.live.in_flight = None;
+        }
+        if let Some(cost) = cost {
+            self.live.throttle.record_cost(cost);
+        }
+    }
+
+    /// The tab was just hidden: fingerprints `current_dir` off the UI
+    /// thread, for [`Self::check_changed_while_hidden`].
+    fn remember_hidden_state(&mut self, cx: &mut Context<Self>) {
+        self.live.hidden_fingerprint = None;
+        if self.fed.is_some() {
+            return;
+        }
+        let dir = self.current_dir.clone();
+        let fingerprint = self.fingerprint_off_thread(dir.clone());
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(fingerprint)) = fingerprint.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, _| {
+                if !this.live.visible && this.current_dir == dir {
+                    this.live.hidden_fingerprint = Some((dir, fingerprint));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The tab was just shown again: rereads its directory if it changed
+    /// while hidden (or if that cannot be told).
+    fn check_changed_while_hidden(&mut self, cx: &mut Context<Self>) {
+        let before = self.live.hidden_fingerprint.take();
+        if self.fed.is_some() {
+            return;
+        }
+        let dir = self.current_dir.clone();
+        let fingerprint = self.fingerprint_off_thread(dir.clone());
+        cx.spawn(async move |this, cx| {
+            let now = fingerprint.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                if !this.live.visible || this.current_dir != dir {
+                    return;
+                }
+                let unchanged = matches!(
+                    (&before, now),
+                    (Some((then_dir, then)), Some(now)) if *then_dir == dir && *then == now
+                );
+                if !unchanged {
+                    this.live.changes.add(&dir, WatchUpdate::RescanNeeded);
+                    this.live_signal(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `dir`'s [`DirFingerprint`] (names, sizes, modification times),
+    /// computed on the core runtime; `None` if it cannot be read.
+    fn fingerprint_off_thread(
+        &self,
+        dir: PathBuf,
+    ) -> tokio::sync::oneshot::Receiver<Option<DirFingerprint>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio_handle.spawn_blocking(move || {
+            let _ = tx.send(LocalDirPoller::new(dir, Caps::empty()).snapshot().ok());
+        });
+        rx
+    }
+
     /// T-5.3.7's "feed to panel": shows `entries` -- search hits named by
     /// their path relative to `root` -- as this tab's listing, with `root`
     /// as `current_dir` (see [`FedListing`]). A navigation like any other:
@@ -4919,6 +5316,8 @@ impl FileTable {
         self.history_forward.clear();
         self.current_dir = root.clone();
         self.fed = Some(FedListing { label });
+        // A fed listing is not `root`'s own: nothing to watch.
+        self.restart_live_watch(cx);
         cx.emit(FileTableEvent::DirectoryChanged);
         let generation = self.state.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
@@ -5053,6 +5452,7 @@ impl FileTable {
             self.history_forward.clear();
         }
         self.current_dir = dir.clone();
+        self.restart_live_watch(cx);
         cx.emit(FileTableEvent::DirectoryChanged);
         let (generation, sort_options) = self.state.update(cx, |state, cx| {
             let generation = state.delegate_mut().bump_nav_generation();
@@ -5752,6 +6152,70 @@ fn spawn_directory_load(
                 );
             }
         }
+    })
+    .detach();
+}
+
+/// T-3.2.5: [`spawn_directory_load`] for a live refresh -- lists `dir` on
+/// the core runtime and swaps the result in with
+/// [`FileTableDelegate::apply_live_listing`] (no loading state; selection,
+/// cursor and directory sizes kept by name), unless a newer listing
+/// generation started meanwhile. Reports back to the table how long the
+/// swap took on the UI thread, which paces the next live reread.
+fn spawn_live_load(
+    dir: PathBuf,
+    tokio_handle: tokio::runtime::Handle,
+    state: Entity<TableState<FileTableDelegate>>,
+    changed: Option<HashSet<String>>,
+    generation: u64,
+    cx: &mut Context<FileTable>,
+) {
+    let has_parent = dir.parent().is_some();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio_handle.spawn(async move {
+        let _ = tx.send(list_directory(dir).await);
+    });
+    cx.spawn(async move |this, cx| {
+        let entries = match rx.await {
+            Ok(Ok(entries)) => Some(entries),
+            Ok(Err(err)) => {
+                // Typically the directory itself went away; the watch
+                // reports that once, so this does not repeat.
+                tracing::debug!(
+                    target: "duet_ui::file_table",
+                    "live refresh: directory listing failed: {err}"
+                );
+                None
+            }
+            Err(_) => None,
+        };
+        let started = Instant::now();
+        let applied = entries.and_then(|entries| {
+            state
+                .update(cx, |state, cx| {
+                    let delegate = state.delegate_mut();
+                    if delegate.nav_generation() != generation {
+                        return false;
+                    }
+                    let sort = delegate.model().sort_options();
+                    let row_before = delegate.display_row();
+                    delegate.apply_live_listing(entries, changed.as_ref(), sort, has_parent);
+                    // Follow the cursor only if the change moved it, so a
+                    // refresh does not pull back a view the user scrolled.
+                    let row = delegate.display_row();
+                    if row != row_before
+                        && let Some(row) = row
+                    {
+                        state.scroll_to_row(row, cx);
+                    }
+                    state.refresh(cx);
+                    cx.notify();
+                    true
+                })
+                .ok()
+        });
+        let cost = (applied == Some(true)).then(|| started.elapsed());
+        let _ = this.update(cx, |this, _| this.live_reread_done(generation, cost));
     })
     .detach();
 }
@@ -6865,7 +7329,7 @@ mod tests {
             Some(DIR_SIZE_COMPUTING)
         );
 
-        assert!(delegate.finish_dir_size(req.id, req.request, done(2048, 0)));
+        assert!(delegate.finish_dir_size(req.request, done(2048, 0)));
         assert_eq!(delegate.size_cell("dir").as_deref(), Some("2.0 KB"));
         assert_eq!(delegate.total_bytes_in_view(), 2148);
         assert_eq!(delegate.model().selection_stats().total_bytes, 2048);
@@ -6878,7 +7342,7 @@ mod tests {
         // Selecting it again walks afresh; the new size replaces the old
         // one in the total, and a partial result reads "≥".
         let req = space(&mut delegate).expect("selected again");
-        assert!(delegate.finish_dir_size(req.id, req.request, done(1024, 2)));
+        assert!(delegate.finish_dir_size(req.request, done(1024, 2)));
         assert_eq!(
             delegate.size_cell("dir").as_deref(),
             Some("\u{2265} 1.0 KB")
@@ -6892,7 +7356,7 @@ mod tests {
         let cancel = duet_index::DirSizeQueue::new()
             .unwrap()
             .submit(PathBuf::from("/nonexistent-duet-test"), |_| {});
-        delegate.attach_dir_size_cancel(req.id, req.request, cancel.clone());
+        delegate.attach_dir_size_cancel(req.request, cancel.clone());
         assert!(delegate.cancel_dir_sizes());
         assert!(cancel.is_cancelled());
         assert_eq!(
@@ -6900,7 +7364,7 @@ mod tests {
             Some("\u{2265} 1.0 KB")
         );
         // Its result, arriving late, is dropped.
-        assert!(!delegate.finish_dir_size(req.id, req.request, done(9999, 0)));
+        assert!(!delegate.finish_dir_size(req.request, done(9999, 0)));
         assert_eq!(delegate.total_bytes_in_view(), 1124);
 
         // Space on a file computes nothing.
@@ -6922,22 +7386,30 @@ mod tests {
         delegate.set_model(size_test_model());
         delegate.set_loading(true);
         assert_eq!(delegate.dir_sizes_in_flight(), 0);
-        assert!(!delegate.finish_dir_size(req.id, req.request, done(5000, 0)));
-        assert_eq!(delegate.model().dir_size(req.id), None);
+        assert!(!delegate.finish_dir_size(req.request, done(5000, 0)));
+        let dir_id = |delegate: &FileTableDelegate| {
+            delegate
+                .model()
+                .ordered_names()
+                .find(|(_, name)| *name == "dir")
+                .map(|(id, _)| id)
+                .expect("the listing has dir")
+        };
+        assert_eq!(delegate.model().dir_size(dir_id(&delegate)), None);
 
         // While loading, Space still toggles but asks for no size.
         assert!(delegate.select_row_by_name("dir"));
         assert!(space(&mut delegate).is_none());
-        assert!(delegate.model().is_selected(req.id));
+        assert!(delegate.model().is_selected(dir_id(&delegate)));
 
         // Loaded: a new request, and the old one still does not match it.
         delegate.set_loading(false);
         delegate.toggle_cursor_selection();
         let fresh = space(&mut delegate).expect("a directory");
         assert_ne!(fresh.request, req.request);
-        assert!(!delegate.finish_dir_size(req.id, req.request, done(5000, 0)));
-        assert!(delegate.finish_dir_size(fresh.id, fresh.request, done(7, 0)));
-        assert_eq!(delegate.model().dir_size(fresh.id), Some(7));
+        assert!(!delegate.finish_dir_size(req.request, done(5000, 0)));
+        assert!(delegate.finish_dir_size(fresh.request, done(7, 0)));
+        assert_eq!(delegate.model().dir_size(dir_id(&delegate)), Some(7));
     }
 
     /// Sorted by Size, a landing size moves its directory into place and
@@ -6950,7 +7422,7 @@ mod tests {
         delegate.sync_cursor_row_from_model();
         assert!(delegate.select_row_by_name("other"));
         let req = space(&mut delegate).expect("a directory");
-        assert!(delegate.finish_dir_size(req.id, req.request, done(1_000_000, 0)));
+        assert!(delegate.finish_dir_size(req.request, done(1_000_000, 0)));
         let order: Vec<&str> = delegate.model().ordered_names().map(|(_, n)| n).collect();
         assert_eq!(order[0], "other");
         assert_eq!(delegate.cursor_entry_name().as_deref(), Some("other"));
