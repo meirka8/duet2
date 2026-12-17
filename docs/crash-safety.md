@@ -385,7 +385,8 @@ there:
   are shared: copy tasks park in a per-job window (`crates/duet-ops/src/durability.rs`)
   that is flushed with one `syncfs(2)` per filesystem when it reaches
   256 files or 64 MiB, 100 ms after its first file, or as soon as every
-  copy still running is waiting in it. A failed flush (`EIO`, `ENOSPC`
+  copy still running is waiting in it; whatever queued up while a flush
+  ran joins the next one whole (group commit). A failed flush (`EIO`, `ENOSPC`
   from writeback) fails every file in its window: each removes its
   staged file and goes through the ordinary error handling -- `ENOSPC`
   pauses the job and the copies are redone on resume -- and none of them
@@ -406,10 +407,10 @@ there:
   take the error first. `fsync` has the same property for a file, so
   this is no weaker than the per-file path.
 
-  What batched durability does not cover: symlinks and directories a
-  plain copy creates, and the metadata it applies afterwards (`SetMeta`),
-  are not flushed on their own. A `syncfs` flushes them along with the
+  What batched durability does not cover: symlinks, hard links and
+  directories a plain copy creates, and the metadata it applies
+  afterwards (`SetMeta`), are not flushed on their own. A `syncfs` flushes them along with the
   copies when they precede a later window (the directories always do);
-  after a power cut a symlink or a timestamp applied after the last
-  window may be missing while the journal says it was done. No content
+  after a power cut a symlink, a hard link or a timestamp applied after
+  the last window may be missing while the journal says it was done. No content
   is lost that way and the source is intact (`documentation/known_issues.md`).

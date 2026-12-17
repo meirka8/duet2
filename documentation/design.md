@@ -479,6 +479,7 @@ The most safety-critical component. Structure: **plan → execute → journal**.
 **Journal (FR-OPS-07).** Each job appends to `~/.local/state/duet/jobs/<id>.journal`, an fsync'd append-only record of intended and completed steps. Guarantees:
 
 - Destination files are written to `.duet-partial-<rand>` and renamed into place only when complete and (optionally) verified. A SIGKILL therefore leaves the old destination intact and a visible partial file.
+- *(Added 2026-12-17, G3 audit item 7.)* Against power loss as well: a copied file is renamed into place only once its content is durable, and its step is reported done only once the rename is. By default this is batched -- staged copies wait in a per-job window (256 files, 64 MiB or 100 ms) that is made durable with one `syncfs` per filesystem -- so the guarantee costs about one flush per window rather than an `fsync` per file (`PlanOptions::durability`, `operations.copy_durability`; `docs/crash-safety.md`, "Power loss").
 - On next launch, incomplete journals surface as "3 interrupted operations — review". The user can resume (re-plan the remainder, using `APPEND_RESUME` where the backend allows), discard partials, or inspect.
 - Deletes are journaled before execution so the undo stack (FR-OPS-14) has something to work from for trash operations.
 

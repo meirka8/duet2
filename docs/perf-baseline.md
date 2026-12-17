@@ -103,3 +103,32 @@ That is a 100–200× improvement where it mattered, and it puts the whole per-f
 ### T-5.2.2 — progress redraw ≤ 0.5 ms/frame: **not measured**
 
 No harness exists for it; it needs the same visible-window setup as the row benchmark. Left open.
+
+## Measured 2026-12-17: batched durability (G3 audit item 7)
+
+A plain copy is now made durable before it is reported done (`PlanOptions::durability`, default `Batched`; `docs/crash-safety.md`, "Power loss"). Harness: `copy_bench copy <src> <dest> --durability none|batched|per_file [--no-syncfs] [--concurrency N]`, release build, journal under `$HOME` as in production (`COPY_BENCH_STATE_DIR`), source on tmpfs. `--no-syncfs` takes `LocalFs`'s whole-filesystem flush away, so a batched window falls back to one `fsync` per file and per directory entry, 16 at a time: the two ways of making the *same* window durable. "+ one `syncfs`" is a `sync -f` on the destination right after the unsynced copy. Same machine as above. **The machine was shared with several concurrent build-and-test jobs** (load average 15–35 during the runs below, 70–140 at other times), so the spread is wide; modes were interleaved run by run so that each sees the same conditions.
+
+**10 000 files of 4 KiB, btrfs on NVMe (LUKS), concurrency 4, four runs each (seconds):**
+
+| `none` (+ one `syncfs`) | `batched` (`syncfs`) | `batched`, `--no-syncfs` (parallel `fsync`) |
+|---|---|---|
+| 5.07 median [4.77–5.99] (+0.04–0.19) | **5.29 median [4.97–8.10]** | 12.9 median [12.2–14.3] |
+
+- **Target met on NVMe**: unsynced + one `syncfs` + 20% is 6.2 s; batched's median is 5.3 s, three of four runs under 5.7 s, and its one outlier (8.1 s) is the kind of spread the unsynced mode also showed under this load (up to 9.0 s in an earlier set).
+- **`syncfs` wins** over parallel per-file `fsync` in the same window by about 2.4×, so `LocalFs` keeps it.
+- What got it there: the first version cut windows at 256 *requests* (content and directory entries alike), 80 flushes for the job, 2.8 s inside `syncfs` (`strace -T`), 8.4–10.7 s in all. Counting only staged files halved that (42 flushes); letting everything that queued during one flush join the next (group commit, `durability.rs`) brought it to about 20 flushes. btrfs blocks new file creation while it commits, so on btrfs the cost is per flush, not per byte.
+
+**Rotating disk (ext4, `storage_2`): not measured, and why.** The disk was shared with other jobs' build directories and held 5–7.5 GB of *other programs'* dirty pages throughout (`/proc/meminfo` `Dirty`), continuously re-dirtied. On it, every durable mode stalled for minutes: a 100-file `batched` copy sat in its first `syncfs` (`wb_wait_for_completion`) for 43 minutes, and a 100-file `per_file` copy (one `fsync` per file, what cross-device moves have always done) was still running when it was stopped at 170 s; the same copy unsynced took 2.3 s. Neither number says anything about Duet: `syncfs` writes back everything dirty on the filesystem, and on `ext4` (`data=ordered`) so, in effect, does the journal commit behind every `fsync`. The comparison the owner asked for -- 10 000 × 4 KiB, unsynced + one `syncfs` vs `batched` vs `--no-syncfs`, concurrency 1 as `suggested_concurrency` picks for a rotating disk -- needs an otherwise idle rotating disk:
+
+```text
+cargo build -p duet-ops --release --example copy_bench
+COPY_BENCH_STATE_DIR=$HOME/.cache/duet-bench target/release/examples/copy_bench copy <corpus> <hdd>/a --durability none --concurrency 1 && time sync -f <hdd>
+COPY_BENCH_STATE_DIR=$HOME/.cache/duet-bench target/release/examples/copy_bench copy <corpus> <hdd>/b --durability batched --concurrency 1
+COPY_BENCH_STATE_DIR=$HOME/.cache/duet-bench target/release/examples/copy_bench copy <corpus> <hdd>/c --durability batched --no-syncfs --concurrency 1
+```
+
+For reference, the G3 report measured the same corpus on the same disk when it was idle: unsynced 1.6 s, one `syncfs` afterwards +1.1 s, and one `fsync` per file 1164 s. Batched durability on that disk is expected to land near the first two together, since it flushes the same data in a few dozen commits instead of 10 000; that expectation is not a measurement.
+
+**Minimum kernel.** `LocalFs` uses `syncfs` only on Linux 5.8 or newer, where `syncfs` reports a writeback error (`errseq` on the superblock); on older kernels, and on filesystems other than ext2/3/4, btrfs, XFS, F2FS and tmpfs, it answers "unsupported" and the window falls back to per-file `fsync`.
+
+**A busy disk.** What the stalled runs above do show is the cost model's weak spot: a flush waits for every other program's dirty data on the same filesystem. Batched durability pays it once per flush (group commit keeps that to as few flushes as the copy's own pace allows); per-file `fsync` on `ext4` pays it too, through the journal; `none` does not pay it at all. A cancel never waits for a flush (`executor::copy_file_step`).

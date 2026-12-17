@@ -149,6 +149,8 @@ The row was "partial" for three reasons. Reason (1), that the root-only tier had
 
 ## The open decision: should a plain copy be `fsync`'d?
 
+**Decided 2026-12-17: option (c), batched durability**, built on `feature/G3-batched-durability` (`PlanOptions::durability`, default `Batched`; `docs/crash-safety.md` "Power loss"; measurements in `docs/perf-baseline.md`). The analysis below is kept as it was written.
+
 Today a plain copy is published by rename without an `fsync`. After a power cut a few seconds after a copy "completed", the destination can exist under its final name with less than its full content while the journal says the step succeeded. The source is untouched, so nothing is lost; it is what `cp` does. A cross-device move is different and already safe: every copy in a plan that removes sources is `fsync`'d before it is published.
 
 The three options from `known_issues.md`: **(a)** accept `cp` semantics and reword FR-OPS-07 and `crash-safety.md` row 4 to say so; **(b)** `fsync` every copy; **(c)** batch: copy a window of files, sync once, then publish and journal the window.
