@@ -70,7 +70,12 @@ jobs:
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: cargo build --workspace --all-targets
+      # FR-OPS-05: the POSIX ACL and user-xattr tests skip on a machine
+      # whose tmpfs cannot store them; here they must run (GitHub's
+      # kernels can).
       - run: cargo nextest run --workspace
+        env:
+          DUET_REQUIRE_XATTRS: "1"
       - run: cargo test --workspace --doc
 
   data-safety-privileged:
