@@ -7,7 +7,9 @@ use duet_types::{Caps, MetaPatch, Metadata, Result, VPath};
 use futures_core::stream::BoxStream;
 
 use crate::{AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry};
-use crate::{ListOpts, Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts};
+use crate::{
+    ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
+};
 
 /// A mounted filesystem backend: local disk, an archive opened as a
 /// directory, or a remote protocol (SFTP/FTP/WebDAV/S3/SMB).
@@ -353,7 +355,9 @@ pub trait FileSystem: Send + Sync {
     /// Makes `p` durable: for a file, its content and metadata; for a
     /// directory, its entries (which is what makes a `rename`/`create`
     /// *inside* it survive power loss, as opposed to merely being visible).
-    /// Does not follow a symlink in the last component.
+    /// Does not follow a symlink in the last component, except one to a
+    /// directory: a destination folder that is a link is flushed where its
+    /// entries really are.
     ///
     /// This is the primitive behind design.md §9.3's "copy, verify,
     /// `fsync`, then unlink source. Never unlink before the destination is
@@ -376,5 +380,70 @@ pub trait FileSystem: Send + Sync {
     async fn sync(&self, p: &VPath) -> Result<()> {
         let _ = p;
         Ok(())
+    }
+
+    /// Makes everything written so far to the filesystem containing `p`
+    /// durable at once -- every file's content and every directory entry --
+    /// the way `syncfs(2)` does. One call stands in for a `sync` per file
+    /// and per directory, which is what lets the ops engine make a window
+    /// of a few hundred small copies durable for roughly the price of one
+    /// flush (`duet_ops`'s batched durability; `docs/crash-safety.md`).
+    ///
+    /// Only the filesystem that contains `p` is flushed: a caller whose
+    /// paths may span several filesystems (a mount point inside the
+    /// destination tree) calls this once per filesystem.
+    ///
+    /// The provided implementation returns
+    /// [`SyncFsOutcome::Unsupported`], and the caller falls back to
+    /// [`Self::sync`] per path. A backend overrides it only if a
+    /// successful return really means durable *and* a failed writeback
+    /// since the data was written is reported -- a flush that can lose an
+    /// error is worse than none, because the caller then publishes a file
+    /// it believes is safe.
+    ///
+    /// # Errors
+    /// - `NotFound` / `Permission` — `p` cannot be opened.
+    /// - `Space` / `Fatal` — the flush, or an earlier writeback on that
+    ///   filesystem, failed (`ENOSPC`, `EIO`). Nothing written since the
+    ///   last successful flush is known to be durable, and the error cannot
+    ///   be attributed to a file: the caller treats every path it was
+    ///   about to vouch for as not durable.
+    async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
+        let _ = p;
+        Ok(SyncFsOutcome::Unsupported)
+    }
+
+    /// Opens `p` (a regular file just written) for a later, authoritative
+    /// check of its content's durability -- see [`SyncHandle`]. `Ok(None)`
+    /// when the backend has no such handle (the provided implementation),
+    /// or cannot spare one right now (`LocalFs` caps how many it keeps
+    /// open): the caller then uses [`Self::sync`] on the path, which is
+    /// right unless the file's in-memory state was evicted or its error
+    /// already reported to someone else in between.
+    ///
+    /// # Errors
+    /// As for opening `p` for reading.
+    async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
+        let _ = p;
+        Ok(None)
+    }
+
+    /// Whether [`Self::sync_handle`] hands out handles at all. When it
+    /// does, an `Ok(None)` from it means "not now" (the backend's cap on
+    /// open handles is reached), which a caller batching files uses to
+    /// cut its batch rather than check many files by path. The provided
+    /// implementation: `false`.
+    fn sync_handles_supported(&self) -> bool {
+        false
+    }
+
+    /// How much written data the backend still holds unflushed, all
+    /// filesystems together, if it can tell (`LocalFs`: the kernel's
+    /// `Dirty` + `Writeback`). A whole-filesystem flush has to write all of
+    /// it that is on the flushed filesystem, so a caller with little data
+    /// of its own skips [`Self::sync_fs`] when this is large. `None` (the
+    /// provided implementation): unknown.
+    fn pending_writeback_bytes(&self) -> Option<u64> {
+        None
     }
 }

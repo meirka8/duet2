@@ -385,6 +385,40 @@ take symlink targets as bytes end to end; for special files, decide
 whether recreating fifos (`mkfifo`, no content involved) is wanted --
 sockets and device nodes should stay reported.
 
+## T-5.1.8: what the write-protected prompt does not ask about
+
+**Found during:** closing the G3 audit's T-5.1.8 deviation (2026-12-17).
+A permanent delete now asks, as `rm` does, before it removes a selected
+file the user cannot write ("Delete them too / Skip them / Cancel", Skip
+focused). What it still does not ask about:
+
+- **Files inside a selected directory.** Only the selected items are
+  checked. A selected directory is removed whole, write-protected files
+  inside it included, after the usual non-empty warning; `rm -r` would
+  ask about each one.
+- **A file whose directory is write-protected.** Removing it fails with
+  `EACCES` whatever its own mode, and that goes to the job's report, not
+  to a prompt; deleting it needs elevation (FR-OPS-13, T-9.1.13).
+- **Files in an archive or on a remote host.** The check is the local
+  process's `faccessat`, which says nothing about who may write there.
+- **Trash.** Trashing is a rename and never asks.
+- **One answer for all of them.** TC asks per file (Delete / All / Skip /
+  Skip all); Duet asks once about all selected write-protected files
+  (design.md Appendix A). To treat one differently, deselect it.
+- **"Re-run failed and skipped" leaves a skipped write-protected file
+  out** on purpose: skipping it was the user's answer. Its report line
+  says to delete it again, which asks again.
+
+**Why deferred:** a directory is one recursive removal, through
+`duet_vfs`'s fd-relative walk, which is what guarantees a delete never
+follows a symlink out of the tree. Leaving one file behind inside it
+would mean planning one path-based removal per entry instead, which
+gives up that guarantee against a symlink swapped in during the delete.
+
+**To close this out:** give `RemoveKind::Recursive` a set of entries to
+leave in place (and their parent directories), enforced inside the
+fd-relative walk; then have the planner walk selected directories with
+`faccessat` relative to the same fds and report what it finds.
 ## FR-OPS-04: the default conflict policy applies to F5/F6 only
 
 **Found during:** the G3 fold-in (2026-12-17) that made the F5/F6
@@ -455,47 +489,75 @@ Total Commander does. What this changes and what is left:
 **To close this out:** accept a file name in the F5/F6 destination for an
 in-place duplicate; add the into-its-own-subtree guard.
 
-## FR-OPS-07 / T-10.2.1: a plain copy is not durable against power loss (open decision)
+## FR-OPS-07 / T-10.2.1: a plain copy's durability against power loss -- what remains
 
-**Found during:** T-10.2.1 (data-safety suite), reading the copy path to
-place crash points.
+**Closed 2026-12-17** (G3 audit item 7, the owner's option (c), branch
+`feature/G3-batched-durability`): a plain copy is no longer published
+from the page cache. Under the default `PlanOptions::durability =
+Batched`, staged copies are collected into a window, made durable with
+one `syncfs` per filesystem, then renamed into place, and the renames
+are made durable by a later flush before any step reports success, so
+neither a short file under its final name nor a `Completion` ahead of a
+durable rename can survive a power cut (`docs/crash-safety.md`, `CopyFile`
+rows 4a/4b/6a and "Power loss"; cost in `docs/perf-baseline.md`). What
+the entry used to describe is now only `operations.copy_durability =
+"none"`, chosen explicitly. Left over, none of it losing data:
 
-**Behavior:** `LocalFs::server_side_copy` (reflink / `copy_file_range` /
-sparse buffered -- the path every local copy takes) never `fsync`s what
-it wrote, and the executor publishes the staged file by rename without
-doing so either. A `SIGKILL` cannot observe this (the page cache
-outlives the process, and the whole SIGKILL matrix passes), but a power
-cut a few seconds after a copy "completed" can leave the destination
-under its final name with less than its full content while the job's
-journal records the step as succeeded. The source is untouched, so no
-data is lost; it is the same exposure as `cp`. It does contradict
-FR-OPS-07's "never a silently truncated destination" and
-`docs/crash-safety.md`'s `CopyFile` row 4 ("after the write completes
-and is `fsync`'d") for the power-loss half of their threat model.
-
-**What was fixed instead:** the case where it *is* data loss. A
-cross-device move removed each source on the strength of a copy that
-might exist only in the page cache -- design.md §9.3 says "copy,
-verify, `fsync`, then unlink source". Plans that remove sources gated on
-copies now `fsync` every copy before publishing it and its directory
-after (`FileSystem::sync`); `privileged::dm_flakey_power_loss_mid_move_...`
-checks it under `dm-flakey`.
-
-**Why deferred:** it is a product trade-off, not a bug with one right
-answer. Closing it costs one `fsync` per copied file. On an SSD that is
-a few milliseconds each; on a rotating disk tens of milliseconds, which
-turns a 10 000-small-file copy from seconds into minutes (NFR-07 asks
-for >= 80% of `cp -a` on that corpus, and `cp` does not sync). The
-September journal work (`docs/perf-baseline.md`) removed exactly this
-kind of per-file `fsync` cost from the journal.
-
-**To close this out (owner's call):** either (a) accept `cp` semantics
-for copies and reword FR-OPS-07 / row 4 to say so, (b) `fsync` every
-copy (set `durable_publish` unconditionally in `executor.rs` -- a
-one-line change; measure with `examples/copy_bench.rs` first), or (c)
-batch: copy a window of files, one `syncfs` on the destination, then
-publish and journal the window -- the invariant at near-`cp` speed, at
-the price of restructuring the copy batch loop.
+- **The setting is not read by the copy/move dialog yet.** It exists in
+  `settings.toml` and is documented, but the dialog builds its
+  `PlanOptions` from `PlanOptions::default()` (`batched`), as it already
+  does for `verify_after_copy`. Wiring both needs the dialog to receive
+  the loaded settings from the workspace (owner of `copy_move_dialog.rs`'s
+  other branch).
+- **Symlinks, hard links, and the metadata a copy applies afterwards,
+  are not flushed on their own.** A `syncfs` flushes them with the next
+  window, and directories created before the copies are always flushed
+  that way, but after the job's last window nothing is: after a power cut
+  a symlink, a preserved hard link or a timestamp applied in the job's
+  last moments can be missing while the journal says it was done. The
+  content of every file is not affected (a hard link's content is its
+  copied first name's). Closing it: park `Symlink`, `Link` and the final
+  `SetMeta`s in the window too, or one closing flush before
+  `JobFinished`.
+- **Without `syncfs`** (a kernel older than 5.8; NFS, FUSE, FAT, NTFS; a
+  remote backend) the window falls back to one `fsync` per file and per
+  directory entry. The directories a copy creates are then not `fsync`'d
+  into their parents -- the same gap the per-file path of a cross-device
+  move has had since T-5.1.5.
+- **Whose writeback error it is.** `syncfs` reports a writeback error
+  once, to whoever asks first, so it is not what decides a file's fate:
+  after it, each file is `fdatasync`'d through a descriptor held since it
+  was written, which reports that file's own error whatever else has been
+  told (fixed in review, finding F1; the first version trusted `syncfs`
+  and could publish a file whose bytes never reached the disk). What is
+  left: a writeback error of an *unrelated* program on the same
+  filesystem that nobody has reported yet fails the `syncfs`, and with
+  it every file of Duet's window -- safe, but the report blames Duet's
+  files. And when `LocalFs` cannot spare a descriptor (it keeps at most a
+  quarter of `RLIMIT_NOFILE`, 4096 at most; Duet raises its soft limit
+  to the hard one at start, since the usual soft 1024 would cap it at
+  256), that file is checked by path and cuts its window, so the rest's
+  descriptors come free; checked by path, a file's error is missed only
+  if the kernel evicted its in-memory state, or another program
+  `fsync`'d it, in between -- a window that waits at most 400 ms plus a
+  flush. Where the hard limit itself is low (a container, a restrictive
+  `ulimit -Hn`), windows are cut at a quarter of it.
+- **A busy disk makes every durable mode slow.** On a filesystem holding
+  gigabytes of other programs' unflushed data, `syncfs` waits for all of
+  it, and on `ext4` (`data=ordered`) so does the journal commit behind
+  every `fsync`. Batched durability skips `syncfs` while more than
+  max(8 x its window, 256 MiB) is unflushed, and gives up waiting for one
+  after its budget, falling back to flushing just the window's files.
+  That mitigates a busy disk, it does not bound the wait: the copy is as
+  slow as that disk is busy (`docs/perf-baseline.md`). A `syncfs` left
+  running past its budget also delays the process's exit until it
+  returns.
+- **A cancel leaves the files already renamed into place.** Cancelling
+  while copies wait for their content to be flushed removes them; a copy
+  already renamed into place stays, complete but with no `Completion` in
+  the journal, so the cancelled job is offered for recovery and a resume
+  recognises those files as done (`CopyFile` row 6a). The flush itself
+  cannot be interrupted and finishes in the background.
 
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 
@@ -632,8 +694,7 @@ come first for that reason; the first of them is closed.
   "m files" and added a selected directory's inode size to x so x could
   exceed y (FR-SEL-05; *closed 2026-12-17*, branch
   `feature/G3-selection-masks`: files and folders are counted apart and
-  no byte figure includes a directory); a removal denied by permissions goes to the
-  error report without the prompt T-5.1.8's AC describes; metadata that
+  no byte figure includes a directory); metadata that
   could not be applied to a copy (xattrs, ACL, ownership) is written to
   stderr, not to the job report (FR-OPS-05).
 - **A job killed just after it finished does not show its report

@@ -34,6 +34,14 @@
 //! - `nth` (1-based, default 1) is which matching hit kills; earlier ones
 //!   pass through. This is what lands a kill after the *n*-th unlink of a
 //!   recursive delete.
+//!
+//! # Holding instead of killing
+//!
+//! With `DUET_FAILPOINT_HOLD=<dir>` also set, the selected point does not
+//! kill: it creates `<dir>/reached` and blocks that thread until
+//! `<dir>/release` exists (at most five minutes), then carries on. That is
+//! how a root-only test freezes the process at a point while it does
+//! something to the device underneath it.
 
 /// Marks a crash point. A no-op unless the crate was built with the
 /// `failpoints` feature *and* `DUET_FAILPOINT` selects this `name`/`key`;
@@ -113,6 +121,15 @@ mod imp {
             return;
         }
         if spec.seen.fetch_add(1, Ordering::SeqCst) + 1 != spec.nth {
+            return;
+        }
+        if let Some(dir) = std::env::var_os("DUET_FAILPOINT_HOLD") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(dir.join("reached"), b"").expect("DUET_FAILPOINT_HOLD: write marker");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            while !dir.join("release").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             return;
         }
         // A real SIGKILL to ourselves: the kernel tears the process down

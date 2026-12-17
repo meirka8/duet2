@@ -63,6 +63,9 @@ failpoints = ["duet-vfs/failpoints"]
 # how a feature is switched on for test builds and nothing else.
 duet-ops = { path = ".", features = ["failpoints"] }
 tempfile = "3.12"
+# `privileged::`'s writeback-ENOSPC case reads files back past the page
+# cache (`posix_fadvise(DONTNEED)`) to see what the device really kept.
+rustix.workspace = true
 # T-5.1.3's executor tests need a `FileSystem` test double (wrapping
 # `LocalFs`, overriding `server_side_copy` to force the naive fallback
 # path or add an artificial delay) to deterministically exercise the

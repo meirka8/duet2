@@ -24,6 +24,28 @@
 //! "already gone" is success, not failure, matching `remove_recursive`'s
 //! own `NOENT`-is-not-an-error convention one layer down.
 //!
+//! # Write-protected files ask first (T-5.1.8)
+//!
+//! A file the user cannot write is removed like any other (deleting needs
+//! write permission on the containing directory, not on the file), so
+//! `rm` asks before it removes one, and so does Duet. After planning a
+//! permanent delete, the caller passes the plan to
+//! [`write_protected_targets`], on the core runtime: it asks
+//! `duet_platform::access::is_write_protected` about every file the plan
+//! removes. When it finds any, the delete dialog asks the user, and either
+//! enqueues the plan unchanged ("delete them too"), or passes it through
+//! [`skip_write_protected`] first, which turns each of those removals into
+//! a [`Step::Skip`] -- the file stays, and the job's report lists it.
+//!
+//! Only the selected items are checked, not the files inside a selected
+//! directory: a directory is one [`RemoveMode::Recursive`] step, removed
+//! through `duet_vfs`'s fd-relative walk, and leaving one file behind in it
+//! would mean replacing that walk with one path-based removal per entry,
+//! which gives up its guarantee against a symlink swapped in mid-walk.
+//! Trash mode is a rename and asks nothing. A removal that fails because
+//! the *directory* is write-protected (`EACCES` from `unlinkat`) still goes
+//! to the job's report; elevating it is FR-OPS-13 (T-9.1.13).
+//!
 //! # Trash (T-5.3.1): the full freedesktop spec, not `plan_move` in disguise
 //!
 //! Earlier (T-5.1.8/T-5.2.6), "trash" here meant nothing more than
@@ -61,9 +83,10 @@
 //! existing "backend-agnostic, environment-agnostic" boundary with
 //! `duet-config` everywhere else.
 
+use std::collections::HashSet;
 use std::path::Path;
 
-use duet_types::{ErrorKind, UnixPathBuf, VPath};
+use duet_types::{ErrorKind, MountId, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
 
 use crate::conflict::ConflictPolicy;
@@ -244,6 +267,92 @@ async fn plan_permanent_delete(
     Ok(Plan::new(steps, options))
 }
 
+/// Why a write-protected file the user chose to keep is not deleted: the
+/// reason [`skip_write_protected`]'s [`Step::Skip`] carries into the job's
+/// report. It also says how to delete the file after all, because "re-run
+/// the skipped items" deliberately leaves these steps out
+/// ([`crate::plan_from_report`]): the answer was the user's, and only a
+/// new delete, which asks again, may overturn it.
+pub const WRITE_PROTECTED_SKIP_REASON: &str =
+    "write-protected: skipped, as chosen; not deleted (delete it again to be asked once more)";
+
+/// How many files [`write_protected_targets`] checks between two looks at
+/// its [`CancelToken`].
+const CANCEL_CHECK_EVERY: usize = 256;
+
+/// The files a permanent-delete `plan` would remove that this process may
+/// not write -- the ones `rm` would ask about. See the module doc comment.
+///
+/// Looks at each [`Step::Remove`] with [`RemoveMode::File`] on the local
+/// filesystem only: for a path inside an archive or on a remote host, the
+/// local process's identity says nothing about who may write it. A check
+/// that fails for any other reason counts as "not write-protected"; the
+/// removal itself then reports what is wrong.
+///
+/// Blocking (one `lstat` and one `faccessat` per file): call it from
+/// `spawn_blocking` on the core runtime, never on the UI thread. Looks at
+/// `cancel` every [`CANCEL_CHECK_EVERY`] files and returns
+/// [`PlannerError::Cancelled`] once it is set.
+pub fn write_protected_targets(
+    plan: &Plan,
+    cancel: &CancelToken,
+) -> Result<Vec<VPath>, PlannerError> {
+    let mut found = Vec::new();
+    let files = plan.steps.iter().filter_map(|step| match step {
+        Step::Remove {
+            target,
+            mode: RemoveMode::File,
+            ..
+        } if *target.mount() == MountId::local() => Some(target),
+        _ => None,
+    });
+    for (i, target) in files.enumerate() {
+        if i % CANCEL_CHECK_EVERY == 0 && cancel.is_cancelled() {
+            return Err(PlannerError::Cancelled);
+        }
+        if duet_platform::access::is_write_protected(Path::new(target.inner().as_str()))
+            .unwrap_or(false)
+        {
+            found.push(target.clone());
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(PlannerError::Cancelled);
+    }
+    Ok(found)
+}
+
+/// `plan` with each file removal whose target is in `keep` replaced by a
+/// [`Step::Skip`] carrying [`WRITE_PROTECTED_SKIP_REASON`]: the "skip them"
+/// answer to the write-protected prompt. Every other step, and every
+/// step's position, is unchanged, so nothing that refers to a step by its
+/// index moves. Linear in the plan's length (a hash set over `keep`).
+pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
+    let keep: HashSet<&VPath> = keep.iter().collect();
+    let Plan { steps, options, .. } = plan;
+    let steps = steps
+        .into_iter()
+        .map(|step| match step {
+            Step::Remove {
+                target,
+                mode: RemoveMode::File,
+                ..
+            } if keep.contains(&target) => Step::Skip {
+                path: target,
+                reason: WRITE_PROTECTED_SKIP_REASON.to_string(),
+            },
+            other => other,
+        })
+        .collect();
+    Plan::new(steps, options)
+}
+
+/// `true` for a step [`skip_write_protected`] made: a user's "skip it",
+/// which [`crate::plan_from_report`] does not re-run.
+pub(crate) fn is_write_protected_skip(step: &Step) -> bool {
+    matches!(step, Step::Skip { reason, .. } if reason == WRITE_PROTECTED_SKIP_REASON)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -357,12 +466,12 @@ mod tests {
         );
     }
 
-    /// T-5.1.8's other AC clause: "read-only files prompt rather than
-    /// silently failing." A parent directory without write permission
-    /// makes `unlinkat` fail with `EACCES` regardless of the target file's
-    /// own mode -- this must surface as a genuine, correctly-classified
-    /// `StepFailure` (so the UI *can* prompt/offer elevation, T-5.1.10's
-    /// own already-shipped machinery), never a silently-dropped success.
+    /// A parent directory without write permission makes `unlinkat` fail
+    /// with `EACCES` regardless of the target file's own mode -- this must
+    /// surface as a genuine, correctly-classified `StepFailure` (elevation
+    /// is T-9.1.13's), never a silently-dropped success. A write-protected
+    /// *file* is the other case, asked about before the job runs: see the
+    /// `write_protected_*` tests below.
     #[tokio::test]
     async fn a_permission_denied_removal_surfaces_as_a_real_failure() {
         let dir = TempDir::new().unwrap();
@@ -395,6 +504,206 @@ mod tests {
             locked.join("a.txt").exists(),
             "the file must survive a denied removal"
         );
+    }
+
+    /// Root may write anything, so nothing is write-protected for it and
+    /// the cases below would pass vacuously; they say so instead.
+    #[track_caller]
+    fn require_unprivileged(probe_dir: &Path) {
+        let probe = probe_dir.join("permission-probe");
+        std::fs::write(&probe, b"x").unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read(&probe).is_ok();
+        std::fs::remove_file(&probe).unwrap();
+        assert!(
+            !readable,
+            "permission bits do not bind this process (root?): run the tests as an ordinary user"
+        );
+    }
+
+    async fn permanent_plan(fs: &dyn FileSystem, targets: &[VPath]) -> Plan {
+        plan_delete(
+            fs,
+            targets,
+            DeleteMode::Permanent,
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// T-5.1.8's "read-only files prompt": the planner's report names the
+    /// write-protected file, and only it -- not a writable file, not a
+    /// symlink to a write-protected file, not a directory.
+    #[tokio::test]
+    async fn write_protected_targets_names_only_the_write_protected_files() {
+        let dir = TempDir::new().unwrap();
+        require_unprivileged(dir.path());
+        let ro = dir.path().join("ro.txt");
+        let rw = dir.path().join("rw.txt");
+        let link = dir.path().join("link");
+        let sub = dir.path().join("sub");
+        std::fs::write(&ro, b"x").unwrap();
+        std::fs::write(&rw, b"y").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::os::unix::fs::symlink(&ro, &link).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("inner-ro.txt"), b"z").unwrap();
+        std::fs::set_permissions(
+            sub.join("inner-ro.txt"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+
+        let plan = permanent_plan(
+            &LocalFs,
+            &[
+                vpath_for(&ro),
+                vpath_for(&rw),
+                vpath_for(&link),
+                vpath_for(&sub),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            write_protected_targets(&plan, &CancelToken::new()).unwrap(),
+            vec![vpath_for(&ro)]
+        );
+    }
+
+    #[tokio::test]
+    async fn write_protected_targets_is_empty_when_everything_is_writable() {
+        let dir = TempDir::new().unwrap();
+        let a = dir.path().join("a.txt");
+        std::fs::write(&a, b"x").unwrap();
+        let plan = permanent_plan(&LocalFs, &[vpath_for(&a)]).await;
+        assert!(
+            write_protected_targets(&plan, &CancelToken::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// "Skip them": the write-protected file's removal becomes a `Skip`
+    /// in place, the rest of the plan is untouched, and running it removes
+    /// the writable file and leaves the protected one, reported as skipped.
+    #[tokio::test]
+    async fn skipping_write_protected_files_keeps_them_and_deletes_the_rest() {
+        let dir = TempDir::new().unwrap();
+        require_unprivileged(dir.path());
+        let ro = dir.path().join("ro.txt");
+        let rw = dir.path().join("rw.txt");
+        std::fs::write(&ro, b"keep").unwrap();
+        std::fs::write(&rw, b"go").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let state = TempDir::new().unwrap();
+
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = permanent_plan(&*fs, &[vpath_for(&rw), vpath_for(&ro)]).await;
+        let protected = write_protected_targets(&plan, &CancelToken::new()).unwrap();
+        let plan = skip_write_protected(plan, &protected);
+
+        assert_eq!(plan.steps.len(), 2);
+        assert!(matches!(plan.steps[0], Step::Remove { .. }));
+        assert_eq!(
+            plan.steps[1],
+            Step::Skip {
+                path: vpath_for(&ro),
+                reason: WRITE_PROTECTED_SKIP_REASON.to_string(),
+            }
+        );
+
+        let report = run(fs, plan, state.path()).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert!(!rw.exists());
+        assert_eq!(std::fs::read(&ro).unwrap(), b"keep");
+    }
+
+    /// "Delete them too": the plan runs unchanged and the write-protected
+    /// file goes like any other (its own mode does not stop `unlinkat`).
+    #[tokio::test]
+    async fn deleting_write_protected_files_too_removes_them() {
+        let dir = TempDir::new().unwrap();
+        let ro = dir.path().join("ro.txt");
+        std::fs::write(&ro, b"x").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let state = TempDir::new().unwrap();
+
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = permanent_plan(&*fs, &[vpath_for(&ro)]).await;
+        let report = run(fs, plan, state.path()).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!ro.exists());
+    }
+
+    /// A cancelled request checks nothing and says so.
+    #[test]
+    fn write_protected_targets_stops_when_cancelled() {
+        let plan = Plan::new(
+            vec![Step::Remove {
+                target: vpath_for(Path::new("/tmp/whatever")),
+                mode: RemoveMode::File,
+                depends_on: None,
+            }],
+            PlanOptions::default(),
+        );
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            write_protected_targets(&plan, &cancel),
+            Err(PlannerError::Cancelled)
+        ));
+    }
+
+    /// 100 000 removals, every one of them to be skipped: linear, not
+    /// quadratic (a `Vec::contains` per step took minutes here).
+    #[test]
+    fn skip_write_protected_scales_to_a_hundred_thousand_files() {
+        let paths: Vec<VPath> = (0..100_000)
+            .map(|i| vpath_for(Path::new(&format!("/tmp/many/f{i}"))))
+            .collect();
+        let plan = Plan::new(
+            paths
+                .iter()
+                .map(|target| Step::Remove {
+                    target: target.clone(),
+                    mode: RemoveMode::File,
+                    depends_on: None,
+                })
+                .collect(),
+            PlanOptions::default(),
+        );
+        let started = std::time::Instant::now();
+        let plan = skip_write_protected(plan, &paths);
+        let took = started.elapsed();
+        assert!(plan.steps.iter().all(|s| matches!(s, Step::Skip { .. })));
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// Only file removals are turned into skips: a directory's recursive
+    /// removal named in `keep` is left as it is.
+    #[test]
+    fn skip_write_protected_leaves_directory_removals_alone() {
+        let dir = vpath_for(Path::new("/tmp/some-dir"));
+        let plan = Plan::new(
+            vec![Step::Remove {
+                target: dir.clone(),
+                mode: RemoveMode::Recursive,
+                depends_on: None,
+            }],
+            PlanOptions::default(),
+        );
+        let plan = skip_write_protected(plan, &[dir]);
+        assert!(matches!(
+            plan.steps[0],
+            Step::Remove {
+                mode: RemoveMode::Recursive,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

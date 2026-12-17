@@ -286,6 +286,10 @@ pub struct Operations {
     /// Age (days, 0 = forever) after which completed job journals are
     /// pruned.
     pub journal_retention_days: u32,
+    /// `batched` \| `per_file` \| `none`: when a plain copy is made
+    /// durable before it is reported done (FR-OPS-07). The spellings are
+    /// `duet_ops::Durability`'s; a cross-device move is always `per_file`.
+    pub copy_durability: String,
 }
 
 impl Default for Operations {
@@ -301,6 +305,7 @@ impl Default for Operations {
             confirm_delete: "always".into(),
             default_conflict_policy: "ask".into(),
             journal_retention_days: 7,
+            copy_durability: "batched".into(),
         }
     }
 }
@@ -604,6 +609,7 @@ columns = [
         assert_eq!(s.schema_version, 1);
         assert_eq!(s.selection.mouse_mode, "windows");
         assert_eq!(s.operations.concurrency, "auto");
+        assert_eq!(s.operations.copy_durability, "batched");
         assert_eq!(s.appearance.font_size, 13);
     }
 }
