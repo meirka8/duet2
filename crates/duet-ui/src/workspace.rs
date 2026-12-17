@@ -6892,7 +6892,7 @@ mod tests {
     /// Builds a real `Workspace` (both panels, the palette index, the
     /// works) inside a real test window, with `$XDG_CONFIG_HOME`/
     /// `$XDG_STATE_HOME` pointed at a fresh tempdir for the duration of
-    /// `f` -- without this, `Workspace::new`'s `settings_path()`/
+    /// `f` -- without this, `StartupConfig::load`'s `settings_path()`/
     /// `session_path()` calls would read whatever the *real* machine
     /// running the test happens to have at `~/.config/duet`/
     /// `~/.local/state/duet`, making the test's behavior depend on the
@@ -6908,8 +6908,8 @@ mod tests {
 
     /// [`with_workspace`] plus two things only T-5.2.6's own tests need:
     /// a `settings.toml` written into the temporary `$XDG_CONFIG_HOME`
-    /// *before* `Workspace::new` reads it (the delete policy/default are
-    /// loaded exactly once, at construction), and the temporary
+    /// *before* `StartupConfig::load` reads it (the delete policy/default
+    /// are loaded exactly once, before construction), and the temporary
     /// `$XDG_DATA_HOME` handed to the closure so a trash-mode test can
     /// assert against `duet_config::paths::trash_files_dir()`'s real
     /// result without ever touching the machine's own
@@ -6928,7 +6928,7 @@ mod tests {
 
     /// [`with_configured_workspace`] plus one thing only T-5.2.5's own
     /// recovery tests need: a `pre_construct` hook that runs after
-    /// `$XDG_STATE_HOME` is redirected but *before* `Workspace::new`'s own
+    /// `$XDG_STATE_HOME` is redirected but *before* `StartupConfig::load`'s
     /// startup `JournalReader::scan` runs against it -- the one thing no
     /// existing helper offers, since every other test only ever needs to
     /// touch the redirected directories *after* construction (`with_
@@ -6937,7 +6937,7 @@ mod tests {
     /// (not the bare `$XDG_STATE_HOME` tempdir root -- i.e. exactly the
     /// path `Journal::open`/`JournalReader::scan` themselves use), so a
     /// test can write real journal files with `duet_ops::Journal` directly
-    /// and have `Workspace::new`'s scan see exactly what it wrote.
+    /// and have the startup scan see exactly what it wrote.
     ///
     /// A sibling function rather than a new parameter threaded through
     /// [`with_configured_workspace`] itself: every one of that function's
@@ -7002,7 +7002,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("settings.toml"), body).unwrap();
         }
-        // Runs after the redirect above but before `Workspace::new`'s own
+        // Runs after the redirect above but before `StartupConfig::load`'s
         // startup recovery scan -- see this function's own doc comment.
         // `duet_state_dir()` cannot fail here: `$XDG_STATE_HOME` was just
         // set, unconditionally, two lines above.
