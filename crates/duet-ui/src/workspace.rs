@@ -6205,6 +6205,14 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
         text.push_str(&format!(" \u{2014} {indicator}"));
     }
 
+    // T-3.2.5: say when this panel does not follow outside changes at
+    // once -- polled (a network or FUSE mount, or out of inotify watches)
+    // or live refresh switched off.
+    if let Some(marker) = table.live_refresh_marker() {
+        text.push_str(" \u{2014} ");
+        text.push_str(marker);
+    }
+
     text.into()
 }
 
@@ -15641,6 +15649,9 @@ mod tests {
                     ws.request_panel_refresh_after_job();
                     cx.notify();
                 });
+                // A live refresh of the fixture's changes keeps the
+                // selection and may land first; wait for the post-job one.
+                wait_until(vcx, |vcx| selected_names_of(vcx, &table).is_empty());
                 wait_for_reread(vcx, &table);
                 assert!(selected_names_of(vcx, &table).is_empty());
                 let cursor = table.read_with(vcx, |t, cx| t.cursor_entry_name(cx));
@@ -15785,10 +15796,11 @@ mod tests {
         });
     }
 
-    /// T-3.2.5: a burst of a thousand creates is a handful of rereads, not
-    /// a thousand, and the panel ends up showing every file.
+    /// T-3.2.5: a burst of a thousand creates is throttled -- live rereads
+    /// at least 500 ms apart on the throttle's clock -- and the panel ends
+    /// up showing every file (the trailing reread).
     #[gpui::test]
-    fn a_burst_of_creates_costs_a_few_rereads(cx: &mut TestAppContext) {
+    fn a_burst_of_creates_is_throttled(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let dir = tempfile::tempdir().unwrap();
             focus_left_panel_at(&workspace, vcx, dir.path());
@@ -15800,11 +15812,17 @@ mod tests {
                 std::fs::write(dir.path().join(format!("f{i:04}")), b"x").unwrap();
             }
             wait_until_live(vcx, |vcx| table_names(vcx, &table).len() == 1000);
-            let rereads = table.read_with(vcx, |t, _| t.live_rereads()) - before;
-            assert!(
-                (1..=5).contains(&rereads),
-                "1000 creates took {rereads} live rereads"
-            );
+            table.read_with(vcx, |t, _| {
+                assert!(t.live_rereads() > before);
+                let times = t.live_reread_times();
+                for pair in times.windows(2) {
+                    assert!(
+                        pair[1] - pair[0] >= crate::live_refresh::MIN_REFRESH_INTERVAL,
+                        "two live rereads {:?} apart",
+                        pair[1] - pair[0]
+                    );
+                }
+            });
         });
     }
 
@@ -15842,9 +15860,7 @@ mod tests {
             assert_ne!(first, second);
             wait_for_watch(vcx, &second, dir.path());
             wait_until_live(vcx, |vcx| {
-                first.read_with(vcx, |t, _| {
-                    t.watching().is_none() && t.has_hidden_fingerprint()
-                })
+                first.read_with(vcx, |t, _| t.watching().is_none())
             });
 
             std::fs::write(dir.path().join("while-hidden.txt"), b"x").unwrap();
@@ -15863,6 +15879,146 @@ mod tests {
             });
             wait_for_watch(vcx, &first, dir.path());
             second.read_with(vcx, |t, _| assert!(t.watching().is_none()));
+        });
+    }
+
+    /// T-3.2.5: a change made just before its tab is hidden -- before the
+    /// tab had a chance to reread -- is not lost: the tab's listing is
+    /// checked against the disk when it is shown again.
+    #[gpui::test]
+    fn a_change_just_before_hiding_shows_when_the_tab_returns(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let first = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &first, dir.path());
+
+            // No tick between the change and the switch.
+            std::fs::write(dir.path().join("late.txt"), b"x").unwrap();
+            let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+            panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
+            let second = left_active_table(&workspace, vcx);
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &second) == ["a.txt", "late.txt"]
+            });
+            assert_eq!(table_names(vcx, &first), ["a.txt"]);
+
+            panel.update_in(vcx, |panel, window, cx| panel.switch_to(0, window, cx));
+            wait_until_live(vcx, |vcx| table_names(vcx, &first) == ["a.txt", "late.txt"]);
+        });
+    }
+
+    /// T-3.2.5, TC's behaviour: when the shown directory is deleted, the
+    /// panel moves up to the nearest directory that exists and says so.
+    #[gpui::test]
+    fn a_deleted_directory_moves_the_panel_up(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let gone = root.path().join("gone/deeper");
+            std::fs::create_dir_all(&gone).unwrap();
+            std::fs::write(root.path().join("keep.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, &gone);
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, &gone);
+
+            std::fs::remove_dir_all(root.path().join("gone")).unwrap();
+            wait_until_live(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.current_dir() == root.path())
+                    && table_names(vcx, &table) == ["keep.txt"]
+            });
+            table.read_with(vcx, |t, _| {
+                let notice = t.last_live_notice().unwrap_or_default();
+                assert!(notice.contains("no longer exists"), "{notice}");
+            });
+            wait_for_watch(vcx, &table, root.path());
+        });
+    }
+
+    /// T-3.2.5: a directory replaced by a file of the same name
+    /// (`ENOTDIR`): the panel moves up with the cursor on that name.
+    #[gpui::test]
+    fn a_directory_replaced_by_a_file_puts_the_cursor_on_it(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let child = root.path().join("child");
+            std::fs::create_dir(&child).unwrap();
+            for name in ["a.txt", "z.txt"] {
+                std::fs::write(root.path().join(name), b"x").unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, &child);
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, &child);
+
+            std::fs::remove_dir(&child).unwrap();
+            std::fs::write(&child, b"now a file").unwrap();
+            wait_until_live(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.current_dir() == root.path())
+                    && cursor_of(vcx, &table).as_deref() == Some("child")
+            });
+        });
+    }
+
+    /// T-3.2.5: a hidden tab whose directory was deleted meanwhile moves
+    /// up when it is shown.
+    #[gpui::test]
+    fn a_hidden_tab_whose_directory_went_moves_up_when_shown(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let child = root.path().join("child");
+            std::fs::create_dir(&child).unwrap();
+            focus_left_panel_at(&workspace, vcx, &child);
+            let first = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &first, &child);
+            let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+            panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
+            let second = left_active_table(&workspace, vcx);
+            navigate_panel_to(vcx, &second, root.path().to_path_buf());
+            wait_for_watch(vcx, &second, root.path());
+
+            std::fs::remove_dir(&child).unwrap();
+            wait_until_live(vcx, |vcx| table_names(vcx, &second).is_empty());
+            first.read_with(vcx, |t, _| assert_eq!(t.current_dir(), child.as_path()));
+
+            panel.update_in(vcx, |panel, window, cx| panel.switch_to(0, window, cx));
+            wait_until_live(vcx, |vcx| {
+                first.read_with(vcx, |t, _| t.current_dir() == root.path())
+            });
+        });
+    }
+
+    /// T-3.2.5: a directory that can no longer be read keeps its listing;
+    /// the panel says so once and stops watching it.
+    #[gpui::test]
+    fn an_unreadable_directory_keeps_its_listing_and_stops_watching(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("dir");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("a.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, &dir);
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, &dir);
+
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let readable_anyway = std::fs::read_dir(&dir).is_ok();
+            if !readable_anyway {
+                wait_until_live(vcx, |vcx| {
+                    table.read_with(vcx, |t, _| t.last_live_notice().is_some())
+                });
+                table.read_with(vcx, |t, _| {
+                    let notice = t.last_live_notice().unwrap_or_default();
+                    assert!(notice.contains("can no longer be read"), "{notice}");
+                    assert_eq!(t.watching(), None);
+                    assert_eq!(t.current_dir(), dir.as_path());
+                });
+                assert_eq!(table_names(vcx, &table), ["a.txt"]);
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if readable_anyway {
+                eprintln!("skipped: running with permission to read a mode-000 directory");
+            }
         });
     }
 
@@ -15906,7 +16062,10 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 focus_left_panel_at(&workspace, vcx, dir.path());
                 let table = left_active_table(&workspace, vcx);
-                table.read_with(vcx, |t, _| assert_eq!(t.watching(), None));
+                table.read_with(vcx, |t, _| {
+                    assert_eq!(t.watching(), None);
+                    assert_eq!(t.live_refresh_marker(), Some("auto-refresh off"));
+                });
             },
         );
     }

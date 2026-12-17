@@ -32,6 +32,7 @@ use crate::columns::ColumnLayoutStore;
 use crate::file_table::{
     FileTable, FileTableEvent, FileTableSettings, LockedNavigationHandler, TabRestore,
 };
+use crate::live_refresh::PanelWatch;
 use crate::view_mode::ViewMode;
 
 /// `duet_config::SessionSortColumn` (plus `SessionTab::unsorted`) ->
@@ -150,6 +151,9 @@ pub struct Panel {
     /// T-4.2.4: the workspace-wide column layout store every tab's
     /// `FileTable` observes -- see `columns.rs`.
     layout_store: Entity<ColumnLayoutStore>,
+    /// T-3.2.5: this panel's one directory watch, for its whole life;
+    /// the visible tab points it, and its events go to the visible tab.
+    watch: PanelWatch,
 }
 
 impl Panel {
@@ -176,6 +180,20 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Self {
         debug_assert!(!tabs.is_empty(), "Panel must be constructed with >=1 tab");
+        let (watch, mut live_events) = PanelWatch::new();
+        // Ends when the watch is gone (the panel and its tabs dropped).
+        cx.spawn(async move |panel, cx| {
+            while let Some(event) = live_events.recv().await {
+                let routed = panel.update(cx, |panel, cx| {
+                    let table = panel.active_table().clone();
+                    table.update(cx, |table, cx| table.live_event(event, cx));
+                });
+                if routed.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut panel = Self {
             tabs: Vec::new(),
             active: 0,
@@ -183,6 +201,7 @@ impl Panel {
             tokio_handle,
             file_table_settings,
             layout_store,
+            watch,
         };
         for tab in tabs {
             let restore = TabRestore {
@@ -222,14 +241,19 @@ impl Panel {
     }
 
     /// T-3.2.5: tells every tab whether it is the one shown, so that only
-    /// the active tab watches its directory. Called whenever the active
-    /// tab may have changed (`focus_active_tab`) and once at construction.
+    /// the active tab points the panel's watch. Hidden tabs first, so the
+    /// shown one is the last to touch it. Called whenever the active tab
+    /// may have changed (`focus_active_tab`) and once at construction.
     fn sync_visibility(&self, cx: &mut App) {
         for (ix, tab) in self.tabs.iter().enumerate() {
-            let visible = ix == self.active;
-            tab.table
-                .update(cx, |table, cx| table.set_visible(visible, cx));
+            if ix != self.active {
+                tab.table
+                    .update(cx, |table, cx| table.set_visible(false, cx));
+            }
         }
+        self.active_table()
+            .clone()
+            .update(cx, |table, cx| table.set_visible(true, cx));
     }
 
     /// Creates a real, independent `FileTable` for `dir`, subscribes to
@@ -323,6 +347,8 @@ impl Panel {
             );
         });
 
+        let watch = self.watch.clone();
+        table.update(cx, |table, _| table.set_panel_watch(watch));
         self.tabs.push(TabEntry {
             table,
             locked,
