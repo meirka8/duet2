@@ -73,6 +73,32 @@ pub struct Settings {
     /// `[associations]`: internal association overrides (FR-TOOL-08,
     /// T-5.3.4).
     pub associations: Associations,
+    /// `[vfs]`: the mount table (T-6.1.1).
+    pub vfs: Vfs,
+}
+
+/// `[vfs]` -- the virtual filesystem's mount table (T-6.1.1, FR-VFS-05).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Vfs {
+    /// How many archives deep a path may nest (`zip:` in `file:` is 1);
+    /// opening a deeper one fails with a clear error. 1-16.
+    pub max_nesting: u32,
+}
+
+impl Default for Vfs {
+    fn default() -> Self {
+        Self { max_nesting: 5 }
+    }
+}
+
+impl Vfs {
+    /// `max_nesting` clamped to its documented range (1-16): a hand-edited
+    /// 0 would make every archive unopenable, and a huge value would let a
+    /// crafted archive-in-archive chain run the table that deep.
+    pub fn effective_max_nesting(&self) -> usize {
+        self.max_nesting.clamp(1, 16) as usize
+    }
 }
 
 /// `[associations]` -- what Enter runs for a file before the desktop's
@@ -103,6 +129,7 @@ impl Default for Settings {
             logging: Logging::default(),
             plugins: Plugins::default(),
             associations: Associations::default(),
+            vfs: Vfs::default(),
         }
     }
 }
@@ -603,5 +630,20 @@ columns = [
         assert_eq!(s.operations.concurrency, "auto");
         assert_eq!(s.operations.copy_durability, "batched");
         assert_eq!(s.appearance.font_size, 13);
+        assert_eq!(s.vfs.max_nesting, 5);
+    }
+
+    #[test]
+    fn vfs_max_nesting_reads_from_its_section() {
+        let file = SettingsFile::from_str(
+            Path::new("settings.toml"),
+            "schema_version = 1\n\n[vfs]\nmax_nesting = 3\n",
+            &MigrationRegistry::settings(),
+            SETTINGS_SCHEMA_VERSION,
+        )
+        .unwrap();
+        assert_eq!(file.typed().unwrap().vfs.max_nesting, 3);
+        assert_eq!(Vfs { max_nesting: 0 }.effective_max_nesting(), 1);
+        assert_eq!(Vfs { max_nesting: 99 }.effective_max_nesting(), 16);
     }
 }
