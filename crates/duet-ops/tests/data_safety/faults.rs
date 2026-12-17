@@ -45,7 +45,8 @@ use duet_ops::{
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CommitOutcome, CopyOutcome, DirEntry, FileSystem,
-    ListOpts, LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
+    ListOpts, LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats,
+    WriteOpts,
 };
 use futures_util::stream::BoxStream;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
@@ -83,6 +84,9 @@ struct Shared {
     reconnected: AtomicBool,
     /// Some call has failed.
     fired: AtomicBool,
+    /// `sync` calls on a directory: the window's entry flushes, whose
+    /// number depends on how windows were cut.
+    dir_syncs: AtomicU64,
 }
 
 impl Shared {
@@ -135,6 +139,7 @@ impl FaultFs {
                 fault,
                 reconnected: AtomicBool::new(false),
                 fired: AtomicBool::new(false),
+                dir_syncs: AtomicU64::new(0),
             }),
             buffered,
             flush_faults: None,
@@ -150,6 +155,7 @@ impl FaultFs {
                 fault: Fault::None,
                 reconnected: AtomicBool::new(false),
                 fired: AtomicBool::new(false),
+                dir_syncs: AtomicU64::new(0),
             }),
             buffered: false,
             flush_faults: Some(FlushFaults {
@@ -165,6 +171,12 @@ impl FaultFs {
         self.flush_faults
             .as_ref()
             .map_or(0, |faults| faults.calls.load(Ordering::SeqCst))
+    }
+
+    /// Calls every run of the fixture makes whichever way its windows are
+    /// cut: all but the directory syncs.
+    pub fn fixed_calls(&self) -> u64 {
+        self.calls() - self.shared.dir_syncs.load(Ordering::SeqCst)
     }
 
     /// Whether the fault was injected at all in this run.
@@ -206,6 +218,23 @@ impl AsyncSeek for FaultyReader {
     }
     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
         Pin::new(&mut *self.inner).poll_complete(cx)
+    }
+}
+
+/// A held descriptor whose `fdatasync` is a numbered, faultable call.
+struct FaultyHandle {
+    inner: Box<dyn SyncHandle>,
+    shared: Arc<Shared>,
+    path: VPath,
+}
+
+impl SyncHandle for FaultyHandle {
+    fn start_writeback(&self) {
+        self.inner.start_writeback();
+    }
+    fn sync_data(&self) -> VfsResult<()> {
+        self.shared.vfs_gate(&self.path)?;
+        self.inner.sync_data()
     }
 }
 
@@ -343,8 +372,32 @@ impl FileSystem for FaultFs {
         LocalFs.server_side_copy(from, to, on_progress).await
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
+        if std::fs::metadata(real(p)).is_ok_and(|m| m.is_dir()) {
+            self.shared.dir_syncs.fetch_add(1, Ordering::SeqCst);
+        }
         self.shared.vfs_gate(p)?;
         LocalFs.sync(p).await
+    }
+    // The held-descriptor path the window takes on `LocalFs`: opening the
+    // handle and its `fdatasync` are numbered calls like any other.
+    async fn sync_handle(&self, p: &VPath) -> VfsResult<Option<Box<dyn SyncHandle>>> {
+        if self.flush_faults.is_some() {
+            return LocalFs.sync_handle(p).await;
+        }
+        self.shared.vfs_gate(p)?;
+        Ok(LocalFs
+            .sync_handle(p)
+            .await?
+            .map(|inner| -> Box<dyn SyncHandle> {
+                Box::new(FaultyHandle {
+                    inner,
+                    shared: Arc::clone(&self.shared),
+                    path: p.clone(),
+                })
+            }))
+    }
+    fn sync_handles_supported(&self) -> bool {
+        true
     }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         let Some(faults) = &self.flush_faults else {
@@ -378,7 +431,7 @@ fn count_calls(
     new_world: fn() -> World,
     setup: &dyn Fn(&World) -> Scenario,
     buffered: bool,
-) -> u64 {
+) -> (u64, u64) {
     let world = new_world();
     let scenario = setup(&world);
     let before = world.capture();
@@ -389,7 +442,17 @@ fn count_calls(
         "the fixture must run cleanly with no fault: {report:?}"
     );
     check_finished(&before, &scenario.plan, &world.capture()).expect("clean run");
-    fs.calls()
+    (fs.calls(), fs.fixed_calls())
+}
+
+/// A fault injected at call `k` below the calls every run makes must have
+/// fired; only the tail a run may or may not reach can go uninjected.
+#[track_caller]
+fn assert_fired_if_reachable(fs: &FaultFs, k: u64, fixed: u64, context: &str) {
+    assert!(
+        fs.fired() || k >= fixed,
+        "{context}: the fault never fired, although every run makes at least {fixed} calls"
+    );
 }
 
 /// The invariant after a job that *finished* (it was not killed) with
@@ -458,7 +521,7 @@ fn single_io_error_sweep(
     setup: impl Fn(&World) -> Scenario + Sync,
     buffered: bool,
 ) {
-    let calls = count_calls(new_world, &setup, buffered);
+    let (calls, fixed) = count_calls(new_world, &setup, buffered);
     assert!(calls > 0);
     sweep_calls(calls, |k| {
         let context = format!("EIO at backend call {k} of {calls}");
@@ -467,6 +530,7 @@ fn single_io_error_sweep(
         let before = world.capture();
         let fs = FaultFs::new(Fault::ErrorAt { at: k }, buffered);
         let report = run_with(&world, &scenario, Arc::clone(&fs), JOB);
+        assert_fired_if_reachable(&fs, k, fixed, &context);
         let after = check_after_fault(&world, &scenario, &before, &scenario.plan, JOB, &context);
         // One failed call never strands a scratch file: every cleanup
         // after it works.
@@ -505,7 +569,7 @@ fn device_gone_sweep(
     setup: impl Fn(&World) -> Scenario + Sync,
     buffered: bool,
 ) {
-    let calls = count_calls(new_world, &setup, buffered);
+    let (calls, fixed) = count_calls(new_world, &setup, buffered);
     sweep_calls(calls, |k| {
         let context = format!("device gone from backend call {k} of {calls}");
         let world = new_world();
@@ -513,6 +577,7 @@ fn device_gone_sweep(
         let before = world.capture();
         let fs = FaultFs::new(Fault::GoneFrom { from: k }, buffered);
         let report = run_with(&world, &scenario, Arc::clone(&fs), JOB);
+        assert_fired_if_reachable(&fs, k, fixed, &context);
         if !fs.fired() {
             // This run made fewer calls than the clean one counted (its
             // windows were cut differently); the device never went away.
@@ -556,14 +621,15 @@ fn transient_disconnect_sweep(
     setup: impl Fn(&World) -> Scenario + Sync,
     buffered: bool,
 ) {
-    let calls = count_calls(new_world, &setup, buffered);
+    let (calls, fixed) = count_calls(new_world, &setup, buffered);
     sweep_calls(calls, |k| {
         let context = format!("transient disconnect at backend call {k} of {calls}");
         let world = new_world();
         let scenario = setup(&world);
         let before = world.capture();
         let fs = FaultFs::new(Fault::BlipAt { from: k, len: 2 }, buffered);
-        let report = run_with(&world, &scenario, fs, JOB);
+        let report = run_with(&world, &scenario, Arc::clone(&fs), JOB);
+        assert_fired_if_reachable(&fs, k, fixed, &context);
         let after = check_after_fault(&world, &scenario, &before, &scenario.plan, JOB, &context);
         assert!(
             after.partials().is_empty(),

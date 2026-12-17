@@ -98,7 +98,7 @@ impl Running {
         }
         // The pause is requested before the event is sent; let the step
         // loop settle into it.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while self.control.state() != ControlState::Paused {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
@@ -250,7 +250,19 @@ pub mod cases {
         let mut job = Running::start(&world.state, JOB, JobKind::Copy, plan.clone()).unwrap();
         job.wait_until_paused_for_space();
 
-        let paused = Tree::capture(&roots(&world, small));
+        // Copies that were already staged when the job paused are still
+        // being made durable and renamed (batched durability flushes them
+        // at once on a pause, but the flush and the rename take a moment
+        // on a loaded machine); nothing new is staged while paused, so
+        // scratch files only go away. Give them up to ten seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let paused = loop {
+            let tree = Tree::capture(&roots(&world, small));
+            if tree.partials().is_empty() || std::time::Instant::now() >= deadline {
+                break tree;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         let statuses = step_statuses(&plan, &read_journal(&world.state, JOB));
         check_interrupted(&before, &plan, &statuses, &paused)
             .unwrap_or_else(|why| panic!("while paused for space:\n{why}"));
