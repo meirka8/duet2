@@ -49,7 +49,7 @@ use crate::command_palette::CommandPaletteDelegate;
 use crate::conflict_dialog::{
     ConflictDialogState, ConflictRequest, InteractiveConflictResolver, bind_conflict_dialog_keys,
 };
-use crate::copy_move_dialog::{CopyMoveDialogState, bind_copy_move_dialog_keys};
+use crate::copy_move_dialog::{ConflictChoice, CopyMoveDialogState, bind_copy_move_dialog_keys};
 use crate::delete_dialog::{DeleteDialogState, bind_delete_dialog_keys};
 use crate::file_table::{
     FileTable, FileTableSettings, MouseMode, QuickSearchMode, write_byte_count,
@@ -943,6 +943,10 @@ pub struct Workspace {
     /// defensive fallback to permanent, not an error). Irrelevant to
     /// Shift+F8, which forces permanent regardless.
     delete_default_permanent: bool,
+    /// `operations.default_conflict_policy`, read once at startup (see
+    /// `load_default_conflict_choice`): the choice the F5/F6 dialog opens
+    /// with.
+    default_conflict_choice: ConflictChoice,
 
     /// The core's Tokio runtime handle, threaded down from [`run`] into
     /// `Panel`/`FileTable` (each keeps its own clone for directory
@@ -1193,6 +1197,10 @@ impl Workspace {
             .as_deref()
             .map(load_delete_default_permanent)
             .unwrap_or(false);
+        let default_conflict_choice = settings_path
+            .as_deref()
+            .map(load_default_conflict_choice)
+            .unwrap_or(ConflictChoice::Ask);
 
         // T-5.3.5: the command line runs `terminal.shell` with the active
         // panel's directory as cwd; its history lives under the state dir.
@@ -1584,6 +1592,7 @@ impl Workspace {
             search_memory: SearchMemory::default(),
             confirm_delete,
             delete_default_permanent,
+            default_conflict_choice,
             tokio_handle: tokio_handle.clone(),
             queue,
             state_dir,
@@ -2647,18 +2656,20 @@ impl Workspace {
         let tokio_handle = self.tokio_handle.clone();
         let queue = self.queue.clone();
         let state_dir = self.state_dir.clone();
-        // T-5.2.3: the live, interactive resolver replaces T-5.2.1's
-        // original always-`None` placeholder -- every conflict this job
-        // hits that neither a pre-resolved `Step` nor an already-
-        // established "apply to all" answer already covers now gets a
-        // real, live prompt instead of silently falling back to
-        // `default_conflict`. `Arc<InteractiveConflictResolver>` ->
+        // T-5.2.3's live, interactive resolver. The dialog hands it to the
+        // job only when its conflict choice is Ask; any other choice
+        // passes no resolver, so the chosen policy (the plan's
+        // `default_conflict`) applies -- the executor asks a resolver
+        // *before* that default, so passing it always would make the
+        // choice dead (see `copy_move_dialog`'s module doc comment).
+        // `Arc<InteractiveConflictResolver>` ->
         // `Arc<dyn ConflictResolver>` is an unsized coercion, not a clone
         // of the resolver's own state -- every dialog this workspace
         // opens shares the exact same resolver instance (and therefore
         // the same request channel back to this workspace's own consumer
         // loop).
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
+        let conflict_choice = self.default_conflict_choice;
         let state = cx.new(|cx| {
             CopyMoveDialogState::new(
                 kind,
@@ -2669,6 +2680,7 @@ impl Workspace {
                 queue,
                 state_dir,
                 conflict_resolver,
+                conflict_choice,
                 window,
                 cx,
             )
@@ -5964,6 +5976,24 @@ fn load_confirm_delete_policy(path: &std::path::Path) -> String {
         })
 }
 
+/// Reads `operations.default_conflict_policy` (FR-OPS-04) from
+/// `settings.toml` at `path`, same fallback tolerance as
+/// [`load_confirm_delete_policy`]: anything unreadable or unrecognised
+/// gives [`ConflictChoice::Ask`], the choice that never changes a file
+/// without asking.
+fn load_default_conflict_choice(path: &std::path::Path) -> ConflictChoice {
+    duet_config::settings::load(path)
+        .and_then(|file| file.typed())
+        .map(|settings| ConflictChoice::from_setting(&settings.operations.default_conflict_policy))
+        .unwrap_or_else(|err| {
+            tracing::info!(
+                target: "duet_ui::workspace",
+                "using the default conflict choice (settings.toml not loaded yet: {err})"
+            );
+            ConflictChoice::Ask
+        })
+}
+
 /// Reads `operations.delete_default` (T-5.2.6, FR-OPS-01/FR-CFG-07) from
 /// `settings.toml` at `path` and folds in `trash.enabled`, same fallback
 /// tolerance as [`load_mouse_mode`]. `docs/config-schema.md` documents that
@@ -6342,6 +6372,32 @@ mod tests {
         with_configured_workspace_inner(cx, None, pre_construct, f);
     }
 
+    /// The test's Tokio runtime, shut down with a bounded wait when dropped
+    /// -- including while a failed assertion unwinds. A plain `Runtime`
+    /// drop waits for every worker, and a job whose executor is parked in
+    /// `InteractiveConflictResolver::resolve` (waiting for a conflict
+    /// dialog nobody will answer now) never finishes: a failing test then
+    /// hung until nextest's timeout instead of failing at once.
+    struct TestRuntime(Option<tokio::runtime::Runtime>);
+
+    impl TestRuntime {
+        fn handle(&self) -> tokio::runtime::Handle {
+            self.0
+                .as_ref()
+                .expect("present until dropped")
+                .handle()
+                .clone()
+        }
+    }
+
+    impl Drop for TestRuntime {
+        fn drop(&mut self) {
+            if let Some(runtime) = self.0.take() {
+                runtime.shutdown_timeout(Duration::from_secs(1));
+            }
+        }
+    }
+
     fn with_configured_workspace_inner(
         cx: &mut TestAppContext,
         settings_toml: Option<&str>,
@@ -6373,12 +6429,14 @@ mod tests {
         // set, unconditionally, two lines above.
         pre_construct(&duet_config::paths::duet_state_dir().unwrap());
 
-        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("failed to start a test Tokio runtime");
-        let tokio_handle = tokio_rt.handle().clone();
+        let tokio_rt = TestRuntime(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("failed to start a test Tokio runtime"),
+        ));
+        let tokio_handle = tokio_rt.handle();
 
         cx.update(|cx| {
             duet_widgets::init(cx);
@@ -9841,6 +9899,226 @@ mod tests {
                 );
             });
         });
+    }
+
+    // ======================================================================
+    // G3 fold-in: the F5 dialog's conflict choice reaches the engine
+    // ======================================================================
+
+    /// Sets up a real conflict for F5: `a.bin` in a fresh source directory
+    /// (left panel, focused) and a different `a.bin` already in a fresh
+    /// destination directory (right panel). Returns both tempdirs (kept
+    /// alive by the caller) and the source's content.
+    fn f5_conflict_fixture(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Vec<u8>) {
+        let source_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let source_content = b"NEW CONTENT FROM SOURCE".to_vec();
+        std::fs::write(source_dir.path().join("a.bin"), &source_content).unwrap();
+        std::fs::write(dest_dir.path().join("a.bin"), b"what was already there").unwrap();
+
+        let right_table =
+            workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+        navigate_panel_to(vcx, &right_table, dest_dir.path().to_path_buf());
+        focus_left_panel_at(workspace, vcx, source_dir.path());
+        (source_dir, dest_dir, source_content)
+    }
+
+    fn f5_dialog_conflict_choice(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> crate::copy_move_dialog::ConflictChoice {
+        workspace.read_with(vcx, |ws, cx| {
+            ws.copy_move_dialog
+                .as_ref()
+                .expect("the F5 dialog must be open")
+                .read(cx)
+                .conflict_choice()
+        })
+    }
+
+    /// The G3 report's "not blocking" finding: choosing Overwrite in the
+    /// F5 dialog must overwrite, not open the per-conflict prompt anyway.
+    #[gpui::test]
+    fn f5_with_overwrite_chosen_overwrites_without_a_prompt(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_source_dir, dest_dir, source_content) = f5_conflict_fixture(&workspace, vcx);
+            let dest_file = dest_dir.path().join("a.bin");
+
+            vcx.dispatch_action(CopyDialog);
+            workspace.read_with(vcx, |ws, _| assert!(ws.copy_move_dialog.is_some()));
+            vcx.dispatch_action(crate::copy_move_dialog::SetConflictOverwrite);
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+
+            // Stops on whichever comes first, so a regression fails on the
+            // assertion below instead of timing out.
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some())
+                    || std::fs::read(&dest_file).unwrap() == source_content
+            });
+            assert!(
+                !answer_any_open_conflict_prompt(&workspace, vcx),
+                "Overwrite was chosen in the F5 dialog; no per-conflict prompt may open"
+            );
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.is_none())
+                    && ws_queue_is_idle(&workspace, vcx)
+            });
+            assert_eq!(std::fs::read(&dest_file).unwrap(), source_content);
+        });
+    }
+
+    /// With Ask (the default) the conflict reaches the live prompt, and the
+    /// destination is untouched until the user answers.
+    #[gpui::test]
+    fn f5_with_ask_still_prompts(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_source_dir, dest_dir, source_content) = f5_conflict_fixture(&workspace, vcx);
+            let dest_file = dest_dir.path().join("a.bin");
+
+            vcx.dispatch_action(CopyDialog);
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Ask,
+                "with no settings file the dialog must start on Ask"
+            );
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some())
+            });
+            assert_eq!(
+                std::fs::read(&dest_file).unwrap(),
+                b"what was already there",
+                "nothing may be overwritten before the prompt is answered"
+            );
+
+            vcx.dispatch_action(ConflictOverwriteThis);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            wait_until(vcx, |_vcx| {
+                std::fs::read(&dest_file).unwrap() == source_content
+            });
+        });
+    }
+
+    /// Ctrl+0 brings Ask back after another choice was made.
+    #[gpui::test]
+    fn f5_ask_can_be_chosen_again_after_another_choice(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_source_dir, _dest_dir, _) = f5_conflict_fixture(&workspace, vcx);
+            vcx.dispatch_action(CopyDialog);
+            vcx.dispatch_action(crate::copy_move_dialog::SetConflictOverwrite);
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Policy(ConflictPolicy::Overwrite)
+            );
+            vcx.dispatch_action(crate::copy_move_dialog::SetConflictAsk);
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Ask
+            );
+        });
+    }
+
+    /// The real chords, typed while the destination field has focus:
+    /// Ctrl+2 picks Overwrite and Ctrl+0 Ask, and neither digit lands in
+    /// the destination text.
+    #[gpui::test]
+    fn f5_conflict_chords_work_from_the_destination_field(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_source_dir, _dest_dir, _) = f5_conflict_fixture(&workspace, vcx);
+            vcx.dispatch_action(CopyDialog);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let (destination_before, destination_focused) =
+                workspace.update_in(vcx, |ws, window, cx| {
+                    let dialog = ws.copy_move_dialog.as_ref().unwrap().read(cx);
+                    (
+                        dialog.destination_value(cx),
+                        dialog.destination_is_focused(window, cx),
+                    )
+                });
+            assert!(destination_focused, "F5 must focus the destination field");
+
+            vcx.simulate_keystrokes("ctrl-2");
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Policy(ConflictPolicy::Overwrite)
+            );
+            vcx.simulate_keystrokes("ctrl-0");
+            assert_eq!(
+                f5_dialog_conflict_choice(&workspace, vcx),
+                crate::copy_move_dialog::ConflictChoice::Ask
+            );
+            let destination_after = workspace.read_with(vcx, |ws, cx| {
+                ws.copy_move_dialog
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .destination_value(cx)
+            });
+            assert_eq!(destination_after, destination_before);
+        });
+    }
+
+    /// `operations.default_conflict_policy` seeds the dialog's choice, and
+    /// a seeded Skip is applied without a prompt.
+    #[gpui::test]
+    fn f5_dialog_starts_on_the_configured_default_conflict_policy(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some("[operations]\ndefault_conflict_policy = \"skip\"\n"),
+            |workspace, vcx, _data_dir| {
+                let (_source_dir, dest_dir, _) = f5_conflict_fixture(&workspace, vcx);
+                vcx.dispatch_action(CopyDialog);
+                assert_eq!(
+                    f5_dialog_conflict_choice(&workspace, vcx),
+                    crate::copy_move_dialog::ConflictChoice::Policy(ConflictPolicy::Skip)
+                );
+                vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+                // Stops on whichever comes first, so a regression fails on
+                // the assertion below instead of timing out.
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some())
+                        || ws_queue_is_idle(&workspace, vcx)
+                });
+                assert!(
+                    !answer_any_open_conflict_prompt(&workspace, vcx),
+                    "a configured Skip must apply without a prompt"
+                );
+                assert_eq!(
+                    std::fs::read(dest_dir.path().join("a.bin")).unwrap(),
+                    b"what was already there",
+                    "Skip must leave the destination untouched"
+                );
+            },
+        );
+    }
+
+    /// If a conflict prompt is open, answers it "skip all" -- so the job's
+    /// executor is not left parked in the resolver when the caller's
+    /// assertion then fails -- and returns whether one was open.
+    fn answer_any_open_conflict_prompt(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> bool {
+        let open = workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some());
+        if open {
+            vcx.dispatch_action(ConflictSkipAll);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+        }
+        open
+    }
+
+    /// True once the queue holds at least one job and every job in it has
+    /// reached a terminal state.
+    fn ws_queue_is_idle(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool {
+        let jobs = workspace.read_with(vcx, |ws, _| ws.queue.snapshot());
+        !jobs.is_empty()
+            && jobs
+                .iter()
+                .all(|job| matches!(job.state, JobState::Terminal { .. }))
     }
 
     /// Two real, concurrently-running conflicting copy jobs

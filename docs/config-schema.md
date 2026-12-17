@@ -194,7 +194,7 @@ Validated with Python's `tomllib` — parses cleanly.
 | `operations.concurrency` | string or int | `"auto"` | `"auto"` \| 1–32 | Operation-worker pool size; `"auto"` = one worker per rotational device, up to four for NVMe (§8.2). |
 | `operations.delete_default` | enum | `"trash"` | `trash` \| `permanent` | Default target of the delete command. |
 | `operations.confirm_delete` | enum | `"always"` | `always` \| `non_empty_dirs` \| `never` | Confirmation prompt policy for deletes. |
-| `operations.default_conflict_policy` | enum | `"ask"` | `ask` \| `skip` \| `overwrite` \| `overwrite_if_older` \| `overwrite_if_different_size` \| `rename` \| `auto_rename` \| `abort` | Job-level default before any interactive "apply to all" answer (FR-OPS-04). |
+| `operations.default_conflict_policy` | enum | `"ask"` | `ask` \| `skip` \| `overwrite` \| `overwrite_if_older` \| `overwrite_if_different_size` \| `rename` \| `auto_rename` \| `abort` | The choice the F5/F6 dialog opens with for an existing destination name (FR-OPS-04); the dialog can change it per job (Ctrl+0 Ask, Ctrl+1 Skip, Ctrl+2 Overwrite, Ctrl+3 Auto-rename). `ask` opens the conflict prompt for each conflict, where "apply to all" is offered; any other value resolves every conflict of the job that way, with no prompt. `rename` behaves as `ask`, since the new name is typed into the prompt; an unrecognised value also behaves as `ask`. With `overwrite` (or `overwrite_if_older` / `overwrite_if_different_size`) the dialog opens on that choice, shown in `warning_fg`, and a plain Enter overwrites without a prompt. Paste (Ctrl+V) and drag-and-drop do not read this setting yet: they always ask. Read once at startup: a change takes effect on the next start, not on hot reload. |
 | `operations.journal_retention_days` | int | `7` | 0–3650 (0 = forever) | Age after which completed job journals under `~/.local/state/duet/jobs/` are pruned. |
 | `trash.enabled` | bool | `true` | — | Master switch for freedesktop trash (FR-CFG-07); when `false`, `delete_default` cannot be `trash`. |
 | `trash.use_top_level_on_other_mounts` | bool | `true` | — | Use `$topdir/.Trash-$uid` for deletes on non-home filesystems, per spec. |
@@ -441,6 +441,7 @@ scrollbar_track    = "#181825"
 accent             = "#89b4fa"
 error              = "#f38ba8"
 warning            = "#f9e2af"
+warning_fg         = "#f9e2af"
 success            = "#a6e3a1"
 info               = "#89dceb"
 link               = "#74c7ec"
@@ -497,6 +498,7 @@ not baked into the theme).
 | `scrollbar_thumb` / `scrollbar_track` | color | Scrollbar chrome. |
 | `accent` | color | Primary interactive accent (focus rings, active tab underline, progress default). |
 | `error` / `warning` / `success` / `info` | color | Status/severity colors used across dialogs, the operation tray, and inline diagnostics. |
+| `warning_fg` | color | Warning-coloured *text* (e.g. the F5/F6 dialog's conflict line when the choice overwrites without asking). Kept at WCAG AA (4.5:1) on `panel_bg_active`/`dialog_bg`; the light built-in uses `#7f5400`, since `warning` (`#df8e1d`) reads at about 2.3:1 there. |
 | `link` | color | Hyperlink-like text (e.g. paths in error messages). |
 | `dialog_bg` / `dialog_fg` | color | Modal overlay background/text (§9.5 dialogs). |
 | `tooltip_bg` / `tooltip_fg` | color | Tooltips and the pending-chord indicator (§9.4). |
