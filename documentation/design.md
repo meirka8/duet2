@@ -470,7 +470,7 @@ The most safety-critical component. Structure: **plan → execute → journal**.
 
 **Move.** Same `st_dev` → `renameat2`. Cross-device → copy, verify (if enabled), `fsync`, then unlink source. Never unlink before the destination is durable.
 
-**Metadata.** After content: mode, then xattrs (`listxattr`/`setxattr`, skipping `security.*` unless privileged and requested), POSIX ACLs, SELinux label, then timestamps *last* (`utimensat`, because writing xattrs perturbs ctime), then ownership if privileged.
+**Metadata.** After content, in this order: mode (with the owner-write bit added when xattrs follow), then xattrs other than ACLs (`listxattr`/`setxattr`, SELinux label included; `security.*` is meant to be skipped unless privileged and requested — today it is attempted and an `EPERM` degrades to a warning), then POSIX ACLs, then the mode again exactly as the source has it, then timestamps *last* (`utimensat`, because writing xattrs perturbs ctime), then ownership if privileged. The owner-write bit and the second mode exist because the kernel refuses a `user.` xattr on a file its owner cannot write, and because setting an ACL rewrites the permission bits; without them a read-only file with xattrs cannot be copied. A patch with no xattrs applies the mode once.
 
 **Hardlink graph.** A `HashMap<(dev, ino), VPath>` for the duration of a job; the second occurrence of an inode becomes a `Link` step rather than a second copy. This preserves the structure of e.g. a rsnapshot tree and is a thing users notice when it's missing.
 
@@ -807,7 +807,7 @@ Both are marked `Adopt, friction flagged` in the table below rather than `Adopt`
 
 ### A.4 Additions beyond TC (net-new bindings; not in `docs/keymap-tc.csv` because they are not TC bindings)
 
-These four are Duet-only additions layered on top of the TC-faithful base, chosen because they occupy chords TC does **not** claim at the panel level (so nothing gets clobbered) and each maps to an extremely well-established, near-universal Linux desktop convention:
+These are Duet-only additions layered on top of the TC-faithful base, chosen because they occupy chords TC does **not** claim in their context (so nothing gets clobbered) and, where one exists, follow a well-established Linux desktop convention:
 
 | Key | Command | Rationale |
 |---|---|---|
@@ -823,6 +823,8 @@ These four are Duet-only additions layered on top of the TC-faithful base, chose
 | `Alt+E/X/V/W/O/B/K/H/Y/M`, `Ctrl+E` (Find Files dialog) | the dialog's switches (`search.by_regex`, ...) | Name regex, text regex, case, whole words, not containing, skip binary, files/dirs, hidden, follow symlinks, one filesystem; `Ctrl+E` cycles the text encoding as in the viewer. TC's own dialog uses `Alt+letter` accelerators on its checkboxes, but its letters are not in the source table; these are Duet's, picked so no text-field binding is shadowed. `Alt+L` (feed to panel) is TC's "Feed to listbox" accelerator. Added with T-5.3.7. |
 | `Ctrl+0` / `Ctrl+1` / `Ctrl+2` / `Ctrl+3` (F5/F6 dialog) | conflict choice: Ask / Skip / Overwrite / Auto-rename | **A deviation in form, not in default.** TC's copy dialog has an "Overwrite" dropdown that starts on "Ask user"; Duet's dialog has no dropdown, so the four common choices are chords scoped to the dialog (digits alone must stay typeable in the destination field). The dialog starts on `operations.default_conflict_policy`, which is `ask` like TC. If that setting is changed to `overwrite`, the dialog opens on Overwrite (shown in `warning_fg`) and a plain Enter overwrites without a prompt. Ask hands each conflict to the per-conflict prompt; any other choice applies to every conflict of the job. |
 | `Enter` / `Tab` (Find Files result list) | `search.open_result` / `dlg.next_field` | Enter goes to the result (TC's "Go to file"); Tab walks the fields and then the list. Added with T-5.3.7. |
+| `Ctrl+Up` / `Ctrl+Down` (operation manager) | `ops.queue.reorder_up` / `ops.queue.reorder_down` | Move the waiting job under the cursor one place earlier or later in the queue (FR-OPS-02). TC's background-transfer queue has no reorder keys; `Ctrl+Up`/`Ctrl+Down` is the common "move item" chord, and plain `Up`/`Down` already move the cursor. A job that has started or finished cannot be moved and the manager says so. The palette runs both while the manager is open. Added with the G3 queue controls. |
+| `Shift+R` (operation manager) | `ops.queue.resume_all` | Resume the queue after it paused because a disk was full (FR-OPS-02, design.md §9.3). Next to `R` (resume the job under the cursor). Jobs paused by hand stay paused. Added with the G3 queue controls. |
 
 Except `F9` (see its row), none of these override existing P1 muscle memory, since TC never claimed the chords in the first place — they're pure additions, not deviations, and are listed here rather than in `docs/keymap-tc.csv` because that file is scoped to TC's *own* keymap, not Duet's superset.
 

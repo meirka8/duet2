@@ -149,7 +149,7 @@ pub use journal::{Journal, JournalReader, JournalRecord, RecoveryReport, StepOut
 pub use mover::plan_move;
 pub use plan::{Plan, PlanOptions, PlanTotals};
 pub use planner::{CancelToken, PlannerError, plan_copy};
-pub use queue::{QueueError, QueueManager};
+pub use queue::{QueueError, QueueManager, QueueMove};
 pub use recovery::{
     ResumePlan, discard_orphaned_partials, orphaned_partial_path, plan_from_recovery,
     prepare_resume,

@@ -8,6 +8,7 @@
 //! sampling atomic counters — decoupled from I/O chunk size so throughput
 //! never distorts the refresh rate."
 
+use duet_types::VPath;
 use serde::{Deserialize, Serialize};
 
 use crate::conflict::ConflictPrompt;
@@ -108,8 +109,11 @@ pub enum JobEvent {
     },
     /// The whole queue paused because a step hit `ErrorKind::Space`
     /// (design.md §9.3: "pause the whole queue, not just the job").
+    /// `path` is the path the failing operation reported, when it
+    /// reported one: what the UI names as the full filesystem.
     QueuePausedForSpace {
         job_id: JobId,
+        path: Option<VPath>,
     },
     Paused {
         job_id: JobId,
@@ -141,7 +145,7 @@ impl JobEvent {
             | JobEvent::StepSkipped { job_id, .. }
             | JobEvent::StepFailed { job_id, .. }
             | JobEvent::ConflictDetected { job_id, .. }
-            | JobEvent::QueuePausedForSpace { job_id }
+            | JobEvent::QueuePausedForSpace { job_id, .. }
             | JobEvent::Paused { job_id }
             | JobEvent::Resumed { job_id }
             | JobEvent::Finished { job_id, .. } => *job_id,

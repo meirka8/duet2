@@ -41,6 +41,7 @@ mod path_bar;
 mod recovery_dialog;
 mod rename_dialog;
 mod search_dialog;
+mod space_pause;
 mod theme_controller;
 mod trash_dialog;
 mod tree_view;

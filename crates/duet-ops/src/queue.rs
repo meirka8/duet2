@@ -35,7 +35,17 @@
 //! changes a still-`Queued` job's priority
 //! (`Err(QueueError::NotQueued)` otherwise). A job that has already
 //! started has no meaningful "place in line" left to move; the queue only
-//! orders jobs that haven't started yet.
+//! orders jobs that haven't started yet. [`QueueManager::move_queued`] is
+//! the one-step "move this waiting job one place" a UI uses: it swaps the
+//! job's `(priority, submission order)` key with its neighbour's under one
+//! lock, so nothing else moves and nothing starts in between.
+//!
+//! # Threads
+//!
+//! No method does I/O or needs a Tokio context on the calling thread: a
+//! job is started by spawning onto the runtime the queue was built with
+//! ([`QueueManager::with_runtime`]), and its journal is opened inside that
+//! task. A UI thread can call every method.
 //!
 //! # Queue-wide `ENOSPC` propagation
 //!
@@ -72,6 +82,7 @@ use std::sync::{Arc, Mutex};
 
 use duet_types::{ErrorKind, Result, Timestamp};
 use duet_vfs::FileSystem;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::conflict::ConflictResolver;
@@ -136,6 +147,15 @@ struct QueueState {
     space_paused_jobs: HashSet<JobId>,
 }
 
+/// Which way [`QueueManager::move_queued`] moves a waiting job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueMove {
+    /// One place nearer the front: it starts sooner.
+    Earlier,
+    /// One place further back.
+    Later,
+}
+
 /// A running, in-memory multi-job scheduler over [`crate::executor::execute`].
 /// See the module doc comment for the full design.
 pub struct QueueManager {
@@ -145,14 +165,32 @@ pub struct QueueManager {
     /// are — see [`JobEvent::job_id`]), forwarded here as they happen —
     /// one channel a UI subscribes to instead of one per job.
     events: mpsc::UnboundedSender<JobEvent>,
+    /// The runtime every job runs on. Starting a job spawns onto it
+    /// explicitly, and the job's journal is opened inside that task, so
+    /// no `QueueManager` method does filesystem I/O or needs a Tokio
+    /// context on the calling thread -- a UI thread can call any of them.
+    runtime: Handle,
 }
 
 impl QueueManager {
+    /// A queue whose jobs run on the current Tokio runtime. Panics if
+    /// called outside one; a caller on another thread (a UI thread) uses
+    /// [`QueueManager::with_runtime`].
     pub fn new(max_concurrent: usize, events: mpsc::UnboundedSender<JobEvent>) -> Self {
+        Self::with_runtime(max_concurrent, events, Handle::current())
+    }
+
+    /// A queue whose jobs run on `runtime`.
+    pub fn with_runtime(
+        max_concurrent: usize,
+        events: mpsc::UnboundedSender<JobEvent>,
+        runtime: Handle,
+    ) -> Self {
         QueueManager {
             state: Arc::new(Mutex::new(QueueState::default())),
             max_concurrent: max_concurrent.max(1),
             events,
+            runtime,
         }
     }
 
@@ -201,7 +239,12 @@ impl QueueManager {
                 },
             );
         }
-        try_start_next(&self.state, self.max_concurrent, &self.events);
+        try_start_next(
+            &self.state,
+            self.max_concurrent,
+            &self.events,
+            &self.runtime,
+        );
         id
     }
 
@@ -216,6 +259,48 @@ impl QueueManager {
         }
         entry.job.priority = priority;
         Ok(())
+    }
+
+    /// Moves a still-`Queued` job one place earlier or later among the
+    /// waiting jobs, in the order the scheduler starts them
+    /// (`(priority, submission order)`). The two neighbours swap their
+    /// whole ordering keys under one lock, so no other waiting job changes
+    /// place, no priority is renumbered (a "queue it" job keeps its place
+    /// behind "run now" jobs it was not moved past), and nothing can start
+    /// between the read and the write. `Ok(false)` if the job is already
+    /// first (or last); `Err(QueueError::NotQueued)` once it has started.
+    pub fn move_queued(&self, id: JobId, direction: QueueMove) -> Result<bool, QueueError> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.jobs.get(&id).ok_or(QueueError::NotFound(id))?;
+        if !matches!(entry.job.state, JobState::Queued) {
+            return Err(QueueError::NotQueued(id));
+        }
+        let mut waiting: Vec<(i32, u64, JobId)> = state
+            .jobs
+            .values()
+            .filter(|e| matches!(e.job.state, JobState::Queued))
+            .map(|e| (e.job.priority, e.seq, e.job.id))
+            .collect();
+        waiting.sort_unstable_by_key(|&(priority, seq, _)| (priority, seq));
+        let Some(ix) = waiting.iter().position(|&(_, _, job)| job == id) else {
+            return Err(QueueError::NotQueued(id));
+        };
+        let other = match direction {
+            QueueMove::Earlier => ix.checked_sub(1),
+            QueueMove::Later => Some(ix + 1).filter(|&next| next < waiting.len()),
+        };
+        let Some(other) = other else {
+            return Ok(false);
+        };
+        let (priority_a, seq_a, id_a) = waiting[ix];
+        let (priority_b, seq_b, id_b) = waiting[other];
+        for (job, priority, seq) in [(id_a, priority_b, seq_b), (id_b, priority_a, seq_a)] {
+            if let Some(entry) = state.jobs.get_mut(&job) {
+                entry.job.priority = priority;
+                entry.seq = seq;
+            }
+        }
+        Ok(true)
     }
 
     /// Pauses a `Running` job (or is a no-op on an already-`Paused` one).
@@ -283,7 +368,12 @@ impl QueueManager {
                     report,
                 });
                 drop(state);
-                try_start_next(&self.state, self.max_concurrent, &self.events);
+                try_start_next(
+                    &self.state,
+                    self.max_concurrent,
+                    &self.events,
+                    &self.runtime,
+                );
                 Ok(())
             }
             JobState::Running { .. } | JobState::Paused { .. } => {
@@ -312,14 +402,23 @@ impl QueueManager {
                 }
             }
         }
-        try_start_next(&self.state, self.max_concurrent, &self.events);
+        try_start_next(
+            &self.state,
+            self.max_concurrent,
+            &self.events,
+            &self.runtime,
+        );
     }
 
     /// A point-in-time snapshot of every job the queue knows about — the
-    /// "tray in the status bar showing aggregate progress" view.
+    /// "tray in the status bar showing aggregate progress" view — sorted
+    /// by the scheduler's own `(priority, submission order)` key, so the
+    /// `Queued` jobs in it are in the order they will start.
     pub fn snapshot(&self) -> Vec<Job> {
         let state = self.state.lock().unwrap();
-        state.jobs.values().map(|e| e.job.clone()).collect()
+        let mut entries: Vec<&JobEntry> = state.jobs.values().collect();
+        entries.sort_by_key(|e| (e.job.priority, e.seq));
+        entries.into_iter().map(|e| e.job.clone()).collect()
     }
 
     pub fn job(&self, id: JobId) -> Option<Job> {
@@ -336,6 +435,7 @@ fn try_start_next(
     state: &Arc<Mutex<QueueState>>,
     max_concurrent: usize,
     events: &mpsc::UnboundedSender<JobEvent>,
+    runtime: &Handle,
 ) {
     loop {
         let started = {
@@ -375,6 +475,7 @@ fn try_start_next(
                     Arc::clone(state),
                     max_concurrent,
                     events.clone(),
+                    runtime.clone(),
                     id,
                     kind,
                     plan,
@@ -401,6 +502,7 @@ fn spawn_job(
     state: Arc<Mutex<QueueState>>,
     max_concurrent: usize,
     events: mpsc::UnboundedSender<JobEvent>,
+    runtime: Handle,
     id: JobId,
     kind: JobKind,
     plan: Plan,
@@ -410,47 +512,25 @@ fn spawn_job(
     resolver: Option<Arc<dyn ConflictResolver>>,
     control: ExecutionControl,
 ) {
-    let journal = match Journal::open(id, &state_dir) {
-        Ok(j) => j,
-        Err(e) => {
-            // Mirrors `execute()`'s own precedent for a failed
-            // `JobStarted` append: nothing durable was promised yet, so
-            // fail the job outright rather than run steps a crash right
-            // now could never recover context for.
-            let mut guard = state.lock().unwrap();
-            if let Some(entry) = guard.jobs.get_mut(&id) {
-                let now = Timestamp::from(std::time::SystemTime::now());
-                let report = JobReport {
-                    started_at: None,
-                    finished_at: Some(now),
-                    errors: vec![StepFailure {
-                        step_index: 0,
-                        path: None,
-                        kind: ErrorKind::Fatal,
-                        message: format!("failed to open journal: {e}"),
-                    }],
-                    ..JobReport::default()
-                };
-                entry.job.state = JobState::Terminal {
-                    outcome: JobOutcome::Failed,
-                    report: report.clone(),
-                };
-                let _ = events.send(JobEvent::Finished {
-                    job_id: id,
-                    outcome: JobOutcome::Failed,
-                    report,
-                });
+    let task_runtime = runtime.clone();
+    runtime.spawn(async move {
+        let runtime = task_runtime;
+        // Opening the journal creates directories and fsyncs: blocking
+        // I/O, kept off whatever thread started the job.
+        let opened = tokio::task::spawn_blocking(move || Journal::open(id, &state_dir))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|opened| opened.map_err(|e| e.to_string()));
+        let journal = match opened {
+            Ok(journal) => journal,
+            Err(e) => {
+                fail_unstarted_job(&state, &events, id, format!("failed to open journal: {e}"));
+                try_start_next(&state, max_concurrent, &events, &runtime);
+                return;
             }
-            guard.running = guard.running.saturating_sub(1);
-            drop(guard);
-            try_start_next(&state, max_concurrent, &events);
-            return;
-        }
-    };
+        };
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
-    tokio::spawn(async move {
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let exec_handle = tokio::spawn(execute(
             fs,
             id,
@@ -484,8 +564,45 @@ fn spawn_job(
         }
         // A slot may now be free (or a slot held by `id`, if it was
         // itself space-paused) -- give the scheduler another chance.
-        try_start_next(&state, max_concurrent, &events);
+        try_start_next(&state, max_concurrent, &events, &runtime);
     });
+}
+
+/// Ends a job whose journal could not be opened. Mirrors `execute()`'s
+/// own precedent for a failed `JobStarted` append: nothing durable was
+/// promised yet, so the job fails outright rather than run steps a crash
+/// could never recover context for. Frees the job's slot.
+fn fail_unstarted_job(
+    state: &Arc<Mutex<QueueState>>,
+    events: &mpsc::UnboundedSender<JobEvent>,
+    id: JobId,
+    message: String,
+) {
+    let mut guard = state.lock().unwrap();
+    if let Some(entry) = guard.jobs.get_mut(&id) {
+        let now = Timestamp::from(std::time::SystemTime::now());
+        let report = JobReport {
+            started_at: None,
+            finished_at: Some(now),
+            errors: vec![StepFailure {
+                step_index: 0,
+                path: None,
+                kind: ErrorKind::Fatal,
+                message,
+            }],
+            ..JobReport::default()
+        };
+        entry.job.state = JobState::Terminal {
+            outcome: JobOutcome::Failed,
+            report: report.clone(),
+        };
+        let _ = events.send(JobEvent::Finished {
+            job_id: id,
+            outcome: JobOutcome::Failed,
+            report,
+        });
+    }
+    guard.running = guard.running.saturating_sub(1);
 }
 
 /// Updates `id`'s [`JobState`] to reflect one observed [`JobEvent`].
@@ -969,7 +1086,7 @@ mod tests {
         // `ErrorKind::Space`.
         let saw_space_pause = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let JobEvent::QueuePausedForSpace { job_id } = rx.recv().await.unwrap() {
+                if let JobEvent::QueuePausedForSpace { job_id, .. } = rx.recv().await.unwrap() {
                     break job_id;
                 }
             }
@@ -1015,5 +1132,124 @@ mod tests {
         }
         assert_eq!(outcomes.get(&id_a), Some(&JobOutcome::Completed));
         assert_eq!(outcomes.get(&id_b), Some(&JobOutcome::Completed));
+    }
+
+    /// Every `QueueManager` method may be called from a thread that is not
+    /// a Tokio worker and has no runtime entered (a UI thread): starting a
+    /// job spawns onto the queue's own runtime, and the journal is opened
+    /// inside that task. Before this, `enqueue` with a free slot (and
+    /// `resume_queue`, and `cancel` in a narrow window) panicked there in
+    /// `tokio::spawn`.
+    #[test]
+    fn a_job_starts_from_a_thread_outside_the_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let queue = QueueManager::with_runtime(1, tx, runtime.handle().clone());
+
+        let src = make_source(root.path(), "a");
+        let dst = root.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let plan = runtime.block_on(small_copy_plan(&*fs, &src, &dst));
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let id = queue.enqueue(
+            JobKind::Copy,
+            plan,
+            0,
+            fs,
+            state_dir.path().to_path_buf(),
+            1,
+            None,
+        );
+        queue.resume_queue();
+
+        let outcome = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(JobEvent::Finished {
+                        job_id, outcome, ..
+                    }) = rx.recv().await
+                        && job_id == id
+                    {
+                        break outcome;
+                    }
+                }
+            })
+            .await
+            .expect("the job never finished")
+        });
+        assert_eq!(outcome, JobOutcome::Completed);
+        assert_eq!(
+            std::fs::read(dst.join("a").join("a.txt")).unwrap(),
+            b"hello"
+        );
+    }
+
+    /// `move_queued` swaps a waiting job with its neighbour in start
+    /// order and nothing else: a "queue it" job (priority 10, the F5/F6
+    /// dialog's choice) moved ahead of one "run now" job does not jump the
+    /// others, and the jobs it did not pass keep their priorities.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn move_queued_swaps_one_neighbour_across_mixed_priorities() {
+        let root = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        // Holds the one slot for the whole test; cancelled at the end.
+        let slow = slow_fs(Duration::from_secs(5));
+        let fast: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let queue = QueueManager::new(1, tx);
+
+        let enqueue = |name: &str, priority: i32, fs: Arc<dyn FileSystem>| {
+            let src = make_source(root.path(), name);
+            let dst = root.path().join(format!("dst-{name}"));
+            std::fs::create_dir(&dst).unwrap();
+            let state_dir = state_dir.path().to_path_buf();
+            let queue = &queue;
+            async move {
+                let plan = small_copy_plan(&*fs, &src, &dst).await;
+                queue.enqueue(JobKind::Copy, plan, priority, fs, state_dir, 1, None)
+            }
+        };
+        let holder = enqueue("holder", 0, Arc::clone(&slow)).await;
+        let a = enqueue("a", 0, Arc::clone(&fast)).await;
+        let b = enqueue("b", 10, Arc::clone(&fast)).await;
+        let c = enqueue("c", 0, Arc::clone(&fast)).await;
+        let d = enqueue("d", 0, Arc::clone(&fast)).await;
+
+        let waiting = |queue: &QueueManager| -> Vec<JobId> {
+            queue
+                .snapshot()
+                .into_iter()
+                .filter(|job| matches!(job.state, JobState::Queued))
+                .map(|job| job.id)
+                .collect()
+        };
+        assert_eq!(waiting(&queue), vec![a, c, d, b]);
+
+        assert!(queue.move_queued(b, QueueMove::Earlier).unwrap());
+        assert_eq!(waiting(&queue), vec![a, c, b, d]);
+        assert_eq!(queue.job(a).unwrap().priority, 0);
+        assert_eq!(queue.job(c).unwrap().priority, 0);
+
+        assert!(queue.move_queued(a, QueueMove::Later).unwrap());
+        assert_eq!(waiting(&queue), vec![c, a, b, d]);
+
+        assert!(!queue.move_queued(c, QueueMove::Earlier).unwrap());
+        assert!(!queue.move_queued(d, QueueMove::Later).unwrap());
+        assert!(matches!(
+            queue.move_queued(holder, QueueMove::Later),
+            Err(QueueError::NotQueued(_))
+        ));
+        assert_eq!(waiting(&queue), vec![c, a, b, d]);
+
+        for id in [holder, a, b, c, d] {
+            queue.cancel(id).unwrap();
+        }
     }
 }

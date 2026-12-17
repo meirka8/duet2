@@ -995,6 +995,11 @@ pub struct Workspace {
     /// ever enqueued, never freed.
     job_progress: HashMap<JobId, ProgressSnapshot>,
 
+    /// The queue-wide out-of-space pause (FR-OPS-02, T-5.1.10): its
+    /// toast, the manager's banner and what `resume_queue` clears. See
+    /// `crate::space_pause`.
+    space_pause: crate::space_pause::SpacePause,
+
     /// `Some` while the T-5.2.2 operation manager overlay (FR-OPS-02/03)
     /// is open -- constructed fresh on every `open_operation_manager`,
     /// dropped on close. Mirrors `copy_move_dialog`'s own field exactly,
@@ -1346,9 +1351,10 @@ impl Workspace {
         // field's own doc comment for what happens when it's `None`.
         let (queue_events_tx, mut queue_events_rx) =
             tokio::sync::mpsc::unbounded_channel::<JobEvent>();
-        let queue = Arc::new(QueueManager::new(
+        let queue = Arc::new(QueueManager::with_runtime(
             COPY_MOVE_QUEUE_MAX_CONCURRENT,
             queue_events_tx,
+            tokio_handle.clone(),
         ));
         let state_dir = duet_config::paths::duet_state_dir().ok();
 
@@ -1488,6 +1494,9 @@ impl Workspace {
                             // unboundedly growing map otherwise).
                             this.job_progress.remove(&job_id);
                         }
+                        JobEvent::QueuePausedForSpace { path, .. } => {
+                            this.on_queue_paused_for_space(path, cx);
+                        }
                         JobEvent::ConflictDetected { job_id, prompt } => {
                             // A real interactive answer is T-5.2.3's own
                             // scope, not this task's -- logged (deliberately
@@ -1588,6 +1597,7 @@ impl Workspace {
             queue,
             state_dir,
             job_progress: HashMap::new(),
+            space_pause: Default::default(),
             operation_manager: None,
             operation_manager_previous_focus: None,
             job_report_dialog: None,
@@ -1895,6 +1905,31 @@ impl Workspace {
             }
             "tab.new" => {
                 panel.update(cx, |panel, cx| panel.new_tab(window, cx));
+                true
+            }
+            "ops.queue.resume_all" => {
+                self.resume_queue_after_space(cx);
+                true
+            }
+            "ops.queue.reorder_up" | "ops.queue.reorder_down" => {
+                // Acts on the operation manager's cursor row, so it needs
+                // the manager open (the palette can be opened over it).
+                let direction = if id.as_str() == "ops.queue.reorder_up" {
+                    duet_ops::QueueMove::Earlier
+                } else {
+                    duet_ops::QueueMove::Later
+                };
+                match self.operation_manager.clone() {
+                    Some(manager) => {
+                        manager.update(cx, |manager, cx| manager.move_selected(direction, cx));
+                    }
+                    None => self.push_pending_notice(
+                        NoticeLevel::Warning,
+                        "Open the operation manager (Ctrl+O) and put the cursor on a waiting \
+                         job to move it.",
+                        cx,
+                    ),
+                }
                 true
             }
             "tab.close" => {
@@ -4148,6 +4183,48 @@ impl Workspace {
         self.job_progress.get(&id).copied()
     }
 
+    /// `JobEvent::QueuePausedForSpace` (FR-OPS-02, T-5.1.10): records the
+    /// pause and shows the generic toast at once, then names the full
+    /// filesystem off the UI thread and replaces the toast when the name
+    /// comes back. See `crate::space_pause`.
+    fn on_queue_paused_for_space(&mut self, path: Option<VPath>, cx: &mut Context<Self>) {
+        let generation = self.space_pause.begin();
+        cx.notify();
+        let Some(path) = path else {
+            return;
+        };
+        let lookup = self
+            .tokio_handle
+            .spawn_blocking(move || crate::space_pause::filesystem_label(&path));
+        cx.spawn(async move |this, cx| {
+            let label = lookup.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.space_pause.resolved(generation, label);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `ops.queue.resume_all` (`Shift+R` in the operation manager, or the
+    /// palette): releases the queue-wide space pause -- resumes the jobs
+    /// the queue paused for space and lets held-back queued jobs start --
+    /// and takes the toast and banner down. A job the user paused
+    /// themselves stays paused (`QueueManager::resume_queue`).
+    pub(crate) fn resume_queue_after_space(&mut self, cx: &mut Context<Self>) {
+        // No I/O here: a job `resume_queue` starts is spawned onto the
+        // queue's own runtime, which opens its journal there.
+        self.queue.resume_queue();
+        self.space_pause.clear();
+        cx.notify();
+    }
+
+    /// The operation manager's banner text while the queue is paused for
+    /// space.
+    pub(crate) fn space_pause_banner(&self) -> Option<String> {
+        self.space_pause.banner_text()
+    }
+
     /// The status-bar tray's own aggregate line (T-5.2.2, FR-OPS-02:
     /// "a tray in the status bar showing aggregate progress"). `None`
     /// renders nothing at all -- see [`crate::operation_manager::
@@ -4506,6 +4583,7 @@ impl Render for Workspace {
             };
             window.push_notification(toast, cx);
         }
+        self.space_pause.apply_pending(window, cx);
 
         // T-5.2.1 (post-UAT): a finished copy/move job means either panel
         // may now be showing stale rows -- sources that moved away,
@@ -6173,8 +6251,9 @@ mod tests {
     // `OpenOperationManager`, defined right in this file and already
     // reachable via `use super::*;` below) they need naming explicitly.
     use crate::operation_manager::{
-        OperationManagerCursorDown, OperationManagerCursorUp, OperationManagerOpenReport,
-        OperationManagerPauseSelected, OperationManagerResumeSelected,
+        OperationManagerCancelSelected, OperationManagerCursorDown, OperationManagerCursorUp,
+        OperationManagerMoveEarlier, OperationManagerMoveLater, OperationManagerOpenReport,
+        OperationManagerPauseSelected, OperationManagerResumeQueue, OperationManagerResumeSelected,
     };
     // T-5.2.4's own overlay-internal actions -- same reasoning as the
     // `operation_manager` import right above: declared in
@@ -8904,6 +8983,337 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(5))
             .expect("plan_copy + enqueue must complete quickly even with a slowed FileSystem")
+    }
+
+    /// A `FileSystem` test double whose `open_read` fails with
+    /// `ErrorKind::Space` while `full` is set -- the injected ENOSPC
+    /// `duet-ops`'s own queue tests use (`SlowFs::space_failing`), for the
+    /// FR-OPS-02 out-of-space tests below. Everything else is `LocalFs`.
+    struct SpaceFullFs {
+        inner: LocalFs,
+        full: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl FileSystem for SpaceFullFs {
+        fn scheme(&self) -> &'static str {
+            self.inner.scheme()
+        }
+        fn caps(&self) -> duet_types::Caps {
+            self.inner.caps()
+        }
+        fn read_dir(
+            &self,
+            p: &VPath,
+            opts: ListOpts,
+        ) -> futures_util::stream::BoxStream<'_, duet_types::Result<Vec<duet_vfs::DirEntry>>>
+        {
+            self.inner.read_dir(p, opts)
+        }
+        async fn stat(&self, p: &VPath, follow: bool) -> duet_types::Result<duet_types::Metadata> {
+            self.inner.stat(p, follow).await
+        }
+        async fn volume_stats(&self, p: &VPath) -> duet_types::Result<duet_vfs::VolumeStats> {
+            self.inner.volume_stats(p).await
+        }
+        async fn open_read(
+            &self,
+            p: &VPath,
+        ) -> duet_types::Result<Box<dyn duet_vfs::AsyncReadSeek>> {
+            if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Box::new(
+                    duet_types::VfsError::new(duet_types::ErrorKind::Space, "injected ENOSPC")
+                        .with_path(p.clone()),
+                ));
+            }
+            self.inner.open_read(p).await
+        }
+        async fn open_write(
+            &self,
+            p: &VPath,
+            o: duet_vfs::WriteOpts,
+        ) -> duet_types::Result<Box<dyn duet_vfs::AsyncWriteCommit>> {
+            self.inner.open_write(p, o).await
+        }
+        async fn create_dir(
+            &self,
+            p: &VPath,
+            mode: Option<duet_vfs::Mode>,
+        ) -> duet_types::Result<()> {
+            self.inner.create_dir(p, mode).await
+        }
+        async fn remove(&self, p: &VPath, kind: duet_vfs::RemoveKind) -> duet_types::Result<()> {
+            self.inner.remove(p, kind).await
+        }
+        async fn rename(
+            &self,
+            from: &VPath,
+            to: &VPath,
+            flags: duet_vfs::RenameFlags,
+        ) -> duet_types::Result<()> {
+            self.inner.rename(from, to, flags).await
+        }
+        async fn link(&self, source: &VPath, dest: &VPath) -> duet_types::Result<()> {
+            self.inner.link(source, dest).await
+        }
+        async fn symlink(&self, target: &str, link_path: &VPath) -> duet_types::Result<()> {
+            self.inner.symlink(target, link_path).await
+        }
+        async fn set_meta(&self, p: &VPath, m: &duet_types::MetaPatch) -> duet_types::Result<()> {
+            self.inner.set_meta(p, m).await
+        }
+        fn watch(
+            &self,
+            p: &VPath,
+        ) -> duet_types::Result<futures_util::stream::BoxStream<'_, duet_vfs::ChangeEvent>>
+        {
+            self.inner.watch(p)
+        }
+        async fn server_side_copy(
+            &self,
+            _from: &VPath,
+            _to: &VPath,
+            _on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+        ) -> duet_types::Result<duet_vfs::CopyOutcome> {
+            // Forces the naive copy, whose first call is `open_read`.
+            Ok(duet_vfs::CopyOutcome::Unsupported)
+        }
+    }
+
+    /// FR-OPS-02 / T-5.1.10: a job that runs out of space pauses the
+    /// whole queue; the workspace names the full filesystem in its notice
+    /// and the manager's banner; a job enqueued meanwhile waits; `Shift+R`
+    /// in the manager resumes the queue, and both jobs then complete.
+    #[gpui::test]
+    fn space_pause_shows_notice_and_resume_queue_restarts_queued_jobs(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let source_a = tempfile::tempdir().unwrap();
+            let dest_a = tempfile::tempdir().unwrap();
+            let source_b = tempfile::tempdir().unwrap();
+            let dest_b = tempfile::tempdir().unwrap();
+            std::fs::write(source_a.path().join("a.bin"), vec![1u8; 4096]).unwrap();
+            std::fs::write(source_b.path().join("b.bin"), vec![2u8; 4096]).unwrap();
+
+            let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
+                (
+                    ws.queue.clone(),
+                    ws.state_dir
+                        .clone()
+                        .expect("test env always resolves a state dir"),
+                    ws.tokio_handle.clone(),
+                )
+            });
+            let full = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let fs_a: Arc<dyn FileSystem> = Arc::new(SpaceFullFs {
+                inner: LocalFs,
+                full: full.clone(),
+            });
+            let src_a = crate::file_table::local_vpath(source_a.path()).unwrap();
+            let dst_a = crate::file_table::local_vpath(dest_a.path()).unwrap();
+            let id_a = enqueue_slow_copy(
+                &tokio_handle,
+                queue.clone(),
+                fs_a,
+                src_a,
+                dst_a.clone(),
+                state_dir.clone(),
+            );
+
+            // The notice names the filesystem holding the destination.
+            let expected = crate::space_pause::filesystem_label(&dst_a);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| {
+                    ws.space_pause.is_paused() && ws.space_pause.notice_text().contains(&expected)
+                })
+            });
+            // One toast, and it stays: nothing else has finished yet.
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(vcx.update(|window, cx| window.notifications(cx).len()), 1);
+
+            // A job enqueued while the queue is paused does not start.
+            let src_b = crate::file_table::local_vpath(source_b.path()).unwrap();
+            let dst_b = crate::file_table::local_vpath(dest_b.path()).unwrap();
+            let id_b = enqueue_slow_copy(
+                &tokio_handle,
+                queue.clone(),
+                Arc::new(LocalFs),
+                src_b,
+                dst_b,
+                state_dir,
+            );
+            assert_eq!(queue.job(id_b).unwrap().state, JobState::Queued);
+
+            focus_left_panel(&workspace, vcx);
+            vcx.dispatch_action(OpenOperationManager);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let state = workspace
+                .read_with(vcx, |ws, _| ws.operation_manager.clone())
+                .expect("Ctrl+O must open the manager");
+            let banner = state.read_with(vcx, |s, cx| s.banner_for_test(cx));
+            assert!(
+                banner.as_deref().is_some_and(|b| b.contains(&expected)),
+                "the manager must say which disk is full, got {banner:?}"
+            );
+
+            // "The user freed some space."
+            full.store(false, std::sync::atomic::Ordering::SeqCst);
+            vcx.dispatch_action(OperationManagerResumeQueue);
+
+            for id in [id_a, id_b] {
+                wait_until(vcx, |_vcx| {
+                    matches!(
+                        queue.job(id).map(|j| j.state),
+                        Some(JobState::Terminal {
+                            outcome: JobOutcome::Completed,
+                            ..
+                        })
+                    )
+                });
+            }
+            assert_eq!(
+                std::fs::read(
+                    dest_a
+                        .path()
+                        .join(source_a.path().file_name().unwrap())
+                        .join("a.bin")
+                )
+                .unwrap()
+                .len(),
+                4096
+            );
+            workspace.read_with(vcx, |ws, _| assert!(!ws.space_pause.is_paused()));
+            assert_eq!(state.read_with(vcx, |s, cx| s.banner_for_test(cx)), None);
+
+            // The out-of-space toast is gone; what is left is the two
+            // jobs' own "Finished" toasts. Both `Finished` events are
+            // already queued, so running until parked delivers them; the
+            // clock advance lets the dismissed toast's 150 ms close
+            // animation end (the finished toasts' 5 s autohide does not).
+            vcx.run_until_parked();
+            vcx.executor().advance_clock(Duration::from_millis(200));
+            vcx.run_until_parked();
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(
+                vcx.update(|window, cx| window.notifications(cx).len()),
+                2,
+                "only the two jobs' Finished toasts may remain"
+            );
+        });
+    }
+
+    /// FR-OPS-02 / T-5.2.2: `Ctrl+Up` moves a waiting job one place
+    /// earlier in the real queue, the manager lists waiting jobs in the
+    /// order they will start, and a move on a job that has started is
+    /// refused with a hint. The queue is held by an out-of-space pause so
+    /// the waiting jobs stay waiting for as long as the test needs.
+    #[gpui::test]
+    fn operation_manager_reorders_waiting_jobs_and_refuses_a_started_one(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dirs: Vec<_> = (0..4)
+                .map(|i| {
+                    let source = tempfile::tempdir().unwrap();
+                    std::fs::write(source.path().join(format!("f{i}.bin")), vec![0u8; 64]).unwrap();
+                    (source, tempfile::tempdir().unwrap())
+                })
+                .collect();
+            let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
+                (
+                    ws.queue.clone(),
+                    ws.state_dir
+                        .clone()
+                        .expect("test env always resolves a state dir"),
+                    ws.tokio_handle.clone(),
+                )
+            });
+            let full = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let fs: Arc<dyn FileSystem> = Arc::new(SpaceFullFs {
+                inner: LocalFs,
+                full: full.clone(),
+            });
+            let enqueue = |ix: usize| {
+                let (source, dest) = &dirs[ix];
+                enqueue_slow_copy(
+                    &tokio_handle,
+                    queue.clone(),
+                    fs.clone(),
+                    crate::file_table::local_vpath(source.path()).unwrap(),
+                    crate::file_table::local_vpath(dest.path()).unwrap(),
+                    state_dir.clone(),
+                )
+            };
+            let started = enqueue(0);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.space_pause.is_paused())
+            });
+            let first = enqueue(1);
+            let second = enqueue(2);
+            let extra = enqueue(3);
+
+            focus_left_panel(&workspace, vcx);
+            vcx.dispatch_action(OpenOperationManager);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let state = workspace
+                .read_with(vcx, |ws, _| ws.operation_manager.clone())
+                .expect("Ctrl+O must open the manager");
+            let order = |vcx: &mut VisualTestContext| {
+                state.read_with(vcx, |s, _| {
+                    s.jobs_for_test().iter().map(|j| j.id).collect::<Vec<_>>()
+                })
+            };
+            assert_eq!(order(vcx), vec![started, first, second, extra]);
+
+            // `C` on a waiting job cancels it without it ever starting
+            // (and, with the scheduler on its own runtime, without the UI
+            // thread needing one).
+            for _ in 0..3 {
+                vcx.dispatch_action(OperationManagerCursorDown);
+            }
+            vcx.dispatch_action(OperationManagerCancelSelected);
+            assert!(matches!(
+                queue.job(extra).unwrap().state,
+                JobState::Terminal {
+                    outcome: JobOutcome::Cancelled,
+                    ..
+                }
+            ));
+            assert_eq!(order(vcx), vec![started, first, second, extra]);
+
+            // Cursor to the last waiting job, then move it earlier.
+            vcx.dispatch_action(OperationManagerCursorUp);
+            vcx.dispatch_action(OperationManagerMoveEarlier);
+            assert_eq!(order(vcx), vec![started, second, first, extra]);
+            assert_eq!(state.read_with(vcx, |s, _| s.cursor_for_test()), 1);
+            assert_eq!(state.read_with(vcx, |s, _| s.hint_for_test()), None);
+
+            // The started job is refused, with a hint, and nothing moves.
+            vcx.dispatch_action(OperationManagerCursorUp);
+            vcx.dispatch_action(OperationManagerMoveLater);
+            assert_eq!(order(vcx), vec![started, second, first, extra]);
+            assert!(state.read_with(vcx, |s, _| s.hint_for_test()).is_some());
+
+            // Release the queue. Two slots: the resumed job holds one, so
+            // the job moved to the front takes the other and the one moved
+            // back starts only after a slot frees -- the order shown is
+            // the order they start.
+            full.store(false, std::sync::atomic::Ordering::SeqCst);
+            vcx.dispatch_action(OperationManagerResumeQueue);
+            for id in [started, first, second] {
+                wait_until(vcx, |_vcx| {
+                    matches!(
+                        queue.job(id).map(|j| j.state),
+                        Some(JobState::Terminal { .. })
+                    )
+                });
+            }
+            let started_at = |id| match queue.job(id).unwrap().state {
+                JobState::Terminal { report, .. } => report.started_at.unwrap(),
+                other => panic!("job {id:?} not finished: {other:?}"),
+            };
+            assert!(
+                started_at(second) < started_at(first),
+                "the job moved earlier must start first"
+            );
+        });
     }
 
     /// (a) The tray's own "hidden when idle, shown when active" logic,
