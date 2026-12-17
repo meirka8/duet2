@@ -537,3 +537,13 @@ come first for that reason; the first of them is closed.
   error report without the prompt T-5.1.8's AC describes; metadata that
   could not be applied to a copy (xattrs, ACL, ownership) is written to
   stderr, not to the job report (FR-OPS-05).
+- **A job killed just after it finished does not show its report
+  again** (found 2026-12-17). Once `JobFinished` is durable, startup
+  recovery has nothing to offer for the job: it lists only jobs with
+  work or scratch files left. If Duet dies between that record and the
+  report reaching the screen, the entries the job skipped or failed on
+  stay in its journal and are not shown. Nothing is lost or half-done;
+  the user is not told what was left out. For a job whose last step is
+  a `Skip` the window includes the `Skip`'s own record, which can be
+  committed together with `JobFinished`. *To close:* decide whether a
+  finished job with skips or errors should be listed once at startup.
