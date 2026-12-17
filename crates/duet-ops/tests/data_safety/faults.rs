@@ -408,11 +408,7 @@ fn single_io_error_sweep(
         }
         // The user's "re-run failed" on the report, on a healthy backend.
         let rerun = plan_from_report(&scenario.plan, &report);
-        let retry = Scenario {
-            plan: rerun.clone(),
-            kind: scenario.kind,
-            deletable: scenario.deletable.clone(),
-        };
+        let retry = scenario.with_plan(rerun.clone());
         let rerun_report = run_with(
             &world,
             &retry,
@@ -456,11 +452,7 @@ fn device_gone_sweep(
 
         fs.reconnect();
         let rerun = plan_from_report(&scenario.plan, &report);
-        let retry = Scenario {
-            plan: rerun,
-            kind: scenario.kind,
-            deletable: scenario.deletable.clone(),
-        };
+        let retry = scenario.with_plan(rerun);
         let rerun_report = run_with(&world, &retry, fs, RESUME_JOB);
         let finished = world.capture();
         check_no_content_lost(&before, &finished, &scenario.deletable)

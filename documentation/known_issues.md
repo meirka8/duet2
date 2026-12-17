@@ -342,6 +342,49 @@ for remote backends; per-encoding regex translation for the common
 subset (literal runs plus classes); a `fed` record in `session.json`;
 FR-TOOL-05's saved definitions on top of `SearchSpec`.
 
+## FR-OPS-01: what a copy or move does not carry over, and says so
+
+**Found during:** the Gate G3 audit (2026-12-02), which found that copy
+and move left out every symlink and special file and still reported
+success. Fixed the same day: symlinks are recreated, and everything
+below is *reported* in the job's report instead of passed over. These
+are the remaining differences from `cp -a` / `mv`.
+
+- **Fifos, sockets and device nodes are not copied.** Each one ends the
+  job "completed with skips" and is listed with its reason ("named pipe
+  (fifo): special files are not copied; left out of the copy"). In a
+  move to another filesystem it stays where it is, and so does every
+  directory above it (reported too, as "not empty yet"); everything else
+  in the tree is moved. A move within one filesystem is a rename and
+  carries them like anything else.
+- **A recreated symlink does not keep the source link's own timestamps
+  or owner.** Its text is exact; its mtime is the time of the copy and
+  its owner is whoever ran it. Regular files and directories keep both,
+  as before.
+- **A symlink whose target is not valid UTF-8 is reported, not
+  recreated.** `FileSystem::symlink` takes the target as text.
+- **A name conflict on a symlink is asked about with less to go on.**
+  The existing conflict machinery handles it (skip, overwrite, rename,
+  auto-rename, abort all work), but the prompt shows the destination's
+  metadata on both sides, and "overwrite if older" / "if size differs"
+  decline to overwrite: a link has no content to date or measure. This
+  is how the create-symlink command (T-5.2.7) already behaved.
+
+**Why deferred:** each is a deliberate limit, not an oversight. Special
+files have no faithful copy (a pipe has no content, a socket belongs to
+the process that bound it, a device node needs privilege). Stamping a
+link's own metadata needs a `set_meta` that is guaranteed never to
+follow the link: `LocalFs`'s mode change does follow one (Linux has no
+`lchmod`), so a plan that aimed a `SetMeta` at a link would alter a file
+outside the copy.
+
+**To close this out:** give `FileSystem::set_meta` a no-follow contract
+(or a separate link-metadata call using `utimensat`/`fchownat` with
+`AT_SYMLINK_NOFOLLOW`, never `chmod`) and plan it after each `Symlink`;
+take symlink targets as bytes end to end; for special files, decide
+whether recreating fifos (`mkfifo`, no content involved) is wanted --
+sockets and device nodes should stay reported.
+
 ## FR-OPS-07 / T-10.2.1: a plain copy is not durable against power loss (open decision)
 
 **Found during:** T-10.2.1 (data-safety suite), reading the copy path to
@@ -410,17 +453,11 @@ here" command.
 
 ## FR-OPS-07 / T-10.2.1: two narrower recovery limitations
 
-**Found during:** T-10.2.1.
+**Found during:** T-10.2.1. (A third, "a resumed symlink with a relative
+target is reported as a skip", was closed on 2026-12-02 with FR-OPS-01:
+the VFS now reports a link's stored text as written, and recovery
+compares that.)
 
-- **A resumed symlink with a relative target is reported as a skip.**
-  Recovery recognises a step that had already taken effect before the
-  crash by inspecting the filesystem; for a symlink it compares the
-  stored target. `FileSystem::stat` reports a symlink target as a
-  normalised absolute path, so a relative target cannot be compared, the
-  step is redone, collides with the link it already made, and resolves
-  under the job's conflict policy (`Skip` by default). The link is
-  correct; only the report is off. Closing it needs the raw link text
-  through the VFS trait.
 - **One unreadable journal fails the whole startup scan.**
   `JournalReader::scan` returns an error for a journal with real
   corruption (not a torn tail, which it tolerates and which

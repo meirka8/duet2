@@ -564,6 +564,7 @@ fn describe_incomplete_step(step: &Step) -> String {
         Step::WriteTrashInfo { info_path, .. } => {
             format!("Write trash metadata {}", path_str(info_path))
         }
+        Step::Skip { path, .. } => format!("Report {} as left out", path_str(path)),
     }
 }
 

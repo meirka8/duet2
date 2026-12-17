@@ -54,6 +54,12 @@ pub enum Node {
     Symlink {
         target: String,
     },
+    /// A fifo, socket or device node. It has no content to compare (and a
+    /// fifo must never be opened: the read would block), so the model
+    /// claims only that it is there and what kind it is.
+    Special {
+        kind: &'static str,
+    },
 }
 
 impl Node {
@@ -72,6 +78,7 @@ impl Node {
             Node::Symlink { target } => Node::Symlink {
                 target: target.clone(),
             },
+            Node::Special { kind } => Node::Special { kind },
         }
     }
 
@@ -119,6 +126,7 @@ impl Node {
                     && attr(mtime, actual_mtime)
             }
             (Node::Symlink { target }, Node::Symlink { target: actual }) => target == actual,
+            (Node::Special { kind }, Node::Special { kind: actual }) => kind == actual,
             _ => false,
         }
     }
@@ -173,6 +181,22 @@ impl Tree {
             for child in children {
                 self.capture_into(&child);
             }
+        } else if !meta.is_file() {
+            use std::os::unix::fs::FileTypeExt;
+            let file_type = meta.file_type();
+            let kind = if file_type.is_fifo() {
+                "fifo"
+            } else if file_type.is_socket() {
+                "socket"
+            } else if file_type.is_block_device() {
+                "block device"
+            } else if file_type.is_char_device() {
+                "char device"
+            } else {
+                panic!("capture: {} is of no known kind", path.display())
+            };
+            self.nodes
+                .insert(path.to_path_buf(), Node::Special { kind });
         } else {
             let bytes = std::fs::read(path)
                 .unwrap_or_else(|e| panic!("capture: read {}: {e}", path.display()));
@@ -314,6 +338,11 @@ impl Tree {
             Step::Remove { target, mode, .. } => {
                 let target = real(target);
                 match mode {
+                    // `rmdir` refuses a directory that still holds
+                    // something: nothing happens (and the job reports a
+                    // skip). This is how a move leaves a directory in
+                    // place above an entry it could not carry over.
+                    RemoveMode::EmptyDir if self.subtree(&target).len() > 1 => return,
                     RemoveMode::File | RemoveMode::EmptyDir => {
                         self.nodes.remove(&target);
                         self.inodes.remove(&target);
@@ -327,7 +356,9 @@ impl Tree {
                 }
                 self.touch_parent(&target);
             }
-            Step::Verify { .. } => {}
+            // Neither reads nor writes anything: `Verify` only compares,
+            // and `Skip` is the plan saying it will leave `path` alone.
+            Step::Verify { .. } | Step::Skip { .. } => {}
             Step::WriteTrashInfo { info_path, content } => {
                 let path = real(info_path);
                 self.nodes.insert(
@@ -405,7 +436,7 @@ fn patched(node: &Node, mode: Option<u32>, modified: Option<duet_types::Timestam
             mode: mode.map(|m| m & 0o7777).or(*old_mode),
             mtime: new_mtime.or(*mtime),
         },
-        Node::Symlink { .. } => node.clone(),
+        Node::Symlink { .. } | Node::Special { .. } => node.clone(),
     }
 }
 
@@ -641,7 +672,8 @@ impl Allowed {
                 }
                 self.allow_parent_touched(&target);
             }
-            Step::Verify { .. } => {}
+            // No effect, so no state to allow beyond the base one.
+            Step::Verify { .. } | Step::Skip { .. } => {}
             Step::WriteTrashInfo { info_path, content } => {
                 let path = real(info_path);
                 self.allow(
@@ -839,6 +871,93 @@ pub fn compare(expected: &Tree, actual: &Tree) -> Result<(), String> {
                 want,
                 got
             )),
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+/// What no model built from the plan can check: that the plan covers the
+/// source at all. (The Gate G3 audit found exactly that hole -- a planner
+/// that left every symlink out, and a suite that agreed with it because
+/// its predictions started from the same plan.)
+///
+/// This one starts from the tree. Every entry that was under `source`
+/// before the job must be at the same relative path under `dest` after
+/// it: a directory as a directory with the same mode, a file with the
+/// same bytes, mode and mtime, a symlink as a symlink with the same text.
+/// For a move, the source must be gone. The only exceptions are the
+/// entries the fixture declares `left_behind` -- special files, which
+/// must still be at the source exactly as they were and must not exist at
+/// the destination -- and, in a move, the directories above them.
+pub fn check_carried_over(
+    before: &Tree,
+    after: &Tree,
+    source: &Path,
+    dest: &Path,
+    moved: bool,
+    left_behind: &[PathBuf],
+) -> Result<(), String> {
+    let mut problems: Vec<String> = Vec::new();
+    for (path, node) in &before.nodes {
+        let Ok(relative) = path.strip_prefix(source) else {
+            continue;
+        };
+        let arrived = if relative.as_os_str().is_empty() {
+            dest.to_path_buf()
+        } else {
+            dest.join(relative)
+        };
+        let stays = left_behind.iter().any(|left| left == relative);
+        let above_one_that_stays = left_behind.iter().any(|left| left.starts_with(relative));
+
+        if stays {
+            if after.get(path) != Some(node) {
+                problems.push(format!(
+                    "{}: cannot be carried over and must be left exactly as it was, found {:?}",
+                    path.display(),
+                    after.get(path)
+                ));
+            }
+            if let Some(found) = after.get(&arrived) {
+                problems.push(format!(
+                    "{}: must not be approximated at the destination, found {found:?}",
+                    arrived.display()
+                ));
+            }
+            continue;
+        }
+
+        match after.get(&arrived) {
+            Some(got) if node.without_mtime().admits(&got.without_mtime()) => {}
+            got => problems.push(format!(
+                "{}: the source held {node:?}, the destination holds {got:?}",
+                arrived.display()
+            )),
+        }
+        if moved {
+            let still_there = after.get(path).is_some();
+            if above_one_that_stays && !still_there {
+                problems.push(format!(
+                    "{}: holds an entry that stays, so it must stay too",
+                    path.display()
+                ));
+            }
+            if !above_one_that_stays && still_there {
+                problems.push(format!(
+                    "{}: moved, but still present at the source",
+                    path.display()
+                ));
+            }
+        } else if after.get(path) != Some(node) {
+            problems.push(format!(
+                "{}: a copy must leave its source exactly as it was, found {:?}",
+                path.display(),
+                after.get(path)
+            ));
         }
     }
     if problems.is_empty() {

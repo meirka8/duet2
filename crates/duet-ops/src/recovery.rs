@@ -312,10 +312,14 @@ pub(crate) async fn remove_staging_siblings(
 /// wrong `true` would leave work undone.
 ///
 /// Kinds a redo cannot harm (`CreateDir`, `SetMeta`, `Verify`) are never
-/// inferred: re-running them *is* the cheap, exact answer.
+/// inferred: re-running them *is* the cheap, exact answer. Nor is `Skip`,
+/// which has no effect to find: redoing it is what puts the entry back in
+/// front of the user, in the resumed job's report.
 async fn already_took_effect(fs: &dyn FileSystem, step: &Step) -> bool {
     match step {
-        Step::CreateDir { .. } | Step::SetMeta { .. } | Step::Verify { .. } => false,
+        Step::CreateDir { .. } | Step::SetMeta { .. } | Step::Verify { .. } | Step::Skip { .. } => {
+            false
+        }
         // Published (the rename is the last thing a copy does) with the
         // source's exact bytes. Content, not size or timestamps: a
         // destination that merely looks right is not evidence, and a
@@ -337,13 +341,13 @@ async fn already_took_effect(fs: &dyn FileSystem, step: &Step) -> bool {
                 _ => false,
             }
         }
-        // A symlink at `link_path` storing exactly `target`.
+        // A symlink at `link_path` storing exactly `target` -- the text
+        // as written, so a relative or dangling target compares as readily
+        // as an absolute one.
         Step::Symlink {
             target, link_path, ..
         } => fs.stat(link_path, false).await.is_ok_and(|meta| {
-            meta.symlink_target
-                .as_ref()
-                .is_some_and(|stored| stored.as_str() == target)
+            meta.kind.is_symlink() && meta.symlink_target.as_deref() == Some(target.as_str())
         }),
         Step::Remove { target, .. } => is_absent(fs, target).await,
         // The sidecar exists with exactly the planned content.
@@ -640,5 +644,65 @@ mod tests {
         let report = report_with(plan, vec![0]);
 
         assert_eq!(orphaned_partial_path(&report, 99, ".duet-partial-x"), None);
+    }
+    /// The "recovery infers success" row for `Symlink`
+    /// (`docs/crash-safety.md`): a link at `link_path` storing exactly the
+    /// planned text has already been created. The text is compared as
+    /// written, so this holds for the relative and dangling targets a
+    /// copied tree is full of -- which is what lets a move resumed after a
+    /// crash go on to remove the source link instead of colliding with
+    /// its own earlier work and leaving the link in both places.
+    #[tokio::test]
+    async fn a_symlink_step_is_recognised_as_done_by_the_links_exact_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| vpath(dir.path().join(name).to_str().unwrap());
+        let step = |name: &str, target: &str| Step::Symlink {
+            target: target.to_string(),
+            link_path: at(name),
+            depends_on: None,
+        };
+        let fs = duet_vfs::LocalFs;
+        for (name, target) in [
+            ("relative", "../sibling/file"),
+            ("dangling", "no/such/thing"),
+            ("absolute", "/etc/hostname"),
+            ("untidy", "a//b/../c"),
+        ] {
+            assert!(!already_took_effect(&fs, &step(name, target)).await);
+            std::os::unix::fs::symlink(target, dir.path().join(name)).unwrap();
+            assert!(
+                already_took_effect(&fs, &step(name, target)).await,
+                "{name} -> {target} is on disk exactly as planned"
+            );
+            assert!(
+                !already_took_effect(&fs, &step(name, "something/else")).await,
+                "a link with different text is somebody else's"
+            );
+        }
+        // A regular file whose *content* is the target text is not a link.
+        std::fs::write(dir.path().join("file"), b"../sibling/file").unwrap();
+        assert!(!already_took_effect(&fs, &step("file", "../sibling/file")).await);
+    }
+
+    /// A `Skip` has no effect to find. It is always redone, which is what
+    /// reports the entry again in the resumed job.
+    #[tokio::test]
+    async fn a_skip_step_is_never_inferred_done_and_is_resumed_with_the_rest() {
+        let skip = Step::Skip {
+            path: vpath("/src/pipe"),
+            reason: "named pipe (fifo): special files are not copied".to_string(),
+        };
+        assert!(!already_took_effect(&duet_vfs::LocalFs, &skip).await);
+
+        // Killed after the skip's `Completion` was durable: the report it
+        // went into died with the process, so the resume says it again.
+        let mut report = report_with(
+            Plan::new(vec![skip.clone()], PlanOptions::default()),
+            vec![],
+        );
+        report.unsuccessful_steps = vec![0];
+        assert!(report.was_interrupted());
+        let resume = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        assert_eq!(resume.plan.steps, vec![skip]);
     }
 }

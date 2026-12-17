@@ -290,10 +290,9 @@ fn plan_one(seed: u64, i: u64, count: u64) -> PlannedEntry {
         let target = format!("ENOENT-{seed:x}-{i}");
         let mut metadata = Metadata::minimal(EntryKind::Symlink);
         metadata.modified = Some(Timestamp::new(mtime_secs, 0));
-        // `UnixPathBuf` only models absolute paths; the on-disk symlink
-        // itself is a plain relative target string (set separately in
-        // `on_disk`, matching real broken-symlink `readlink()` output).
-        metadata.symlink_target = duet_types::UnixPathBuf::new(&format!("/{target}")).ok();
+        // The link's stored text, exactly as `readlink()` reports it for
+        // the on-disk link (`on_disk` below): a plain relative name.
+        metadata.symlink_target = Some(target.clone());
         PlannedEntry {
             name: format!("broken_symlink_{i}"),
             metadata,

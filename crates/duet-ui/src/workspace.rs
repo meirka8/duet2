@@ -8563,6 +8563,152 @@ mod tests {
         });
     }
 
+    /// FR-OPS-01, end to end (the Gate G3 finding): F5 on a directory that
+    /// holds symlinks and a fifo. Through the real dialog, the real
+    /// off-thread `plan_copy` and the real executor, every link arrives as
+    /// a link with the text it had -- relative, dangling, or naming a
+    /// directory -- and the one entry that cannot be copied is not passed
+    /// over in silence: the job ends "completed with skips" and its report
+    /// names the fifo and says why.
+    #[gpui::test]
+    fn f5_copy_end_to_end_recreates_symlinks_and_reports_the_special_file_it_leaves_out(
+        cx: &mut TestAppContext,
+    ) {
+        with_workspace(cx, |workspace, vcx| {
+            let source_dir = tempfile::tempdir().unwrap();
+            let dest_dir = tempfile::tempdir().unwrap();
+            let tree = source_dir.path().join("tree");
+            std::fs::create_dir(&tree).unwrap();
+            std::fs::write(tree.join("real.txt"), b"hello world").unwrap();
+            let links = [
+                ("link", "real.txt"),
+                ("dangling", "no/such/file"),
+                ("up", ".."),
+            ];
+            for (name, target) in links {
+                std::os::unix::fs::symlink(target, tree.join(name)).unwrap();
+            }
+            let made = std::process::Command::new("mkfifo")
+                .arg(tree.join("pipe"))
+                .status()
+                .expect("mkfifo must be runnable");
+            assert!(made.success());
+
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            navigate_panel_to(vcx, &left_table, source_dir.path().to_path_buf());
+            navigate_panel_to(vcx, &right_table, dest_dir.path().to_path_buf());
+
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            vcx.update(|window, _cx| window.focus(&left_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            vcx.dispatch_action(CopyDialog);
+            workspace.read_with(vcx, |ws, _| assert!(ws.copy_move_dialog.is_some()));
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+
+            let (queue, _state_dir, _tokio_handle) = queue_state_dir_and_handle(&workspace, vcx);
+            wait_until(vcx, |vcx| {
+                !queue.snapshot().is_empty()
+                    && workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.is_none())
+            });
+            let jobs = queue.snapshot();
+            assert_eq!(jobs.len(), 1, "one F5, one job");
+            let job_id = jobs[0].id;
+            assert_eq!(
+                wait_for_terminal(vcx, &queue, job_id),
+                JobOutcome::CompletedWithSkips,
+                "a copy that left something out must not end plain `Completed`"
+            );
+
+            let copied = dest_dir.path().join("tree");
+            assert_eq!(
+                std::fs::read(copied.join("real.txt")).unwrap(),
+                b"hello world"
+            );
+            for (name, target) in links {
+                let link = copied.join(name);
+                assert!(
+                    std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()),
+                    "{name} must be a symlink at the destination"
+                );
+                assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(target));
+            }
+            assert!(
+                std::fs::symlink_metadata(copied.join("pipe")).is_err(),
+                "the fifo is reported, not approximated"
+            );
+
+            open_report_via_the_manager(&workspace, vcx, job_id);
+            let state = job_report_state(&workspace, vcx);
+            state.read_with(vcx, |state, _| {
+                assert_eq!(state.title_text(), "Copy \u{2014} 1 skipped");
+                assert!(state.error_lines().is_empty());
+                let skips = state.skip_lines();
+                assert_eq!(skips.len(), 1, "{skips:?}");
+                assert!(
+                    skips[0].contains("tree/pipe") && skips[0].contains("named pipe (fifo)"),
+                    "the report must name the entry left out and what it is: {}",
+                    skips[0]
+                );
+            });
+        });
+    }
+
+    /// FR-OPS-01: F6 with the cursor on a symlink moves the link -- it used
+    /// to do nothing at all and say so to nobody. What the link points at
+    /// stays where it is, and both panels show the result.
+    #[gpui::test]
+    fn f6_move_end_to_end_moves_a_symlink_under_the_cursor_as_the_link_itself(
+        cx: &mut TestAppContext,
+    ) {
+        with_workspace(cx, |workspace, vcx| {
+            let source_dir = tempfile::tempdir().unwrap();
+            let dest_dir = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let pointed_at = elsewhere.path().join("precious.txt");
+            std::fs::write(&pointed_at, b"precious").unwrap();
+            std::os::unix::fs::symlink(&pointed_at, source_dir.path().join("shortcut")).unwrap();
+
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            navigate_panel_to(vcx, &left_table, source_dir.path().to_path_buf());
+            navigate_panel_to(vcx, &right_table, dest_dir.path().to_path_buf());
+            assert!(model_has_name(vcx, &left_table, "shortcut"));
+
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            vcx.update(|window, _cx| window.focus(&left_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            vcx.dispatch_action(MoveDialog);
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+
+            let moved = dest_dir.path().join("shortcut");
+            wait_until(vcx, |_vcx| std::fs::symlink_metadata(&moved).is_ok());
+            assert!(
+                std::fs::symlink_metadata(&moved)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the link itself moved, not a copy of what it points at"
+            );
+            assert_eq!(std::fs::read_link(&moved).unwrap(), pointed_at);
+            assert!(std::fs::symlink_metadata(source_dir.path().join("shortcut")).is_err());
+            assert_eq!(std::fs::read(&pointed_at).unwrap(), b"precious");
+
+            wait_until(vcx, |vcx| {
+                !model_has_name(vcx, &left_table, "shortcut")
+                    && model_has_name(vcx, &right_table, "shortcut")
+            });
+        });
+    }
+
     // -- T-5.2.2 operation manager -------------------------------------------
 
     /// A `FileSystem` test double wrapping a real `LocalFs`, delaying
