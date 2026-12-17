@@ -282,6 +282,17 @@ pub fn accelerated_copy(
     to: &VPath,
     on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
 ) -> Result<crate::CopyOutcome> {
+    accelerated_copy_with(from, to, on_progress, real_seek)
+}
+
+/// [`accelerated_copy`] with the `lseek` its extent walk uses passed in, so
+/// a test can stand in a filesystem that misbehaves.
+fn accelerated_copy_with(
+    from: &VPath,
+    to: &VPath,
+    on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+    seek: SeekFn,
+) -> Result<crate::CopyOutcome> {
     guard::assert_not_ui_thread();
     let from_path = real_path(from);
     let to_path = real_path(to);
@@ -350,7 +361,7 @@ pub fn accelerated_copy(
     // `SEEK_DATA`/`SEEK_HOLE` and never handed to the kernel at all; the
     // destination is extended to the source's length at the end, which
     // leaves every skipped range (a trailing one included) a hole.
-    let mut extents = DataExtents::new(&src_fd, size);
+    let mut extents = DataExtents::with_seek(&src_fd, size, seek);
     let mut total = 0u64;
     let mut buffered_fallback = false;
     'extents: loop {
@@ -377,14 +388,9 @@ pub fn accelerated_copy(
             ) {
                 Ok(0) => {
                     // The source ended before the length `fstat` gave: it
-                    // was truncated while being copied. Keep what was read,
-                    // and do not stretch the destination back out to the
-                    // old length below -- that would invent a zero tail
-                    // the source no longer has.
-                    return Ok(crate::CopyOutcome::Copied {
-                        bytes: total,
-                        reflinked: false,
-                    });
+                    // was truncated while being copied. Nothing more to
+                    // read; the final length below follows the source.
+                    break 'extents;
                 }
                 Ok(n) => {
                     total += n as u64;
@@ -424,15 +430,27 @@ pub fn accelerated_copy(
         }
     }
     if buffered_fallback {
-        return sparse_buffered_copy(&src_fd, &dst_fd, size, from, to, &to_path, on_progress);
+        return sparse_buffered_copy(
+            &src_fd,
+            &dst_fd,
+            size,
+            from,
+            to,
+            &to_path,
+            on_progress,
+            seek,
+        );
     }
 
-    // Every extent ends at or before `size`, so this only ever extends the
-    // destination: over a trailing hole, or over the whole length of a
-    // source that is one hole from start to end.
-    if let Err(e) = fs::ftruncate(&dst_fd, size) {
+    // Extend the destination over a trailing hole (or the whole length of
+    // a source that is one hole from start to end) -- see
+    // [`final_length`] for why not simply to `size`.
+    let set_length = final_length(&src_fd, size)
+        .map_err(|e| ("fstat(src)", from, e))
+        .and_then(|len| fs::ftruncate(&dst_fd, len).map_err(|e| ("ftruncate", to, e)));
+    if let Err((op, path, e)) = set_length {
         let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
-        return Err(rustix_err("ftruncate", to, e));
+        return Err(rustix_err(op, path, e));
     }
     Ok(crate::CopyOutcome::Copied {
         bytes: total,
@@ -440,9 +458,24 @@ pub fn accelerated_copy(
     })
 }
 
+/// The length a copy's destination ends at: the source's length when the
+/// copy started, or its current length if the source has been truncated
+/// since. Taking `size` alone would stretch the destination of a source
+/// truncated mid-copy back out to the old length with zeros -- a file the
+/// source never was, reported as a successful copy. (A source that grew is
+/// copied as it was when the copy started.)
+fn final_length(src_fd: &OwnedFd, size: u64) -> rustix::io::Result<u64> {
+    let now = fs::fstat(src_fd)?;
+    Ok(size.min(u64::try_from(now.st_size).unwrap_or(0)))
+}
+
 /// Signature of `rustix::fs::seek`, so a test can stand in a filesystem
 /// whose `lseek` does not know `SEEK_DATA`.
 type SeekFn = fn(&OwnedFd, fs::SeekFrom) -> rustix::io::Result<u64>;
+
+fn real_seek(fd: &OwnedFd, whence: fs::SeekFrom) -> rustix::io::Result<u64> {
+    fs::seek(fd, whence)
+}
 
 /// Walks a file's data extents with `SEEK_DATA`/`SEEK_HOLE`, from offset
 /// `0` up to `size` (the length `fstat` reported when the copy started; an
@@ -468,8 +501,9 @@ struct DataExtents<'a> {
 }
 
 impl<'a> DataExtents<'a> {
+    #[cfg(test)]
     fn new(fd: &'a OwnedFd, size: u64) -> Self {
-        Self::with_seek(fd, size, |fd, whence| fs::seek(fd, whence))
+        Self::with_seek(fd, size, real_seek)
     }
 
     fn with_seek(fd: &'a OwnedFd, size: u64, seek: SeekFn) -> Self {
@@ -515,6 +549,12 @@ impl<'a> DataExtents<'a> {
             // rest of the file is copied as data instead.
             Ok(offset) if offset > start => offset.min(self.size),
             Ok(_) => self.size,
+            // `start` is past the end now: the source was truncated
+            // between the two calls. No more data, as for `SEEK_DATA`.
+            Err(Errno::NXIO) => {
+                self.pos = self.size;
+                return Ok(None);
+            }
             Err(e) => return Err(("lseek(SEEK_HOLE)", e)),
         };
         self.pos = end;
@@ -592,6 +632,7 @@ fn sparse_buffered_copy(
     to: &VPath,
     to_path: &Path,
     on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+    seek: SeekFn,
 ) -> Result<crate::CopyOutcome> {
     let fail = |op: &'static str, path: &VPath, e: Errno| -> Box<duet_types::VfsError> {
         let _ = fs::unlinkat(CWD, to_path, fs::AtFlags::empty());
@@ -603,7 +644,7 @@ fn sparse_buffered_copy(
     };
 
     let mut buf = vec![0u8; SPARSE_COPY_BUFFER_BYTES];
-    let mut extents = DataExtents::new(src_fd, size);
+    let mut extents = DataExtents::with_seek(src_fd, size, seek);
     let mut total = 0u64;
     let mut fadvise_applied_up_to = 0u64;
 
@@ -679,8 +720,13 @@ fn sparse_buffered_copy(
     // Fix up the destination's final length in case the source ends in a
     // hole: `SEEK_DATA`/`SEEK_HOLE` only ever advance across *data*, so a
     // trailing hole is never "written" and nothing above has told the
-    // destination how long the file is actually supposed to be.
-    if let Err(e) = fs::ftruncate(dst_fd, size) {
+    // destination how long the file is actually supposed to be. Not
+    // simply `size`: see [`final_length`].
+    let len = match final_length(src_fd, size) {
+        Ok(len) => len,
+        Err(e) => return Err(fail("fstat(src)", from, e)),
+    };
+    if let Err(e) = fs::ftruncate(dst_fd, len) {
         return Err(fail("ftruncate", to, e));
     }
 
@@ -696,6 +742,28 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// The buffered rung with the real `lseek` (shadows the glob import).
+    fn sparse_buffered_copy(
+        src_fd: &OwnedFd,
+        dst_fd: &OwnedFd,
+        size: u64,
+        from: &VPath,
+        to: &VPath,
+        to_path: &Path,
+        on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+    ) -> Result<crate::CopyOutcome> {
+        super::sparse_buffered_copy(
+            src_fd,
+            dst_fd,
+            size,
+            from,
+            to,
+            to_path,
+            on_progress,
+            real_seek,
+        )
+    }
 
     fn vp(dir: &TempDir) -> VPath {
         VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap())
@@ -1074,6 +1142,90 @@ mod tests {
             collect_extents(DataExtents::with_seek(&fd, SPARSE_FIXTURE_LEN, not_on_fuse)),
             vec![(0, SPARSE_FIXTURE_LEN)]
         );
+    }
+
+    /// Length [`truncating_seek`] cuts the source down to.
+    const TRUNCATED_LEN: u64 = 4096;
+
+    /// The real `lseek`, except that every `SEEK_DATA` first truncates the
+    /// source to [`TRUNCATED_LEN`] (through `/proc/self/fd`, since the copy
+    /// holds it read-only): a source someone truncates while it is being
+    /// copied.
+    fn truncating_seek(fd: &OwnedFd, whence: fs::SeekFrom) -> rustix::io::Result<u64> {
+        use std::os::fd::AsRawFd;
+        if matches!(whence, fs::SeekFrom::Data(_)) {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+                .unwrap()
+                .set_len(TRUNCATED_LEN)
+                .unwrap();
+        }
+        fs::seek(fd, whence)
+    }
+
+    /// A source truncated mid-copy (64 MiB to 4 KiB) must not come out as
+    /// a 64 MiB destination of zeros reported as a good copy: the final
+    /// length follows the source down. Rung 2.
+    #[test]
+    fn copy_file_range_rung_does_not_stretch_a_source_truncated_mid_copy() {
+        let dir = TempDir::new().unwrap();
+        write_sparse_fixture(&dir.path().join("sparse.src"));
+        let from = vp(&dir).join("sparse.src").unwrap();
+        let to = vp(&dir).join("sparse.dst").unwrap();
+        let outcome = accelerated_copy_with(&from, &to, &|_| false, truncating_seek).unwrap();
+        assert!(
+            matches!(outcome, crate::CopyOutcome::Copied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.path().join("sparse.dst"))
+                .unwrap()
+                .len(),
+            TRUNCATED_LEN,
+            "the destination must end where the source now ends"
+        );
+    }
+
+    /// The same for the buffered rung.
+    #[test]
+    fn buffered_rung_does_not_stretch_a_source_truncated_mid_copy() {
+        let dir = TempDir::new().unwrap();
+        write_sparse_fixture(&dir.path().join("sparse.src"));
+        let (src_fd, dst_fd, _src_path, dst_path) = open_src_and_dst(&dir, "sparse.src");
+        let from = vp(&dir).join("sparse.src").unwrap();
+        let to = vp(&dir).join("sparse.src.dst").unwrap();
+        let outcome = super::sparse_buffered_copy(
+            &src_fd,
+            &dst_fd,
+            SPARSE_FIXTURE_LEN,
+            &from,
+            &to,
+            &dst_path,
+            &|_| false,
+            truncating_seek,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, crate::CopyOutcome::Copied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::metadata(&dst_path).unwrap().len(), TRUNCATED_LEN);
+    }
+
+    /// `SEEK_HOLE` answering `ENXIO` (the source was truncated between the
+    /// two `lseek` calls) ends the walk, like `SEEK_DATA`'s `ENXIO`.
+    #[test]
+    fn data_extents_treats_enxio_from_seek_hole_as_the_end_of_the_data() {
+        let dir = TempDir::new().unwrap();
+        let fd = open_fixture(&dir);
+        let gone: SeekFn = |_, whence| match whence {
+            fs::SeekFrom::Data(pos) => Ok(pos),
+            _ => Err(Errno::NXIO),
+        };
+        let mut extents = DataExtents::with_seek(&fd, SPARSE_FIXTURE_LEN, gone);
+        assert_eq!(extents.next(), Ok(None));
+        assert_eq!(extents.next(), Ok(None));
     }
 
     /// Any other `lseek` failure is a real error, named after the call.
