@@ -103,6 +103,12 @@ pub fn cmdline_history_path() -> Result<PathBuf> {
     Ok(duet_state_dir()?.join("history").join("cmdline"))
 }
 
+/// `~/.local/state/duet/mask_history.toml` -- the masks typed into the
+/// Select group / Unselect group dialogs (FR-SEL-03), newest first.
+pub fn mask_history_path() -> Result<PathBuf> {
+    Ok(duet_state_dir()?.join("mask_history.toml"))
+}
+
 /// `~/.config/duet/settings.toml`.
 pub fn settings_path() -> Result<PathBuf> {
     Ok(duet_config_dir()?.join("settings.toml"))

@@ -52,13 +52,14 @@ use crate::conflict_dialog::{
 use crate::copy_move_dialog::{ConflictChoice, CopyMoveDialogState, bind_copy_move_dialog_keys};
 use crate::delete_dialog::{DeleteDialogState, bind_delete_dialog_keys};
 use crate::file_table::{
-    FileTable, FileTableSettings, MouseMode, QuickSearchMode, write_byte_count,
+    self, FileTable, FileTableSettings, MouseMode, QuickSearchMode, write_byte_count,
 };
 use crate::function_bar::{self, FKeySlot};
 use crate::hotlist::HotlistDelegate;
 use crate::job_report_dialog::{JobReportDialogState, bind_job_report_dialog_keys};
 use crate::launcher::{self, LaunchSettings};
 use crate::link_dialog::{LinkDialogState, LinkKind};
+use crate::mask_dialog::{MaskDialogState, MaskMode, bind_mask_dialog_keys, mask_dialog_overlay};
 use crate::mkdir_dialog::MkdirDialogState;
 use crate::open_with::OpenWithDelegate;
 use crate::operation_manager::{OperationManagerState, bind_operation_manager_keys};
@@ -407,6 +408,7 @@ pub fn run() {
         bind_recovery_dialog_keys(cx);
         bind_trash_dialog_keys(cx);
         bind_search_dialog_keys(cx);
+        bind_mask_dialog_keys(cx);
 
         // T-4.2.6: the icon tables load on the Tokio runtime; every
         // window refreshes once they are in.
@@ -853,6 +855,15 @@ pub struct Workspace {
     /// as `copy_move_dialog_previous_focus`.
     mkdir_dialog_previous_focus: Option<FocusHandle>,
 
+    /// `Some` while the Num + / Num − mask dialog is open (FR-SEL-03);
+    /// see `crate::mask_dialog`.
+    mask_dialog: Option<Entity<MaskDialogState>>,
+    mask_dialog_previous_focus: Option<FocusHandle>,
+    /// The masks applied so far, newest first. Read from
+    /// `$XDG_STATE_HOME/duet/mask_history.toml` on the core runtime at startup and written
+    /// back there after every applied mask.
+    mask_history: crate::mask_dialog::MaskHistoryStore,
+
     /// `Some` while T-5.2.7's Shift+F6 in-place rename dialog is open.
     /// See `crate::rename_dialog`'s module doc comment, in particular for
     /// why the extension is a fixed label rather than unselected text.
@@ -1209,6 +1220,38 @@ impl Workspace {
             .map(load_shell)
             .unwrap_or_else(|| crate::command_line::resolve_shell("$SHELL"));
         let history_path = duet_config::paths::cmdline_history_path().ok();
+        let mask_history =
+            crate::mask_dialog::MaskHistoryStore::new(duet_config::paths::mask_history_path().ok());
+        if let Some(path) = mask_history.path().map(Path::to_path_buf) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio_handle.spawn_blocking(move || {
+                let _ = tx.send(duet_config::mask_history::load(&path));
+            });
+            cx.spawn(async move |this, cx| match rx.await {
+                Ok(Ok(loaded)) => {
+                    let _ = this.update(cx, |ws, cx| {
+                        if ws.mask_history.merge_loaded(&loaded) {
+                            ws.save_mask_history(cx);
+                        }
+                    });
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(target: "duet_ui::mask_dialog", "mask history not loaded: {err}");
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.push_pending_notice(
+                            NoticeLevel::Warning,
+                            format!(
+                                "The mask history could not be read and will be replaced \
+                                 when you next apply a mask: {err}"
+                            ),
+                            cx,
+                        );
+                    });
+                }
+                Err(_) => {}
+            })
+            .detach();
+        }
         let weak_workspace = cx.weak_entity();
         let command_line = cx.new(|cx| {
             CommandLineState::new(
@@ -1573,6 +1616,9 @@ impl Workspace {
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
             mkdir_dialog_previous_focus: None,
+            mask_dialog: None,
+            mask_dialog_previous_focus: None,
+            mask_history,
             rename_dialog: None,
             rename_dialog_previous_focus: None,
             viewer: None,
@@ -1982,6 +2028,16 @@ impl Workspace {
             }
             "hotlist.add" => {
                 self.add_dir_to_hotlist_for_panel(self.palette_target_panel, window, cx);
+                true
+            }
+            "sel.same_name" | "sel.same_extension" => {
+                let f = if id.as_str() == "sel.same_name" {
+                    file_table::FileTableDelegate::select_same_name
+                } else {
+                    file_table::FileTableDelegate::select_same_extension
+                };
+                let table = panel.read(cx).active_table().clone();
+                table.update(cx, |table, cx| table.with_selection(cx, f));
                 true
             }
             _ => false,
@@ -3237,6 +3293,70 @@ impl Workspace {
         });
         self.mkdir_dialog = Some(state);
         cx.notify();
+    }
+
+    /// Num + / Num − (FR-SEL-03): opens the mask dialog on the focused
+    /// panel's active table. A no-op if it is already open.
+    fn open_mask_dialog(
+        &mut self,
+        mode: MaskMode,
+        include_dirs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mask_dialog.is_some() {
+            return;
+        }
+        let panel = match self.focused_panel_side(window, cx) {
+            PanelSide::Left => &self.left_panel,
+            PanelSide::Right => &self.right_panel,
+        };
+        let target = panel.read(cx).active_table().downgrade();
+        self.mask_dialog_previous_focus = window.focused(cx);
+        let history = self.mask_history.masks().to_vec();
+        let workspace = cx.entity().downgrade();
+        let state = cx.new(|cx| {
+            MaskDialogState::new(mode, include_dirs, history, target, workspace, window, cx)
+        });
+        self.mask_dialog = Some(state);
+        cx.notify();
+    }
+
+    pub(crate) fn close_mask_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mask_dialog = None;
+        if let Some(handle) = self.mask_dialog_previous_focus.take() {
+            window.focus(&handle);
+        }
+        cx.notify();
+    }
+
+    /// Records an applied mask as the newest history entry and writes the
+    /// history on the core runtime (the UI thread does no I/O). A failed
+    /// write is reported as a warning; the in-memory history still has the
+    /// mask for the rest of the session.
+    pub(crate) fn record_mask(&mut self, mask: &str, cx: &mut Context<Self>) {
+        self.mask_history.push(mask);
+        self.save_mask_history(cx);
+    }
+
+    /// See `MaskHistoryStore::save`: serialised, newest list wins.
+    fn save_mask_history(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.mask_history.save(&self.tokio_handle) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                tracing::warn!(target: "duet_ui::mask_dialog", "mask history not saved: {err}");
+                let _ = this.update(cx, |ws, cx| {
+                    ws.push_pending_notice(
+                        NoticeLevel::Warning,
+                        format!("The mask history could not be saved: {err}"),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
@@ -4677,6 +4797,29 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &MkdirDialog, window, cx| {
                 this.open_mkdir_dialog(window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &file_table::SelectGroup, window, cx| {
+                    this.open_mask_dialog(MaskMode::Select, false, window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &file_table::TopRowPlus, window, cx| {
+                this.open_mask_dialog(MaskMode::Select, false, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &file_table::SelectGroupFlipped, window, cx| {
+                    this.open_mask_dialog(MaskMode::Select, true, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &file_table::UnselectGroup, window, cx| {
+                    this.open_mask_dialog(MaskMode::Unselect, false, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &file_table::TopRowMinus, window, cx| {
+                    this.open_mask_dialog(MaskMode::Unselect, false, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &RenameDialog, window, cx| {
                 this.open_rename_dialog(window, cx);
             }))
@@ -4762,6 +4905,9 @@ impl Render for Workspace {
             })
             .when_some(self.mkdir_dialog.clone(), |this, state| {
                 this.child(mkdir_dialog_overlay(&state, cx))
+            })
+            .when_some(self.mask_dialog.clone(), |this, state| {
+                this.child(mask_dialog_overlay(&state, cx))
             })
             .when_some(self.rename_dialog.clone(), |this, state| {
                 this.child(rename_dialog_overlay(&state, cx))
@@ -5477,6 +5623,79 @@ fn conflict_dialog_overlay(
         )
 }
 
+/// FR-SEL-05's footer statistics. Files and directories are counted
+/// apart, as TC's footer does; neither byte figure includes a directory's
+/// own inode size (`SelectionStats::total_bytes`, `total_bytes_in_view`),
+/// so x never exceeds y. Directory bytes stay out until Space computes a
+/// directory's size (FR-SEL-02, T-3.2.8).
+///
+/// Shaped for Fluent (T-9.1.14): one whole message per variant, every
+/// number an argument, the noun chosen by a plural selector on the count
+/// it follows -- no sentence is assembled from pieces. The two messages,
+/// in Fluent syntax, are
+///
+/// ```text
+/// panel-footer-files = { $selected } of { $files } { $files ->
+///         [one] file
+///        *[other] files
+///     } selected, { $selected-size } of { $total-size }
+/// panel-footer-files-dirs = { $selected } of { $files } { $files ->
+///         [one] file
+///        *[other] files
+///     } and { $selected-dirs } of { $dirs } { $dirs ->
+///         [one] directory
+///        *[other] directories
+///     } selected, { $selected-size } of { $total-size }
+/// ```
+///
+/// and the second is used only when the listing has directories.
+fn selection_footer_text(
+    stats: duet_index::SelectionStats,
+    files_in_view: u64,
+    dirs_in_view: u64,
+    bytes_in_view: u64,
+) -> String {
+    let mut selected_size = String::new();
+    write_byte_count(&mut selected_size, stats.total_bytes);
+    let mut total_size = String::new();
+    write_byte_count(&mut total_size, bytes_in_view);
+    let selected = stats.files();
+    let files_noun = match plural_category(files_in_view) {
+        PluralCategory::One => "file",
+        PluralCategory::Other => "files",
+    };
+    if dirs_in_view == 0 {
+        format!(
+            "{selected} of {files_in_view} {files_noun} selected, {selected_size} of {total_size}"
+        )
+    } else {
+        let selected_dirs = stats.dirs;
+        let dirs_noun = match plural_category(dirs_in_view) {
+            PluralCategory::One => "directory",
+            PluralCategory::Other => "directories",
+        };
+        format!(
+            "{selected} of {files_in_view} {files_noun} and {selected_dirs} of \
+             {dirs_in_view} {dirs_noun} selected, {selected_size} of {total_size}"
+        )
+    }
+}
+
+/// CLDR plural categories English uses; the Fluent bundle (T-9.1.14)
+/// replaces this with the locale's own rules.
+enum PluralCategory {
+    One,
+    Other,
+}
+
+fn plural_category(n: u64) -> PluralCategory {
+    if n == 1 {
+        PluralCategory::One
+    } else {
+        PluralCategory::Other
+    }
+}
+
 /// T-4.2.7's per-panel footer text: `FR-SEL-05`'s "n of m files selected,
 /// x of y bytes" (T-4.2.3's stats, relocated here from a one-off slot in
 /// the *global* status bar -- TC's own footer is per-panel, not
@@ -5493,18 +5712,13 @@ fn conflict_dialog_overlay(
 /// to re-render this text.
 fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
     let state = table.state().read(cx);
-    let model = state.delegate().model();
-    let stats = model.selection_stats();
-
-    let mut selected_bytes = String::new();
-    write_byte_count(&mut selected_bytes, stats.total_bytes);
-    let mut total_bytes = String::new();
-    write_byte_count(&mut total_bytes, state.delegate().total_bytes_in_view());
-
-    let mut text = format!(
-        "{} of {} files selected, {selected_bytes} of {total_bytes} bytes",
-        stats.count,
-        model.order().len(),
+    let delegate = state.delegate();
+    let (files, dirs) = delegate.entries_in_view();
+    let mut text = selection_footer_text(
+        delegate.model().selection_stats(),
+        files,
+        dirs,
+        delegate.total_bytes_in_view(),
     );
 
     if let Some(vol) = table.volume_stats() {
@@ -6456,6 +6670,7 @@ mod tests {
             bind_recovery_dialog_keys(cx);
             bind_trash_dialog_keys(cx);
             bind_search_dialog_keys(cx);
+            bind_mask_dialog_keys(cx);
         });
 
         let mut workspace_cell: Option<Entity<Workspace>> = None;
@@ -14103,6 +14318,400 @@ mod tests {
                 vcx.dispatch_action(IndentInline);
             }
             vcx.update(|window, _| assert!(list.is_focused(window)));
+        });
+    }
+
+    fn footer_for(entries: &[(&str, duet_types::EntryKind, u64)], selected: &[&str]) -> String {
+        let mut model = duet_index::DirectoryModel::new();
+        for &(name, kind, size) in entries {
+            let mut meta = duet_types::Metadata::minimal(kind);
+            meta.size = size;
+            model.entries_mut().push(name, &meta);
+        }
+        model.sort_by(duet_index::SortColumn::Name, true);
+        let ids: Vec<_> = model
+            .ordered_names()
+            .filter(|(_, name)| selected.contains(name))
+            .map(|(id, _)| id)
+            .collect();
+        model.select_many(ids);
+        let delegate = crate::file_table::FileTableDelegate::new(model);
+        let (files, dirs) = delegate.entries_in_view();
+        selection_footer_text(
+            delegate.model().selection_stats(),
+            files,
+            dirs,
+            delegate.total_bytes_in_view(),
+        )
+    }
+
+    #[test]
+    fn panel_footer_text_counts_files_without_a_folder_clause_when_there_are_none() {
+        let text = footer_for(
+            &[
+                ("a", duet_types::EntryKind::File, 100),
+                ("b", duet_types::EntryKind::File, 250),
+            ],
+            &["b"],
+        );
+        assert_eq!(text, "1 of 2 files selected, 250 B of 350 B");
+    }
+
+    #[test]
+    fn panel_footer_text_counts_directories_apart_from_files() {
+        let text = footer_for(
+            &[
+                ("a", duet_types::EntryKind::File, 100),
+                ("b", duet_types::EntryKind::File, 250),
+                ("d1", duet_types::EntryKind::Directory, 4096),
+                ("d2", duet_types::EntryKind::Directory, 4096),
+            ],
+            &["a", "d1"],
+        );
+        assert_eq!(
+            text,
+            "1 of 2 files and 1 of 2 directories selected, 100 B of 350 B"
+        );
+    }
+
+    #[test]
+    fn panel_footer_text_leaves_a_selected_directorys_inode_size_out() {
+        // Before the fix a selected directory added its 4 KB inode size
+        // to x while y left directories out, so x could exceed y.
+        let text = footer_for(
+            &[
+                ("f", duet_types::EntryKind::File, 10),
+                ("d", duet_types::EntryKind::Directory, 4096),
+            ],
+            &["f", "d"],
+        );
+        assert_eq!(
+            text,
+            "1 of 1 file and 1 of 1 directory selected, 10 B of 10 B"
+        );
+    }
+
+    #[test]
+    fn panel_footer_text_with_nothing_selected() {
+        let text = footer_for(&[("d", duet_types::EntryKind::Directory, 4096)], &[]);
+        assert_eq!(
+            text,
+            "0 of 0 files and 0 of 1 directory selected, 0 B of 0 B"
+        );
+    }
+
+    // -- Num + / Num - mask dialog (FR-SEL-03) ---------------------------------
+
+    fn open_mask_dialog_state(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> Entity<MaskDialogState> {
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| ws.mask_dialog.is_some())
+        });
+        workspace
+            .read_with(vcx, |ws, _| ws.mask_dialog.clone())
+            .expect("the mask dialog must be open by now")
+    }
+
+    fn left_selected_names(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        workspace.read_with(vcx, |ws, cx| {
+            let table = ws.left_panel.read(cx).active_table().read(cx);
+            let model = table.state().read(cx).delegate().model();
+            let mut names: Vec<String> = model
+                .ordered_names()
+                .filter(|(id, _)| model.is_selected(*id))
+                .map(|(_, name)| name.to_string())
+                .collect();
+            names.sort();
+            names
+        })
+    }
+
+    fn mask_fixture(dir: &Path) {
+        for name in ["a.jpg", "b.JPG", "c.png", "a.png"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.join("d.jpg")).unwrap();
+    }
+
+    /// Num +, a typed mask, Enter: the matching files are selected (not
+    /// the directory, which the box leaves out by default), the dialog
+    /// closes, focus goes back to the panel and the mask is written to
+    /// `mask_history.toml` off the UI thread.
+    #[gpui::test]
+    fn num_plus_selects_by_mask_and_records_the_mask(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_keystrokes("add");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.read_with(vcx, |state, cx| {
+                assert_eq!(state.mode(), MaskMode::Select);
+                assert_eq!(state.value(cx), "*.*", "a fresh history opens on *.*");
+                assert!(!state.include_dirs());
+            });
+            state.update_in(vcx, |state, window, cx| {
+                state.set_value("*.jpg", window, cx)
+            });
+            press_enter(vcx);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.mask_dialog.is_none())
+            });
+
+            assert_eq!(left_selected_names(&workspace, vcx), ["a.jpg", "b.JPG"]);
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            vcx.update(|window, _cx| assert!(left_handle.is_focused(window)));
+
+            let path = workspace
+                .read_with(vcx, |ws, _| ws.mask_history.path().map(Path::to_path_buf))
+                .expect("the test redirects $XDG_STATE_HOME");
+            wait_until(vcx, |_| {
+                duet_config::mask_history::load(&path)
+                    .is_ok_and(|h| h.masks() == ["*.jpg".to_string()])
+            });
+        });
+    }
+
+    /// Num - opens on the last mask used, and unselects only what matches.
+    #[gpui::test]
+    fn num_minus_unselects_by_mask_and_opens_on_the_last_mask(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(crate::file_table::SelectAll);
+            workspace.update(vcx, |ws, cx| ws.record_mask("a.*", cx));
+
+            vcx.simulate_keystrokes("subtract");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.read_with(vcx, |state, cx| {
+                assert_eq!(state.mode(), MaskMode::Unselect);
+                assert_eq!(state.value(cx), "a.*");
+            });
+            press_enter(vcx);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.mask_dialog.is_none())
+            });
+            assert_eq!(
+                left_selected_names(&workspace, vcx),
+                ["b.JPG", "c.png", "d.jpg"]
+            );
+        });
+    }
+
+    /// Alt+D includes directories; Escape changes nothing.
+    #[gpui::test]
+    fn mask_dialog_directory_switch_and_escape(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.dispatch_action(crate::file_table::SelectGroup);
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.update_in(vcx, |state, window, cx| {
+                state.set_value("*.jpg", window, cx)
+            });
+            press_escape(vcx);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.read_with(vcx, |ws, _| assert!(ws.mask_dialog.is_none()));
+            assert!(left_selected_names(&workspace, vcx).is_empty());
+
+            vcx.dispatch_action(crate::file_table::SelectGroup);
+            let state = open_mask_dialog_state(&workspace, vcx);
+            vcx.dispatch_action(crate::mask_dialog::MaskToggleDirectories);
+            state.read_with(vcx, |state, _| assert!(state.include_dirs()));
+            state.update_in(vcx, |state, window, cx| {
+                state.set_value("*.jpg", window, cx)
+            });
+            press_enter(vcx);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.mask_dialog.is_none())
+            });
+            assert_eq!(
+                left_selected_names(&workspace, vcx),
+                ["a.jpg", "b.JPG", "d.jpg"]
+            );
+        });
+    }
+
+    /// A mask history written by an earlier session is read at startup.
+    #[gpui::test]
+    fn the_mask_history_is_loaded_at_startup(cx: &mut TestAppContext) {
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            |state_dir| {
+                let history = duet_config::MaskHistory::from_newest_first(["*.rs", "*.md"]);
+                duet_config::mask_history::save(&state_dir.join("mask_history.toml"), &history)
+                    .unwrap();
+            },
+            |workspace, vcx, _| {
+                let dir = tempfile::tempdir().unwrap();
+                mask_fixture(dir.path());
+                focus_left_panel_at(&workspace, vcx, dir.path());
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| !ws.mask_history.is_empty())
+                });
+                vcx.dispatch_action(crate::file_table::SelectGroup);
+                let state = open_mask_dialog_state(&workspace, vcx);
+                state.read_with(vcx, |state, cx| assert_eq!(state.value(cx), "*.rs"));
+            },
+        );
+    }
+
+    fn left_quick_search_text(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> String {
+        workspace.read_with(vcx, |ws, cx| {
+            let table = ws.left_panel.read(cx).active_table().read(cx);
+            table.quick_search_indicator_text(cx).unwrap_or_default()
+        })
+    }
+
+    /// Shift+Num + opens Select group with directories included (TC 11
+    /// flips the dialog's files/directories choice).
+    #[gpui::test]
+    fn shift_num_plus_opens_select_group_with_directories_included(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_keystrokes("shift-add");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.read_with(vcx, |state, _| {
+                assert_eq!(state.mode(), MaskMode::Select);
+                assert!(state.include_dirs());
+            });
+        });
+    }
+
+    /// Alt+Num + / Alt+Num − select and unselect the cursor entry's
+    /// extension (TC 11); Alt+Shift+Num + selects the same name.
+    #[gpui::test]
+    fn alt_num_keys_select_by_extension_and_alt_shift_by_name(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            workspace.update(vcx, |ws, cx| {
+                let table = ws.left_panel.read(cx).active_table().clone();
+                table.update(cx, |table, cx| {
+                    table.state().update(cx, |state, _| {
+                        state.delegate_mut().select_row_by_name_row("a.jpg");
+                    });
+                });
+            });
+
+            vcx.simulate_keystrokes("alt-add");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(left_selected_names(&workspace, vcx), ["a.jpg", "b.JPG"]);
+            workspace.read_with(vcx, |ws, _| assert!(ws.mask_dialog.is_none()));
+
+            vcx.simulate_keystrokes("alt-subtract");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(left_selected_names(&workspace, vcx).is_empty());
+
+            vcx.simulate_keystrokes("alt-shift-add");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(left_selected_names(&workspace, vcx), ["a.jpg", "a.png"]);
+        });
+    }
+
+    /// The top-row `+` opens the dialog when no quick search is running.
+    #[gpui::test]
+    fn top_row_plus_opens_the_dialog_without_a_quick_search(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_keystrokes("+");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            state.read_with(vcx, |state, _| assert_eq!(state.mode(), MaskMode::Select));
+        });
+    }
+
+    /// While a quick search runs, the top-row `+` and `-` type into the
+    /// query (names contain dashes) instead of opening the dialog.
+    #[gpui::test]
+    fn top_row_plus_and_minus_type_into_an_active_quick_search(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a-b+c.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_input("a");
+            vcx.simulate_keystrokes("- +");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            workspace.read_with(vcx, |ws, _| assert!(ws.mask_dialog.is_none()));
+            let text = left_quick_search_text(&workspace, vcx);
+            assert!(text.contains("a-+"), "{text}");
+        });
+    }
+
+    /// The keypad keys always open the dialog, even during a quick filter:
+    /// a filter typed as `2024` followed by Num + must not become `2024+`.
+    #[gpui::test]
+    fn keypad_plus_during_a_quick_filter_opens_the_dialog(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("2024-a.txt"), b"x").unwrap();
+            std::fs::write(dir.path().join("2023-b.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
+            vcx.simulate_keystrokes("ctrl-p");
+            vcx.simulate_input("2024");
+            vcx.simulate_keystrokes("add");
+            let _state = open_mask_dialog_state(&workspace, vcx);
+            let text = left_quick_search_text(&workspace, vcx);
+            assert!(text.contains("filter: 2024 "), "{text}");
+            assert!(!text.contains("2024+"), "{text}");
+        });
+    }
+
+    /// The tree view has no listing to select in: Num + does nothing.
+    #[gpui::test]
+    fn keypad_plus_in_the_tree_view_does_nothing(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(crate::file_table::ToggleTree);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            vcx.simulate_keystrokes("add");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.read_with(vcx, |ws, _| assert!(ws.mask_dialog.is_none()));
+        });
+    }
+
+    /// Opened on the newest history entry, the first Up goes to the one
+    /// before it rather than showing the same mask again.
+    #[gpui::test]
+    fn the_first_up_recalls_the_second_newest_mask(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            workspace.update(vcx, |ws, cx| {
+                ws.record_mask("*.png", cx);
+                ws.record_mask("*.jpg", cx);
+            });
+
+            vcx.simulate_keystrokes("add");
+            let state = open_mask_dialog_state(&workspace, vcx);
+            vcx.dispatch_action(crate::mask_dialog::MaskHistoryOlder);
+            state.read_with(vcx, |state, cx| assert_eq!(state.value(cx), "*.png"));
         });
     }
 }
