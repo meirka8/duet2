@@ -521,6 +521,33 @@ mod tests {
         assert!(path.exists());
     }
 
+    /// Two keys sent interleaved, across several batches (a flush between
+    /// rounds), each end with their own latest content.
+    #[test]
+    fn the_serial_writer_keeps_each_keys_latest_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let hotlist = dir.path().join("hotlist.toml");
+        let session = dir.path().join("session.json");
+        let writer = SerialWriter::spawn("test", |_: &str, _: &ConfigError| {}).unwrap();
+        for round in 0..5 {
+            for n in 0..10 {
+                let (h, s) = (hotlist.clone(), session.clone());
+                writer.send("hotlist", move || {
+                    crate::io::atomic_write(&h, &format!("h{round}-{n}"))
+                });
+                writer.send("session", move || {
+                    crate::io::atomic_write(&s, &format!("s{round}-{n}"))
+                });
+            }
+            if round % 2 == 0 {
+                assert!(writer.flush_timeout(Duration::from_secs(5)));
+            }
+        }
+        assert!(writer.flush_timeout(Duration::from_secs(5)));
+        assert_eq!(std::fs::read_to_string(&hotlist).unwrap(), "h4-9");
+        assert_eq!(std::fs::read_to_string(&session).unwrap(), "s4-9");
+    }
+
     /// The serial writer runs the latest job per key, in order.
     #[test]
     fn the_serial_writer_keeps_the_latest_job_per_key() {
