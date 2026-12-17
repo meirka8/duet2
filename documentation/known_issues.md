@@ -402,6 +402,12 @@ focused). What it still does not ask about:
 - **Files in an archive or on a remote host.** The check is the local
   process's `faccessat`, which says nothing about who may write there.
 - **Trash.** Trashing is a rename and never asks.
+- **One answer for all of them.** TC asks per file (Delete / All / Skip /
+  Skip all); Duet asks once about all selected write-protected files
+  (design.md Appendix A). To treat one differently, deselect it.
+- **"Re-run failed and skipped" leaves a skipped write-protected file
+  out** on purpose: skipping it was the user's answer. Its report line
+  says to delete it again, which asks again.
 
 **Why deferred:** a directory is one recursive removal, through
 `duet_vfs`'s fd-relative walk, which is what guarantees a delete never
