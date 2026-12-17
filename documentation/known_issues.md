@@ -658,14 +658,36 @@ come first for that reason; the first of them is closed.
   still differs from TC is listed in "FR-SEL-03: what the mask dialog
   does differently from TC" below.
 - **FR-SEL-02: Space toggles the selection but does not compute a
-  directory's size.** `duet-index`'s `DirSizeService` is built and
-  tested and has no caller in `duet-ui`; its cache is also not
-  persisted (T-3.2.8).
-- **FR-SEL-04: the selection is cleared when a job finishes.** The
-  post-job reread loads a fresh model. `selection.restore_selection_after_operation`
-  is in `docs/config-schema.md` and is read nowhere. Related: the
-  directory watcher (T-3.2.5) is not connected to the UI, so a change
-  made outside Duet appears only after a reread.
+  directory's size.** *Closed 2026-12-17 (branch
+  `feature/G3-selection-refresh-dirsize`)*: Space on a directory selects
+  it and computes its recursive size; Space on a selected directory
+  deselects it without walking again. Walks run one at a time on one
+  worker per panel, in the order asked. The size cell reads "computing…"
+  meanwhile, then the size; the footer's selected and total bytes count
+  it, and sorting by Size orders directories by it, as TC's do.
+  Navigating away, a reread, Esc or closing the tab cancels pending
+  walks. **What a size counts (chosen semantics):** the apparent size of
+  the files below the directory, on the directory's own filesystem only
+  (like `du -x`: a mount point inside, such as `/proc`, a network share or
+  another disk, is not entered and adds nothing), a file with several
+  hard links once, symlinks as themselves (never followed). A
+  subdirectory that cannot be read adds nothing: the cell then reads
+  "≥ size" and a notice says how many folders were skipped. A directory
+  that cannot be read at all shows `<DIR>` again and a notice says why.
+  What differs from TC: TC enters mount points and counts each hard link;
+  computed sizes are not kept across a reread or a restart (T-3.2.8: a
+  persisted cache keyed on the top directory's `(dev, ino, mtime)` would
+  serve stale sizes after a change deep inside it).
+- **FR-SEL-04: the selection is cleared when a job finishes.** *Closed
+  2026-12-17 (branch `feature/G3-selection-refresh-dirsize`)*: a reread
+  keeps the selected entries that still exist selected and the cursor on
+  its entry (on the same row if the entry is gone). The reread after a
+  finished job follows `selection.restore_selection_after_operation`
+  (default on); every other reread -- F2 or Ctrl+R (`panel.reread`, as
+  in TC), the palette, the reread after a command-line command -- keeps
+  the selection. Still open: the directory watcher (T-3.2.5) is not
+  connected to the UI, so a change made outside Duet appears only after
+  a reread.
 - **FR-NAV-06: the sort settings were ignored and sorting needed the
   mouse.** *Closed 2026-12-17 (branch `feature/G3-sorting`)*:
   `panels.sort_directories_first`, `natural_sort` and
@@ -699,7 +721,8 @@ come first for that reason; the first of them is closed.
   "m files" and added a selected directory's inode size to x so x could
   exceed y (FR-SEL-05; *closed 2026-12-17*, branch
   `feature/G3-selection-masks`: files and folders are counted apart and
-  no byte figure includes a directory); metadata that
+  no byte figure includes a directory's inode size, only a size Space
+  computed); metadata that
   could not be applied to a copy (xattrs, ACL, ownership) is written to
   stderr, not to the job report (FR-OPS-05).
 - **A job killed just after it finished does not show its report
