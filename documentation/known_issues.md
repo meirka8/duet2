@@ -385,6 +385,35 @@ take symlink targets as bytes end to end; for special files, decide
 whether recreating fifos (`mkfifo`, no content involved) is wanted --
 sockets and device nodes should stay reported.
 
+## T-5.1.8: what the write-protected prompt does not ask about
+
+**Found during:** closing the G3 audit's T-5.1.8 deviation (2026-12-17).
+A permanent delete now asks, as `rm` does, before it removes a selected
+file the user cannot write ("Delete them too / Skip them / Cancel", Skip
+focused). What it still does not ask about:
+
+- **Files inside a selected directory.** Only the selected items are
+  checked. A selected directory is removed whole, write-protected files
+  inside it included, after the usual non-empty warning; `rm -r` would
+  ask about each one.
+- **A file whose directory is write-protected.** Removing it fails with
+  `EACCES` whatever its own mode, and that goes to the job's report, not
+  to a prompt; deleting it needs elevation (FR-OPS-13, T-9.1.13).
+- **Files in an archive or on a remote host.** The check is the local
+  process's `faccessat`, which says nothing about who may write there.
+- **Trash.** Trashing is a rename and never asks.
+
+**Why deferred:** a directory is one recursive removal, through
+`duet_vfs`'s fd-relative walk, which is what guarantees a delete never
+follows a symlink out of the tree. Leaving one file behind inside it
+would mean planning one path-based removal per entry instead, which
+gives up that guarantee against a symlink swapped in during the delete.
+
+**To close this out:** give `RemoveKind::Recursive` a set of entries to
+leave in place (and their parent directories), enforced inside the
+fd-relative walk; then have the planner walk selected directories with
+`faccessat` relative to the same fds and report what it finds.
+
 ## FR-OPS-07 / T-10.2.1: a plain copy is not durable against power loss (open decision)
 
 **Found during:** T-10.2.1 (data-safety suite), reading the copy path to
@@ -533,8 +562,7 @@ come first for that reason; the first of them is closed.
 - **Smaller**: the cursor row looks the same in the active and the
   target panel (FR-NAV-02); "lock with directory changes allowed" has
   no behaviour of its own (FR-NAV-03); the footer counts directories in
-  "m files" (FR-SEL-05); a removal denied by permissions goes to the
-  error report without the prompt T-5.1.8's AC describes; metadata that
+  "m files" (FR-SEL-05); metadata that
   could not be applied to a copy (xattrs, ACL, ownership) is written to
   stderr, not to the job report (FR-OPS-05).
 - **A job killed just after it finished does not show its report
