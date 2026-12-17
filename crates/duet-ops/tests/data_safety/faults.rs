@@ -22,6 +22,13 @@
 //! This tier drives the executor through its public seam with injected
 //! results. `privileged::` drives the same cases with errors that come out
 //! of the kernel (`dm-flakey`, a detached device).
+//!
+//! The sweeps run under the default batched durability. `FaultFs` has no
+//! whole-filesystem flush there, so the sync window falls back to one
+//! numbered `sync` per staged file and per published entry -- the same
+//! number of calls on every run, whichever way the windows happen to be
+//! cut, which is what keeps "call number k" stable. The window's own flush
+//! failing is tested separately ([`FaultFs::with_flush_faults`]).
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -29,17 +36,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use duet_ops::{JobReport, Plan, plan_from_report};
+use duet_ops::{
+    ExecutionControl, JobEvent, JobId, JobReport, Journal, Plan, Step, execute, plan_from_report,
+};
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CommitOutcome, CopyOutcome, DirEntry, FileSystem,
-    ListOpts, LocalFs, Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
+    ListOpts, LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
 };
 use futures_util::stream::BoxStream;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
-use crate::harness::{JOB, RESUME_JOB, World, run_job};
-use crate::model::{Tree, check_finished, check_interrupted, check_no_content_lost, is_partial};
+use crate::harness::{JOB, RESUME_JOB, World, block_on, run_job};
+use crate::model::{
+    StepStatus, Tree, check_finished, check_interrupted, check_no_content_lost, is_partial, real,
+};
 use crate::scenarios::{self, Scenario};
 
 /// What goes wrong, and when.
@@ -98,6 +109,16 @@ impl Shared {
 pub struct FaultFs {
     shared: Arc<Shared>,
     buffered: bool,
+    /// `Some`: this backend has a whole-filesystem flush (`LocalFs`'s),
+    /// and its first `failing` calls fail with `errno`. `None`: it has
+    /// none, as for the sweeps.
+    flush_faults: Option<FlushFaults>,
+}
+
+struct FlushFaults {
+    failing: u64,
+    errno: i32,
+    calls: AtomicU64,
 }
 
 impl FaultFs {
@@ -109,7 +130,33 @@ impl FaultFs {
                 reconnected: AtomicBool::new(false),
             }),
             buffered,
+            flush_faults: None,
         })
+    }
+
+    /// A healthy backend whose whole-filesystem flush fails its first
+    /// `failing` times with `errno`.
+    pub fn with_flush_faults(failing: u64, errno: i32) -> Arc<FaultFs> {
+        Arc::new(FaultFs {
+            shared: Arc::new(Shared {
+                calls: AtomicU64::new(0),
+                fault: Fault::None,
+                reconnected: AtomicBool::new(false),
+            }),
+            buffered: false,
+            flush_faults: Some(FlushFaults {
+                failing,
+                errno,
+                calls: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    /// How many whole-filesystem flushes were asked for.
+    pub fn flushes(&self) -> u64 {
+        self.flush_faults
+            .as_ref()
+            .map_or(0, |faults| faults.calls.load(Ordering::SeqCst))
     }
 
     pub fn calls(&self) -> u64 {
@@ -285,6 +332,18 @@ impl FileSystem for FaultFs {
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
         self.shared.vfs_gate(p)?;
         LocalFs.sync(p).await
+    }
+    async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        let Some(faults) = &self.flush_faults else {
+            return Ok(SyncFsOutcome::Unsupported);
+        };
+        if faults.calls.fetch_add(1, Ordering::SeqCst) < faults.failing {
+            return Err(Box::new(
+                VfsError::from_io(std::io::Error::from_raw_os_error(faults.errno))
+                    .with_path(p.clone()),
+            ));
+        }
+        LocalFs.sync_fs(p).await
     }
 }
 
@@ -582,4 +641,143 @@ fn cross_device_move_rides_out_a_transient_disconnect_at_every_backend_call() {
 #[test]
 fn buffered_cross_device_move_rides_out_a_transient_disconnect_mid_transfer() {
     transient_disconnect_sweep(World::with_second_device, cross_device_move, true);
+}
+
+// ------------------------------------------- the sync window's flush fails
+
+/// The indices and destinations of the plan's copies.
+fn copies(plan: &Plan) -> Vec<(usize, std::path::PathBuf)> {
+    plan.steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, step)| match step {
+            Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } => Some((i, real(dest))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `syncfs` reports that writeback failed (`EIO`) for every window: no
+/// copy may be published, none may be journaled as having succeeded, and
+/// no staged file may stay behind. Then the device is healthy again and
+/// the user re-runs what failed.
+#[test]
+fn a_failed_window_flush_publishes_nothing_and_journals_no_success() {
+    let world = World::new();
+    let scenario = copy(&world);
+    let before = world.capture();
+    let copies = copies(&scenario.plan);
+    assert!(copies.len() > 1, "the fixture must copy several files");
+
+    let fs = FaultFs::with_flush_faults(u64::MAX, 5); // EIO
+    let report = run_job(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        &world.state,
+        JOB,
+        scenario.kind,
+        scenario.plan.clone(),
+        4,
+    );
+    assert!(
+        fs.flushes() >= 1,
+        "the copies never reached the sync window"
+    );
+    let after = check_after_fault(
+        &world,
+        &scenario,
+        &before,
+        &scenario.plan,
+        JOB,
+        "every flush fails",
+    );
+    assert!(
+        after.partials().is_empty(),
+        "a failed flush must remove every staged file in its window: {:?}",
+        after.partials()
+    );
+    let statuses = world.statuses(&scenario.plan, JOB);
+    for (i, dest) in &copies {
+        assert!(
+            report.errors.iter().any(|e| e.step_index as usize == *i),
+            "copy step {i} was not reported failed: {report:?}"
+        );
+        assert!(
+            !matches!(statuses[*i], StepStatus::Succeeded),
+            "copy step {i} was journaled as succeeded although nothing was durable"
+        );
+        assert!(
+            after.get(dest).is_none(),
+            "{} was published although its content was never made durable",
+            dest.display()
+        );
+    }
+
+    let rerun = plan_from_report(&scenario.plan, &report);
+    let rerun_report = run_job(
+        Arc::new(LocalFs),
+        &world.state,
+        RESUME_JOB,
+        scenario.kind,
+        rerun,
+        4,
+    );
+    assert!(
+        rerun_report.errors.is_empty() && rerun_report.skipped.is_empty(),
+        "{rerun_report:?}"
+    );
+    check_finished(&before, &scenario.plan, &world.capture())
+        .unwrap_or_else(|why| panic!("after the re-run: {why}"));
+}
+
+/// `syncfs` reports `ENOSPC` once: delayed allocation found no room at
+/// writeback. The job pauses for space like any other `ENOSPC`, the copies
+/// in the failed window are staged again on resume, and the job finishes
+/// clean with nothing left behind.
+#[test]
+fn enospc_at_the_window_flush_pauses_the_job_and_the_resume_redoes_the_window() {
+    let world = World::new();
+    let scenario = copy(&world);
+    let before = world.capture();
+    let fs = FaultFs::with_flush_faults(1, 28); // ENOSPC
+    let journal = Journal::open(JobId(JOB), &world.state).expect("open journal");
+    let (report, pauses) = block_on(async {
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let control = ExecutionControl::new();
+        let resumer = control.clone();
+        // The user frees space and presses resume as soon as asked.
+        let listener = tokio::spawn(async move {
+            let mut pauses = 0;
+            while let Some(event) = rx.recv().await {
+                if matches!(event, JobEvent::QueuePausedForSpace { .. }) {
+                    pauses += 1;
+                    resumer.resume();
+                }
+            }
+            pauses
+        });
+        let report = execute(
+            Arc::clone(&fs) as Arc<dyn FileSystem>,
+            JobId(JOB),
+            scenario.kind,
+            scenario.plan.clone(),
+            journal,
+            4,
+            events,
+            control,
+            None,
+        )
+        .await;
+        (report, listener.await.unwrap())
+    });
+    assert!(pauses >= 1, "ENOSPC at the flush must pause the job");
+    assert!(
+        fs.flushes() >= 2,
+        "the failed window was never flushed again"
+    );
+    assert!(
+        report.errors.is_empty() && report.skipped.is_empty(),
+        "{report:?}"
+    );
+    check_finished(&before, &scenario.plan, &world.capture())
+        .unwrap_or_else(|why| panic!("after resuming: {why}"));
 }

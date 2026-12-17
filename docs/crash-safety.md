@@ -28,19 +28,24 @@ Every table row below cites the specific [`JournalRecord`]/[`StepOutcome`] varia
 
 Buffered/`copy_file_range` copy from `source` to `dest`, staged through `.duet-partial-<rand>`.
 
+Between the write and the `Completion` sits the step's durability (FR-OPS-07 under power loss; `PlanOptions::durability`, see "Power loss" below). Under the default, `Batched`, the staged file is parked in the job's sync window and made durable by the window's flush (`syncfs`) *before* the rename (rows 4a, 4b), and the renamed entry is made durable by a later flush before the step reports success (row 6a); `PerFile` does the same with an `fsync` of the file and of its directory, inline; `None` does neither. Rows 4a, 4b and 6a are the states the batched sequence adds. Under `SIGKILL` each is on disk exactly what the row next to it is -- the page cache survives a killed process -- and the rows exist so that every state the sequence can be killed in is reached and checked; what a power cut leaves in them is the subject of `privileged::dm_flakey_power_loss_mid_plain_copy_never_leaves_a_short_file_under_its_final_name`.
+
 | # | Interruption point | Journal state observed on recovery | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
 | 1 | Before the `Intent` record is fsync'd | No record for this step at all | `dest` does not exist (or, if it existed before this job, is unchanged); no `.duet-partial-*` file exists for this step. Resuming simply re-plans this step from scratch. | `copyfile_sigkill_before_intent_leaves_no_trace` |
 | 2 | After `Intent` fsync'd, before the partial file is created | `Intent` present, no `Completion` | `dest` unchanged from before the job; no partial file yet. Recovery re-attempts the step from position zero. | `copyfile_sigkill_after_intent_before_partial_created_dest_untouched` |
 | 3 | Mid-write (partial file created, partially written) | `Intent` present (with `partial_name`), no `Completion` | The pre-existing `dest` (if any) is byte-for-byte identical to before the job — it was never touched. `.duet-partial-<rand>` exists, is non-empty, and is shorter than or equal to the planned size; it is never mistaken for a valid destination (wrong name, and `Intent.partial_name` confirms it's this step's orphan). | `copyfile_sigkill_mid_write_leaves_source_intact_and_partial_marked` |
-| 4 | After the write completes and is `fsync`'d, before `rename(2)` is issued | `Intent` present, no `Completion` | Same as #3: `dest` untouched, `.duet-partial-<rand>` now holds the *complete* copied content (this is the one state where the partial file is actually valid data, just not yet named correctly). Recovery can offer "resume" as a rename-only step, not a re-copy. | `copyfile_sigkill_after_write_before_rename_partial_is_complete_and_resumable` |
+| 4 | After the write completes, before it is handed to the sync window or `rename(2)` is issued | `Intent` present, no `Completion` | Same as #3: `dest` untouched, `.duet-partial-<rand>` now holds the *complete* copied content (this is the one state where the partial file is actually valid data, just not yet named correctly). Recovery can offer "resume" as a rename-only step, not a re-copy. | `copyfile_sigkill_after_write_before_rename_partial_is_complete_and_resumable` |
+| 4a | Staged and waiting in the sync window, the window's flush not yet returned (`Batched`, accelerated path; the buffered path `fsync`s as it commits and never waits here) | `Intent` present, no `Completion` | Same as #4. Nothing under `dest`'s name depends on the flush: the rename is not issued until it returns. After a power cut here the partial may be short or absent, which is harmless for the same reason -- it carries the marked name and recovery removes it. | `copyfile_sigkill_staged_waiting_in_the_sync_window_partial_is_complete_dest_untouched` |
+| 4b | The window has made the staged content durable, before `rename(2)` is issued | `Intent` present, no `Completion` | Same as #4, and the partial's content is now on stable storage: a power cut here leaves it complete. | `copyfile_sigkill_after_data_sync_before_rename_partial_is_durable_and_resumable` |
 | 5 | Mid-`rename(2)` (kernel-atomic; see method point 4) | `Intent` present, no `Completion` (recovery cannot yet tell, from the journal alone, which side of the rename it landed on) | `dest` is in **exactly one** of two states: the pre-job file (rename didn't happen) or the fully-copied content under the final name (rename happened) — never a truncated or mixed-content file, and never both a `.duet-partial-*` orphan *and* a renamed `dest` simultaneously. Recovery's job here is to `stat()` both paths and infer which; the *filesystem's* job (already discharged by atomicity) is to guarantee there is a clean answer to find. | `copyfile_sigkill_mid_rename_dest_is_old_or_new_never_mixed` |
-| 6 | After `rename(2)` returns, before `Completion` is fsync'd | `Intent` present, no `Completion`, but `dest` already has the final content on disk | `dest` holds the complete, correctly-named copy. The *journal* is stale (doesn't yet know the step succeeded), but the *data* is safe — recovery re-derives success by noticing `dest` exists with the planned size/hash and treats the step as already done rather than re-copying. | `copyfile_sigkill_after_rename_before_completion_record_dest_correct_journal_catches_up` |
+| 6a | After `rename(2)` returns, waiting for the window to make the directory entry durable (`Batched`) | `Intent` present, no `Completion` | `dest` holds the complete, correctly-named copy, as in #6. Under power loss the content is durable (#4b) and the name may still be the partial's, never a short file under `dest`'s: a rename is a metadata operation that a journalling filesystem commits whole. No `Completion` can exist yet, so recovery never trusts a name the flush has not confirmed. | `copyfile_sigkill_after_rename_before_entry_sync_dest_correct_recovery_treats_as_done` |
+| 6 | After `rename(2)` returns (and, under `Batched`/`PerFile`, after its directory entry is durable), before `Completion` is fsync'd | `Intent` present, no `Completion`, but `dest` already has the final content on disk | `dest` holds the complete, correctly-named copy. The *journal* is stale (doesn't yet know the step succeeded), but the *data* is safe — recovery re-derives success by noticing `dest` exists with the planned size/hash and treats the step as already done rather than re-copying. | `copyfile_sigkill_after_rename_before_completion_record_dest_correct_journal_catches_up` |
 | 7 | After `Completion` is fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable terminal state; recovery has nothing to do for this step. | `copyfile_sigkill_after_completion_record_step_is_stable` |
 
 ## `Reflink`
 
-`ioctl(FICLONE)` copy-on-write clone from `source` to `dest`, same staging convention as `CopyFile` (method point 2 applies uniformly).
+`ioctl(FICLONE)` copy-on-write clone from `source` to `dest`, same staging convention as `CopyFile` (method point 2 applies uniformly). A `Reflink` step runs through the same code as `CopyFile`, durability included; `CopyFile`'s rows 4a, 4b and 6a are not repeated here.
 
 | # | Interruption point | Journal state observed on recovery | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
@@ -168,7 +173,7 @@ Row 3 is about a job that still has work to do, and its fixture is a `Skip` foll
 
 | Step kind | Interruption points enumerated |
 |---|---|
-| `CopyFile` | 7 |
+| `CopyFile` | 10 (7 + the batched-durability states 4a, 4b, 6a) |
 | `Reflink` | 7 |
 | `CreateDir` | 5 |
 | `Rename` | 5 |
@@ -179,9 +184,9 @@ Row 3 is about a job that still has work to do, and its fixture is a `Skip` foll
 | `Symlink` | 4 |
 | `WriteTrashInfo` | 5 |
 | `Skip` | 3 |
-| **Total rows** | **57** |
+| **Total rows** | **60** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own. Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
@@ -268,6 +273,9 @@ what the parent inspects is what the kernel kept.
 | After `Intent`, before the step acts | `step.before_effect@<step>` |
 | Mid-write | `copy.mid_write@<step>`, `trashinfo.before_commit`, `vfs.write.before_publish` |
 | After the write, before the publishing rename | `copy.before_publish@<step>` |
+| Staged, waiting in the sync window | `copy.awaiting_data_sync@<step>` |
+| Staged content durable, before the rename | `copy.data_synced@<step>` |
+| Renamed, waiting for the entry to be durable | `copy.awaiting_entry_sync@<step>` |
 | Mid-apply (`SetMeta`) | `vfs.set_meta.phase_done@<phase>` |
 | Mid-recursive-removal | `vfs.remove_recursive.unlinked#<n>` |
 | Mid-hash (`Verify`) | `verify.mid_hash` |
@@ -353,27 +361,55 @@ where it now does:
 - **Orphaned partials are removed by a resume**, not only by a discard:
   the resumed copy stages through a fresh name.
 
-### Power loss is a different threat, with a narrower guarantee
+### Power loss is a different threat
 
 Everything above is about `SIGKILL`: the process dies, the page cache
-does not. Power loss also discards what was never flushed. Two things
-hold there, and one does not:
+does not. Power loss also discards what was never flushed. What holds
+there:
 
 - **The journal** is fsync'd before any step acts on it, and its reader
   tolerates a torn tail (see "Batching" above).
 - **A cross-device move never unlinks a source before its copy is
-  durable.** Every copy in a plan that removes sources on the strength
-  of copies is `fsync`'d before it is published, and its directory
-  `fsync`'d after (`FileSystem::sync`). The accelerated copy path used
-  to leave the destination in the page cache, so a move could delete
-  the source of a file that existed nowhere on stable storage.
-- **A plain copy is not fsync'd.** After a power cut seconds after a
-  copy "completed", a destination file can exist under its final name
-  with less than its full content, with the journal saying the step
-  succeeded -- the same exposure as `cp`. The source is intact, so
-  nothing is lost, but "never a silently truncated destination" does
-  not hold for power loss. Closing it costs one `fsync` per copied
-  file, which on a rotating disk multiplies the time of a
-  many-small-files copy; that trade is recorded as an open decision in
-  `documentation/known_issues.md`, not taken silently in either
-  direction.
+  durable.** Every copy in a plan that removes sources on the strength of
+  copies is `fsync`'d before it is published, and its directory
+  `fsync`'d after (`FileSystem::sync`), whatever the plan's durability
+  setting says. The accelerated copy path used to leave the destination
+  in the page cache, so a move could delete the source of a file that
+  existed nowhere on stable storage.
+- **A plain copy is durable before it is reported done** (G3 audit item 7,
+  `PlanOptions::durability`, default `Batched`). Its content is flushed
+  before the rename, so a file under its final name is never shorter
+  than the source; its directory entry is flushed after the rename and
+  before the step's `Completion` is queued, so the journal never says
+  "copied" about a name a power cut can take away. Batched, the flushes
+  are shared: copy tasks park in a per-job window (`crates/duet-ops/src/durability.rs`)
+  that is flushed with one `syncfs(2)` per filesystem when it reaches
+  256 files or 64 MiB, 100 ms after its first file, or as soon as every
+  copy still running is waiting in it. A failed flush (`EIO`, `ENOSPC`
+  from writeback) fails every file in its window: each removes its
+  staged file and goes through the ordinary error handling -- `ENOSPC`
+  pauses the job and the copies are redone on resume -- and none of them
+  gets a `Completion { Succeeded }`. `PerFile` does the same with an
+  `fsync` per file and per directory; `None` (`operations.copy_durability
+  = "none"`) keeps `cp`'s exposure, by explicit choice.
+
+  `LocalFs` flushes a window with `syncfs` only where that is known to
+  mean "durable" and to report a failed writeback: Linux 5.8 or newer
+  (older kernels returned 0 from `syncfs` after a writeback error), on
+  ext2/3/4, btrfs, XFS, F2FS or tmpfs. Elsewhere -- an older kernel,
+  NFS, FUSE, FAT, a remote or archive backend -- it answers
+  "unsupported" and the window falls back to one `fsync` per file and
+  per directory, up to 16 at a time: slower, never weaker. `syncfs`
+  reports a writeback error to a descriptor opened after the error only
+  if nothing else has reported it yet; another process calling `syncfs`
+  on the same filesystem between Duet's write and Duet's flush could
+  take the error first. `fsync` has the same property for a file, so
+  this is no weaker than the per-file path.
+
+  What batched durability does not cover: symlinks and directories a
+  plain copy creates, and the metadata it applies afterwards (`SetMeta`),
+  are not flushed on their own. A `syncfs` flushes them along with the
+  copies when they precede a later window (the directories always do);
+  after a power cut a symlink or a timestamp applied after the last
+  window may be missing while the journal says it was done. No content
+  is lost that way and the source is intact (`documentation/known_issues.md`).

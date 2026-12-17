@@ -440,7 +440,21 @@ fn copy_rows_after_intent(opts: fn() -> CopyOpts) {
 }
 
 fn copy_rows_before_publish(opts: fn() -> CopyOpts) {
-    for backend in [Backend::Local, Backend::Buffered] {
+    copy_rows_staged_not_renamed(
+        opts,
+        "copy.before_publish@0",
+        &[Backend::Local, Backend::Buffered],
+    );
+}
+
+/// The partial holds the whole file and nothing has been renamed: right
+/// after staging (`copy.before_publish`), while waiting in the sync window
+/// (`copy.awaiting_data_sync`, the accelerated path only -- the buffered
+/// one `fsync`s as it commits), and once the window has made it durable
+/// (`copy.data_synced`). Under `SIGKILL` the three look the same on disk;
+/// they differ in what a power cut would keep, which `privileged::` tests.
+fn copy_rows_staged_not_renamed(opts: fn() -> CopyOpts, failpoint: &str, backends: &[Backend]) {
+    for &backend in backends {
         for replacing in [false, true] {
             row(
                 |w| {
@@ -448,7 +462,7 @@ fn copy_rows_before_publish(opts: fn() -> CopyOpts) {
                     scenarios::copy_file(w, if replacing { opts.replacing() } else { opts })
                 },
                 backend,
-                "copy.before_publish@0",
+                failpoint,
                 |c| {
                     c.assert_status(0, "in-flight");
                     if replacing {
@@ -477,14 +491,22 @@ fn copy_rows_before_publish(opts: fn() -> CopyOpts) {
 }
 
 fn copy_rows_after_publish(opts: fn() -> CopyOpts) {
+    copy_rows_renamed(opts, "step.after_effect@0", Backend::Local);
+}
+
+/// The destination holds the copy under its final name and the journal
+/// has no `Completion` yet: once the rename's directory entry is durable
+/// (`step.after_effect`), or while waiting for the window to make it so
+/// (`copy.awaiting_entry_sync`).
+fn copy_rows_renamed(opts: fn() -> CopyOpts, failpoint: &str, backend: Backend) {
     for replacing in [false, true] {
         row_then(
             |w| {
                 let opts = opts();
                 scenarios::copy_file(w, if replacing { opts.replacing() } else { opts })
             },
-            Backend::Local,
-            "step.after_effect@0",
+            backend,
+            failpoint,
             |c| {
                 c.assert_status(0, "in-flight");
                 c.assert_content_of("dst/a.bin", "src/a.bin");
@@ -597,6 +619,24 @@ fn copyfile_sigkill_after_write_before_rename_partial_is_complete_and_resumable(
 }
 
 #[test]
+fn copyfile_sigkill_staged_waiting_in_the_sync_window_partial_is_complete_dest_untouched() {
+    copy_rows_staged_not_renamed(
+        CopyOpts::small,
+        "copy.awaiting_data_sync@0",
+        &[Backend::Local],
+    );
+}
+
+#[test]
+fn copyfile_sigkill_after_data_sync_before_rename_partial_is_durable_and_resumable() {
+    copy_rows_staged_not_renamed(
+        CopyOpts::small,
+        "copy.data_synced@0",
+        &[Backend::Local, Backend::Buffered],
+    );
+}
+
+#[test]
 fn copyfile_sigkill_mid_rename_dest_is_old_or_new_never_mixed() {
     storm_rounds(
         || StormKind::Copy { reflink: false },
@@ -608,6 +648,13 @@ fn copyfile_sigkill_mid_rename_dest_is_old_or_new_never_mixed() {
 #[test]
 fn copyfile_sigkill_after_rename_before_completion_record_dest_correct_journal_catches_up() {
     copy_rows_after_publish(CopyOpts::small);
+}
+
+#[test]
+fn copyfile_sigkill_after_rename_before_entry_sync_dest_correct_recovery_treats_as_done() {
+    for backend in [Backend::Local, Backend::Buffered] {
+        copy_rows_renamed(CopyOpts::small, "copy.awaiting_entry_sync@0", backend);
+    }
 }
 
 #[test]

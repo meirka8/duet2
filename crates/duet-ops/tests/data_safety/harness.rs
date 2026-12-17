@@ -29,7 +29,7 @@ use duet_ops::{
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, UnixPathBuf, VPath};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    LocalFs, Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
+    LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
 };
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
@@ -519,5 +519,8 @@ impl FileSystem for BufferedOnly {
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
         LocalFs.sync(p).await
+    }
+    async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        LocalFs.sync_fs(p).await
     }
 }
