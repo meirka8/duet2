@@ -394,7 +394,7 @@ mod tests {
         // became `panel.transfer_left`, catalogued with its mirror.
         assert_eq!(
             unique_unresolved.len(),
-            71,
+            69,
             "unique commands referenced by the TC keymap but not in the catalogue \
              changed from the last verified count -- update deliberately, not blindly: {unique_unresolved:?}"
         );
@@ -414,6 +414,31 @@ mod tests {
             ("kpminus", "unsel.by_mask"),
             ("alt-kpplus", "sel.same_extension"),
             ("alt-kpminus", "unsel.same_extension"),
+        ] {
+            let chord = KeyChord::parse(key).unwrap();
+            let binding = resolved
+                .bindings
+                .iter()
+                .find(|b| b.binding.key == chord)
+                .unwrap_or_else(|| panic!("{key} is not bound"));
+            assert_eq!(binding.binding.command.as_str(), command);
+            assert!(registry.contains(&binding.binding.command), "{command}");
+        }
+    }
+
+    /// FR-NAV-06's sort keys (G3 audit item 5): TC 11's Ctrl+F3..F7 each
+    /// name a registered catalogue command.
+    #[test]
+    fn the_fr_nav_06_sort_bindings_resolve_to_catalogue_commands() {
+        let mut registry = CommandRegistry::new();
+        crate::catalogue::register_builtin_commands(&mut registry).unwrap();
+        let resolved = resolve_with_locations([load().layer]);
+        for (key, command) in [
+            ("ctrl-f3", "sort.by_name"),
+            ("ctrl-f4", "sort.by_extension"),
+            ("ctrl-f5", "sort.by_date"),
+            ("ctrl-f6", "sort.by_size"),
+            ("ctrl-f7", "sort.unsorted"),
         ] {
             let chord = KeyChord::parse(key).unwrap();
             let binding = resolved

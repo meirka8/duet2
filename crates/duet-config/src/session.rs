@@ -26,9 +26,10 @@ pub const SESSION_SCHEMA_VERSION: u32 = 1;
 /// Which column a tab was last sorted by, for [`SessionTab::sort_column`].
 /// Mirrors `duet_index::SortColumn`'s Name/Size/Modified/Extension/
 /// Attributes variants (the columns `duet-ui`'s `FileTableDelegate` can
-/// render and sort by -- `Kind` is a real `SortColumn` variant but isn't
-/// reachable through any column) without this crate depending on `duet-index`
-/// just for a persistence enum; `duet-ui` translates between the two
+/// render and sort by) -- `Kind` is a real `SortColumn` variant but
+/// isn't reachable through any column or key, and `Unsorted` is stored
+/// as [`SessionTab::unsorted`] instead -- without this crate depending on
+/// `duet-index` just for a persistence enum; `duet-ui` translates between the two
 /// explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SessionSortColumn {
@@ -40,6 +41,37 @@ pub enum SessionSortColumn {
     Extension,
     /// T-4.2.4's Attr column (`duet_index::SortColumn::Attributes`).
     Attributes,
+}
+
+impl SessionSortColumn {
+    /// The variant named `name`, or `Name` for a name this build does not
+    /// know -- one written by a newer build. Lenient on purpose: an
+    /// unknown variant would otherwise fail the whole `session.json`
+    /// parse and lose every tab (see `docs/config-schema.md`, "Schema
+    /// versioning", forward compatibility).
+    fn from_name_lenient(name: &str) -> Self {
+        match name {
+            "Size" => Self::Size,
+            "Modified" => Self::Modified,
+            "Extension" => Self::Extension,
+            "Attributes" => Self::Attributes,
+            _ => Self::Name,
+        }
+    }
+}
+
+/// `deserialize_with` for [`SessionTab::sort_column`]: any string is
+/// accepted, see [`SessionSortColumn::from_name_lenient`].
+fn lenient_sort_column<'de, D>(deserializer: D) -> std::result::Result<SessionSortColumn, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = String::deserialize(deserializer)?;
+    Ok(SessionSortColumn::from_name_lenient(&name))
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_true() -> bool {
@@ -71,10 +103,20 @@ pub struct SessionTab {
     /// `Name` ascending, `duet_index::SortOptions::default()`'s own
     /// answer) for the same backward-compatibility reason as
     /// `cursor_name`.
-    #[serde(default)]
+    ///
+    /// Read leniently: a column name this build does not know (written by
+    /// a newer one) restores as `Name` instead of failing the file.
+    #[serde(default, deserialize_with = "lenient_sort_column")]
     pub sort_column: SessionSortColumn,
     #[serde(default = "default_true")]
     pub sort_ascending: bool,
+    /// FR-NAV-06: the tab shows the listing unsorted (Ctrl+F7). Kept apart
+    /// from `sort_column` -- which then still holds `Name` -- so a build
+    /// that predates the field reads the file and shows that one tab
+    /// sorted by name, rather than rejecting an unknown column and losing
+    /// every tab. Omitted from the file when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unsorted: bool,
     /// T-4.2.5: the tab's view mode -- `full` | `brief` | `thumbnails` |
     /// `tree` (`duet_ui`'s `ViewMode` keys); `"full"` when missing, for
     /// the same backward-compatibility reason as the fields above.
@@ -164,6 +206,7 @@ mod tests {
                         cursor_name: Some("Documents".to_string()),
                         sort_column: SessionSortColumn::Modified,
                         sort_ascending: false,
+                        unsorted: false,
                         view: "full".to_string(),
                     },
                     SessionTab {
@@ -173,6 +216,7 @@ mod tests {
                         cursor_name: None,
                         sort_column: SessionSortColumn::Name,
                         sort_ascending: true,
+                        unsorted: false,
                         view: "full".to_string(),
                     },
                 ],
@@ -186,6 +230,7 @@ mod tests {
                     cursor_name: Some("scratch.txt".to_string()),
                     sort_column: SessionSortColumn::Size,
                     sort_ascending: true,
+                    unsorted: false,
                     view: "full".to_string(),
                 }],
                 active_tab: 0,
@@ -279,5 +324,37 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temp file(s) leaked: {leftovers:?}");
+    }
+
+    /// Forward compatibility: a column name from a newer build restores
+    /// as `Name` and the rest of the file -- every other tab -- survives.
+    #[test]
+    fn an_unknown_sort_column_restores_as_name_instead_of_failing_the_file() {
+        let json = r#"{"dir":"/a","sort_column":"Camera","sort_ascending":false}"#;
+        let tab: SessionTab = serde_json::from_str(json).unwrap();
+        assert_eq!(tab.sort_column, SessionSortColumn::Name);
+        assert!(!tab.sort_ascending);
+        assert!(!tab.unsorted);
+        let known: SessionTab =
+            serde_json::from_str(r#"{"dir":"/a","sort_column":"Extension"}"#).unwrap();
+        assert_eq!(known.sort_column, SessionSortColumn::Extension);
+    }
+
+    /// FR-NAV-06: an unsorted tab is stored as `"Name"` plus a flag, so a
+    /// build that predates the flag reads it as a name sort; the flag is
+    /// left out of the file when false, so ordinary tabs are unchanged.
+    #[test]
+    fn an_unsorted_tab_is_name_plus_a_flag_on_disk() {
+        let mut tab = sample().left.tabs[1].clone();
+        tab.unsorted = true;
+        let json = serde_json::to_value(&tab).unwrap();
+        assert_eq!(json["sort_column"], "Name");
+        assert_eq!(json["unsorted"], true);
+        let back: SessionTab = serde_json::from_value(json).unwrap();
+        assert!(back.unsorted);
+
+        tab.unsorted = false;
+        let json = serde_json::to_value(&tab).unwrap();
+        assert!(json.get("unsorted").is_none());
     }
 }

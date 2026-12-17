@@ -75,8 +75,8 @@ Ctrl+1,view.mode_brief,view_modes,panel,"Switch active panel to Brief view (file
 Ctrl+2,view.mode_full,view_modes,panel,"Switch active panel to Full view (name, size, date, attributes columns)",known,
 Ctrl+3,view.mode_wide,view_modes,panel,"Switch active panel to Wide view (filenames only, single column, larger)",known,
 Ctrl+4..Ctrl+9,view.mode_custom_n,view_modes,panel,Switch to a user-customisable column view (additional slots),inferred,"Existence of customisable view slots is well known; exact key range not hand-verified, may collide with tab-switch-by-number"
-Ctrl+F3,sort.by_name,view_modes,panel,Sort the active panel by name,uncertain,Sort-by-field hotkeys exist under TC's Show menu but the exact Ctrl+F-number-to-field mapping needs hands-on verification
-Ctrl+F4,sort.by_ext,view_modes,panel,Sort the active panel by extension,uncertain,See note on Ctrl+F3
+Ctrl+F3,sort.by_name,view_modes,panel,Sort the active panel by name,uncertain,Kept by owner decision (G3 item 5) despite KDE/Xfce desktop-switch collisions (A.3); mapping and repeat-reverses not hand-verified on TC 11.
+Ctrl+F4,sort.by_extension,view_modes,panel,Sort the active panel by extension,uncertain,See note on Ctrl+F3
 Ctrl+F5,sort.by_date,view_modes,panel,Sort the active panel by date/time,uncertain,See note on Ctrl+F3
 Ctrl+F6,sort.by_size,view_modes,panel,Sort the active panel by size,uncertain,See note on Ctrl+F3
 Ctrl+F7,sort.unsorted,view_modes,panel,Disable sorting (directory / unsorted order),uncertain,See note on Ctrl+F3

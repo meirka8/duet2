@@ -67,6 +67,16 @@ feasible. `schema_version = 0` is reserved for files predating this field (treat
 implicitly version 0 and migrated up on first load by the version that introduces this doc's
 schema, which is version 1).
 
+**Forward compatibility (reading a file written by a newer build).** An older build must
+degrade, not fail, on what a newer one added. Rules for every new field: (1) a new key is
+optional (`#[serde(default)]`) and an older build ignores keys it does not know (no
+`deny_unknown_fields`); (2) a new *value* of an existing enum is not written into the old
+key: the old key keeps a value older builds understand and the new meaning goes in a new
+optional key (example: `session.json`'s `unsorted: true` beside `sort_column: "Name"`,
+FR-NAV-06); (3) enum keys are read leniently where a whole file would otherwise be lost —
+an unknown value falls back to the default (`session.json`'s `sort_column`). A change
+that cannot follow these rules bumps `schema_version`.
+
 | File | Current `schema_version` |
 |---|---|
 | `settings.toml` | 1 |
@@ -172,13 +182,13 @@ Validated with Python's `tomllib` — parses cleanly.
 | `general.startup_behavior` | enum | `"restore_session"` | `restore_session` \| `open_home` \| `open_last_cwd` \| `open_specified` | What each panel shows on launch absent CLI args (FR-CFG-09 args always win). |
 | `general.confirm_quit_with_running_jobs` | bool | `true` | — | Prompt before quitting while the operation queue is non-empty. |
 | `general.single_instance` | bool | `true` | — | Second launch forwards its CLI to the running instance (FR-CFG-08); `--new-instance` overrides. |
-| `panels.sort_directories_first` | bool | `true` | — | FR-NAV-06 directories-first policy. |
-| `panels.natural_sort` | bool | `true` | — | Natural (version) sort for numeric runs in names. |
-| `panels.case_sensitive_sort` | bool | `false` | — | Case sensitivity of the name comparator; collation is always locale-aware. |
+| `panels.sort_directories_first` | bool | `true` | — | FR-NAV-06 directories-first policy: directories lead in either direction, and in the unsorted order (Ctrl+F7) too. Followed on hot reload: the visible tab of each panel re-sorts, a hidden one when it is shown. |
+| `panels.natural_sort` | bool | `true` | — | Natural (version) sort for numeric runs in names: `file2` before `file10`. Off compares digits one by one (`file10` before `file2`). Followed on hot reload. |
+| `panels.case_sensitive_sort` | bool | `false` | — | Which case comes first between names that differ only in case: uppercase when `true` (`README` before `readme`), lowercase when `false` (`readme` before `README`). Case never separates names further than that: collation is always locale-aware (ICU root locale), so `apple` sorts before `Banana` either way. Entries equal on the active column are ordered by their raw name bytes, so the order never depends on the filesystem's listing order. Followed on hot reload. |
 | `panels.show_hidden` | bool | `false` | — | Show dotfiles / hidden-attribute entries by default. |
 | `panels.default_view` | enum | `"full"` | `full` \| `brief` \| `thumbnails` \| `tree` | FR-NAV-04 column mode for newly opened tabs. |
-| `panels.default_sort_column` | enum | `"name"` | `name` \| `ext` \| `size` \| `date` \| `attrs` | Initial sort key for newly opened tabs. |
-| `panels.default_sort_order` | enum | `"ascending"` | `ascending` \| `descending` | Initial sort direction. |
+| `panels.default_sort_column` | enum | `"name"` | `name` \| `ext` \| `size` \| `date` \| `attrs` | Initial sort key for newly opened tabs. Not read yet: a new tab takes the active tab's sort, and a first start sorts by name (`known_issues.md`, FR-NAV-06). |
+| `panels.default_sort_order` | enum | `"ascending"` | `ascending` \| `descending` | Initial sort direction. Not read yet, as `default_sort_column`. |
 | `panels.remember_view_per_tab` | bool | `true` | — | Whether view/sort changes persist per tab in `session.json` or reset to these defaults each launch. |
 | `panels.splitter_ratio` | float | `0.5` | 0.15–0.85 side by side, 0.25–0.75 stacked | The dual-pane splitter's first-panel fraction (FR-NAV-01): the left panel's share of the width, or with `panels.orientation = "stacked"` the top panel's share of the height. A stored value outside 0.15–0.85 is narrowed at startup; stacked panels draw the stored value narrowed to 0.25–0.75 without rewriting it, so switching back restores the side-by-side split. Written back (rounded to 4 decimals) after every splitter drag or keyboard resize (`Ctrl+Shift+←/→`, and `Ctrl+Shift+↑/↓` when stacked; T-4.1.4), through the app's single settings writer: a `settings.toml` that cannot be read or parsed, or that a newer Duet wrote, is left alone and reported once, and that change is dropped. |
 | `panels.orientation` | enum | `"side_by_side"` | `side_by_side` \| `stacked` | FR-NAV-01: the two panels left and right of the splitter, or one above the other (TC 11's "Horizontal panels"; the left panel goes on top). Written back by the UI when `panel.toggle_horizontal_split` runs from the command palette; read at startup. An unknown value reads as `side_by_side`. |
