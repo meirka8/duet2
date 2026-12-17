@@ -8414,7 +8414,8 @@ mod tests {
             let line = "printf 'alpha\\nbeta\\n'; pwd; exit 3";
             let cl = type_into_command_line(&workspace, vcx, line);
             vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
-            wait_until(vcx, |vcx| {
+            // The exit status arrives over a channel, not through a draw.
+            wait_until_no_draw(vcx, |vcx| {
                 cl.read_with(vcx, |cl, _| {
                     cl.run_info().is_some_and(|r| r.status.is_some())
                 })
@@ -8439,7 +8440,7 @@ mod tests {
                 assert_eq!(cl.history().get(cl.history().len() - 1), Some(line));
             });
             let history_file = duet_config::paths::cmdline_history_path().unwrap();
-            wait_until(vcx, |_| history_file.exists());
+            wait_until_no_draw(vcx, |_| history_file.exists());
             assert!(
                 std::fs::read_to_string(&history_file)
                     .unwrap()
@@ -8670,13 +8671,44 @@ mod tests {
     /// for anything that depends on real background Tokio work (directory
     /// listings, `plan_copy`/`QueueManager::enqueue`/`execute()`), all of
     /// which cross onto the real, if minimal, Tokio runtime `with_workspace`
-    /// builds. Panics with a clear message rather than hanging a test run
-    /// indefinitely.
+    /// builds. Panics with a clear message, naming the caller's line,
+    /// rather than hanging a test run indefinitely.
+    ///
+    /// The deadline is generous (60 s) on purpose: on a loaded machine a
+    /// debug-build draw plus a real child process or Tokio job can take
+    /// well over the 5 s this used to allow (the command-line test failed
+    /// that way at a load average of 15, and passed 3 of 3 alone). A real
+    /// hang is still caught, by this deadline or nextest's slow-timeout.
+    #[track_caller]
     fn wait_until(
         vcx: &mut VisualTestContext,
+        condition: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        wait_until_inner(vcx, true, std::panic::Location::caller(), condition);
+    }
+
+    /// [`wait_until`] without the draw pass between checks, for a
+    /// condition that does not depend on `Render::render` having run (a
+    /// file on disk, a child process's exit status delivered by a
+    /// channel): it skips a debug-build window draw per check, which is
+    /// most of the time each check takes.
+    #[track_caller]
+    fn wait_until_no_draw(
+        vcx: &mut VisualTestContext,
+        condition: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        wait_until_inner(vcx, false, std::panic::Location::caller(), condition);
+    }
+
+    const WAIT_UNTIL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn wait_until_inner(
+        vcx: &mut VisualTestContext,
+        draw: bool,
+        caller: &'static std::panic::Location<'static>,
         mut condition: impl FnMut(&mut VisualTestContext) -> bool,
     ) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + WAIT_UNTIL_DEADLINE;
         loop {
             // A *bounded* drain of GPUI's test executor, deliberately not
             // `run_until_parked()`: that keeps ticking for as long as any
@@ -8710,12 +8742,17 @@ mod tests {
             // since the state it's waiting on was set would hang until
             // the deadline below, not because the app is broken but
             // because nothing here ever asked it to draw.
-            let _ = vcx.update(|window, cx| window.draw(cx));
+            if draw {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+            }
             if condition(vcx) {
                 return;
             }
             if std::time::Instant::now() >= deadline {
-                panic!("wait_until: condition did not become true within 5s");
+                panic!(
+                    "wait_until (called at {caller}): condition did not become true within \
+                     {WAIT_UNTIL_DEADLINE:?}"
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
