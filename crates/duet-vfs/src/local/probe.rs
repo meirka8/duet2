@@ -270,6 +270,13 @@ const COPY_FILE_RANGE_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 /// rather than `Unsupported` -- per the "Linux Capabilities" directive to
 /// exploit `FICLONE`/`copy_file_range` directly, and design.md §9.3's copy
 /// -strategy ladder.
+///
+/// Every rung keeps a sparse source sparse (FR-OPS-05): a reflink shares
+/// the source's extent map, holes included, and the other two rungs walk
+/// the source's data extents ([`DataExtents`]) and copy only those. On a
+/// filesystem that cannot report its holes the copy is correct but dense.
+/// `Copied::bytes` counts data actually moved, which for a sparse source
+/// is less than its length (a reflink reports the full length).
 pub fn accelerated_copy(
     from: &VPath,
     to: &VPath,
@@ -335,56 +342,190 @@ pub fn accelerated_copy(
         });
     }
 
-    let mut remaining = size;
+    // Rung 2: `copy_file_range`, once per *data extent* of the source, with
+    // explicit offsets (FR-OPS-05). A single whole-file `copy_file_range`
+    // reads a hole as zeros and writes those zeros out (ext4 and tmpfs both
+    // do: the G3 audit measured a 256 MiB file with 8 KiB allocated coming
+    // out fully allocated), so the holes are found first with
+    // `SEEK_DATA`/`SEEK_HOLE` and never handed to the kernel at all; the
+    // destination is extended to the source's length at the end, which
+    // leaves every skipped range (a trailing one included) a hole.
+    let mut extents = DataExtents::new(&src_fd, size);
     let mut total = 0u64;
-    while remaining > 0 {
-        let chunk = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(COPY_FILE_RANGE_CHUNK_BYTES);
-        match fs::copy_file_range(&src_fd, None, &dst_fd, None, chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                total += n as u64;
-                remaining -= n as u64;
-                // Check for cancellation *after* a chunk lands, using the
-                // real byte count just transferred, rather than before --
-                // this is the same real-world cancellation granularity as
-                // a pre-check (still at most one `COPY_FILE_RANGE_CHUNK_
-                // BYTES`-sized chunk of latency), but it also means there
-                // is always genuine new progress to report on every call.
-                if on_progress(n as u64) {
+    let mut buffered_fallback = false;
+    'extents: loop {
+        let (start, end) = match extents.next() {
+            Ok(Some(extent)) => extent,
+            Ok(None) => break,
+            Err((op, e)) => {
+                let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
+                return Err(rustix_err(op, from, e));
+            }
+        };
+        let mut off_in = start;
+        let mut off_out = start;
+        while off_in < end {
+            let chunk = usize::try_from(end - off_in)
+                .unwrap_or(usize::MAX)
+                .min(COPY_FILE_RANGE_CHUNK_BYTES);
+            match fs::copy_file_range(
+                &src_fd,
+                Some(&mut off_in),
+                &dst_fd,
+                Some(&mut off_out),
+                chunk,
+            ) {
+                Ok(0) => {
+                    // The source ended before the length `fstat` gave: it
+                    // was truncated while being copied. Keep what was read,
+                    // and do not stretch the destination back out to the
+                    // old length below -- that would invent a zero tail
+                    // the source no longer has.
+                    return Ok(crate::CopyOutcome::Copied {
+                        bytes: total,
+                        reflinked: false,
+                    });
+                }
+                Ok(n) => {
+                    total += n as u64;
+                    // Check for cancellation *after* a chunk lands, using
+                    // the real byte count just transferred, rather than
+                    // before -- the same real-world cancellation
+                    // granularity as a pre-check (still at most one
+                    // `COPY_FILE_RANGE_CHUNK_BYTES`-sized chunk of latency),
+                    // but there is always genuine new progress to report.
+                    // Holes are never reported: the caller tops the job's
+                    // progress up to the file's size once this returns
+                    // `Copied` (see `sparse_buffered_copy`'s doc comment).
+                    if on_progress(n as u64) {
+                        let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
+                        return Ok(crate::CopyOutcome::Interrupted);
+                    }
+                }
+                Err(Errno::XDEV | Errno::NOSYS | Errno::OPNOTSUPP) if total == 0 => {
+                    // Nothing written yet via copy_file_range -- try the
+                    // sparse-aware buffered rung before giving up entirely.
+                    // `sparse_buffered_copy` takes over `dst_fd` as-is
+                    // (still empty: explicit offsets never moved its file
+                    // position either) and does its own cancellation/error
+                    // handling.
+                    buffered_fallback = true;
+                    break 'extents;
+                }
+                Err(e) => {
+                    // A real failure, possibly after partial progress --
+                    // this is not "can't accelerate," it's "tried and
+                    // failed," so it's a genuine error per the trait's
+                    // documented buckets.
                     let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
-                    return Ok(crate::CopyOutcome::Interrupted);
+                    return Err(rustix_err("copy_file_range", to, e));
                 }
             }
-            Err(Errno::XDEV | Errno::NOSYS | Errno::OPNOTSUPP) if total == 0 => {
-                // Nothing written yet via copy_file_range -- try the
-                // sparse-aware buffered rung before giving up entirely.
-                // `sparse_buffered_copy` takes over `dst_fd` as-is (still
-                // empty) and does its own cancellation/error handling.
-                return sparse_buffered_copy(
-                    &src_fd,
-                    &dst_fd,
-                    size,
-                    from,
-                    to,
-                    &to_path,
-                    on_progress,
-                );
-            }
-            Err(e) => {
-                // A real failure, possibly after partial progress -- this
-                // is not "can't accelerate," it's "tried and failed," so
-                // it's a genuine error per the trait's documented buckets.
-                let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
-                return Err(rustix_err("copy_file_range", to, e));
-            }
         }
+    }
+    if buffered_fallback {
+        return sparse_buffered_copy(&src_fd, &dst_fd, size, from, to, &to_path, on_progress);
+    }
+
+    // Every extent ends at or before `size`, so this only ever extends the
+    // destination: over a trailing hole, or over the whole length of a
+    // source that is one hole from start to end.
+    if let Err(e) = fs::ftruncate(&dst_fd, size) {
+        let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
+        return Err(rustix_err("ftruncate", to, e));
     }
     Ok(crate::CopyOutcome::Copied {
         bytes: total,
         reflinked: false,
     })
+}
+
+/// Signature of `rustix::fs::seek`, so a test can stand in a filesystem
+/// whose `lseek` does not know `SEEK_DATA`.
+type SeekFn = fn(&OwnedFd, fs::SeekFrom) -> rustix::io::Result<u64>;
+
+/// Walks a file's data extents with `SEEK_DATA`/`SEEK_HOLE`, from offset
+/// `0` up to `size` (the length `fstat` reported when the copy started; an
+/// extent is clipped to it, so a source that grows during the copy is
+/// copied as it was). Each call to [`DataExtents::next`] yields the next
+/// `[start, end)` range that holds data.
+///
+/// A filesystem whose `lseek` rejects `SEEK_DATA` (`EINVAL`, or
+/// `EOPNOTSUPP`/`ENOSYS` from a FUSE or network filesystem) cannot say
+/// where its holes are: the rest of the file is then one data extent and is
+/// copied whole -- the copy is still correct, it just is not sparse. Every
+/// other error is a real one and fails the copy.
+///
+/// Both `lseek` calls move `fd`'s file position; callers that read through
+/// the position (`sparse_buffered_copy`) reposition themselves.
+struct DataExtents<'a> {
+    fd: &'a OwnedFd,
+    pos: u64,
+    size: u64,
+    /// `SEEK_DATA` was refused: everything from `pos` on counts as data.
+    holes_unknown: bool,
+    seek: SeekFn,
+}
+
+impl<'a> DataExtents<'a> {
+    fn new(fd: &'a OwnedFd, size: u64) -> Self {
+        Self::with_seek(fd, size, |fd, whence| fs::seek(fd, whence))
+    }
+
+    fn with_seek(fd: &'a OwnedFd, size: u64, seek: SeekFn) -> Self {
+        Self {
+            fd,
+            pos: 0,
+            size,
+            holes_unknown: false,
+            seek,
+        }
+    }
+
+    /// The next data extent, `None` once the rest of the file (up to
+    /// `size`) is a hole. `Err` names the syscall that failed.
+    fn next(&mut self) -> std::result::Result<Option<(u64, u64)>, (&'static str, Errno)> {
+        if self.pos >= self.size {
+            return Ok(None);
+        }
+        if self.holes_unknown {
+            return Ok(Some(self.take_rest()));
+        }
+        let start = match (self.seek)(self.fd, fs::SeekFrom::Data(self.pos)) {
+            Ok(offset) => offset,
+            // No more data between `pos` and EOF: a trailing hole.
+            Err(Errno::NXIO) => {
+                self.pos = self.size;
+                return Ok(None);
+            }
+            Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => {
+                self.holes_unknown = true;
+                return Ok(Some(self.take_rest()));
+            }
+            Err(e) => return Err(("lseek(SEEK_DATA)", e)),
+        };
+        if start >= self.size {
+            self.pos = self.size;
+            return Ok(None);
+        }
+        let end = match (self.seek)(self.fd, fs::SeekFrom::Hole(start)) {
+            // A filesystem that answers `SEEK_DATA` answers `SEEK_HOLE`
+            // too, and always with an offset past `start` (EOF counts as a
+            // hole). Anything else is not trusted to make progress: the
+            // rest of the file is copied as data instead.
+            Ok(offset) if offset > start => offset.min(self.size),
+            Ok(_) => self.size,
+            Err(e) => return Err(("lseek(SEEK_HOLE)", e)),
+        };
+        self.pos = end;
+        Ok(Some((start, end)))
+    }
+
+    fn take_rest(&mut self) -> (u64, u64) {
+        let extent = (self.pos, self.size);
+        self.pos = self.size;
+        extent
+    }
 }
 
 /// Buffer size for the sparse-aware buffered copy's own read/write loop --
@@ -438,10 +579,10 @@ const FADVISE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 /// try to paper over that with a "phantom" report for bytes it never
 /// touched; the caller (`copy_file_step` in `duet-ops`) is expected to
 /// credit the difference itself as a final top-up once this returns
-/// `Copied`, exactly the way it already has to reconcile `Copied::bytes`
-/// (which *is* the accurate total, holes included via the final
-/// `ftruncate` below) against whatever was reported incrementally along
-/// the way.
+/// `Copied`, up to the size it planned the step with. `Copied::bytes` is
+/// the same data-only count (what was actually read and written), not the
+/// logical size. `accelerated_copy`'s `copy_file_range` rung skips holes
+/// the same way and reports the same way.
 #[allow(clippy::too_many_arguments)]
 fn sparse_buffered_copy(
     src_fd: &OwnedFd,
@@ -462,7 +603,7 @@ fn sparse_buffered_copy(
     };
 
     let mut buf = vec![0u8; SPARSE_COPY_BUFFER_BYTES];
-    let mut pos = 0u64;
+    let mut extents = DataExtents::new(src_fd, size);
     let mut total = 0u64;
     let mut fadvise_applied_up_to = 0u64;
 
@@ -476,20 +617,15 @@ fn sparse_buffered_copy(
             return interrupted();
         }
 
-        let data_start = match fs::seek(src_fd, fs::SeekFrom::Data(pos)) {
-            Ok(offset) => offset,
-            // No more data between `pos` and EOF -- a trailing hole, or
-            // `pos` already at EOF. Either way, the walk is done.
-            Err(Errno::NXIO) => break,
-            Err(e) => return Err(fail("lseek(SEEK_DATA)", from, e)),
+        let (data_start, data_end) = match extents.next() {
+            Ok(Some(extent)) => extent,
+            // The rest of the file is a hole, or there is no rest.
+            Ok(None) => break,
+            Err((op, e)) => return Err(fail(op, from, e)),
         };
-        let data_end = match fs::seek(src_fd, fs::SeekFrom::Hole(data_start)) {
-            Ok(offset) => offset,
-            Err(e) => return Err(fail("lseek(SEEK_HOLE)", from, e)),
-        };
-        // Both `seek` calls above moved `src_fd`'s own position (to
-        // `data_end`, from the second call) -- reposition it back to the
-        // start of the extent we're actually about to read.
+        // The extent walk's `lseek` calls moved `src_fd`'s own position --
+        // reposition it back to the start of the extent we're actually
+        // about to read.
         if let Err(e) = fs::seek(src_fd, fs::SeekFrom::Start(data_start)) {
             return Err(fail("lseek", from, e));
         }
@@ -538,7 +674,6 @@ fn sparse_buffered_copy(
                 return interrupted();
             }
         }
-        pos = data_end;
     }
 
     // Fix up the destination's final length in case the source ends in a
@@ -762,6 +897,210 @@ mod tests {
         )
         .unwrap();
         (src_fd, dst_fd, src_path, dst_path)
+    }
+
+    /// Logical length of [`write_sparse_fixture`]'s file.
+    const SPARSE_FIXTURE_LEN: u64 = 64 * 1024 * 1024;
+
+    /// A 64 MiB file with 12 KiB of data in it: a leading hole, 4 KiB of
+    /// `A` at 1 MiB, a hole, 8 KiB of `B` at 32 MiB, and a trailing hole
+    /// (the case only the final `ftruncate` gets right).
+    fn write_sparse_fixture(path: &Path) {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::File::create(path).unwrap();
+        f.set_len(SPARSE_FIXTURE_LEN).unwrap();
+        f.write_all_at(&[b'A'; 4096], 1024 * 1024).unwrap();
+        f.write_all_at(&[b'B'; 8192], 32 * 1024 * 1024).unwrap();
+    }
+
+    /// FR-OPS-05 on rung 2 (`copy_file_range`): the destination has the
+    /// source's content and length and no more blocks allocated than the
+    /// source. Before the extent walk, one whole-file `copy_file_range`
+    /// allocated all 64 MiB (the G3 audit's measurement, on ext4 and tmpfs).
+    fn assert_copy_file_range_rung_preserves_holes(dir: &TempDir, label: &str) {
+        let src_path = dir.path().join("sparse.src");
+        write_sparse_fixture(&src_path);
+        let from = vp(dir).join("sparse.src").unwrap();
+        let to = vp(dir).join("sparse.dst").unwrap();
+        let reported = std::sync::atomic::AtomicU64::new(0);
+        let outcome = accelerated_copy(&from, &to, &|n| {
+            reported.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            false
+        })
+        .unwrap();
+
+        let crate::CopyOutcome::Copied { bytes, reflinked } = outcome else {
+            panic!("{label}: expected Copied, got {outcome:?}");
+        };
+        assert!(
+            !reflinked,
+            "{label}: this filesystem has no FICLONE, so rung 2 must have done the copy"
+        );
+        assert!(
+            bytes <= 64 * 1024,
+            "{label}: {bytes} bytes moved for 12 KiB of data -- the holes were copied as zeros"
+        );
+        assert_eq!(
+            reported.into_inner(),
+            bytes,
+            "{label}: progress reports the data moved, holes excluded"
+        );
+
+        let dst_path = dir.path().join("sparse.dst");
+        let src_st = fs::stat(&src_path).unwrap();
+        let dst_st = fs::stat(&dst_path).unwrap();
+        assert_eq!(dst_st.st_size, src_st.st_size, "{label}: logical length");
+        assert!(
+            dst_st.st_blocks <= src_st.st_blocks,
+            "{label}: destination has {} 512-byte blocks allocated, the source {} -- the \
+             copy filled holes in",
+            dst_st.st_blocks,
+            src_st.st_blocks
+        );
+        assert!(
+            std::fs::read(&dst_path).unwrap() == std::fs::read(&src_path).unwrap(),
+            "{label}: content must match byte for byte, holes reading as zeros"
+        );
+    }
+
+    #[test]
+    fn copy_file_range_rung_preserves_holes() {
+        let Some(dir) = tmpfs_tempdir() else {
+            eprintln!(
+                "skipping copy_file_range_rung_preserves_holes: /dev/shm is not a tmpfs on \
+                 this machine"
+            );
+            return;
+        };
+        assert_copy_file_range_rung_preserves_holes(&dir, "tmpfs");
+    }
+
+    /// The same on ext4, the other filesystem the audit measured. `$TMPDIR`
+    /// is ext4 on a CI runner; the workspace's `target/` is tried as well.
+    #[test]
+    fn copy_file_range_rung_preserves_holes_on_ext4_if_available() {
+        let candidates = [
+            std::env::temp_dir(),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+        ];
+        let Some(dir) = candidates.iter().find_map(|base| {
+            let dir = TempDir::new_in(base).ok()?;
+            (probe(&vp(&dir)).ok()?.kind == FsKind::Ext).then_some(dir)
+        }) else {
+            eprintln!(
+                "skipping copy_file_range_rung_preserves_holes_on_ext4_if_available: neither \
+                 {candidates:?} is on ext4"
+            );
+            return;
+        };
+        assert_copy_file_range_rung_preserves_holes(&dir, "ext4");
+    }
+
+    /// A source that is one hole from start to end: nothing to copy, and
+    /// the destination still gets the full length, unallocated.
+    #[test]
+    fn accelerated_copy_of_an_all_hole_file_is_all_hole() {
+        let dir = TempDir::new().unwrap();
+        let src_path = dir.path().join("hole.src");
+        std::fs::File::create(&src_path)
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+        let from = vp(&dir).join("hole.src").unwrap();
+        let to = vp(&dir).join("hole.dst").unwrap();
+        let outcome = accelerated_copy(&from, &to, &|_| false).unwrap();
+        let crate::CopyOutcome::Copied { bytes, .. } = outcome else {
+            panic!("expected Copied, got {outcome:?}");
+        };
+        let dst_st = fs::stat(dir.path().join("hole.dst")).unwrap();
+        assert_eq!(dst_st.st_size, 8 * 1024 * 1024);
+        if bytes == 0 {
+            // The filesystem reported the hole (every one Duet is tested
+            // on does), so nothing may have been allocated for it.
+            assert_eq!(dst_st.st_blocks, 0, "an all-hole copy allocated blocks");
+        }
+    }
+
+    fn open_fixture(dir: &TempDir) -> OwnedFd {
+        let path = dir.path().join("sparse.src");
+        write_sparse_fixture(&path);
+        fs::openat(CWD, &path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).unwrap()
+    }
+
+    fn collect_extents(mut extents: DataExtents<'_>) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        while let Some(extent) = extents.next().unwrap() {
+            out.push(extent);
+        }
+        out
+    }
+
+    /// The walk finds exactly the fixture's two data runs (tmpfs reports
+    /// holes at page granularity, and both runs are page-aligned).
+    #[test]
+    fn data_extents_finds_the_data_runs_and_skips_the_holes() {
+        let Some(dir) = tmpfs_tempdir() else {
+            eprintln!("skipping data_extents_finds_the_data_runs_and_skips_the_holes: no tmpfs");
+            return;
+        };
+        let fd = open_fixture(&dir);
+        let mib = 1024 * 1024;
+        assert_eq!(
+            collect_extents(DataExtents::new(&fd, SPARSE_FIXTURE_LEN)),
+            vec![(mib, mib + 4096), (32 * mib, 32 * mib + 8192)]
+        );
+        // Clipped to the length the copy started with: data past it (a
+        // source that grew mid-copy) is not walked.
+        assert_eq!(
+            collect_extents(DataExtents::new(&fd, mib + 100)),
+            vec![(mib, mib + 100)]
+        );
+    }
+
+    /// A filesystem whose `lseek` does not know `SEEK_DATA` answers
+    /// `EINVAL`: the walk must then yield the whole file as data (a dense
+    /// but correct copy), not fail the copy.
+    #[test]
+    fn data_extents_without_seek_data_yields_the_whole_file() {
+        let dir = TempDir::new().unwrap();
+        let fd = open_fixture(&dir);
+        let unsupported: SeekFn = |_, _| Err(Errno::INVAL);
+        assert_eq!(
+            collect_extents(DataExtents::with_seek(&fd, SPARSE_FIXTURE_LEN, unsupported)),
+            vec![(0, SPARSE_FIXTURE_LEN)]
+        );
+        let not_on_fuse: SeekFn = |_, _| Err(Errno::OPNOTSUPP);
+        assert_eq!(
+            collect_extents(DataExtents::with_seek(&fd, SPARSE_FIXTURE_LEN, not_on_fuse)),
+            vec![(0, SPARSE_FIXTURE_LEN)]
+        );
+    }
+
+    /// Any other `lseek` failure is a real error, named after the call.
+    #[test]
+    fn data_extents_reports_a_real_seek_error() {
+        let dir = TempDir::new().unwrap();
+        let fd = open_fixture(&dir);
+        let broken: SeekFn = |_, _| Err(Errno::IO);
+        let mut extents = DataExtents::with_seek(&fd, SPARSE_FIXTURE_LEN, broken);
+        assert_eq!(extents.next(), Err(("lseek(SEEK_DATA)", Errno::IO)));
+    }
+
+    /// A `SEEK_HOLE` answer that would not advance past the extent's start
+    /// must not loop forever: the rest of the file is taken as data.
+    #[test]
+    fn data_extents_does_not_trust_a_hole_answer_that_makes_no_progress() {
+        let dir = TempDir::new().unwrap();
+        let fd = open_fixture(&dir);
+        let stuck: SeekFn = |_, whence| match whence {
+            fs::SeekFrom::Data(pos) => Ok(pos + 10),
+            fs::SeekFrom::Hole(pos) => Ok(pos),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            collect_extents(DataExtents::with_seek(&fd, 1000, stuck)),
+            vec![(10, 1000)]
+        );
     }
 
     #[test]
