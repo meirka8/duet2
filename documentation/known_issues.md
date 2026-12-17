@@ -501,7 +501,7 @@ come first for that reason; the first of them is closed.
   but dense copy; and the buffered fallback a backend without
   `server_side_copy` takes (no local copy uses it) writes holes out as
   zeros. The same branch gave ACL preservation a test that can fail
-  (CI sets `DUET_REQUIRE_ACL=1`) and fixed a related failure: copying a
+  (CI sets `DUET_REQUIRE_XATTRS=1`; SELinux preservation remains unverified, no SELinux machine runs the suite) and fixed a related failure: copying a
   read-only file that carries a `user.` xattr failed with `EACCES`,
   because the read-only mode was applied before the xattr.
 - **FR-OPS-02 / T-5.1.10: running out of space pauses the queue without

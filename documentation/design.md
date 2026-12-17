@@ -470,7 +470,7 @@ The most safety-critical component. Structure: **plan → execute → journal**.
 
 **Move.** Same `st_dev` → `renameat2`. Cross-device → copy, verify (if enabled), `fsync`, then unlink source. Never unlink before the destination is durable.
 
-**Metadata.** After content: mode, then xattrs (`listxattr`/`setxattr`, skipping `security.*` unless privileged and requested), POSIX ACLs, SELinux label, then timestamps *last* (`utimensat`, because writing xattrs perturbs ctime), then ownership if privileged.
+**Metadata.** After content, in this order: mode (with the owner-write bit added when xattrs follow), then xattrs other than ACLs (`listxattr`/`setxattr`, SELinux label included; `security.*` is meant to be skipped unless privileged and requested — today it is attempted and an `EPERM` degrades to a warning), then POSIX ACLs, then the mode again exactly as the source has it, then timestamps *last* (`utimensat`, because writing xattrs perturbs ctime), then ownership if privileged. The owner-write bit and the second mode exist because the kernel refuses a `user.` xattr on a file its owner cannot write, and because setting an ACL rewrites the permission bits; without them a read-only file with xattrs cannot be copied. A patch with no xattrs applies the mode once.
 
 **Hardlink graph.** A `HashMap<(dev, ino), VPath>` for the duration of a job; the second occurrence of an inode becomes a `Link` step rather than a second copy. This preserves the structure of e.g. a rsnapshot tree and is a thing users notice when it's missing.
 
