@@ -297,6 +297,44 @@ struct RowText {
     icon: u32,
 }
 
+/// How a row shows the cursor (FR-NAV-02: "active panel indicated by
+/// cursor rendering"). Total Commander fills the cursor row only in the
+/// active panel and draws a dotted frame in the other; Duet does the
+/// same with a dashed `cursor_inactive` frame, so the row keeps its own
+/// background (plain, or `selection_bg` when selected) and text colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorPaint {
+    /// Not the cursor row.
+    None,
+    /// The active panel's cursor: `cursor_bg` fill, `cursor_fg` text.
+    Filled,
+    /// The inactive panel's cursor: a dashed frame only.
+    Frame,
+}
+
+impl CursorPaint {
+    fn for_row(is_cursor: bool, panel_active: bool) -> Self {
+        match (is_cursor, panel_active) {
+            (false, _) => Self::None,
+            (true, true) => Self::Filled,
+            (true, false) => Self::Frame,
+        }
+    }
+}
+
+/// The inactive cursor's dashed frame: an absolutely positioned overlay,
+/// so it takes no layout space and the row's cells do not shift by the
+/// border width when the panel loses focus. The row it is added to must
+/// be `relative()`.
+fn inactive_cursor_frame(color: gpui::Hsla) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .border_1()
+        .border_dashed()
+        .border_color(color)
+}
+
 /// `duet_widgets::table::TableDelegate` (gpui-component's `TableDelegate`,
 /// reached only through the façade -- R-G7) over a real
 /// `duet_index::DirectoryModel`. Reads `order`/`EntryStore` columns by
@@ -436,6 +474,13 @@ pub struct FileTableDelegate {
     /// T-5.3.3: the names in this listing that are cut and not yet
     /// pasted (see `clipboard::CutMarks`), for dimming. `None` = none.
     cut_names: Option<Arc<HashSet<String>>>,
+    /// FR-NAV-02: whether this table's panel is the active one. The
+    /// active panel fills its cursor row (`cursor_bg`); the other draws
+    /// it as a dashed `cursor_inactive` frame (see [`CursorPaint`]).
+    /// Pushed by the workspace every frame through
+    /// [`FileTable::set_panel_active`]; `true` for a table outside a
+    /// workspace (tests, the row benchmark).
+    panel_active: bool,
     /// Which regime plain typing starts a new session in -- read once
     /// from `settings.toml`'s `navigation.quick_search_mode` by
     /// `FileTable::new`, same "no live-reload path yet" story as
@@ -498,6 +543,7 @@ impl FileTableDelegate {
             new_tab_handler: None,
             quick_search: None,
             cut_names: None,
+            panel_active: true,
             quick_search_default_mode: QuickSearchMode::default(),
             icon_tables: None,
             icon_slots: Vec::new(),
@@ -1791,16 +1837,18 @@ impl FileTableDelegate {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (cursor_bg, cursor_fg, selection_bg, disabled_fg) = {
+        let (cursor_bg, cursor_fg, cursor_inactive, selection_bg, disabled_fg) = {
             let tokens = TokenPalette::current(cx);
             (
                 tokens.color.cursor_bg,
                 tokens.color.cursor_fg,
+                tokens.color.cursor_inactive,
                 tokens.color.selection_bg,
                 tokens.color.disabled_fg,
             )
         };
         let (is_cursor, selected) = self.row_state(row_ix);
+        let paint = CursorPaint::for_row(is_cursor, self.panel_active);
         let slot = self.display_icon_slot(row_ix);
         let icons_on = slot != ICON_NONE;
         let name = self.name_text_element(row_ix);
@@ -1862,12 +1910,17 @@ impl FileTableDelegate {
                         )
                 }
             };
-        if is_cursor {
+        if paint == CursorPaint::Filled {
             cell = cell.bg(cursor_bg).text_color(cursor_fg);
         } else if selected {
             cell = cell.bg(selection_bg);
         }
-        if !is_cursor
+        if paint == CursorPaint::Frame {
+            cell = cell
+                .relative()
+                .child(inactive_cursor_frame(cursor_inactive));
+        }
+        if paint != CursorPaint::Filled
             && !(self.has_parent_row && row_ix == 0)
             && self.is_cut(row_ix - self.parent_offset())
         {
@@ -2009,7 +2062,9 @@ impl TableDelegate for FileTableDelegate {
     /// rows, the cursor is a single, strongly-highlighted row showing
     /// where keyboard commands (T-4.2.2 movement now, T-4.2.3 selection
     /// commands next) actually act. A row can be both -- the cursor's
-    /// stronger fill wins in that case, same as TC's own rendering.
+    /// stronger fill wins in that case, same as TC's own rendering. In
+    /// the inactive panel the cursor is a dashed frame instead of a fill
+    /// ([`CursorPaint::Frame`], FR-NAV-02).
     fn render_tr(
         &mut self,
         row_ix: usize,
@@ -2018,40 +2073,37 @@ impl TableDelegate for FileTableDelegate {
     ) -> TableRow {
         let row = div().id(("file-row", row_ix));
         let tokens = TokenPalette::current(cx);
+        let (is_cursor, selected) = self.row_state(row_ix);
+        let paint = CursorPaint::for_row(is_cursor, self.panel_active);
+
+        let row = match paint {
+            CursorPaint::Filled => row
+                .bg(tokens.color.cursor_bg)
+                .text_color(tokens.color.cursor_fg),
+            CursorPaint::None | CursorPaint::Frame if selected => row.bg(tokens.color.selection_bg),
+            CursorPaint::None | CursorPaint::Frame => row,
+        };
+        // FR-NAV-02: the inactive panel's cursor is a frame over the
+        // row's own background, not a fill.
+        let row = if paint == CursorPaint::Frame {
+            row.relative()
+                .child(inactive_cursor_frame(tokens.color.cursor_inactive))
+        } else {
+            row
+        };
 
         // The synthetic ".." row (T-4.3.1) is always display row 0 when
         // showing -- see `has_parent_row`'s doc comment. It can never be
         // selected (there's no underlying entry to select), only ever
         // shown as the cursor.
         if self.has_parent_row && row_ix == 0 {
-            return if self.cursor_on_parent {
-                row.bg(tokens.color.cursor_bg)
-                    .text_color(tokens.color.cursor_fg)
-            } else {
-                row
-            };
+            return row;
         }
-
         let model_row = row_ix - self.parent_offset();
-        let is_cursor = !self.cursor_on_parent && self.cursor_row == Some(model_row);
-        let selected = self
-            .model
-            .order()
-            .get(model_row)
-            .copied()
-            .is_some_and(|ix| self.model.is_selected(EntryId::new(ix)));
 
-        let row = if is_cursor {
-            row.bg(tokens.color.cursor_bg)
-                .text_color(tokens.color.cursor_fg)
-        } else if selected {
-            row.bg(tokens.color.selection_bg)
-        } else {
-            row
-        };
         // T-5.3.3: a cut entry is shown dimmed until it is pasted (Nautilus
-        // and Dolphin do the same), unless it is the cursor row.
-        let row = if !is_cursor && self.is_cut(model_row) {
+        // and Dolphin do the same), unless it is the filled cursor row.
+        let row = if paint != CursorPaint::Filled && self.is_cut(model_row) {
             row.text_color(tokens.color.disabled_fg)
         } else {
             row
@@ -3522,6 +3574,27 @@ impl FileTable {
     /// comment.
     pub fn current_dir(&self) -> &std::path::Path {
         &self.current_dir
+    }
+
+    /// FR-NAV-02: tells the table whether its panel is the active one,
+    /// which decides how its cursor row is drawn (a fill, or a dashed
+    /// frame -- see `CursorPaint`). The workspace calls this for both
+    /// panels' visible tabs on every render; it repaints only on a
+    /// change.
+    pub(crate) fn set_panel_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            if delegate.panel_active != active {
+                delegate.panel_active = active;
+                cx.notify();
+            }
+        });
+    }
+
+    /// See [`Self::set_panel_active`].
+    #[cfg(test)]
+    pub(crate) fn panel_active(&self, cx: &App) -> bool {
+        self.state.read(cx).delegate().panel_active
     }
 
     /// See `FileTableDelegate::responsive_seed`.
@@ -5120,6 +5193,16 @@ mod tests {
     use duet_types::{EntryKind, Metadata, Timestamp};
 
     use super::*;
+
+    /// FR-NAV-02: only the active panel fills its cursor row; the other
+    /// panel frames it; a non-cursor row is never painted as one.
+    #[test]
+    fn cursor_is_filled_only_in_the_active_panel() {
+        assert_eq!(CursorPaint::for_row(true, true), CursorPaint::Filled);
+        assert_eq!(CursorPaint::for_row(true, false), CursorPaint::Frame);
+        assert_eq!(CursorPaint::for_row(false, true), CursorPaint::None);
+        assert_eq!(CursorPaint::for_row(false, false), CursorPaint::None);
+    }
 
     #[test]
     fn char_indices_to_byte_ranges_merges_adjacent_characters() {

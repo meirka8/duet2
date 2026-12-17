@@ -4469,6 +4469,32 @@ impl Workspace {
         }
     }
 
+    /// FR-NAV-02: tells each panel's visible table whether it is the
+    /// active panel, which decides whether its cursor row is filled or
+    /// framed. Called from `render` after `last_active_side` is updated,
+    /// so it reads: the panel whose path bar is being edited, else the
+    /// panel that last held focus. While a dialog, the palette or the
+    /// command line has the focus, the panel the user came from keeps
+    /// the filled cursor (TC keeps the source panel's cursor while its
+    /// command line is typed into), so the source of an F5 stays
+    /// visible behind the dialog.
+    fn sync_panel_cursors(&self, cx: &mut Context<Self>) {
+        let active_side = self
+            .path_bar
+            .as_ref()
+            .map(|bar| bar.read(cx).side())
+            .unwrap_or(self.last_active_side);
+        for (side, panel) in [
+            (PanelSide::Left, &self.left_panel),
+            (PanelSide::Right, &self.right_panel),
+        ] {
+            let table = panel.read(cx).active_table().clone();
+            table.update(cx, |table, cx| {
+                table.set_panel_active(side == active_side, cx)
+            });
+        }
+    }
+
     /// T-5.3.5: what the command line runs in and inserts from -- the last
     /// active panel's side, directory and cursor entry name.
     pub(crate) fn command_line_context(&self, cx: &App) -> (PanelSide, PathBuf, Option<String>) {
@@ -4716,6 +4742,7 @@ impl Render for Workspace {
         if let Some(side) = self.panel_side_with_focus(window, cx) {
             self.last_active_side = side;
         }
+        self.sync_panel_cursors(cx);
         if std::mem::take(&mut self.pending_panel_refresh) {
             for panel in [&self.left_panel, &self.right_panel] {
                 let table = panel.read(cx).active_table().clone();
@@ -7715,6 +7742,48 @@ mod tests {
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("show_hidden = true"), "{on_disk}");
         assert!(on_disk.contains("splitter_ratio = 0.8"), "{on_disk}");
+    }
+
+    // -- FR-NAV-02: the active panel's cursor -----------------------------
+
+    /// Only the active panel fills its cursor row; the other draws a
+    /// frame. Tab moves the filled cursor across, and the command line
+    /// taking the focus leaves it on the panel the user came from.
+    #[gpui::test]
+    fn only_the_active_panel_fills_its_cursor(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let active = |vcx: &mut VisualTestContext| {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                workspace.read_with(vcx, |ws, cx| {
+                    (
+                        ws.left_panel
+                            .read(cx)
+                            .active_table()
+                            .read(cx)
+                            .panel_active(cx),
+                        ws.right_panel
+                            .read(cx)
+                            .active_table()
+                            .read(cx)
+                            .panel_active(cx),
+                    )
+                })
+            };
+            focus_left_panel(&workspace, vcx);
+            assert_eq!(active(vcx), (true, false));
+
+            vcx.simulate_keystrokes("tab");
+            assert_eq!(active(vcx), (false, true));
+
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.focus_command_line(false, window, cx)
+            });
+            assert_eq!(
+                active(vcx),
+                (false, true),
+                "the command line keeps the source panel's cursor filled"
+            );
+        });
     }
 
     #[test]
