@@ -3965,7 +3965,7 @@ impl FileTable {
     /// active, so every caller can invoke this unconditionally rather
     /// than checking first. See `FileTableDelegate::clear_quick_search`
     /// for the actual state-clearing logic this wraps with `cx.notify()`.
-    fn exit_quick_search(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn exit_quick_search(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
             state.delegate_mut().clear_quick_search();
             cx.notify();

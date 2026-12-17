@@ -331,8 +331,10 @@ actions!(duet_workspace, [OpenSearchDialog]);
 /// view's `.key_context("Workspace")` in [`Workspace::render`].
 fn bind_workspace_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-left", TransferLeft, Some("FileTable")),
-        KeyBinding::new("ctrl-right", TransferRight, Some("FileTable")),
+        // Not while a row's context menu is open over the table: the
+        // menu keeps its own keys.
+        KeyBinding::new("ctrl-left", TransferLeft, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-right", TransferRight, Some("FileTable && !PopupMenu")),
         KeyBinding::new("ctrl-shift-left", ResizeSplitterLeft, Some("FileTable")),
         KeyBinding::new("ctrl-shift-right", ResizeSplitterRight, Some("FileTable")),
         KeyBinding::new("ctrl-shift-up", ResizeSplitterUp, Some("FileTable")),
@@ -653,6 +655,9 @@ impl PanelOrientation {
     }
 }
 
+/// How long quitting waits for queued settings and state saves.
+const QUIT_FLUSH_BUDGET: Duration = Duration::from_millis(500);
+
 /// The stacked arrangement's ratio range -- see
 /// [`PanelOrientation::clamp_ratio`].
 const STACKED_MIN_RATIO: f32 = 0.25;
@@ -781,6 +786,11 @@ pub struct Workspace {
     /// parse is never replaced. `None` if `$HOME`/`$XDG_CONFIG_HOME`
     /// can't be resolved -- persistence is then skipped, not fatal.
     settings_writer: Option<duet_config::SettingsWriter>,
+    /// The serial writer of `hotlist.toml` and `session.json`
+    /// (`duet_config::SerialWriter`): latest content per file wins, saves
+    /// never overtake each other. `None` only if its thread could not
+    /// start.
+    state_writer: Option<duet_config::SerialWriter>,
 
     /// `~/.local/state/duet/session.json` (or `None` for the same reason
     /// `settings_writer` can be) -- T-4.3.2's tab-list persistence. Every
@@ -1237,15 +1247,16 @@ impl Workspace {
             .as_deref()
             .map(load_panel_orientation)
             .unwrap_or_default();
-        let splitter_ratio = orientation.clamp_ratio(
-            settings_path
-                .as_deref()
-                .map(load_splitter_ratio)
-                .unwrap_or(0.5),
-        );
+        // The stored ratio, raw; the stacked range applies when drawing
+        // (`Self::effective_ratio`), so stacking never rewrites it.
+        let splitter_ratio = settings_path
+            .as_deref()
+            .map(load_splitter_ratio)
+            .unwrap_or(0.5)
+            .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
         // The one writer of settings.toml from here on; a failed save is
-        // surfaced once as a notice (the loop below), and the change is
-        // kept for the next try.
+        // surfaced once as a notice (the loop below). The change is then
+        // dropped, and the next one is written once the file is fixed.
         let settings_writer = settings_path.clone().and_then(|path| {
             let (errors_tx, mut errors_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let writer = duet_config::SettingsWriter::spawn(path, move |err| {
@@ -1259,9 +1270,9 @@ impl Workspace {
                                 ws.push_pending_notice(
                                     NoticeLevel::Warning,
                                     format!(
-                                        "Settings could not be saved, and settings.toml was \
-                                         left as it is. Fix it and the change is saved with \
-                                         the next one: {err}"
+                                        "Couldn't save the setting -- settings.toml can't be \
+                                         read: {err}. Fix the file; Duet will not change it \
+                                         until then."
                                     ),
                                     cx,
                                 );
@@ -1283,6 +1294,36 @@ impl Workspace {
                 }
             }
         });
+        // `hotlist.toml` and `session.json` are rewritten whole: one serial
+        // writer, latest content per file, so an older save can never land
+        // after a newer one.
+        let state_writer =
+            duet_config::SerialWriter::spawn("state", |_: &str, _: &duet_config::ConfigError| {})
+                .map_err(|err| {
+                    tracing::warn!(
+                        target: "duet_ui::workspace",
+                        "state writer not started; hotlist and session will not be saved: {err}"
+                    );
+                })
+                .ok();
+        // Quitting waits (at most `QUIT_FLUSH_BUDGET`, on this thread:
+        // gpui gives quit futures only 100 ms) for queued saves to land.
+        cx.on_app_quit(|ws: &mut Self, _cx| {
+            let late = duet_config::writer::flush_all(
+                ws.settings_writer.as_ref(),
+                ws.state_writer.as_ref(),
+                QUIT_FLUSH_BUDGET,
+            );
+            if !late.is_empty() {
+                tracing::warn!(
+                    target: "duet_ui::workspace",
+                    "quit before these were saved: {}",
+                    late.join(", ")
+                );
+            }
+            async {}
+        })
+        .detach();
         let file_table_settings = FileTableSettings {
             mouse_mode: settings_path
                 .as_deref()
@@ -1309,8 +1350,8 @@ impl Workspace {
         // from (see `columns.rs`), read once from `[panels.layouts.full]`
         // (built-in default when absent or unusable). Owned by the two
         // `Panel`s (every tab holds a handle); observed here to persist
-        // each change any table publishes to `settings.toml`, off the UI
-        // thread, exactly like `splitter_ratio`.
+        // each change any table publishes to `settings.toml` through the
+        // settings writer, like `splitter_ratio`.
         let column_layouts = cx.new(|_| {
             ColumnLayoutStore::new(
                 settings_path
@@ -1722,6 +1763,7 @@ impl Workspace {
             command_line,
             last_active_side: PanelSide::Left,
             settings_writer,
+            state_writer,
             session_path,
             pending_notice,
             pending_focus_restore: None,
@@ -1797,8 +1839,11 @@ impl Workspace {
     /// `splitter_ratio` by `SPLITTER_KEYBOARD_STEP` and forces a fresh
     /// `resizable_state` (see that field's doc comment for why a fresh
     /// entity is required).
+    /// Starts from the ratio as drawn ([`Self::effective_ratio`]), so a
+    /// stacked panel moves on the first press even when the stored
+    /// side-by-side ratio is outside the stacked range.
     fn resize_splitter_by(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let new_ratio = self.orientation.clamp_ratio(self.splitter_ratio + delta);
+        let new_ratio = self.orientation.clamp_ratio(self.effective_ratio() + delta);
         if (new_ratio - self.splitter_ratio).abs() < f32::EPSILON {
             return;
         }
@@ -1809,21 +1854,23 @@ impl Workspace {
     }
 
     /// `panel.toggle_horizontal_split` (FR-NAV-01): switches between
-    /// side-by-side and stacked panels, keeping the ratio (narrowed to
-    /// the stacked range when needed). The widget's stored pixel sizes
-    /// belong to the old axis, so `resizable_state` is replaced the same
-    /// way a keyboard resize replaces it. Saved through the settings
-    /// writer.
+    /// side-by-side and stacked panels. The stored ratio is kept as it
+    /// is (stacked panels draw it narrowed to their range, see
+    /// [`Self::effective_ratio`]), so toggling back restores the
+    /// side-by-side split. The widget's stored pixel sizes belong to the
+    /// old axis, so `resizable_state` is replaced the same way a keyboard
+    /// resize replaces it. Saved through the settings writer.
     fn toggle_panel_orientation(&mut self, cx: &mut Context<Self>) {
         self.orientation = self.orientation.toggled();
         self.resizable_state = cx.new(|_| ResizableState::default());
-        let ratio = self.orientation.clamp_ratio(self.splitter_ratio);
-        if (ratio - self.splitter_ratio).abs() >= f32::EPSILON {
-            self.splitter_ratio = ratio;
-            self.persist_splitter_ratio();
-        }
         self.save_setting(orientation_patch(self.orientation));
         cx.notify();
+    }
+
+    /// The first panel's share as drawn: the stored ratio, narrowed to
+    /// the current arrangement's range.
+    fn effective_ratio(&self) -> f32 {
+        self.orientation.clamp_ratio(self.splitter_ratio)
     }
 
     /// After a mouse drag completes, reconcile `splitter_ratio` from the
@@ -2725,30 +2772,25 @@ impl Workspace {
         self.persist_hotlist(cx);
     }
 
-    /// Writes `self.hotlist_entries` to `hotlist_path` off the UI thread,
-    /// matching `persist_session`'s own "best-effort, log on failure,
-    /// never a crash" pattern. Called after every add/remove/reorder.
-    fn persist_hotlist(&self, cx: &mut Context<Self>) {
-        let Some(path) = self.hotlist_path.clone() else {
+    /// Writes `self.hotlist_entries` to `hotlist_path` through the state
+    /// writer (off the UI thread; the latest list wins). Best-effort: a
+    /// failure is logged, never a crash. Called after every
+    /// add/remove/reorder.
+    fn persist_hotlist(&self, _cx: &mut Context<Self>) {
+        let (Some(path), Some(writer)) = (self.hotlist_path.clone(), &self.state_writer) else {
             return;
         };
         let entries = self.hotlist_entries.clone();
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = save_hotlist_entries(&path, &entries) {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "failed to save hotlist.toml: {err}"
-                    );
-                }
-            })
-            .detach();
+        writer.send("hotlist.toml", move || {
+            save_hotlist_entries(&path, &entries)
+        });
     }
 
     /// Gathers both panels' *live* tab lists (real current directories,
     /// not whatever was last saved -- see `Panel::snapshot`'s doc comment)
-    /// and writes them to `session.json` off the UI thread, matching
-    /// [`Self::persist_splitter_ratio`]'s pattern exactly. Called by the
+    /// and writes them to `session.json` through the state writer (off
+    /// the UI thread; the latest session wins, so a save that took long
+    /// can never overwrite a newer one). Called by the
     /// `cx.observe` subscriptions [`Self::new`] sets up on both panels, so
     /// this fires on every structural tab change and every real directory
     /// change in either panel -- see the `session_path` field's doc
@@ -2763,16 +2805,11 @@ impl Workspace {
             left: self.left_panel.read(cx).snapshot(cx),
             right: self.right_panel.read(cx).snapshot(cx),
         };
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = duet_config::session::save(&path, &session) {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "failed to persist session: {err}"
-                    );
-                }
-            })
-            .detach();
+        if let Some(writer) = &self.state_writer {
+            writer.send("session.json", move || {
+                duet_config::session::save(&path, &session)
+            });
+        }
     }
 
     /// Pushes one deferred toast and wakes the next render -- the
@@ -4565,8 +4602,9 @@ impl Workspace {
             PanelOrientation::SideBySide => px(900.),
             PanelOrientation::Stacked => px(600.),
         };
-        let left_w = total * self.splitter_ratio;
-        let right_w = total * (1.0 - self.splitter_ratio);
+        let ratio = self.effective_ratio();
+        let left_w = total * ratio;
+        let right_w = total * (1.0 - ratio);
 
         // FR-NAV-02's "active panel indicated by cursor rendering and
         // header treatment": one rule, [`Self::active_side`], for the
@@ -4714,6 +4752,8 @@ impl Workspace {
         };
         let (source_table, target_table) = (panel(source), panel(target));
         let dir = source_table.read(cx).transfer_dir(cx);
+        // A running quick search or filter ends, as on any navigation.
+        source_table.update(cx, |table, cx| table.exit_quick_search(cx));
         if target_table.read(cx).current_dir() == dir {
             return;
         }
@@ -6594,8 +6634,11 @@ fn save_hotlist_entries(
 }
 
 /// `panels.splitter_ratio = ratio`, for the settings writer.
+/// Rounded to 4 decimals, so the file reads `0.52`, not
+/// `0.5199999809265137`.
 fn splitter_ratio_patch(ratio: f32) -> duet_config::SettingsPatch {
-    duet_config::SettingsPatch::new(&["panels", "splitter_ratio"], f64::from(ratio))
+    let rounded = (f64::from(ratio) * 10_000.0).round() / 10_000.0;
+    duet_config::SettingsPatch::new(&["panels", "splitter_ratio"], rounded)
 }
 
 /// `panels.orientation`, for the settings writer.
@@ -7855,6 +7898,7 @@ mod tests {
                 }]
             );
 
+            flush_state_writer(&workspace, vcx);
             let on_disk = duet_config::hotlist::load(&path.unwrap())
                 .unwrap()
                 .typed()
@@ -7902,6 +7946,7 @@ mod tests {
                 vec!["/b", "/a", "/c"]
             );
 
+            flush_state_writer(&workspace, vcx);
             let on_disk = duet_config::hotlist::load(&path.unwrap())
                 .unwrap()
                 .typed()
@@ -7962,6 +8007,7 @@ mod tests {
             });
             assert_eq!(entries.len(), 1);
 
+            flush_state_writer(&workspace, vcx);
             let on_disk = duet_config::hotlist::load(&path.unwrap())
                 .unwrap()
                 .typed()
@@ -7969,6 +8015,16 @@ mod tests {
                 .entries;
             assert_eq!(on_disk, entries);
         });
+    }
+
+    /// Waits for the workspace's hotlist/session saves to land: they run
+    /// on the state writer's own thread, which the gpui test executor
+    /// does not drive.
+    fn flush_state_writer(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+        let writer = workspace
+            .read_with(vcx, |ws, _| ws.state_writer.clone())
+            .expect("the state writer runs in tests");
+        assert!(writer.flush_timeout(Duration::from_secs(5)));
     }
 
     /// Writes `patch` to `path` through a settings writer of its own and
@@ -8225,10 +8281,11 @@ mod tests {
         });
     }
 
-    /// Toggling with a side-by-side ratio outside the stacked range
-    /// narrows it, so neither stacked panel starts as a sliver.
+    /// Toggling with a side-by-side ratio outside the stacked range draws
+    /// it narrowed, so neither stacked panel starts as a sliver, without
+    /// rewriting the stored side-by-side ratio.
     #[gpui::test]
-    fn stacking_narrows_an_extreme_ratio(cx: &mut TestAppContext) {
+    fn stacking_draws_an_extreme_ratio_narrowed(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             focus_left_panel(&workspace, vcx);
             for _ in 0..30 {
@@ -8240,13 +8297,21 @@ mod tests {
             );
             toggle_horizontal_split(&workspace, vcx);
             assert_eq!(
-                workspace.read_with(vcx, |ws, _| ws.splitter_ratio),
-                STACKED_MIN_RATIO
+                workspace.read_with(vcx, |ws, _| (ws.splitter_ratio, ws.effective_ratio())),
+                (SPLITTER_MIN_RATIO, STACKED_MIN_RATIO),
+                "drawn narrowed, stored as it was"
             );
             let (top, bottom) = panel_bounds(vcx);
             assert!(
                 top.size.height > bottom.size.height / 4.0,
                 "{top:?} / {bottom:?}"
+            );
+
+            // Back side by side, the user's own split returns.
+            toggle_horizontal_split(&workspace, vcx);
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.effective_ratio()),
+                SPLITTER_MIN_RATIO
             );
         });
     }
