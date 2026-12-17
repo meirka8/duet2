@@ -3459,6 +3459,10 @@ mod tests {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             result
         }
+        // No `sync_fs`: a backend without a whole-filesystem flush.
+        async fn sync(&self, p: &VPath) -> Result<()> {
+            self.inner.sync(p).await
+        }
     }
 
     /// A read handle backed by an in-memory `tokio::io::DuplexStream`
@@ -7226,6 +7230,59 @@ mod tests {
             {
                 // Only the `CreateDir` may have succeeded.
                 assert_eq!(*step_index, 0, "a copy was journaled as done");
+            }
+        }
+    }
+
+    /// A destination folder that is a symlink to another folder (a
+    /// `~/Documents` that points at a data disk) is where people copy to.
+    /// The flush of the copies' content and entries must go through the
+    /// link to the folder they are really in, under every durability.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copies_into_a_symlinked_destination_folder_are_made_durable_through_the_link() {
+        for durability in [Durability::Batched, Durability::PerFile] {
+            for whole_filesystem in [true, false] {
+                let src = TempDir::new().unwrap();
+                let files = small_files(src.path(), 6);
+                let real_dst = TempDir::new().unwrap();
+                let links = TempDir::new().unwrap();
+                let linked_dst = links.path().join("dst");
+                std::os::unix::fs::symlink(real_dst.path(), &linked_dst).unwrap();
+                let state = TempDir::new().unwrap();
+                let fs: Arc<dyn FileSystem> = if whole_filesystem {
+                    Arc::new(LocalFs)
+                } else {
+                    // No `syncfs`: the window syncs each file and entry.
+                    Arc::new(TestFs {
+                        inner: LocalFs,
+                        force_unsupported: false,
+                        delay: Duration::ZERO,
+                        in_flight: Arc::default(),
+                        max_in_flight: Arc::default(),
+                    })
+                };
+                // The files themselves, not their folder: their new
+                // entries are made directly in the linked folder.
+                let mut plan = crate::planner::plan_copy(
+                    &*fs,
+                    &files.iter().map(|f| vpath_for(f)).collect::<Vec<_>>(),
+                    &vpath_for(&linked_dst),
+                    PlanOptions::default(),
+                    &crate::planner::CancelToken::new(),
+                )
+                .await
+                .unwrap();
+                plan.options.durability = durability;
+                let (report, _) = run(fs, plan, state.path(), 2).await;
+                assert!(
+                    report.errors.is_empty(),
+                    "{durability:?}, syncfs {whole_filesystem}: {:?}",
+                    report.errors
+                );
+                assert_eq!(report.files_completed, 6);
+                for file in &files {
+                    assert!(real_dst.path().join(file.file_name().unwrap()).is_file());
+                }
             }
         }
     }

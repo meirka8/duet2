@@ -445,13 +445,15 @@ impl Coordinator {
             .collect()
     }
 
+    /// `st_dev` of `dir`, following a symlink: a destination folder that
+    /// is a link to another disk is on that disk.
     fn device_of(&mut self, dir: &VPath) -> Option<u64> {
         if let Some(dev) = self.devices.get(dir) {
             return *dev;
         }
         let dev = self
             .handle
-            .block_on(self.fs.stat(dir, false))
+            .block_on(self.fs.stat(dir, true))
             .ok()
             .and_then(|meta| meta.dev);
         self.devices.insert(dir.clone(), dev);

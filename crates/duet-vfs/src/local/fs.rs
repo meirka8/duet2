@@ -205,17 +205,7 @@ impl FileSystem for LocalFs {
 
     async fn sync(&self, p: &VPath) -> Result<()> {
         super::guard::assert_not_ui_thread();
-        let path = real_path(p);
-        // `O_NOFOLLOW`: sync the entry named, never whatever a symlink
-        // there points at. `O_RDONLY` is enough for `fsync(2)` on Linux,
-        // for a regular file and a directory alike.
-        let fd = rustix::fs::openat(
-            CWD,
-            &path,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            RustixMode::empty(),
-        )
-        .map_err(|e| super::pathutil::rustix_err("openat(sync)", p, e))?;
+        let fd = open_for_sync(p, "openat(sync)")?;
         rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))
     }
 
@@ -224,14 +214,7 @@ impl FileSystem for LocalFs {
         if !kernel_reports_syncfs_errors() {
             return Ok(SyncFsOutcome::Unsupported);
         }
-        let path = real_path(p);
-        let fd = rustix::fs::openat(
-            CWD,
-            &path,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            RustixMode::empty(),
-        )
-        .map_err(|e| super::pathutil::rustix_err("openat(syncfs)", p, e))?;
+        let fd = open_for_sync(p, "openat(syncfs)")?;
         let statfs =
             rustix::fs::fstatfs(&fd).map_err(|e| super::pathutil::rustix_err("fstatfs", p, e))?;
         if !syncfs_is_trusted_on(statfs.f_type) {
@@ -239,6 +222,33 @@ impl FileSystem for LocalFs {
         }
         rustix::fs::syncfs(&fd).map_err(|e| super::pathutil::rustix_err("syncfs", p, e))?;
         Ok(SyncFsOutcome::Synced)
+    }
+}
+
+/// Opens `p` for `fsync`/`syncfs`. `O_RDONLY` is enough for both on Linux,
+/// for a regular file and a directory alike. `O_NOFOLLOW`: a symlink in the
+/// last component is not flushed through -- except one that leads to a
+/// directory. A destination folder that is a link to a folder on another
+/// disk is an ordinary thing to copy into; the entries the caller created
+/// "in" it are in the folder it points at, which is the one to flush.
+fn open_for_sync(p: &VPath, op: &str) -> Result<rustix::fd::OwnedFd> {
+    let path = real_path(p);
+    let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC;
+    match rustix::fs::openat(
+        CWD,
+        &path,
+        flags | rustix::fs::OFlags::NOFOLLOW,
+        RustixMode::empty(),
+    ) {
+        Ok(fd) => Ok(fd),
+        Err(rustix::io::Errno::LOOP) => rustix::fs::openat(
+            CWD,
+            &path,
+            flags | rustix::fs::OFlags::DIRECTORY,
+            RustixMode::empty(),
+        )
+        .map_err(|e| super::pathutil::rustix_err(op, p, e)),
+        Err(e) => Err(super::pathutil::rustix_err(op, p, e)),
     }
 }
 
@@ -569,6 +579,23 @@ mod tests {
         assert_eq!(fs.sync_fs(&root).await.unwrap(), SyncFsOutcome::Synced);
         let err = fs.sync_fs(&vp(&dir, "missing")).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn sync_follows_a_symlink_only_to_a_directory() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("to-dir")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("file"), dir.path().join("to-file")).unwrap();
+        let fs = LocalFs;
+        fs.sync(&vp(&dir, "to-dir")).await.unwrap();
+        assert_eq!(
+            fs.sync_fs(&vp(&dir, "to-dir")).await.unwrap(),
+            SyncFsOutcome::Synced
+        );
+        assert!(fs.sync(&vp(&dir, "to-file")).await.is_err());
+        assert!(fs.sync_fs(&vp(&dir, "to-file")).await.is_err());
     }
 
     #[test]

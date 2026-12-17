@@ -353,7 +353,9 @@ pub trait FileSystem: Send + Sync {
     /// Makes `p` durable: for a file, its content and metadata; for a
     /// directory, its entries (which is what makes a `rename`/`create`
     /// *inside* it survive power loss, as opposed to merely being visible).
-    /// Does not follow a symlink in the last component.
+    /// Does not follow a symlink in the last component, except one to a
+    /// directory: a destination folder that is a link is flushed where its
+    /// entries really are.
     ///
     /// This is the primitive behind design.md §9.3's "copy, verify,
     /// `fsync`, then unlink source. Never unlink before the destination is
