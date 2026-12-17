@@ -147,6 +147,7 @@ Ctrl+Left,text.word_left,menu_equiv,cmdline,Move text cursor one word left -- di
 Ctrl+Right,text.word_right,menu_equiv,cmdline,Move text cursor one word right -- distinct from the panel-level Ctrl+Right (push path to other panel),known,
 Alt+Down,cmdline.open_history_dropdown,menu_equiv,cmdline,Open the command line's history as a dropdown (standard Windows combo-box convention),uncertain,Presence of this exact chord in TC's command line not confidently verified
 Shift+Num +,sel.by_same_ext,selection,panel,Select all files sharing the extension of the entry under cursor,uncertain,Recalled loosely from the Mark menu; not confidently distinguished from plain Num+ mask-select
+Alt+Num +,sel.same_name,selection,panel,"Select all files with the same name as the entry under cursor, extension ignored",uncertain,"Owner's choice for FR-SEL-03 (G3 audit item 4a); TC 11's own default chord for select-same-name is unverified, see design.md Appendix A.4"
 Ctrl+Home,nav.cursor_top,navigation,panel,Possible alternate for Home (jump to first entry),uncertain,May be redundant with plain Home; not certain TC binds this separately
 Ctrl+End,nav.cursor_bottom,navigation,panel,Possible alternate for End (jump to last entry),uncertain,May be redundant with plain End; not certain TC binds this separately
 Num Enter,nav.open_or_enter,navigation,panel,Numeric-keypad Enter behaves the same as the main Enter key,known,
