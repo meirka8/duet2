@@ -30,6 +30,7 @@ use crate::error::{ConfigError, Result};
 
 /// Reads a file to a `String`, mapping I/O failures to [`ConfigError::Read`].
 pub fn read_to_string(path: &Path) -> Result<String> {
+    crate::guard::assert_not_ui_thread(path);
     std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
         path: path.to_path_buf(),
         source,
@@ -62,6 +63,7 @@ pub fn read_to_string(path: &Path) -> Result<String> {
 /// The target's parent directory is created if it does not exist --
 /// including the directories a dangling symlink points into.
 pub fn atomic_write(path: &Path, contents: &str) -> Result<()> {
+    crate::guard::assert_not_ui_thread(path);
     let write_err = |source: std::io::Error| ConfigError::Write {
         path: path.to_path_buf(),
         source,
@@ -206,6 +208,7 @@ fn resolve_symlinks(path: &Path, euid: u32) -> std::io::Result<PathBuf> {
 /// per `docs/config-schema.md`'s migration backup naming
 /// (`<file>.v<N>.bak-<unix_ts>`).
 pub fn write_backup(backup_path: &Path, contents: &str) -> Result<()> {
+    crate::guard::assert_not_ui_thread(backup_path);
     let mut file = std::fs::File::create(backup_path).map_err(|source| ConfigError::Backup {
         path: backup_path.to_path_buf(),
         source,

@@ -45,12 +45,16 @@
 //! exactly the same rule `duet-vfs`/`duet-index` apply (§8.2, T-3.1.6).
 //! [`watch::watch`] is the UI-safe way to react to changes after startup:
 //! it does its own I/O entirely off-thread and calls back with an already
-//! -deserialized value.
+//! -deserialized value. [`guard`] makes the rule checked: once the shell
+//! marks its UI thread, every read, write and backup here panics on it in
+//! a debug build.
 
 /// `connections.toml` loading (remote backend profiles).
 pub mod connections;
 mod document;
 mod error;
+/// The UI-thread guard: config I/O on the marked thread panics (debug).
+pub mod guard;
 /// `hotlist.toml` loading: the directory hotlist (bookmarks), FR-NAV-08.
 pub mod hotlist;
 mod io;
