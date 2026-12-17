@@ -1,6 +1,6 @@
 //! [`DirectoryModel`]: the per-tab panel model (design.md §9.2).
 
-use duet_types::EntryId;
+use duet_types::{EntryId, EntryKind};
 use roaring::RoaringBitmap;
 
 use crate::diff::DirDiffBatch;
@@ -10,14 +10,28 @@ use crate::sort::{self, SortKeys, SortOptions, Sorter};
 
 pub use crate::sort::SortColumn;
 
-/// Cheap-to-read summary of the current selection (T-3.2.4's AC). Both
-/// fields are maintained incrementally by [`DirectoryModel`]'s selection
+/// Cheap-to-read summary of the current selection (T-3.2.4's AC). Every
+/// field is maintained incrementally by [`DirectoryModel`]'s selection
 /// methods, so reading this is an `O(1)` struct copy, never a scan over
 /// the selected set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SelectionStats {
+    /// Selected entries of every kind, directories included.
     pub count: u64,
+    /// How many of `count` are directories (FR-SEL-05's footer counts
+    /// files and directories separately, as TC does).
+    pub dirs: u64,
+    /// Summed size of the selected entries that are not directories. A
+    /// directory's stored size is its inode's, not its contents', so it is
+    /// left out -- the same rule the panel's "of y bytes" total follows.
     pub total_bytes: u64,
+}
+
+impl SelectionStats {
+    /// Selected entries that are not directories.
+    pub fn files(&self) -> u64 {
+        self.count - self.dirs
+    }
 }
 
 /// The panel model a single tab owns (design.md §9.2):
@@ -78,7 +92,8 @@ pub struct DirectoryModel {
     /// shift-click range, "select all") costs far less than one bit per
     /// live entry.
     selection: RoaringBitmap,
-    /// Sum of `entries.size(id)` for every `id` in `selection`, maintained
+    /// Sum of `entries.size(id)` for every non-directory `id` in
+    /// `selection` (see [`SelectionStats::total_bytes`]), maintained
     /// incrementally by every method that mutates `selection` (never
     /// recomputed by scanning the whole selection). This is what makes
     /// [`Self::selection_stats`] an `O(1)` read regardless of selection
@@ -87,6 +102,9 @@ pub struct DirectoryModel {
     /// already right there instead of needing a fresh reduction over
     /// (potentially) 500k+ ids on every call.
     selected_bytes: u64,
+    /// How many ids in `selection` are directories, maintained alongside
+    /// `selected_bytes`.
+    selected_dirs: u64,
     cursor: Option<EntryId>,
     /// Bumped on every mutation (population, sort, filter, watch-driven
     /// update). Cheap diffing and stale-batch detection (see
@@ -108,6 +126,7 @@ impl DirectoryModel {
             order: Vec::new(),
             selection: RoaringBitmap::new(),
             selected_bytes: 0,
+            selected_dirs: 0,
             cursor: None,
             generation: 0,
         }
@@ -155,6 +174,7 @@ impl DirectoryModel {
     pub fn selection_stats(&self) -> SelectionStats {
         SelectionStats {
             count: self.selection.len(),
+            dirs: self.selected_dirs,
             total_bytes: self.selected_bytes,
         }
     }
@@ -167,13 +187,29 @@ impl DirectoryModel {
     /// if `id` was already selected.
     pub fn select(&mut self, id: EntryId) {
         if self.selection.insert(id.index()) {
-            self.selected_bytes += self.entries.size(id);
+            self.count_in(id);
         }
     }
 
     /// Removes `id` from the selection. A no-op if it wasn't selected.
     pub fn deselect(&mut self, id: EntryId) {
         if self.selection.remove(id.index()) {
+            self.count_out(id);
+        }
+    }
+
+    fn count_in(&mut self, id: EntryId) {
+        if self.entries.kind(id) == EntryKind::Directory {
+            self.selected_dirs += 1;
+        } else {
+            self.selected_bytes += self.entries.size(id);
+        }
+    }
+
+    fn count_out(&mut self, id: EntryId) {
+        if self.entries.kind(id) == EntryKind::Directory {
+            self.selected_dirs -= 1;
+        } else {
             self.selected_bytes -= self.entries.size(id);
         }
     }
@@ -196,9 +232,43 @@ impl DirectoryModel {
         }
     }
 
+    /// Selects (`select == true`) or deselects every *visible* entry
+    /// (`order()`) for which `pred` holds, and returns how many entries
+    /// changed state. One pass over `order()` with no intermediate
+    /// allocation -- what select/unselect by mask (FR-SEL-03, Num + /
+    /// Num −) runs over a 100k-entry listing.
+    pub fn set_selected_where(
+        &mut self,
+        select: bool,
+        mut pred: impl FnMut(&EntryStore, EntryId) -> bool,
+    ) -> u64 {
+        let mut changed = 0;
+        for i in 0..self.order.len() {
+            let id = EntryId::new(self.order[i]);
+            if !pred(&self.entries, id) {
+                continue;
+            }
+            let flipped = if select {
+                self.selection.insert(id.index())
+            } else {
+                self.selection.remove(id.index())
+            };
+            if flipped {
+                changed += 1;
+                if select {
+                    self.count_in(id);
+                } else {
+                    self.count_out(id);
+                }
+            }
+        }
+        changed
+    }
+
     pub fn clear_selection(&mut self) {
         self.selection.clear();
         self.selected_bytes = 0;
+        self.selected_dirs = 0;
     }
 
     pub fn cursor(&self) -> Option<EntryId> {
@@ -585,6 +655,7 @@ mod tests {
             model.selection_stats(),
             SelectionStats {
                 count: 1,
+                dirs: 0,
                 total_bytes: 100
             }
         );
@@ -593,6 +664,7 @@ mod tests {
             model.selection_stats(),
             SelectionStats {
                 count: 2,
+                dirs: 0,
                 total_bytes: 350
             }
         );
@@ -605,6 +677,7 @@ mod tests {
             model.selection_stats(),
             SelectionStats {
                 count: 1,
+                dirs: 0,
                 total_bytes: 250
             }
         );
@@ -615,6 +688,7 @@ mod tests {
             model.selection_stats(),
             SelectionStats {
                 count: 1,
+                dirs: 0,
                 total_bytes: 100
             }
         );
@@ -722,5 +796,59 @@ mod tests {
         assert!(!model.is_selected(a));
         assert!(model.is_selected(b));
         assert_eq!(model.selection_stats().total_bytes, 42);
+    }
+
+    #[test]
+    fn a_selected_directory_counts_as_a_directory_and_adds_no_bytes() {
+        let mut model = DirectoryModel::new();
+        let mut file = Metadata::minimal(EntryKind::File);
+        file.size = 100;
+        let mut dir = Metadata::minimal(EntryKind::Directory);
+        dir.size = 4096;
+        let f = model.entries_mut().push("f", &file);
+        let d = model.entries_mut().push("d", &dir);
+
+        model.select(f);
+        model.select(d);
+        let stats = model.selection_stats();
+        assert_eq!((stats.count, stats.dirs, stats.files()), (2, 1, 1));
+        assert_eq!(
+            stats.total_bytes, 100,
+            "the directory's inode size is left out"
+        );
+
+        model.deselect(d);
+        assert_eq!(model.selection_stats().dirs, 0);
+        assert_eq!(model.selection_stats().total_bytes, 100);
+        model.select(d);
+        model.clear_selection();
+        assert_eq!(model.selection_stats(), SelectionStats::default());
+    }
+
+    #[test]
+    fn set_selected_where_touches_only_visible_matches_and_keeps_stats_exact() {
+        let mut model = DirectoryModel::new();
+        let mut meta = Metadata::minimal(EntryKind::File);
+        meta.size = 10;
+        for name in ["a.rs", "b.rs", "c.txt"] {
+            model.entries_mut().push(name, &meta);
+        }
+        let mut dir = Metadata::minimal(EntryKind::Directory);
+        dir.size = 4096;
+        model.entries_mut().push("d.rs", &dir);
+        model.sort_by(SortColumn::Name, true);
+
+        let rs = |e: &EntryStore, id: EntryId| e.name(id).ends_with(".rs");
+        assert_eq!(model.set_selected_where(true, rs), 3);
+        assert_eq!(model.set_selected_where(true, rs), 0, "already selected");
+        let stats = model.selection_stats();
+        assert_eq!((stats.count, stats.dirs, stats.total_bytes), (3, 1, 20));
+
+        let not_dir = |e: &EntryStore, id: EntryId| {
+            e.kind(id) != EntryKind::Directory && e.name(id).ends_with(".rs")
+        };
+        assert_eq!(model.set_selected_where(false, not_dir), 2);
+        let stats = model.selection_stats();
+        assert_eq!((stats.count, stats.dirs, stats.total_bytes), (1, 1, 0));
     }
 }
