@@ -420,10 +420,27 @@ the entry used to describe is now only `operations.copy_durability =
   directory entry. The directories a copy creates are then not `fsync`'d
   into their parents -- the same gap the per-file path of a cross-device
   move has had since T-5.1.5.
-- **A `syncfs` error can be taken by another process.** `syncfs` reports
-  a writeback error once per opener; another program calling `syncfs` on
-  the same filesystem between Duet's write and Duet's flush sees it
-  first. `fsync` has the same property per file.
+- **Whose writeback error it is.** `syncfs` reports a writeback error
+  once, to whoever asks first, so it is not what decides a file's fate:
+  after it, each file is `fdatasync`'d through a descriptor held since it
+  was written, which reports that file's own error whatever else has been
+  told (fixed in review, finding F1; the first version trusted `syncfs`
+  and could publish a file whose bytes never reached the disk). What is
+  left: a writeback error of an *unrelated* program on the same
+  filesystem that nobody has reported yet fails the `syncfs`, and with
+  it every file of Duet's window -- safe, but the report blames Duet's
+  files. And when `LocalFs` cannot spare a descriptor (it keeps at most a
+  quarter of `RLIMIT_NOFILE`, 4096 at most), a file is checked by path
+  instead, which misses an error only if the kernel evicted the file's
+  in-memory state, or another program `fsync`'d it, in between.
+- **A busy disk makes every durable mode slow.** On a filesystem holding
+  gigabytes of other programs' unflushed data, `syncfs` waits for all of
+  it, and on `ext4` (`data=ordered`) so does the journal commit behind
+  every `fsync`. Batched durability skips `syncfs` while more than
+  max(8 x its window, 256 MiB) is unflushed, and gives up waiting for one
+  after its budget, falling back to flushing just the window's files;
+  even so, the copy is as slow as that disk is busy
+  (`docs/perf-baseline.md`).
 - **A cancel leaves the files already renamed into place.** Cancelling
   while copies wait for their content to be flushed removes them; a copy
   already renamed into place stays, complete but with no `Completion` in

@@ -384,29 +384,56 @@ there:
   before the step's `Completion` is queued, so the journal never says
   "copied" about a name a power cut can take away. Batched, the flushes
   are shared: copy tasks park in a per-job window (`crates/duet-ops/src/durability.rs`)
-  that is flushed with one `syncfs(2)` per filesystem when it reaches
-  256 files or 64 MiB, 100 ms after its first file, or as soon as every
-  copy still running is waiting in it; whatever queued up while a flush
-  ran joins the next one whole (group commit). A failed flush (`EIO`, `ENOSPC`
-  from writeback) fails every file in its window: each removes its
-  staged file and goes through the ordinary error handling -- `ENOSPC`
-  pauses the job and the copies are redone on resume -- and none of them
-  gets a `Completion { Succeeded }`. `PerFile` does the same with an
-  `fsync` per file and per directory; `None` (`operations.copy_durability
-  = "none"`) keeps `cp`'s exposure, by explicit choice.
+  that is made durable when it reaches 4096 files or 64 MiB, 400 ms
+  after its first file, or as soon as every copy still running is
+  waiting in it; whatever queued up while a flush ran joins the next one
+  whole (group commit).
 
-  `LocalFs` flushes a window with `syncfs` only where that is known to
-  mean "durable" and to report a failed writeback: Linux 5.8 or newer
-  (older kernels returned 0 from `syncfs` after a writeback error), on
-  ext2/3/4, btrfs, XFS, F2FS or tmpfs. Elsewhere -- an older kernel,
-  NFS, FUSE, FAT, a remote or archive backend -- it answers
-  "unsupported" and the window falls back to one `fsync` per file and
-  per directory, up to 16 at a time: slower, never weaker. `syncfs`
-  reports a writeback error to a descriptor opened after the error only
-  if nothing else has reported it yet; another process calling `syncfs`
-  on the same filesystem between Duet's write and Duet's flush could
-  take the error first. `fsync` has the same property for a file, so
-  this is no weaker than the per-file path.
+  Each window is made durable per filesystem in one of two ways. Either
+  one `syncfs(2)` -- which makes every directory entry durable -- and
+  then each staged file's own check: `fdatasync` on a descriptor the
+  copy opened right after writing the file and held since. The check is
+  what each file's answer is. `syncfs` alone cannot be trusted for a
+  file's content: it reports a writeback error once, to whoever asks
+  first, so an earlier window's flush or another program's `sync -f` can
+  take the error that belongs to this window's file, and `ext4` and XFS
+  mark the failed pages clean, so a later `syncfs` returns 0 over a file
+  whose bytes never reached the disk (review finding F1). A file's own
+  error, by contrast, is reported to every descriptor open when it
+  happened, and the open descriptor keeps the file's in-memory record of
+  it from being evicted. Or, when `syncfs` is unavailable or too costly,
+  a window-scoped flush: writeback of the window's files is started,
+  each is `fdatasync`'d (16 at a time), and each distinct directory
+  renamed into is `fsync`'d once. `syncfs` is skipped while the kernel
+  holds more unflushed data (`Dirty` + `Writeback`) than eight times the
+  window's own bytes or 256 MiB, because it would mostly be writing
+  other programs' data; and a `syncfs` that runs past its budget (2 s,
+  or the window's bytes at 50 MB/s) is left to finish on its own thread
+  while the window goes on with a window-scoped flush, and no second one
+  is started on that filesystem until it returns. A cancel never waits
+  for any of it.
+
+  A failed flush (`EIO`, `ENOSPC` from writeback) fails every file in
+  its group, a failed check that file: each removes its staged file and
+  goes through the ordinary error handling -- `ENOSPC` pauses the job
+  and the copies are redone on resume -- and none of them gets a
+  `Completion { Succeeded }`. An unrelated program's writeback error on
+  the same filesystem that nobody has reported yet can fail a window of
+  Duet's this way: safe, but the error then names Duet's files.
+  `PerFile` makes each copy durable on its own with an `fsync` of the
+  file and of its directory; `None` (`operations.copy_durability =
+  "none"`) keeps `cp`'s exposure, by explicit choice.
+
+  `LocalFs` uses `syncfs` only where it is known to mean "durable" and to
+  report a failed writeback: Linux 5.8 or newer (older kernels returned
+  0 from `syncfs` after a writeback error), on ext2/3/4, btrfs, XFS, F2FS
+  or tmpfs. Elsewhere -- an older kernel, NFS, FUSE, FAT, a remote or
+  archive backend -- it answers "unsupported", decided per filesystem,
+  and that filesystem's windows use the window-scoped flush. Rows 4b and
+  6a assume a journalling filesystem: on `ext2` (the same `statfs` magic
+  as ext3/4, so not told apart) a rename durable by `syncfs` is durable,
+  but a power cut between two flushes can leave the filesystem needing
+  `fsck`, which no file manager can prevent.
 
   What batched durability does not cover: symlinks, hard links and
   directories a plain copy creates, and the metadata it applies
