@@ -70,7 +70,7 @@ Total entries: **307**, across 23 categories. Every id named in `design.md` §9.
 | sel.all | Select all entries | Selection | `panel` | FR-SEL-03 |
 | unsel.all | Unselect all entries | Selection | `panel` | FR-SEL-03 |
 | sel.same_extension | Select all entries with cursor's extension | Selection | `panel && entry.has_extension` | FR-SEL-03 |
-| sel.same_name | Select all entries sharing cursor's base name | Selection | `panel` | FR-SEL-03 ("select all with same name") |
+| sel.same_name | Select all entries sharing cursor's base name | Selection | `panel` | Alt+Num + (owner's choice, TC 11 parity unverified); FR-SEL-03 ("select all with same name") |
 | sel.extend_up | Extend selection range upward | Selection | `panel` | Shift+Up |
 | sel.extend_down | Extend selection range downward | Selection | `panel` | Shift+Down |
 | sel.extend_to_top | Extend selection to first entry | Selection | `panel` | Shift+Home |
@@ -79,7 +79,7 @@ Total entries: **307**, across 23 categories. Every id named in `design.md` §9.
 | sel.extend_page_down | Extend selection one page down | Selection | `panel` | Shift+PgDn |
 | sel.toggle_single | Toggle selection of a single entry without moving cursor | Selection | `panel` | Ctrl+click |
 | sel.range_to_cursor | Select a contiguous range from anchor to cursor | Selection | `panel` | Shift+click |
-| sel.mask_history_show | Show select/unselect mask history | Selection | `dialog` | FR-SEL-03 ("mask history") |
+| sel.mask_history_show | Show select/unselect mask history | Selection | `dialog` | Up/Down in the Select group dialog; FR-SEL-03 ("mask history") |
 
 ## Tabs
 

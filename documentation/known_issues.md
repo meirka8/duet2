@@ -505,10 +505,14 @@ come first for that reason; the first of them is closed.
   start again until Duet is restarted. *To close:* one notice naming
   the full filesystem, and a "resume queue" action.
 - **FR-SEL-03: no select or unselect by mask, no mask history, no
-  select-same-name.** Num + and Num − are unbound; `sel.by_mask` and
-  `unsel.by_mask` are catalogue ids with no handler. *To close:* a mask
-  prompt (the search engine's mask matcher in `duet-search` already
-  parses TC masks) and a history list.
+  select-same-name.** *Closed 2026-12-17 (branch
+  `feature/G3-selection-masks`)*: Num + / Num − open a Select group /
+  Unselect group dialog (TC mask syntax via `duet-search`, files only
+  unless Alt+D includes directories), the masks are kept newest first in
+  `$XDG_STATE_HOME/duet/mask_history.toml` and recalled with Up/Down,
+  and Alt+Num + selects every file sharing the cursor file's name
+  without extension. What is still open is listed in "FR-SEL-03: what
+  the mask dialog does differently from TC" below.
 - **FR-SEL-02: Space toggles the selection but does not compute a
   directory's size.** `duet-index`'s `DirSizeService` is built and
   tested and has no caller in `duet-ui`; its cache is also not
@@ -532,8 +536,11 @@ come first for that reason; the first of them is closed.
   engine supports it for queued jobs and refuses it for running ones.
 - **Smaller**: the cursor row looks the same in the active and the
   target panel (FR-NAV-02); "lock with directory changes allowed" has
-  no behaviour of its own (FR-NAV-03); the footer counts directories in
-  "m files" (FR-SEL-05); a removal denied by permissions goes to the
+  no behaviour of its own (FR-NAV-03); the footer counted directories in
+  "m files" and added a selected directory's inode size to x so x could
+  exceed y (FR-SEL-05; *closed 2026-12-17*, branch
+  `feature/G3-selection-masks`: files and folders are counted apart and
+  no byte figure includes a directory); a removal denied by permissions goes to the
   error report without the prompt T-5.1.8's AC describes; metadata that
   could not be applied to a copy (xattrs, ACL, ownership) is written to
   stderr, not to the job report (FR-OPS-05).
@@ -547,3 +554,33 @@ come first for that reason; the first of them is closed.
   a `Skip` the window includes the `Skip`'s own record, which can be
   committed together with `JobFinished`. *To close:* decide whether a
   finished job with skips or errors should be listed once at startup.
+
+## FR-SEL-03: what the mask dialog does differently from TC
+
+**Found during:** G3 audit item 4a (branch `feature/G3-selection-masks`,
+2026-12-17), building the Select group / Unselect group dialog.
+
+- **Num + / Num − are also the top-row `+` / `-`.** gpui 0.2.2 has no
+  separate keypad key names, so the keys that open the dialog are the
+  same ones the top row sends (as `*` already was for invert). While a
+  quick search is running they type into the query instead, so a name
+  with a dash can still be searched for; otherwise pressing `-` opens
+  the Unselect group dialog. TC tells the keypad apart. *To close:*
+  keypad-aware key names in gpui, or a setting to require the keypad.
+- **Alt+Num + for "select all with same name" is the owner's choice,
+  not a verified TC 11 default.** It is recorded as `uncertain` in
+  `docs/keymap-tc.csv` and design.md Appendix A.4 until checked against
+  a real TC 11.
+- **The field opens with the last mask with the cursor at its end, not
+  with the text selected.** TC selects it so typing replaces it.
+  `gpui-component`'s input has no public way to select a range (the
+  same limit the rename dialog documents); Ctrl+A in the field selects
+  all.
+- **A word with no wildcard matches names that contain it** (`report`
+  selects `q3-report.ods`), as in TC's Find Files, which `duet-search`'s
+  mask parser follows. Not verified against TC's own Select group
+  dialog, which may treat such a word as an exact name.
+- **A mask ending in `/` does not select directories.** TC's Num +
+  takes `name\` to mean a directory; here directories are included with
+  the dialog's Alt+D switch instead, and `name/` matches nothing.
+

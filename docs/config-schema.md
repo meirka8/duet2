@@ -22,7 +22,8 @@ Per `design.md` §10:
     plugins/<id>/            # installed plugin bundles + per-plugin config
 ~/.local/state/duet/
     session.json             # panes, tabs, cwds, cursor positions, sort state (NOT config; excluded here)
-    history/                 # command line, masks, search, paths
+    history/                 # command line, search, paths
+    mask_history.toml        # Select/Unselect group masks, newest first (FR-SEL-03; NOT config)
     jobs/*.journal            # operation journals (§9.3, FR-OPS-07)
 ~/.cache/duet/
     dirsize.db                # directory size cache
