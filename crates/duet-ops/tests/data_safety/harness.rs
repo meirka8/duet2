@@ -29,7 +29,7 @@ use duet_ops::{
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, UnixPathBuf, VPath};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    LocalFs, Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
+    LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
 };
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
@@ -308,6 +308,18 @@ const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Child {
     pub fn spawn(world: &World, spec: &ChildSpec, failpoint: Option<&str>) -> Child {
+        Child::spawn_holding(world, spec, failpoint, None)
+    }
+
+    /// [`Child::spawn`], with the failpoint *holding* the child instead of
+    /// killing it when `hold` names a directory (`duet_vfs::failpoint`'s
+    /// `DUET_FAILPOINT_HOLD`).
+    pub fn spawn_holding(
+        world: &World,
+        spec: &ChildSpec,
+        failpoint: Option<&str>,
+        hold: Option<&Path>,
+    ) -> Child {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let spec_path = world.state.join(format!("child-{n}.spec"));
@@ -323,11 +335,15 @@ impl Child {
             ])
             .env(CHILD_ENV, &spec_path)
             .env_remove(FAILPOINT_ENV)
+            .env_remove("DUET_FAILPOINT_HOLD")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
         if let Some(failpoint) = failpoint {
             command.env(FAILPOINT_ENV, failpoint);
+        }
+        if let Some(hold) = hold {
+            command.env("DUET_FAILPOINT_HOLD", hold);
         }
         Child {
             process: command.spawn().expect("spawn the crash-test child"),
@@ -519,5 +535,8 @@ impl FileSystem for BufferedOnly {
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
         LocalFs.sync(p).await
+    }
+    async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        LocalFs.sync_fs(p).await
     }
 }

@@ -7,7 +7,9 @@
 //! where the fault comes from below the filesystem:
 //!
 //! - **`ENOSPC` on a loop device**: the same cases as `enospc::`, on a
-//!   16 MiB `ext4` instead of a `tmpfs`.
+//!   16 MiB `ext4` instead of a `tmpfs`; and `ENOSPC` that only writeback
+//!   meets (an `ext4` whose loop image lives on a smaller `ext4`), which
+//!   only the sync window's flush can report.
 //! - **A device that goes away mid-transfer** (`dm` `error` target): every
 //!   read and write fails with `EIO` from the block layer up, the job
 //!   ends in errors, the device comes back and is remounted.
@@ -17,7 +19,9 @@
 //!   remounted. This is the one fault `SIGKILL` cannot stand in for,
 //!   because it also loses whatever was written and not flushed -- it is
 //!   what tests that a source is never unlinked before its copy is
-//!   *durable*, and that the journal survives losing its unflushed tail.
+//!   *durable*, that a plain copy is never reported done -- or left under
+//!   its final name -- before it is durable, and that the journal survives
+//!   losing its unflushed tail.
 //!
 //!   The order matters. A power cut stops the process and the disk at the
 //!   same instant. Switching the device to `drop_writes` while the process
@@ -51,14 +55,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use duet_ops::{CancelToken, JobKind, JournalReader, PlanOptions, plan_move};
-use duet_vfs::LocalFs;
+use duet_ops::{
+    CancelToken, Durability, JobKind, JournalReader, PlanOptions, Step, plan_copy, plan_move,
+};
+use duet_vfs::{FileSystem, LocalFs};
 use tempfile::TempDir;
 
 use crate::harness::{
     Backend, Child, ChildEnd, ChildSpec, JOB, World, block_on, pattern, resume_in, vp, write_file,
 };
-use crate::model::{Tree, check_no_content_lost};
+use crate::model::{
+    StepStatus, Tree, check_no_content_lost, is_partial, read_journal, real, step_statuses,
+};
 use crate::scenarios::Scenario;
 
 const SCRIPT: &str = concat!(
@@ -103,15 +111,37 @@ struct LoopFs {
 
 impl LoopFs {
     fn new(size_mb: u32) -> LoopFs {
-        let scratch = scratch();
+        LoopFs::with_scratch(scratch(), size_mb, false)
+    }
+
+    /// The same, with its image and mount point inside `dir`: a loop
+    /// device whose backing file lives on another (small) filesystem.
+    ///
+    /// Its inode tables and journal are written by `mkfs`, not lazily by
+    /// the kernel after mounting, so no background initialisation eats
+    /// into the small filesystem underneath during the test.
+    fn new_in(dir: &Path, size_mb: u32) -> LoopFs {
+        let scratch = tempfile::Builder::new()
+            .prefix("duet-data-safety-dev-")
+            .tempdir_in(dir)
+            .unwrap();
+        LoopFs::with_scratch(scratch, size_mb, true)
+    }
+
+    fn with_scratch(scratch: TempDir, size_mb: u32, eager_init: bool) -> LoopFs {
         let image = scratch.path().join("fs.img");
         let mnt = scratch.path().join("mnt");
-        device(&[
+        let size = size_mb.to_string();
+        let mut args = vec![
             "loop-up",
             image.to_str().unwrap(),
             mnt.to_str().unwrap(),
-            &size_mb.to_string(),
-        ]);
+            &size,
+        ];
+        if eager_init {
+            args.push("eager");
+        }
+        device(&args);
         LoopFs {
             _scratch: scratch,
             mnt,
@@ -136,6 +166,18 @@ struct FlakeyFs {
 
 impl FlakeyFs {
     fn new(size_mb: u32) -> FlakeyFs {
+        FlakeyFs::create(size_mb, false)
+    }
+
+    /// The same, with the `ext4` journal on a separate, healthy device:
+    /// writes to the data device can fail without the journal aborting
+    /// and the filesystem going read-only -- the case where a failed
+    /// writeback is reported only through the writeback error mechanism.
+    fn with_external_journal(size_mb: u32) -> FlakeyFs {
+        FlakeyFs::create(size_mb, true)
+    }
+
+    fn create(size_mb: u32, external_journal: bool) -> FlakeyFs {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let scratch = scratch();
         let name = format!(
@@ -144,14 +186,27 @@ impl FlakeyFs {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let image = scratch.path().join("fs.img");
+        let journal = scratch.path().join("journal.img");
         let mnt = scratch.path().join("mnt");
-        device(&[
-            "flakey-up",
-            &name,
-            image.to_str().unwrap(),
-            mnt.to_str().unwrap(),
-            &size_mb.to_string(),
-        ]);
+        let size = size_mb.to_string();
+        if external_journal {
+            device(&[
+                "flakey-up-extjournal",
+                &name,
+                image.to_str().unwrap(),
+                journal.to_str().unwrap(),
+                mnt.to_str().unwrap(),
+                &size,
+            ]);
+        } else {
+            device(&[
+                "flakey-up",
+                &name,
+                image.to_str().unwrap(),
+                mnt.to_str().unwrap(),
+                &size,
+            ]);
+        }
         FlakeyFs {
             _scratch: scratch,
             name,
@@ -244,6 +299,107 @@ fn loop_device_a_journal_that_fills_up_mid_job_stops_the_job_cleanly_and_resumes
     crate::enospc::run_case(
         "journal_filling_up_mid_job_stops_cleanly_and_resumes",
         &fs.mnt,
+    );
+}
+
+/// Reads `path` as the device has it, not as the page cache does: a page
+/// whose writeback failed stays in the cache, clean and readable, so only
+/// a read after dropping it shows what was really written. `None` if the
+/// file cannot be read at all.
+fn read_from_device(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).ok()?;
+    std::fs::read(path).ok()
+}
+
+/// `ENOSPC` that no `write` sees. The destination is a 128 MiB `ext4`
+/// whose image lives on a 32 MiB `ext4`: every `write` into the page cache
+/// finds room (the destination's own accounting says there is plenty), and
+/// it is writing back to the image that runs out. The first place the
+/// engine can learn of it is the sync window's `syncfs`. Batched
+/// durability must then (a) not report a clean finish, (b) never journal
+/// a copy as done whose bytes did not reach the device, and (c) never
+/// leave a file under its final name that is not whole on the device.
+///
+/// What this probably does *not* exercise is a writeback error consumed by
+/// an earlier flush (the case the per-file check exists for): with the
+/// journal on the failing device, `jbd2` aborts at the first failed write
+/// and every later flush reports the abort. That case is
+/// `dm_flakey_a_writeback_error_reported_to_another_flush_still_fails_the_copy`.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn loop_device_enospc_at_writeback_surfaces_at_the_window_flush_and_publishes_no_short_copy() {
+    let outer = LoopFs::new(32);
+    // Declared after `outer`, so it is unmounted first.
+    let inner = LoopFs::new_in(&outer.mnt, 128);
+    let world = World::new();
+    let src = world.root.join("src");
+    // 40 MiB: more than the image's filesystem can hold, a third of what
+    // the destination believes it has.
+    for i in 0..80u64 {
+        write_file(
+            &src.join(format!("f{i:02}.bin")),
+            &pattern(300 + i, 512 * 1024),
+        );
+    }
+    let dst = inner.mnt.join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &[vp(&src)],
+        &vp(&dst),
+        PlanOptions::default(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(plan.options.durability, Durability::Batched);
+
+    let mut running =
+        crate::enospc::Running::start(&world.state, JOB, JobKind::Copy, plan.clone()).unwrap();
+    let paused = running.paused_for_space_or_finished();
+    if paused {
+        // Nothing frees space on the image's filesystem; the user gives up.
+        running.control.cancel();
+    }
+    let report = running.finish();
+    let outer_free = block_on(LocalFs.volume_stats(&vp(&outer.mnt)))
+        .map(|stats| stats.available_bytes)
+        .unwrap_or(0);
+    assert!(
+        paused || !report.errors.is_empty(),
+        "40 MiB were copied onto a device that holds less, and the job reported a clean \
+         finish ({report:?}). Either the flush did not report the failed writeback, or the rig \
+         did not run out of space ({outer_free} bytes still free under the image)"
+    );
+
+    let statuses = step_statuses(&plan, &read_journal(&world.state, JOB));
+    let mut published_whole = 0;
+    for (i, step) in plan.steps.iter().enumerate() {
+        let Step::CopyFile { source, dest, .. } = step else {
+            continue;
+        };
+        let want = std::fs::read(real(source)).unwrap();
+        let on_device = read_from_device(&real(dest));
+        if matches!(statuses[i], StepStatus::Succeeded) {
+            assert_eq!(
+                on_device.as_deref(),
+                Some(want.as_slice()),
+                "step {i} is journaled as copied, but {dest} is not whole on the device"
+            );
+        }
+        if let Some(got) = on_device {
+            assert!(
+                got == want,
+                "{dest} is under its final name but holds {} of {} bytes correctly on the device",
+                got.iter().zip(&want).take_while(|(a, b)| a == b).count(),
+                want.len()
+            );
+            published_whole += 1;
+        }
+    }
+    assert!(
+        published_whole < 80,
+        "every file arrived whole: the device never ran out of space, so this run proves nothing"
     );
 }
 
@@ -567,4 +723,215 @@ fn dm_flakey_power_loss_mid_move_loses_no_file_and_leaves_a_recoverable_journal(
                 .unwrap_or_else(|e| panic!("{context}: journal unreadable after resume: {e}"));
         }
     }
+}
+
+/// Forty 256 KiB files in four directories, to be copied onto the device.
+fn copy_onto(world: &World, device_root: &Path) -> (Scenario, PathBuf, PathBuf) {
+    let src = world.root.join("src");
+    for i in 0..40u64 {
+        write_file(
+            &src.join(format!("d{}/f{i:02}.bin", i % 4)),
+            &pattern(800 + i, 256 * 1024),
+        );
+    }
+    let dst = device_root.join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &[vp(&src)],
+        &vp(&dst),
+        PlanOptions::default(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(plan.options.durability, Durability::Batched);
+    (Scenario::planned(JobKind::Copy, plan), src, dst.join("src"))
+}
+
+/// FR-OPS-07 under power loss, for a plain copy (G3 audit item 7). Before
+/// batched durability a copy was renamed into place straight from the page
+/// cache: a power cut could leave a file under its final name with less
+/// than its content (on `ext4` with delayed allocation, typically none),
+/// and the journal saying it was copied. Now, after a cut at any depth:
+///
+/// - every file under a final name in the destination is whole -- the
+///   rename only ever follows the flush of its content;
+/// - every copy the journal records as succeeded is at its destination,
+///   whole -- its `Completion` only ever follows the flush of the rename;
+/// - a resume finishes the job.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_power_loss_mid_plain_copy_never_leaves_a_short_file_under_its_final_name() {
+    for percent in [5, 20, 40, 65, 90] {
+        let fs = FlakeyFs::new(64);
+        let world = World::new();
+        let state = fs.mnt.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let (scenario, src, arrived) = copy_onto(&world, &fs.mnt);
+        fs.settle();
+        let records = (2 * scenario.plan.steps.len() * percent / 100).max(2);
+        let canaries = Canaries::new(&fs.mnt);
+        let spec = ChildSpec {
+            state_dir: state.clone(),
+            concurrency: 2,
+            linger: true,
+            ..scenario.spec(&world, Backend::Local)
+        };
+        let mut child = Child::spawn(&world, &spec, None);
+        wait_for_journal(&state, records);
+        canaries.before_the_cut();
+        child.kill();
+        assert!(matches!(child.wait(), ChildEnd::Killed));
+        fs.mode("drop");
+        canaries.after_the_cut();
+        fs.remount();
+
+        let context = format!("power lost {percent}% into a plain copy, after {records} records");
+        canaries.assert_power_was_cut(&context);
+
+        // No short file under a final name.
+        let check_destination = |context: &str| {
+            // A cut before the destination folder's own creation was
+            // flushed takes the folder away too; nothing in it to check.
+            if !arrived.exists() {
+                return;
+            }
+            let after = Tree::capture(std::slice::from_ref(&arrived));
+            for path in after.nodes.keys() {
+                if is_partial(path) || !path.is_file() {
+                    continue;
+                }
+                let relative = path.strip_prefix(&arrived).unwrap();
+                let want = std::fs::read(src.join(relative)).unwrap();
+                let got = std::fs::read(path).unwrap();
+                assert!(
+                    got == want,
+                    "{context}: {} is under its final name with {} of {} bytes",
+                    path.display(),
+                    got.len(),
+                    want.len()
+                );
+            }
+        };
+        check_destination(&context);
+
+        // No copy journaled as done that the cut took away.
+        let statuses = step_statuses(&scenario.plan, &read_journal(&state, JOB));
+        for (i, step) in scenario.plan.steps.iter().enumerate() {
+            let Step::CopyFile { source, dest, .. } = step else {
+                continue;
+            };
+            if matches!(statuses[i], StepStatus::Succeeded) {
+                assert_eq!(
+                    std::fs::read(real(dest)).ok(),
+                    Some(std::fs::read(real(source)).unwrap()),
+                    "{context}: step {i} is journaled as copied, but {dest} did not survive whole"
+                );
+            }
+        }
+
+        // The journal still scans, and a resume completes the copy.
+        let reports = JournalReader::scan(&state).unwrap_or_else(|e| {
+            panic!("{context}: the journal does not scan after power loss: {e}")
+        });
+        if let Some(report) = reports.into_iter().find(|r| r.needs_attention()) {
+            let _ = resume_in(&state, Backend::Local, &report);
+        }
+        check_destination(&format!("{context}, after resume"));
+        for step in &scenario.plan.steps {
+            if let Step::CopyFile { source, dest, .. } = step {
+                assert_eq!(
+                    std::fs::read(real(dest)).ok(),
+                    Some(std::fs::read(real(source)).unwrap()),
+                    "{context}: after resume {dest} is missing or not whole"
+                );
+            }
+        }
+    }
+}
+
+/// The per-file check (review finding F1). A copy is staged and held in
+/// the sync window before its flush. Meanwhile the data device starts
+/// failing writes, and an outside `sync -f` writes the copy's content back
+/// -- which fails, and is reported to that `sync -f`, not to Duet: `ext4`
+/// marks the failed pages clean and the superblock's error as seen. The
+/// device recovers and the window is released; its own `syncfs` now
+/// succeeds. The copy must still not be published or journaled as done --
+/// its own descriptor, opened before the error, reports it -- and nothing
+/// under a final name may be short on the device. The journal is on a
+/// separate, healthy device, so it does not abort and hide the case.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_writeback_error_reported_to_another_flush_still_fails_the_copy() {
+    let fs = FlakeyFs::with_external_journal(64);
+    let world = World::new();
+    let src = world.root.join("src");
+    let content = pattern(4242, 1024 * 1024);
+    write_file(&src.join("f.bin"), &content);
+    let dst = fs.mnt.join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    fs.settle();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &[vp(&src.join("f.bin"))],
+        &vp(&dst),
+        PlanOptions::default(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(plan.options.durability, Durability::Batched);
+    let scenario = Scenario::planned(JobKind::Copy, plan.clone());
+    let hold = tempfile::tempdir().unwrap();
+    let child = Child::spawn_holding(
+        &world,
+        &scenario.spec(&world, Backend::Local),
+        Some("sync_window.before_flush@0"),
+        Some(hold.path()),
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !hold.path().join("reached").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the window never reached its flush"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The copy is staged and dirty in the page cache, its descriptor open.
+    fs.mode("error_writes");
+    let outside = Command::new("sync")
+        .arg("-f")
+        .arg(&fs.mnt)
+        .status()
+        .expect("run sync -f");
+    assert!(
+        !outside.success(),
+        "the outside sync -f did not see the failed writeback -- the rig did not fail it, so \
+         this run proves nothing"
+    );
+    fs.mode("allow");
+    std::fs::write(hold.path().join("release"), b"").unwrap();
+    let report = match child.wait() {
+        ChildEnd::Finished(report) => report,
+        ChildEnd::Killed => panic!("the child was killed"),
+    };
+    assert!(
+        !report.errors.is_empty(),
+        "the copy whose writeback failed was reported done: {report:?}"
+    );
+    let statuses = step_statuses(&plan, &read_journal(&world.state, JOB));
+    for (i, step) in plan.steps.iter().enumerate() {
+        if let Step::CopyFile { dest, .. } = step {
+            assert!(
+                !matches!(statuses[i], StepStatus::Succeeded),
+                "step {i} is journaled as copied although its content never reached the device"
+            );
+            if let Some(got) = read_from_device(&real(dest)) {
+                assert!(
+                    got == content,
+                    "{dest} is under its final name but not whole on the device"
+                );
+            }
+        }
+    }
+    drop(fs);
 }

@@ -16,7 +16,7 @@ use std::path::Path;
 
 use duet_ops::{
     CancelToken, DeleteMode, JobKind, PlanOptions, RemoveMode, Step, plan_copy, plan_delete,
-    plan_from_report, plan_move,
+    plan_from_report, plan_move, skip_write_protected, write_protected_targets,
 };
 use duet_types::ErrorKind;
 use duet_vfs::LocalFs;
@@ -507,4 +507,87 @@ fn a_crash_after_a_reported_failure_does_not_bury_the_failure() {
         "{last:?}"
     );
     check_finished(&before, &scenario.plan, &world.capture()).unwrap();
+}
+
+/// T-5.1.8's "read-only files prompt", both answers, on real permission
+/// bits. A permanent delete of a writable file, a write-protected file and
+/// a bystander left out of the selection: the planner reports the
+/// write-protected one; "skip them" removes only the writable file and
+/// leaves the protected one byte for byte, listed as skipped; "delete
+/// them too" then removes it. The bystander is never touched.
+#[test]
+fn a_skipped_write_protected_file_stays_intact_and_delete_all_removes_it() {
+    let world = World::new();
+    require_unprivileged(&world);
+    let free = world.root.join("free.bin");
+    let guarded = world.root.join("guarded.bin");
+    let bystander = world.root.join("bystander.bin");
+    write_file(&free, &pattern(1, 4_000));
+    write_file(&guarded, &pattern(2, 4_000));
+    write_file(&bystander, &pattern(3, 4_000));
+    chmod(&guarded, 0o444);
+    let before = world.capture();
+
+    let targets = [vp(&free), vp(&guarded)];
+    let plan = block_on(plan_delete(
+        &LocalFs,
+        &targets,
+        DeleteMode::Permanent,
+        PlanOptions::default(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    let protected = write_protected_targets(&plan, &CancelToken::new()).unwrap();
+    assert_eq!(protected, vec![vp(&guarded)]);
+
+    // "Skip them."
+    let skipping = skip_write_protected(plan.clone(), &protected);
+    let report = run_job(
+        Backend::Local.fs(),
+        &world.state,
+        JOB,
+        JobKind::Delete { permanent: true },
+        skipping,
+        4,
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert_eq!(real(&report.skipped[0].path), guarded);
+    let after = world.capture();
+    assert!(after.get(&free).is_none(), "the writable file is deleted");
+    assert_eq!(
+        after.get(&guarded),
+        before.get(&guarded),
+        "the skipped write-protected file must be intact, content and mode"
+    );
+    assert_eq!(after.get(&bystander), before.get(&bystander));
+
+    // "Delete them too", on what is left.
+    let plan = block_on(plan_delete(
+        &LocalFs,
+        &[vp(&guarded)],
+        DeleteMode::Permanent,
+        PlanOptions::default(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(
+        write_protected_targets(&plan, &CancelToken::new()).unwrap(),
+        vec![vp(&guarded)]
+    );
+    let report = run_job(
+        Backend::Local.fs(),
+        &world.state,
+        RESUME_JOB,
+        JobKind::Delete { permanent: true },
+        plan,
+        4,
+    );
+    assert!(
+        report.errors.is_empty() && report.skipped.is_empty(),
+        "{report:?}"
+    );
+    let after = world.capture();
+    assert!(after.get(&guarded).is_none());
+    assert_eq!(after.get(&bystander), before.get(&bystander));
 }

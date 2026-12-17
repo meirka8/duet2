@@ -114,3 +114,29 @@ No measurable difference; both are about a sixth of the budget. The machine was 
 ### T-5.2.2 — progress redraw ≤ 0.5 ms/frame: **not measured**
 
 No harness exists for it; it needs the same visible-window setup as the row benchmark. Left open.
+
+## Measured 2026-12-17: batched durability (G3 audit item 7)
+
+A plain copy is now made durable before it is reported done (`PlanOptions::durability`, default `Batched`; `docs/crash-safety.md`, "Power loss"). Harness: `copy_bench copy <src> <dest> --durability none|batched|per_file [--no-syncfs] [--concurrency N]`, release build, journal under `$HOME` as in production (`COPY_BENCH_STATE_DIR`), source on tmpfs. `--no-syncfs` takes `LocalFs`'s whole-filesystem flush away, so every window uses the window-scoped flush (writeback started, `fdatasync` per file, one `fsync` per distinct directory). "+ one `syncfs`" is a `sync -f` on the destination right after the unsynced copy. Same machine as above, measured after the review fixes (per-file check after `syncfs`, budgeted `syncfs`, busy-disk skip), at load average 2-17; modes interleaved run by run.
+
+**10 000 files of 4 KiB (seconds, median [range]):**
+
+| Destination | `none` | + one `syncfs` | target (x 1.2) | `batched` | `--no-syncfs` |
+|---|---|---|---|---|---|
+| btrfs on NVMe (LUKS), concurrency 4, 5 runs | 5.4 [4.6-7.1] | 0.06-0.53 | 6.6 | **5.2 [4.8-6.6]** | 6.0 [5.0-8.5] |
+| ext4 on a rotating disk, concurrency 1, 5 runs | 6.4 [5.9-6.9] | 1.4-2.0 | 9.7 | **8.2 [7.2-10.0]** | 40.4 [40.1-43.7] |
+
+- **Target met on both**, the rotating disk only after the window limits were raised from the planned 256 files / 100 ms to 4096 files / 400 ms (with the planned limits: 8.8-10.8 s, over the target), and the per-file checks run 64 at a time (with 16: 9.3-10.8 s). On NVMe neither change was measurable (12 earlier runs across the limit variants: `batched` 5.6 median against `none` 4.9).
+- **`syncfs` wins**: by about 15% on NVMe, 5x on the rotating disk, where the window-scoped flush pays a disk cache flush and a journal commit per file. One `fsync` per file inline (`per_file`, what a cross-device move does) took 1164 s for the same corpus on the same disk in the G3 report.
+- Before group commit the windows were cut at 256 requests (content and entries alike): 80 flushes for the job on NVMe and 8.4-10.7 s.
+
+**A busy disk: 3 GB of another program's unflushed data on the destination filesystem** (`dd` from `/dev/urandom` without `sync`, rewritten before each run; seconds):
+
+| Destination | one `sync -f` alone | `none` | `batched` | `--no-syncfs` |
+|---|---|---|---|---|
+| btrfs on NVMe | 16.8 | 15.8 | 25.1 | 25.9 |
+| ext4, rotating disk | 25.9 | 5.6 | 11.9 | 16.2 |
+
+`batched` saw more unflushed data than max(8 x its window, 256 MiB) and skipped `syncfs`, flushing only its own files; a single `syncfs` would have cost 17-26 s for that window alone, every window. Before the review fixes the same situation, on a disk other build jobs kept 5-7.5 GB dirty, held a 100-file copy in its first `syncfs` for 43 minutes. A `syncfs` that is started and overruns its budget (max(2 s, the window's bytes at 50 MB/s)) is now left running and the window falls back the same way. This mitigates a busy disk; it does not bound the wait -- on `ext4` the fallback's `fdatasync`s still wait for journal commits that carry other programs' data, which is why `batched` is slower than `none` in the table above.
+
+**Minimum kernel.** `LocalFs` uses `syncfs` only on Linux 5.8 or newer, where `syncfs` reports a writeback error; on older kernels, and on filesystems other than ext2/3/4, btrfs, XFS, F2FS and tmpfs, it answers "unsupported" for that filesystem and its windows use the window-scoped flush.

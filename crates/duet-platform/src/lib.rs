@@ -14,7 +14,10 @@
 //! `duet_ops::trash_restore`'s restore/purge planners. T-5.3.3 adds
 //! [`clipboard`]: the file clipboard's wire formats (`text/uri-list` and
 //! the GNOME/KDE cut markers), encode and decode only -- the transport is
-//! `duet-ui`'s, through the vendored gpui's data device.
+//! `duet-ui`'s, through the vendored gpui's data device. T-5.1.8 adds
+//! [`access`]: `rm`'s "is this file write-protected?" check, which a
+//! permanent delete asks about before it removes anything.
 
+pub mod access;
 pub mod clipboard;
 pub mod trash;
