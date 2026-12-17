@@ -470,7 +470,7 @@ The most safety-critical component. Structure: **plan → execute → journal**.
 
 **Move.** Same `st_dev` → `renameat2`. Cross-device → copy, verify (if enabled), `fsync`, then unlink source. Never unlink before the destination is durable.
 
-**Metadata.** After content: mode, then xattrs (`listxattr`/`setxattr`, skipping `security.*` unless privileged and requested), POSIX ACLs, SELinux label, then timestamps *last* (`utimensat`, because writing xattrs perturbs ctime), then ownership if privileged.
+**Metadata.** After content, in this order: mode (with the owner-write bit added when xattrs follow), then xattrs other than ACLs (`listxattr`/`setxattr`, SELinux label included; `security.*` is meant to be skipped unless privileged and requested — today it is attempted and an `EPERM` degrades to a warning), then POSIX ACLs, then the mode again exactly as the source has it, then timestamps *last* (`utimensat`, because writing xattrs perturbs ctime), then ownership if privileged. The owner-write bit and the second mode exist because the kernel refuses a `user.` xattr on a file its owner cannot write, and because setting an ACL rewrites the permission bits; without them a read-only file with xattrs cannot be copied. A patch with no xattrs applies the mode once.
 
 **Hardlink graph.** A `HashMap<(dev, ino), VPath>` for the duration of a job; the second occurrence of an inode becomes a `Link` step rather than a second copy. This preserves the structure of e.g. a rsnapshot tree and is a thing users notice when it's missing.
 
@@ -808,7 +808,7 @@ Both are marked `Adopt, friction flagged` in the table below rather than `Adopt`
 
 ### A.4 Additions beyond TC (net-new bindings; not in `docs/keymap-tc.csv` because they are not TC bindings)
 
-These are Duet-only additions layered on top of the TC-faithful base, chosen because they occupy chords TC does **not** claim at the panel level (so nothing gets clobbered) and each maps to an extremely well-established, near-universal Linux desktop convention:
+These are Duet-only additions layered on top of the TC-faithful base, chosen because they occupy chords TC does **not** claim in their context (so nothing gets clobbered) and, where one exists, follow a well-established Linux desktop convention:
 
 | Key | Command | Rationale |
 |---|---|---|
@@ -826,6 +826,8 @@ These are Duet-only additions layered on top of the TC-faithful base, chosen bec
 | top-row `+` / `-` | `sel.by_mask` / `unsel.by_mask` | **A deviation.** gpui names the keypad keys apart from the top row (KP_Add arrives as key `add`, KP_Subtract as `subtract`), so the keypad `Num +`/`Num −` always open the Select/Unselect group dialog, even while a quick search or quick filter is running (a filter of `2024` followed by `Num +` opens the dialog, it does not become `2024+`). The top-row keys are typing keys: while a quick search or filter is running they go into the query (names contain dashes); with none running they open the dialog too, for keyboards without a keypad. TC sends top-row characters to its command line instead. Owner decision, G3 audit item 4a. |
 | `Up` / `Down`, `Alt+D` (Select group / Unselect group dialog) | mask history, include directories | Up/Down step through the mask history (newest first) the way TC's combo box drop-down does; the dialog opens on the newest mask, so the first Up shows the one before it. `Alt+D` switches "Include directories" (TC's `Num +` selects files only; `Shift+Num +` opens the dialog with the switch on). Added for G3 audit item 4a. |
 | `Enter` / `Tab` (Find Files result list) | `search.open_result` / `dlg.next_field` | Enter goes to the result (TC's "Go to file"); Tab walks the fields and then the list. Added with T-5.3.7. |
+| `Ctrl+Up` / `Ctrl+Down` (operation manager) | `ops.queue.reorder_up` / `ops.queue.reorder_down` | Move the waiting job under the cursor one place earlier or later in the queue (FR-OPS-02). TC's background-transfer queue has no reorder keys; `Ctrl+Up`/`Ctrl+Down` is the common "move item" chord, and plain `Up`/`Down` already move the cursor. A job that has started or finished cannot be moved and the manager says so. The palette runs both while the manager is open. Added with the G3 queue controls. |
+| `Shift+R` (operation manager) | `ops.queue.resume_all` | Resume the queue after it paused because a disk was full (FR-OPS-02, design.md §9.3). Next to `R` (resume the job under the cursor). Jobs paused by hand stay paused. Added with the G3 queue controls. |
 
 Except `F9` and the top-row `+`/`-` (see their rows), none of these override existing P1 muscle memory, since TC never claimed the chords in the first place — they're pure additions, not deviations, and are listed here rather than in `docs/keymap-tc.csv` because that file is scoped to TC's *own* keymap, not Duet's superset.
 

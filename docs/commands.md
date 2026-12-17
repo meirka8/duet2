@@ -184,7 +184,7 @@ Total entries: **308**, across 23 categories. Every id named in `design.md` §9.
 | ops.queue.resume_job | Resume a paused job | Operations queue | `ops_manager && job.paused` | FR-OPS-02 |
 | ops.queue.cancel_job | Cancel a job | Operations queue | `ops_manager && job.active` | FR-OPS-02 |
 | ops.queue.pause_all | Pause all queued/running jobs | Operations queue | `ops_manager` | FR-OPS-10, ENOSPC handling |
-| ops.queue.resume_all | Resume all paused jobs | Operations queue | `ops_manager` | |
+| ops.queue.resume_all | Resume the queue after it paused for lack of space | Operations queue | `ops_manager` | FR-OPS-02, ENOSPC handling |
 | ops.queue.reorder_up | Move a queued job up in priority | Operations queue | `ops_manager && job.queued` | FR-OPS-02 |
 | ops.queue.reorder_down | Move a queued job down in priority | Operations queue | `ops_manager && job.queued` | FR-OPS-02 |
 | ops.queue.retry_failed | Re-run the failed/skipped items of a job | Operations queue | `ops_manager && job.has_errors` | |
