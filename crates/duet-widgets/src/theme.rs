@@ -22,12 +22,12 @@ pub use gpui_component::{ActiveTheme, Theme, ThemeMode};
 /// One color token's canonical name (`docs/config-schema.md` §4's `[color]`
 /// table) paired with a mutable accessor into [`ColorTokens`]. Used to drive
 /// [`ColorTokens::apply_overrides`] and [`ColorTokens::built_in`] from one
-/// list instead of duplicating the 32 names across several match arms.
+/// list instead of duplicating the 33 names across several match arms.
 type ColorField = (&'static str, fn(&mut ColorTokens) -> &mut Hsla);
 type SyntaxField = (&'static str, fn(&mut SyntaxTokens) -> &mut Hsla);
 type SpacingField = (&'static str, fn(&mut SpacingTokens) -> &mut Pixels);
 
-/// Duet's `[color]` token set, verbatim per `docs/config-schema.md` §4 (32
+/// Duet's `[color]` token set, verbatim per `docs/config-schema.md` §4 (33
 /// tokens). Every field name matches that document's token name exactly.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorTokens {
@@ -50,6 +50,11 @@ pub struct ColorTokens {
     pub accent: Hsla,
     pub error: Hsla,
     pub warning: Hsla,
+    /// Warning-coloured *text* on `panel_bg_active`/`dialog_bg`. `warning`
+    /// is a fill/accent hue and too light to read as text on the light
+    /// theme (about 2.3:1); this one keeps text at WCAG AA (4.5:1) or
+    /// better in both built-in themes.
+    pub warning_fg: Hsla,
     pub success: Hsla,
     pub info: Hsla,
     pub link: Hsla,
@@ -184,6 +189,7 @@ const COLOR_FIELDS: &[ColorField] = color_fields! {
     "accent" => accent,
     "error" => error,
     "warning" => warning,
+    "warning_fg" => warning_fg,
     "success" => success,
     "info" => info,
     "link" => link,
@@ -252,6 +258,7 @@ fn built_in_dark_hex() -> (
         ("accent", "#89b4fa"),
         ("error", "#f38ba8"),
         ("warning", "#f9e2af"),
+        ("warning_fg", "#f9e2af"),
         ("success", "#a6e3a1"),
         ("info", "#89dceb"),
         ("link", "#74c7ec"),
@@ -311,6 +318,7 @@ fn built_in_light_hex() -> (
         ("accent", "#1e66f5"),
         ("error", "#d20f39"),
         ("warning", "#df8e1d"),
+        ("warning_fg", "#7f5400"),
         ("success", "#40a02b"),
         ("info", "#04a5e5"),
         ("link", "#209fb5"),
@@ -392,6 +400,7 @@ impl ColorTokens {
             accent: black,
             error: black,
             warning: black,
+            warning_fg: black,
             success: black,
             info: black,
             link: black,
@@ -665,6 +674,34 @@ mod tests {
             parse_hex("#89b4fa").expect("valid hex")
         );
         assert_eq!(palette.spacing.md, px(8.));
+    }
+
+    /// WCAG 2 contrast ratio between two colours.
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        fn luminance(c: Hsla) -> f32 {
+            let rgb = c.to_rgb();
+            let lin = |x: f32| {
+                if x <= 0.039_28 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(rgb.r) + 0.7152 * lin(rgb.g) + 0.0722 * lin(rgb.b)
+        }
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn warning_text_is_readable_in_both_built_in_themes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let color = TokenPalette::built_in(mode).color;
+            for bg in [color.panel_bg_active, color.dialog_bg] {
+                let ratio = contrast(color.warning_fg, bg);
+                assert!(ratio >= 4.5, "{mode:?}: warning_fg is {ratio:.2}:1");
+            }
+        }
     }
 
     #[test]
