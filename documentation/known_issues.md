@@ -385,6 +385,33 @@ take symlink targets as bytes end to end; for special files, decide
 whether recreating fifos (`mkfifo`, no content involved) is wanted --
 sockets and device nodes should stay reported.
 
+## FR-OPS-04: the default conflict policy applies to F5/F6 only
+
+**Found during:** the G3 fold-in (2026-12-17) that made the F5/F6
+dialog's conflict choice reach the engine. Before it, the dialog always
+handed the job the live prompt, which the engine asks before the
+job-level default, so the choice in the dialog and
+`operations.default_conflict_policy` never applied. Fixed for F5/F6:
+Ask (the default) prompts, any other choice applies without a prompt.
+What remains:
+
+- **Paste (Ctrl+V) and drag-and-drop always ask.** They do not read
+  `operations.default_conflict_policy`; every conflict opens the prompt.
+- **`rename` in settings behaves as `ask`.** The new name is typed into
+  the prompt, so there is nothing to apply without one.
+- **A policy from settings that has no dialog key cannot be picked again
+  in the same dialog.** With `overwrite_if_older`,
+  `overwrite_if_different_size` or `abort` configured, the dialog opens
+  on it; Ctrl+0..3 switch to Ask, Skip, Overwrite or Auto-rename, and
+  going back means reopening the dialog.
+
+**Why deferred:** each errs on the side of asking, which never changes
+a file unasked; the dialog keeps one key per common choice.
+
+**To close this out:** read the setting in `Workspace::enqueue_transfer`
+the same way the dialog does (`ConflictChoice::engine_inputs`), and give
+the dialog a cycling key or a dropdown over every policy.
+
 ## FR-OPS-07 / T-10.2.1: a plain copy is not durable against power loss (open decision)
 
 **Found during:** T-10.2.1 (data-safety suite), reading the copy path to
