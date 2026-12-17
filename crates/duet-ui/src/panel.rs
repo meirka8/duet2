@@ -34,9 +34,13 @@ use crate::file_table::{
 };
 use crate::view_mode::ViewMode;
 
-/// `duet_config::SessionSortColumn` -> `duet_index::SortColumn`, for
-/// restoring a tab's sort from `session.json`.
-fn sort_column_from_session(column: SessionSortColumn) -> SortColumn {
+/// `duet_config::SessionSortColumn` (plus `SessionTab::unsorted`) ->
+/// `duet_index::SortColumn`, for restoring a tab's sort from
+/// `session.json`.
+fn sort_column_from_session(column: SessionSortColumn, unsorted: bool) -> SortColumn {
+    if unsorted {
+        return SortColumn::Unsorted;
+    }
     match column {
         SessionSortColumn::Name => SortColumn::Name,
         SessionSortColumn::Size => SortColumn::Size,
@@ -50,13 +54,16 @@ fn sort_column_from_session(column: SessionSortColumn) -> SortColumn {
 /// `SortColumn::Kind` is a real variant but unreachable through any
 /// column `FileTableDelegate` actually renders (see
 /// `SessionSortColumn`'s own doc comment) -- falls back to `Name`.
-fn sort_column_to_session(column: SortColumn) -> SessionSortColumn {
+/// `Unsorted` is `(Name, true)`: the flag is `SessionTab::unsorted`, and
+/// `Name` is what a build without that field shows instead.
+fn sort_column_to_session(column: SortColumn) -> (SessionSortColumn, bool) {
     match column {
-        SortColumn::Size => SessionSortColumn::Size,
-        SortColumn::Modified => SessionSortColumn::Modified,
-        SortColumn::Extension => SessionSortColumn::Extension,
-        SortColumn::Attributes => SessionSortColumn::Attributes,
-        SortColumn::Name | SortColumn::Kind => SessionSortColumn::Name,
+        SortColumn::Size => (SessionSortColumn::Size, false),
+        SortColumn::Modified => (SessionSortColumn::Modified, false),
+        SortColumn::Extension => (SessionSortColumn::Extension, false),
+        SortColumn::Attributes => (SessionSortColumn::Attributes, false),
+        SortColumn::Unsorted => (SessionSortColumn::Name, true),
+        SortColumn::Name | SortColumn::Kind => (SessionSortColumn::Name, false),
     }
 }
 
@@ -181,7 +188,7 @@ impl Panel {
             let restore = TabRestore {
                 cursor_name: tab.cursor_name,
                 sort: (
-                    sort_column_from_session(tab.sort_column),
+                    sort_column_from_session(tab.sort_column, tab.unsorted),
                     tab.sort_ascending,
                 ),
                 // T-4.2.5: `panels.remember_view_per_tab` decides whether
@@ -202,6 +209,14 @@ impl Panel {
             );
         }
         panel.active = active.min(panel.tabs.len().saturating_sub(1));
+        // FR-NAV-06: a change to the sort settings re-sorts the visible
+        // tab now; hidden tabs catch up when shown (`focus_active_tab`),
+        // so a settings edit never costs a re-sort of every open tab.
+        cx.observe_global::<crate::file_table::SortPrefs>(|panel, cx| {
+            let table = panel.active_table().clone();
+            table.update(cx, |table, cx| table.apply_sort_prefs(cx));
+        })
+        .detach();
         panel
     }
 
@@ -554,8 +569,15 @@ impl Panel {
     /// more" after switching tabs). `move_active_left`/`_right` don't call
     /// this -- they reorder `tabs` but never change *which* `FileTable`
     /// entity is active, so its focus state is untouched by them.
-    fn focus_active_tab(&self, window: &mut Window, cx: &App) {
-        let handle = self.active_table().read(cx).focus_handle(cx);
+    /// Focuses the tab that just became active, and brings its sort up
+    /// to date with `settings.toml`'s sort settings: a settings change
+    /// re-sorts only the visible tab of each panel (see the
+    /// `SortPrefs` observer in [`Self::new`]); a hidden one catches up
+    /// here, when it is shown (a no-op when it is already current).
+    fn focus_active_tab(&self, window: &mut Window, cx: &mut App) {
+        let table = self.active_table().clone();
+        table.update(cx, |table, cx| table.apply_sort_prefs(cx));
+        let handle = table.read(cx).focus_handle(cx);
         window.focus(&handle);
     }
 
@@ -636,13 +658,15 @@ impl Panel {
                 .map(|t| {
                     let table = t.table.read(cx);
                     let (sort_column, sort_ascending) = table.sort_state(cx);
+                    let (sort_column, unsorted) = sort_column_to_session(sort_column);
                     SessionTab {
                         dir: table.current_dir().to_path_buf(),
                         locked: t.locked,
                         lock_dir_change: t.lock_dir_change,
                         cursor_name: table.cursor_entry_name(cx),
-                        sort_column: sort_column_to_session(sort_column),
+                        sort_column,
                         sort_ascending,
+                        unsorted,
                         view: table.view_mode().key().to_string(),
                     }
                 })
@@ -754,6 +778,7 @@ mod tests {
             cursor_name: None,
             sort_column: SessionSortColumn::Name,
             sort_ascending: true,
+            unsorted: false,
             view: "full".to_string(),
         }
     }
@@ -1277,6 +1302,7 @@ mod tests {
                 cursor_name: Some("b_file.txt".to_string()),
                 sort_column: SessionSortColumn::Name,
                 sort_ascending: false,
+                unsorted: false,
                 view: "full".to_string(),
             }],
             0,
@@ -1324,6 +1350,7 @@ mod tests {
                 cursor_name: Some("this_file_no_longer_exists.txt".to_string()),
                 sort_column: SessionSortColumn::Name,
                 sort_ascending: true,
+                unsorted: false,
                 view: "full".to_string(),
             }],
             0,
@@ -2384,4 +2411,277 @@ mod tests {
     // *other* exit condition (Escape, idle timeout, jump-mode cursor
     // movement, mouse click, Ctrl+P) is both implemented and tested
     // above -- this one is flagged honestly for live UAT instead.
+
+    // -- FR-NAV-06: keyboard sorting and the sort settings ----------------
+
+    /// The listing's names in display order (the model's, without "..").
+    fn listed_names(table: &Entity<FileTable>, vcx: &mut VisualTestContext) -> Vec<String> {
+        table.read_with(vcx, |table, cx| {
+            table
+                .state()
+                .read(cx)
+                .delegate()
+                .model()
+                .ordered_names()
+                .map(|(_, name)| name.to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn ctrl_f3_sorts_by_name_and_repeat_reverses(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        // Name order a, b, c; size order a, c, b.
+        std::fs::write(dir.path().join("a.txt"), [0u8; 10]).unwrap();
+        std::fs::write(dir.path().join("b.txt"), [0u8; 30]).unwrap();
+        std::fs::write(dir.path().join("c.txt"), [0u8; 20]).unwrap();
+        with_panel_ext(
+            cx,
+            vec![session_tab(dir.path().to_path_buf(), false, false)],
+            0,
+            MouseMode::Windows,
+            |panel, vcx| {
+                let table = panel.read_with(vcx, |panel, _| panel.tabs[0].table.clone());
+                wait_until(vcx, |vcx| table.read_with(vcx, listing_loaded));
+                focus_active_table(&panel, vcx);
+                table.update(vcx, |table, cx| table.select_file_by_name("b.txt", cx));
+
+                vcx.simulate_keystrokes("ctrl-f6");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Size, false),
+                    "size starts largest first"
+                );
+                assert_eq!(listed_names(&table, vcx), ["b.txt", "c.txt", "a.txt"]);
+                vcx.simulate_keystrokes("ctrl-f6");
+                assert_eq!(listed_names(&table, vcx), ["a.txt", "c.txt", "b.txt"]);
+
+                vcx.simulate_keystrokes("ctrl-f3");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Name, true),
+                    "another column's key sorts by it ascending"
+                );
+                assert_eq!(listed_names(&table, vcx), ["a.txt", "b.txt", "c.txt"]);
+
+                vcx.simulate_keystrokes("ctrl-f3");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Name, false),
+                    "the active sort's key again reverses it"
+                );
+                assert_eq!(listed_names(&table, vcx), ["c.txt", "b.txt", "a.txt"]);
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.cursor_entry_name(cx)),
+                    Some("b.txt".to_string()),
+                    "the cursor stays on its entry through every re-sort"
+                );
+
+                vcx.simulate_keystrokes("ctrl-f4");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Extension, true)
+                );
+                vcx.simulate_keystrokes("ctrl-f5");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Modified, false),
+                    "date starts newest first"
+                );
+                for _ in 0..2 {
+                    vcx.simulate_keystrokes("ctrl-f7");
+                    assert_eq!(
+                        table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                        (SortColumn::Unsorted, true),
+                        "Ctrl+F7 always means unsorted; it never reverses"
+                    );
+                }
+                assert_eq!(listed_names(&table, vcx).len(), 3);
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn sort_settings_are_honoured_on_load_and_followed_when_they_change(cx: &mut TestAppContext) {
+        use crate::file_table::SortPrefs;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file10.txt"), "").unwrap();
+        std::fs::write(dir.path().join("file2.txt"), "").unwrap();
+        std::fs::create_dir(dir.path().join("zdir")).unwrap();
+        with_panel_ext(
+            cx,
+            vec![session_tab(dir.path().to_path_buf(), false, false)],
+            0,
+            MouseMode::Windows,
+            |panel, vcx| {
+                // As `settings.toml` would set them, before the listing
+                // lands: no directories-first, no natural numbers.
+                let plain = SortPrefs {
+                    dirs_first: false,
+                    natural: false,
+                    case_sensitive: false,
+                };
+                vcx.update(|_, cx| cx.set_global(plain));
+                let table = panel.read_with(vcx, |panel, _| panel.tabs[0].table.clone());
+                wait_until(vcx, |vcx| table.read_with(vcx, listing_loaded));
+                assert_eq!(
+                    listed_names(&table, vcx),
+                    ["file10.txt", "file2.txt", "zdir"]
+                );
+
+                // An edit to the settings re-sorts the open listing.
+                vcx.update(|_, cx| cx.set_global(SortPrefs::default()));
+                vcx.run_until_parked();
+                assert_eq!(
+                    listed_names(&table, vcx),
+                    ["zdir", "file2.txt", "file10.txt"]
+                );
+
+                // A sort key keeps the settings: Ctrl+F3 reverses within
+                // the file group, directories still first.
+                focus_active_table(&panel, vcx);
+                vcx.simulate_keystrokes("ctrl-f3");
+                assert_eq!(
+                    listed_names(&table, vcx),
+                    ["zdir", "file10.txt", "file2.txt"]
+                );
+            },
+        );
+    }
+
+    /// A one-worker Tokio runtime for the `SortPrefs::install_from` tests.
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn write_settings(path: &std::path::Path, panels: &str) {
+        std::fs::write(path, format!("schema_version = 1\n[panels]\n{panels}\n")).unwrap();
+    }
+
+    /// Polls `cx` (and real time, for the watch thread and the Tokio
+    /// pool) until `condition` holds, for up to 5 s.
+    fn wait_for(cx: &mut TestAppContext, mut condition: impl FnMut(&mut TestAppContext) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if condition(cx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "condition did not hold within 5 s"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[gpui::test]
+    fn sort_prefs_install_reads_watches_and_ignores_unchanged_values(cx: &mut TestAppContext) {
+        use crate::file_table::SortPrefs;
+        use std::sync::{Arc, Mutex};
+
+        let rt = test_runtime();
+        let root = tempfile::tempdir().unwrap();
+        // The directory does not exist yet: install creates it, so the
+        // watch can start before the file is ever written.
+        let config_dir = root.path().join("duet");
+        let path = config_dir.join("settings.toml");
+        let kept: Arc<Mutex<Option<duet_config::ConfigWatcher>>> = Arc::default();
+        let changes = Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let keep = kept.clone();
+            SortPrefs::install_from(cx, rt.handle(), Some(path.clone()), move |watcher| {
+                *keep.lock().unwrap() = Some(watcher);
+            });
+            let changes = changes.clone();
+            cx.observe_global::<SortPrefs>(move |_| changes.set(changes.get() + 1))
+        });
+        wait_for(cx, |_| kept.lock().unwrap().is_some());
+        assert!(config_dir.is_dir(), "install creates the config directory");
+        assert_eq!(cx.update(|cx| SortPrefs::current(cx)), SortPrefs::default());
+        assert_eq!(changes.get(), 0, "a missing file changes nothing");
+
+        // An edit arrives through the watch.
+        write_settings(&path, "natural_sort = false");
+        wait_for(cx, |cx| !cx.update(|cx| SortPrefs::current(cx)).natural);
+        assert_eq!(changes.get(), 1);
+
+        // A write that leaves the three sort values alone (Duet's own
+        // splitter or column-layout writes look like this) does not
+        // replace the global, so nothing re-sorts.
+        std::thread::sleep(Duration::from_millis(300));
+        write_settings(&path, "natural_sort = false\nsplitter_ratio = 0.3");
+        std::thread::sleep(Duration::from_millis(300));
+        write_settings(&path, "natural_sort = false\ncase_sensitive_sort = true");
+        wait_for(cx, |cx| {
+            cx.update(|cx| SortPrefs::current(cx)).case_sensitive
+        });
+        assert_eq!(changes.get(), 2, "the unchanged write was filtered out");
+        assert_eq!(
+            cx.update(|cx| SortPrefs::current(cx)),
+            SortPrefs {
+                dirs_first: true,
+                natural: false,
+                case_sensitive: true,
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn case_sensitive_sort_from_settings_toml_reaches_the_listing(cx: &mut TestAppContext) {
+        use crate::file_table::SortPrefs;
+        use std::sync::{Arc, Mutex};
+
+        let rt = test_runtime();
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path().join("settings.toml");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("readme"), "").unwrap();
+        std::fs::write(dir.path().join("README"), "").unwrap();
+        let kept: Arc<Mutex<Option<duet_config::ConfigWatcher>>> = Arc::default();
+        with_panel_ext(
+            cx,
+            vec![session_tab(dir.path().to_path_buf(), false, false)],
+            0,
+            MouseMode::Windows,
+            |panel, vcx| {
+                let table = panel.read_with(vcx, |panel, _| panel.tabs[0].table.clone());
+                wait_until(vcx, |vcx| table.read_with(vcx, listing_loaded));
+                assert_eq!(
+                    listed_names(&table, vcx),
+                    ["readme", "README"],
+                    "the default: lowercase first"
+                );
+
+                write_settings(&path, "case_sensitive_sort = true");
+                let keep = kept.clone();
+                vcx.update(|_, cx| {
+                    SortPrefs::install_from(cx, rt.handle(), Some(path.clone()), move |w| {
+                        *keep.lock().unwrap() = Some(w);
+                    });
+                });
+                wait_until(vcx, |vcx| listed_names(&table, vcx) == ["README", "readme"]);
+            },
+        );
+    }
+
+    #[test]
+    fn every_reachable_sort_column_round_trips_through_the_session() {
+        for column in [
+            SortColumn::Name,
+            SortColumn::Extension,
+            SortColumn::Size,
+            SortColumn::Modified,
+            SortColumn::Attributes,
+            SortColumn::Unsorted,
+        ] {
+            let (stored, unsorted) = sort_column_to_session(column);
+            assert_eq!(sort_column_from_session(stored, unsorted), column);
+        }
+    }
 }
