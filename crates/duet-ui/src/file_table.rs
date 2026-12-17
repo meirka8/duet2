@@ -47,7 +47,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use duet_index::{DirectoryModel, FilterSpec, SortColumn, extension_of};
+use duet_index::{DirectoryModel, FilterSpec, SortColumn, SortOptions, extension_of};
 use duet_meta::EntryClass;
 use duet_search::NameMask;
 use duet_types::{EntryId, EntryKind, UnixPathBuf, VPath};
@@ -535,6 +535,17 @@ impl FileTableDelegate {
         let widths = self.layout.responsive_widths(usable);
         let options = self.model.sort_options();
         self.columns = build_columns(&self.layout, &widths, (options.column, options.ascending));
+    }
+
+    /// Re-sorts the listing with `options` and re-derives everything that
+    /// follows the order: the cached row text, the cursor's row (it stays
+    /// on the same entry) and the header arrow. The caller refreshes the
+    /// table state afterwards, as for any model change.
+    pub(crate) fn apply_sort(&mut self, options: SortOptions) {
+        self.model.set_sort_options(options);
+        self.rebuild_row_text();
+        self.sync_cursor_row_from_model();
+        self.rebuild_columns();
     }
 
     /// The panel width this table's columns were last computed for --
@@ -1952,10 +1963,11 @@ impl TableDelegate for FileTableDelegate {
         let options = self.model.sort_options();
         let (column, ascending) =
             next_sort((options.column, options.ascending), kind.sort_column());
-        self.model.sort_by(column, ascending);
-        self.rebuild_row_text();
-        self.sync_cursor_row_from_model();
-        self.rebuild_columns();
+        self.apply_sort(SortOptions {
+            column,
+            ascending,
+            ..options
+        });
         let this = cx.weak_entity();
         cx.defer(move |app| {
             let _ = this.update(app, |state, cx| state.refresh(cx));
@@ -2607,6 +2619,23 @@ actions!(
 // -related *actions*.
 actions!(duet_file_table, [QuickSearchCancel, QuickFilterToggle]);
 
+// FR-NAV-06's keyboard sorting, `docs/keymap-tc.csv`'s `sort.*` rows (TC
+// 11: Ctrl+F3 name, Ctrl+F4 extension, Ctrl+F5 date, Ctrl+F6 size,
+// Ctrl+F7 unsorted). Pressing the key of the active sort again reverses
+// it, the header-click rule ([`next_sort`]). Ctrl+F3/F4 are taken by
+// "switch to desktop 3/4" on stock KDE and Xfce, which then never pass
+// them on; kept anyway, see design.md Appendix A.3.
+actions!(
+    duet_file_table,
+    [
+        SortByName,
+        SortByExtension,
+        SortByDate,
+        SortBySize,
+        SortUnsorted
+    ]
+);
+
 /// Registers [`FileTable`]'s keybindings. Called once from
 /// `workspace::run`, before any window opens -- see `bind_workspace_keys`
 /// for the identical pattern this mirrors. `Some("FileTable")` scopes
@@ -2683,6 +2712,11 @@ pub fn bind_file_table_keys(cx: &mut App) {
         KeyBinding::new("ctrl-2", ViewFull, Some("FileTable")),
         KeyBinding::new("ctrl-3", ViewThumbnails, Some("FileTable")),
         KeyBinding::new("ctrl-f10", ToggleTree, Some("FileTable")),
+        KeyBinding::new("ctrl-f3", SortByName, Some("FileTable")),
+        KeyBinding::new("ctrl-f4", SortByExtension, Some("FileTable")),
+        KeyBinding::new("ctrl-f5", SortByDate, Some("FileTable")),
+        KeyBinding::new("ctrl-f6", SortBySize, Some("FileTable")),
+        KeyBinding::new("ctrl-f7", SortUnsorted, Some("FileTable")),
         KeyBinding::new("left", CursorLeft, Some("FileTable")),
         KeyBinding::new("right", CursorRight, Some("FileTable")),
     ]);
@@ -3020,6 +3054,133 @@ pub(crate) struct FileTableSettings {
     pub(crate) remember_view_per_tab: bool,
 }
 
+/// FR-NAV-06: `settings.toml`'s `panels.sort_directories_first`,
+/// `panels.natural_sort` and `panels.case_sensitive_sort`, the part of a
+/// table's sort that is a preference rather than per-tab state (the
+/// column and direction are the tab's, and persist in `session.json`).
+///
+/// A GPUI global: [`SortPrefs::install`] puts the defaults in at startup,
+/// reads the file on the core runtime and watches it for edits; every
+/// [`FileTable`] observes the global and re-sorts when it changes, and
+/// every directory load reads it when it sorts. Before the first read
+/// lands (or in a test that never installs it) the defaults apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SortPrefs {
+    pub(crate) dirs_first: bool,
+    pub(crate) natural: bool,
+    pub(crate) case_sensitive: bool,
+}
+
+impl gpui::Global for SortPrefs {}
+
+impl Default for SortPrefs {
+    fn default() -> Self {
+        Self::of(SortOptions::default())
+    }
+}
+
+impl SortPrefs {
+    /// The preference part of `options`.
+    pub(crate) fn of(options: SortOptions) -> Self {
+        SortPrefs {
+            dirs_first: options.dirs_first,
+            natural: options.natural,
+            case_sensitive: options.case_sensitive,
+        }
+    }
+
+    fn from_settings(settings: &duet_config::Settings) -> Self {
+        SortPrefs {
+            dirs_first: settings.panels.sort_directories_first,
+            natural: settings.panels.natural_sort,
+            case_sensitive: settings.panels.case_sensitive_sort,
+        }
+    }
+
+    /// The installed preferences, or the defaults when none are.
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    /// These preferences with a tab's own column and direction.
+    pub(crate) fn options(self, column: SortColumn, ascending: bool) -> SortOptions {
+        SortOptions {
+            column,
+            ascending,
+            dirs_first: self.dirs_first,
+            natural: self.natural,
+            case_sensitive: self.case_sensitive,
+        }
+    }
+
+    /// Installs the defaults, then reads `settings.toml` and starts a
+    /// `duet_config::watch` on it, both on the core runtime's blocking
+    /// pool (the UI thread does no I/O). The first read and every later
+    /// edit arrive over a channel; the global is replaced only when the
+    /// three values actually changed, so Duet's own writes to the file
+    /// (splitter ratio, column layout) do not re-sort anything. A
+    /// missing or malformed file keeps the values in effect (the
+    /// defaults, at startup), as every other setting does.
+    pub(crate) fn install(cx: &mut App, tokio_handle: &tokio::runtime::Handle) {
+        cx.set_global(Self::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SortPrefs>();
+        let (watch_tx, watch_rx) = tokio::sync::oneshot::channel::<duet_config::ConfigWatcher>();
+        tokio_handle.spawn_blocking(move || {
+            let Ok(path) = duet_config::paths::settings_path() else {
+                return;
+            };
+            match duet_config::settings::load(&path).and_then(|file| file.typed()) {
+                Ok(settings) => {
+                    let _ = tx.send(Self::from_settings(&settings));
+                }
+                Err(err) => tracing::info!(
+                    target: "duet_ui::file_table",
+                    "using default sort settings (settings.toml not loaded: {err})"
+                ),
+            }
+            let watched = duet_config::watch::<duet_config::Settings>(
+                path,
+                duet_config::MigrationRegistry::settings(),
+                duet_config::settings::SETTINGS_SCHEMA_VERSION,
+                move |settings| {
+                    let _ = tx.send(Self::from_settings(&settings));
+                },
+                |err| {
+                    tracing::warn!(
+                        target: "duet_ui::file_table",
+                        "settings.toml reload failed, sort settings unchanged: {err}"
+                    );
+                },
+            );
+            match watched {
+                Ok(watcher) => {
+                    let _ = watch_tx.send(watcher);
+                }
+                Err(err) => tracing::warn!(
+                    target: "duet_ui::file_table",
+                    "sort settings will not follow edits to settings.toml: {err}"
+                ),
+            }
+        });
+        cx.spawn(async move |cx| {
+            // Owned by this loop, which lives as long as the app: dropping
+            // the watcher would stop it.
+            let _watcher = watch_rx.await.ok();
+            while let Some(prefs) = rx.recv().await {
+                let applied = cx.update(|cx| {
+                    if Self::current(cx) != prefs {
+                        cx.set_global(prefs);
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
 impl FileTable {
     /// Starts listing `dir` in the background and returns immediately with
     /// an empty, `loading` table -- `spawn_directory_load` populates it
@@ -3088,6 +3249,9 @@ impl FileTable {
             });
         })
         .detach();
+        // FR-NAV-06: follow `settings.toml`'s sort settings when they change.
+        cx.observe_global::<SortPrefs>(|this, cx| this.apply_sort_prefs(cx))
+            .detach();
         spawn_directory_load(
             dir.clone(),
             tokio_handle.clone(),
@@ -3578,6 +3742,47 @@ impl FileTable {
     pub(crate) fn sort_state(&self, cx: &App) -> (SortColumn, bool) {
         let options = self.state.read(cx).delegate().model().sort_options();
         (options.column, options.ascending)
+    }
+
+    /// FR-NAV-06's sort keys (`sort.by_name` and its siblings): sorts by
+    /// `column` ascending, or reverses the direction when the listing is
+    /// already sorted by it, the same rule as a header click. The cursor
+    /// stays on its entry and is scrolled into view.
+    pub(crate) fn sort_by_key(&mut self, column: SortColumn, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            let options = delegate.model().sort_options();
+            let (column, ascending) = next_sort((options.column, options.ascending), column);
+            delegate.apply_sort(SortOptions {
+                column,
+                ascending,
+                ..options
+            });
+            if let Some(row) = delegate.display_row() {
+                state.scroll_to_row(row, cx);
+            }
+            state.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    /// Re-sorts with the installed [`SortPrefs`] if they differ from the
+    /// ones the listing was sorted with. Called when the global changes.
+    fn apply_sort_prefs(&mut self, cx: &mut Context<Self>) {
+        let prefs = SortPrefs::current(cx);
+        self.state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            let options = delegate.model().sort_options();
+            if SortPrefs::of(options) == prefs {
+                return;
+            }
+            delegate.apply_sort(prefs.options(options.column, options.ascending));
+            if let Some(row) = delegate.display_row() {
+                state.scroll_to_row(row, cx);
+            }
+            state.refresh(cx);
+        });
+        cx.notify();
     }
 
     /// The volume's free/total space as of the last successful query, or
@@ -4212,7 +4417,7 @@ impl FileTable {
             for (name, metadata) in &entries {
                 model.entries_mut().push(name, metadata);
             }
-            model.sort_by(sort.column, sort.ascending);
+            model.set_sort_options(sort);
             delegate.set_model(model);
             delegate.set_has_parent_row(true);
             delegate.set_loading(false);
@@ -4292,7 +4497,7 @@ impl FileTable {
                         keep.push(id);
                     }
                 }
-                model.sort_by(sort.column, sort.ascending);
+                model.set_sort_options(sort);
                 model.select_many(keep);
                 delegate.set_model(model);
                 delegate.set_has_parent_row(true);
@@ -4716,6 +4921,21 @@ impl Render for FileTable {
             .on_action(cx.listener(|this, _: &ToggleTree, _window, cx| {
                 this.toggle_tree(cx);
             }))
+            .on_action(cx.listener(|this, _: &SortByName, _window, cx| {
+                this.sort_by_key(SortColumn::Name, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SortByExtension, _window, cx| {
+                this.sort_by_key(SortColumn::Extension, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SortByDate, _window, cx| {
+                this.sort_by_key(SortColumn::Modified, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SortBySize, _window, cx| {
+                this.sort_by_key(SortColumn::Size, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SortUnsorted, _window, cx| {
+                this.sort_by_key(SortColumn::Unsorted, cx);
+            }))
             .on_action(cx.listener(|this, _: &CursorHome, _window, cx| {
                 this.exit_quick_search_if_jump(cx);
                 this.move_cursor_to(0, cx);
@@ -4950,7 +5170,10 @@ fn spawn_directory_load(
         for entry in entries {
             model.entries_mut().push(&entry.name, &entry.metadata);
         }
-        model.sort_by(sort.0, sort.1);
+        // FR-NAV-06: the settings in effect now, not when the load
+        // started, so an edit that lands mid-load is not lost.
+        let prefs = cx.update(|cx| SortPrefs::current(cx)).unwrap_or_default();
+        model.set_sort_options(prefs.options(sort.0, sort.1));
         let entry_count = model.order().len();
 
         let updated = state.update(cx, |state, cx| {

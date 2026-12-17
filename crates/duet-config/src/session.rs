@@ -26,9 +26,10 @@ pub const SESSION_SCHEMA_VERSION: u32 = 1;
 /// Which column a tab was last sorted by, for [`SessionTab::sort_column`].
 /// Mirrors `duet_index::SortColumn`'s Name/Size/Modified/Extension/
 /// Attributes variants (the columns `duet-ui`'s `FileTableDelegate` can
-/// render and sort by -- `Kind` is a real `SortColumn` variant but isn't
-/// reachable through any column) without this crate depending on `duet-index`
-/// just for a persistence enum; `duet-ui` translates between the two
+/// render and sort by) and `Unsorted` (listing order, no column) --
+/// `Kind` is a real `SortColumn` variant but isn't reachable through any
+/// column or key -- without this crate depending on `duet-index` just
+/// for a persistence enum; `duet-ui` translates between the two
 /// explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SessionSortColumn {
@@ -40,6 +41,10 @@ pub enum SessionSortColumn {
     Extension,
     /// T-4.2.4's Attr column (`duet_index::SortColumn::Attributes`).
     Attributes,
+    /// Listing order, no column (`duet_index::SortColumn::Unsorted`,
+    /// TC's Ctrl+F7). An older build does not know this value and
+    /// falls back to its default session when it meets it.
+    Unsorted,
 }
 
 fn default_true() -> bool {

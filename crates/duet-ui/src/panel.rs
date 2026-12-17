@@ -43,6 +43,7 @@ fn sort_column_from_session(column: SessionSortColumn) -> SortColumn {
         SessionSortColumn::Modified => SortColumn::Modified,
         SessionSortColumn::Extension => SortColumn::Extension,
         SessionSortColumn::Attributes => SortColumn::Attributes,
+        SessionSortColumn::Unsorted => SortColumn::Unsorted,
     }
 }
 
@@ -56,6 +57,7 @@ fn sort_column_to_session(column: SortColumn) -> SessionSortColumn {
         SortColumn::Modified => SessionSortColumn::Modified,
         SortColumn::Extension => SessionSortColumn::Extension,
         SortColumn::Attributes => SessionSortColumn::Attributes,
+        SortColumn::Unsorted => SessionSortColumn::Unsorted,
         SortColumn::Name | SortColumn::Kind => SessionSortColumn::Name,
     }
 }
@@ -2384,4 +2386,152 @@ mod tests {
     // *other* exit condition (Escape, idle timeout, jump-mode cursor
     // movement, mouse click, Ctrl+P) is both implemented and tested
     // above -- this one is flagged honestly for live UAT instead.
+
+    // -- FR-NAV-06: keyboard sorting and the sort settings ----------------
+
+    /// The listing's names in display order (the model's, without "..").
+    fn listed_names(table: &Entity<FileTable>, vcx: &mut VisualTestContext) -> Vec<String> {
+        table.read_with(vcx, |table, cx| {
+            table
+                .state()
+                .read(cx)
+                .delegate()
+                .model()
+                .ordered_names()
+                .map(|(_, name)| name.to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn ctrl_f3_sorts_by_name_and_repeat_reverses(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        // Name order a, b, c; size order a, c, b.
+        std::fs::write(dir.path().join("a.txt"), [0u8; 10]).unwrap();
+        std::fs::write(dir.path().join("b.txt"), [0u8; 30]).unwrap();
+        std::fs::write(dir.path().join("c.txt"), [0u8; 20]).unwrap();
+        with_panel_ext(
+            cx,
+            vec![session_tab(dir.path().to_path_buf(), false, false)],
+            0,
+            MouseMode::Windows,
+            |panel, vcx| {
+                let table = panel.read_with(vcx, |panel, _| panel.tabs[0].table.clone());
+                wait_until(vcx, |vcx| table.read_with(vcx, listing_loaded));
+                focus_active_table(&panel, vcx);
+                table.update(vcx, |table, cx| table.select_file_by_name("b.txt", cx));
+
+                vcx.simulate_keystrokes("ctrl-f6");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Size, true)
+                );
+                assert_eq!(listed_names(&table, vcx), ["a.txt", "c.txt", "b.txt"]);
+
+                vcx.simulate_keystrokes("ctrl-f3");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Name, true),
+                    "another column's key sorts by it ascending"
+                );
+                assert_eq!(listed_names(&table, vcx), ["a.txt", "b.txt", "c.txt"]);
+
+                vcx.simulate_keystrokes("ctrl-f3");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Name, false),
+                    "the active sort's key again reverses it"
+                );
+                assert_eq!(listed_names(&table, vcx), ["c.txt", "b.txt", "a.txt"]);
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.cursor_entry_name(cx)),
+                    Some("b.txt".to_string()),
+                    "the cursor stays on its entry through every re-sort"
+                );
+
+                vcx.simulate_keystrokes("ctrl-f4");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Extension, true)
+                );
+                vcx.simulate_keystrokes("ctrl-f5");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Modified, true)
+                );
+                vcx.simulate_keystrokes("ctrl-f7");
+                assert_eq!(
+                    table.read_with(vcx, |table, cx| table.sort_state(cx)),
+                    (SortColumn::Unsorted, true)
+                );
+                assert_eq!(listed_names(&table, vcx).len(), 3);
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn sort_settings_are_honoured_on_load_and_followed_when_they_change(cx: &mut TestAppContext) {
+        use crate::file_table::SortPrefs;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file10.txt"), "").unwrap();
+        std::fs::write(dir.path().join("file2.txt"), "").unwrap();
+        std::fs::create_dir(dir.path().join("zdir")).unwrap();
+        with_panel_ext(
+            cx,
+            vec![session_tab(dir.path().to_path_buf(), false, false)],
+            0,
+            MouseMode::Windows,
+            |panel, vcx| {
+                // As `settings.toml` would set them, before the listing
+                // lands: no directories-first, no natural numbers.
+                let plain = SortPrefs {
+                    dirs_first: false,
+                    natural: false,
+                    case_sensitive: false,
+                };
+                vcx.update(|_, cx| cx.set_global(plain));
+                let table = panel.read_with(vcx, |panel, _| panel.tabs[0].table.clone());
+                wait_until(vcx, |vcx| table.read_with(vcx, listing_loaded));
+                assert_eq!(
+                    listed_names(&table, vcx),
+                    ["file10.txt", "file2.txt", "zdir"]
+                );
+
+                // An edit to the settings re-sorts the open listing.
+                vcx.update(|_, cx| cx.set_global(SortPrefs::default()));
+                vcx.run_until_parked();
+                assert_eq!(
+                    listed_names(&table, vcx),
+                    ["zdir", "file2.txt", "file10.txt"]
+                );
+
+                // A sort key keeps the settings: Ctrl+F3 reverses within
+                // the file group, directories still first.
+                focus_active_table(&panel, vcx);
+                vcx.simulate_keystrokes("ctrl-f3");
+                assert_eq!(
+                    listed_names(&table, vcx),
+                    ["zdir", "file10.txt", "file2.txt"]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn every_reachable_sort_column_round_trips_through_the_session() {
+        for column in [
+            SortColumn::Name,
+            SortColumn::Extension,
+            SortColumn::Size,
+            SortColumn::Modified,
+            SortColumn::Attributes,
+            SortColumn::Unsorted,
+        ] {
+            assert_eq!(
+                sort_column_from_session(sort_column_to_session(column)),
+                column
+            );
+        }
+    }
 }
