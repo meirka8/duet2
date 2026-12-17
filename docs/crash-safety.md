@@ -153,7 +153,7 @@ Added after T-2.3.1 (T-5.3.1). Writes a freedesktop `.trashinfo` sidecar through
 
 ## `Skip`
 
-Added with FR-OPS-01's fix. The planner's statement that it will not carry `path` over -- a fifo, socket or device node in the source of a copy or cross-device move -- and why. It has **no side effect**: running it only produces `Completion { Skipped { reason } }`, which is what lists the entry in the job's report. Nothing is gated on it and no `Remove` is planned for `path`, so in a move the entry stays in the source. Redo-safe (a redo says the same thing again), so its records follow the batched protocol.
+Added with FR-OPS-01's fix. The planner's statement that it will not carry `path` over -- a fifo, socket or device node in the source of a copy or cross-device move -- and why. A permanent delete uses it too (T-5.1.8): a write-protected file the user chose to skip has its `Remove` replaced, at the same index, by a `Skip`, so the file is not touched and the report lists it; the rows below cover that case unchanged. It has **no side effect**: running it only produces `Completion { Skipped { reason } }`, which is what lists the entry in the job's report. Nothing is gated on it and no `Remove` is planned for `path`, so in a move the entry stays in the source. Redo-safe (a redo says the same thing again), so its records follow the batched protocol.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
