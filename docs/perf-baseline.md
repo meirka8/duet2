@@ -104,7 +104,7 @@ That is a 100–200× improvement where it mattered, and it puts the whole per-f
 
 No harness exists for it; it needs the same visible-window setup as the row benchmark. Left open.
 
-Partial figure, 2026-12-17 (`feature/G3-current-file-progress`): the per-row text work of a live job row (`progress_line` plus the new `current_file_line` and the bar fractions), timed in a throwaway release-build loop of 200 000 rows, costs **1.0 µs per row**, about 0.2% of the budget per live job. GPUI layout and paint of the row (two lines of text, two 4 px bars) are not in that figure and remain unmeasured.
+Partial figure, 2026-12-17 (`feature/G3-current-file-progress`): the per-row text work of a live job row (`progress_line` plus the new `current_file_line` and the bar fractions), timed in a throwaway release-build loop of 200 000 rows, costs **1.0 µs per row**, about 0.2% of the budget per live job. GPUI layout and paint of the row (three lines of text, two 6 px framed bars) are not in that figure and remain unmeasured. Measured before the review revision, which added a second `String` per row (name and figures are separate elements) and the name's sanitising and elision: still a few hundred characters of work per row. The same revision made `QueueManager::snapshot` share each job's plan (`Job::plan` is an `Arc`) instead of copying every step on every render.
 
 ## Measured 2026-12-17: batched durability (G3 audit item 7)
 
