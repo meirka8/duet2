@@ -658,6 +658,117 @@ impl PanelOrientation {
     }
 }
 
+/// The app's writers of `settings.toml` (`duet_config::SettingsWriter`)
+/// and of `hotlist.toml`/`session.json` (`duet_config::SerialWriter`):
+/// one of each per app, shared by every window's [`Workspace`], so two
+/// windows never race on the same file and quitting flushes once, not
+/// once per window. A settings save error goes to every open window that
+/// subscribed (each shows the notice once).
+struct Persistence {
+    /// The `settings.toml` the writer was started for; a different path
+    /// (tests redirect `$XDG_CONFIG_HOME` per workspace) starts fresh
+    /// writers.
+    settings_path: Option<PathBuf>,
+    settings: Option<duet_config::SettingsWriter>,
+    state: Option<duet_config::SerialWriter>,
+    error_subscribers: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>>,
+}
+
+impl gpui::Global for Persistence {}
+
+impl Persistence {
+    /// The shared writers for `settings_path` (started on first use, with
+    /// the one quit-time flush registered then), plus a receiver of
+    /// settings save errors for the calling window.
+    fn subscribe(
+        settings_path: Option<PathBuf>,
+        cx: &mut App,
+    ) -> (
+        Option<duet_config::SettingsWriter>,
+        Option<duet_config::SerialWriter>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let fresh = !cx.has_global::<Self>() || cx.global::<Self>().settings_path != settings_path;
+        if fresh {
+            let first = !cx.has_global::<Self>();
+            cx.set_global(Self::start(settings_path));
+            if first {
+                // Quitting waits (at most `QUIT_FLUSH_BUDGET`, on this
+                // thread: gpui gives quit futures only 100 ms) for queued
+                // saves to land. Saves queued after this flush (a window
+                // closing later in the quit) are best-effort.
+                cx.on_app_quit(|cx| {
+                    let persistence = cx.global::<Self>();
+                    let late = duet_config::writer::flush_all(
+                        persistence.settings.as_ref(),
+                        persistence.state.as_ref(),
+                        QUIT_FLUSH_BUDGET,
+                    );
+                    if !late.is_empty() {
+                        tracing::warn!(
+                            target: "duet_ui::workspace",
+                            "quit before these were saved: {}",
+                            late.join(", ")
+                        );
+                    }
+                    async {}
+                })
+                .detach();
+            }
+        }
+        let persistence = cx.global::<Self>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        persistence
+            .error_subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
+        (persistence.settings.clone(), persistence.state.clone(), rx)
+    }
+
+    fn start(settings_path: Option<PathBuf>) -> Self {
+        let error_subscribers: Arc<
+            std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>,
+        > = Arc::default();
+        let subscribers = error_subscribers.clone();
+        let settings = settings_path.clone().and_then(|path| {
+            duet_config::SettingsWriter::spawn(path, move |err| {
+                let message = err.to_string();
+                // Windows that closed drop out here.
+                subscribers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|tx| tx.send(message.clone()).is_ok());
+            })
+            .map_err(|err| {
+                tracing::warn!(
+                    target: "duet_ui::workspace",
+                    "settings writer not started; changes will not be saved: {err}"
+                );
+            })
+            .ok()
+        });
+        // `hotlist.toml` and `session.json` are rewritten whole: one serial
+        // writer, latest content per file, so an older save can never land
+        // after a newer one.
+        let state =
+            duet_config::SerialWriter::spawn("state", |_: &str, _: &duet_config::ConfigError| {})
+                .map_err(|err| {
+                    tracing::warn!(
+                        target: "duet_ui::workspace",
+                        "state writer not started; hotlist and session will not be saved: {err}"
+                    );
+                })
+                .ok();
+        Self {
+            settings_path,
+            settings,
+            state,
+            error_subscribers,
+        }
+    }
+}
+
 /// How long quitting waits for queued settings and state saves.
 const QUIT_FLUSH_BUDGET: Duration = Duration::from_millis(500);
 
@@ -1266,74 +1377,30 @@ impl Workspace {
             .map(load_splitter_ratio)
             .unwrap_or(0.5)
             .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
-        // The one writer of settings.toml from here on; a failed save is
-        // surfaced once as a notice (the loop below). The change is then
-        // dropped, and the next one is written once the file is fixed.
-        let settings_writer = settings_path.clone().and_then(|path| {
-            let (errors_tx, mut errors_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            let writer = duet_config::SettingsWriter::spawn(path, move |err| {
-                let _ = errors_tx.send(err.to_string());
-            });
-            match writer {
-                Ok(writer) => {
-                    cx.spawn(async move |this, cx| {
-                        while let Some(err) = errors_rx.recv().await {
-                            let alive = this.update(cx, |ws, cx| {
-                                ws.push_pending_notice(
-                                    NoticeLevel::Warning,
-                                    format!(
-                                        "Couldn't save the setting -- settings.toml can't be \
-                                         read: {err}. Fix the file; Duet will not change it \
-                                         until then."
-                                    ),
-                                    cx,
-                                );
-                            });
-                            if alive.is_err() {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                    Some(writer)
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "settings writer not started; changes will not be saved: {err}"
+        // The app-wide writers (one per app, not per window, so windows
+        // never race each other on the same file); a failed settings save
+        // is surfaced once as a notice (the loop below). The change is
+        // then dropped, and the next one is written once the file is
+        // fixed.
+        let (settings_writer, state_writer, mut errors_rx) =
+            Persistence::subscribe(settings_path.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            while let Some(err) = errors_rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    ws.push_pending_notice(
+                        NoticeLevel::Warning,
+                        format!(
+                            "Couldn't save the setting -- settings.toml can't be \
+                             read: {err}. Fix the file; Duet will not change it \
+                             until then."
+                        ),
+                        cx,
                     );
-                    None
+                });
+                if alive.is_err() {
+                    break;
                 }
             }
-        });
-        // `hotlist.toml` and `session.json` are rewritten whole: one serial
-        // writer, latest content per file, so an older save can never land
-        // after a newer one.
-        let state_writer =
-            duet_config::SerialWriter::spawn("state", |_: &str, _: &duet_config::ConfigError| {})
-                .map_err(|err| {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "state writer not started; hotlist and session will not be saved: {err}"
-                    );
-                })
-                .ok();
-        // Quitting waits (at most `QUIT_FLUSH_BUDGET`, on this thread:
-        // gpui gives quit futures only 100 ms) for queued saves to land.
-        cx.on_app_quit(|ws: &mut Self, _cx| {
-            let late = duet_config::writer::flush_all(
-                ws.settings_writer.as_ref(),
-                ws.state_writer.as_ref(),
-                QUIT_FLUSH_BUDGET,
-            );
-            if !late.is_empty() {
-                tracing::warn!(
-                    target: "duet_ui::workspace",
-                    "quit before these were saved: {}",
-                    late.join(", ")
-                );
-            }
-            async {}
         })
         .detach();
         let file_table_settings = FileTableSettings {

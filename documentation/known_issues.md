@@ -740,9 +740,15 @@ come first for that reason; the first of them is closed.
   out and reported; the other keys are still saved. `hotlist.toml` and
   `session.json` are written by a second, serial writer that runs the
   latest save of each file in order; the hotlist save also starts empty
-  only when the file is missing. Quitting waits up to 500 ms for queued
-  saves. Every config save keeps a symlinked file a symlink, keeps the
-  file's mode, and leaves no temp file behind on failure.
+  only when the file is missing. Both writers are shared by all windows.
+  Quitting waits up to 500 ms (once, not per window) for queued saves; a
+  save queued after that wait, by a window closing later in the quit, is
+  best-effort and can be lost. Every config save keeps a symlinked file
+  a symlink when the link is the user's own (a link owned by someone
+  else, or, for root, one leading to a file root does not own, is
+  replaced by a regular file instead of followed), keeps the file's
+  permission bits (not setuid/setgid/sticky), and leaves no temp file
+  behind on failure.
 - **A setting changed by another program can be lost.** The settings
   writer loads `settings.toml`, sets its keys and saves it; a change
   another program (an editor, a dotfiles sync) writes between that load
