@@ -25,8 +25,8 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -177,41 +177,52 @@ impl PollStats {
 /// Runs [`PollableDir::snapshot`] on a background thread at an interval
 /// that adapts per [`PollConfig`], emitting a [`WatchUpdate::RescanNeeded`]
 /// through [`Self::recv`]/[`Self::recv_timeout`] whenever the snapshot
-/// changes. Dropping this stops the poll loop (a shutdown flag is checked
-/// between sleeps, not `abort`-style, so an in-flight `snapshot` call
-/// always finishes cleanly).
+/// changes. Dropping this stops the poll loop promptly: the thread waits
+/// between polls on a channel that the drop closes, so it wakes only to
+/// poll or to stop (an in-flight `snapshot` call always finishes cleanly).
+/// [`Self::with_sink`] hands updates to a caller's sink instead.
 pub struct AdaptivePoller {
-    stop: Arc<AtomicBool>,
-    updates: Receiver<WatchUpdate>,
+    /// Dropped with the poller, which ends the thread's wait.
+    _stop: mpsc::Sender<()>,
+    updates: Option<Receiver<WatchUpdate>>,
     stats: Arc<PollStats>,
 }
 
 impl AdaptivePoller {
     pub fn start(target: Arc<dyn PollableDir>, config: PollConfig) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(PollStats::default());
         let (tx, rx) = mpsc::channel();
+        let mut poller = Self::with_sink(target, config, move |update| tx.send(update).is_ok());
+        poller.updates = Some(rx);
+        poller
+    }
 
-        let thread_stop = Arc::clone(&stop);
+    /// [`Self::start`], handing each update to `sink` on the poll thread;
+    /// `sink` returns `false` once nobody wants updates any more.
+    pub fn with_sink(
+        target: Arc<dyn PollableDir>,
+        config: PollConfig,
+        sink: impl FnMut(WatchUpdate) -> bool + Send + 'static,
+    ) -> Self {
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let stats = Arc::new(PollStats::default());
         let thread_stats = Arc::clone(&stats);
         thread::Builder::new()
             .name("duet-index-poll".into())
-            .spawn(move || poll_loop(target, config, thread_stop, thread_stats, tx))
+            .spawn(move || poll_loop(target, config, stop_rx, thread_stats, sink))
             .expect("failed to spawn poll thread");
-
         AdaptivePoller {
-            stop,
-            updates: rx,
+            _stop: stop_tx,
+            updates: None,
             stats,
         }
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<WatchUpdate> {
-        self.updates.recv_timeout(timeout).ok()
+        self.updates.as_ref()?.recv_timeout(timeout).ok()
     }
 
     pub fn try_recv(&self) -> Option<WatchUpdate> {
-        self.updates.try_recv().ok()
+        self.updates.as_ref()?.try_recv().ok()
     }
 
     pub fn stats(&self) -> &PollStats {
@@ -219,23 +230,17 @@ impl AdaptivePoller {
     }
 }
 
-impl Drop for AdaptivePoller {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
 fn poll_loop(
     target: Arc<dyn PollableDir>,
     config: PollConfig,
-    stop: Arc<AtomicBool>,
+    stop: Receiver<()>,
     stats: Arc<PollStats>,
-    tx: mpsc::Sender<WatchUpdate>,
+    mut sink: impl FnMut(WatchUpdate) -> bool,
 ) {
     let mut interval = config.initial_interval;
     let mut last: Option<DirFingerprint> = None;
 
-    while !stop.load(Ordering::Relaxed) {
+    loop {
         let poll_start = Instant::now();
         let snapshot = target.snapshot();
         let busy = poll_start.elapsed();
@@ -250,7 +255,7 @@ fn poll_loop(
                 last = Some(fp);
                 if changed {
                     interval = scale(interval, config.tighten_factor, config.min_interval);
-                    if tx.send(WatchUpdate::RescanNeeded).is_err() {
+                    if !sink(WatchUpdate::RescanNeeded) {
                         return; // caller lost interest
                     }
                 } else {
@@ -265,21 +270,17 @@ fn poll_loop(
                 // re-evaluates rather than silently sitting on stale
                 // state, and keep the current interval rather than
                 // guessing at back off vs. tighten.
-                if tx.send(WatchUpdate::RescanNeeded).is_err() {
+                if !sink(WatchUpdate::RescanNeeded) {
                     return;
                 }
             }
         }
 
-        // Sleep in short slices so `stop` is honored promptly even when
-        // `interval` is close to `max_interval` -- otherwise dropping an
-        // `AdaptivePoller` mid-backoff could block shutdown for up to 30s.
-        let deadline = Instant::now() + interval;
-        while Instant::now() < deadline {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20).min(deadline - Instant::now()));
+        // Wait out the interval on the stop channel: dropping the poller
+        // disconnects it and ends the wait at once, even mid-backoff.
+        match stop.recv_timeout(interval) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }

@@ -13,13 +13,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub use notify::RecursiveMode;
 use notify::event::{AccessKind, AccessMode, Flag};
 use notify::{Event, EventKind, RecommendedWatcher, Watcher};
+use rustix::io::Errno;
 
 /// "50 ms debounce" per T-3.2.5's brief and design.md §9.2: once the first
 /// event of a batch arrives, keep collecting more as long as they keep
@@ -62,11 +63,18 @@ pub enum WatchUpdate {
 /// thread. Dropping this stops watching (the underlying `notify::Watcher`
 /// is dropped, which tears down the inotify fd; the debounce thread then
 /// exits on its next `recv` once the raw channel disconnects).
+///
+/// Updates go either to a channel read with [`Self::recv`] and friends
+/// ([`Self::watch`]) or straight to a caller's sink ([`Self::with_sink`]),
+/// which then owns the waiting: nothing here wakes up while nothing
+/// changes. One watcher can be re-pointed from directory to directory
+/// ([`Self::set_path`]) -- one inotify instance and one debounce thread
+/// for its whole life, however often the caller navigates.
 pub struct DirWatcher {
-    // Kept alive only so the watch isn't torn down early -- never read
-    // after construction, but dropping it is exactly what stops watching.
-    _watcher: RecommendedWatcher,
-    updates: Receiver<WatchUpdate>,
+    watcher: RecommendedWatcher,
+    watched: Option<(PathBuf, RecursiveMode)>,
+    /// `None` for a sink watcher.
+    updates: Option<Receiver<WatchUpdate>>,
 }
 
 impl DirWatcher {
@@ -75,58 +83,136 @@ impl DirWatcher {
     /// T-3.2.8's directory-size cache invalidation, which cares about
     /// changes anywhere under a subtree, wants `Recursive`.
     pub fn watch(path: &Path, recursive: RecursiveMode) -> notify::Result<Self> {
+        let (update_tx, update_rx) = mpsc::channel();
+        let mut watcher = Self::start(move |update| update_tx.send(update).is_ok())?;
+        watcher.updates = Some(update_rx);
+        watcher.set_path(Some(path), recursive)?;
+        Ok(watcher)
+    }
+
+    /// A watcher of nothing yet ([`Self::set_path`] points it) that hands
+    /// each coalesced update to `sink`, on the debounce thread. `sink`
+    /// returns `false` once nobody wants updates any more, which ends the
+    /// debounce thread.
+    pub fn with_sink(
+        sink: impl FnMut(WatchUpdate) -> bool + Send + 'static,
+    ) -> notify::Result<Self> {
+        Self::start(sink)
+    }
+
+    fn start(sink: impl FnMut(WatchUpdate) -> bool + Send + 'static) -> notify::Result<Self> {
         let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<Event>>();
-        let mut watcher = notify::recommended_watcher(move |res| {
+        let watcher = notify::recommended_watcher(move |res| {
             // The receiving end only goes away when `DirWatcher` (and thus
             // the debounce thread reading `raw_rx`) has already been
             // dropped, at which point there's nothing meaningful to do
             // with a send failure here.
             let _ = raw_tx.send(res);
         })?;
-        watcher.watch(path, recursive)?;
-
-        let (update_tx, update_rx) = mpsc::channel();
         thread::Builder::new()
             .name("duet-index-watch-debounce".into())
-            .spawn(move || debounce_loop(raw_rx, update_tx))
-            .expect("failed to spawn watch debounce thread");
-
+            .spawn(move || debounce_loop(raw_rx, sink))
+            .map_err(notify::Error::io)?;
         Ok(DirWatcher {
-            _watcher: watcher,
-            updates: update_rx,
+            watcher,
+            watched: None,
+            updates: None,
         })
     }
 
+    /// Watches `path` instead of whatever was watched before (`None`:
+    /// nothing). On an error nothing is watched. Updates already
+    /// coalesced for the previous path may still arrive afterwards; a
+    /// caller that cares tells them apart by their paths.
+    pub fn set_path(
+        &mut self,
+        path: Option<&Path>,
+        recursive: RecursiveMode,
+    ) -> notify::Result<()> {
+        if let Some((old, _)) = self.watched.take() {
+            // Fails only if the watch is already gone (the directory was
+            // deleted): nothing left to undo.
+            let _ = self.watcher.unwatch(&old);
+        }
+        if let Some(path) = path {
+            self.watcher.watch(path, recursive)?;
+            self.watched = Some((path.to_path_buf(), recursive));
+        }
+        Ok(())
+    }
+
+    /// The path being watched, if any.
+    pub fn path(&self) -> Option<&Path> {
+        self.watched.as_ref().map(|(path, _)| path.as_path())
+    }
+
     /// Blocks until the next coalesced update, or returns `None` once the
-    /// watcher has been torn down (the debounce thread exited).
+    /// watcher has been torn down (the debounce thread exited), or for a
+    /// [`Self::with_sink`] watcher.
     pub fn recv(&self) -> Option<WatchUpdate> {
-        self.updates.recv().ok()
+        self.updates.as_ref()?.recv().ok()
     }
 
     /// Blocks for at most `timeout` for the next coalesced update.
     pub fn recv_timeout(&self, timeout: Duration) -> Option<WatchUpdate> {
-        self.updates.recv_timeout(timeout).ok()
+        self.updates.as_ref()?.recv_timeout(timeout).ok()
     }
 
     pub fn try_recv(&self) -> Option<WatchUpdate> {
-        self.updates.try_recv().ok()
+        self.updates.as_ref()?.try_recv().ok()
     }
 }
 
-/// Whether `err`, from [`DirWatcher::watch`], means the system ran out of
-/// inotify watches or instances (`fs.inotify.max_user_watches` /
-/// `max_user_instances`: `ENOSPC` from `inotify_add_watch`, `EMFILE` from
-/// `inotify_init`) rather than something about the directory itself. A
-/// caller falls back to polling (T-3.2.6) for the former; for the latter
-/// (gone, unreadable) there is nothing to poll either.
-pub fn is_watch_limit_error(err: &notify::Error) -> bool {
-    const ENOSPC: i32 = 28;
-    const EMFILE: i32 = 24;
-    match &err.kind {
-        notify::ErrorKind::MaxFilesWatch => true,
-        notify::ErrorKind::Io(io) => matches!(io.raw_os_error(), Some(ENOSPC | EMFILE)),
-        _ => false,
+/// Which inotify limit a failed watch ran into -- see [`watch_limit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchLimit {
+    /// `ENOSPC` from `inotify_add_watch`: `fs.inotify.max_user_watches`.
+    Watches,
+    /// `EMFILE` from `inotify_init1` with file descriptors to spare:
+    /// `fs.inotify.max_user_instances`.
+    Instances,
+    /// `EMFILE` with the process at its open-file limit (`RLIMIT_NOFILE`).
+    OpenFiles,
+}
+
+/// Whether `err`, from [`DirWatcher`], means the system ran out of
+/// inotify watches or instances, or the process of file descriptors,
+/// rather than something about the directory itself, and which. A caller
+/// falls back to polling (T-3.2.6) for these; for the rest (gone,
+/// unreadable) there is nothing to poll either. Reads `/proc/self/fd` to
+/// tell the two `EMFILE`s apart: never on a UI thread.
+pub fn watch_limit(err: &notify::Error) -> Option<WatchLimit> {
+    let errno = match &err.kind {
+        notify::ErrorKind::MaxFilesWatch => return Some(WatchLimit::Watches),
+        notify::ErrorKind::Io(io) => io.raw_os_error()?,
+        _ => return None,
+    };
+    if errno == Errno::NOSPC.raw_os_error() {
+        Some(WatchLimit::Watches)
+    } else if errno == Errno::MFILE.raw_os_error() {
+        Some(if at_open_file_limit() {
+            WatchLimit::OpenFiles
+        } else {
+            WatchLimit::Instances
+        })
+    } else {
+        None
     }
+}
+
+/// Whether this process has (nearly) as many descriptors open as its soft
+/// `RLIMIT_NOFILE` allows.
+fn at_open_file_limit() -> bool {
+    let Some(limit) = rustix::process::getrlimit(rustix::process::Resource::Nofile).current else {
+        return false;
+    };
+    let open = std::fs::read_dir("/proc/self/fd").map_or(0, |dir| dir.count() as u64);
+    open + 4 >= limit
+}
+
+/// Whether `err` is any of [`watch_limit`]'s limits.
+pub fn is_watch_limit_error(err: &notify::Error) -> bool {
+    watch_limit(err).is_some()
 }
 
 /// Runs on a dedicated background thread (never the UI thread -- this
@@ -136,9 +222,12 @@ pub fn is_watch_limit_error(err: &notify::Error) -> bool {
 /// raw inotify traffic arriving on whatever thread is convenient for
 /// GPUI). Reads raw `notify` results from `raw_rx`, coalesces them per
 /// [`DEBOUNCE`]/[`MAX_BATCH_HOLD`], and emits one [`WatchUpdate`] per
-/// batch to `update_tx`. Exits once `raw_rx` disconnects (the watcher was
-/// dropped) or `update_tx`'s receiver goes away (the caller lost interest).
-fn debounce_loop(raw_rx: Receiver<notify::Result<Event>>, update_tx: Sender<WatchUpdate>) {
+/// batch to `sink`. Exits once `raw_rx` disconnects (the watcher was
+/// dropped) or `sink` returns `false` (the caller lost interest).
+fn debounce_loop(
+    raw_rx: Receiver<notify::Result<Event>>,
+    mut sink: impl FnMut(WatchUpdate) -> bool,
+) {
     loop {
         // Block for the first event of a new batch -- no point polling
         // when there's nothing happening.
@@ -172,8 +261,8 @@ fn debounce_loop(raw_rx: Receiver<notify::Result<Event>>, update_tx: Sender<Watc
         } else {
             WatchUpdate::Changed(changed.into_iter().collect())
         };
-        if update_tx.send(update).is_err() {
-            return; // caller dropped its receiver
+        if !sink(update) {
+            return; // the caller lost interest
         }
     }
 }
@@ -376,10 +465,16 @@ mod tests {
     fn watch_limit_errors_are_recognised() {
         let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
         assert!(is_watch_limit_error(&limit));
-        let enospc = notify::Error::io(std::io::Error::from_raw_os_error(28));
-        assert!(is_watch_limit_error(&enospc));
-        let emfile = notify::Error::io(std::io::Error::from_raw_os_error(24));
-        assert!(is_watch_limit_error(&emfile));
+        assert_eq!(watch_limit(&limit), Some(WatchLimit::Watches));
+        let enospc = notify::Error::io(std::io::Error::from_raw_os_error(
+            Errno::NOSPC.raw_os_error(),
+        ));
+        assert_eq!(watch_limit(&enospc), Some(WatchLimit::Watches));
+        // This test process is nowhere near its open-file limit.
+        let emfile = notify::Error::io(std::io::Error::from_raw_os_error(
+            Errno::MFILE.raw_os_error(),
+        ));
+        assert_eq!(watch_limit(&emfile), Some(WatchLimit::Instances));
         let missing = DirWatcher::watch(
             Path::new("/nonexistent-duet-watch-test"),
             RecursiveMode::NonRecursive,
@@ -387,6 +482,39 @@ mod tests {
         .err()
         .expect("watching a missing directory fails");
         assert!(!is_watch_limit_error(&missing));
+    }
+
+    /// One watcher re-pointed from one directory to the next reports the
+    /// new one's changes to its sink, and no longer the old one's.
+    #[test]
+    fn a_sink_watcher_follows_set_path() {
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = DirWatcher::with_sink(move |update| tx.send(update).is_ok()).unwrap();
+        assert_eq!(watcher.path(), None);
+        watcher
+            .set_path(Some(one.path()), RecursiveMode::NonRecursive)
+            .unwrap();
+        fs::write(one.path().join("a"), b"x").unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok());
+
+        watcher
+            .set_path(Some(two.path()), RecursiveMode::NonRecursive)
+            .unwrap();
+        assert_eq!(watcher.path(), Some(two.path()));
+        // Anything still coalescing for `one` has been delivered by now.
+        while rx
+            .recv_timeout(MAX_BATCH_HOLD + Duration::from_millis(250))
+            .is_ok()
+        {}
+        fs::write(one.path().join("b"), b"x").unwrap();
+        fs::write(two.path().join("c"), b"x").unwrap();
+        let Ok(WatchUpdate::Changed(paths)) = rx.recv_timeout(Duration::from_secs(60)) else {
+            panic!("the change in the new directory was not reported");
+        };
+        assert!(paths.iter().all(|p| p.starts_with(two.path())), "{paths:?}");
+        assert!(watcher.recv().is_none(), "a sink watcher has no channel");
     }
 
     #[test]
