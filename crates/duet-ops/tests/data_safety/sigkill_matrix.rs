@@ -1063,6 +1063,13 @@ fn skip_sigkill_after_completion_record_resume_reports_the_entry_again() {
             // report naming the fifo was in the process that died.
             assert!(c.report().was_interrupted());
             assert!(c.report().needs_attention());
+            // ...and the fifo is part of what is owed in its own right,
+            // not only because the symlink after it is.
+            assert_eq!(c.report().unsuccessful_steps, vec![0]);
+            assert!(
+                c.report().remaining_steps().contains(&0),
+                "the Skip itself must be run again"
+            );
         },
         reported_again,
     );
@@ -1371,7 +1378,11 @@ fn verify_sigkill_after_completion_record_step_is_stable_and_failed_verify_block
     // crash *and* the resume, and the resume must report the mismatch
     // rather than quietly finish the move.
     for failpoint in [
-        // the failed completion is durable, the Remove not yet journaled
+        // the failed completion is durable, the Remove not yet journaled.
+        // (A `Verify`'s `Completion` is not awaited; this point is still
+        // deterministic because the `Remove` after it has an awaited
+        // `Intent`, so `JobFinished` cannot share the batch. Do not
+        // reduce the fixture to the `Verify` alone.)
         "journal.completion.after_fsync@0",
         // the Remove's intent is durable too (it would be skipped next)
         "journal.intent.after_fsync@1",

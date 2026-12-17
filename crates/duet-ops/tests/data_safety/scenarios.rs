@@ -607,8 +607,8 @@ pub fn skip_special(world: &World) -> Scenario {
 /// `Completion` is durable" then lands sometimes on an interrupted job and
 /// sometimes on a finished one. A step after the `Skip` whose `Intent` *is*
 /// awaited removes the race: `JobFinished` cannot be queued until that
-/// intent's batch is acknowledged, and the crash point fires before any
-/// acknowledgement.
+/// intent's batch is acknowledged, and the crash point fires before that
+/// batch or any later one is acknowledged.
 pub fn skip_special_then_symlink(world: &World) -> Scenario {
     let mut scenario = skip_special(world);
     let target = world.root.join("src/a.bin");
