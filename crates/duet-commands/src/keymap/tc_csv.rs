@@ -261,7 +261,7 @@ mod tests {
     /// `docs/keymap-tc.csv` has 153 data rows (T-1.5.1's 151 plus the
     /// owner-supplied TC 11 `Alt+Num +`/`Alt+Num -` same-extension rows,
     /// G3 audit item 4a): 6 that can't become a literal key (5 `"(none)"`
-    /// + 1 `"[a-z0-9]"` wildcard) plus 145 that can
+    /// and 1 `"[a-z0-9]"` wildcard) plus 145 that can
     /// directly, plus 2 range rows that expand into 9 + 6 = 15 bindings each
     /// keyed individually -- 145 + 15 = 160 real `Binding`s total.
     #[test]
