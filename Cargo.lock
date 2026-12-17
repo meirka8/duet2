@@ -1614,6 +1614,7 @@ version = "0.1.0"
 dependencies = [
  "duet-types",
  "duet-ui",
+ "duet-vfs",
  "tracing",
  "tracing-subscriber",
 ]

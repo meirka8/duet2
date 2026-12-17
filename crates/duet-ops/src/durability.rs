@@ -187,6 +187,9 @@ enum Message {
         target: SyncTarget,
         bytes: u64,
         handle: Option<Box<dyn SyncHandle>>,
+        /// A staged file that wanted a handle and got none (the backend's
+        /// cap on open handles is reached).
+        starved: bool,
         reply: oneshot::Sender<Result<()>>,
     },
     /// Participant `id` is finished and will not park again.
@@ -237,6 +240,7 @@ impl SyncWindow {
             states: HashMap::new(),
             flushes: 0,
             flush_soon: false,
+            starved: false,
             devices: HashMap::new(),
         };
         // Detached: it ends once every sender is gone.
@@ -297,6 +301,24 @@ impl Participant {
         bytes: u64,
         handle: Option<Box<dyn SyncHandle>>,
     ) -> Durable {
+        self.send_park(target, bytes, handle, false)
+    }
+
+    /// [`Self::park`] for a staged file whose backend hands out handles
+    /// but could not spare one: the window is flushed now, before more
+    /// files have to be checked by path (see [`FileSystem::sync_handle`]),
+    /// and its handles come free again.
+    pub(crate) fn park_without_handle(&self, target: SyncTarget, bytes: u64) -> Durable {
+        self.send_park(target, bytes, None, true)
+    }
+
+    fn send_park(
+        &self,
+        target: SyncTarget,
+        bytes: u64,
+        handle: Option<Box<dyn SyncHandle>>,
+        starved: bool,
+    ) -> Durable {
         let (reply, rx) = oneshot::channel();
         // A dead coordinator drops the message, and with it the reply
         // channel: the copy is then answered "not made durable".
@@ -305,6 +327,7 @@ impl Participant {
             target,
             bytes,
             handle,
+            starved,
             reply,
         });
         Durable(rx)
@@ -394,8 +417,11 @@ struct Coordinator {
     states: HashMap<Group, FlushState>,
     /// Windows flushed so far.
     flushes: u64,
-    /// Flush the window as soon as it has anything (the job paused).
+    /// Flush the window now (the job paused).
     flush_soon: bool,
+    /// The window holds a staged file that got no handle: flush now, so
+    /// the handles held by the rest come free.
+    starved: bool,
     /// `st_dev` of each directory seen, for grouping.
     devices: HashMap<VPath, Option<u64>>,
 }
@@ -452,8 +478,10 @@ impl Coordinator {
                 target,
                 bytes,
                 handle,
+                starved,
                 reply,
             } => {
+                self.starved |= starved;
                 if let Some(parked) = self.members.get_mut(&id)
                     && !*parked
                 {
@@ -482,12 +510,14 @@ impl Coordinator {
                     self.unparked -= 1;
                 }
             }
-            Message::FlushSoon => self.flush_soon = true,
+            // Only something already waiting is flushed early; a request
+            // that arrives later starts an ordinary window.
+            Message::FlushSoon => self.flush_soon = !self.window.is_empty(),
         }
     }
 
     fn full(&self) -> bool {
-        self.files >= self.limits.max_files || self.bytes >= self.limits.max_bytes
+        self.files >= self.limits.max_files || self.bytes >= self.limits.max_bytes || self.starved
     }
 
     fn overdue(&self) -> bool {
@@ -501,11 +531,12 @@ impl Coordinator {
     }
 
     fn flush(&mut self) {
+        self.flush_soon = false;
+        self.starved = false;
         if self.window.is_empty() {
             return;
         }
         let waiters = std::mem::take(&mut self.window);
-        self.flush_soon = false;
         self.bytes = 0;
         self.files = 0;
         self.opened = None;
@@ -575,6 +606,11 @@ impl Coordinator {
             }
             state.overrun = None;
         }
+        if let Group::Device(dev) = group
+            && overrun_elsewhere(self.fs.scheme(), *dev)
+        {
+            return WholeFlush::Skipped;
+        }
         if let Some(pending) = self.fs.pending_writeback_bytes()
             && pending > bytes.saturating_mul(8).max(self.limits.busy_floor)
         {
@@ -623,6 +659,13 @@ impl Coordinator {
             }
             Ok(Err(e)) => WholeFlush::Failed(e),
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                if let Group::Device(dev) = group {
+                    OVERRUN_SYNCFS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(HashMap::new)
+                        .insert((self.fs.scheme(), *dev), Arc::clone(&running));
+                }
                 self.states.entry(group.clone()).or_default().overrun = Some(running);
                 WholeFlush::Skipped
             }
@@ -749,6 +792,34 @@ impl Coordinator {
                 SyncTarget::Entry(_) => Ok(()),
             })
             .collect()
+    }
+}
+
+/// `syncfs` calls that overran their budget and are still running, by
+/// backend scheme and device, process-wide: a second job copying to the
+/// same filesystem (the queue runs several) must not start another one
+/// behind it. Such a call also holds up the process's exit until it
+/// returns -- a thread inside `syncfs` cannot be interrupted, and the
+/// kernel tears a process down only once every thread has left the
+/// kernel -- which on a disk busy with other programs' writes can take
+/// as long as writing all of that data back.
+static OVERRUN_SYNCFS: Mutex<Option<OverrunMap>> = Mutex::new(None);
+
+/// `(backend scheme, st_dev)` -> "still running".
+type OverrunMap = HashMap<(&'static str, u64), Arc<AtomicBool>>;
+
+/// Whether an overrunning `syncfs` on `(scheme, dev)` is still running,
+/// forgetting it once it has returned.
+fn overrun_elsewhere(scheme: &'static str, dev: u64) -> bool {
+    let mut map = OVERRUN_SYNCFS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    match map.get(&(scheme, dev)) {
+        Some(running) if running.load(Ordering::Acquire) => true,
+        Some(_) => {
+            map.remove(&(scheme, dev));
+            false
+        }
+        None => false,
     }
 }
 
@@ -1346,5 +1417,34 @@ mod tests {
             .await
             .expect("flushed although member 1 is still running and the deadline is far")
             .unwrap();
+    }
+
+    /// A staged file that could not get a handle (the backend's cap is
+    /// reached) cuts the window at once, so the handles come free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_without_a_handle_cuts_the_window() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            handles: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let members = window.join(5);
+        let waits: Vec<_> = (0..2)
+            .map(|i| {
+                let (target, handle) = staged(&fs, i);
+                members[i].park(target, 1, handle)
+            })
+            .collect();
+        let cut = members[2].park_without_handle(data(2), 1);
+        for wait in waits.into_iter().chain([cut]) {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .expect("cut although two members still run and the deadline is far")
+                .unwrap();
+        }
+        // The two with handles checked through them, the third by path.
+        assert_eq!(fs.handle_syncs.load(Ordering::SeqCst), 2);
+        assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 1);
     }
 }

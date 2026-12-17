@@ -249,6 +249,10 @@ impl FileSystem for LocalFs {
         }
     }
 
+    fn sync_handles_supported(&self) -> bool {
+        true
+    }
+
     fn pending_writeback_bytes(&self) -> Option<u64> {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
         let kib = |key: &str| {
@@ -265,6 +269,33 @@ impl FileSystem for LocalFs {
         };
         Some((kib("Dirty:")? + kib("Writeback:")?) * 1024)
     }
+}
+
+/// Raises this process's soft `RLIMIT_NOFILE` to its hard limit, as long
+/// as the hard limit is finite. Returns the soft limit before and after.
+/// Meant for the application's start, before anything opens files: the
+/// sync window keeps one descriptor per staged file it vouches for (up to
+/// 4096), and the common default soft limit of 1024 would allow only 256.
+pub fn raise_open_file_limit() -> std::io::Result<(u64, u64)> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let (Some(soft), Some(hard)) = (limit.current, limit.maximum) else {
+        // An infinite soft or hard limit: nothing to raise to safely.
+        let soft = limit.current.unwrap_or(u64::MAX);
+        return Ok((soft, soft));
+    };
+    if soft >= hard {
+        return Ok((soft, soft));
+    }
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(hard),
+            maximum: Some(hard),
+        },
+    )
+    .map_err(std::io::Error::from)?;
+    Ok((soft, hard))
 }
 
 /// [`SyncHandle`] for `LocalFs`: the file's own descriptor, opened right
@@ -293,6 +324,9 @@ impl SyncHandle for LocalSyncHandle {
 /// One of the descriptors [`LocalFs::sync_handle`] may keep open at once,
 /// process-wide: a quarter of the soft `RLIMIT_NOFILE`, at most 4096, so a
 /// large sync window never starves the rest of the program of descriptors.
+/// The cap is read once, at the first handle; the application raises the
+/// soft limit before that ([`raise_open_file_limit`]), since the usual
+/// default of 1024 would cap it at 256.
 struct HandleSlot;
 
 static OPEN_SYNC_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -702,6 +736,16 @@ mod tests {
         ));
         assert!(fs.sync(&vp(&dir, "to-file")).await.is_err());
         assert!(fs.sync_fs(&vp(&dir, "to-file")).await.is_err());
+    }
+
+    #[test]
+    fn the_open_file_limit_is_raised_to_the_hard_limit() {
+        let (before, after) = raise_open_file_limit().unwrap();
+        assert!(after >= before);
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        if let (Some(soft), Some(hard)) = (limit.current, limit.maximum) {
+            assert_eq!(soft, hard);
+        }
     }
 
     #[test]

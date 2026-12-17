@@ -428,6 +428,15 @@ pub trait FileSystem: Send + Sync {
         Ok(None)
     }
 
+    /// Whether [`Self::sync_handle`] hands out handles at all. When it
+    /// does, an `Ok(None)` from it means "not now" (the backend's cap on
+    /// open handles is reached), which a caller batching files uses to
+    /// cut its batch rather than check many files by path. The provided
+    /// implementation: `false`.
+    fn sync_handles_supported(&self) -> bool {
+        false
+    }
+
     /// How much written data the backend still holds unflushed, all
     /// filesystems together, if it can tell (`LocalFs`: the kernel's
     /// `Dirty` + `Writeback`). A whole-filesystem flush has to write all of

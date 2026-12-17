@@ -2801,8 +2801,16 @@ async fn copy_file_step(
                     return Err(e);
                 }
             };
-            let durable =
-                participant.park(SyncTarget::Data(partial.clone()), expected_size, handle);
+            let target = SyncTarget::Data(partial.clone());
+            let durable = match handle {
+                // The backend has handles but none to spare: its cap is
+                // reached, so the window is cut here rather than checking
+                // ever more files by path.
+                None if ctx.fs.sync_handles_supported() => {
+                    participant.park_without_handle(target, expected_size)
+                }
+                handle => participant.park(target, expected_size, handle),
+            };
             // T-10.2.1 crash point: staged, waiting in the window, not
             // yet known durable.
             duet_vfs::failpoint::hit("copy.awaiting_data_sync", u64::from(step_index));
@@ -7111,6 +7119,33 @@ mod tests {
         hold_from: usize,
         flushes: Arc<Mutex<Vec<std::collections::BTreeSet<String>>>>,
         per_path_syncs: Arc<std::sync::atomic::AtomicUsize>,
+        /// Hand out at most this many handles at once (like `LocalFs`'s
+        /// descriptor cap), counting the most ever open and the refusals.
+        handle_cap: usize,
+        live_handles: Arc<std::sync::atomic::AtomicUsize>,
+        most_handles: Arc<std::sync::atomic::AtomicUsize>,
+        refused_handles: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// A `LocalFs` handle that counts itself out of [`FlushFs`]'s cap.
+    struct CappedHandle {
+        inner: Box<dyn duet_vfs::SyncHandle>,
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl duet_vfs::SyncHandle for CappedHandle {
+        fn start_writeback(&self) {
+            self.inner.start_writeback()
+        }
+        fn sync_data(&self) -> Result<()> {
+            self.inner.sync_data()
+        }
+    }
+
+    impl Drop for CappedHandle {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl FlushFs {
@@ -7121,6 +7156,10 @@ mod tests {
                 hold_from: 0,
                 flushes: Arc::new(Mutex::new(Vec::new())),
                 per_path_syncs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                handle_cap: usize::MAX,
+                live_handles: Arc::default(),
+                most_handles: Arc::default(),
+                refused_handles: Arc::default(),
             }
         }
     }
@@ -7193,7 +7232,29 @@ mod tests {
             LocalFs.sync(p).await
         }
         async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn duet_vfs::SyncHandle>>> {
-            LocalFs.sync_handle(p).await
+            let taken = self
+                .live_handles
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    (n < self.handle_cap).then_some(n + 1)
+                });
+            let Ok(before) = taken else {
+                self.refused_handles.fetch_add(1, Ordering::SeqCst);
+                return Ok(None);
+            };
+            self.most_handles.fetch_max(before + 1, Ordering::SeqCst);
+            match LocalFs.sync_handle(p).await {
+                Ok(Some(inner)) => Ok(Some(Box::new(CappedHandle {
+                    inner,
+                    live: Arc::clone(&self.live_handles),
+                }))),
+                other => {
+                    self.live_handles.fetch_sub(1, Ordering::SeqCst);
+                    other
+                }
+            }
+        }
+        fn sync_handles_supported(&self) -> bool {
+            true
         }
         async fn sync_fs(&self, p: &VPath) -> Result<duet_vfs::SyncFsOutcome> {
             let present = std::fs::read_dir(&self.watch)
@@ -7628,6 +7689,46 @@ mod tests {
             redone, unpublished,
             "a resume must redo exactly the copies that were not published"
         );
+    }
+
+    /// The backend's cap on open handles is reached part-way through a
+    /// batch: the job still copies everything, correctly, and never holds
+    /// more handles than the cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn running_out_of_handles_cuts_the_window() {
+        const FILES: usize = 40;
+        const CAP: usize = 3;
+        let src = TempDir::new().unwrap();
+        let sources = small_files(src.path(), FILES);
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let copied_into = dst.path().join(src.path().file_name().unwrap());
+        let mut fs = FlushFs::new(&copied_into);
+        fs.handle_cap = CAP;
+        let (flushes, most, refused) = (
+            Arc::clone(&fs.flushes),
+            Arc::clone(&fs.most_handles),
+            Arc::clone(&fs.refused_handles),
+        );
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
+        let (report, _) = run(fs, plan, state.path(), 4).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.files_completed, FILES as u64);
+        for source in &sources {
+            assert_eq!(
+                std::fs::read(copied_into.join(source.file_name().unwrap())).unwrap(),
+                std::fs::read(source).unwrap()
+            );
+        }
+        assert!(most.load(Ordering::SeqCst) <= CAP);
+        assert!(
+            refused.load(Ordering::SeqCst) > 0,
+            "the cap was never reached"
+        );
+        // (That a refusal cuts the window is pinned deterministically by
+        // `durability::tests::a_file_without_a_handle_cuts_the_window`.)
+        assert!(!flushes.lock().unwrap().is_empty());
     }
 
     /// `PerFile` and `None` keep the window out of it entirely, and a plan

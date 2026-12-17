@@ -251,7 +251,7 @@ fn tree_bytes(path: &Path) -> u64 {
 
 /// `LocalFs` without a whole-filesystem flush: a batched window then
 /// makes each file and each directory entry durable with its own `fsync`,
-/// up to 16 at a time -- the alternative to `syncfs` being measured.
+/// up to 64 at a time -- the alternative to `syncfs` being measured.
 struct NoSyncFs;
 
 #[async_trait]
