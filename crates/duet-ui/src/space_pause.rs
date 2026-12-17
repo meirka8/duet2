@@ -19,15 +19,23 @@
 //!   manager, or the palette), which calls `resume_queue` and takes both
 //!   down.
 //!
-//! The filesystem's name is its mount point, found by walking up from the
-//! path the failing step writes to and comparing `st_dev`. That is
-//! filesystem I/O, so [`filesystem_label`] runs on the core Tokio runtime
+//! The toast appears at once with generic wording ("the destination
+//! disk"), so a slow lookup never hides it, and is replaced in place when
+//! the filesystem's name comes back. The name is the mount point of the
+//! path the failing operation reported (`QueuePausedForSpace::path`),
+//! found by walking up from it and comparing `st_dev`. That is filesystem
+//! I/O, so [`filesystem_label`] runs on the core Tokio runtime
 //! (`Workspace::on_queue_paused_for_space`) and the label comes back
-//! through a channel; the UI thread does no I/O.
+//! through a channel; the UI thread does no I/O. A lookup carries the
+//! pause's generation, so one that lands after the queue was resumed (or
+//! in a later pause) is dropped.
+//!
+//! Limitation: `st_dev` changes at every btrfs subvolume (and is shared by
+//! a bind mount and its source), so on btrfs the name is the subvolume's
+//! root, which may sit below the mount point.
 
 use std::path::{Path, PathBuf};
 
-use duet_ops::{Job, JobState, Step};
 use duet_types::{MountId, VPath};
 use duet_widgets::layout::WindowExt as _;
 use duet_widgets::toast::Notification;
@@ -57,6 +65,9 @@ pub(crate) struct SpacePause {
     /// resolved, without duplicates.
     filesystems: Vec<String>,
     pending: Option<NoticeChange>,
+    /// Bumped by every [`Self::clear`]; a lookup started in an earlier
+    /// pause carries an older value and is ignored.
+    generation: u64,
 }
 
 impl SpacePause {
@@ -65,33 +76,38 @@ impl SpacePause {
         self.paused
     }
 
-    /// A job reported `QueuePausedForSpace`. The toast is shown once the
-    /// filesystem's name is resolved ([`Self::resolved`]); until then only
-    /// the manager's banner (generic wording) reflects the pause.
-    pub(crate) fn begin(&mut self) {
-        self.paused = true;
+    /// A job reported `QueuePausedForSpace`. The first report of a pause
+    /// shows the toast at once, with generic wording; [`Self::resolved`]
+    /// replaces it when the filesystem's name is known. Returns the
+    /// generation to hand back to [`Self::resolved`].
+    pub(crate) fn begin(&mut self) -> u64 {
+        if !self.paused {
+            self.paused = true;
+            self.pending = Some(NoticeChange::Show);
+        }
+        self.generation
     }
 
-    /// The off-thread lookup for one `QueuePausedForSpace` came back.
-    /// Ignored if the queue was resumed in the meantime. `None` (the job
-    /// or its destination could not be found) still shows the toast,
-    /// with generic wording.
-    pub(crate) fn resolved(&mut self, filesystem: Option<String>) {
-        if !self.paused {
+    /// The off-thread lookup started by [`Self::begin`] came back. Ignored
+    /// if the queue was resumed since (`generation` is stale). `None` (no
+    /// path was reported) keeps the generic wording.
+    pub(crate) fn resolved(&mut self, generation: u64, filesystem: Option<String>) {
+        if !self.paused || generation != self.generation {
             return;
         }
         if let Some(name) = filesystem
             && !self.filesystems.contains(&name)
         {
             self.filesystems.push(name);
+            self.pending = Some(NoticeChange::Show);
         }
-        self.pending = Some(NoticeChange::Show);
     }
 
     /// The queue was resumed: forget the pause and take the toast down.
     pub(crate) fn clear(&mut self) {
         let was_paused = std::mem::take(&mut self.paused);
         self.filesystems.clear();
+        self.generation = self.generation.wrapping_add(1);
         if was_paused {
             self.pending = Some(NoticeChange::Hide);
         }
@@ -152,39 +168,6 @@ impl SpacePause {
     }
 }
 
-/// The path the job writes at the step it is on (or, failing that, at the
-/// first step that writes anything) -- the place that ran out of space.
-pub(crate) fn probe_path(job: &Job) -> Option<VPath> {
-    let current = match job.state {
-        JobState::Running { current_step } | JobState::Paused { current_step } => {
-            Some(current_step as usize)
-        }
-        _ => None,
-    };
-    current
-        .and_then(|ix| job.plan.steps.get(ix))
-        .and_then(written_path)
-        .or_else(|| job.plan.steps.iter().find_map(written_path))
-        .cloned()
-}
-
-/// The path a step creates or changes. Every variant is matched, so a new
-/// `Step` fails to compile here instead of being silently ignored.
-fn written_path(step: &Step) -> Option<&VPath> {
-    match step {
-        Step::CreateDir { dest, .. }
-        | Step::CopyFile { dest, .. }
-        | Step::Reflink { dest, .. }
-        | Step::Rename { dest, .. }
-        | Step::Link { dest, .. }
-        | Step::Verify { dest, .. } => Some(dest),
-        Step::Symlink { link_path, .. } => Some(link_path),
-        Step::SetMeta { target, .. } | Step::Remove { target, .. } => Some(target),
-        Step::WriteTrashInfo { info_path, .. } => Some(info_path),
-        Step::Skip { .. } => None,
-    }
-}
-
 /// How the notice names the filesystem holding `path`: its mount point
 /// for a local path, the address itself otherwise. Does blocking I/O
 /// (`stat` up the ancestor chain): call it off the UI thread.
@@ -223,57 +206,20 @@ fn mount_point_of(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use duet_ops::{JobId, JobKind, Plan, PlanOptions};
     use duet_types::UnixPathBuf;
 
     use super::*;
 
-    fn local(path: &str) -> VPath {
-        VPath::local(UnixPathBuf::new(path).unwrap())
-    }
-
-    fn job_with(steps: Vec<Step>, state: JobState) -> Job {
-        Job {
-            id: JobId(1),
-            kind: JobKind::Copy,
-            plan: Plan::new(steps, PlanOptions::default()),
-            state,
-            priority: 0,
-        }
-    }
-
     #[test]
-    fn probe_path_prefers_the_step_the_job_is_on() {
-        let steps = vec![
-            Step::CreateDir {
-                dest: local("/a"),
-                mode: None,
+    fn a_non_local_path_is_named_by_its_address() {
+        let path = VPath::new(
+            duet_types::MountId::Root {
+                scheme: duet_types::Scheme::new("sftp").unwrap(),
+                authority: Some(duet_types::Authority::host_only("host")),
             },
-            Step::CopyFile {
-                source: local("/src/f"),
-                dest: local("/b/f"),
-                size: 1,
-                conflict: None,
-            },
-        ];
-        let job = job_with(steps, JobState::Paused { current_step: 1 });
-        assert_eq!(probe_path(&job), Some(local("/b/f")));
-    }
-
-    #[test]
-    fn probe_path_falls_back_to_the_first_written_path() {
-        let steps = vec![
-            Step::Skip {
-                path: local("/skipped"),
-                reason: "exists".to_string(),
-            },
-            Step::CreateDir {
-                dest: local("/a"),
-                mode: None,
-            },
-        ];
-        let job = job_with(steps, JobState::Queued);
-        assert_eq!(probe_path(&job), Some(local("/a")));
+            UnixPathBuf::new("/srv/f").unwrap(),
+        );
+        assert_eq!(filesystem_label(&path), path.to_string());
     }
 
     #[test]
@@ -298,11 +244,19 @@ mod tests {
     fn the_notice_names_each_full_filesystem_once_and_resume_takes_it_down() {
         let mut pause = SpacePause::default();
         assert_eq!(pause.banner_text(), None);
-        pause.begin();
+        let generation = pause.begin();
         assert!(pause.banner_text().unwrap().contains("destination disk"));
-        pause.resolved(Some("/mnt/a".to_string()));
-        pause.resolved(Some("/mnt/a".to_string()));
-        pause.resolved(Some("/mnt/b".to_string()));
+        assert_eq!(
+            pause.pending,
+            Some(NoticeChange::Show),
+            "the generic toast shows before any lookup returns"
+        );
+        pause.pending = None;
+        assert_eq!(pause.begin(), generation);
+        assert_eq!(pause.pending, None, "a second report does not re-show it");
+        pause.resolved(generation, Some("/mnt/a".to_string()));
+        pause.resolved(generation, Some("/mnt/a".to_string()));
+        pause.resolved(generation, Some("/mnt/b".to_string()));
         assert!(
             pause
                 .notice_text()
@@ -318,11 +272,18 @@ mod tests {
     #[test]
     fn a_lookup_that_lands_after_resume_shows_nothing() {
         let mut pause = SpacePause::default();
-        pause.begin();
+        let stale = pause.begin();
         pause.clear();
         pause.pending = None;
-        pause.resolved(Some("/mnt/a".to_string()));
+        pause.resolved(stale, Some("/mnt/a".to_string()));
         assert_eq!(pause.pending, None);
         assert!(pause.filesystems.is_empty());
+        // Nor in a later pause.
+        let current = pause.begin();
+        assert_ne!(current, stale);
+        pause.resolved(stale, Some("/mnt/a".to_string()));
+        assert!(pause.filesystems.is_empty());
+        pause.resolved(current, Some("/mnt/b".to_string()));
+        assert_eq!(pause.filesystems, vec!["/mnt/b".to_string()]);
     }
 }

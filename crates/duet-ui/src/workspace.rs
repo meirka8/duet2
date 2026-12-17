@@ -1343,9 +1343,10 @@ impl Workspace {
         // field's own doc comment for what happens when it's `None`.
         let (queue_events_tx, mut queue_events_rx) =
             tokio::sync::mpsc::unbounded_channel::<JobEvent>();
-        let queue = Arc::new(QueueManager::new(
+        let queue = Arc::new(QueueManager::with_runtime(
             COPY_MOVE_QUEUE_MAX_CONCURRENT,
             queue_events_tx,
+            tokio_handle.clone(),
         ));
         let state_dir = duet_config::paths::duet_state_dir().ok();
 
@@ -1485,8 +1486,8 @@ impl Workspace {
                             // unboundedly growing map otherwise).
                             this.job_progress.remove(&job_id);
                         }
-                        JobEvent::QueuePausedForSpace { job_id } => {
-                            this.on_queue_paused_for_space(job_id, cx);
+                        JobEvent::QueuePausedForSpace { path, .. } => {
+                            this.on_queue_paused_for_space(path, cx);
                         }
                         JobEvent::ConflictDetected { job_id, prompt } => {
                             // A real interactive answer is T-5.2.3's own
@@ -1899,6 +1900,27 @@ impl Workspace {
             }
             "ops.queue.resume_all" => {
                 self.resume_queue_after_space(cx);
+                true
+            }
+            "ops.queue.reorder_up" | "ops.queue.reorder_down" => {
+                // Acts on the operation manager's cursor row, so it needs
+                // the manager open (the palette can be opened over it).
+                let direction = if id.as_str() == "ops.queue.reorder_up" {
+                    duet_ops::QueueMove::Earlier
+                } else {
+                    duet_ops::QueueMove::Later
+                };
+                match self.operation_manager.clone() {
+                    Some(manager) => {
+                        manager.update(cx, |manager, cx| manager.move_selected(direction, cx));
+                    }
+                    None => self.push_pending_notice(
+                        NoticeLevel::Warning,
+                        "Open the operation manager (Ctrl+O) and put the cursor on a waiting \
+                         job to move it.",
+                        cx,
+                    ),
+                }
                 true
             }
             "tab.close" => {
@@ -4150,25 +4172,22 @@ impl Workspace {
     }
 
     /// `JobEvent::QueuePausedForSpace` (FR-OPS-02, T-5.1.10): records the
-    /// pause at once (the manager's banner), then names the full
-    /// filesystem off the UI thread and shows the persistent toast when
-    /// the name comes back. See `crate::space_pause`.
-    fn on_queue_paused_for_space(&mut self, job_id: JobId, cx: &mut Context<Self>) {
-        self.space_pause.begin();
-        // `QueueManager::job` clones the job's whole plan: done on the
-        // runtime too, with the lookup it feeds.
-        let queue = self.queue.clone();
-        let lookup = self.tokio_handle.spawn_blocking(move || {
-            queue
-                .job(job_id)
-                .as_ref()
-                .and_then(crate::space_pause::probe_path)
-                .map(|path| crate::space_pause::filesystem_label(&path))
-        });
+    /// pause and shows the generic toast at once, then names the full
+    /// filesystem off the UI thread and replaces the toast when the name
+    /// comes back. See `crate::space_pause`.
+    fn on_queue_paused_for_space(&mut self, path: Option<VPath>, cx: &mut Context<Self>) {
+        let generation = self.space_pause.begin();
+        cx.notify();
+        let Some(path) = path else {
+            return;
+        };
+        let lookup = self
+            .tokio_handle
+            .spawn_blocking(move || crate::space_pause::filesystem_label(&path));
         cx.spawn(async move |this, cx| {
-            let label = lookup.await.ok().flatten();
+            let label = lookup.await.ok();
             let _ = this.update(cx, |this, cx| {
-                this.space_pause.resolved(label);
+                this.space_pause.resolved(generation, label);
                 cx.notify();
             });
         })
@@ -4181,11 +4200,8 @@ impl Workspace {
     /// and takes the toast and banner down. A job the user paused
     /// themselves stays paused (`QueueManager::resume_queue`).
     pub(crate) fn resume_queue_after_space(&mut self, cx: &mut Context<Self>) {
-        // `resume_queue` starts held-back jobs, and starting one spawns
-        // its task with `tokio::spawn`, which needs the core runtime's
-        // context: this thread is GPUI's, not a Tokio worker. No I/O
-        // happens here; the job runs on the runtime.
-        let _runtime = self.tokio_handle.enter();
+        // No I/O here: a job `resume_queue` starts is spawned onto the
+        // queue's own runtime, which opens its journal there.
         self.queue.resume_queue();
         self.space_pause.clear();
         cx.notify();
@@ -6205,9 +6221,9 @@ mod tests {
     // `OpenOperationManager`, defined right in this file and already
     // reachable via `use super::*;` below) they need naming explicitly.
     use crate::operation_manager::{
-        OperationManagerCursorDown, OperationManagerCursorUp, OperationManagerMoveEarlier,
-        OperationManagerMoveLater, OperationManagerOpenReport, OperationManagerPauseSelected,
-        OperationManagerResumeQueue, OperationManagerResumeSelected,
+        OperationManagerCancelSelected, OperationManagerCursorDown, OperationManagerCursorUp,
+        OperationManagerMoveEarlier, OperationManagerMoveLater, OperationManagerOpenReport,
+        OperationManagerPauseSelected, OperationManagerResumeQueue, OperationManagerResumeSelected,
     };
     // T-5.2.4's own overlay-internal actions -- same reasoning as the
     // `operation_manager` import right above: declared in
@@ -9109,6 +9125,21 @@ mod tests {
             );
             workspace.read_with(vcx, |ws, _| assert!(!ws.space_pause.is_paused()));
             assert_eq!(state.read_with(vcx, |s, cx| s.banner_for_test(cx)), None);
+
+            // The out-of-space toast is gone; what is left is the two
+            // jobs' own "Finished" toasts. Both `Finished` events are
+            // already queued, so running until parked delivers them; the
+            // clock advance lets the dismissed toast's 150 ms close
+            // animation end (the finished toasts' 5 s autohide does not).
+            vcx.run_until_parked();
+            vcx.executor().advance_clock(Duration::from_millis(200));
+            vcx.run_until_parked();
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(
+                vcx.update(|window, cx| window.notifications(cx).len()),
+                2,
+                "only the two jobs' Finished toasts may remain"
+            );
         });
     }
 
@@ -9120,7 +9151,7 @@ mod tests {
     #[gpui::test]
     fn operation_manager_reorders_waiting_jobs_and_refuses_a_started_one(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
-            let dirs: Vec<_> = (0..3)
+            let dirs: Vec<_> = (0..4)
                 .map(|i| {
                     let source = tempfile::tempdir().unwrap();
                     std::fs::write(source.path().join(format!("f{i}.bin")), vec![0u8; 64]).unwrap();
@@ -9158,6 +9189,7 @@ mod tests {
             });
             let first = enqueue(1);
             let second = enqueue(2);
+            let extra = enqueue(3);
 
             focus_left_panel(&workspace, vcx);
             vcx.dispatch_action(OpenOperationManager);
@@ -9170,24 +9202,41 @@ mod tests {
                     s.jobs_for_test().iter().map(|j| j.id).collect::<Vec<_>>()
                 })
             };
-            assert_eq!(order(vcx), vec![started, first, second]);
+            assert_eq!(order(vcx), vec![started, first, second, extra]);
+
+            // `C` on a waiting job cancels it without it ever starting
+            // (and, with the scheduler on its own runtime, without the UI
+            // thread needing one).
+            for _ in 0..3 {
+                vcx.dispatch_action(OperationManagerCursorDown);
+            }
+            vcx.dispatch_action(OperationManagerCancelSelected);
+            assert!(matches!(
+                queue.job(extra).unwrap().state,
+                JobState::Terminal {
+                    outcome: JobOutcome::Cancelled,
+                    ..
+                }
+            ));
+            assert_eq!(order(vcx), vec![started, first, second, extra]);
 
             // Cursor to the last waiting job, then move it earlier.
-            vcx.dispatch_action(OperationManagerCursorDown);
-            vcx.dispatch_action(OperationManagerCursorDown);
+            vcx.dispatch_action(OperationManagerCursorUp);
             vcx.dispatch_action(OperationManagerMoveEarlier);
-            assert_eq!(order(vcx), vec![started, second, first]);
+            assert_eq!(order(vcx), vec![started, second, first, extra]);
             assert_eq!(state.read_with(vcx, |s, _| s.cursor_for_test()), 1);
-            assert!(queue.job(second).unwrap().priority < queue.job(first).unwrap().priority);
             assert_eq!(state.read_with(vcx, |s, _| s.hint_for_test()), None);
 
             // The started job is refused, with a hint, and nothing moves.
             vcx.dispatch_action(OperationManagerCursorUp);
             vcx.dispatch_action(OperationManagerMoveLater);
-            assert_eq!(order(vcx), vec![started, second, first]);
+            assert_eq!(order(vcx), vec![started, second, first, extra]);
             assert!(state.read_with(vcx, |s, _| s.hint_for_test()).is_some());
 
-            // Release the queue so every job finishes.
+            // Release the queue. Two slots: the resumed job holds one, so
+            // the job moved to the front takes the other and the one moved
+            // back starts only after a slot frees -- the order shown is
+            // the order they start.
             full.store(false, std::sync::atomic::Ordering::SeqCst);
             vcx.dispatch_action(OperationManagerResumeQueue);
             for id in [started, first, second] {
@@ -9198,6 +9247,14 @@ mod tests {
                     )
                 });
             }
+            let started_at = |id| match queue.job(id).unwrap().state {
+                JobState::Terminal { report, .. } => report.started_at.unwrap(),
+                other => panic!("job {id:?} not finished: {other:?}"),
+            };
+            assert!(
+                started_at(second) < started_at(first),
+                "the job moved earlier must start first"
+            );
         });
     }
 
