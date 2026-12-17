@@ -405,12 +405,55 @@ What remains:
   on it; Ctrl+0..3 switch to Ask, Skip, Overwrite or Auto-rename, and
   going back means reopening the dialog.
 
+- **The setting is read once at startup.** Unlike most of
+  `settings.toml`, a change to `operations.default_conflict_policy` is
+  not hot-reloaded; it takes effect on the next start (the same holds for
+  `operations.confirm_delete` and `delete_default`).
+- **A configured `overwrite` makes a plain Enter in F5/F6 overwrite.**
+  That is what the setting asks for; the dialog shows the choice in the
+  warning text colour, and Ctrl+0 switches that job back to Ask.
+
 **Why deferred:** each errs on the side of asking, which never changes
-a file unasked; the dialog keeps one key per common choice.
+a file unasked; the dialog keeps one key per common choice. Hot reload
+needs a `duet_config::watch` subscription for `[operations]`, which no
+operations setting has yet.
 
 **To close this out:** read the setting in `Workspace::enqueue_transfer`
-the same way the dialog does (`ConflictChoice::engine_inputs`), and give
-the dialog a cycling key or a dropdown over every policy.
+the same way the dialog does (`ConflictChoice::engine_inputs`), give the
+dialog a cycling key or a dropdown over every policy, and refresh
+`[operations]` from a settings watch.
+
+## FR-OPS-04: an entry cannot be copied or moved onto itself
+
+**Found during:** review of the G3 fold-in above (2026-12-17). Nothing
+stopped a copy or move whose destination is the source itself -- the
+same path (both panels in one directory), a second hardlink, or the same
+directory through a bind mount or a symlinked directory. With Overwrite,
+a move across a bind mount (`rename(2)` fails with `EXDEV` there, though
+`st_dev` is the same) would copy the file onto itself and then remove the
+source: the only copy.
+
+**Now:** the planner compares each top-level source's `(dev, ino)` with
+its destination's and refuses the whole plan with "… are the same file;
+nothing can be copied or moved onto itself" (the dialog stays open), as
+Total Commander does. What this changes and what is left:
+
+- **Duplicating a file in its own directory is refused.** F5 with both
+  panels on one directory used to reach the conflict prompt, where
+  Auto-rename made a copy named `a (2).txt`; it is now an error. TC
+  duplicates in place by typing a new *file* name in the F5 field, which
+  Duet's destination (a directory only) cannot take yet.
+- **Only top-level sources are checked.** Below them, an entry and its
+  destination are the same inode only if their parents already were (and
+  the plan was refused), or if a second hardlink of a file in the source
+  tree already sits at exactly the matching destination path. That last
+  case is not guarded.
+- **A directory copied or moved into its own subtree is not refused
+  here.** That is a separate guard (TC: "cannot copy a directory into
+  itself"), not yet built.
+
+**To close this out:** accept a file name in the F5/F6 destination for an
+in-place duplicate; add the into-its-own-subtree guard.
 
 ## FR-OPS-07 / T-10.2.1: a plain copy is not durable against power loss (open decision)
 
