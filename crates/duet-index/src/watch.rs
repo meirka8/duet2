@@ -210,6 +210,19 @@ fn at_open_file_limit() -> bool {
     open + 4 >= limit
 }
 
+/// The error type of [`DirWatcher`].
+pub type WatchError = notify::Error;
+
+/// What kind of I/O failure `err` is, when it is one: a missing path is
+/// [`std::io::ErrorKind::NotFound`].
+pub fn watch_error_kind(err: &notify::Error) -> Option<std::io::ErrorKind> {
+    match &err.kind {
+        notify::ErrorKind::PathNotFound => Some(std::io::ErrorKind::NotFound),
+        notify::ErrorKind::Io(io) => Some(io.kind()),
+        _ => None,
+    }
+}
+
 /// Whether `err` is any of [`watch_limit`]'s limits.
 pub fn is_watch_limit_error(err: &notify::Error) -> bool {
     watch_limit(err).is_some()
