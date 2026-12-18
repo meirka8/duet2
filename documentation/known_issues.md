@@ -675,9 +675,12 @@ come first for that reason; the first of them is closed.
   "≥ size" and a notice says how many folders were skipped. A directory
   that cannot be read at all shows `<DIR>` again and a notice says why.
   What differs from TC: TC enters mount points and counts each hard link;
-  computed sizes are not kept across a reread or a restart (T-3.2.8: a
-  persisted cache keyed on the top directory's `(dev, ino, mtime)` would
-  serve stale sizes after a change deep inside it).
+  computed sizes are not kept across a restart (T-3.2.8: a persisted
+  cache keyed on the top directory's `(dev, ino, mtime)` would serve
+  stale sizes after a change deep inside it). Across a reread (F2, a
+  finished job, a live refresh) they are kept unless the folder's own
+  modification time moved -- see "T-3.2.5: what live refresh does not
+  do".
 - **FR-SEL-04: the selection is cleared when a job finishes.** *Closed
   2026-12-17 (branch `feature/G3-selection-refresh-dirsize`)*: a reread
   keeps the selected entries that still exist selected and the cursor on
@@ -685,9 +688,10 @@ come first for that reason; the first of them is closed.
   finished job follows `selection.restore_selection_after_operation`
   (default on); every other reread -- F2 or Ctrl+R (`panel.reread`, as
   in TC), the palette, the reread after a command-line command -- keeps
-  the selection. Still open: the directory watcher (T-3.2.5) is not
-  connected to the UI, so a change made outside Duet appears only after
-  a reread.
+  the selection. The directory watcher (T-3.2.5) is connected since
+  2026-12-18 (branch `feature/G3-live-refresh`): a change made outside
+  Duet appears by itself, keeping the selection and the cursor; see
+  "T-3.2.5: what live refresh does not do" below.
 - **FR-NAV-06: the sort settings were ignored and sorting needed the
   mouse.** *Closed 2026-12-17 (branch `feature/G3-sorting`)*:
   `panels.sort_directories_first`, `natural_sort` and
@@ -839,6 +843,94 @@ come first for that reason; the first of them is closed.
 - **A re-sort runs on the UI thread.** A header click, a sort key or a
   settings change re-sorts the listing synchronously: for a 1M-entry
   directory that is a visible pause (`docs/perf-baseline.md`, "Sorting").
+
+## T-3.2.5: what live refresh does not do
+
+**Found during:** connecting `duet-index`'s watcher to the panels
+(branch `feature/G3-live-refresh`, 2026-12-18; G3 audit "not blocking"
+note). The visible tab of each panel follows changes other programs
+make to its directory (`panels.auto_refresh`, default on). When the
+shown directory is deleted, renamed away or replaced by a file, the
+panel moves up to the nearest directory that still exists, with the
+cursor on the vanished name if an entry of that name is there, and a
+notice says so (TC's behaviour); one that can no longer be read keeps
+its listing, says so once and stops being watched. What live refresh
+does not do:
+
+- **It rereads the whole directory, not a diff, and not within 100 ms
+  of every change.** `DirectoryModel::apply_diff` (T-3.2.7) is not
+  built, so each refresh lists the directory again and rebuilds the
+  model on the UI thread. The first change after a quiet spell shows
+  after the 50 ms debounce plus one listing; changes that keep coming
+  show at most every 500 ms, and a very large directory under constant
+  change (where a rebuild itself is slow) every 8× the rebuild's cost,
+  up to every 5 s, so the UI thread spends at most about an eighth of
+  its time on them. *To close:* T-3.2.7's diff path.
+- **A computed folder size is not dropped when something deep inside the
+  folder changes.** The watch is non-recursive: it sees a folder created,
+  deleted, renamed or touched, and drops that folder's computed size
+  then (and whenever the folder's own modification time moved), but a
+  file growing two levels down leaves the old size showing until Space
+  is pressed on it again. F2 and the reread after a job keep computed
+  sizes by the same rule (the folder's own modification time), so they
+  do not clear such a size either.
+- **Network and FUSE mounts are polled every 1 to 30 seconds** (faster
+  while they change), in addition to inotify, which only sees changes
+  made through this machine. A directory on such a mount shows a change
+  made elsewhere up to 30 s late; the panel's footer says "polling for
+  changes".
+- **Out of inotify watches or instances, the panel polls instead** (same
+  interval; the footer says "polling for changes"), and one warning per
+  session names the limit: `fs.inotify.max_user_watches`,
+  `fs.inotify.max_user_instances`, or Duet's own open-file limit
+  (`ulimit -n`). Raising it restores immediate updates.
+- **A hung network mount can stall live refresh for its panel.** Pointing
+  the watch (`statfs`, `inotify_add_watch`) runs on the core runtime's
+  blocking pool, one job per panel; on a hard NFS mount whose server is
+  gone those calls may not return, and that panel's watch then stays on
+  the previous directory (one blocked thread per panel, not per
+  navigation). Listing such a directory hangs the same way, so the panel
+  shows it loading anyway.
+- **A quick search or filter holds refreshes back** until it ends (a
+  refresh would drop the filter or move the match); the listing then
+  catches up within half a second.
+- **Symlinks:** a symlink in the directory that is pointed elsewhere by
+  removing and recreating it shows as such; one retargeted in place
+  (`ln -sfn` replaces it, which is seen) is fine, but a change inside the
+  symlink's target is not seen. A panel showing a directory reached
+  through a symlink watches the directory the link pointed to when the
+  watch was set up; if the link is retargeted, the panel follows the new
+  target only on the next navigation or F2.
+- **Between reading a listing and the watch starting, only entries added,
+  removed or renamed are caught** (the directory's modification time is
+  compared, to avoid listing every directory twice per navigation); a
+  file rewritten in place in that window (tens of milliseconds) shows its
+  new size only on the next change or F2. A tab shown again is compared
+  entry by entry.
+- **`rmdir d && mkdir d` on an empty shown directory that something
+  else holds open** (a shell's working directory) produces no inotify
+  event at all, so the panel keeps watching the old, deleted directory
+  until the next F2 or navigation (an F2 notices the new inode and
+  re-points the watch). With entries in `d`, their removal is reported
+  and the panel re-points by itself.
+- **If no ancestor of a vanished directory can be listed** (the whole
+  mount is gone), the panel keeps the listing, says the folder can't be
+  reached, and stops following it until it navigates. This case has no
+  automated test.
+- **Names that are not valid UTF-8** are compared as the listing stores
+  them (with invalid bytes replaced), so two names in one directory that
+  differ only in invalid bytes are one name to live refresh: selecting
+  one and refreshing may select both, and a computed size may land on
+  either.
+- **Not refreshed live:** the Tree view's own directory tree, a fed search
+  listing (it is not the directory's listing; F2 re-stats its entries),
+  and hidden tabs (each compares what it shows with the disk when shown
+  again and rereads if they differ). In Brief and Thumbnails views a
+  refresh does not keep the view's scroll position anchored as the Full
+  view does.
+- **`panels.auto_refresh` is read at startup**, like the other panel
+  settings; changing it takes effect at the next start. With it off the
+  footer says "auto-refresh off".
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 

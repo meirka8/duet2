@@ -155,6 +155,9 @@ pub struct Panels {
     pub default_sort_order: String,
     /// Whether view/sort changes persist per tab or reset each launch.
     pub remember_view_per_tab: bool,
+    /// T-3.2.5: a panel follows changes made to the directory it shows
+    /// by other programs (TC's "Automatically refresh file lists").
+    pub auto_refresh: bool,
     /// The dual-pane splitter's left-panel fraction of the workspace width,
     /// `0.1..=0.9` (FR-NAV-01: "ratio persists per session"). T-4.1.4 wires
     /// this as the simple, single global default; per-tab/per-session
@@ -208,6 +211,7 @@ impl Default for Panels {
             default_sort_column: "name".into(),
             default_sort_order: "ascending".into(),
             remember_view_per_tab: true,
+            auto_refresh: true,
             splitter_ratio: 0.5,
             orientation: "side_by_side".into(),
             layouts: BTreeMap::new(),
@@ -499,6 +503,7 @@ default_view             = "full"
 default_sort_column      = "name"
 default_sort_order       = "ascending"
 remember_view_per_tab    = true
+auto_refresh             = true
 "#;
 
     #[test]
@@ -513,6 +518,7 @@ remember_view_per_tab    = true
         let settings = file.typed().unwrap();
         assert_eq!(settings.general.locale, "system");
         assert_eq!(settings.panels.default_sort_column, "name");
+        assert!(settings.panels.auto_refresh);
         // Sections absent from EXAMPLE (selection, navigation, ...) still
         // deserialize via #[serde(default)].
         assert_eq!(settings.selection, Selection::default());
