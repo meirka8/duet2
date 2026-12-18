@@ -614,7 +614,15 @@ They are grouped here rather than given a section each because they
 share one cause (a scope cut written in a code comment and never
 carried to this file) and one closing condition (G3). The first three
 produced a wrong result from an operation that reported success, and
-come first for that reason; the first of them is closed.
+come first for that reason; all three are closed (PRs #85, #89, #90).
+
+**Status on 2026-12-18** (`main` at `7169cf9`; G3 gate report "Update,
+18 December"): every entry below is closed except the three marked
+**Open**: metadata failures going to stderr (FR-OPS-05), a setting
+changed by another program being lost, and a job killed just after it
+finished not showing its report again. Closed after `7169cf9`: the
+watcher under FR-SEL-04 by PR #100, and FR-NAV-03's locked tabs by
+PR #101 (both merged 2026-12-18).
 
 - **FR-OPS-01: a copy or move left out symlinks and special files and
   said nothing.** *Closed 2026-12-17 by PR #85*: symlinks are recreated
@@ -622,7 +630,7 @@ come first for that reason; the first of them is closed.
   over is in "FR-OPS-01: what a copy or move does not carry over, and
   says so" above.
 - **FR-OPS-05: a sparse file was filled in when copied on ext4 or
-  tmpfs.** *Closed 2026-12-17 by `feature/G3-sparse-copy`*: the
+  tmpfs.** *Closed 2026-12-17 by PR #89 (`feature/G3-sparse-copy`)*: the
   `copy_file_range` rung walks the source's data extents with
   `SEEK_DATA`/`SEEK_HOLE` and copies only those, so every rung of the
   ladder keeps holes (`probe::copy_file_range_rung_preserves_holes`,
@@ -637,8 +645,8 @@ come first for that reason; the first of them is closed.
   read-only file that carries a `user.` xattr failed with `EACCES`,
   because the read-only mode was applied before the xattr.
 - **FR-OPS-02 / T-5.1.10: running out of space paused the queue without
-  saying why, and nothing lifted the pause.** *Closed 2026-12-17
-  (`feature/G3-queue-controls`)*: one persistent notice names the full
+  saying why, and nothing lifted the pause.** *Closed 2026-12-17 by
+  PR #90 (`feature/G3-queue-controls`)*: one persistent notice names the full
   filesystem by its mount point, the operation manager shows the same
   in a banner, and `Shift+R` there resumes the queue. Duet does not
   watch free space itself: the user frees space, then resumes. A job
@@ -646,7 +654,7 @@ come first for that reason; the first of them is closed.
   name is found by `st_dev`, so on btrfs it may be a subvolume's root
   rather than the mount point.
 - **FR-SEL-03: no select or unselect by mask, no mask history, no
-  select-same-name.** *Closed 2026-12-17 (branch
+  select-same-name.** *Closed 2026-12-17 by PR #92 (branch
   `feature/G3-selection-masks`)*: Num + / Num − open a Select group /
   Unselect group dialog (TC mask syntax via `duet-search`, a word without
   wildcards is the exact name, files only unless Alt+D or Shift+Num +
@@ -658,7 +666,7 @@ come first for that reason; the first of them is closed.
   still differs from TC is listed in "FR-SEL-03: what the mask dialog
   does differently from TC" below.
 - **FR-SEL-02: Space toggles the selection but does not compute a
-  directory's size.** *Closed 2026-12-17 (branch
+  directory's size.** *Closed 2026-12-17 by PR #97 (branch
   `feature/G3-selection-refresh-dirsize`)*: Space on a directory selects
   it and computes its recursive size; Space on a selected directory
   deselects it without walking again. Walks run one at a time on one
@@ -682,7 +690,7 @@ come first for that reason; the first of them is closed.
   modification time moved -- see "T-3.2.5: what live refresh does not
   do".
 - **FR-SEL-04: the selection is cleared when a job finishes.** *Closed
-  2026-12-17 (branch `feature/G3-selection-refresh-dirsize`)*: a reread
+  2026-12-17 by PR #97 (branch `feature/G3-selection-refresh-dirsize`)*: a reread
   keeps the selected entries that still exist selected and the cursor on
   its entry (on the same row if the entry is gone). The reread after a
   finished job follows `selection.restore_selection_after_operation`
@@ -693,7 +701,7 @@ come first for that reason; the first of them is closed.
   Duet appears by itself, keeping the selection and the cursor; see
   "T-3.2.5: what live refresh does not do" below.
 - **FR-NAV-06: the sort settings were ignored and sorting needed the
-  mouse.** *Closed 2026-12-17 (branch `feature/G3-sorting`)*:
+  mouse.** *Closed 2026-12-17 by PR #96 (branch `feature/G3-sorting`)*:
   `panels.sort_directories_first`, `natural_sort` and
   `case_sensitive_sort` are read off the UI thread at startup and
   followed when `settings.toml` changes (the visible tab of each panel
@@ -704,7 +712,7 @@ come first for that reason; the first of them is closed.
   What still differs is in "FR-NAV-06: what sorting does not do yet"
   below.
 - **FR-NAV-01: no stacked panel arrangement.**
-  *Closed 2026-12-17 (`feature/G3-stacked-panels`)*:
+  *Closed 2026-12-17 by PR #95 (`feature/G3-stacked-panels`)*:
   `panel.toggle_horizontal_split` (palette) stacks the panels, left one
   on top, and back; the choice is saved as `panels.orientation`.
   `Ctrl+Shift+Left`/`Ctrl+Shift+Right` resize in both arrangements, and
@@ -715,7 +723,7 @@ come first for that reason; the first of them is closed.
 - **`Ctrl+Left`/`Ctrl+Right` resized the splitter instead of TC's
   transfer.** From d6646c4 these keys moved the splitter, undocumented,
   shadowing TC's `cm_TransferLeft`/`cm_TransferRight`. *Closed
-  2026-12-17 (`feature/G3-stacked-panels`)*: they open the directory
+  2026-12-17 by PR #95 (`feature/G3-stacked-panels`)*: they open the directory
   under the cursor (the current directory on a file or `..`) in the left
   or right panel (top or bottom when stacked), and the splitter moved to
   `Ctrl+Shift` + arrow keys (design.md Appendix A.4). One difference
@@ -732,7 +740,8 @@ come first for that reason; the first of them is closed.
   when the file failed to load, so one typo followed by one splitter
   drag left a file with a single key; two saves at once could also lose
   one of the changes. The hotlist save had the same fallback for
-  `hotlist.toml`. *Closed 2026-12-17 (`feature/G3-stacked-panels`)*:
+  `hotlist.toml`. *Closed 2026-12-17 by PR #95
+  (`feature/G3-stacked-panels`)*:
   `settings.toml` is written only by one settings writer
   (`duet_config::SettingsWriter`), which coalesces changes and creates
   the file only when it is missing. A file that cannot be read or
@@ -753,14 +762,16 @@ come first for that reason; the first of them is closed.
   replaced by a regular file instead of followed), keeps the file's
   permission bits (not setuid/setgid/sticky), and leaves no temp file
   behind on failure.
-- **A setting changed by another program can be lost.** The settings
-  writer loads `settings.toml`, sets its keys and saves it; a change
-  another program (an editor, a dotfiles sync) writes between that load
-  and save is overwritten. The window is short (one save), and the file
-  watcher does not yet reload settings into the running app.
+- **Open: a setting changed by another program can be lost.** The
+  settings writer loads `settings.toml`, sets its keys and saves it; a
+  change another program (an editor, a dotfiles sync) writes between that
+  load and save is overwritten. The window is short (one save). Apart
+  from the three sort settings (FR-NAV-06), the running app does not
+  reload `settings.toml` when it changes, so an edit made while Duet
+  runs takes effect at the next start.
 - **FR-OPS-03: no current-file progress.** The operation manager showed
   the job's totals only; the per-file fields were always 0.
-  *Closed 2026-12-17 (`feature/G3-current-file-progress`)*: a running
+  *Closed 2026-12-17 by PR #98 (`feature/G3-current-file-progress`)*: a running
   job's row shows the file being copied (or verified) with its own bar.
   With several copies in flight it names the one that started first and
   adds "+N copying alongside"; files that finished copying and wait for
@@ -768,26 +779,23 @@ come first for that reason; the first of them is closed.
   current. Only the source's name is shown, not its target directory.
   The status-bar tray still shows aggregates only.
 - **FR-OPS-02: queued jobs could not be reordered from the UI.**
-  *Closed 2026-12-17 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
+  *Closed 2026-12-17 by PR #90 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
   in the operation manager move a waiting job; a started job cannot be
   moved and the manager says so.
-- **Smaller**: the cursor row looked the same in the active and the
-  target panel (FR-NAV-02; *closed 2026-12-17*, branch
-  `feature/G3-stacked-panels`: the target panel draws its cursor as a
-  2 px `cursor_inactive` frame; while the command line or a dialog has
-  the focus, the panel the user came from stays the active one, cursor,
-  header and border alike); "lock with directory changes allowed" had
-  no behaviour of its own (FR-NAV-03; *closed 2026-12-18*, branch
-  `feature/G3-locked-tab-dir-changes`: such a tab keeps its locked
-  directory and returns to it as TC's does, see the entry below); the
-  footer counted directories in
-  "m files" and added a selected directory's inode size to x so x could
-  exceed y (FR-SEL-05; *closed 2026-12-17*, branch
-  `feature/G3-selection-masks`: files and folders are counted apart and
-  no byte figure includes a directory's inode size, only a size Space
-  computed); metadata that
-  could not be applied to a copy (xattrs, ACL, ownership) is written to
-  stderr, not to the job report (FR-OPS-05).
+- **FR-NAV-02: the cursor row looked the same in the active and the
+  target panel.** *Closed 2026-12-17 by PR #95*: the target panel draws
+  its cursor as a 2 px `cursor_inactive` frame; while the command line or
+  a dialog has the focus, the panel the user came from stays the active
+  one, cursor, header and border alike.
+- **FR-SEL-05: the footer counted directories in "m files" and added a
+  selected directory's inode size to x, so x could exceed y.** *Closed
+  2026-12-17 by PR #92*: files and folders are counted apart and no byte
+  figure includes a directory's inode size, only a size Space computed.
+- **FR-NAV-03: "lock with directory changes allowed" had no behaviour
+  of its own.** *Closed 2026-12-18 by PR #101
+  (`feature/G3-locked-tab-dir-changes`)*: such a tab keeps its locked
+  directory and returns to it as TC's does; what differs from TC is in
+  the entry below.
 - **FR-NAV-03: what differs from TC's "Locked, but directory changes
   allowed" tabs** (2026-12-18, `feature/G3-locked-tab-dir-changes`).
   Such a tab returns to its locked directory when it is left for
@@ -807,12 +815,16 @@ come first for that reason; the first of them is closed.
   be listed, as any panel does, and that folder becomes its locked
   directory; the usual "no longer exists" notice adds "this tab's
   locked folder is now ...". At start-up the existing rule for every
-  tab applies instead: a saved tab whose directory no longer exists is
-  not restored (`resolve_panel_session`). What TC does in either case is
+  tab applies instead: an `[L+]` tab is saved at its locked directory,
+  and if that directory no longer exists the tab is not restored, like
+  any other saved tab whose directory is gone (`resolve_panel_session`);
+  the owner confirmed this rule on 2026-12-18 and it stays as is. What TC does in either case is
   not known. The
   behaviour was taken from TC's change log, not checked against a
   running TC 11 (design.md Appendix A, A.4).
-- **A job killed just after it finished does not show its report
+- **Open: FR-OPS-05, metadata that could not be applied to a copy**
+  (xattrs, ACL, ownership) is written to stderr, not to the job report.
+- **Open: a job killed just after it finished does not show its report
   again** (found 2026-12-17). Once `JobFinished` is durable, startup
   recovery has nothing to offer for the job: it lists only jobs with
   work or scratch files left. If Duet dies between that record and the
