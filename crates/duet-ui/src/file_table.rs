@@ -3228,6 +3228,11 @@ pub struct FileTable {
     /// concept of its own, matching every other crate-internal boundary in
     /// this codebase (a `FileTable` must remain meaningful standalone).
     locked_navigation: Option<LockedNavigationHandler>,
+    /// FR-NAV-03: the locked directory of a tab locked with directory
+    /// changes allowed, set by `Panel` ([`Self::set_lock_root`]). `Ctrl+\`
+    /// (`nav.root`) goes there instead of to `/`, as TC's "\" does on
+    /// such a tab. `None` on every other tab.
+    lock_root: Option<PathBuf>,
     /// FR-NAV-13's idle-timeout duration (`settings.toml`'s
     /// `navigation.quick_search_idle_timeout_ms`, default 1200ms) -- read
     /// once from settings, same as `mouse_mode`/`quick_search_default_mode`.
@@ -3380,12 +3385,16 @@ pub(crate) type NewTabHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 /// periodic save (`SESSION_PERIODIC_SAVE_INTERVAL`) covers those instead,
 /// deliberately eventually-consistent rather than instrumenting every
 /// cursor-moving/sort-changing call site individually.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileTableEvent {
     DirectoryChanged,
     /// T-4.2.5: the tab switched view mode -- persisted per tab in
     /// `session.json` exactly like a directory change.
     ViewModeChanged,
+    /// FR-NAV-03: the locked directory of a tab locked with directory
+    /// changes allowed (`lock_root`) vanished while the tab showed it,
+    /// and the walk up moved it here; `Panel` moves the tab's lock base.
+    LockRootMoved(PathBuf),
 }
 
 impl EventEmitter<FileTableEvent> for FileTable {}
@@ -3897,6 +3906,7 @@ impl FileTable {
             history_back: Vec::new(),
             history_forward: Vec::new(),
             locked_navigation: None,
+            lock_root: None,
             quick_search_idle_timeout: settings.quick_search_idle_timeout,
             view_mode: ViewMode::Full,
             list_mode: ViewMode::Full,
@@ -4227,6 +4237,11 @@ impl FileTable {
     /// under `lock_dir_change`).
     pub fn set_locked_navigation(&mut self, handler: Option<LockedNavigationHandler>) {
         self.locked_navigation = handler;
+    }
+
+    /// See the `lock_root` field's doc comment.
+    pub(crate) fn set_lock_root(&mut self, root: Option<PathBuf>) {
+        self.lock_root = root;
     }
 
     /// See [`NewTabHandler`]'s doc comment. `Panel::add_tab_entry` calls
@@ -5520,11 +5535,30 @@ impl FileTable {
                     .ok()
                     .and_then(|rest| rest.components().next())
                     .map(|c| c.as_os_str().to_string_lossy().into_owned());
-                let message = format!(
-                    "Folder \u{201c}{}\u{201d} no longer exists; showing \u{201c}{}\u{201d}.",
-                    gone.display(),
-                    target.display()
-                );
+                // FR-NAV-03: a tab locked with directory changes allowed
+                // whose locked directory vanished is locked where the
+                // walk landed (owner decision, G3 review), so going back
+                // to the base cannot land on a missing directory again.
+                let base_moved = this.lock_root.as_deref() == Some(gone.as_path());
+                let message = if base_moved {
+                    format!(
+                        "Folder \u{201c}{}\u{201d} no longer exists; showing \u{201c}{}\u{201d}; \
+                         this tab\u{2019}s locked folder is now \u{201c}{}\u{201d}.",
+                        gone.display(),
+                        target.display(),
+                        target.display()
+                    )
+                } else {
+                    format!(
+                        "Folder \u{201c}{}\u{201d} no longer exists; showing \u{201c}{}\u{201d}.",
+                        gone.display(),
+                        target.display()
+                    )
+                };
+                if base_moved {
+                    this.lock_root = Some(target.clone());
+                    cx.emit(FileTableEvent::LockRootMoved(target.clone()));
+                }
                 this.navigate_in_place(target, false, child, cx);
                 this.live_notice(message, false, cx);
             });
@@ -5537,7 +5571,12 @@ impl FileTable {
         self.live.denied = Some(dir.to_path_buf());
         self.live.watching = None;
         self.live.throttle.clear();
-        if let Some(watch) = &self.live.panel_watch {
+        // A hidden tab (e.g. one sent back to its locked directory as it
+        // was left, FR-NAV-03) does not hold the panel's watch: the shown
+        // tab does, and keeps it.
+        if self.live.visible
+            && let Some(watch) = &self.live.panel_watch
+        {
             watch.point_at(None, &self.tokio_handle);
         }
         cx.notify();
@@ -6033,8 +6072,22 @@ impl FileTable {
     /// once real multi-mount navigation exists (a later task); today
     /// there's only ever the one filesystem, so this simplifies to the
     /// filesystem root outright.
+    ///
+    /// In a tab locked with directory changes allowed it goes to the
+    /// tab's locked directory instead (`lock_root`), as TC's "\" does
+    /// there (TC history.txt, 02.12.16, fixed a case where "click on
+    /// "\" didn't go to locked dir").
     fn navigate_to_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigate_to(PathBuf::from("/"), true, None, window, cx);
+        if let Some(base) = &self.lock_root
+            && self.fed.is_none()
+            && self.current_dir == *base
+        {
+            // Already at the locked directory: nothing to do (no
+            // history entry, no relist).
+            return;
+        }
+        let root = self.lock_root.clone().unwrap_or_else(|| PathBuf::from("/"));
+        self.navigate_to(root, true, None, window, cx);
     }
 
     /// `nav.home`: jumps to `$HOME`, a no-op if it isn't set. Bound to

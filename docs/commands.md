@@ -23,7 +23,7 @@ Preconditions are boolean predicates over UI-state context terms, evaluated by t
 
 ## Summary
 
-Total entries: **310**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
+Total entries: **311**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
 
 ---
 
@@ -91,8 +91,9 @@ Total entries: **310**, across 23 categories. Every id named in `design.md` §9.
 | tab.next | Switch to the next tab | Tabs | `panel && tab.count > 1` | |
 | tab.prev | Switch to the previous tab | Tabs | `panel && tab.count > 1` | |
 | tab.duplicate | Duplicate the current tab | Tabs | `panel` | |
-| tab.lock | Toggle tab lock (navigation opens a new tab instead) | Tabs | `panel` | FR-NAV-03 |
-| tab.lock_dir_change | Toggle lock-with-directory-change-allowed | Tabs | `panel` | FR-NAV-03, TC semantics |
+| tab.lock | Toggle tab lock (navigation opens a new tab instead) | Tabs | `panel` | FR-NAV-03; the three lock states are exclusive, so on a tab locked with directory changes allowed this locks it where it stands |
+| tab.lock_dir_change | Toggle lock-with-directory-change-allowed | Tabs | `panel` | FR-NAV-03, TC semantics: the tab navigates in place and returns to its locked directory when left, when its header is clicked, on `nav.root`, and after a restart |
+| tab.goto_locked_dir | Go to the tab's locked directory | Tabs | `panel` | FR-NAV-03, TC `cm_GoToLockedDir`; a tab locked with directory changes allowed only |
 | tab.close_others | Close all tabs but the current one | Tabs | `panel && tab.count > 1` | |
 | tab.reopen_closed | Reopen the most recently closed tab | Tabs | `panel` | |
 | tab.rename | Rename the current tab's label | Tabs | `panel` | |
