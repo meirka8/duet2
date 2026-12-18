@@ -796,9 +796,21 @@ come first for that reason; the first of them is closed.
   default. Not reproduced: TC's option to keep the tab where it was on
   a tab change ("Return to locked tab root directory on tab change",
   `DirTabRevert=0`) has no Duet setting; TC's tooltip with both paths
-  is a label instead (`![L+] base › here`); TC marks both lock kinds
-  with `*`, Duet writes `[L]` and `[L+]` so the two can be told apart.
-  The behaviour was taken from TC's change log, not checked against a
+  is a label instead (`![L+] base › here`, the second part cut with an
+  ellipsis); TC marks both lock kinds with `*`, Duet writes `[L]` and
+  `[L+]` so the two can be told apart; TC keeps a directory other than
+  the locked one through a restart made with `cm_Exit 1`/`2` (its
+  restart command), Duet has no such restart and always restores such a
+  tab at its locked directory. Duet's own rule, owner decision (G3
+  review): when the locked directory is deleted or renamed away while
+  the tab shows it (also when the tab is sent back to it), the tab walks up to the nearest folder that can
+  be listed, as any panel does, and that folder becomes its locked
+  directory; the usual "no longer exists" notice adds "this tab's
+  locked folder is now ...". At start-up the existing rule for every
+  tab applies instead: a saved tab whose directory no longer exists is
+  not restored (`resolve_panel_session`). What TC does in either case is
+  not known. The
+  behaviour was taken from TC's change log, not checked against a
   running TC 11 (design.md Appendix A, A.4).
 - **A job killed just after it finished does not show its report
   again** (found 2026-12-17). Once `JobFinished` is durable, startup

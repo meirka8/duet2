@@ -399,8 +399,18 @@ impl Panel {
         });
         cx.subscribe(
             &table,
-            |_this, _table, event: &FileTableEvent, cx| match event {
+            |this, table, event: &FileTableEvent, cx| match event {
                 FileTableEvent::DirectoryChanged | FileTableEvent::ViewModeChanged => cx.notify(),
+                // FR-NAV-03: the tab's locked directory vanished and the
+                // walk up moved it (`FileTable::directory_gone`).
+                FileTableEvent::LockRootMoved(base) => {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.table == table)
+                        && let TabLock::DirChangesAllowed { base: old } = &mut tab.lock
+                    {
+                        *old = base.clone();
+                    }
+                    cx.notify();
+                }
             },
         )
         .detach();
@@ -728,11 +738,18 @@ impl Panel {
     /// already the active tab, takes a "directory changes allowed" tab
     /// back to its locked directory (TC's history.txt, 28.01.15: a click
     /// on such a tab's header "returns to base directory of that tab").
+    ///
+    /// A click on the active tab of the panel that does not have the
+    /// focus only focuses it: the first click activates the panel, and
+    /// only a click in the focused panel goes back to the base.
     fn click_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix == self.active {
+        if ix != self.active {
+            self.switch_to(ix, window, cx);
+        } else if self.active_focus_handle(cx).is_focused(window) {
             self.go_to_locked_dir(window, cx);
         } else {
-            self.switch_to(ix, window, cx);
+            self.focus_active_tab(window, cx);
+            cx.notify();
         }
     }
 
@@ -905,7 +922,7 @@ impl Panel {
                 };
                 let menu_state = TabMenuState {
                     lock: tab.lock.clone(),
-                    away_from_base: tab.away_from_base(cx),
+                    can_go_to_base: active && tab.away_from_base(cx),
                 };
                 let weak_panel = weak_panel.clone();
                 // The slot gives each tab's context menu its own element
@@ -929,6 +946,8 @@ impl Panel {
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             this.click_tab(ix, window, cx);
                         }))
+                        .max_w(px(TAB_MAX_WIDTH))
+                        .truncate()
                         .child(label)
                         .context_menu(move |menu, _window, _cx| {
                             tab_menu(menu, ix, &menu_state, &weak_panel)
@@ -941,7 +960,8 @@ impl Panel {
 /// What a tab's context menu shows, read when the strip renders.
 struct TabMenuState {
     lock: TabLock,
-    away_from_base: bool,
+    /// The tab is the active one and away from its locked directory.
+    can_go_to_base: bool,
 }
 
 /// A tab header's right-click menu: TC's tab menu entries for the lock
@@ -975,9 +995,13 @@ fn tab_menu(
     )
     .item(
         PopupMenuItem::new("Go to locked directory")
-            .disabled(!state.away_from_base)
+            .disabled(!state.can_go_to_base)
             .on_click(move |_, window, app| {
-                let _ = goto_panel.update(app, |panel, cx| panel.return_to_base(ix, window, cx));
+                let _ = goto_panel.update(app, |panel, cx| {
+                    if panel.active == ix {
+                        panel.go_to_locked_dir(window, cx);
+                    }
+                });
             }),
     )
 }
@@ -995,6 +1019,12 @@ fn tab_menu(
 /// away from it, the label starts with `!` (TC's marker, e.g.
 /// `!*windows`) and names where the tab is after a `›`, since TC 11 shows
 /// both directories: `![L+] projects › src`.
+///
+/// The `here` part of an away `[L+]` label is cut to
+/// [`TAB_LABEL_HERE_CHARS`] characters with an ellipsis, and the strip
+/// also caps each header's width ([`TAB_MAX_WIDTH`]), so a deep
+/// directory name cannot push the other tabs off a narrow or stacked
+/// panel.
 fn tab_label(tab: &TabEntry, cx: &App) -> SharedString {
     let table = tab.table.read(cx);
     let here = match table.fed_listing() {
@@ -1005,11 +1035,31 @@ fn tab_label(tab: &TabEntry, cx: &App) -> SharedString {
     match &tab.lock {
         TabLock::Unlocked => here.into(),
         TabLock::Locked => format!("[L] {here}").into(),
-        TabLock::DirChangesAllowed { base } if tab.away_from_base(cx) => {
-            format!("![L+] {} › {here}", dir_label(base)).into()
-        }
+        TabLock::DirChangesAllowed { base } if tab.away_from_base(cx) => format!(
+            "![L+] {} › {}",
+            dir_label(base),
+            ellipsize(&here, TAB_LABEL_HERE_CHARS)
+        )
+        .into(),
         TabLock::DirChangesAllowed { .. } => format!("[L+] {here}").into(),
     }
+}
+
+/// How many characters of the current directory an away `[L+]` label
+/// shows before the ellipsis.
+const TAB_LABEL_HERE_CHARS: usize = 16;
+
+/// The widest a tab header gets; longer labels end in an ellipsis.
+const TAB_MAX_WIDTH: f32 = 220.;
+
+/// `text` cut to `max` characters, the last of them an ellipsis.
+fn ellipsize(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 /// A directory's name for a tab label: its last component, or the whole
@@ -1534,6 +1584,223 @@ mod tests {
                 panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
                 assert_eq!(current_dir_of(&panel, vcx, 2), base.path().join("sub"));
                 assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+            },
+        );
+    }
+
+    fn nav_generation_of(panel: &Entity<Panel>, vcx: &mut VisualTestContext, ix: usize) -> u64 {
+        panel.read_with(vcx, |panel, cx| {
+            panel.tabs[ix]
+                .table
+                .read(cx)
+                .state()
+                .read(cx)
+                .delegate()
+                .nav_generation()
+        })
+    }
+
+    /// `prev_tab` and a tab-strip click leave the tab too.
+    #[gpui::test]
+    fn dir_change_locked_tab_returns_on_prev_tab_and_click_elsewhere(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        with_panel(
+            cx,
+            vec![
+                session_tab(other.path().to_path_buf(), false, false),
+                session_tab(base.path().to_path_buf(), true, true),
+            ],
+            1,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                panel.update_in(vcx, |panel, window, cx| panel.prev_tab(window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 1), base.path());
+
+                panel.update_in(vcx, |panel, window, cx| panel.switch_to(1, window, cx));
+                enter_dir_named(&panel, vcx, "sub");
+                panel.update_in(vcx, |panel, window, cx| panel.click_tab(0, window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 1), base.path());
+            },
+        );
+    }
+
+    /// Duplicating an away `[L+]` tab: the copy keeps the place and the
+    /// locked directory, the source goes back to its base. Closing an
+    /// away tab and reopening it brings it back at its base.
+    #[gpui::test]
+    fn duplicate_and_reopen_of_an_away_dir_change_locked_tab(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        let locked_at_base = TabLock::DirChangesAllowed {
+            base: base.path().to_path_buf(),
+        };
+        with_panel(
+            cx,
+            vec![session_tab(base.path().to_path_buf(), true, true)],
+            0,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                panel.update_in(vcx, |panel, window, cx| panel.duplicate_active(window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+                assert_eq!(current_dir_of(&panel, vcx, 1), base.path().join("sub"));
+                panel.read_with(vcx, |panel, _| {
+                    assert_eq!(panel.active, 1);
+                    assert_eq!(panel.tabs[1].lock, locked_at_base);
+                });
+
+                // The copy is away from its base; close and reopen it.
+                panel.update_in(vcx, |panel, window, cx| panel.close_active(window, cx));
+                panel.update_in(vcx, |panel, window, cx| panel.reopen_closed(window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 1), base.path());
+                panel.read_with(vcx, |panel, _| {
+                    assert_eq!(panel.tabs[1].lock, locked_at_base);
+                });
+            },
+        );
+    }
+
+    /// The tab menu acts on the right-clicked tab, not the active one.
+    #[gpui::test]
+    fn tab_menu_lock_toggles_act_on_a_non_active_tab(cx: &mut TestAppContext) {
+        let (dir_a, dir_b) = two_dirs();
+        with_panel(
+            cx,
+            vec![
+                session_tab(dir_a.path().to_path_buf(), false, false),
+                session_tab(dir_b.path().to_path_buf(), false, false),
+            ],
+            0,
+            |panel, vcx| {
+                panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock_at(1, cx));
+                panel.read_with(vcx, |panel, _| {
+                    assert_eq!(panel.tabs[0].lock, TabLock::Unlocked);
+                    assert_eq!(panel.tabs[1].lock, TabLock::Locked);
+                });
+                panel.update_in(vcx, |panel, _window, cx| {
+                    panel.toggle_lock_dir_change_at(1, cx)
+                });
+                panel.read_with(vcx, |panel, _| {
+                    assert_eq!(panel.tabs[0].lock, TabLock::Unlocked);
+                    assert_eq!(
+                        panel.tabs[1].lock,
+                        TabLock::DirChangesAllowed {
+                            base: dir_b.path().to_path_buf()
+                        }
+                    );
+                    assert_eq!(panel.active, 0, "the menu does not switch tabs");
+                });
+            },
+        );
+    }
+
+    /// A click on the active tab of an unfocused panel only focuses it;
+    /// in the focused panel it goes back to the base. `Ctrl+\` at the
+    /// base does nothing (no relist, no history entry).
+    #[gpui::test]
+    fn header_click_needs_a_focused_panel_and_root_key_at_base_is_a_no_op(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        with_panel(
+            cx,
+            vec![session_tab(base.path().to_path_buf(), true, true)],
+            0,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                // Nothing focused: the click focuses the panel only.
+                vcx.update(|window, _cx| window.blur());
+                panel.update_in(vcx, |panel, window, cx| panel.click_tab(0, window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path().join("sub"));
+                let handle = panel.read_with(vcx, |panel, cx| panel.active_focus_handle(cx));
+                vcx.update(|window, _cx| assert!(handle.is_focused(window)));
+                panel.update_in(vcx, |panel, window, cx| panel.click_tab(0, window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+
+                let before = nav_generation_of(&panel, vcx, 0);
+                vcx.dispatch_action(NavigateRoot);
+                vcx.run_until_parked();
+                assert_eq!(nav_generation_of(&panel, vcx, 0), before, "no relist");
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+            },
+        );
+    }
+
+    /// Owner decision (G3 review): when the locked directory vanishes
+    /// while the tab shows it, the walk up moves the base there and the
+    /// notice says so -- once, with the tab shown, and when a tab that
+    /// was elsewhere is sent back to a base that is gone.
+    #[gpui::test]
+    fn a_vanished_locked_directory_moves_the_base_up(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("base");
+        let other = root.path().join("other");
+        let elsewhere = root.path().join("elsewhere");
+        for dir in [&base, &other, &elsewhere] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let lock_of = |panel: &Entity<Panel>, vcx: &mut VisualTestContext, ix: usize| {
+            panel.read_with(vcx, |panel, _| panel.tabs[ix].lock.clone())
+        };
+        let notice_of = |panel: &Entity<Panel>, vcx: &mut VisualTestContext, ix: usize| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.tabs[ix]
+                    .table
+                    .read(cx)
+                    .last_live_notice()
+                    .map(str::to_string)
+            })
+        };
+        with_panel(
+            cx,
+            vec![
+                session_tab(base.clone(), true, true),
+                session_tab(elsewhere.clone(), false, false),
+            ],
+            0,
+            |panel, vcx| {
+                // Shown at its base, which vanishes.
+                std::fs::remove_dir(&base).unwrap();
+                let table = panel.read_with(vcx, |panel, _| panel.tabs[0].table.clone());
+                table.update(vcx, |t, cx| t.relocate_for_test(cx));
+                wait_until(vcx, |vcx| {
+                    lock_of(&panel, vcx, 0)
+                        == TabLock::DirChangesAllowed {
+                            base: root.path().to_path_buf(),
+                        }
+                });
+                assert_eq!(current_dir_of(&panel, vcx, 0), root.path());
+                let notice = notice_of(&panel, vcx, 0).unwrap();
+                assert!(
+                    notice.ends_with(&format!(
+                        "this tab\u{2019}s locked folder is now \u{201c}{}\u{201d}.",
+                        root.path().display()
+                    )),
+                    "{notice}"
+                );
+
+                // Sent back on leaving to a base that is gone: lock it at
+                // `other` from `root`, step back to `root`, remove
+                // `other`, leave.
+                panel.update_in(vcx, |panel, _window, cx| {
+                    panel.toggle_lock_dir_change(cx); // off
+                });
+                enter_dir_named(&panel, vcx, "other");
+                panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock_dir_change(cx));
+                let table = panel.read_with(vcx, |panel, _| panel.tabs[0].table.clone());
+                table.update_in(vcx, |t, window, cx| {
+                    t.navigate_to_path(root.path().to_path_buf(), window, cx)
+                });
+                vcx.run_until_parked();
+                std::fs::remove_dir(&other).unwrap();
+                panel.update_in(vcx, |panel, window, cx| panel.next_tab(window, cx));
+                wait_until(vcx, |vcx| {
+                    lock_of(&panel, vcx, 0)
+                        == TabLock::DirChangesAllowed {
+                            base: root.path().to_path_buf(),
+                        }
+                });
+                assert_eq!(current_dir_of(&panel, vcx, 0), root.path());
             },
         );
     }
