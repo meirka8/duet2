@@ -901,6 +901,22 @@ does not do:
   through a symlink watches the directory the link pointed to when the
   watch was set up; if the link is retargeted, the panel follows the new
   target only on the next navigation or F2.
+- **Between reading a listing and the watch starting, only entries added,
+  removed or renamed are caught** (the directory's modification time is
+  compared, to avoid listing every directory twice per navigation); a
+  file rewritten in place in that window (tens of milliseconds) shows its
+  new size only on the next change or F2. A tab shown again is compared
+  entry by entry.
+- **`rmdir d && mkdir d` on an empty shown directory that something
+  else holds open** (a shell's working directory) produces no inotify
+  event at all, so the panel keeps watching the old, deleted directory
+  until the next F2 or navigation (an F2 notices the new inode and
+  re-points the watch). With entries in `d`, their removal is reported
+  and the panel re-points by itself.
+- **If no ancestor of a vanished directory can be listed** (the whole
+  mount is gone), the panel keeps the listing, says the folder can't be
+  reached, and stops following it until it navigates. This case has no
+  automated test.
 - **Names that are not valid UTF-8** are compared as the listing stores
   them (with invalid bytes replaced), so two names in one directory that
   differ only in invalid bytes are one name to live refresh: selecting
