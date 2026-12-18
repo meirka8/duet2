@@ -772,8 +772,11 @@ come first for that reason; the first of them is closed.
   `feature/G3-stacked-panels`: the target panel draws its cursor as a
   2 px `cursor_inactive` frame; while the command line or a dialog has
   the focus, the panel the user came from stays the active one, cursor,
-  header and border alike); "lock with directory changes allowed" has
-  no behaviour of its own (FR-NAV-03); the footer counted directories in
+  header and border alike); "lock with directory changes allowed" had
+  no behaviour of its own (FR-NAV-03; *closed 2026-12-18*, branch
+  `feature/G3-locked-tab-dir-changes`: such a tab keeps its locked
+  directory and returns to it as TC's does, see the entry below); the
+  footer counted directories in
   "m files" and added a selected directory's inode size to x so x could
   exceed y (FR-SEL-05; *closed 2026-12-17*, branch
   `feature/G3-selection-masks`: files and folders are counted apart and
@@ -781,6 +784,18 @@ come first for that reason; the first of them is closed.
   computed); metadata that
   could not be applied to a copy (xattrs, ACL, ownership) is written to
   stderr, not to the job report (FR-OPS-05).
+- **FR-NAV-03: what differs from TC's "Locked, but directory changes
+  allowed" tabs** (2026-12-18, `feature/G3-locked-tab-dir-changes`).
+  Such a tab returns to its locked directory when it is left for
+  another tab, when its header is clicked while active, on `Ctrl+\`,
+  on `tab.goto_locked_dir` and after a restart, as TC 11 does by
+  default. Not reproduced: TC's option to keep the tab where it was on
+  a tab change ("Return to locked tab root directory on tab change",
+  `DirTabRevert=0`) has no Duet setting; TC's tooltip with both paths
+  is a label instead (`![L+] base › here`); TC marks both lock kinds
+  with `*`, Duet writes `[L]` and `[L+]` so the two can be told apart.
+  The behaviour was taken from TC's change log, not checked against a
+  running TC 11 (design.md Appendix A, A.4).
 - **A job killed just after it finished does not show its report
   again** (found 2026-12-17). Once `JobFinished` is durable, startup
   recovery has nothing to offer for the job: it lists only jobs with
