@@ -189,11 +189,12 @@ pub struct AdaptivePoller {
 }
 
 impl AdaptivePoller {
-    pub fn start(target: Arc<dyn PollableDir>, config: PollConfig) -> Self {
+    /// Fails only if the poll thread cannot be started.
+    pub fn start(target: Arc<dyn PollableDir>, config: PollConfig) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
-        let mut poller = Self::with_sink(target, config, move |update| tx.send(update).is_ok());
+        let mut poller = Self::with_sink(target, config, move |update| tx.send(update).is_ok())?;
         poller.updates = Some(rx);
-        poller
+        Ok(poller)
     }
 
     /// [`Self::start`], handing each update to `sink` on the poll thread;
@@ -202,19 +203,18 @@ impl AdaptivePoller {
         target: Arc<dyn PollableDir>,
         config: PollConfig,
         sink: impl FnMut(WatchUpdate) -> bool + Send + 'static,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let (stop_tx, stop_rx) = mpsc::channel();
         let stats = Arc::new(PollStats::default());
         let thread_stats = Arc::clone(&stats);
         thread::Builder::new()
             .name("duet-index-poll".into())
-            .spawn(move || poll_loop(target, config, stop_rx, thread_stats, sink))
-            .expect("failed to spawn poll thread");
-        AdaptivePoller {
+            .spawn(move || poll_loop(target, config, stop_rx, thread_stats, sink))?;
+        Ok(AdaptivePoller {
             _stop: stop_tx,
             updates: None,
             stats,
-        }
+        })
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<WatchUpdate> {
@@ -343,7 +343,7 @@ mod tests {
             initial_interval: Duration::from_millis(20),
             ..PollConfig::default()
         };
-        let poller = AdaptivePoller::start(target, config);
+        let poller = AdaptivePoller::start(target, config).unwrap();
 
         // Wait for the poller's baseline snapshot before introducing the
         // change: thread-spawn scheduling is not instant, and without
@@ -397,7 +397,7 @@ mod tests {
             initial_interval: Duration::from_millis(20),
             ..PollConfig::default()
         };
-        let poller = AdaptivePoller::start(target, config);
+        let poller = AdaptivePoller::start(target, config).unwrap();
 
         // Let it run idle (nothing changes) for ~1s of wall time so the
         // interval backs off toward max_interval and several polls
