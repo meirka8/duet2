@@ -8446,6 +8446,56 @@ mod tests {
         });
     }
 
+    /// FR-NAV-03 with Ctrl+Right: into a locked target tab the directory
+    /// opens in a new tab of the target panel and the locked tab stays;
+    /// into a tab locked with directory changes allowed it opens in that
+    /// tab itself.
+    #[gpui::test]
+    fn ctrl_right_into_a_locked_target_tab_follows_its_lock_kind(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (root, left, right) = transfer_fixture(&workspace, vcx, "a");
+            let a = root.path().join("a");
+            let right_panel = workspace.read_with(vcx, |ws, _| ws.right_panel.clone());
+            let right_before = current_dir_of(vcx, &right);
+
+            right_panel.update(vcx, |panel, cx| panel.toggle_lock(cx));
+            vcx.simulate_keystrokes("ctrl-right");
+            wait_until(vcx, |vcx| {
+                right_panel.read_with(vcx, |panel, cx| {
+                    panel.active_table().read(cx).current_dir() == a
+                })
+            });
+            assert_eq!(
+                current_dir_of(vcx, &right),
+                right_before,
+                "the locked tab stays where it is"
+            );
+            let tab_count = |vcx: &mut VisualTestContext| {
+                right_panel.read_with(vcx, |panel, cx| panel.snapshot(cx).tabs.len())
+            };
+            assert_eq!(tab_count(vcx), 2);
+
+            // The new tab is unlocked; lock it at `a` with directory
+            // changes allowed and transfer `root` (cursor on a file).
+            right_panel.update(vcx, |panel, cx| panel.toggle_lock_dir_change(cx));
+            let new_tab = right_panel.read_with(vcx, |panel, _| panel.active_table().clone());
+            left.update(vcx, |table, cx| {
+                table.state_entity().update(cx, |state, _| {
+                    assert!(
+                        state
+                            .delegate_mut()
+                            .select_row_by_name_row("f.txt")
+                            .is_some()
+                    );
+                });
+            });
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-right");
+            wait_until(vcx, |vcx| current_dir_of(vcx, &new_tab) == root.path());
+            assert_eq!(tab_count(vcx), 2, "navigated in place, no new tab");
+        });
+    }
+
     /// With text in the command line Ctrl+Left/Right do not transfer (TC
     /// moves the command-line cursor then).
     #[gpui::test]
