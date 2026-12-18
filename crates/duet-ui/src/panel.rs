@@ -1588,6 +1588,49 @@ mod tests {
         );
     }
 
+    /// T-4.3.2's AC, "20 tabs restore correctly after a restart": a panel
+    /// of 20 tabs, in all three lock states, saved and rebuilt from the
+    /// snapshot (the restart) has the same directories, locks, locked
+    /// directories and active tab.
+    #[gpui::test]
+    fn twenty_tabs_restore_through_a_snapshot(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let tabs: Vec<SessionTab> = (0..20)
+            .map(|i| {
+                let dir = root.path().join(format!("d{i:02}"));
+                std::fs::create_dir(&dir).unwrap();
+                session_tab(dir, i % 3 != 0, i % 3 == 2)
+            })
+            .collect();
+        let expected = tabs.clone();
+        let mut saved = None;
+        with_panel(cx, tabs, 13, |panel, vcx| {
+            saved = Some(panel.read_with(vcx, |panel, cx| panel.snapshot(cx)));
+        });
+        let saved = saved.unwrap();
+        assert_eq!(saved.active_tab, 13);
+        let pairs = |tabs: &[SessionTab]| -> Vec<(PathBuf, bool, bool)> {
+            tabs.iter()
+                .map(|t| (t.dir.clone(), t.locked, t.lock_dir_change))
+                .collect()
+        };
+        assert_eq!(pairs(&saved.tabs), pairs(&expected));
+
+        with_panel(cx, saved.tabs, saved.active_tab, |panel, vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                assert_eq!(panel.active, 13);
+                assert_eq!(panel.tabs.len(), 20);
+                for (tab, want) in panel.tabs.iter().zip(&expected) {
+                    assert_eq!(tab.table.read(cx).current_dir(), want.dir);
+                    assert_eq!(
+                        tab.lock,
+                        TabLock::from_flags(want.locked, want.lock_dir_change, &want.dir)
+                    );
+                }
+            });
+        });
+    }
+
     /// A plain locked tab is unchanged by the new kind: entering a
     /// directory still opens a new, unlocked tab, and the locked one
     /// never moves (the `NavigateRoot` variant is
