@@ -2323,6 +2323,10 @@ impl Workspace {
                 panel.update(cx, |panel, cx| panel.toggle_lock_dir_change(cx));
                 true
             }
+            "tab.goto_locked_dir" => {
+                panel.update(cx, |panel, cx| panel.go_to_locked_dir(window, cx));
+                true
+            }
             "tab.move_left" => {
                 panel.update(cx, |panel, cx| panel.move_active_left(cx));
                 true
