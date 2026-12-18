@@ -617,13 +617,12 @@ produced a wrong result from an operation that reported success, and
 come first for that reason; all three are closed (PRs #85, #89, #90).
 
 **Status on 2026-12-18** (`main` at `7169cf9`; G3 gate report "Update,
-18 December"): every entry below is closed except the four marked
-**Open**: "lock with directory changes allowed" (FR-NAV-03, now the one
-P0 clause the gate report counts as not met, pending its branch), metadata failures going to
-stderr (FR-OPS-05), a setting changed by another program being lost,
-and a job killed just after it finished not showing its report again.
-The watcher, still open under FR-SEL-04 at `7169cf9`, was connected by
-PR #100 (merged 2026-12-18).
+18 December"): every entry below is closed except the three marked
+**Open**: metadata failures going to stderr (FR-OPS-05), a setting
+changed by another program being lost, and a job killed just after it
+finished not showing its report again. Closed after `7169cf9`: the
+watcher under FR-SEL-04 by PR #100, and FR-NAV-03's locked tabs by
+PR #101 (both merged 2026-12-18).
 
 - **FR-OPS-01: a copy or move left out symlinks and special files and
   said nothing.** *Closed 2026-12-17 by PR #85*: symlinks are recreated
@@ -792,15 +791,37 @@ PR #100 (merged 2026-12-18).
   selected directory's inode size to x, so x could exceed y.** *Closed
   2026-12-17 by PR #92*: files and folders are counted apart and no byte
   figure includes a directory's inode size, only a size Space computed.
-- **Open: FR-NAV-03, "lock with directory changes allowed" has no
-  behaviour of its own.** The flag is stored, persisted and toggled, but
-  the tab then navigates like an unlocked one and has no base directory
-  to return to, which is the TC behaviour the requirement names. The G3
-  gate report (18 December) counts it as the one P0 clause not met.
-  *Pending branch `feature/G3-locked-tab-dir-changes`* (PR to come):
-  TC's three exclusive lock states, returning to the base directory on
-  a tab switch, a header click, `tab.goto_locked_dir`, `Ctrl+\` and a
-  restart.
+- **FR-NAV-03: "lock with directory changes allowed" had no behaviour
+  of its own.** *Closed 2026-12-18 by PR #101
+  (`feature/G3-locked-tab-dir-changes`)*: such a tab keeps its locked
+  directory and returns to it as TC's does; what differs from TC is in
+  the entry below.
+- **FR-NAV-03: what differs from TC's "Locked, but directory changes
+  allowed" tabs** (2026-12-18, `feature/G3-locked-tab-dir-changes`).
+  Such a tab returns to its locked directory when it is left for
+  another tab, when its header is clicked while active, on `Ctrl+\`,
+  on `tab.goto_locked_dir` and after a restart, as TC 11 does by
+  default. Not reproduced: TC's option to keep the tab where it was on
+  a tab change ("Return to locked tab root directory on tab change",
+  `DirTabRevert=0`) has no Duet setting; TC's tooltip with both paths
+  is a label instead (`![L+] base › here`, the second part cut with an
+  ellipsis); TC marks both lock kinds with `*`, Duet writes `[L]` and
+  `[L+]` so the two can be told apart; TC keeps a directory other than
+  the locked one through a restart made with `cm_Exit 1`/`2` (its
+  restart command), Duet has no such restart and always restores such a
+  tab at its locked directory. Duet's own rule, owner decision (G3
+  review): when the locked directory is deleted or renamed away while
+  the tab shows it (also when the tab is sent back to it), the tab walks up to the nearest folder that can
+  be listed, as any panel does, and that folder becomes its locked
+  directory; the usual "no longer exists" notice adds "this tab's
+  locked folder is now ...". At start-up the existing rule for every
+  tab applies instead: an `[L+]` tab is saved at its locked directory,
+  and if that directory no longer exists the tab is not restored, like
+  any other saved tab whose directory is gone (`resolve_panel_session`);
+  the owner confirmed this rule on 2026-12-18 and it stays as is. What TC does in either case is
+  not known. The
+  behaviour was taken from TC's change log, not checked against a
+  running TC 11 (design.md Appendix A, A.4).
 - **Open: FR-OPS-05, metadata that could not be applied to a copy**
   (xattrs, ACL, ownership) is written to stderr, not to the job report.
 - **Open: a job killed just after it finished does not show its report

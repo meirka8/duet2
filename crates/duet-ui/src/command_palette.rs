@@ -20,7 +20,8 @@
 //! already have a real implementation reachable elsewhere in `duet-ui` --
 //! today, the T-4.3.2 tab commands with no `keymap-tc.csv` binding of
 //! their own (`tab.duplicate`, `tab.lock`, `tab.lock_dir_change`,
-//! `tab.close_others`, `tab.move_left`, `tab.move_right`), plus the
+//! `tab.goto_locked_dir`, `tab.close_others`, `tab.move_left`,
+//! `tab.move_right`), plus the
 //! already-bound tab/focus commands (included so the palette can invoke
 //! *anything* reachable, not just the newly-unlocked ones -- standard
 //! command-palette behaviour, e.g. VSCode's palette can run a command

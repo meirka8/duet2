@@ -83,9 +83,17 @@ fn default_true() -> bool {
 /// T-4.2.5 added `view` once view modes existed to persist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTab {
+    /// The tab's directory. For a tab locked with directory changes
+    /// allowed (`lock_dir_change`), its locked directory -- the one TC
+    /// restores such a tab at after a restart -- not the directory it
+    /// was showing when saved; `duet-ui` reads it back as the lock's
+    /// base. No separate base field: the file stays the shape T-4.3.2
+    /// wrote, so older and newer builds read each other's files alike.
     pub dir: PathBuf,
     #[serde(default)]
     pub locked: bool,
+    /// "Locked, but directory changes allowed" (FR-NAV-03). Implies
+    /// `locked`; `duet-ui` treats it as set even when `locked` is not.
     #[serde(default)]
     pub lock_dir_change: bool,
     /// The name of the entry under the cursor when last saved. `None` for
@@ -338,6 +346,20 @@ mod tests {
         let known: SessionTab =
             serde_json::from_str(r#"{"dir":"/a","sort_column":"Extension"}"#).unwrap();
         assert_eq!(known.sort_column, SessionSortColumn::Extension);
+    }
+
+    /// FR-NAV-03: a "locked, but directory changes allowed" tab is stored
+    /// at its locked directory, in the same two flags and `dir` T-4.3.2
+    /// already wrote, so such a tab from a T-4.3.2-era file -- no
+    /// cursor, sort or view fields -- loads unchanged.
+    #[test]
+    fn a_t_4_3_2_lock_dir_change_tab_still_loads() {
+        let tab: SessionTab =
+            serde_json::from_str(r#"{"dir":"/a","locked":true,"lock_dir_change":true}"#).unwrap();
+        assert_eq!(tab.dir, PathBuf::from("/a"));
+        assert!(tab.locked && tab.lock_dir_change);
+        assert_eq!(tab.cursor_name, None);
+        assert_eq!(tab.view, "full");
     }
 
     /// FR-NAV-06: an unsorted tab is stored as `"Name"` plus a flag, so a
