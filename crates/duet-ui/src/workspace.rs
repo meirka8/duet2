@@ -15898,6 +15898,73 @@ mod tests {
         });
     }
 
+    /// T-3.2.5: `rm -rf d && mkdir d` on the shown directory -- the
+    /// reread succeeds (there is a `d` again), and the watch, which was on
+    /// the deleted directory, is pointed at the new one: changes in it
+    /// keep showing up. The old directory is held open meanwhile (as a
+    /// shell whose working directory it is would), so inotify never
+    /// reports it deleted: the new directory is told apart by its inode.
+    #[gpui::test]
+    fn a_replaced_directory_keeps_being_followed(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("d");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("old.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, &dir);
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, &dir);
+
+            let hold = std::fs::File::open(&dir).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &table).is_empty()
+                    && table.read_with(vcx, |t, _| {
+                        t.live_rereads() >= 1 && t.watching() == Some((dir.as_path(), true))
+                    })
+            });
+            table.read_with(vcx, |t, _| assert_eq!(t.current_dir(), dir.as_path()));
+
+            std::fs::write(dir.join("new.txt"), b"x").unwrap();
+            wait_until_live(vcx, |vcx| table_names(vcx, &table) == ["new.txt"]);
+            drop(hold);
+        });
+    }
+
+    /// T-3.2.5: a walk up out of a vanished directory that lands after the
+    /// tab has moved on decides nothing, and does not stop the walk for
+    /// the directory the tab shows now.
+    #[gpui::test]
+    fn a_stale_walk_up_does_not_block_a_newer_one(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let a = root.path().join("a");
+            let x = root.path().join("x");
+            let b = x.join("b");
+            std::fs::create_dir(&a).unwrap();
+            std::fs::create_dir_all(&b).unwrap();
+            focus_left_panel_at(&workspace, vcx, &a);
+            let table = left_active_table(&workspace, vcx);
+
+            // A walk for `a` starts; before it lands the tab goes to `b`,
+            // which then vanishes too.
+            table.update(vcx, |t, cx| t.relocate_for_test(cx));
+            table.update_in(vcx, |t, window, cx| {
+                t.navigate_to_path(b.clone(), window, cx)
+            });
+            std::fs::remove_dir(&b).unwrap();
+            table.update(vcx, |t, cx| t.relocate_for_test(cx));
+
+            wait_until_live(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.current_dir() == x.as_path())
+            });
+            // `a`'s walk (which would have led to `root`) changed nothing.
+            wait_for_watch(vcx, &table, &x);
+            table.read_with(vcx, |t, _| assert_eq!(t.current_dir(), x.as_path()));
+        });
+    }
+
     /// T-3.2.5: a directory replaced by a file of the same name
     /// (`ENOTDIR`): the panel moves up with the cursor on that name.
     #[gpui::test]

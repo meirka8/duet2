@@ -3289,17 +3289,30 @@ struct LiveState {
     changes: PendingChanges,
     /// The listing generation of the reread (live or F2) being read, if any.
     in_flight: Option<u64>,
-    /// The fingerprint of the listing shown and the directory it is of,
-    /// recorded off the UI thread by every load; compared with the disk
-    /// when the tab is shown again and when its watch is in place.
-    listing: Option<(PathBuf, ListingFingerprint)>,
-    /// A disk check is due once the listing that is loading lands.
-    verify_after_load: bool,
-    /// The directory found unreadable; not watched again until the tab
-    /// navigates.
+    /// What the listing shown was, and of which directory: recorded off
+    /// the UI thread by every load; checked against the disk when the
+    /// watch is in place, and in full when the tab is shown again.
+    listing: Option<(PathBuf, ListingSnap)>,
+    /// The watch reported `Ready` (with this sequence number) while a
+    /// listing was loading: check once it lands.
+    pending_ready: Option<u64>,
+    /// The next `Ready` check compares the whole listing with the disk:
+    /// the tab was hidden, and anything may have happened meanwhile.
+    full_check: bool,
+    /// The watch reported a change of the watched directory itself (it
+    /// was removed, renamed or replaced): once a reread finds a directory
+    /// there again, the watch is pointed at that one.
+    rewatch: bool,
+    /// `(dev, ino)` of the directory the watch is on, from its `Ready`. A
+    /// listing of a different one means the directory was replaced --
+    /// which inotify does not report while anything (a shell's working
+    /// directory) still holds the old one -- and the watch is re-pointed.
+    watched_id: Option<(u64, u64)>,
+    /// The directory found unreadable or unreachable; not watched again
+    /// until the tab navigates.
     denied: Option<PathBuf>,
-    /// Moving up out of a vanished directory is under way.
-    relocating: bool,
+    /// The vanished directory being walked up from, if any.
+    relocating: Option<PathBuf>,
     /// When the free-space figure was last refreshed by a live reread.
     volume_refreshed: Option<Instant>,
     /// The window, for the notices live refresh shows.
@@ -5183,6 +5196,7 @@ impl FileTable {
         }
         self.live.visible = visible;
         if visible {
+            self.live.full_check = true;
             self.restart_live_watch(cx);
         } else {
             // The panel's watch is the newly visible tab's now.
@@ -5265,6 +5279,7 @@ impl FileTable {
         self.live.throttle.clear();
         self.live.changes.clear();
         self.live.watching = None;
+        self.live.watched_id = None;
         if !self.live.enabled || !self.live.visible || self.fed.is_some() {
             return;
         }
@@ -5285,21 +5300,32 @@ impl FileTable {
         let watched = self.live.watching.as_ref().map(|(dir, _)| dir.clone());
         match event {
             LiveEvent::Changed { dir, update } if Some(&dir) == watched.as_ref() => {
+                if let WatchUpdate::Changed(paths) = &update
+                    && paths.contains(&dir)
+                {
+                    self.live.rewatch = true;
+                }
                 self.live.changes.add(&dir, update);
                 self.live_signal(cx);
             }
-            LiveEvent::Ready { dir, polling } if Some(&dir) == watched.as_ref() => {
+            LiveEvent::Ready {
+                dir,
+                polling,
+                seq,
+                dir_id,
+            } if Some(&dir) == watched.as_ref() => {
                 if let Some((_, ready)) = &mut self.live.watching {
                     *ready = Some(polling);
                 }
+                self.live.watched_id = dir_id;
                 cx.notify();
                 // A change made after the listing was read and before the
                 // watch was in place would otherwise be missed -- and a
                 // tab shown again may show something long gone.
                 if self.state.read(cx).delegate().loading {
-                    self.live.verify_after_load = true;
+                    self.live.pending_ready = Some(seq);
                 } else {
-                    self.verify_listing(cx);
+                    self.ready_check(seq, cx);
                 }
             }
             LiveEvent::Failed { dir, failure } if Some(&dir) == watched.as_ref() => {
@@ -5309,18 +5335,75 @@ impl FileTable {
         }
     }
 
-    /// A load of `dir` landed with this fingerprint (every load reports
-    /// here); runs a disk check that was waiting for it.
-    fn listing_loaded(
-        &mut self,
-        dir: PathBuf,
-        fingerprint: ListingFingerprint,
-        cx: &mut Context<Self>,
-    ) {
-        self.live.listing = Some((dir, fingerprint));
-        if std::mem::take(&mut self.live.verify_after_load) {
-            self.verify_listing(cx);
+    /// A load of `dir` landed (every load reports here): re-points a
+    /// watch whose directory was replaced, and runs a check that was
+    /// waiting for it.
+    fn listing_loaded(&mut self, dir: PathBuf, snap: ListingSnap, cx: &mut Context<Self>) {
+        let current = dir == self.current_dir;
+        self.live.listing = Some((dir, snap));
+        let replaced = matches!(
+            (snap.dir_id, self.live.watched_id),
+            (Some(listed), Some(watched)) if listed != watched
+        );
+        let rewatch = std::mem::take(&mut self.live.rewatch) || replaced;
+        if current && rewatch && self.live.watching.is_some() {
+            // `rm -rf d && mkdir d`, or `d` renamed away and made again:
+            // the old watch is on a deleted or moved directory.
+            self.restart_live_watch(cx);
+            return;
         }
+        if let Some(seq) = self.live.pending_ready.take() {
+            self.ready_check(seq, cx);
+        }
+    }
+
+    /// The watch is in place (its `Ready` carried `seq`): makes sure no
+    /// change slipped in between reading the listing shown and the watch
+    /// starting. A listing read after the watch was in place is fine as
+    /// it is; otherwise the directory's modification time is compared
+    /// with the one taken when that listing began (one `stat`, not a
+    /// second listing per navigation), and a tab shown again is compared
+    /// entry by entry, since a file may have changed size or time.
+    fn ready_check(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let full = std::mem::take(&mut self.live.full_check);
+        let shown = self
+            .live
+            .listing
+            .as_ref()
+            .filter(|(dir, _)| *dir == self.current_dir)
+            .map(|(_, snap)| *snap);
+        let Some(shown) = shown.filter(|_| !full) else {
+            self.verify_listing(cx);
+            return;
+        };
+        if shown.seq > seq {
+            return;
+        }
+        let dir = self.current_dir.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stat_dir = dir.clone();
+        self.tokio_handle.spawn_blocking(move || {
+            let _ = tx.send(dir_mtime(&stat_dir));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(now) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.current_dir != dir || !this.live.visible {
+                    return;
+                }
+                match now {
+                    Ok(mtime) if Some(mtime) == shown.dir_mtime => {}
+                    Ok(_) => {
+                        this.live.changes.add(&dir, WatchUpdate::RescanNeeded);
+                        this.live_signal(cx);
+                    }
+                    Err(err) => this.listing_failed(&dir, ListFailure::of_io(&err), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Lists `current_dir` off the UI thread and compares it with what the
@@ -5346,8 +5429,13 @@ impl FileTable {
                 }
                 match result {
                     Ok(fingerprint) => {
-                        let shown = this.live.listing.as_ref();
-                        if shown != Some(&(dir.clone(), fingerprint)) {
+                        let shown = this
+                            .live
+                            .listing
+                            .as_ref()
+                            .filter(|(at, _)| *at == dir)
+                            .map(|(_, snap)| snap.fingerprint);
+                        if shown != Some(fingerprint) {
                             this.live.changes.add(&dir, WatchUpdate::RescanNeeded);
                             this.live_signal(cx);
                         }
@@ -5370,12 +5458,7 @@ impl FileTable {
                 if self.live.denied.as_deref() == Some(dir) {
                     return;
                 }
-                self.live.denied = Some(dir.to_path_buf());
-                self.live.watching = None;
-                self.live.throttle.clear();
-                if let Some(watch) = &self.live.panel_watch {
-                    watch.point_at(None, &self.tokio_handle);
-                }
+                self.stop_following(dir, cx);
                 let name = display_name(dir);
                 self.live_notice(
                     format!(
@@ -5396,11 +5479,11 @@ impl FileTable {
     /// can be listed and show it, with the cursor on the vanished child's
     /// name if an entry of that name is there, and say so in a notice.
     fn directory_gone(&mut self, cx: &mut Context<Self>) {
-        if self.live.relocating {
+        if self.live.relocating.as_deref() == Some(self.current_dir.as_path()) {
             return;
         }
-        self.live.relocating = true;
         let gone = self.current_dir.clone();
+        self.live.relocating = Some(gone.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let walk_from = gone.clone();
         self.tokio_handle.spawn_blocking(move || {
@@ -5414,11 +5497,22 @@ impl FileTable {
         cx.spawn(async move |this, cx| {
             let found = rx.await.ok().flatten();
             let _ = this.update(cx, |this, cx| {
-                this.live.relocating = false;
+                // A walk for a directory the tab has since left decides
+                // nothing, and must not clear a newer walk's mark.
                 if this.current_dir != gone {
-                    return; // the user went elsewhere meanwhile
+                    return;
                 }
+                this.live.relocating = None;
                 let Some(target) = found else {
+                    // Not even `/` can be listed: keep what is shown and
+                    // stop following it, as for an unreadable directory.
+                    this.stop_following(&gone, cx);
+                    let message = format!(
+                        "\u{201c}{}\u{201d} can\u{2019}t be reached; the panel shows it as it \
+                         was and stopped following it.",
+                        gone.display()
+                    );
+                    this.live_notice(message, true, cx);
                     return;
                 };
                 let child = gone
@@ -5438,6 +5532,24 @@ impl FileTable {
         .detach();
     }
 
+    /// Stops watching `dir` until the tab navigates; the listing stays.
+    fn stop_following(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.live.denied = Some(dir.to_path_buf());
+        self.live.watching = None;
+        self.live.throttle.clear();
+        if let Some(watch) = &self.live.panel_watch {
+            watch.point_at(None, &self.tokio_handle);
+        }
+        cx.notify();
+    }
+
+    /// Starts [`Self::directory_gone`]'s walk up for the shown directory,
+    /// as if it had vanished.
+    #[cfg(test)]
+    pub(crate) fn relocate_for_test(&mut self, cx: &mut Context<Self>) {
+        self.directory_gone(cx);
+    }
+
     /// Shows `message` as a non-modal notice in this tab's window.
     fn live_notice(&mut self, message: String, warning: bool, cx: &mut Context<Self>) {
         tracing::info!(target: "duet_ui::file_table", "{message}");
@@ -5455,6 +5567,9 @@ impl FileTable {
                 } else {
                     Notification::info(message)
                 };
+                // One live-refresh notice at a time: a newer one replaces
+                // it rather than stacking.
+                let notification = notification.id::<LiveRefreshNotice>();
                 window.push_notification(notification, cx);
             });
         });
@@ -5736,7 +5851,10 @@ impl FileTable {
         self.current_dir = dir.clone();
         self.live.denied = None;
         self.live.listing = None;
-        self.live.verify_after_load = false;
+        self.live.pending_ready = None;
+        self.live.full_check = false;
+        self.live.rewatch = false;
+        self.live.relocating = None;
         self.restart_live_watch(cx);
         cx.emit(FileTableEvent::DirectoryChanged);
         let (generation, sort_options) = self.state.update(cx, |state, cx| {
@@ -6341,7 +6459,7 @@ fn spawn_directory_load(
     let rx = spawn_listing(dir.clone(), &tokio_handle);
 
     cx.spawn(async move |this, cx| {
-        let (entries, fingerprint) = match rx.await {
+        let (entries, snap) = match rx.await {
             Ok(Ok(listing)) => listing,
             Ok(Err(err)) => {
                 tracing::warn!(
@@ -6419,7 +6537,7 @@ fn spawn_directory_load(
                     target: "duet_ui::file_table",
                     "directory listing loaded: {entry_count} entries"
                 );
-                let _ = this.update(cx, |this, cx| this.listing_loaded(dir, fingerprint, cx));
+                let _ = this.update(cx, |this, cx| this.listing_loaded(dir, snap, cx));
             }
             Ok(false) => {}
             Err(_) => {
@@ -6433,19 +6551,68 @@ fn spawn_directory_load(
     .detach();
 }
 
-/// A listing and its fingerprint, or why there is none.
-type Listing = Result<(Vec<DirEntry>, ListingFingerprint), ListError>;
+/// A listing and what live refresh needs to know about it, or why there
+/// is none.
+type Listing = Result<(Vec<DirEntry>, ListingSnap), ListError>;
 
-/// Lists `dir` on the core runtime and fingerprints it there.
+/// What live refresh (T-3.2.5) keeps about the listing a tab shows.
+#[derive(Debug, Clone, Copy)]
+struct ListingSnap {
+    fingerprint: ListingFingerprint,
+    /// [`crate::live_refresh::next_seq`] when the read began.
+    seq: u64,
+    /// The directory's modification time when the read began.
+    dir_mtime: Option<(i64, i64)>,
+    /// The directory's `(dev, ino)` when the read began.
+    dir_id: Option<(u64, u64)>,
+}
+
+/// Marks the notices live refresh shows, so a newer one replaces the last.
+struct LiveRefreshNotice;
+
+/// `dir`'s modification time, seconds and nanoseconds.
+fn dir_mtime(dir: &Path) -> std::io::Result<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(dir)?;
+    Ok((meta.mtime(), meta.mtime_nsec()))
+}
+
+/// A directory's modification time: seconds and nanoseconds.
+type DirMtime = (i64, i64);
+
+/// A directory's identity: `(dev, ino)`.
+type DirId = (u64, u64);
+
+/// `dir`'s modification time and `(dev, ino)`.
+fn dir_stamp(dir: &Path) -> (Option<DirMtime>, Option<DirId>) {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::metadata(dir) {
+        Ok(meta) => (
+            Some((meta.mtime(), meta.mtime_nsec())),
+            Some((meta.dev(), meta.ino())),
+        ),
+        Err(_) => (None, None),
+    }
+}
+
+/// Lists `dir` on the core runtime and fingerprints it there, noting
+/// when the read began and the directory's modification time then.
 fn spawn_listing(
     dir: PathBuf,
     tokio_handle: &tokio::runtime::Handle,
 ) -> tokio::sync::oneshot::Receiver<Listing> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
+        let seq = crate::live_refresh::next_seq();
+        let (dir_mtime, dir_id) = dir_stamp(&dir);
         let result = list_directory(dir).await.map(|entries| {
-            let fingerprint = ListingFingerprint::of(&entries);
-            (entries, fingerprint)
+            let snap = ListingSnap {
+                fingerprint: ListingFingerprint::of(&entries),
+                seq,
+                dir_mtime,
+                dir_id,
+            };
+            (entries, snap)
         });
         let _ = tx.send(result);
     });
@@ -6505,9 +6672,9 @@ fn spawn_reread(
             Err(_) => None,
         };
         let started = Instant::now();
-        let mut fingerprint = None;
-        let applied = listing.and_then(|(entries, print)| {
-            fingerprint = Some(print);
+        let mut snap = None;
+        let applied = listing.and_then(|(entries, listed)| {
+            snap = Some(listed);
             state
                 .update(cx, |state, cx| {
                     let visible = state.visible_range().rows().clone();
@@ -6554,9 +6721,9 @@ fn spawn_reread(
         let cost = (applied == Some(true)).then(|| started.elapsed());
         let _ = this.update(cx, |this, cx| {
             if applied == Some(true)
-                && let Some(fingerprint) = fingerprint
+                && let Some(snap) = snap
             {
-                this.listing_loaded(dir, fingerprint, cx);
+                this.listing_loaded(dir, snap, cx);
             }
             this.live_reread_done(generation, cost.filter(|_| reread.live));
         });

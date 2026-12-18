@@ -34,7 +34,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,14 @@ const MAX_TRACKED_NAMES: usize = 4096;
 /// with many windows and a low limit gets one warning, not one per
 /// navigation.
 static WATCH_LIMIT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// A process-wide increasing number, to order "the watch was in place"
+/// against "a listing began reading" ([`LiveEvent::Ready`]).
+pub(crate) fn next_seq() -> u64 {
+    SEQ.fetch_add(1, Ordering::SeqCst)
+}
 
 /// Why a directory could not be listed or watched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +121,17 @@ pub(crate) enum LiveEvent {
     /// The watch of `dir` is in place: changes made from now on are
     /// reported. `polling`: by an [`AdaptivePoller`] (a network or FUSE
     /// mount, or out of inotify watches), so possibly seconds late.
-    Ready { dir: PathBuf, polling: bool },
+    /// `seq`: from [`next_seq`], taken once the watch was in place -- a
+    /// listing whose read began with a later number already saw every
+    /// change the watch could have missed.
+    /// `dir_id`: the watched directory's `(dev, ino)` -- a listing of a
+    /// different one means the directory was replaced since.
+    Ready {
+        dir: PathBuf,
+        polling: bool,
+        seq: u64,
+        dir_id: Option<(u64, u64)>,
+    },
     /// `dir` could not be watched.
     Failed { dir: PathBuf, failure: ListFailure },
 }
@@ -200,7 +218,23 @@ fn setup_loop(inner: &Arc<Inner>) {
             let desired = lock(&inner.desired);
             (desired.dir.clone(), desired.request)
         };
-        apply(inner, dir);
+        // A panic in one setup must not leave `setup_running` set, which
+        // would stop the panel's watch from ever being pointed again.
+        let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            apply(inner, dir.clone());
+        }));
+        if applied.is_err() {
+            tracing::error!(
+                target: "duet_ui::live_refresh",
+                "setting up the directory watch panicked; live refresh is off for this directory"
+            );
+            if let Some(dir) = dir {
+                let _ = inner.tx.send(LiveEvent::Failed {
+                    dir,
+                    failure: ListFailure::Other,
+                });
+            }
+        }
         let mut desired = lock(&inner.desired);
         if desired.request == request {
             desired.setup_running = false;
@@ -270,8 +304,7 @@ fn apply(inner: &Arc<Inner>, dir: Option<PathBuf>) {
             }
         }
     }
-    let polling = !inotify || remote;
-    if polling {
+    if !inotify || remote {
         let same = backend.poller.as_ref().is_some_and(|(at, _)| *at == dir);
         if !same {
             let tx = inner.tx.clone();
@@ -289,11 +322,26 @@ fn apply(inner: &Arc<Inner>, dir: Option<PathBuf>) {
                     .is_ok()
                 },
             );
-            backend.poller = Some((dir.clone(), poller));
+            match poller {
+                Ok(poller) => backend.poller = Some((dir.clone(), poller)),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "duet_ui::live_refresh",
+                        "cannot start polling {}: {err}",
+                        dir.display()
+                    );
+                    backend.poller = None;
+                    if !inotify {
+                        fail(ListFailure::Other);
+                        return;
+                    }
+                }
+            }
         }
     } else {
         backend.poller = None;
     }
+    let polling = backend.poller.is_some();
     drop(backend);
     *lock(&inner.target) = Some(dir.clone());
     tracing::debug!(
@@ -303,7 +351,16 @@ fn apply(inner: &Arc<Inner>, dir: Option<PathBuf>) {
         "watching {}",
         dir.display()
     );
-    let _ = inner.tx.send(LiveEvent::Ready { dir, polling });
+    let dir_id = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(&dir).ok().map(|m| (m.dev(), m.ino()))
+    };
+    let _ = inner.tx.send(LiveEvent::Ready {
+        dir,
+        polling,
+        seq: next_seq(),
+        dir_id,
+    });
 }
 
 /// The inotify watcher's sink: labels an update with the directory being
@@ -718,7 +775,7 @@ mod tests {
         let (watch, mut rx) = PanelWatch::new();
 
         watch.point_at(Some(one.path().to_path_buf()), rt.handle());
-        let LiveEvent::Ready { dir, polling } = next_event(&mut rx) else {
+        let LiveEvent::Ready { dir, polling, .. } = next_event(&mut rx) else {
             panic!("expected Ready");
         };
         assert_eq!((dir.as_path(), polling), (one.path(), false));
