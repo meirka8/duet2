@@ -1074,9 +1074,9 @@ pub struct Workspace {
     /// Which panel a palette-invoked tab command applies to -- captured
     /// once, at `open_command_palette` time (before focus moves onto the
     /// palette's own query input, at which point neither panel would
-    /// read as focused any more). Defaults to the left panel if,
-    /// somehow, neither panel had focus when the palette opened (e.g. it
-    /// was invoked while the command line had focus).
+    /// read as focused any more). When neither panel had focus as the
+    /// palette opened (it was invoked from the command line, say), the
+    /// active panel (`focused_panel_side`'s fallback).
     palette_target_panel: PanelSide,
 
     /// `~/.config/duet/hotlist.toml`, or `None` if `$HOME`/
@@ -1400,6 +1400,18 @@ pub(crate) enum NoticeLevel {
     Success,
     Warning,
     Error,
+}
+
+/// The toast after copy names / copy paths. Whole sentences per count
+/// (one message id each once Fluent lands, T-9.1.14), never assembled
+/// from fragments.
+fn copied_text_notice(count: usize, names_only: bool) -> String {
+    match (names_only, count) {
+        (true, 1) => "Copied 1 name".to_string(),
+        (true, n) => format!("Copied {n} names"),
+        (false, 1) => "Copied 1 path".to_string(),
+        (false, n) => format!("Copied {n} paths"),
+    }
 }
 
 /// One deferred toast -- see [`Workspace::pending_notice`]'s doc comment
@@ -2090,16 +2102,9 @@ impl Workspace {
             return;
         }
 
-        self.palette_target_panel = if self
-            .right_panel
-            .read(cx)
-            .active_focus_handle(cx)
-            .is_focused(window)
-        {
-            PanelSide::Right
-        } else {
-            PanelSide::Left
-        };
+        // The palette is not open yet, so this is the focused panel, or
+        // the active one when the focus is elsewhere (the command line).
+        self.palette_target_panel = self.focused_panel_side(window, cx);
         self.palette_previous_focus = window.focused(cx);
 
         let index = self.palette_index.clone();
@@ -2191,23 +2196,23 @@ impl Workspace {
                 true
             }
             "clipboard.copy" => {
-                self.copy_files_to_clipboard(false, window, cx);
+                self.copy_files_to_clipboard(self.palette_target_panel, false, window, cx);
                 true
             }
             "clipboard.cut" => {
-                self.copy_files_to_clipboard(true, window, cx);
+                self.copy_files_to_clipboard(self.palette_target_panel, true, window, cx);
                 true
             }
             "clipboard.paste" => {
-                self.paste_files_from_clipboard(window, cx);
+                self.paste_files_from_clipboard(self.palette_target_panel, window, cx);
                 true
             }
             "clipboard.copy_path" => {
-                self.copy_text_to_clipboard(false, window, cx);
+                self.copy_text_to_clipboard(self.palette_target_panel, false, window, cx);
                 true
             }
             "clipboard.copy_name" => {
-                self.copy_text_to_clipboard(true, window, cx);
+                self.copy_text_to_clipboard(self.palette_target_panel, true, window, cx);
                 true
             }
             "file.open_default" => {
@@ -2386,11 +2391,15 @@ impl Workspace {
         self.close_command_palette(window, cx);
     }
 
-    /// Which panel is currently focused -- the same capture-at-invocation
-    /// logic `open_command_palette` already established for
-    /// `palette_target_panel`, reused here for both `open_hotlist` and
-    /// `AddCurrentDirToHotlist` (which needs the same answer without
-    /// opening the overlay at all).
+    /// The panel a panel-targeted command acts on: the panel whose table
+    /// has the focus; from inside the quick view, the panel it follows.
+    /// When neither holds the focus (the palette, the command line, a
+    /// dialog, a context menu, nothing at all), the panel the user is
+    /// working in: `palette_target_panel` while the palette is open,
+    /// else [`Self::active_side`] -- the panel whose header shows as
+    /// active. It never falls back to a fixed side: a fixed left
+    /// fallback sent the right panel's "Open With…", copy names/paths and
+    /// clipboard commands to the left panel (G3 UAT).
     fn focused_panel_side(&self, window: &Window, cx: &App) -> PanelSide {
         if self
             .right_panel
@@ -2412,8 +2421,10 @@ impl Workspace {
             // T-5.3.8: commands from inside the preview act on the panel
             // whose cursor it follows.
             qv.side.other()
+        } else if self.command_palette.is_some() {
+            self.palette_target_panel
         } else {
-            PanelSide::Left
+            self.active_side(cx)
         }
     }
 
@@ -2475,11 +2486,20 @@ impl Workspace {
     /// active tab to `dir`, then closes the overlay. Goes through
     /// `FileTable::navigate_to_path` (T-4.3.5's own new entry point --
     /// `navigate_to` itself is private to `file_table`'s module).
-    /// T-5.3.3 `Ctrl+C` / `Ctrl+X`: the focused panel's selection (or
-    /// cursor entry) goes on the system clipboard as files; a cut marks
-    /// them dimmed until pasted.
-    fn copy_files_to_clipboard(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = match self.focused_panel_side(window, cx) {
+    /// T-5.3.3 `Ctrl+C` / `Ctrl+X`: `side`'s selection (or cursor entry)
+    /// goes on the system clipboard as files; a cut marks them dimmed
+    /// until pasted. `side` is the focused panel for a key, the panel
+    /// captured when the palette opened for a palette entry (the palette
+    /// holds focus while it runs one, so `focused_panel_side` would
+    /// answer the left panel whatever the user was in).
+    fn copy_files_to_clipboard(
+        &mut self,
+        side: PanelSide,
+        cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
@@ -2503,15 +2523,18 @@ impl Workspace {
         cx.notify();
     }
 
-    /// `clipboard.copy_path` / `clipboard.copy_name`: the selection as
-    /// text, one per line.
+    /// `clipboard.copy_path` / `clipboard.copy_name`: `side`'s selection
+    /// (or cursor entry) as text, one per line with no trailing newline
+    /// (so a paste into a shell prompt does not run it). `side` as for
+    /// `copy_files_to_clipboard`.
     fn copy_text_to_clipboard(
         &mut self,
+        side: PanelSide,
         names_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let panel = match self.focused_panel_side(window, cx) {
+        let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
@@ -2529,24 +2552,35 @@ impl Workspace {
             } else {
                 path.to_string_lossy().into_owned()
             };
+            if !text.is_empty() {
+                text.push('\n');
+            }
             text.push_str(&line);
-            text.push('\n');
         }
         clipboard::write_text(cx, text);
+        window.push_notification(
+            Notification::info(copied_text_notice(paths.len(), names_only)),
+            cx,
+        );
         cx.notify();
     }
 
     /// T-5.3.3 `Ctrl+V`: the files on the system clipboard are copied
-    /// (or moved, after a cut) into the focused panel's directory through
+    /// (or moved, after a cut) into `side`'s directory through
     /// the same planner and queue the F5/F6 dialog uses, conflicts going
     /// to the interactive resolver. A cut is cleared once its move is
     /// queued, as Nautilus does.
-    fn paste_files_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn paste_files_from_clipboard(
+        &mut self,
+        side: PanelSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(files) = clipboard::read_files(cx) else {
             window.push_notification(Notification::info("The clipboard holds no files."), cx);
             return;
         };
-        let panel = match self.focused_panel_side(window, cx) {
+        let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
@@ -2694,8 +2728,9 @@ impl Workspace {
         }
         let (tx, rx) = tokio::sync::oneshot::channel::<(Vec<String>, Vec<launcher::AppChoice>)>();
         let lookup_paths = paths.clone();
+        let source = launcher::TablesSource::current(cx);
         self.tokio_handle.spawn(async move {
-            let tables = launcher::tables();
+            let tables = source.resolve();
             let _ = tx.send(launcher::choices_for_many(&tables, &lookup_paths));
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -2730,7 +2765,13 @@ impl Workspace {
                         cx,
                     )
                 });
-                state.update(cx, |state, cx| state.focus(window, cx));
+                state.update(cx, |state, cx| {
+                    // The list's own index, not just the delegate's:
+                    // `ListState` only confirms on Enter with one set, so
+                    // without this Enter did nothing until an arrow key.
+                    state.set_selected_index(Some(IndexPath::new(0)), window, cx);
+                    state.focus(window, cx);
+                });
                 this.open_with = Some(state);
                 cx.notify();
             });
@@ -2758,8 +2799,9 @@ impl Workspace {
     ) {
         self.close_open_with(window, cx);
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let source = launcher::TablesSource::current(cx);
         self.tokio_handle.spawn(async move {
-            let tables = launcher::tables();
+            let tables = source.resolve();
             let result = launcher::plans_for_choice_many(&tables, &id, &paths)
                 .and_then(|plans| launcher::launch_all(&plans));
             let _ = tx.send(result);
@@ -5256,19 +5298,24 @@ impl Render for Workspace {
                 this.toggle_command_line_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyFiles, window, cx| {
-                this.copy_files_to_clipboard(false, window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.copy_files_to_clipboard(side, false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CutFiles, window, cx| {
-                this.copy_files_to_clipboard(true, window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.copy_files_to_clipboard(side, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &PasteFiles, window, cx| {
-                this.paste_files_from_clipboard(window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.paste_files_from_clipboard(side, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyPaths, window, cx| {
-                this.copy_text_to_clipboard(false, window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.copy_text_to_clipboard(side, false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyNames, window, cx| {
-                this.copy_text_to_clipboard(true, window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.copy_text_to_clipboard(side, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenDefault, window, cx| {
                 this.open_cursor_default(window, cx);
@@ -7547,9 +7594,9 @@ mod tests {
     /// from *live window focus*) they'd silently target the wrong panel:
     /// at the moment `dispatch_palette_command` runs, focus is still on
     /// the palette's own list (the palette only closes *after* dispatch
-    /// returns), so `focused_panel_side` sees neither panel focused and
-    /// falls back to `PanelSide::Left` regardless of which panel the user
-    /// actually meant. This drives the real `CommandPaletteDelegate::
+    /// returns), so `focused_panel_side` saw neither panel focused and
+    /// fell back to `PanelSide::Left` regardless of which panel the user
+    /// actually meant (it now falls back to `palette_target_panel`). This drives the real `CommandPaletteDelegate::
     /// confirm` path (not `dispatch_palette_command` called directly, so
     /// focus is genuinely on the palette when it runs) with the *right*
     /// panel focused beforehand, and confirms `hotlist.open` still targets
@@ -8942,44 +8989,11 @@ mod tests {
     fn enter_on_a_file_launches_its_association_and_open_with_lists_it(cx: &mut TestAppContext) {
         use crate::file_table::EnterDirectory;
         with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
-            // Fixture: a data dir with mime/globs2, applications/ with the
-            // entry, mimeinfo.cache pointing the type at it -- and only
-            // that dir on XDG_DATA_DIRS so the machine's own apps stay out.
-            let prev_data_dirs = std::env::var_os("XDG_DATA_DIRS");
-            unsafe {
-                std::env::set_var("XDG_DATA_DIRS", data_dir);
-            }
-            let marker = data_dir.join("opened.marker");
-            let apps = data_dir.join("applications");
-            std::fs::create_dir_all(&apps).unwrap();
-            std::fs::create_dir_all(data_dir.join("mime")).unwrap();
-            std::fs::write(data_dir.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
-            let script = data_dir.join("opener.sh");
-            std::fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
-                    marker.display()
-                ),
-            )
-            .unwrap();
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            std::fs::write(
-                apps.join("opener.desktop"),
-                format!(
-                    "[Desktop Entry]\nType=Application\nName=Fixture Opener\nExec={} %F\nMimeType=text/plain;\n",
-                    script.display()
-                ),
-            )
-            .unwrap();
-            std::fs::write(
-                apps.join("mimeinfo.cache"),
-                "[MIME Cache]\ntext/plain=opener.desktop;\n",
-            )
-            .unwrap();
+            // Fixture: a MIME database and one desktop entry in the
+            // test's data dir, injected as the launch tables (the
+            // machine's own apps stay out; no environment change).
+            let fixture = OpenerFixture::install(data_dir, vcx);
+            let marker = fixture.marker.clone();
 
             let dir = tempfile::tempdir().unwrap();
             let note = dir.path().join("note.txt");
@@ -9069,13 +9083,335 @@ mod tests {
                     && recorded.contains(&*other.to_string_lossy()),
                 "one instance got both files: {recorded:?}"
             );
+        });
+    }
 
-            unsafe {
-                match prev_data_dirs {
-                    Some(v) => std::env::set_var("XDG_DATA_DIRS", v),
-                    None => std::env::remove_var("XDG_DATA_DIRS"),
-                }
+    /// A `text/plain` association confined to `data_dir`, injected into
+    /// the app as its launch tables (`launcher::TestLaunchTables`), so no
+    /// environment variable changes and the process-wide table cache is
+    /// never touched: "Fixture Opener", a `%F` script writing its
+    /// arguments, one per line, to [`Self::marker`] -- atomically (a
+    /// temporary file renamed into place), so a test that sees the
+    /// marker never reads it half-written.
+    struct OpenerFixture {
+        marker: PathBuf,
+    }
+
+    impl OpenerFixture {
+        fn install(data_dir: &Path, vcx: &mut VisualTestContext) -> Self {
+            let marker = data_dir.join("opened.marker");
+            let apps = data_dir.join("applications");
+            std::fs::create_dir_all(&apps).unwrap();
+            let script = data_dir.join("opener.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{m}.tmp' && mv '{m}.tmp' '{m}'\n",
+                    m = marker.display()
+                ),
+            )
+            .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
+            std::fs::write(
+                apps.join("opener.desktop"),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName=Fixture Opener\nExec={} %F\nMimeType=text/plain;\n",
+                    script.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                apps.join("mimeinfo.cache"),
+                "[MIME Cache]\ntext/plain=opener.desktop;\n",
+            )
+            .unwrap();
+            let mut mime = duet_meta::MimeDb::default();
+            mime.parse_globs2("50:text/plain:*.txt\n");
+            let associations =
+                duet_meta::AssociationDb::load(&[], vec![apps], &[data_dir.to_path_buf()]);
+            let tables = launcher::LaunchTables::from_parts(mime, associations);
+            vcx.update(|_, cx| {
+                cx.set_global(launcher::TestLaunchTables(std::sync::Arc::new(tables)));
+            });
+            Self { marker }
+        }
+
+        /// The launched files, sorted; empty while nothing was launched
+        /// (or the marker cannot be read).
+        fn recorded(&self) -> Vec<PathBuf> {
+            let mut paths: Vec<PathBuf> = std::fs::read_to_string(&self.marker)
+                .unwrap_or_default()
+                .lines()
+                .map(PathBuf::from)
+                .collect();
+            paths.sort();
+            paths
+        }
+    }
+
+    /// The row context menu's setup for the G3 UAT regression below: the
+    /// left panel at `left_dir` (one file under its cursor), the right
+    /// panel at `right_dir` with every file selected, `focus_right`
+    /// deciding which panel holds the focus. Returns the right panel's
+    /// selected paths, sorted.
+    fn context_menu_fixture(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        left_dir: &Path,
+        right_dir: &Path,
+        focus_right: bool,
+    ) -> Vec<PathBuf> {
+        std::fs::write(left_dir.join("left-cursor.txt"), b"left").unwrap();
+        let mut expected = Vec::new();
+        // Enough rows that the middle of the panel is a file row.
+        for i in 0..40 {
+            let path = right_dir.join(format!("right-{i:02}.txt"));
+            std::fs::write(&path, b"right").unwrap();
+            expected.push(path);
+        }
+        expected.sort();
+        let (left_table, right_table) = workspace.read_with(vcx, |ws, cx| {
+            (
+                ws.left_panel.read(cx).active_table().clone(),
+                ws.right_panel.read(cx).active_table().clone(),
+            )
+        });
+        navigate_panel_to(vcx, &left_table, left_dir.to_path_buf());
+        navigate_panel_to(vcx, &right_table, right_dir.to_path_buf());
+        wait_until(vcx, |vcx| {
+            left_table.read_with(vcx, |t, cx| {
+                t.cursor_entry_name(cx).as_deref() == Some("left-cursor.txt")
+            }) && right_table.read_with(vcx, |t, cx| {
+                t.state().read(cx).delegate().model().order().len() == expected.len()
+            })
+        });
+        right_table.update(vcx, |table, cx| {
+            table
+                .state()
+                .update(cx, |state, _| state.delegate_mut().select_all());
+        });
+        let handle = if focus_right {
+            right_table.read_with(vcx, |t, cx| t.focus_handle(cx))
+        } else {
+            left_table.read_with(vcx, |t, cx| t.focus_handle(cx))
+        };
+        vcx.update(|window, _cx| window.focus(&handle));
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        expected
+    }
+
+    /// Right-clicks the middle of the right panel (a file row, see
+    /// [`context_menu_fixture`]) and picks the menu's `item`-th entry
+    /// with the keyboard, as a user would with the mouse.
+    fn pick_right_panel_menu_item(vcx: &mut VisualTestContext, item: usize) {
+        let size = vcx.update(|window, _| window.viewport_size());
+        let at = gpui::point(size.width * 0.75, size.height * 0.5);
+        vcx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        for _ in 0..=item {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.simulate_keystrokes("enter");
+    }
+
+    /// G3 UAT regression (T-5.3.4): with the right panel active and a
+    /// selection there, the row menu counted the right panel's files but
+    /// "Open With…" offered, and launched, the left panel's cursor file:
+    /// the menu has the focus when its item runs, so the workspace saw
+    /// neither panel focused and fell back to the left one. Driven
+    /// through a real right-click and the menu's own keys.
+    #[gpui::test]
+    fn context_menu_open_with_targets_the_right_panels_selection(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
+            let fixture = OpenerFixture::install(data_dir, vcx);
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            let expected =
+                context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+
+            pick_right_panel_menu_item(vcx, 1); // "Open 40 Files With…"
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.open_with.is_some())
+            });
+            let mut paths = workspace.read_with(vcx, |ws, cx| {
+                ws.open_with
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .delegate()
+                    .paths
+                    .clone()
+            });
+            paths.sort();
+            assert_eq!(
+                paths, expected,
+                "the chooser targets the right panel's selection"
+            );
+
+            // Enter in the chooser launches exactly those files.
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            vcx.simulate_keystrokes("enter");
+            wait_until(vcx, |_| fixture.recorded() == expected);
+            let right_focus = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| {
+                assert!(
+                    right_focus.is_focused(window),
+                    "focus returns to the right panel"
+                );
+            });
+        });
+    }
+
+    /// The same for "Open" (the default application), and for a
+    /// right-click on the right panel while the *left* panel has the
+    /// focus: the right-click activates the right panel (as in TC), and
+    /// the menu acts on it.
+    #[gpui::test]
+    fn context_menu_open_targets_the_right_clicked_panel(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
+            let fixture = OpenerFixture::install(data_dir, vcx);
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            let expected =
+                context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), false);
+
+            pick_right_panel_menu_item(vcx, 0); // "Open 40 Files"
+            wait_until(vcx, |_| fixture.recorded() == expected);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.update_in(vcx, |ws, window, cx| {
+                assert_eq!(ws.focused_panel_side(window, cx), PanelSide::Right);
+                assert_eq!(ws.active_side(cx), PanelSide::Right);
+            });
+        });
+    }
+
+    /// The centre of the element a `debug_selector` named `selector`.
+    fn debug_center(vcx: &mut VisualTestContext, selector: String) -> gpui::Point<Pixels> {
+        let selector: &'static str = Box::leak(selector.into_boxed_str());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not painted"))
+            .center()
+    }
+
+    /// Right-clicks at `at`, checks a menu took the focus from `table`,
+    /// and picks the menu's first enabled item with the keyboard.
+    fn right_click_and_pick_first(
+        vcx: &mut VisualTestContext,
+        at: gpui::Point<Pixels>,
+        table: &gpui::FocusHandle,
+    ) {
+        vcx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.update(|window, cx| {
+            assert!(
+                !table.is_focused(window),
+                "the menu holds the focus while open"
+            );
+            assert!(window.focused(cx).is_some(), "a menu is open");
+        });
+        vcx.simulate_keystrokes("down enter");
+        let _ = vcx.update(|window, cx| window.draw(cx));
+    }
+
+    /// G3 UAT follow-up: "Open With" from the palette with the right
+    /// panel focused targets the right panel's selection, and Esc in the
+    /// chooser hands the focus back to the right panel.
+    #[gpui::test]
+    fn palette_open_with_targets_the_right_panel_and_esc_returns_to_it(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
+            let _fixture = OpenerFixture::install(data_dir, vcx);
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            let expected =
+                context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+
+            run_palette_entry(&workspace, vcx, "file.open_with");
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.open_with.is_some())
+            });
+            let mut paths = workspace.read_with(vcx, |ws, cx| {
+                ws.open_with
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .delegate()
+                    .paths
+                    .clone()
+            });
+            paths.sort();
+            assert_eq!(paths, expected);
+
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.open_with.is_none()));
+            let right_focus = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| {
+                assert!(
+                    right_focus.is_focused(window),
+                    "Esc returns to the right panel"
+                );
+            });
+        });
+    }
+
+    /// The column-header menu and the tab menu give the focus back to
+    /// their panel after an item (they used to leave it on the closed
+    /// menu), and a right-click on either activates that panel.
+    #[gpui::test]
+    fn header_and_tab_menus_return_the_focus_to_their_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), false);
+            let (right_panel, right_table) = workspace.read_with(vcx, |ws, cx| {
+                (
+                    ws.right_panel.clone(),
+                    ws.right_panel.read(cx).active_table().clone(),
+                )
+            });
+            let right_focus = right_table.read_with(vcx, |t, cx| t.focus_handle(cx));
+            let state_id = right_table.read_with(vcx, |t, _| t.state().entity_id());
+            let left_focus =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+
+            // Column header: the left panel has the focus to begin with.
+            let header = debug_center(vcx, format!("file-table-header-{state_id}-0"));
+            right_click_and_pick_first(vcx, header, &right_focus);
+            vcx.update(|window, _| {
+                assert!(right_focus.is_focused(window), "back on the right table");
+            });
+            workspace.update_in(vcx, |ws, _, cx| {
+                assert_eq!(ws.active_side(cx), PanelSide::Right)
+            });
+
+            // Tab strip: the left panel has the focus again.
+            vcx.update(|window, _| window.focus(&left_focus));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let panel_id = right_panel.entity_id();
+            let tab = debug_center(vcx, format!("panel-tab-{panel_id}-0"));
+            right_click_and_pick_first(vcx, tab, &right_focus); // "Lock tab"
+            assert!(
+                right_panel.read_with(vcx, |p, cx| p.snapshot(cx).tabs[0].locked),
+                "the item ran"
+            );
+            vcx.update(|window, _| {
+                assert!(right_focus.is_focused(window), "back on the right table");
+            });
+            workspace.update_in(vcx, |ws, _, cx| {
+                assert_eq!(ws.active_side(cx), PanelSide::Right)
+            });
         });
     }
 
@@ -9211,6 +9547,199 @@ mod tests {
                 vcx.update(|_, cx| clipboard::read_files(cx)).is_none(),
                 "the clipboard is emptied after a cut is pasted"
             );
+        });
+    }
+
+    /// Runs palette entry `id` through the real `CommandPaletteDelegate::
+    /// confirm` path, so focus is on the palette (not a panel) while the
+    /// command runs -- exactly what the user does from Ctrl+Shift+P.
+    fn run_palette_entry(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, id: &str) {
+        workspace.update_in(vcx, |ws, window, cx| ws.open_command_palette(window, cx));
+        let state = workspace
+            .read_with(vcx, |ws, _| ws.command_palette.clone())
+            .expect("just opened");
+        state.update_in(vcx, |state, window, cx| {
+            state.delegate_mut().perform_search(id, window, cx).detach();
+        });
+        vcx.run_until_parked();
+        state.update_in(vcx, |state, window, cx| {
+            let ix = state
+                .delegate()
+                .match_index_of(id)
+                .expect("the palette lists the command");
+            state.delegate_mut().set_selected_index(
+                Some(duet_widgets::list::IndexPath::new(ix)),
+                window,
+                cx,
+            );
+            state.delegate_mut().confirm(false, window, cx);
+        });
+        assert!(workspace.read_with(vcx, |ws, _| ws.command_palette.is_none()));
+    }
+
+    /// G3 UAT regression: "copy names to clipboard" with files selected
+    /// in the *right* panel put nothing pasteable on the clipboard. The
+    /// commands are palette-only, and while the palette runs a command it
+    /// holds focus, so `focused_panel_side` fell back to the left panel
+    /// (whose cursor sat on `..`: "Nothing to copy.", clipboard untouched).
+    /// The clipboard commands must act on the panel focused when the
+    /// palette opened, and replace a previous file copy cleanly.
+    #[gpui::test]
+    fn palette_copy_names_and_paths_take_the_right_panels_selection(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left = tempfile::tempdir().unwrap();
+            let right = tempfile::tempdir().unwrap();
+            std::fs::write(left.path().join("left.txt"), b"l").unwrap();
+            std::fs::write(right.path().join("r1.txt"), b"1").unwrap();
+            std::fs::write(right.path().join("r 2.txt"), b"2").unwrap();
+
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            navigate_panel_to(vcx, &left_table, left.path().to_path_buf());
+            navigate_panel_to(vcx, &right_table, right.path().to_path_buf());
+            wait_until(vcx, |vcx| {
+                right_table.read_with(vcx, |t, cx| {
+                    t.state().read(cx).delegate().model().order().len() == 2
+                }) && left_table.read_with(vcx, |t, cx| {
+                    t.state().read(cx).delegate().model().order().len() == 1
+                })
+            });
+            right_table.update(vcx, |table, cx| {
+                table
+                    .state()
+                    .update(cx, |state, _| state.delegate_mut().select_all());
+            });
+            let right_handle = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| window.focus(&right_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            // A file copy first, so the names must replace it.
+            vcx.dispatch_action(CopyFiles);
+            assert!(vcx.update(|_, cx| clipboard::read_files(cx)).is_some());
+            vcx.update(|window, _| window.focus(&right_handle));
+
+            let mut expected_names: Vec<String> = ["r1.txt", "r 2.txt"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            expected_names.sort();
+
+            run_palette_entry(&workspace, vcx, "clipboard.copy_name");
+            let text = vcx
+                .update(|_, cx| cx.read_from_clipboard())
+                .and_then(|item| item.text())
+                .expect("text on the clipboard");
+            let mut names: Vec<String> = text.lines().map(str::to_string).collect();
+            names.sort();
+            assert_eq!(names, expected_names, "the right panel's selection");
+            assert!(
+                vcx.update(|_, cx| cx.read_from_clipboard())
+                    .is_some_and(|item| item.custom_mime_types().is_empty()),
+                "no file payloads linger from the earlier Ctrl+C"
+            );
+            assert_eq!(
+                vcx.update(|_, cx| cx.read_from_primary())
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(text.as_str()),
+                "Shift+Insert in a terminal reads PRIMARY"
+            );
+
+            // Palette closed, focus back on the right panel; full paths too.
+            run_palette_entry(&workspace, vcx, "clipboard.copy_path");
+            let text = vcx
+                .update(|_, cx| cx.read_from_clipboard())
+                .and_then(|item| item.text())
+                .expect("text on the clipboard");
+            let mut paths: Vec<String> = text.lines().map(str::to_string).collect();
+            paths.sort();
+            let mut expected_paths: Vec<String> = expected_names
+                .iter()
+                .map(|n| right.path().join(n).to_string_lossy().into_owned())
+                .collect();
+            expected_paths.sort();
+            assert_eq!(paths, expected_paths);
+
+            // clipboard.copy from the palette also takes the right panel.
+            run_palette_entry(&workspace, vcx, "clipboard.copy");
+            let files = vcx
+                .update(|_, cx| clipboard::read_files(cx))
+                .expect("files");
+            assert!(files.paths.iter().all(|p| p.parent() == Some(right.path())));
+            assert_eq!(files.paths.len(), 2);
+        });
+    }
+
+    #[test]
+    fn copied_text_notice_counts_names_and_paths() {
+        assert_eq!(copied_text_notice(1, true), "Copied 1 name");
+        assert_eq!(copied_text_notice(6, true), "Copied 6 names");
+        assert_eq!(copied_text_notice(1, false), "Copied 1 path");
+        assert_eq!(copied_text_notice(2, false), "Copied 2 paths");
+    }
+
+    /// G3 UAT, central half: with the focus on something that is neither
+    /// table -- here the command line, then nothing at all -- a
+    /// panel-targeted command acts on the active panel, not on a fixed
+    /// left fallback (which sent the right panel's commands left).
+    #[gpui::test]
+    fn panel_commands_without_a_focused_table_act_on_the_active_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left = tempfile::tempdir().unwrap();
+            let right = tempfile::tempdir().unwrap();
+            std::fs::write(left.path().join("left.txt"), b"l").unwrap();
+            std::fs::write(right.path().join("right.txt"), b"r").unwrap();
+            let (left_table, right_table) = workspace.read_with(vcx, |ws, cx| {
+                (
+                    ws.left_panel.read(cx).active_table().clone(),
+                    ws.right_panel.read(cx).active_table().clone(),
+                )
+            });
+            navigate_panel_to(vcx, &left_table, left.path().to_path_buf());
+            navigate_panel_to(vcx, &right_table, right.path().to_path_buf());
+            wait_until(vcx, |vcx| {
+                left_table.read_with(vcx, |t, cx| {
+                    t.cursor_entry_name(cx).as_deref() == Some("left.txt")
+                }) && right_table.read_with(vcx, |t, cx| {
+                    t.cursor_entry_name(cx).as_deref() == Some("right.txt")
+                })
+            });
+            let right_handle = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| window.focus(&right_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            // The command line takes the focus; the right panel stays the
+            // active one (its header), and commands act on it.
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.focus_command_line(false, window, cx)
+            });
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.update_in(vcx, |ws, window, cx| {
+                assert!(ws.panel_side_with_focus(window, cx).is_none());
+                assert_eq!(ws.active_side(cx), PanelSide::Right);
+                assert_eq!(ws.focused_panel_side(window, cx), PanelSide::Right);
+            });
+            // Routed from the command line up to the workspace.
+            vcx.dispatch_action(CopyNames);
+            assert_eq!(
+                vcx.update(|_, cx| cx.read_from_clipboard())
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("right.txt"),
+                "copy names took the right panel's cursor file"
+            );
+
+            // No focus at all: still the active panel.
+            vcx.update(|window, _| window.blur());
+            workspace.update_in(vcx, |ws, window, cx| {
+                assert_eq!(ws.focused_panel_side(window, cx), PanelSide::Right);
+            });
         });
     }
 

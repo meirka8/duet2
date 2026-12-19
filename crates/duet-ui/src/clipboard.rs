@@ -146,7 +146,16 @@ pub(crate) fn write_files(cx: &mut App, paths: Vec<PathBuf>, cut: bool) {
 
 /// Copies plain text (paths or names) to the clipboard; clears any cut
 /// marks, since the clipboard no longer holds those files.
+///
+/// The text replaces the whole clipboard item: no file payloads from an
+/// earlier Ctrl+C survive, so a file manager pasting afterwards sees
+/// text, not the old files. It also goes to the PRIMARY selection:
+/// terminals (xterm, Alacritty, kitty, foot, urxvt) paste PRIMARY on
+/// Shift+Insert, and a panel selection is the closest thing Duet has to
+/// "selected text". File copies (`write_files`) leave PRIMARY alone --
+/// file payloads mean nothing there.
 pub(crate) fn write_text(cx: &mut App, text: String) {
+    cx.write_to_primary(ClipboardItem::new_string(text.clone()));
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     CutMarks::clear(cx);
 }
@@ -221,6 +230,36 @@ mod tests {
             );
             cx.write_to_clipboard(ClipboardItem::new_string("hello".to_string()));
             assert!(read_files(cx).is_none());
+        });
+    }
+
+    /// Copy names after a file cut: the names replace the files outright
+    /// (no stale `text/uri-list` / GNOME / KDE payloads, no cut marks),
+    /// on both CLIPBOARD and PRIMARY; a later file copy leaves PRIMARY be.
+    #[gpui::test]
+    fn text_replaces_files_on_clipboard_and_primary(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            write_files(cx, vec![PathBuf::from("/tmp/dir/a.txt")], true);
+            assert!(CutMarks::names_for(cx, Path::new("/tmp/dir")).is_some());
+
+            write_text(cx, "a.txt\nb.txt".to_string());
+            let item = cx.read_from_clipboard().expect("text");
+            assert_eq!(item.text().as_deref(), Some("a.txt\nb.txt"));
+            assert!(item.custom_mime_types().is_empty(), "file payloads gone");
+            assert!(read_files(cx).is_none(), "bare names are not files");
+            assert!(CutMarks::names_for(cx, Path::new("/tmp/dir")).is_none());
+            assert_eq!(
+                cx.read_from_primary().and_then(|i| i.text()).as_deref(),
+                Some("a.txt\nb.txt")
+            );
+
+            write_files(cx, vec![PathBuf::from("/tmp/dir/a.txt")], false);
+            assert!(read_files(cx).is_some());
+            assert_eq!(
+                cx.read_from_primary().and_then(|i| i.text()).as_deref(),
+                Some("a.txt\nb.txt"),
+                "a file copy does not touch PRIMARY"
+            );
         });
     }
 }
