@@ -220,27 +220,50 @@ Wayland one.
 **Symptom:** TC runs a console command typed in its command line in a
 console window; Duet's Enter runs it in a capture pane above the line.
 Since the G3 UAT fix the pane answers prompts: the unterminated prompt
-is the pane's last line, Enter sends the field's text to the command's
-stdin (echoed after the prompt, not added to the history), Ctrl+D ends
-its input, and Ctrl+C with no text selected interrupts it (SIGINT to its
-process group, SIGKILL on a second press). What the pane still cannot
-do: the command has **no terminal** (it runs in its own session), so
-anything that needs one fails with its own message instead of
-prompting: `sudo` asking for a password ("a terminal is required"),
-`ssh` password prompts, `vim`/`less`/`top` and other full-screen
-programs; `bash`'s `read -p` prints its prompt only on a terminal, so
-the prompt text is missing there (the answer still works). A reply is
-echoed in clear, so a password typed into a program that falls back to
-stdin is visible in the pane. Output is plain text (no colours, no
-cursor control), last 2000 lines. After a non-zero exit the pane footer
-points at Shift+Enter (Up, then Shift+Enter re-runs the line in the
-user's terminal emulator, which is TC's behaviour). Alt+F8 focuses the
-line and recalls the newest entry and Ctrl+` toggles focus between
-panel and command line; there is no scrollable history *dropdown* as
-in TC's command line. Ctrl+Z (suspend) in the Shift+Enter terminal
-window stops the command and its hold-open wrapper together, as in any
-shell without job control; Ctrl+C, a non-zero exit, a signal and
-closing the window all end cleanly.
+is the pane's last line, the field switches to input mode (prefix
+`input ›`, placeholder "Input for “…” (Enter sends it, Ctrl+C stops the
+command)"), Enter sends the field's text to the command's stdin (echoed
+after the prompt, not added to the history; `••••` and a masked field
+when the prompt ends in password/passphrase/PIN/token), Ctrl+D ends its
+input, and Ctrl+C with no text selected stops it (SIGINT to its process
+group, SIGKILL on a second press; with a selection it copies, and the
+footer says the next press stops the command). Esc keeps the field in
+input mode; if it hid the pane, the next Enter shows it again. What the
+pane still cannot do:
+
+- The command has **no terminal** (it runs in its own session), so
+  anything that needs one fails with its own message instead of
+  prompting: `sudo` asking for a password ("a terminal is required"),
+  `ssh` password prompts, `vim`/`less`/`top` and other full-screen
+  programs. `bash`'s `read -p` prints its prompt only on a terminal, so
+  the prompt text is missing there (the answer still works). A password
+  prompt that doesn't end in one of the words above is echoed in clear.
+- **Signals reach only the command's process group.** Something it
+  started that left the group (`setsid`, a daemon, a program that makes
+  its own group) survives Ctrl+C and the second, killing press; a job
+  left in the group by `cmd &` can't be signalled once the shell has
+  exited (the group id is only trusted while the shell is unreaped).
+  Neither is claimed killed: the second press shows `^C (kill sent)`,
+  and the exit adds "The command exited; something it started is still
+  running and writing here." (or "…still running in the background.")
+  while its output keeps arriving. A command that traps SIGINT needs the
+  second press.
+- Output is plain text (no colours, no cursor control): the last 2000
+  lines, each cut at 4 KiB; a `\r` progress bar shows only its latest
+  state.
+- After a non-zero exit (other than a Ctrl+C), the footer reads "Exit N.
+  Needs a terminal? Up, then Shift+Enter runs it in a window." (Shift+
+  Enter is TC's behaviour). Alt+F8 focuses the line and recalls the
+  newest entry and Ctrl+` toggles focus between panel and command line;
+  there is no scrollable history *dropdown* as in TC's command line.
+- Shift+Enter's window: Ctrl+Z does nothing in it (SIGTSTP is ignored,
+  so the tab can't freeze); keys typed while the command ran are
+  discarded, then any key closes it (Ctrl+C and Ctrl+Z included);
+  Ctrl+C at the command, a non-zero exit, a signal and closing the
+  window all end cleanly. Its `[exit N] Press any key to close.` line
+  is not translated (it is printed by a shell script outside Duet).
+- A command still running when Duet quits gets SIGHUP, as when a
+  terminal closes; one that ignores SIGHUP keeps running.
 
 **Root cause:** scope. The capture pane is a pipe reader, not a PTY;
 the real terminal (T-9.1.11, `alacritty_terminal`) is where interactive

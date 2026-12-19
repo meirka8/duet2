@@ -57,13 +57,13 @@ use duet_widgets::layout::{h_flex, v_flex};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityInputHandler as _, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     WeakEntity, Window, actions, div, px,
 };
 
-use duet_meta::run::{Interrupt, RunControl, RunEvent};
+use duet_meta::run::{Interrupt, OutputTail, RunControl, RunEvent};
 
 use crate::path_bar::{HINT_VISIBLE, common_prefix, cycle_index, scroll_hint_window};
 use crate::workspace::{PanelSide, Workspace};
@@ -72,6 +72,11 @@ use crate::workspace::{PanelSide, Workspace};
 pub(crate) const HISTORY_CAP: usize = 500;
 /// Output lines kept for the pane.
 pub(crate) const OUTPUT_CAP: usize = 2000;
+/// Longest output line kept, in bytes; longer ones are cut with `…`.
+pub(crate) const LINE_CAP: usize = 4096;
+/// The field's placeholder when no command runs.
+const PLACEHOLDER: &str =
+    "Command line  (Enter runs in the active panel's directory, Shift+Enter in a terminal)";
 /// Height of the output pane.
 const OUTPUT_PANE_HEIGHT: f32 = 180.0;
 
@@ -112,6 +117,34 @@ pub(crate) fn bind_command_line_keys(cx: &mut App) {
 // ---------------------------------------------------------------------
 // Pure helpers (unit-tested without GPUI)
 // ---------------------------------------------------------------------
+
+/// `text` cut to at most `max` characters, with `…` when it was longer.
+pub(crate) fn ellipsize(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
+/// Whether a prompt asks for a secret, so the reply is masked. The
+/// words are `password`, `passphrase`, `PIN` and `token`, whole words,
+/// case-insensitively: the prompt ends with one (ignoring a `:` and
+/// blanks: `Password:`, `API token`), or it ends with `:` and has one
+/// earlier (`[sudo] password for me:`, `Enter passphrase for key 'k':`).
+pub(crate) fn is_secret_prompt(prompt: &str) -> bool {
+    const WORDS: [&str; 4] = ["password", "passphrase", "pin", "token"];
+    let trimmed = prompt.trim_end();
+    let colon = trimmed.ends_with(':');
+    let lower = trimmed.trim_end_matches(':').trim_end().to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.last() {
+        Some(last) if WORDS.contains(last) => true,
+        _ => colon && words.iter().any(|w| WORDS.contains(w)),
+    }
+}
 
 /// POSIX single-quoting, only when `s` needs it: a bare word of letters,
 /// digits and `-_./+=:@~%,` is left alone, anything else is wrapped in
@@ -482,18 +515,38 @@ pub(crate) struct CommandLineState {
     programmatic_value: Option<String>,
     /// Finished output lines; `SharedString` so a frame clones no text.
     output: VecDeque<SharedString>,
-    /// The unterminated tail: a prompt waiting for an answer.
+    /// The unterminated tail: a prompt waiting for an answer. Rendered
+    /// from `tail` (the runner's shared copy) whenever it changes, so an
+    /// answered prompt can't come back from a stale notification.
     partial: Option<SharedString>,
+    /// The current run's unterminated output (kept after the exit: a
+    /// background job may still be writing).
+    tail: Option<OutputTail>,
     run: Option<RunInfo>,
     /// Input and signals for the running command; `None` once it exited
-    /// (dropping it closes the command's stdin).
+    /// (dropping it closes the command's stdin and hangs up the group).
     control: Option<RunControl>,
+    /// Ctrl+C was sent during this run: its non-zero exit is expected.
+    interrupted: bool,
+    /// The current prompt asks for a secret: the field is masked and the
+    /// reply is echoed as `••••`.
+    secret_prompt: bool,
+    /// Ctrl+C copied a selection during a run; the footer says the next
+    /// press stops the command.
+    copy_hint: bool,
+    /// The pane's footer line, rebuilt on state changes, not per frame.
+    footer: Option<SharedString>,
+    /// What the field's placeholder says (command or input mode).
+    placeholder: SharedString,
     /// Bumped per run, so a previous run's late output (a background job
     /// still writing) never lands in the next run's pane.
     run_generation: u64,
     output_visible: bool,
     output_scroll: ScrollHandle,
     _subscription: Subscription,
+    /// Hangs up a running command when the application quits (quitting
+    /// drops nothing, so `RunControl`'s own `Drop` wouldn't run).
+    _quit: Subscription,
 }
 
 struct CompletionSession {
@@ -513,10 +566,14 @@ impl CommandLineState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Command line  (Enter runs in the active panel's directory, Shift+Enter in a terminal)")
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
+        let quit = cx.on_app_quit(|this: &mut Self, _| {
+            if let Some(control) = this.control.as_ref() {
+                control.hang_up();
+            }
+            async {}
+        });
         let this = Self {
             input,
             workspace,
@@ -529,12 +586,19 @@ impl CommandLineState {
             programmatic_value: None,
             output: VecDeque::new(),
             partial: None,
+            tail: None,
             run: None,
             control: None,
+            interrupted: false,
+            secret_prompt: false,
+            copy_hint: false,
+            footer: None,
+            placeholder: SharedString::new_static(PLACEHOLDER),
             run_generation: 0,
             output_visible: false,
             output_scroll: ScrollHandle::new(),
             _subscription: subscription,
+            _quit: quit,
         };
         // History is read off the UI thread and lands whenever it lands;
         // a recall before that just sees an empty history.
@@ -573,8 +637,28 @@ impl CommandLineState {
     }
 
     #[cfg(test)]
+    pub(crate) fn footer_text(&self) -> Option<&str> {
+        self.footer.as_ref().map(SharedString::as_ref)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_masked(&self) -> bool {
+        self.secret_prompt
+    }
+
+    #[cfg(test)]
+    pub(crate) fn placeholder_text(&self) -> &str {
+        &self.placeholder
+    }
+
+    #[cfg(test)]
     pub(crate) fn partial_line(&self) -> Option<&str> {
         self.partial.as_ref().map(SharedString::as_ref)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn output_visible(&self) -> bool {
+        self.output_visible
     }
 
     /// A command started with Enter is still running.
@@ -766,6 +850,8 @@ impl CommandLineState {
         self.output.clear();
         self.partial = None;
         self.output_visible = true;
+        self.interrupted = false;
+        self.copy_hint = false;
         self.run = Some(RunInfo {
             line: line.clone(),
             cwd: cwd.clone(),
@@ -774,7 +860,9 @@ impl CommandLineState {
         self.run_generation += 1;
         let generation = self.run_generation;
         let (control, start) = duet_meta::run::run_channel();
+        self.tail = Some(control.tail());
         self.control = Some(control);
+        self.set_input_mode(Some(&line), window, cx);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
         let shell = self.shell.clone();
         // Spawning resolves the shell and enters `cwd`: off the UI thread.
@@ -784,12 +872,12 @@ impl CommandLineState {
                 let _ = tx.send(event);
             });
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.recv().await {
                 let keep_going = this
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, window, cx| {
                         if this.run_generation == generation {
-                            this.apply_run_event(event, cx);
+                            this.apply_run_event(event, window, cx);
                         }
                     })
                     .is_ok();
@@ -800,50 +888,150 @@ impl CommandLineState {
             }
         })
         .detach();
+        self.refresh_footer();
         cx.notify();
+    }
+
+    /// Input mode while a command runs (`running` is its line): the
+    /// placeholder and the prefix say where Enter goes, in words, not
+    /// only by colour. `None` restores the command mode.
+    fn set_input_mode(
+        &mut self,
+        running: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder: SharedString = match running {
+            Some(line) => format!(
+                "Input for “{}” (Enter sends it, Ctrl+C stops the command)",
+                ellipsize(line, 48)
+            )
+            .into(),
+            None => PLACEHOLDER.into(),
+        };
+        self.placeholder = placeholder.clone();
+        self.input.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx)
+        });
+        if running.is_none() {
+            self.set_secret_prompt(false, window, cx);
+        }
+    }
+
+    fn set_secret_prompt(&mut self, secret: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.secret_prompt != secret {
+            self.secret_prompt = secret;
+            self.input
+                .update(cx, |state, cx| state.set_masked(secret, window, cx));
+        }
     }
 
     fn push_output_line(&mut self, text: SharedString) {
         if self.output.len() >= OUTPUT_CAP {
             self.output.pop_front();
         }
+        let text = if text.len() > LINE_CAP {
+            let mut cut = LINE_CAP;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{}…", &text[..cut]).into()
+        } else {
+            text
+        };
         self.output.push_back(text);
         self.output_scroll.scroll_to_bottom();
     }
 
-    fn apply_run_event(&mut self, event: RunEvent, cx: &mut Context<Self>) {
+    /// Re-reads the unterminated tail (after a `Partial` or a `Line`).
+    fn refresh_partial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.tail.as_ref().and_then(OutputTail::text);
+        let secret = self.control.is_some() && text.as_deref().is_some_and(is_secret_prompt);
+        self.partial = text.map(|t| {
+            if t.len() > LINE_CAP {
+                SharedString::from(ellipsize(&t, LINE_CAP))
+            } else {
+                t.into()
+            }
+        });
+        self.set_secret_prompt(secret, window, cx);
+        self.output_scroll.scroll_to_bottom();
+    }
+
+    fn apply_run_event(&mut self, event: RunEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             RunEvent::Line(text) => {
-                self.partial = None;
                 self.push_output_line(text.into());
+                self.refresh_partial(window, cx);
             }
-            RunEvent::Partial(text) => {
-                self.partial = Some(text.into());
-                self.output_scroll.scroll_to_bottom();
-            }
-            RunEvent::Exited { status, elapsed } => {
-                if let Some(partial) = self.partial.take() {
-                    self.push_output_line(partial);
-                }
+            RunEvent::Partial => self.refresh_partial(window, cx),
+            RunEvent::Exited {
+                status,
+                elapsed,
+                output_open,
+                group_alive,
+            } => {
                 if let Some(run) = self.run.as_mut() {
                     run.status = Some((status, elapsed));
                 }
+                // Never claimed killed when something survived (`duet_meta::run`'s
+                // limits): say what is still there.
+                if output_open {
+                    self.push_output_line(SharedString::new_static(
+                        "The command exited; something it started is still running and writing here.",
+                    ));
+                } else if group_alive {
+                    self.push_output_line(SharedString::new_static(
+                        "The command exited; something it started is still running in the background.",
+                    ));
+                }
                 // Closes its stdin; nothing more to send or signal.
                 self.control = None;
+                self.copy_hint = false;
+                self.set_input_mode(None, window, cx);
+                self.refresh_partial(window, cx);
                 // Commands change directories: reread both panels, the
                 // way a finished job does.
                 let _ = self
                     .workspace
                     .update(cx, |ws, cx| ws.request_panel_refresh(cx));
             }
+            RunEvent::OutputClosed => {}
         }
+        self.refresh_footer();
         cx.notify();
+    }
+
+    /// The footer under the output: the keys while a command runs, a
+    /// hint after a failure that may have needed a terminal. Built here,
+    /// on changes, so a frame allocates nothing for it.
+    fn refresh_footer(&mut self) {
+        self.footer = match self.run.as_ref().and_then(|r| r.status) {
+            None if self.run.is_none() => None,
+            None if self.copy_hint => Some(SharedString::new_static(
+                "Copied. Ctrl+C again stops the command.",
+            )),
+            None => Some(SharedString::new_static(
+                "Enter: send input · Ctrl+D: end input · Ctrl+C: stop (twice: kill)",
+            )),
+            Some((ExitStatus::Code(code), _)) if code != 0 && code != 130 && !self.interrupted => {
+                Some(
+                    format!(
+                        "Exit {code}. Needs a terminal? Up, then Shift+Enter runs it in a window."
+                    )
+                    .into(),
+                )
+            }
+            Some(_) => None,
+        };
     }
 
     /// Enter while a command runs: the field's text (empty is fine, for
     /// "press Enter to continue") goes to the command's stdin, and the
-    /// pane shows it after the prompt it answers, as a terminal would.
-    /// Not recorded in the history: it may be a reply, not a command.
+    /// pane shows it after the prompt it answers, as a terminal would --
+    /// `••••` instead when the prompt asks for a password. Not recorded
+    /// in the history: it may be a reply, not a command. Re-shows the
+    /// pane if Esc had hidden it.
     fn send_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(control) = self.control.as_ref() else {
             return;
@@ -854,33 +1042,78 @@ impl CommandLineState {
         let value = self.value(cx);
         let text = value.trim_end_matches(['\r', '\n']);
         let prompt = control.send_line(text);
+        let echo = if self.secret_prompt || is_secret_prompt(&prompt) {
+            format!("{prompt}••••")
+        } else {
+            format!("{prompt}{text}")
+        };
         self.partial = None;
-        self.push_output_line(format!("{prompt}{text}").into());
+        self.push_output_line(echo.into());
+        self.set_secret_prompt(false, window, cx);
         self.output_visible = true;
         self.completion = None;
         self.recall.reset();
+        self.copy_hint = false;
         self.set_text(String::new(), window, cx);
+        self.refresh_footer();
         cx.notify();
     }
 
-    /// Ctrl+C in the field: with a running command and no text selected,
-    /// interrupt it (SIGINT to its process group, SIGKILL the second
-    /// time); otherwise it is the ordinary text copy. Returns whether the
-    /// key was used.
+    /// Moves the unterminated tail into the output as a finished line,
+    /// before a `^C`/`^D` marker.
+    fn finish_partial(&mut self) {
+        if let Some(text) = self.tail.as_ref().and_then(OutputTail::take_text) {
+            self.push_output_line(text.into());
+        }
+        self.partial = None;
+    }
+
+    /// Ctrl+C in the field while a command runs: interrupt it (SIGINT to
+    /// its process group, SIGKILL the second time). Returns whether a
+    /// command was running (the key was used).
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(control) = self.control.as_ref() else {
             return false;
         };
         let marker = match control.interrupt() {
             Interrupt::Interrupted => "^C",
-            Interrupt::Killed => "^C (killed)",
+            // Sent, not necessarily done: the exit line says what's left.
+            Interrupt::KillSent => "^C (kill sent)",
             Interrupt::NotRunning => return true,
         };
-        if let Some(partial) = self.partial.take() {
-            self.push_output_line(partial);
-        }
+        self.interrupted = true;
+        self.copy_hint = false;
+        self.finish_partial();
         self.push_output_line(SharedString::new_static(marker));
         self.output_visible = true;
+        self.refresh_footer();
+        cx.notify();
+        true
+    }
+
+    /// Ctrl+C while a command runs with text selected: copy it (as the
+    /// widget would), clear the selection and say that the next press
+    /// stops the command. Returns whether it copied.
+    fn copy_selection_during_run(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.control.is_none() || self.secret_prompt {
+            return false;
+        }
+        let selected = self.input.update(cx, |state, cx| {
+            let range = state
+                .selected_text_range(false, window, cx)
+                .map(|sel| sel.range)
+                .filter(|range| !range.is_empty())?;
+            let mut adjusted = None;
+            let text = state.text_for_range(range, &mut adjusted, window, cx)?;
+            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
+            Some(text)
+        });
+        let Some(text) = selected else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copy_hint = true;
+        self.refresh_footer();
         cx.notify();
         true
     }
@@ -891,20 +1124,10 @@ impl CommandLineState {
             return false;
         };
         control.close_input();
-        if let Some(partial) = self.partial.take() {
-            self.push_output_line(partial);
-        }
+        self.finish_partial();
         self.push_output_line(SharedString::new_static("^D"));
         cx.notify();
         true
-    }
-
-    fn has_selected_text(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.input.update(cx, |state, cx| {
-            state
-                .selected_text_range(false, window, cx)
-                .is_some_and(|sel| !sel.range.is_empty())
-        })
     }
 
     fn persist_history(&self) {
@@ -1178,15 +1401,7 @@ impl Render for CommandLineState {
                 );
             // Cheap `Arc` clones, no text copied.
             let lines = self.output.iter().chain(self.partial.iter()).cloned();
-            let footer: Option<SharedString> = match run.status {
-                None => Some(SharedString::new_static(
-                    "Enter sends the line as input · Ctrl+D ends input · Ctrl+C interrupts (twice: kill)",
-                )),
-                Some((status, _)) if !status.is_success() => Some(SharedString::new_static(
-                    "A command that needs a terminal: Up, then Shift+Enter runs it in one",
-                )),
-                Some(_) => None,
-            };
+            let footer = self.footer.clone();
             v_flex()
                 .w_full()
                 .border_t_1()
@@ -1237,7 +1452,8 @@ impl Render for CommandLineState {
                 this.history_next(window, cx);
             }))
             .on_action(cx.listener(|this, _: &InterruptCommand, window, cx| {
-                if this.has_selected_text(window, cx) || !this.interrupt(cx) {
+                // Not running: propagate to the widget's own Copy.
+                if !this.copy_selection_during_run(window, cx) && !this.interrupt(cx) {
                     cx.propagate();
                 }
             }))
@@ -1269,7 +1485,12 @@ impl Render for CommandLineState {
                         div()
                             .text_color(tokens.color.accent)
                             .font_weight(FontWeight::BOLD)
-                            .child("$"),
+                            // Input mode says so in words, not only colour.
+                            .child(if self.control.is_some() {
+                                SharedString::new_static("input ›")
+                            } else {
+                                SharedString::new_static("$")
+                            }),
                     )
                     .child(div().flex_1().child(Input::new(&self.input)))
                     .when(self.run.is_some() && !self.output_visible, |this| {
@@ -1292,6 +1513,34 @@ impl Render for CommandLineState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_prompts_are_recognised_and_long_text_is_ellipsized() {
+        for prompt in [
+            "Password:",
+            "Enter password: ",
+            "[sudo] password for me: ",
+            "Enter passphrase for key '/home/me/.ssh/id':",
+            "PIN: ",
+            "API token",
+            "New Password :  ",
+        ] {
+            assert!(is_secret_prompt(prompt), "{prompt:?}");
+        }
+        for prompt in [
+            "Name? ",
+            "spin:",
+            "Continue? [y/N] ",
+            "passwords.txt exists",
+            "Remove the token file? [y/N] ",
+            "",
+        ] {
+            assert!(!is_secret_prompt(prompt), "{prompt:?}");
+        }
+        assert_eq!(ellipsize("abcdef", 3), "abc…");
+        assert_eq!(ellipsize("abc", 3), "abc");
+        assert_eq!(ellipsize("äöüß", 2), "äö…");
+    }
 
     #[test]
     fn shell_quote_leaves_safe_words_and_quotes_the_rest() {

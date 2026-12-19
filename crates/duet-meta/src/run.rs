@@ -11,45 +11,70 @@
 //! A program that insists on a terminal (`sudo` asking for a password,
 //! `vim`) fails with its own "no terminal" message instead of hanging.
 //!
-//! stdout and stderr share one pipe, so their order is kept, and the
-//! reader reports complete lines plus the unterminated tail (a prompt
-//! such as `Continue? [y/N] ` has no newline yet). **stdin is a pipe
-//! the caller keeps open** while the command runs: [`RunControl::send_line`]
-//! answers a prompt (`read`, `rm -i`, Python's `input()`),
-//! [`RunControl::close_input`] sends end-of-file, and
+//! stdout and stderr share one pipe, so their order is kept. The reader
+//! reports complete lines as [`RunEvent::Line`]; the unterminated tail (a
+//! prompt such as `Continue? [y/N] `, or a `\r` progress bar) is kept in
+//! a shared, bounded slot the caller reads with [`OutputTail::text`] when
+//! a [`RunEvent::Partial`] says it changed -- one notification at a time,
+//! so a progress bar can't flood the caller.
+//!
+//! **stdin is a pipe the caller keeps open** while the command runs:
+//! [`RunControl::send_line`] answers a prompt (`read`, `rm -i`, Python's
+//! `input()`), [`RunControl::close_input`] sends end-of-file, and
 //! [`RunControl::interrupt`] signals the whole process group, SIGINT
-//! first and SIGKILL on the second call.
+//! first and SIGKILL on the second call. Dropping the control (or
+//! [`RunControl::hang_up`], for a quitting application, where nothing is
+//! dropped) sends SIGHUP to a group that is still running, as closing a
+//! terminal would.
+//!
+//! **Limits.** Signals only reach the command's process group. Something
+//! it started that left the group (`setsid`, a daemon, `timeout`'s own
+//! group) survives Ctrl+C; something left behind in the group after the
+//! shell exited (`cmd &`) can no longer be signalled, because the group
+//! id is only trusted while the shell is unreaped. Neither is ever
+//! claimed killed: [`RunEvent::Exited`] says whether the output pipe is
+//! still open and whether the group still has members, and
+//! [`RunEvent::OutputClosed`] follows when the last writer is gone.
 //!
 //! Everything here blocks: [`RunStart::run`] spawns and returns at once,
 //! but must itself be called off the UI thread (it forks, resolves the
-//! shell and changes directory). The control calls are a channel send
-//! or a `kill(2)`, neither of which waits on anything.
+//! shell and changes directory). The control calls are a channel send,
+//! a short lock or a `kill(2)`, none of which waits on anything.
 
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 /// How long the waiter gives the output reader, once the shell has
-/// exited, to drain the pipe before reporting the exit. A background job
-/// (`cmd &`) keeps the pipe open past the shell's exit; its later lines
-/// still arrive, after the exit line.
+/// exited, to drain the pipe before reporting the exit. Something still
+/// holding the pipe after that (`cmd &`) keeps writing; its lines arrive
+/// after the exit, then [`RunEvent::OutputClosed`].
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// The longest unterminated tail kept. Output without newlines past this
+/// (`head -c 4M /dev/zero | tr '\0' x`) is cut into lines of this size,
+/// so neither memory nor the cost of each read grows with it.
+pub const TAIL_CAP: usize = 8 * 1024;
 
 /// How a captured command ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
+    /// It exited with this status code.
     Code(i32),
+    /// It was killed by this signal number.
     Signal(i32),
     /// It never started (the error is in the output).
     Unknown,
 }
 
 impl RunStatus {
+    /// Classifies a std exit status: a code, else the terminating
+    /// signal, else [`RunStatus::Unknown`].
     pub fn from_std(status: std::process::ExitStatus) -> Self {
         use std::os::unix::process::ExitStatusExt as _;
         match (status.code(), status.signal()) {
@@ -59,6 +84,7 @@ impl RunStatus {
         }
     }
 
+    /// Exit code 0, and nothing else.
     pub fn is_success(self) -> bool {
         self == Self::Code(0)
     }
@@ -67,15 +93,29 @@ impl RunStatus {
 /// What a running command reports, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunEvent {
-    /// A complete output line, without its `\n` (or `\r\n`).
+    /// A complete output line, without its `\n` (or `\r\n`); for a line
+    /// rewritten with `\r`, only its last version.
     Line(String),
-    /// The output so far after the last newline: a prompt waiting for an
-    /// answer. Replaced by the next `Partial`, or finished by a `Line`.
-    Partial(String),
+    /// The unterminated tail changed: read it with [`OutputTail::text`].
+    /// At most one is outstanding until the tail is read.
+    Partial,
+    /// The shell exited (always sent, once).
     Exited {
+        /// How it ended.
         status: RunStatus,
+        /// Time from spawn to exit.
         elapsed: Duration,
+        /// The output pipe is still open: something the command started
+        /// is still running and may still write. [`RunEvent::OutputClosed`]
+        /// follows when it closes.
+        output_open: bool,
+        /// The command's process group still has members after the shell
+        /// was reaped (a background job), which Duet can no longer signal.
+        group_alive: bool,
     },
+    /// After an `Exited { output_open: true, .. }`: the last writer closed
+    /// the pipe.
+    OutputClosed,
 }
 
 /// What [`RunControl::interrupt`] did.
@@ -83,8 +123,10 @@ pub enum RunEvent {
 pub enum Interrupt {
     /// SIGINT went to the command's process group.
     Interrupted,
-    /// A second interrupt: SIGKILL went to the group.
-    Killed,
+    /// A second interrupt: SIGKILL went to the group. Whether everything
+    /// is gone shows in [`RunEvent::Exited`] (processes that left the
+    /// group are out of reach).
+    KillSent,
     /// Nothing to signal: not started yet, or already exited.
     NotRunning,
 }
@@ -104,19 +146,77 @@ struct ProcState {
     interrupts: u32,
 }
 
+impl ProcState {
+    /// Signals the group if it is still trusted (module doc).
+    fn signal(&self, signal: Signal) -> bool {
+        match self.pgid {
+            Some(pgid) if !self.exited => rustix::process::kill_process_group(pgid, signal).is_ok(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Tail {
+    bytes: Vec<u8>,
+    /// A [`RunEvent::Partial`] is outstanding (sent, tail not yet read).
+    notified: bool,
+}
+
+/// The unterminated output of a run, readable after the run's
+/// [`RunControl`] is gone (a background job may still be writing).
+#[derive(Clone, Default)]
+pub struct OutputTail(Arc<Mutex<Tail>>);
+
+impl OutputTail {
+    fn lock(&self) -> MutexGuard<'_, Tail> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The current unterminated tail (`None` when empty), and clears the
+    /// outstanding [`RunEvent::Partial`] so the next change notifies
+    /// again. Decoded outside the lock.
+    pub fn text(&self) -> Option<String> {
+        let bytes = {
+            let mut tail = self.lock();
+            tail.notified = false;
+            if tail.bytes.is_empty() {
+                return None;
+            }
+            tail.bytes.clone()
+        };
+        Some(decode_line(&bytes))
+    }
+
+    /// Takes the tail away as a finished line (`None` when empty): the
+    /// caller is about to show something after it (`^C`, `^D`).
+    pub fn take_text(&self) -> Option<String> {
+        let bytes = self.take();
+        (!bytes.is_empty()).then(|| decode_line(&bytes))
+    }
+
+    /// Takes the tail away (it is being answered).
+    fn take(&self) -> Vec<u8> {
+        let mut tail = self.lock();
+        tail.notified = false;
+        std::mem::take(&mut tail.bytes)
+    }
+}
+
 /// The caller's handle on a captured command: input and signals.
-/// Dropping it closes the command's stdin.
+/// Dropping it closes the command's stdin and hangs up a group that is
+/// still running.
 pub struct RunControl {
     input: mpsc::Sender<InputMsg>,
     state: Arc<Mutex<ProcState>>,
-    pending: Arc<Mutex<Vec<u8>>>,
+    tail: OutputTail,
 }
 
 /// The other half, consumed by [`RunStart::run`] off the UI thread.
 pub struct RunStart {
     input: mpsc::Receiver<InputMsg>,
     state: Arc<Mutex<ProcState>>,
-    pending: Arc<Mutex<Vec<u8>>>,
+    tail: OutputTail,
 }
 
 /// A connected [`RunControl`] / [`RunStart`] pair; the control works (and
@@ -124,29 +224,38 @@ pub struct RunStart {
 pub fn run_channel() -> (RunControl, RunStart) {
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Mutex::new(ProcState::default()));
-    let pending = Arc::new(Mutex::new(Vec::new()));
+    let tail = OutputTail::default();
     (
         RunControl {
             input: tx,
             state: state.clone(),
-            pending: pending.clone(),
+            tail: tail.clone(),
         },
         RunStart {
             input: rx,
             state,
-            pending,
+            tail,
         },
     )
 }
 
+fn lock_state(state: &Mutex<ProcState>) -> MutexGuard<'_, ProcState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl RunControl {
+    /// The run's unterminated output, for [`RunEvent::Partial`].
+    pub fn tail(&self) -> OutputTail {
+        self.tail.clone()
+    }
+
     /// Writes `text` plus a newline to the command's stdin, and returns
     /// the unterminated output it answers (the prompt, possibly empty).
     /// That output is consumed: the next [`RunEvent::Line`] starts after
     /// it, so the caller shows `prompt + text` as the echoed line, the
     /// way a terminal would.
     pub fn send_line(&self, text: &str) -> String {
-        let prompt = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        let prompt = self.tail.take();
         let _ = self.input.send(InputMsg::Line(format!("{text}\n")));
         decode_line(&prompt)
     }
@@ -160,20 +269,33 @@ impl RunControl {
     /// Signals the command's process group: SIGINT the first time,
     /// SIGKILL after that (for a program that ignores SIGINT).
     pub fn interrupt(&self) -> Interrupt {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pgid) = state.pgid.filter(|_| !state.exited) else {
+        let mut state = lock_state(&self.state);
+        if state.pgid.is_none() || state.exited {
             return Interrupt::NotRunning;
-        };
+        }
         state.interrupts += 1;
         let (signal, outcome) = if state.interrupts == 1 {
             (Signal::INT, Interrupt::Interrupted)
         } else {
-            (Signal::KILL, Interrupt::Killed)
+            (Signal::KILL, Interrupt::KillSent)
         };
-        match rustix::process::kill_process_group(pgid, signal) {
-            Ok(()) => outcome,
-            Err(_) => Interrupt::NotRunning,
+        if state.signal(signal) {
+            outcome
+        } else {
+            Interrupt::NotRunning
         }
+    }
+
+    /// SIGHUP to the group if it is still running: what closing a
+    /// terminal does. For application quit, where nothing is dropped.
+    pub fn hang_up(&self) {
+        lock_state(&self.state).signal(Signal::HUP);
+    }
+}
+
+impl Drop for RunControl {
+    fn drop(&mut self) {
+        self.hang_up();
     }
 }
 
@@ -186,51 +308,120 @@ impl RunStart {
     where
         F: Fn(RunEvent) + Send + Sync + 'static,
     {
-        let on_event = Arc::new(on_event);
+        let on_event: Arc<dyn Fn(RunEvent) + Send + Sync> = Arc::new(on_event);
         let started = Instant::now();
-        let child = match spawn_child(shell, line, cwd) {
-            Ok(child) => child,
+        let (mut child, output, stdin) = match spawn_child(shell, line, cwd) {
+            Ok(spawned) => spawned,
             Err(message) => {
-                on_event(RunEvent::Line(message));
-                on_event(RunEvent::Exited {
-                    status: RunStatus::Unknown,
-                    elapsed: Duration::ZERO,
-                });
+                report_failure(&*on_event, message);
                 return;
             }
         };
-        let (mut child, output, stdin) = child;
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).pgid = Some(Pid::from_child(&child));
+        let pgid = Pid::from_child(&child);
+        lock_state(&self.state).pgid = Some(pgid);
 
         // stdin: written by its own thread, so a command that never reads
         // can't block anyone but this thread.
         let input = self.input;
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("duet-cmd-stdin".to_string())
-            .spawn(move || write_input(stdin, &input));
+            .spawn(move || write_input(stdin, &input))
+        {
+            abort_run(&mut child, &self.state, &*on_event, err);
+            return;
+        }
 
+        let drain = Arc::new(Mutex::new(DrainState::default()));
         let (drained_tx, drained_rx) = mpsc::channel::<()>();
         let reader_events = on_event.clone();
-        let pending = self.pending;
-        let _ = std::thread::Builder::new()
+        let reader_drain = drain.clone();
+        let tail = self.tail;
+        if let Err(err) = std::thread::Builder::new()
             .name("duet-cmd-output".to_string())
             .spawn(move || {
-                read_output(output, &pending, |event| reader_events(event));
+                read_output(output, &tail, |event| reader_events(event));
+                let report_close = {
+                    let mut drain = reader_drain.lock().unwrap_or_else(|e| e.into_inner());
+                    drain.drained = true;
+                    drain.exit_reported
+                };
                 let _ = drained_tx.send(());
-            });
+                if report_close {
+                    reader_events(RunEvent::OutputClosed);
+                }
+            })
+        {
+            abort_run(&mut child, &self.state, &*on_event, err);
+            return;
+        }
 
-        let state = self.state;
-        let _ = std::thread::Builder::new()
+        let state = self.state.clone();
+        let waiter_events = on_event.clone();
+        let spawned = std::thread::Builder::new()
             .name("duet-cmd-wait".to_string())
             .spawn(move || {
                 let status = wait_child(&mut child, &state);
+                let group_alive = rustix::process::test_kill_process_group(pgid).is_ok();
                 let _ = drained_rx.recv_timeout(DRAIN_GRACE);
-                on_event(RunEvent::Exited {
+                let output_open = {
+                    let mut drain = drain.lock().unwrap_or_else(|e| e.into_inner());
+                    drain.exit_reported = !drain.drained;
+                    !drain.drained
+                };
+                waiter_events(RunEvent::Exited {
                     status,
                     elapsed: started.elapsed(),
+                    output_open,
+                    group_alive,
                 });
             });
+        if let Err(err) = spawned {
+            // The closure (and the `Child` in it) went with the failed
+            // spawn, unreaped, so the group id is still trusted: kill it,
+            // then reap by pid.
+            {
+                let mut state = lock_state(&self.state);
+                state.signal(Signal::KILL);
+                state.exited = true;
+            }
+            while let Err(rustix::io::Errno::INTR) =
+                rustix::process::waitpid(Some(pgid), rustix::process::WaitOptions::empty())
+            {
+            }
+            report_failure(&*on_event, format!("couldn't run the command: {err}"));
+        }
     }
+}
+
+#[derive(Default)]
+struct DrainState {
+    /// The reader saw end-of-file.
+    drained: bool,
+    /// `Exited` went out with `output_open: true`.
+    exit_reported: bool,
+}
+
+fn report_failure(on_event: &(dyn Fn(RunEvent) + Send + Sync), message: String) {
+    on_event(RunEvent::Line(message));
+    on_event(RunEvent::Exited {
+        status: RunStatus::Unknown,
+        elapsed: Duration::ZERO,
+        output_open: false,
+        group_alive: false,
+    });
+}
+
+/// A helper thread couldn't start: kill what was started, reap it and
+/// report the failure.
+fn abort_run(
+    child: &mut Child,
+    state: &Mutex<ProcState>,
+    on_event: &(dyn Fn(RunEvent) + Send + Sync),
+    err: std::io::Error,
+) {
+    lock_state(state).signal(Signal::KILL);
+    let _ = wait_child(child, state);
+    report_failure(on_event, format!("couldn't run the command: {err}"));
 }
 
 type Spawned = (Child, std::io::PipeReader, std::process::ChildStdin);
@@ -283,15 +474,13 @@ fn write_input(mut stdin: std::process::ChildStdin, input: &mpsc::Receiver<Input
     }
 }
 
-/// Splits the pipe into [`RunEvent::Line`]s and [`RunEvent::Partial`]s.
-/// `pending` (the unterminated tail) is shared with
-/// [`RunControl::send_line`], which takes it when it answers a prompt.
-fn read_output(
-    mut output: impl std::io::Read,
-    pending: &Mutex<Vec<u8>>,
-    mut emit: impl FnMut(RunEvent),
-) {
+/// Splits the pipe into [`RunEvent::Line`]s and keeps the unterminated
+/// tail in `tail` (bounded by [`TAIL_CAP`]; a bare `\r` restarts it),
+/// sending [`RunEvent::Partial`] when it changed and none is outstanding.
+/// Nothing is decoded under the lock [`RunControl::send_line`] takes.
+fn read_output(mut output: impl std::io::Read, tail: &OutputTail, mut emit: impl FnMut(RunEvent)) {
     let mut buf = [0u8; 8192];
+    let mut lines: Vec<Vec<u8>> = Vec::new();
     loop {
         let n = match output.read(&mut buf) {
             Ok(0) => break,
@@ -299,32 +488,55 @@ fn read_output(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.extend_from_slice(&buf[..n]);
-        let mut start = 0;
-        while let Some(off) = memchr_newline(&pending[start..]) {
-            emit(RunEvent::Line(decode_line(&pending[start..start + off])));
-            start += off + 1;
+        let notify = {
+            let mut tail = tail.lock();
+            tail.bytes.extend_from_slice(&buf[..n]);
+            let mut start = 0;
+            while let Some(off) = tail.bytes[start..].iter().position(|&b| b == b'\n') {
+                lines.push(tail.bytes[start..start + off].to_vec());
+                start += off + 1;
+            }
+            tail.bytes.drain(..start);
+            // A `\r` that isn't the last byte (which may be half of a
+            // `\r\n`) rewinds the line: keep what follows it.
+            let len = tail.bytes.len();
+            if let Some(cr) = tail.bytes[..len.saturating_sub(1)]
+                .iter()
+                .rposition(|&b| b == b'\r')
+            {
+                tail.bytes.drain(..=cr);
+            }
+            if tail.bytes.len() > TAIL_CAP {
+                lines.push(std::mem::take(&mut tail.bytes));
+            }
+            let notify = !tail.bytes.is_empty() && !tail.notified;
+            if notify {
+                tail.notified = true;
+            }
+            notify
+        };
+        for line in lines.drain(..) {
+            emit(RunEvent::Line(decode_line(&line)));
         }
-        pending.drain(..start);
-        if !pending.is_empty() {
-            emit(RunEvent::Partial(decode_line(&pending)));
+        if notify {
+            emit(RunEvent::Partial);
         }
     }
-    let pending = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
-    if !pending.is_empty() {
-        emit(RunEvent::Line(decode_line(&pending)));
+    let rest = tail.take();
+    if !rest.is_empty() {
+        emit(RunEvent::Line(decode_line(&rest)));
     }
 }
 
-fn memchr_newline(bytes: &[u8]) -> Option<usize> {
-    bytes.iter().position(|&b| b == b'\n')
-}
-
+/// One line's bytes as text: lossy UTF-8, only what follows the last
+/// `\r` (a progress bar's final state), no trailing `\r`.
 fn decode_line(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .trim_end_matches('\r')
-        .to_string()
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let bytes = match bytes.iter().rposition(|&b| b == b'\r') {
+        Some(cr) => &bytes[cr + 1..],
+        None => bytes,
+    };
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// Waits for the child without reaping it first (`WNOWAIT`), marks it
@@ -336,7 +548,7 @@ fn wait_child(child: &mut Child, state: &Mutex<ProcState>) -> RunStatus {
         WaitId::Pid(pid),
         WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
     ) {}
-    state.lock().unwrap_or_else(|e| e.into_inner()).exited = true;
+    lock_state(state).exited = true;
     match child.wait() {
         Ok(status) => RunStatus::from_std(status),
         Err(_) => RunStatus::Unknown,
@@ -347,8 +559,13 @@ fn wait_child(child: &mut Child, state: &Mutex<ProcState>) -> RunStatus {
 mod tests {
     use super::*;
 
-    /// Runs `line` in `sh`, feeding `script` to the control once the
-    /// child is running, and collects every event until the exit.
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// Runs `line` in `sh`, lets `script` drive the control once the
+    /// child is running, and collects every event until the channel
+    /// disconnects -- every thread holding the callback is done, so no
+    /// event can still be in flight. Returns the events, the exit
+    /// status and the control (kept alive until the end).
     fn run_sh(
         line: &str,
         script: impl FnOnce(&RunControl, &mpsc::Receiver<RunEvent>, &mut Vec<RunEvent>),
@@ -362,32 +579,32 @@ mod tests {
         });
         let mut events = Vec::new();
         script(&control, &rx, &mut events);
+        let deadline = Instant::now() + LONG;
         loop {
-            let event = rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the command exits");
-            let done = matches!(event, RunEvent::Exited { .. });
-            events.push(event);
-            if done {
-                break;
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(event) => events.push(event),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("no end: {events:?}"),
             }
         }
-        let status = match events.last() {
-            Some(RunEvent::Exited { status, .. }) => *status,
-            _ => unreachable!(),
-        };
+        drop(control);
+        let status = events
+            .iter()
+            .find_map(|e| match e {
+                RunEvent::Exited { status, .. } => Some(*status),
+                _ => None,
+            })
+            .expect("an exit");
         (events, status)
     }
 
     fn wait_for(
         rx: &mpsc::Receiver<RunEvent>,
         events: &mut Vec<RunEvent>,
-        want: impl Fn(&RunEvent) -> bool,
+        mut want: impl FnMut(&RunEvent) -> bool,
     ) {
         loop {
-            let event = rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the expected output arrives");
+            let event = rx.recv_timeout(LONG).expect("the expected output arrives");
             let hit = want(&event);
             events.push(event);
             if hit {
@@ -406,23 +623,43 @@ mod tests {
             .collect()
     }
 
+    fn exited(events: &[RunEvent]) -> (bool, bool) {
+        events
+            .iter()
+            .find_map(|e| match e {
+                RunEvent::Exited {
+                    output_open,
+                    group_alive,
+                    ..
+                } => Some((*output_open, *group_alive)),
+                _ => None,
+            })
+            .unwrap()
+    }
+
     #[test]
     fn output_lines_status_and_stderr_order() {
         let (events, status) = run_sh("echo one; echo two >&2; printf three; exit 4", |_, _, _| {});
         assert_eq!(status, RunStatus::Code(4));
         assert_eq!(lines(&events), ["one", "two", "three"]);
+        assert_eq!(exited(&events), (false, false));
+        assert!(!events.contains(&RunEvent::OutputClosed));
     }
 
     /// The regression the owner hit: an interactive prompt. Before, stdin
     /// was /dev/null and the first `read` failed with end-of-file; now the
-    /// prompt is reported unterminated and the answer reaches the command.
+    /// prompt is readable as the tail and the answer reaches the command.
     #[test]
     fn a_prompt_is_shown_and_answered_through_stdin() {
         let (events, status) = run_sh(
             "printf 'Name? '; read name; echo \"hello $name\"; read again; echo \"[$again]\"",
             |control, rx, events| {
-                wait_for(rx, events, |e| *e == RunEvent::Partial("Name? ".into()));
+                let tail = control.tail();
+                wait_for(rx, events, |e| {
+                    *e == RunEvent::Partial && tail.text().as_deref() == Some("Name? ")
+                });
                 assert_eq!(control.send_line("duet"), "Name? ", "the prompt it answers");
+                assert_eq!(tail.text(), None, "the answered prompt is consumed");
                 wait_for(rx, events, |e| *e == RunEvent::Line("hello duet".into()));
                 control.close_input();
             },
@@ -460,21 +697,80 @@ mod tests {
             "{status:?}"
         );
         assert!(!lines(&events).contains(&"not-reached"));
+        assert_eq!(exited(&events), (false, false), "nothing survived");
     }
 
     /// A command that ignores SIGINT is killed by the second interrupt.
     #[test]
     fn a_second_interrupt_kills_a_command_that_ignores_sigint() {
-        let (_, status) = run_sh(
+        let (events, status) = run_sh(
             "trap '' INT; echo started; sleep 30",
             |control, rx, events| {
                 wait_for(rx, events, |e| *e == RunEvent::Line("started".into()));
                 assert_eq!(control.interrupt(), Interrupt::Interrupted);
-                std::thread::sleep(Duration::from_millis(200));
-                assert_eq!(control.interrupt(), Interrupt::Killed);
+                assert_eq!(control.interrupt(), Interrupt::KillSent);
             },
         );
         assert_eq!(status, RunStatus::Signal(9));
+        assert_eq!(exited(&events), (false, false));
+    }
+
+    /// Something that left the group survives the kill, and the run says
+    /// so instead of claiming it killed everything: the output pipe is
+    /// still open at the exit, and `OutputClosed` follows once it ends.
+    #[test]
+    fn an_escaped_process_is_reported_not_claimed_killed() {
+        let (events, status) = run_sh(
+            // `setsid` gives the sleeper its own group; it inherits the
+            // output pipe and keeps it open for a second.
+            // SIGINT is ignored so the second press, not the first, ends
+            // the shell.
+            "trap '' INT; setsid sh -c 'echo escaped; sleep 1; echo late' & sleep 30",
+            |control, rx, events| {
+                // Only once it has left the group (it prints after setsid).
+                wait_for(rx, events, |e| *e == RunEvent::Line("escaped".into()));
+                assert_eq!(control.interrupt(), Interrupt::Interrupted);
+                assert_eq!(control.interrupt(), Interrupt::KillSent);
+            },
+        );
+        assert_eq!(status, RunStatus::Signal(9), "the shell itself was killed");
+        assert!(exited(&events).0, "the escaped writer kept the pipe open");
+        assert_eq!(events.last(), Some(&RunEvent::OutputClosed));
+        assert!(lines(&events).contains(&"late"), "its output still arrived");
+    }
+
+    /// A background job left in the group outlives the shell; the exit
+    /// reports it.
+    #[test]
+    fn a_background_job_in_the_group_is_reported() {
+        let (events, status) = run_sh("sleep 1 >/dev/null 2>&1 & echo done", |_, _, _| {});
+        assert_eq!(status, RunStatus::Code(0));
+        assert_eq!(exited(&events), (false, true), "pipe closed, group alive");
+    }
+
+    #[test]
+    fn dropping_the_control_hangs_up_a_running_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let (control, start) = run_channel();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        start.run("/bin/sh", "echo started; sleep 30", dir.path(), move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        });
+        let mut events = Vec::new();
+        wait_for(&rx, &mut events, |e| *e == RunEvent::Line("started".into()));
+        drop(control);
+        wait_for(&rx, &mut events, |e| matches!(e, RunEvent::Exited { .. }));
+        assert!(
+            matches!(
+                events.last(),
+                Some(RunEvent::Exited {
+                    status: RunStatus::Signal(1),
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -487,10 +783,8 @@ mod tests {
         start.run("true", "", dir.path(), move |e| {
             let _ = tx.lock().unwrap().send(e);
         });
-        while !matches!(
-            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
-            RunEvent::Exited { .. }
-        ) {}
+        let mut events = Vec::new();
+        wait_for(&rx, &mut events, |e| matches!(e, RunEvent::Exited { .. }));
         assert_eq!(control.interrupt(), Interrupt::NotRunning, "exited");
 
         let (_, start) = run_channel();
@@ -499,10 +793,10 @@ mod tests {
         start.run("/definitely/not/a/shell", "x", dir.path(), move |e| {
             let _ = tx.lock().unwrap().send(e);
         });
-        let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = rx.recv_timeout(LONG).unwrap();
         assert!(matches!(first, RunEvent::Line(ref m) if m.contains("/definitely/not/a/shell")));
         assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            rx.recv_timeout(LONG).unwrap(),
             RunEvent::Exited {
                 status: RunStatus::Unknown,
                 ..
@@ -510,20 +804,46 @@ mod tests {
         ));
     }
 
+    /// 4 MB with no newline and a 20 000-step `\r` progress bar: both
+    /// finish quickly, with a bounded number of events and a bounded tail.
     #[test]
-    fn output_splitting_keeps_partials_and_crlf() {
+    fn floods_without_newlines_stay_bounded() {
+        let started = Instant::now();
+        let (events, status) = run_sh("head -c 4000000 /dev/zero | tr '\\0' x", |_, _, _| {});
+        assert_eq!(status, RunStatus::Code(0));
+        let cut = lines(&events);
+        assert!(cut.iter().all(|l| l.len() <= TAIL_CAP + 8192));
+        assert_eq!(cut.iter().map(|l| l.len()).sum::<usize>(), 4_000_000);
+        assert!(events.len() < 1500, "{} events", events.len());
+        assert!(
+            events.iter().filter(|e| **e == RunEvent::Partial).count() <= 1,
+            "nobody read the tail: one notification at most"
+        );
+
+        let (events, status) = run_sh(
+            "i=0; while [ $i -lt 20000 ]; do printf '\\r%d%%' $i; i=$((i+1)); done; echo",
+            |_, _, _| {},
+        );
+        assert_eq!(status, RunStatus::Code(0));
+        assert_eq!(lines(&events), ["19999%"], "only the bar's last state");
+        assert!(events.len() <= 4, "{events:?}");
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn output_splitting_handles_partials_crlf_and_carriage_returns() {
+        let tail = OutputTail::default();
         let mut events = Vec::new();
-        read_output(&b"a\r\nb\npartial"[..], &Mutex::default(), |e| {
-            events.push(e)
-        });
+        read_output(&b"a\r\nb\n10%\r20%\rpartial"[..], &tail, |e| events.push(e));
         assert_eq!(
             events,
             [
                 RunEvent::Line("a".into()),
                 RunEvent::Line("b".into()),
-                RunEvent::Partial("partial".into()),
+                RunEvent::Partial,
                 RunEvent::Line("partial".into()),
             ]
         );
+        assert_eq!(decode_line(b"1%\r2%\r3%\r"), "3%");
     }
 }

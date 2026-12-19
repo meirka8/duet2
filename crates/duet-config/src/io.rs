@@ -84,8 +84,12 @@ pub fn atomic_write(path: &Path, contents: &str) -> Result<()> {
     })?;
     let tmp_name = tmp_file_name(file_name);
 
-    let dir_fd = rustix::fs::open(parent, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
-        .map_err(|e| write_err(e.into()))?;
+    let dir_fd = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| write_err(e.into()))?;
     // The file being replaced, if any: its mode and owner carry over.
     let existing = rustix::fs::statat(&dir_fd, file_name, rustix::fs::AtFlags::empty()).ok();
 
