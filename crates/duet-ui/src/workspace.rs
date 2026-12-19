@@ -2190,6 +2190,14 @@ impl Workspace {
                     .update(cx, |cl, cx| cl.replace_text(String::new(), window, cx));
                 true
             }
+            "cmdline.interrupt" => {
+                self.command_line.update(cx, |cl, cx| cl.interrupt(cx));
+                true
+            }
+            "cmdline.end_input" => {
+                self.command_line.update(cx, |cl, cx| cl.end_input(cx));
+                true
+            }
             "clipboard.copy" => {
                 self.copy_files_to_clipboard(false, window, cx);
                 true
@@ -9313,6 +9321,129 @@ mod tests {
 
             vcx.dispatch_action(HistoryPrev);
             assert_eq!(cl.read_with(vcx, |cl, cx| cl.value(cx)), line, "Up recalls");
+        });
+    }
+
+    /// G3 UAT regression (a): an interactive command used to get
+    /// end-of-file at its first prompt (stdin was `/dev/null`). Now the
+    /// prompt shows as the pane's last line, Enter answers it through the
+    /// command's stdin, the answer is echoed after the prompt and is not
+    /// recorded as a command in the history.
+    #[gpui::test]
+    fn command_line_answers_an_interactive_prompt(cx: &mut TestAppContext) {
+        use crate::command_line::ExitStatus;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let line = "printf 'Name? '; read name; echo \"hello $name\"";
+            let cl = type_into_command_line(&workspace, vcx, line);
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| cl.partial_line() == Some("Name? "))
+            });
+            assert!(cl.read_with(vcx, |cl, _| cl.is_running()));
+            type_into_command_line(&workspace, vcx, "duet");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                })
+            });
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(
+                    cl.run_info().unwrap().status.unwrap().0,
+                    ExitStatus::Code(0)
+                );
+                let lines: Vec<&str> = cl.output_lines().collect();
+                assert_eq!(lines, ["Name? duet", "hello duet"]);
+                assert!(!cl.is_running());
+                assert_eq!(cl.value(cx), "", "the answer left the field");
+                let history: Vec<&str> = (0..cl.history().len())
+                    .filter_map(|i| cl.history().get(i))
+                    .collect();
+                assert!(history.contains(&line));
+                assert!(!history.contains(&"duet"), "a reply is not a command");
+            });
+        });
+    }
+
+    /// G3 UAT regression: a running command never blocks the command
+    /// line. Ctrl+C (no text selected) interrupts it, with text selected
+    /// it stays the text copy; a command killed by a signal, by Ctrl+C or
+    /// on its own, ends the run, and the next Enter runs a new command.
+    #[gpui::test]
+    fn command_line_ctrl_c_interrupts_and_a_signal_exit_clears_the_run(cx: &mut TestAppContext) {
+        use crate::command_line::ExitStatus;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let cl = type_into_command_line(&workspace, vcx, "echo started; sleep 30");
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l == "started"))
+            });
+
+            // Selected text: Ctrl+C copies and the command keeps running.
+            type_into_command_line(&workspace, vcx, "copy me");
+            vcx.simulate_keystrokes("ctrl-a ctrl-c");
+            assert_eq!(
+                vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("copy me")
+            );
+            assert!(cl.read_with(vcx, |cl, _| cl.is_running()));
+
+            type_into_command_line(&workspace, vcx, "");
+            vcx.simulate_keystrokes("ctrl-c");
+            wait_until_no_draw(vcx, |vcx| cl.read_with(vcx, |cl, _| !cl.is_running()));
+            cl.read_with(vcx, |cl, _| {
+                let status = cl.run_info().unwrap().status.unwrap().0;
+                assert!(
+                    matches!(status, ExitStatus::Signal(2) | ExitStatus::Code(130)),
+                    "{status:?}"
+                );
+                assert!(cl.output_lines().any(|l| l == "^C"));
+            });
+
+            // Killed by a signal of its own: the run ends all the same.
+            type_into_command_line(&workspace, vcx, "kill -TERM $$");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info()
+                        .is_some_and(|r| r.line == "kill -TERM $$" && r.status.is_some())
+                })
+            });
+            cl.read_with(vcx, |cl, _| {
+                assert_eq!(
+                    cl.run_info().unwrap().status.unwrap().0,
+                    ExitStatus::Signal(15)
+                );
+                assert!(!cl.is_running());
+            });
+
+            // Ctrl+D ends the input of a command reading it.
+            type_into_command_line(&workspace, vcx, "cat; echo eof");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.line == "cat; echo eof")
+                })
+            });
+            vcx.simulate_keystrokes("ctrl-d");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                })
+            });
+            cl.read_with(vcx, |cl, _| {
+                assert_eq!(
+                    cl.run_info().unwrap().status.unwrap().0,
+                    ExitStatus::Code(0)
+                );
+                assert!(cl.output_lines().any(|l| l == "eof"));
+            });
         });
     }
 

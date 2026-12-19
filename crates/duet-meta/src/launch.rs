@@ -19,9 +19,11 @@
 //! (the XDG terminal-exec proposal, where installed), else the desktop's
 //! configured terminal (`gsettings` on GNOME), else the first of a
 //! well-known list on `$PATH`. A script run "in a terminal" is wrapped
-//! so the window stays open until Enter after it exits -- otherwise a
-//! script that prints and quits flashes a window for a frame, which is
-//! what Total Commander avoids with its own "keep window open" wrapper.
+//! so the window stays open until a key is pressed after it exits --
+//! otherwise a script that prints and quits flashes a window for a
+//! frame, which is what Total Commander avoids with its own "keep window
+//! open" wrapper. The wrapper survives a Ctrl+C aimed at the command
+//! ([`HOLD_OPEN_SCRIPT`]).
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -136,6 +138,38 @@ const KNOWN_TERMINALS: &[(&str, &str)] = &[
     ("xterm", "-e"),
 ];
 
+/// The `sh -c` script that runs `"$0" "$@"` in a terminal and keeps the
+/// window open afterwards (G3 UAT fix). Before, a Ctrl+C typed at the
+/// command also killed this wrapper (SIGINT goes to the terminal's whole
+/// foreground group), and terminals such as GNOME Console keep a tab
+/// whose process died by a signal open as a dead, read-only view: no key
+/// closed it and the user was stuck. Now:
+///
+/// - `trap : INT QUIT` lets the wrapper survive the signal; a *trapped*
+///   (not ignored) signal is reset to its default in the command, so
+///   Ctrl+C still interrupts the command itself;
+/// - the exit status is printed (`[exit 130]` after Ctrl+C);
+/// - any single key closes the window (Enter, Esc, Ctrl+C), read with
+///   the terminal in non-canonical mode; without a terminal it falls back
+///   to `read`;
+/// - the wrapper always exits 0, so the terminal closes cleanly.
+///
+/// Closing the window instead sends SIGHUP, which ends the wrapper and
+/// the command the ordinary way. Duet never waits on any of this on the
+/// UI thread: the launched child is reaped by its own thread.
+pub const HOLD_OPEN_SCRIPT: &str = "trap : INT QUIT
+\"$0\" \"$@\"
+duet_rc=$?
+printf '\\n[exit %s] Press any key to close.' \"$duet_rc\"
+if duet_tty=$(stty -g 2>/dev/null); then
+  stty -icanon -echo min 1 time 0 2>/dev/null
+  dd bs=1 count=1 >/dev/null 2>&1
+  stty \"$duet_tty\" 2>/dev/null
+else
+  read -r _
+fi
+exit 0";
+
 impl TerminalLauncher {
     /// The launcher for a named emulator, if it is installed.
     fn for_program(program: &str) -> Option<Self> {
@@ -195,16 +229,14 @@ impl TerminalLauncher {
     }
 
     /// Wraps `argv` so it runs inside this terminal and, when
-    /// `hold_open`, waits for Enter after the command exits.
+    /// `hold_open`, waits for a key after the command exits
+    /// ([`HOLD_OPEN_SCRIPT`]).
     pub fn wrap(&self, argv: &[String], hold_open: bool) -> Vec<String> {
         let mut out = self.prefix.clone();
         if hold_open {
             out.push("sh".to_string());
             out.push("-c".to_string());
-            out.push(
-                "\"$0\" \"$@\"; status=$?; printf '\\n[exit %s] Press Enter to close.' \"$status\"; read -r _"
-                    .to_string(),
-            );
+            out.push(HOLD_OPEN_SCRIPT.to_string());
             out.extend(argv.iter().cloned());
         } else {
             out.extend(argv.iter().cloned());
@@ -336,13 +368,71 @@ mod tests {
         );
         let held = term.wrap(&["ls".to_string()], true);
         assert_eq!(&held[..4], &["kgx", "--", "sh", "-c"]);
-        assert!(held[4].contains("Press Enter"));
+        assert_eq!(held[4], HOLD_OPEN_SCRIPT);
+        assert!(held[4].contains("Press any key"));
         assert_eq!(held[5], "ls");
         assert_eq!(
             TerminalLauncher::for_program("xterm").map(|t| t.prefix.len()),
             program_exists("xterm").then_some(2)
         );
         assert!(TerminalLauncher::for_program("not-a-terminal-xyz").is_none());
+    }
+
+    /// G3 UAT regression: Ctrl+C in the terminal sends SIGINT to the
+    /// whole foreground group. The old wrapper died with the command, and
+    /// GNOME Console then kept the dead tab open with no key closing it.
+    /// The wrapper must survive, report the interrupted command's status
+    /// and exit 0 once its hold-open prompt is answered.
+    #[test]
+    fn the_hold_open_wrapper_survives_an_interrupted_command() {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        let term = TerminalLauncher { prefix: Vec::new() };
+        let argv = term.wrap(
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo started; sleep 30; echo not-reached".to_string(),
+            ],
+            true,
+        );
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut first = String::new();
+        out.read_line(&mut first).unwrap();
+        assert_eq!(first.trim(), "started");
+        // What the terminal does on Ctrl+C: SIGINT to the whole group.
+        rustix::process::kill_process_group(
+            rustix::process::Pid::from_child(&child),
+            rustix::process::Signal::INT,
+        )
+        .unwrap();
+        let mut rest = Vec::new();
+        let mut buf = [0u8; 256];
+        while !String::from_utf8_lossy(&rest).contains("Press any key") {
+            let n = out.read(&mut buf).unwrap();
+            assert!(
+                n > 0,
+                "the wrapper died: {:?}",
+                String::from_utf8_lossy(&rest)
+            );
+            rest.extend_from_slice(&buf[..n]);
+        }
+        let rest = String::from_utf8_lossy(&rest);
+        assert!(rest.contains("[exit 130]"), "{rest}");
+        assert!(!rest.contains("not-reached"));
+        // Answer the prompt (no terminal here: end of input does it).
+        drop(child.stdin.take());
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), None, "not killed by the signal");
+        assert_eq!(status.code(), Some(0), "closes cleanly");
     }
 
     #[test]

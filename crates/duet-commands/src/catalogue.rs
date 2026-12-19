@@ -244,12 +244,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_306_concrete_entries() {
+    fn parses_308_concrete_entries() {
         let entries = parse_catalogue().expect("docs/commands.md must parse");
         assert_eq!(
             entries.len(),
-            306,
-            "expected 306 concrete catalogue entries (311 rows minus 5 plugin \
+            308,
+            "expected 308 concrete catalogue entries (313 rows minus 5 plugin \
              placeholder-class rows) -- if docs/commands.md changed, this \
              count should change with it"
         );
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn doc_summary_count_matches_parsed_rows() {
         // Belt-and-suspenders: docs/commands.md states its own row count
-        // ("Total entries: **311**, across 23 categories"). Cross-check that
+        // ("Total entries: **313**, across 23 categories"). Cross-check that
         // against (parsed concrete entries + the 5 known placeholder rows)
         // so a future doc edit that adds/removes a row without updating the
         // summary line fails loudly here instead of silently drifting.
@@ -298,8 +298,8 @@ mod tests {
     fn register_builtin_commands_succeeds_without_duplicates() {
         let mut registry = CommandRegistry::new();
         let count = register_builtin_commands(&mut registry).expect("registration must succeed");
-        assert_eq!(count, 306);
-        assert_eq!(registry.len(), 306);
+        assert_eq!(count, 308);
+        assert_eq!(registry.len(), 308);
         assert!(registry.len() >= 200, "AC: 200 commands register");
     }
 

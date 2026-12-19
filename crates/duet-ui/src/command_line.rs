@@ -10,10 +10,20 @@
 //!   [`OUTPUT_CAP`] lines, the exit status and the elapsed time. Both
 //!   panels reread when the command exits, since commands change
 //!   directories. A `cd [dir]` line never reaches the shell: it navigates
-//!   the active panel, as TC does.
+//!   the active panel, as TC does. The process half is
+//!   `duet_meta::run`: its own session (no controlling terminal), one
+//!   pipe for stdout+stderr, stdin a pipe kept open.
+//! - **While it runs** (G3 UAT fix: an interactive command used to get
+//!   end-of-file at its first prompt, stdin being `/dev/null`): the
+//!   prompt shows as the pane's last line, **Enter** sends the field's
+//!   text to the command's stdin (echoed after the prompt, never added
+//!   to the history), **Ctrl+D** ends its input and **Ctrl+C** with no
+//!   text selected interrupts it (SIGINT to its process group; a second
+//!   Ctrl+C sends SIGKILL). With text selected Ctrl+C is the text copy.
 //! - **Shift+Enter** runs the same line in a terminal window instead
-//!   (`duet_meta::TerminalLauncher`, held open until Enter), for
-//!   interactive or screen-oriented commands the capture pane can't host.
+//!   (`duet_meta::TerminalLauncher`, held open until a key, surviving a
+//!   Ctrl+C aimed at the command), for commands that need a real
+//!   terminal: password prompts, full-screen programs.
 //! - **Ctrl+Enter / Ctrl+Shift+Enter** insert the cursor entry's name /
 //!   full path, shell-quoted, both from the panel and from inside the
 //!   input (`cmdline.insert_name` / `insert_path`).
@@ -38,7 +48,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use duet_widgets::input::{
     Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position,
@@ -47,11 +57,13 @@ use duet_widgets::layout::{h_flex, v_flex};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
-    actions, div, px,
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    WeakEntity, Window, actions, div, px,
 };
+
+use duet_meta::run::{Interrupt, RunControl, RunEvent};
 
 use crate::path_bar::{HINT_VISIBLE, common_prefix, cycle_index, scroll_hint_window};
 use crate::workspace::{PanelSide, Workspace};
@@ -65,7 +77,14 @@ const OUTPUT_PANE_HEIGHT: f32 = 180.0;
 
 actions!(
     duet_command_line,
-    [RunInTerminal, HistoryPrev, HistoryNext, InsertPath]
+    [
+        RunInTerminal,
+        HistoryPrev,
+        HistoryNext,
+        InsertPath,
+        InterruptCommand,
+        EndInput
+    ]
 );
 
 /// The command line's own bindings. `Enter`, `Escape`, `Tab`/`Shift+Tab`
@@ -79,6 +98,12 @@ pub(crate) fn bind_command_line_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", HistoryPrev, Some("CommandLine > Input")),
         KeyBinding::new("down", HistoryNext, Some("CommandLine > Input")),
+        // While a command runs: Ctrl+C interrupts it unless text is
+        // selected, Ctrl+D ends its input. Otherwise both propagate and
+        // the widget's own binding (text copy) runs -- GPUI tries the
+        // next binding for the same keystroke when a handler propagates.
+        KeyBinding::new("ctrl-c", InterruptCommand, Some("CommandLine > Input")),
+        KeyBinding::new("ctrl-d", EndInput, Some("CommandLine > Input")),
         KeyBinding::new("shift-enter", RunInTerminal, Some("CommandLine")),
         KeyBinding::new("ctrl-shift-enter", InsertPath, Some("CommandLine")),
     ]);
@@ -425,94 +450,8 @@ pub(crate) fn resolve_shell(setting: &str) -> String {
 // Running a command
 // ---------------------------------------------------------------------
 
-/// What the command's reader thread sends to the UI.
-enum OutputEvent {
-    Line(String),
-    Exited {
-        status: ExitStatus,
-        elapsed: Duration,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExitStatus {
-    Code(i32),
-    Signal(i32),
-    Unknown,
-}
-
-impl ExitStatus {
-    fn from_std(status: std::process::ExitStatus) -> Self {
-        use std::os::unix::process::ExitStatusExt as _;
-        match (status.code(), status.signal()) {
-            (Some(code), _) => Self::Code(code),
-            (None, Some(sig)) => Self::Signal(sig),
-            _ => Self::Unknown,
-        }
-    }
-
-    fn is_success(self) -> bool {
-        self == Self::Code(0)
-    }
-}
-
-/// Spawns `shell -c line` in `cwd` and streams its combined output;
-/// blocking, so call on `spawn_blocking`. The receiver side is the UI.
-fn run_captured(
-    shell: &str,
-    line: &str,
-    cwd: &Path,
-    tx: tokio::sync::mpsc::UnboundedSender<OutputEvent>,
-) -> Result<(), String> {
-    use std::io::{BufRead as _, BufReader};
-    let started = Instant::now();
-    let mut child = std::process::Command::new(shell)
-        .arg("-c")
-        .arg(line)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{shell}: {e}"))?;
-    let mut readers = Vec::new();
-    for stream in [
-        child
-            .stdout
-            .take()
-            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
-        child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let tx = tx.clone();
-        readers.push(std::thread::spawn(move || {
-            let reader = BufReader::new(stream);
-            for line in reader.split(b'\n') {
-                let Ok(bytes) = line else { break };
-                let text = String::from_utf8_lossy(&bytes)
-                    .trim_end_matches('\r')
-                    .to_string();
-                if tx.send(OutputEvent::Line(text)).is_err() {
-                    break;
-                }
-            }
-        }));
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    for reader in readers {
-        let _ = reader.join();
-    }
-    let _ = tx.send(OutputEvent::Exited {
-        status: ExitStatus::from_std(status),
-        elapsed: started.elapsed(),
-    });
-    Ok(())
-}
+/// How a command ended (`duet_meta::run`, where the process half lives).
+pub(crate) use duet_meta::run::RunStatus as ExitStatus;
 
 // ---------------------------------------------------------------------
 // The entity
@@ -541,8 +480,17 @@ pub(crate) struct CommandLineState {
     /// Set when the bar writes its own input so the resulting `Change`
     /// doesn't clear the completion hint (see `path_bar.rs`).
     programmatic_value: Option<String>,
-    output: VecDeque<String>,
+    /// Finished output lines; `SharedString` so a frame clones no text.
+    output: VecDeque<SharedString>,
+    /// The unterminated tail: a prompt waiting for an answer.
+    partial: Option<SharedString>,
     run: Option<RunInfo>,
+    /// Input and signals for the running command; `None` once it exited
+    /// (dropping it closes the command's stdin).
+    control: Option<RunControl>,
+    /// Bumped per run, so a previous run's late output (a background job
+    /// still writing) never lands in the next run's pane.
+    run_generation: u64,
     output_visible: bool,
     output_scroll: ScrollHandle,
     _subscription: Subscription,
@@ -580,7 +528,10 @@ impl CommandLineState {
             completion: None,
             programmatic_value: None,
             output: VecDeque::new(),
+            partial: None,
             run: None,
+            control: None,
+            run_generation: 0,
             output_visible: false,
             output_scroll: ScrollHandle::new(),
             _subscription: subscription,
@@ -618,7 +569,18 @@ impl CommandLineState {
 
     #[cfg(test)]
     pub(crate) fn output_lines(&self) -> impl Iterator<Item = &str> {
-        self.output.iter().map(String::as_str)
+        self.output.iter().map(SharedString::as_ref)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn partial_line(&self) -> Option<&str> {
+        self.partial.as_ref().map(SharedString::as_ref)
+    }
+
+    /// A command started with Enter is still running.
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.control.is_some()
     }
 
     #[cfg(test)]
@@ -737,6 +699,10 @@ impl CommandLineState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !in_terminal && self.control.is_some() {
+            self.send_input(window, cx);
+            return;
+        }
         let line = self.value(cx).trim().to_string();
         if line.is_empty() {
             return;
@@ -798,48 +764,33 @@ impl CommandLineState {
         }
 
         self.output.clear();
+        self.partial = None;
         self.output_visible = true;
         self.run = Some(RunInfo {
             line: line.clone(),
             cwd: cwd.clone(),
             status: None,
         });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<OutputEvent>();
+        self.run_generation += 1;
+        let generation = self.run_generation;
+        let (control, start) = duet_meta::run::run_channel();
+        self.control = Some(control);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
         let shell = self.shell.clone();
-        let spawn_error_tx = tx.clone();
+        // Spawning resolves the shell and enters `cwd`: off the UI thread.
+        // The process then runs on its own threads (`duet_meta::run`).
         self.tokio_handle.spawn_blocking(move || {
-            if let Err(message) = run_captured(&shell, &line, &cwd, tx) {
-                let _ = spawn_error_tx.send(OutputEvent::Line(message));
-                let _ = spawn_error_tx.send(OutputEvent::Exited {
-                    status: ExitStatus::Unknown,
-                    elapsed: Duration::ZERO,
-                });
-            }
+            start.run(&shell, &line, &cwd, move |event| {
+                let _ = tx.send(event);
+            });
         });
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.recv().await {
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        match event {
-                            OutputEvent::Line(text) => {
-                                if this.output.len() >= OUTPUT_CAP {
-                                    this.output.pop_front();
-                                }
-                                this.output.push_back(text);
-                                this.output_scroll.scroll_to_bottom();
-                            }
-                            OutputEvent::Exited { status, elapsed } => {
-                                if let Some(run) = this.run.as_mut() {
-                                    run.status = Some((status, elapsed));
-                                }
-                                // Commands change directories: reread both
-                                // panels, the way a finished job does.
-                                let _ = this
-                                    .workspace
-                                    .update(cx, |ws, cx| ws.request_panel_refresh(cx));
-                            }
+                        if this.run_generation == generation {
+                            this.apply_run_event(event, cx);
                         }
-                        cx.notify();
                     })
                     .is_ok();
                 if !keep_going {
@@ -850,6 +801,110 @@ impl CommandLineState {
         })
         .detach();
         cx.notify();
+    }
+
+    fn push_output_line(&mut self, text: SharedString) {
+        if self.output.len() >= OUTPUT_CAP {
+            self.output.pop_front();
+        }
+        self.output.push_back(text);
+        self.output_scroll.scroll_to_bottom();
+    }
+
+    fn apply_run_event(&mut self, event: RunEvent, cx: &mut Context<Self>) {
+        match event {
+            RunEvent::Line(text) => {
+                self.partial = None;
+                self.push_output_line(text.into());
+            }
+            RunEvent::Partial(text) => {
+                self.partial = Some(text.into());
+                self.output_scroll.scroll_to_bottom();
+            }
+            RunEvent::Exited { status, elapsed } => {
+                if let Some(partial) = self.partial.take() {
+                    self.push_output_line(partial);
+                }
+                if let Some(run) = self.run.as_mut() {
+                    run.status = Some((status, elapsed));
+                }
+                // Closes its stdin; nothing more to send or signal.
+                self.control = None;
+                // Commands change directories: reread both panels, the
+                // way a finished job does.
+                let _ = self
+                    .workspace
+                    .update(cx, |ws, cx| ws.request_panel_refresh(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Enter while a command runs: the field's text (empty is fine, for
+    /// "press Enter to continue") goes to the command's stdin, and the
+    /// pane shows it after the prompt it answers, as a terminal would.
+    /// Not recorded in the history: it may be a reply, not a command.
+    fn send_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(control) = self.control.as_ref() else {
+            return;
+        };
+        // The widget propagates Enter for a single-line field, so the
+        // key's own "\n" can already be in the text when `PressEnter`
+        // arrives (`execute` trims for the same reason): drop it.
+        let value = self.value(cx);
+        let text = value.trim_end_matches(['\r', '\n']);
+        let prompt = control.send_line(text);
+        self.partial = None;
+        self.push_output_line(format!("{prompt}{text}").into());
+        self.output_visible = true;
+        self.completion = None;
+        self.recall.reset();
+        self.set_text(String::new(), window, cx);
+        cx.notify();
+    }
+
+    /// Ctrl+C in the field: with a running command and no text selected,
+    /// interrupt it (SIGINT to its process group, SIGKILL the second
+    /// time); otherwise it is the ordinary text copy. Returns whether the
+    /// key was used.
+    pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(control) = self.control.as_ref() else {
+            return false;
+        };
+        let marker = match control.interrupt() {
+            Interrupt::Interrupted => "^C",
+            Interrupt::Killed => "^C (killed)",
+            Interrupt::NotRunning => return true,
+        };
+        if let Some(partial) = self.partial.take() {
+            self.push_output_line(partial);
+        }
+        self.push_output_line(SharedString::new_static(marker));
+        self.output_visible = true;
+        cx.notify();
+        true
+    }
+
+    /// Ctrl+D in the field while a command runs: end of its input.
+    pub(crate) fn end_input(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(control) = self.control.as_ref() else {
+            return false;
+        };
+        control.close_input();
+        if let Some(partial) = self.partial.take() {
+            self.push_output_line(partial);
+        }
+        self.push_output_line(SharedString::new_static("^D"));
+        cx.notify();
+        true
+    }
+
+    fn has_selected_text(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.input.update(cx, |state, cx| {
+            state
+                .selected_text_range(false, window, cx)
+                .is_some_and(|sel| !sel.range.is_empty())
+        })
     }
 
     fn persist_history(&self) {
@@ -1121,11 +1176,17 @@ impl Render for CommandLineState {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_output(cx)))
                         .child("×"),
                 );
-            let lines: Vec<SharedString> = self
-                .output
-                .iter()
-                .map(|l| SharedString::from(l.clone()))
-                .collect();
+            // Cheap `Arc` clones, no text copied.
+            let lines = self.output.iter().chain(self.partial.iter()).cloned();
+            let footer: Option<SharedString> = match run.status {
+                None => Some(SharedString::new_static(
+                    "Enter sends the line as input · Ctrl+D ends input · Ctrl+C interrupts (twice: kill)",
+                )),
+                Some((status, _)) if !status.is_success() => Some(SharedString::new_static(
+                    "A command that needs a terminal: Up, then Shift+Enter runs it in one",
+                )),
+                Some(_) => None,
+            };
             v_flex()
                 .w_full()
                 .border_t_1()
@@ -1143,12 +1204,20 @@ impl Render for CommandLineState {
                         .font_family("monospace")
                         .text_size(px(12.))
                         .bg(tokens.color.panel_bg_inactive)
-                        .children(
-                            lines
-                                .into_iter()
-                                .map(|l| div().whitespace_nowrap().child(l)),
-                        ),
+                        .children(lines.map(|l| div().whitespace_nowrap().child(l))),
                 )
+                .when_some(footer, |this, footer| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_0p5()
+                            .text_size(px(10.))
+                            .bg(tokens.color.panel_bg_inactive)
+                            .text_color(tokens.color.statusbar_fg)
+                            .child(footer),
+                    )
+                })
         });
 
         v_flex()
@@ -1166,6 +1235,16 @@ impl Render for CommandLineState {
             }))
             .on_action(cx.listener(|this, _: &HistoryNext, window, cx| {
                 this.history_next(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InterruptCommand, window, cx| {
+                if this.has_selected_text(window, cx) || !this.interrupt(cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EndInput, _, cx| {
+                if !this.end_input(cx) {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &RunInTerminal, window, cx| {
                 this.execute(true, window, cx);

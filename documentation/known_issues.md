@@ -215,30 +215,46 @@ vendored gpui with a selection owner that answers `TARGETS` with every
 custom type (and the text types), the same DUET PATCH shape as the
 Wayland one.
 
-## FR-TOOL-06 / T-5.3.5: the command line has no job control and captures output only
+## FR-TOOL-06 / T-5.3.5: the command line's Enter captures output in a pane, not a terminal
 
-**Symptom:** a command started with Enter runs to completion; there is
-no key to interrupt or kill it (Ctrl+C in the field is text copy, per
-Appendix A.1.1), and a command that waits for input (`sudo`, `vim`,
-`less` without a pipe) sits there with stdin closed. The output pane
-shows the last 2000 lines of combined stdout/stderr as plain text:
-no colours, no cursor control. Alt+F8 focuses the line and recalls the
-newest entry and Ctrl+` toggles focus between panel and command line;
-there is no scrollable history *dropdown* as in TC's command line.
+**Symptom:** TC runs a console command typed in its command line in a
+console window; Duet's Enter runs it in a capture pane above the line.
+Since the G3 UAT fix the pane answers prompts: the unterminated prompt
+is the pane's last line, Enter sends the field's text to the command's
+stdin (echoed after the prompt, not added to the history), Ctrl+D ends
+its input, and Ctrl+C with no text selected interrupts it (SIGINT to its
+process group, SIGKILL on a second press). What the pane still cannot
+do: the command has **no terminal** (it runs in its own session), so
+anything that needs one fails with its own message instead of
+prompting: `sudo` asking for a password ("a terminal is required"),
+`ssh` password prompts, `vim`/`less`/`top` and other full-screen
+programs; `bash`'s `read -p` prints its prompt only on a terminal, so
+the prompt text is missing there (the answer still works). A reply is
+echoed in clear, so a password typed into a program that falls back to
+stdin is visible in the pane. Output is plain text (no colours, no
+cursor control), last 2000 lines. After a non-zero exit the pane footer
+points at Shift+Enter (Up, then Shift+Enter re-runs the line in the
+user's terminal emulator, which is TC's behaviour). Alt+F8 focuses the
+line and recalls the newest entry and Ctrl+` toggles focus between
+panel and command line; there is no scrollable history *dropdown* as
+in TC's command line. Ctrl+Z (suspend) in the Shift+Enter terminal
+window stops the command and its hold-open wrapper together, as in any
+shell without job control; Ctrl+C, a non-zero exit, a signal and
+closing the window all end cleanly.
 
 **Root cause:** scope. The capture pane is a pipe reader, not a PTY;
 the real terminal (T-9.1.11, `alacritty_terminal`) is where interactive
-and screen-oriented commands belong, and Shift+Enter already hands such
-a command to the user's terminal emulator. A kill needs process-group
-signalling plumbed through the pane header, a small follow-up once the
-embedded terminal's own job model exists.
+and screen-oriented commands belong, and Shift+Enter hands such a
+command to the user's terminal emulator.
 
 **Why deferred:** the AC (`make` from the panel, Ctrl+Enter, persistent
-history) is met; interactive commands have a working route (Shift+Enter).
+history) is met; prompts are answerable in the pane and full-terminal
+commands have a working route (Shift+Enter).
 
-**To close this out:** a "stop" control in the output pane header that
-sends SIGTERM to the command's process group; the history dropdown as a
-`List` overlay reusing the hotlist pattern when a TC user asks for it.
+**To close this out:** run Enter's command on a PTY once the embedded
+terminal (T-9.1.11) exists, or route lines that need one there; the
+history dropdown as a `List` overlay reusing the hotlist pattern when a
+TC user asks for it.
 
 ## FR-TOOL-01 / T-5.3.6: the viewer's gaps -- detection, wrapping, persistence, zoom
 
