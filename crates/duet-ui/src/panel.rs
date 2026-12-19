@@ -908,6 +908,7 @@ impl Panel {
         let tokens = TokenPalette::current(cx);
         let active_ix = self.active;
         let weak_panel = cx.entity().downgrade();
+        let panel_id = cx.entity_id();
         h_flex()
             .w_full()
             .gap_px()
@@ -946,6 +947,17 @@ impl Panel {
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             this.click_tab(ix, window, cx);
                         }))
+                        // A right-click on a tab activates its panel, as in
+                        // TC (the active tab stays the active tab); the tab
+                        // menu then opens over the active panel.
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(|this, _event, window, cx| {
+                                this.focus_active_tab(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .debug_selector(move || format!("panel-tab-{panel_id}-{ix}"))
                         .max_w(px(TAB_MAX_WIDTH))
                         .truncate()
                         .child(label)

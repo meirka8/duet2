@@ -215,6 +215,25 @@ vendored gpui with a selection owner that answers `TARGETS` with every
 custom type (and the text types), the same DUET PATCH shape as the
 Wayland one.
 
+## FR-CFG-05 / T-5.3.3: copy names / copy paths also write PRIMARY
+
+**Behaviour:** `clipboard.copy_name` and `clipboard.copy_path` put the
+names or paths on the clipboard *and* on the PRIMARY selection
+(design.md Appendix A.4), so Shift+Insert or a middle click in a terminal
+pastes them. A PRIMARY selection the user made elsewhere (text selected
+in another window) is replaced. File copies (Ctrl+C, Ctrl+X) leave
+PRIMARY alone.
+
+**Limits:** on Wayland, PRIMARY is set through the compositor's
+primary-selection protocol using the serial of the last input event. A
+command picked from the palette with the mouse only can leave that
+serial stale, and a compositor may then ignore the PRIMARY write; the
+clipboard itself is still set. Some compositors do not offer PRIMARY
+at all.
+
+**To close this out:** if users ask, a setting to turn the PRIMARY
+write off; a live check of the mouse-only palette path on GNOME and KDE.
+
 ## FR-TOOL-06 / T-5.3.5: the command line has no job control and captures output only
 
 **Symptom:** a command started with Enter runs to completion; there is

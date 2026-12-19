@@ -1402,6 +1402,18 @@ pub(crate) enum NoticeLevel {
     Error,
 }
 
+/// The toast after copy names / copy paths. Whole sentences per count
+/// (one message id each once Fluent lands, T-9.1.14), never assembled
+/// from fragments.
+fn copied_text_notice(count: usize, names_only: bool) -> String {
+    match (names_only, count) {
+        (true, 1) => "Copied 1 name".to_string(),
+        (true, n) => format!("Copied {n} names"),
+        (false, 1) => "Copied 1 path".to_string(),
+        (false, n) => format!("Copied {n} paths"),
+    }
+}
+
 /// One deferred toast -- see [`Workspace::pending_notice`]'s doc comment
 /// for why these queue instead of overwriting.
 pub(crate) struct PendingNotice {
@@ -2546,6 +2558,10 @@ impl Workspace {
             text.push_str(&line);
         }
         clipboard::write_text(cx, text);
+        window.push_notification(
+            Notification::info(copied_text_notice(paths.len(), names_only)),
+            cx,
+        );
         cx.notify();
     }
 
@@ -2712,8 +2728,9 @@ impl Workspace {
         }
         let (tx, rx) = tokio::sync::oneshot::channel::<(Vec<String>, Vec<launcher::AppChoice>)>();
         let lookup_paths = paths.clone();
+        let source = launcher::TablesSource::current(cx);
         self.tokio_handle.spawn(async move {
-            let tables = launcher::tables();
+            let tables = source.resolve();
             let _ = tx.send(launcher::choices_for_many(&tables, &lookup_paths));
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -2782,8 +2799,9 @@ impl Workspace {
     ) {
         self.close_open_with(window, cx);
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let source = launcher::TablesSource::current(cx);
         self.tokio_handle.spawn(async move {
-            let tables = launcher::tables();
+            let tables = source.resolve();
             let result = launcher::plans_for_choice_many(&tables, &id, &paths)
                 .and_then(|plans| launcher::launch_all(&plans));
             let _ = tx.send(result);
@@ -8971,44 +8989,11 @@ mod tests {
     fn enter_on_a_file_launches_its_association_and_open_with_lists_it(cx: &mut TestAppContext) {
         use crate::file_table::EnterDirectory;
         with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
-            // Fixture: a data dir with mime/globs2, applications/ with the
-            // entry, mimeinfo.cache pointing the type at it -- and only
-            // that dir on XDG_DATA_DIRS so the machine's own apps stay out.
-            let prev_data_dirs = std::env::var_os("XDG_DATA_DIRS");
-            unsafe {
-                std::env::set_var("XDG_DATA_DIRS", data_dir);
-            }
-            let marker = data_dir.join("opened.marker");
-            let apps = data_dir.join("applications");
-            std::fs::create_dir_all(&apps).unwrap();
-            std::fs::create_dir_all(data_dir.join("mime")).unwrap();
-            std::fs::write(data_dir.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
-            let script = data_dir.join("opener.sh");
-            std::fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
-                    marker.display()
-                ),
-            )
-            .unwrap();
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            std::fs::write(
-                apps.join("opener.desktop"),
-                format!(
-                    "[Desktop Entry]\nType=Application\nName=Fixture Opener\nExec={} %F\nMimeType=text/plain;\n",
-                    script.display()
-                ),
-            )
-            .unwrap();
-            std::fs::write(
-                apps.join("mimeinfo.cache"),
-                "[MIME Cache]\ntext/plain=opener.desktop;\n",
-            )
-            .unwrap();
+            // Fixture: a MIME database and one desktop entry in the
+            // test's data dir, injected as the launch tables (the
+            // machine's own apps stay out; no environment change).
+            let fixture = OpenerFixture::install(data_dir, vcx);
+            let marker = fixture.marker.clone();
 
             let dir = tempfile::tempdir().unwrap();
             let note = dir.path().join("note.txt");
@@ -9098,43 +9083,31 @@ mod tests {
                     && recorded.contains(&*other.to_string_lossy()),
                 "one instance got both files: {recorded:?}"
             );
-
-            unsafe {
-                match prev_data_dirs {
-                    Some(v) => std::env::set_var("XDG_DATA_DIRS", v),
-                    None => std::env::remove_var("XDG_DATA_DIRS"),
-                }
-            }
         });
     }
 
-    /// A `text/plain` association confined to `data_dir` (the only entry
-    /// on `$XDG_DATA_DIRS` until the returned guard drops): "Fixture
-    /// Opener", a `%F` script writing its arguments, one per line, to the
-    /// returned marker file.
+    /// A `text/plain` association confined to `data_dir`, injected into
+    /// the app as its launch tables (`launcher::TestLaunchTables`), so no
+    /// environment variable changes and the process-wide table cache is
+    /// never touched: "Fixture Opener", a `%F` script writing its
+    /// arguments, one per line, to [`Self::marker`] -- atomically (a
+    /// temporary file renamed into place), so a test that sees the
+    /// marker never reads it half-written.
     struct OpenerFixture {
         marker: PathBuf,
-        prev_data_dirs: Option<std::ffi::OsString>,
     }
 
     impl OpenerFixture {
-        fn install(data_dir: &Path) -> Self {
-            let prev_data_dirs = std::env::var_os("XDG_DATA_DIRS");
-            // SAFETY: serialized by ENV_LOCK, held by the workspace helper.
-            unsafe {
-                std::env::set_var("XDG_DATA_DIRS", data_dir);
-            }
+        fn install(data_dir: &Path, vcx: &mut VisualTestContext) -> Self {
             let marker = data_dir.join("opened.marker");
             let apps = data_dir.join("applications");
             std::fs::create_dir_all(&apps).unwrap();
-            std::fs::create_dir_all(data_dir.join("mime")).unwrap();
-            std::fs::write(data_dir.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
             let script = data_dir.join("opener.sh");
             std::fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
-                    marker.display()
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{m}.tmp' && mv '{m}.tmp' '{m}'\n",
+                    m = marker.display()
                 ),
             )
             .unwrap();
@@ -9155,33 +9128,27 @@ mod tests {
                 "[MIME Cache]\ntext/plain=opener.desktop;\n",
             )
             .unwrap();
-            Self {
-                marker,
-                prev_data_dirs,
-            }
+            let mut mime = duet_meta::MimeDb::default();
+            mime.parse_globs2("50:text/plain:*.txt\n");
+            let associations =
+                duet_meta::AssociationDb::load(&[], vec![apps], &[data_dir.to_path_buf()]);
+            let tables = launcher::LaunchTables::from_parts(mime, associations);
+            vcx.update(|_, cx| {
+                cx.set_global(launcher::TestLaunchTables(std::sync::Arc::new(tables)));
+            });
+            Self { marker }
         }
 
-        /// The launched files, sorted.
+        /// The launched files, sorted; empty while nothing was launched
+        /// (or the marker cannot be read).
         fn recorded(&self) -> Vec<PathBuf> {
             let mut paths: Vec<PathBuf> = std::fs::read_to_string(&self.marker)
-                .unwrap()
+                .unwrap_or_default()
                 .lines()
                 .map(PathBuf::from)
                 .collect();
             paths.sort();
             paths
-        }
-    }
-
-    impl Drop for OpenerFixture {
-        fn drop(&mut self) {
-            // SAFETY: still serialized by ENV_LOCK.
-            unsafe {
-                match self.prev_data_dirs.take() {
-                    Some(v) => std::env::set_var("XDG_DATA_DIRS", v),
-                    None => std::env::remove_var("XDG_DATA_DIRS"),
-                }
-            }
         }
     }
 
@@ -9261,7 +9228,7 @@ mod tests {
     #[gpui::test]
     fn context_menu_open_with_targets_the_right_panels_selection(cx: &mut TestAppContext) {
         with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
-            let fixture = OpenerFixture::install(data_dir);
+            let fixture = OpenerFixture::install(data_dir, vcx);
             let left_dir = tempfile::tempdir().unwrap();
             let right_dir = tempfile::tempdir().unwrap();
             let expected =
@@ -9289,8 +9256,7 @@ mod tests {
             // Enter in the chooser launches exactly those files.
             let _ = vcx.update(|window, cx| window.draw(cx));
             vcx.simulate_keystrokes("enter");
-            wait_until(vcx, |_| fixture.marker.exists());
-            assert_eq!(fixture.recorded(), expected);
+            wait_until(vcx, |_| fixture.recorded() == expected);
             let right_focus = workspace.read_with(vcx, |ws, cx| {
                 ws.right_panel.read(cx).active_focus_handle(cx)
             });
@@ -9310,19 +9276,141 @@ mod tests {
     #[gpui::test]
     fn context_menu_open_targets_the_right_clicked_panel(cx: &mut TestAppContext) {
         with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
-            let fixture = OpenerFixture::install(data_dir);
+            let fixture = OpenerFixture::install(data_dir, vcx);
             let left_dir = tempfile::tempdir().unwrap();
             let right_dir = tempfile::tempdir().unwrap();
             let expected =
                 context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), false);
 
             pick_right_panel_menu_item(vcx, 0); // "Open 40 Files"
-            wait_until(vcx, |_| fixture.marker.exists());
-            assert_eq!(fixture.recorded(), expected);
+            wait_until(vcx, |_| fixture.recorded() == expected);
             let _ = vcx.update(|window, cx| window.draw(cx));
             workspace.update_in(vcx, |ws, window, cx| {
                 assert_eq!(ws.focused_panel_side(window, cx), PanelSide::Right);
                 assert_eq!(ws.active_side(cx), PanelSide::Right);
+            });
+        });
+    }
+
+    /// The centre of the element a `debug_selector` named `selector`.
+    fn debug_center(vcx: &mut VisualTestContext, selector: String) -> gpui::Point<Pixels> {
+        let selector: &'static str = Box::leak(selector.into_boxed_str());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not painted"))
+            .center()
+    }
+
+    /// Right-clicks at `at`, checks a menu took the focus from `table`,
+    /// and picks the menu's first enabled item with the keyboard.
+    fn right_click_and_pick_first(
+        vcx: &mut VisualTestContext,
+        at: gpui::Point<Pixels>,
+        table: &gpui::FocusHandle,
+    ) {
+        vcx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.update(|window, cx| {
+            assert!(
+                !table.is_focused(window),
+                "the menu holds the focus while open"
+            );
+            assert!(window.focused(cx).is_some(), "a menu is open");
+        });
+        vcx.simulate_keystrokes("down enter");
+        let _ = vcx.update(|window, cx| window.draw(cx));
+    }
+
+    /// G3 UAT follow-up: "Open With" from the palette with the right
+    /// panel focused targets the right panel's selection, and Esc in the
+    /// chooser hands the focus back to the right panel.
+    #[gpui::test]
+    fn palette_open_with_targets_the_right_panel_and_esc_returns_to_it(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
+            let _fixture = OpenerFixture::install(data_dir, vcx);
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            let expected =
+                context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+
+            run_palette_entry(&workspace, vcx, "file.open_with");
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.open_with.is_some())
+            });
+            let mut paths = workspace.read_with(vcx, |ws, cx| {
+                ws.open_with
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .delegate()
+                    .paths
+                    .clone()
+            });
+            paths.sort();
+            assert_eq!(paths, expected);
+
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.open_with.is_none()));
+            let right_focus = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| {
+                assert!(
+                    right_focus.is_focused(window),
+                    "Esc returns to the right panel"
+                );
+            });
+        });
+    }
+
+    /// The column-header menu and the tab menu give the focus back to
+    /// their panel after an item (they used to leave it on the closed
+    /// menu), and a right-click on either activates that panel.
+    #[gpui::test]
+    fn header_and_tab_menus_return_the_focus_to_their_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), false);
+            let (right_panel, right_table) = workspace.read_with(vcx, |ws, cx| {
+                (
+                    ws.right_panel.clone(),
+                    ws.right_panel.read(cx).active_table().clone(),
+                )
+            });
+            let right_focus = right_table.read_with(vcx, |t, cx| t.focus_handle(cx));
+            let state_id = right_table.read_with(vcx, |t, _| t.state().entity_id());
+            let left_focus =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+
+            // Column header: the left panel has the focus to begin with.
+            let header = debug_center(vcx, format!("file-table-header-{state_id}-0"));
+            right_click_and_pick_first(vcx, header, &right_focus);
+            vcx.update(|window, _| {
+                assert!(right_focus.is_focused(window), "back on the right table");
+            });
+            workspace.update_in(vcx, |ws, _, cx| {
+                assert_eq!(ws.active_side(cx), PanelSide::Right)
+            });
+
+            // Tab strip: the left panel has the focus again.
+            vcx.update(|window, _| window.focus(&left_focus));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let panel_id = right_panel.entity_id();
+            let tab = debug_center(vcx, format!("panel-tab-{panel_id}-0"));
+            right_click_and_pick_first(vcx, tab, &right_focus); // "Lock tab"
+            assert!(
+                right_panel.read_with(vcx, |p, cx| p.snapshot(cx).tabs[0].locked),
+                "the item ran"
+            );
+            vcx.update(|window, _| {
+                assert!(right_focus.is_focused(window), "back on the right table");
+            });
+            workspace.update_in(vcx, |ws, _, cx| {
+                assert_eq!(ws.active_side(cx), PanelSide::Right)
             });
         });
     }
@@ -9584,6 +9672,14 @@ mod tests {
             assert!(files.paths.iter().all(|p| p.parent() == Some(right.path())));
             assert_eq!(files.paths.len(), 2);
         });
+    }
+
+    #[test]
+    fn copied_text_notice_counts_names_and_paths() {
+        assert_eq!(copied_text_notice(1, true), "Copied 1 name");
+        assert_eq!(copied_text_notice(6, true), "Copied 6 names");
+        assert_eq!(copied_text_notice(1, false), "Copied 1 path");
+        assert_eq!(copied_text_notice(2, false), "Copied 2 paths");
     }
 
     /// G3 UAT, central half: with the focus on something that is neither

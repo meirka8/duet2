@@ -24,7 +24,8 @@
 //! The tables (`MimeDb` + `AssociationDb`) are loaded once per process,
 //! lazily, on the first launch -- on the Tokio runtime, never the UI
 //! thread -- and cached in a `OnceLock`; a session doesn't pick up
-//! `mimeapps.list` edits made while it runs (known_issues.md). The
+//! `mimeapps.list` edits made while it runs (known_issues.md). Tests
+//! inject their own tables instead ([`TablesSource`]). The
 //! spawned child is reaped by a small named thread so it never lingers
 //! as a zombie.
 
@@ -127,11 +128,45 @@ static TABLES: OnceLock<Arc<LaunchTables>> = OnceLock::new();
 
 /// The process-wide tables, loaded on first use (blocking file I/O --
 /// call on the Tokio runtime).
-pub(crate) fn tables() -> Arc<LaunchTables> {
+fn tables() -> Arc<LaunchTables> {
     TABLES
         .get_or_init(|| Arc::new(LaunchTables::load()))
         .clone()
 }
+
+/// Which tables a launch uses: the process-wide ones ([`tables`]), or,
+/// in tests, a set injected into the app ([`TestLaunchTables`]) so a
+/// test needs no environment change and no per-process `OnceLock`.
+/// Read on the UI thread ([`Self::current`]), resolved on the Tokio
+/// runtime ([`Self::resolve`], which may load files).
+#[derive(Clone, Default)]
+pub(crate) struct TablesSource(Option<Arc<LaunchTables>>);
+
+impl TablesSource {
+    /// The source for launches started from `cx`. No I/O.
+    pub(crate) fn current(cx: &App) -> Self {
+        #[cfg(test)]
+        if let Some(injected) = cx.try_global::<TestLaunchTables>() {
+            return Self(Some(injected.0.clone()));
+        }
+        let _ = cx;
+        Self(None)
+    }
+
+    /// The tables themselves (loads the process-wide set on first use:
+    /// call on the Tokio runtime).
+    pub(crate) fn resolve(self) -> Arc<LaunchTables> {
+        self.0.unwrap_or_else(tables)
+    }
+}
+
+/// Test-only tables, set as an app global: every launch started in that
+/// app uses them instead of the user's databases.
+#[cfg(test)]
+pub(crate) struct TestLaunchTables(pub(crate) Arc<LaunchTables>);
+
+#[cfg(test)]
+impl Global for TestLaunchTables {}
 
 /// One file to open, with what the launch policy needs to know about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -454,14 +489,15 @@ pub(crate) fn launch(plan: &LaunchPlan) -> Result<(), String> {
     Ok(())
 }
 
-/// [`plan_open_many`] + launch with the process-wide tables: "Open" on a
+/// [`plan_open_many`] + launch with `source`'s tables: "Open" on a
 /// selection, for the Tokio runtime. Everything that resolved is
 /// launched; the labels of what ran come back with any failures.
 pub(crate) fn open_default_many(
+    source: TablesSource,
     overrides: &BTreeMap<String, String>,
     targets: &[OpenTarget],
 ) -> (Vec<String>, Vec<String>) {
-    let tables = tables();
+    let tables = source.resolve();
     let (plans, mut errors) = plan_open_many(&tables, overrides, targets);
     let mut labels = Vec::new();
     for plan in &plans {

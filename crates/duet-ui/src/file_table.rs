@@ -1334,10 +1334,21 @@ impl FileTableDelegate {
         // FR-NAV-13's exit list applies the same way.
         self.clear_quick_search();
         self.move_cursor_to(row_ix);
-        if self.mouse_mode == MouseMode::Norton {
+        // Norton mode selects the right-clicked row; one already selected
+        // stays selected, so the menu acts on the selection it belongs to
+        // (a toggle would drop it from the very files the menu counts).
+        if self.mouse_mode == MouseMode::Norton && !self.cursor_is_selected() {
             self.toggle_cursor_selection();
         }
         true
+    }
+
+    /// Whether the cursor row is a selected entry (never the ".." row).
+    fn cursor_is_selected(&self) -> bool {
+        self.cursor_row
+            .and_then(|row| self.model.order().get(row))
+            .copied()
+            .is_some_and(|ix| self.model.is_selected(EntryId::new(ix)))
     }
 
     /// `0` or `1` -- how many rows the synthetic ".." row, if showing,
@@ -2460,8 +2471,10 @@ impl TableDelegate for FileTableDelegate {
             .unwrap_or("");
         let layout = self.layout.clone();
         let table = cx.weak_entity();
+        let state_id = cx.entity_id();
         div()
             .size_full()
+            .debug_selector(move || format!("file-table-header-{state_id}-{col_ix}"))
             .child(title)
             .context_menu(move |menu, _window, cx| column_menu(menu, &layout, &table, cx))
     }
@@ -2696,10 +2709,10 @@ impl TableDelegate for FileTableDelegate {
     /// `locked_navigation`'s doc comment) -- ordinary `update`, not
     /// `update_in`, since none of these actions need a `Window`.
     ///
-    /// Norton mode (FR-SEL-06): right-click both *toggles* the clicked
-    /// row's selection and shows this same menu -- TC's own convention,
+    /// Norton mode (FR-SEL-06): right-click *selects* the clicked row
+    /// (an already selected row stays selected) and shows this same menu,
     /// applied before the menu is built so "Toggle Selection"'s checkmark
-    /// already reflects the post-toggle state. `Windows`/`None` leave
+    /// and the "Open N Files" count already include it. `Windows`/`None` leave
     /// selection untouched on right-click, matching their own plain-click
     /// semantics (see [`MouseMode`]'s doc comment) -- only the cursor
     /// moves.
@@ -2760,11 +2773,7 @@ impl TableDelegate for FileTableDelegate {
         } else {
             menu
         };
-        let is_selected = self
-            .cursor_row
-            .and_then(|row| self.model.order().get(row))
-            .copied()
-            .is_some_and(|ix| self.model.is_selected(EntryId::new(ix)));
+        let is_selected = self.cursor_is_selected();
 
         let entity = cx.entity();
         let with_delegate = move |cx: &mut App, f: fn(&mut FileTableDelegate)| {
@@ -6092,9 +6101,10 @@ impl FileTable {
             return;
         }
         let overrides = LaunchSettings::overrides(cx);
+        let source = launcher::TablesSource::current(cx);
         let (tx, rx) = tokio::sync::oneshot::channel::<(Vec<String>, Vec<String>)>();
         self.tokio_handle.spawn(async move {
-            let _ = tx.send(launcher::open_default_many(&overrides, &targets));
+            let _ = tx.send(launcher::open_default_many(source, &overrides, &targets));
         });
         cx.spawn_in(window, async move |this, cx| {
             let (labels, errors) = rx
@@ -7452,7 +7462,7 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_row_prep_toggles_selection_in_norton_mode_only() {
+    fn context_menu_row_prep_selects_in_norton_mode_only() {
         let mut delegate = FileTableDelegate::new(five_file_model());
         delegate.set_has_parent_row(true);
         delegate.set_mouse_mode(MouseMode::Norton);
@@ -7461,13 +7471,13 @@ mod tests {
         let id = EntryId::new(delegate.model().order()[1]);
         assert!(
             delegate.model().is_selected(id),
-            "Norton mode: right-click both moves the cursor and toggles selection"
+            "Norton mode: right-click both moves the cursor and selects the row"
         );
 
         assert!(delegate.prepare_context_menu_row(2)); // right-click it again
         assert!(
-            !delegate.model().is_selected(id),
-            "a second right-click on the same row toggles it back off"
+            delegate.model().is_selected(id),
+            "a right-click on a selected row keeps it selected: the menu acts on it"
         );
     }
 
