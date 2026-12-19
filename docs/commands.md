@@ -363,8 +363,8 @@ Total entries: **313**, across 23 categories. Every id named in `design.md` §9.
 | clipboard.cut | Cut selection to the clipboard | Clipboard & drag-drop | `panel && selection.nonempty` | FR-CFG-05, GNOME/KDE cut-marker conventions |
 | clipboard.paste | Paste files from the clipboard into the panel | Clipboard & drag-drop | `panel && clipboard.has_files` | FR-CFG-05 |
 | clipboard.paste_link | Paste as a symlink | Clipboard & drag-drop | `panel && clipboard.has_files` | |
-| clipboard.copy_path | Copy selection's path(s) to the clipboard as text | Clipboard & drag-drop | `panel && selection.nonempty` | |
-| clipboard.copy_name | Copy selection's filename(s) to the clipboard as text | Clipboard & drag-drop | `panel && selection.nonempty` | |
+| clipboard.copy_path | Copy selection's path(s) to the clipboard as text | Clipboard & drag-drop | `panel && selection.nonempty` | One path per line, newline-separated, no trailing newline; also set as PRIMARY (design.md A.4) |
+| clipboard.copy_name | Copy selection's filename(s) to the clipboard as text | Clipboard & drag-drop | `panel && selection.nonempty` | One name per line, newline-separated, no trailing newline; also set as PRIMARY (design.md A.4) |
 | dnd.drag_start | Begin a drag operation with the selection | Clipboard & drag-drop | `panel && selection.nonempty` | FR-CFG-06; outbound cross-app deferred to P1 per R-G3 |
 | dnd.drop | Handle a drop of external files onto a panel | Clipboard & drag-drop | `panel` | FR-CFG-06; inbound implemented natively per R-G3 |
 

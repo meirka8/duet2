@@ -280,8 +280,17 @@ fn column_menu(
     menu: PopupMenu,
     layout: &ColumnLayout,
     table: &WeakEntity<TableState<FileTableDelegate>>,
+    cx: &App,
 ) -> PopupMenu {
-    let mut menu = menu;
+    // Focus returns to the table when the menu closes (read here, when
+    // the menu is built, not on every header render).
+    let focus = table
+        .upgrade()
+        .and_then(|state| state.read(cx).delegate().table_focus.clone());
+    let mut menu = match focus {
+        Some(handle) => menu.action_context(handle),
+        None => menu,
+    };
     for kind in ColumnKind::ALL {
         let table = table.clone();
         menu = menu.item(
@@ -484,6 +493,15 @@ pub struct FileTableDelegate {
     /// own doc comment. Set once, at construction, by [`FileTable::new`]
     /// -- there is no live-reload path yet.
     mouse_mode: MouseMode,
+    /// The owning [`FileTable`]'s focus handle (`None` for delegates
+    /// built outside one). The row context menu acts on *this* table:
+    /// it is the menu's action context (focus returns here when the
+    /// menu closes) and the workspace commands its items dispatch
+    /// (`OpenDefault`, `OpenWith`) are dispatched with it focused, so
+    /// the workspace resolves their targets from this panel rather than
+    /// from whatever its focus fallback names (G3 UAT: "Open With" from
+    /// the right panel's menu launched the left panel's cursor file).
+    table_focus: Option<FocusHandle>,
     /// T-4.3.8's middle-click "open in a new tab" gesture -- see
     /// [`NewTabHandler`]'s doc comment and `render_tr`'s
     /// `with_middle_click_new_tab`. Always `Some` once
@@ -603,6 +621,7 @@ impl FileTableDelegate {
             has_parent_row: false,
             cursor_on_parent: false,
             mouse_mode: MouseMode::default(),
+            table_focus: None,
             new_tab_handler: None,
             quick_search: None,
             cut_names: None,
@@ -1004,6 +1023,11 @@ impl FileTableDelegate {
         self.mouse_mode = mode;
     }
 
+    /// See the `table_focus` field's doc comment.
+    pub(crate) fn set_table_focus(&mut self, handle: FocusHandle) {
+        self.table_focus = Some(handle);
+    }
+
     /// See the `quick_search_default_mode` field's doc comment.
     pub(crate) fn set_quick_search_default_mode(&mut self, mode: QuickSearchMode) {
         self.quick_search_default_mode = mode;
@@ -1310,10 +1334,21 @@ impl FileTableDelegate {
         // FR-NAV-13's exit list applies the same way.
         self.clear_quick_search();
         self.move_cursor_to(row_ix);
-        if self.mouse_mode == MouseMode::Norton {
+        // Norton mode selects the right-clicked row; one already selected
+        // stays selected, so the menu acts on the selection it belongs to
+        // (a toggle would drop it from the very files the menu counts).
+        if self.mouse_mode == MouseMode::Norton && !self.cursor_is_selected() {
             self.toggle_cursor_selection();
         }
         true
+    }
+
+    /// Whether the cursor row is a selected entry (never the ".." row).
+    fn cursor_is_selected(&self) -> bool {
+        self.cursor_row
+            .and_then(|row| self.model.order().get(row))
+            .copied()
+            .is_some_and(|ix| self.model.is_selected(EntryId::new(ix)))
     }
 
     /// `0` or `1` -- how many rows the synthetic ".." row, if showing,
@@ -2436,10 +2471,12 @@ impl TableDelegate for FileTableDelegate {
             .unwrap_or("");
         let layout = self.layout.clone();
         let table = cx.weak_entity();
+        let state_id = cx.entity_id();
         div()
             .size_full()
+            .debug_selector(move || format!("file-table-header-{state_id}-{col_ix}"))
             .child(title)
-            .context_menu(move |menu, _window, _cx| column_menu(menu, &layout, &table))
+            .context_menu(move |menu, _window, cx| column_menu(menu, &layout, &table, cx))
     }
 
     /// Row container: the only per-row work is an `order`/selection-bitmap
@@ -2672,10 +2709,10 @@ impl TableDelegate for FileTableDelegate {
     /// `locked_navigation`'s doc comment) -- ordinary `update`, not
     /// `update_in`, since none of these actions need a `Window`.
     ///
-    /// Norton mode (FR-SEL-06): right-click both *toggles* the clicked
-    /// row's selection and shows this same menu -- TC's own convention,
+    /// Norton mode (FR-SEL-06): right-click *selects* the clicked row
+    /// (an already selected row stays selected) and shows this same menu,
     /// applied before the menu is built so "Toggle Selection"'s checkmark
-    /// already reflects the post-toggle state. `Windows`/`None` leave
+    /// and the "Open N Files" count already include it. `Windows`/`None` leave
     /// selection untouched on right-click, matching their own plain-click
     /// semantics (see [`MouseMode`]'s doc comment) -- only the cursor
     /// moves.
@@ -2689,10 +2726,19 @@ impl TableDelegate for FileTableDelegate {
         if !self.prepare_context_menu_row(row_ix) {
             return menu;
         }
+        // The menu belongs to this table: closing it puts the focus back
+        // here (`gpui_component` leaves it on the dead menu otherwise,
+        // and neither panel would take the keyboard).
+        let menu = match &self.table_focus {
+            Some(handle) => menu.action_context(handle.clone()),
+            None => menu,
+        };
         // T-5.3.4: a file row leads with what Enter does and the chooser.
         // Both are workspace actions dispatched from the click, exactly
         // as the keyboard would dispatch them, so one code path handles
-        // the launch and its notices.
+        // the launch and its notices -- with this table focused first,
+        // so the workspace reads the targets from the panel the menu was
+        // opened on (the ones counted in the labels below).
         let target_count = self.open_targets_info().len();
         let menu = if target_count > 0 {
             let (open, open_with) = if target_count > 1 {
@@ -2703,21 +2749,31 @@ impl TableDelegate for FileTableDelegate {
             } else {
                 ("Open".to_string(), "Open With…".to_string())
             };
-            menu.item(PopupMenuItem::new(open).on_click(|_, window, cx| {
-                window.dispatch_action(Box::new(crate::workspace::OpenDefault), cx);
+            let focus = self.table_focus.clone();
+            let focus_with = focus.clone();
+            menu.item(PopupMenuItem::new(open).on_click(move |_, window, cx| {
+                dispatch_from_table(
+                    focus.as_ref(),
+                    Box::new(crate::workspace::OpenDefault),
+                    window,
+                    cx,
+                );
             }))
-            .item(PopupMenuItem::new(open_with).on_click(|_, window, cx| {
-                window.dispatch_action(Box::new(crate::workspace::OpenWith), cx);
-            }))
+            .item(
+                PopupMenuItem::new(open_with).on_click(move |_, window, cx| {
+                    dispatch_from_table(
+                        focus_with.as_ref(),
+                        Box::new(crate::workspace::OpenWith),
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .separator()
         } else {
             menu
         };
-        let is_selected = self
-            .cursor_row
-            .and_then(|row| self.model.order().get(row))
-            .copied()
-            .is_some_and(|ix| self.model.is_selected(EntryId::new(ix)));
+        let is_selected = self.cursor_is_selected();
 
         let entity = cx.entity();
         let with_delegate = move |cx: &mut App, f: fn(&mut FileTableDelegate)| {
@@ -2759,6 +2815,26 @@ impl TableDelegate for FileTableDelegate {
             }),
         )
     }
+}
+
+/// Dispatches a workspace command from a row context-menu item as if it
+/// had been typed in the table the menu belongs to: `table` takes the
+/// focus first, so the action is routed from it and the workspace's
+/// `focused_panel_side` names its panel. While the menu is open the
+/// focus is on the menu itself, which neither panel's handle matches;
+/// the workspace's fallback (the active panel) is only right when this
+/// table's panel is already active, so the menu says which one it means
+/// (G3 UAT, T-5.3.4).
+fn dispatch_from_table(
+    table: Option<&FocusHandle>,
+    action: Box<dyn gpui::Action>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(handle) = table {
+        window.focus(handle);
+    }
+    window.dispatch_action(action, cx);
 }
 
 /// `Filter` mode's equivalent of `Jump`'s per-character highlight (UAT: no
@@ -3805,6 +3881,8 @@ impl FileTable {
         delegate.set_mouse_mode(settings.mouse_mode);
         delegate.set_icon_tables(cx.try_global::<IconCache>().and_then(IconCache::tables));
         delegate.set_quick_search_default_mode(settings.quick_search_default_mode);
+        let focus_handle = cx.focus_handle();
+        delegate.set_table_focus(focus_handle.clone());
         let state = cx.new(|cx| TableState::new(delegate, window, cx));
         // T-4.2.4: follow the shared layout. `apply_layout` is a no-op for
         // the echo of this table's own publish (same layout already
@@ -3879,7 +3957,6 @@ impl FileTable {
         )
         .detach();
 
-        let focus_handle = cx.focus_handle();
         // FR-NAV-13: "panel losing focus" is one of quick-search's exit
         // conditions. `window.on_focus_out` (not a builder method chained
         // onto a `div()` -- it's `Window`'s own subscription API) fires
@@ -6024,9 +6101,10 @@ impl FileTable {
             return;
         }
         let overrides = LaunchSettings::overrides(cx);
+        let source = launcher::TablesSource::current(cx);
         let (tx, rx) = tokio::sync::oneshot::channel::<(Vec<String>, Vec<String>)>();
         self.tokio_handle.spawn(async move {
-            let _ = tx.send(launcher::open_default_many(&overrides, &targets));
+            let _ = tx.send(launcher::open_default_many(source, &overrides, &targets));
         });
         cx.spawn_in(window, async move |this, cx| {
             let (labels, errors) = rx
@@ -6246,6 +6324,17 @@ impl Render for FileTable {
             )
             .on_mouse_down(
                 gpui::MouseButton::Left,
+                cx.listener(|this, _event, window, _cx| {
+                    window.focus(&this.focus_handle);
+                }),
+            )
+            // A right-click activates the panel too, as in TC: the row
+            // menu it opens acts on this panel, so this panel is the one
+            // the header, the command line and every command dispatched
+            // afterwards should name. The menu itself is built a frame
+            // later (`ContextMenu` defers it), with this table focused.
+            .on_mouse_down(
+                gpui::MouseButton::Right,
                 cx.listener(|this, _event, window, _cx| {
                     window.focus(&this.focus_handle);
                 }),
@@ -7373,7 +7462,7 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_row_prep_toggles_selection_in_norton_mode_only() {
+    fn context_menu_row_prep_selects_in_norton_mode_only() {
         let mut delegate = FileTableDelegate::new(five_file_model());
         delegate.set_has_parent_row(true);
         delegate.set_mouse_mode(MouseMode::Norton);
@@ -7382,13 +7471,13 @@ mod tests {
         let id = EntryId::new(delegate.model().order()[1]);
         assert!(
             delegate.model().is_selected(id),
-            "Norton mode: right-click both moves the cursor and toggles selection"
+            "Norton mode: right-click both moves the cursor and selects the row"
         );
 
         assert!(delegate.prepare_context_menu_row(2)); // right-click it again
         assert!(
-            !delegate.model().is_selected(id),
-            "a second right-click on the same row toggles it back off"
+            delegate.model().is_selected(id),
+            "a right-click on a selected row keeps it selected: the menu acts on it"
         );
     }
 

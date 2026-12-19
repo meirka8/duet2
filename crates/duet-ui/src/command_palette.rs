@@ -152,6 +152,14 @@ impl CommandPaletteDelegate {
             workspace,
         }
     }
+
+    /// Row of the current match list whose command id is `id`.
+    #[cfg(test)]
+    pub(crate) fn match_index_of(&self, id: &str) -> Option<usize> {
+        self.matches
+            .iter()
+            .position(|entry| entry.id.as_str() == id)
+    }
 }
 
 /// `PaletteIndex::search` returns `Vec<PaletteMatch<'_>>`, borrowing from
