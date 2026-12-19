@@ -361,8 +361,9 @@ impl RunStart {
             .name("duet-cmd-wait".to_string())
             .spawn(move || {
                 let status = wait_child(&mut child, &state);
-                let group_alive = rustix::process::test_kill_process_group(pgid).is_ok();
+                let exited_at = Instant::now();
                 let _ = drained_rx.recv_timeout(DRAIN_GRACE);
+                let group_alive = group_outlives(pgid, exited_at + DRAIN_GRACE);
                 let output_open = {
                     let mut drain = drain.lock().unwrap_or_else(|e| e.into_inner());
                     drain.exit_reported = !drain.drained;
@@ -390,6 +391,23 @@ impl RunStart {
             }
             report_failure(&*on_event, format!("couldn't run the command: {err}"));
         }
+    }
+}
+
+/// Whether the (former) group still has members once the shell is gone.
+/// A signal-0 probe also sees members that were killed together with
+/// the shell but are not reaped yet (zombies of an exiting parent), so
+/// it is retried every 10 ms until the group is empty (`ESRCH`) or
+/// `deadline` passes.
+fn group_outlives(pgid: Pid, deadline: Instant) -> bool {
+    loop {
+        if rustix::process::test_kill_process_group(pgid).is_err() {
+            return false;
+        }
+        if Instant::now() >= deadline {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -507,7 +525,11 @@ fn read_output(mut output: impl std::io::Read, tail: &OutputTail, mut emit: impl
                 tail.bytes.drain(..=cr);
             }
             if tail.bytes.len() > TAIL_CAP {
-                lines.push(std::mem::take(&mut tail.bytes));
+                // Cut at a character boundary: an incomplete UTF-8
+                // sequence at the end (up to 3 bytes) stays in the tail.
+                let cut = utf8_complete_prefix(&tail.bytes);
+                let rest = tail.bytes.split_off(cut);
+                lines.push(std::mem::replace(&mut tail.bytes, rest));
             }
             let notify = !tail.bytes.is_empty() && !tail.notified;
             if notify {
@@ -526,6 +548,27 @@ fn read_output(mut output: impl std::io::Read, tail: &OutputTail, mut emit: impl
     if !rest.is_empty() {
         emit(RunEvent::Line(decode_line(&rest)));
     }
+}
+
+/// The length of `bytes` without a trailing incomplete UTF-8 sequence
+/// (at most 3 bytes: a lead byte and fewer continuation bytes than it
+/// announces). Invalid bytes don't count as incomplete.
+fn utf8_complete_prefix(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    for back in 1..=3.min(len) {
+        let byte = bytes[len - back];
+        if byte & 0b1100_0000 == 0b1000_0000 {
+            continue; // a continuation byte: look further back
+        }
+        let needed = match byte {
+            0b1100_0000..=0b1101_1111 => 2,
+            0b1110_0000..=0b1110_1111 => 3,
+            0b1111_0000..=0b1111_0111 => 4,
+            _ => return len, // ASCII or invalid: nothing pending
+        };
+        return if needed > back { len - back } else { len };
+    }
+    len
 }
 
 /// One line's bytes as text: lossy UTF-8, only what follows the last
@@ -623,7 +666,12 @@ mod tests {
             .collect()
     }
 
+    /// `(output still open, group alive)` from the exit. An exit that
+    /// came before the drain finished (`output_open`, a slow machine
+    /// past `DRAIN_GRACE`) counts as closed when `OutputClosed` followed:
+    /// only a pipe that stayed open after the run ended is "open".
     fn exited(events: &[RunEvent]) -> (bool, bool) {
+        let closed_later = events.contains(&RunEvent::OutputClosed);
         events
             .iter()
             .find_map(|e| match e {
@@ -631,7 +679,7 @@ mod tests {
                     output_open,
                     group_alive,
                     ..
-                } => Some((*output_open, *group_alive)),
+                } => Some((*output_open && !closed_later, *group_alive)),
                 _ => None,
             })
             .unwrap()
@@ -734,7 +782,19 @@ mod tests {
             },
         );
         assert_eq!(status, RunStatus::Signal(9), "the shell itself was killed");
-        assert!(exited(&events).0, "the escaped writer kept the pipe open");
+        // The escaped writer holds the pipe for a second, well past the
+        // drain grace: the exit says it is open (`exited()` would fold
+        // the later `OutputClosed` in).
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                RunEvent::Exited {
+                    output_open: true,
+                    ..
+                }
+            )),
+            "the escaped writer kept the pipe open: {events:?}"
+        );
         assert_eq!(events.last(), Some(&RunEvent::OutputClosed));
         assert!(lines(&events).contains(&"late"), "its output still arrived");
     }
@@ -828,6 +888,45 @@ mod tests {
         assert_eq!(lines(&events), ["19999%"], "only the bar's last state");
         assert!(events.len() <= 4, "{events:?}");
         assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn the_tail_cap_cuts_at_a_character_boundary() {
+        assert_eq!(utf8_complete_prefix(b"abc"), 3);
+        assert_eq!(utf8_complete_prefix("aé".as_bytes()), 3);
+        assert_eq!(utf8_complete_prefix(&"aé".as_bytes()[..2]), 1);
+        assert_eq!(utf8_complete_prefix(&"a€".as_bytes()[..3]), 1);
+        assert_eq!(utf8_complete_prefix(&"a😀".as_bytes()[..4]), 1);
+        assert_eq!(utf8_complete_prefix("a😀".as_bytes()), 5);
+        assert_eq!(
+            utf8_complete_prefix(b"a\xff"),
+            2,
+            "invalid: nothing pending"
+        );
+
+        // A flood of 3-byte characters with no newline: every cut line is
+        // valid UTF-8, nothing is lost or replaced.
+        let text = "€".repeat(TAIL_CAP); // 3 * TAIL_CAP bytes
+        let tail = OutputTail::default();
+        let mut events = Vec::new();
+        // Reads of 1000 bytes: cuts fall inside characters.
+        struct Chunks<'a>(std::slice::Chunks<'a, u8>);
+        impl std::io::Read for Chunks<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(chunk) = self.0.next() else {
+                    return Ok(0);
+                };
+                buf[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }
+        }
+        read_output(Chunks(text.as_bytes().chunks(1000)), &tail, |e| {
+            events.push(e)
+        });
+        let joined: String = lines(&events).concat();
+        assert_eq!(joined, text);
+        assert!(!joined.contains('\u{FFFD}'));
+        assert!(lines(&events).len() >= 2, "it was cut");
     }
 
     #[test]

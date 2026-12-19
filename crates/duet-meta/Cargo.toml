@@ -20,4 +20,4 @@ rustix.workspace = true
 tempfile = "3"
 # The hold-open wrapper's pty test (`launch.rs`): a real terminal for
 # `stty` and typed-ahead input.
-rustix = { workspace = true, features = ["pty"] }
+rustix = { workspace = true, features = ["pty", "termios"] }

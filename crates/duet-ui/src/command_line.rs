@@ -918,12 +918,22 @@ impl CommandLineState {
         }
     }
 
+    /// Masks the field for a secret, or unmasks it. Unmasking with text
+    /// still in the field (a half-typed password when the command exits)
+    /// clears it first, so a secret is never shown, or run as a command
+    /// and saved to the history by the next Enter.
     fn set_secret_prompt(&mut self, secret: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.secret_prompt != secret {
-            self.secret_prompt = secret;
-            self.input
-                .update(cx, |state, cx| state.set_masked(secret, window, cx));
+        if self.secret_prompt == secret {
+            return;
         }
+        if !secret && !self.value(cx).is_empty() {
+            self.set_text(String::new(), window, cx);
+            self.completion = None;
+            self.recall.reset();
+        }
+        self.secret_prompt = secret;
+        self.input
+            .update(cx, |state, cx| state.set_masked(secret, window, cx));
     }
 
     fn push_output_line(&mut self, text: SharedString) {
@@ -954,7 +964,12 @@ impl CommandLineState {
                 t.into()
             }
         });
-        self.set_secret_prompt(secret, window, cx);
+        // Masking only turns on here. It turns off when the secret is
+        // sent (Enter) or the command exits -- never because the command
+        // printed something while the user was typing.
+        if secret {
+            self.set_secret_prompt(true, window, cx);
+        }
         self.output_scroll.scroll_to_bottom();
     }
 

@@ -9394,6 +9394,58 @@ mod tests {
         });
     }
 
+    /// Review fix: a half-typed secret never outlives its mask. The
+    /// command prints a line while the user types at `Password:` (the
+    /// mask and the text stay), then exits before Enter: the field is
+    /// cleared as the mask comes off, so the secret is neither shown,
+    /// nor run as a command, nor saved in the history.
+    #[gpui::test]
+    fn command_line_clears_a_half_typed_secret_when_the_mask_comes_off(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            for (line, noise) in [
+                ("printf 'Password: '; cat >/dev/null", false),
+                (
+                    "printf 'Password: '; sleep 0.3; echo noise; cat >/dev/null",
+                    true,
+                ),
+            ] {
+                let cl = type_into_command_line(&workspace, vcx, line);
+                vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+                wait_until_no_draw(vcx, |vcx| cl.read_with(vcx, |cl, _| cl.is_masked()));
+                let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
+                type_into_command_line(&workspace, vcx, "hunter2");
+                if noise {
+                    // Output while the secret is being typed keeps the mask
+                    // and the text.
+                    wait_until_no_draw(vcx, |vcx| {
+                        cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l.ends_with("noise")))
+                    });
+                    cl.read_with(vcx, |cl, cx| {
+                        assert!(cl.is_masked(), "still masked after a line");
+                        assert_eq!(cl.value(cx), "hunter2");
+                    });
+                }
+                // The command ends before Enter (Ctrl+D ends `cat`).
+                vcx.simulate_keystrokes("ctrl-d");
+                wait_until_no_draw(vcx, |vcx| {
+                    cl.read_with(vcx, |cl, _| {
+                        cl.run_info().is_some_and(|r| r.status.is_some())
+                    })
+                });
+                cl.read_with(vcx, |cl, cx| {
+                    assert_eq!(cl.value(cx), "", "the half-typed secret is gone");
+                    assert!(!cl.is_masked());
+                    assert_eq!(cl.run_info().unwrap().line, line, "nothing else ran");
+                    assert_eq!(cl.history().len(), history_before, "history unchanged");
+                    assert!(!cl.output_lines().any(|l| l.contains("hunter2")));
+                });
+            }
+        });
+    }
+
     /// G3 UAT regression: a running command never blocks the command
     /// line. With text selected Ctrl+C copies it, clears the selection
     /// and says the next press stops the command; without, Ctrl+C

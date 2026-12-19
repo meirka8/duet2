@@ -452,6 +452,11 @@ mod tests {
     /// controlling terminal): Ctrl+Z during the command does not freeze
     /// it, keys typed ahead while it ran don't close the window, and a
     /// fresh Ctrl+C at the prompt is just a key that closes it, exit 0.
+    ///
+    /// The Ctrl+Z part does not exercise `trap '' TSTP`: the wrapper leads
+    /// its own session here, so the kernel already drops a terminal
+    /// SIGTSTP for that orphaned process group. It does check that the
+    /// signal key flushes nothing the test relies on.
     #[test]
     fn the_hold_open_wrapper_waits_for_a_fresh_key_on_a_terminal() {
         use std::io::{Read as _, Write as _};
@@ -480,7 +485,7 @@ mod tests {
             .args(&argv[1..])
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
-            .stderr(slave);
+            .stderr(slave.try_clone().unwrap());
         // SAFETY: setsid and TIOCSCTTY are async-signal-safe syscalls on
         // the child's own fds.
         unsafe {
@@ -526,7 +531,26 @@ mod tests {
             seen.extend_from_slice(&chunk);
         }
         assert!(String::from_utf8_lossy(&seen).contains("[exit 0]"));
-        std::thread::sleep(Duration::from_millis(300));
+        // Wait until the wrapper is reading its closing key: canonical
+        // mode off and VMIN 1 (the flush before it runs with VMIN 0).
+        loop {
+            let termios = rustix::termios::tcgetattr(&slave).unwrap();
+            if !termios
+                .local_modes
+                .contains(rustix::termios::LocalModes::ICANON)
+                && termios.special_codes[rustix::termios::SpecialCodeIndex::VMIN] == 1
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the wrapper never waits for a key"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Had the typed-ahead "abc" survived, the 1-byte read would
+        // return at once and the wrapper exit.
+        std::thread::sleep(Duration::from_millis(100));
         assert!(
             child.try_wait().unwrap().is_none(),
             "the typed-ahead keys must not close the window"
