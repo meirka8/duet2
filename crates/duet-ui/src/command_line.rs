@@ -48,10 +48,10 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duet_widgets::input::{
-    Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position,
+    Copy, Cut, Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position,
 };
 use duet_widgets::layout::{h_flex, v_flex};
 use duet_widgets::theme::TokenPalette;
@@ -77,6 +77,10 @@ pub(crate) const LINE_CAP: usize = 4096;
 /// The field's placeholder when no command runs.
 const PLACEHOLDER: &str =
     "Command line  (Enter runs in the active panel's directory, Shift+Enter in a terminal)";
+/// An answer typed this recently before the command exits is kept as
+/// "not sent" instead of dropped, so the rest of the keystrokes can't
+/// land in the command field and run (`AnswerField::ended`).
+const LATE_TYPING: Duration = Duration::from_secs(1);
 /// Height of the output pane.
 const OUTPUT_PANE_HEIGHT: f32 = 180.0;
 
@@ -108,7 +112,11 @@ pub(crate) fn bind_command_line_keys(cx: &mut App) {
         // the widget's own binding (text copy) runs -- GPUI tries the
         // next binding for the same keystroke when a handler propagates.
         KeyBinding::new("ctrl-c", InterruptCommand, Some("CommandLine > Input")),
-        KeyBinding::new("ctrl-d", EndInput, Some("CommandLine > Input")),
+        // The answer field (a running command's input) has its own
+        // context: none of the command line's keys (history, Shift+Enter,
+        // insert path) reach it.
+        KeyBinding::new("ctrl-c", InterruptCommand, Some("CommandAnswer > Input")),
+        KeyBinding::new("ctrl-d", EndInput, Some("CommandAnswer > Input")),
         KeyBinding::new("shift-enter", RunInTerminal, Some("CommandLine")),
         KeyBinding::new("ctrl-shift-enter", InsertPath, Some("CommandLine")),
     ]);
@@ -528,15 +536,14 @@ pub(crate) struct CommandLineState {
     control: Option<RunControl>,
     /// Ctrl+C was sent during this run: its non-zero exit is expected.
     interrupted: bool,
-    /// The current prompt asks for a secret: the field is masked and the
-    /// reply is echoed as `••••`.
-    secret_prompt: bool,
+    /// While a command runs, its input goes here, never into `input`.
+    answer: Option<AnswerField>,
     /// Ctrl+C copied a selection during a run; the footer says the next
     /// press stops the command.
     copy_hint: bool,
     /// The pane's footer line, rebuilt on state changes, not per frame.
     footer: Option<SharedString>,
-    /// What the field's placeholder says (command or input mode).
+    /// What the answer field's placeholder says.
     placeholder: SharedString,
     /// Bumped per run, so a previous run's late output (a background job
     /// still writing) never lands in the next run's pane.
@@ -547,6 +554,26 @@ pub(crate) struct CommandLineState {
     /// Hangs up a running command when the application quits (quitting
     /// drops nothing, so `RunControl`'s own `Drop` wouldn't run).
     _quit: Subscription,
+}
+
+/// The input of a running command (security review of the G3 fix): a
+/// separate `InputState` in the command field's slot, created fresh when
+/// the run starts and again after every answer sent, and dropped when
+/// the command exits. A typed answer (a password) therefore never enters
+/// the command field, its history, completion or undo stack, and the
+/// answer's own undo history goes with the field. Wired only to sending
+/// (Enter), Ctrl+D and Ctrl+C; while masked, copy and cut are refused.
+struct AnswerField {
+    input: Entity<InputState>,
+    /// The prompt asks for a secret: the field is masked, the echo is
+    /// `••••`. Never turned off: the next answer gets a new field.
+    masked: bool,
+    /// The command ended while this field held text or was being typed
+    /// in: it stays, as "not sent", until Enter or Esc discards it, so
+    /// the rest of the keystrokes can't run as a command.
+    ended: bool,
+    last_edit: Option<Instant>,
+    _subscription: Subscription,
 }
 
 struct CompletionSession {
@@ -590,7 +617,7 @@ impl CommandLineState {
             run: None,
             control: None,
             interrupted: false,
-            secret_prompt: false,
+            answer: None,
             copy_hint: false,
             footer: None,
             placeholder: SharedString::new_static(PLACEHOLDER),
@@ -643,7 +670,21 @@ impl CommandLineState {
 
     #[cfg(test)]
     pub(crate) fn is_masked(&self) -> bool {
-        self.secret_prompt
+        self.answer.as_ref().is_some_and(|a| a.masked)
+    }
+
+    /// The answer field's text, if one is shown.
+    #[cfg(test)]
+    pub(crate) fn answer_value(&self, cx: &App) -> Option<String> {
+        self.answer
+            .as_ref()
+            .map(|a| a.input.read(cx).value().to_string())
+    }
+
+    /// An answer field is shown in its "command ended, not sent" state.
+    #[cfg(test)]
+    pub(crate) fn answer_ended(&self) -> bool {
+        self.answer.as_ref().is_some_and(|a| a.ended)
     }
 
     #[cfg(test)]
@@ -686,7 +727,90 @@ impl CommandLineState {
     }
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |state, cx| state.focus(window, cx));
+        match self.answer.as_ref() {
+            Some(answer) => answer.input.update(cx, |state, cx| state.focus(window, cx)),
+            None => self.input.update(cx, |state, cx| state.focus(window, cx)),
+        }
+    }
+
+    /// Whether keyboard focus is in the command line (either field).
+    fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .answer
+                .as_ref()
+                .is_some_and(|a| a.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Shows a fresh, empty answer field (dropping any previous one and
+    /// its undo history), focused when the command line had the focus.
+    fn new_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.has_focus(window, cx);
+        let placeholder = self.placeholder.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let subscription = cx.subscribe_in(&input, window, Self::on_answer_event);
+        if focused {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        self.answer = Some(AnswerField {
+            input,
+            masked: false,
+            ended: false,
+            last_edit: None,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Drops the answer field (unsent text and undo history with it) and
+    /// gives the focus back to the command field if the answer had it.
+    fn discard_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.has_focus(window, cx);
+        self.answer = None;
+        if focused {
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        self.refresh_footer();
+        cx.notify();
+    }
+
+    fn answer_text(&self, cx: &App) -> String {
+        self.answer
+            .as_ref()
+            .map(|a| a.input.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    fn on_answer_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Events from a field already replaced are ignored.
+        if self.answer.as_ref().is_none_or(|a| &a.input != input) {
+            return;
+        }
+        match event {
+            InputEvent::PressEnter { secondary: false } => self.answer_enter(window, cx),
+            InputEvent::Change => {
+                if let Some(answer) = self.answer.as_mut() {
+                    answer.last_edit = Some(Instant::now());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Enter in the answer field: send it, or discard it when the command
+    /// already ended (nothing runs).
+    fn answer_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.answer.as_ref().is_some_and(|a| a.ended) {
+            self.discard_answer(window, cx);
+        } else {
+            self.send_input(window, cx);
+        }
     }
 
     /// Replaces the field's text and puts the cursor at the end. The
@@ -783,12 +907,23 @@ impl CommandLineState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !in_terminal && self.control.is_some() {
-            self.send_input(window, cx);
+        // While an answer field is shown nothing runs from the command
+        // line: plain Enter (palette `cmdline.execute`) goes to the
+        // answer, Shift+Enter does nothing.
+        if self.answer.is_some() {
+            if !in_terminal {
+                self.answer_enter(window, cx);
+            }
             return;
         }
         let line = self.value(cx).trim().to_string();
         if line.is_empty() {
+            // Blank, or only the Enter key's own "\n" (the widget
+            // propagates Enter for a single-line field, and its text can
+            // land in the field): clear it, a newline can't be shown.
+            if !self.value(cx).is_empty() {
+                self.set_text(String::new(), window, cx);
+            }
             return;
         }
         let Some((side, cwd, _)) = self.panel_context(cx) else {
@@ -862,7 +997,12 @@ impl CommandLineState {
         let (control, start) = duet_meta::run::run_channel();
         self.tail = Some(control.tail());
         self.control = Some(control);
-        self.set_input_mode(Some(&line), window, cx);
+        self.placeholder = format!(
+            "Input for “{}” (Enter sends it, Ctrl+C stops the command)",
+            ellipsize(&line, 48)
+        )
+        .into();
+        self.new_answer(window, cx);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
         let shell = self.shell.clone();
         // Spawning resolves the shell and enters `cwd`: off the UI thread.
@@ -892,48 +1032,19 @@ impl CommandLineState {
         cx.notify();
     }
 
-    /// Input mode while a command runs (`running` is its line): the
-    /// placeholder and the prefix say where Enter goes, in words, not
-    /// only by colour. `None` restores the command mode.
-    fn set_input_mode(
-        &mut self,
-        running: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let placeholder: SharedString = match running {
-            Some(line) => format!(
-                "Input for “{}” (Enter sends it, Ctrl+C stops the command)",
-                ellipsize(line, 48)
-            )
-            .into(),
-            None => PLACEHOLDER.into(),
-        };
-        self.placeholder = placeholder.clone();
-        self.input.update(cx, |state, cx| {
-            state.set_placeholder(placeholder, window, cx)
-        });
-        if running.is_none() {
-            self.set_secret_prompt(false, window, cx);
+    /// Masks the answer field when the prompt asks for a secret. Only
+    /// ever turns masking on: a sent answer gets a new field, an ended
+    /// one is discarded.
+    fn mask_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(answer) = self.answer.as_mut()
+            && !answer.masked
+            && !answer.ended
+        {
+            answer.masked = true;
+            answer
+                .input
+                .update(cx, |state, cx| state.set_masked(true, window, cx));
         }
-    }
-
-    /// Masks the field for a secret, or unmasks it. Unmasking with text
-    /// still in the field (a half-typed password when the command exits)
-    /// clears it first, so a secret is never shown, or run as a command
-    /// and saved to the history by the next Enter.
-    fn set_secret_prompt(&mut self, secret: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.secret_prompt == secret {
-            return;
-        }
-        if !secret && !self.value(cx).is_empty() {
-            self.set_text(String::new(), window, cx);
-            self.completion = None;
-            self.recall.reset();
-        }
-        self.secret_prompt = secret;
-        self.input
-            .update(cx, |state, cx| state.set_masked(secret, window, cx));
     }
 
     fn push_output_line(&mut self, text: SharedString) {
@@ -964,11 +1075,8 @@ impl CommandLineState {
                 t.into()
             }
         });
-        // Masking only turns on here. It turns off when the secret is
-        // sent (Enter) or the command exits -- never because the command
-        // printed something while the user was typing.
         if secret {
-            self.set_secret_prompt(true, window, cx);
+            self.mask_answer(window, cx);
         }
         self.output_scroll.scroll_to_bottom();
     }
@@ -1003,7 +1111,7 @@ impl CommandLineState {
                 // Closes its stdin; nothing more to send or signal.
                 self.control = None;
                 self.copy_hint = false;
-                self.set_input_mode(None, window, cx);
+                self.end_answer(window, cx);
                 self.refresh_partial(window, cx);
                 // Commands change directories: reread both panels, the
                 // way a finished job does.
@@ -1015,6 +1123,34 @@ impl CommandLineState {
         }
         self.refresh_footer();
         cx.notify();
+    }
+
+    /// The command exited: drop the answer field, unless it holds text or
+    /// was typed in during the last `LATE_TYPING` -- then it stays, masked
+    /// if it was, as "not sent", until Enter or Esc discards it, so the
+    /// rest of a password typed across the exit never reaches the command
+    /// field.
+    fn end_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(answer) = self.answer.as_mut() else {
+            return;
+        };
+        let typing = !answer.input.read(cx).value().is_empty()
+            || answer
+                .last_edit
+                .is_some_and(|at| at.elapsed() < LATE_TYPING);
+        if typing {
+            answer.ended = true;
+            let placeholder = SharedString::new_static(
+                "The command ended; this input was not sent (Enter or Esc discards it)",
+            );
+            self.placeholder = placeholder.clone();
+            answer.input.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+            cx.notify();
+        } else {
+            self.discard_answer(window, cx);
+        }
     }
 
     /// The footer under the output: the keys while a command runs, a
@@ -1029,6 +1165,11 @@ impl CommandLineState {
             None => Some(SharedString::new_static(
                 "Enter: send input · Ctrl+D: end input · Ctrl+C: stop (twice: kill)",
             )),
+            Some(_) if self.answer.as_ref().is_some_and(|a| a.ended) => {
+                Some(SharedString::new_static(
+                    "The command ended before this input was sent. Enter or Esc discards it.",
+                ))
+            }
             Some((ExitStatus::Code(code), _)) if code != 0 && code != 130 && !self.interrupted => {
                 Some(
                     format!(
@@ -1053,23 +1194,23 @@ impl CommandLineState {
         };
         // The widget propagates Enter for a single-line field, so the
         // key's own "\n" can already be in the text when `PressEnter`
-        // arrives (`execute` trims for the same reason): drop it.
-        let value = self.value(cx);
+        // arrives: drop it.
+        let value = self.answer_text(cx);
         let text = value.trim_end_matches(['\r', '\n']);
         let prompt = control.send_line(text);
-        let echo = if self.secret_prompt || is_secret_prompt(&prompt) {
+        let masked = self.answer.as_ref().is_some_and(|a| a.masked);
+        let echo = if masked || is_secret_prompt(&prompt) {
             format!("{prompt}••••")
         } else {
             format!("{prompt}{text}")
         };
         self.partial = None;
         self.push_output_line(echo.into());
-        self.set_secret_prompt(false, window, cx);
         self.output_visible = true;
-        self.completion = None;
-        self.recall.reset();
         self.copy_hint = false;
-        self.set_text(String::new(), window, cx);
+        // A new field for the next answer: the sent one's text and undo
+        // history go with the old.
+        self.new_answer(window, cx);
         self.refresh_footer();
         cx.notify();
     }
@@ -1110,10 +1251,13 @@ impl CommandLineState {
     /// widget would), clear the selection and say that the next press
     /// stops the command. Returns whether it copied.
     fn copy_selection_during_run(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.control.is_none() || self.secret_prompt {
+        let Some(answer) = self.answer.as_ref().filter(|a| !a.masked && !a.ended) else {
+            return false;
+        };
+        if self.control.is_none() {
             return false;
         }
-        let selected = self.input.update(cx, |state, cx| {
+        let selected = answer.input.clone().update(cx, |state, cx| {
             let range = state
                 .selected_text_range(false, window, cx)
                 .map(|sel| sel.range)
@@ -1166,6 +1310,9 @@ impl CommandLineState {
 
     /// Up: previous history entry (the draft is kept).
     pub(crate) fn history_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.answer.is_some() {
+            return;
+        }
         let current = self.value(cx);
         if let Some(text) = self
             .recall
@@ -1180,6 +1327,9 @@ impl CommandLineState {
 
     /// Down: next history entry, or the draft past the newest.
     pub(crate) fn history_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.answer.is_some() {
+            return;
+        }
         if let Some(text) = self.recall.next(&self.history) {
             self.set_text(text, window, cx);
             self.completion = None;
@@ -1190,11 +1340,22 @@ impl CommandLineState {
     /// Esc: one layer at a time -- hint, text, output pane, then focus
     /// back to the panel.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.completion.take().is_some() {
+        // The answer field: an ended one is discarded; typed text is
+        // dropped with a fresh field (no undo of it).
+        if let Some(answer) = self.answer.as_ref() {
+            if answer.ended {
+                self.discard_answer(window, cx);
+                return;
+            }
+            if !answer.input.read(cx).value().is_empty() {
+                self.new_answer(window, cx);
+                return;
+            }
+        } else if self.completion.take().is_some() {
             cx.notify();
             return;
         }
-        if !self.value(cx).is_empty() {
+        if self.answer.is_none() && !self.value(cx).is_empty() {
             self.set_text(String::new(), window, cx);
             self.recall.reset();
             cx.notify();
@@ -1217,6 +1378,10 @@ impl CommandLineState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Never on the answer field: a reply (a password) is not a path.
+        if self.answer.is_some() {
+            return;
+        }
         if self.completion.is_some() {
             self.cycle(backwards, window, cx);
             return;
@@ -1318,7 +1483,10 @@ impl CommandLineState {
 
 impl Focusable for CommandLineState {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.read(cx).focus_handle(cx)
+        match self.answer.as_ref() {
+            Some(answer) => answer.input.read(cx).focus_handle(cx),
+            None => self.input.read(cx).focus_handle(cx),
+        }
     }
 }
 
@@ -1450,9 +1618,27 @@ impl Render for CommandLineState {
                 })
         });
 
+        let answer = self.answer.as_ref();
+        let masked = answer.is_some_and(|a| a.masked);
+        let (prefix, field) = match answer {
+            Some(a) if a.ended => (SharedString::new_static("not sent ›"), &a.input),
+            Some(a) => (SharedString::new_static("input ›"), &a.input),
+            None => (SharedString::new_static("$"), &self.input),
+        };
         v_flex()
             .w_full()
-            .key_context("CommandLine")
+            .key_context(if answer.is_some() {
+                "CommandAnswer"
+            } else {
+                "CommandLine"
+            })
+            // A masked answer can't be copied or cut, by key or by the
+            // widget's context menu: stopped on the way down, before the
+            // widget's own handler.
+            .when(masked, |this| {
+                this.capture_action(|_: &Copy, _, cx| cx.stop_propagation())
+                    .capture_action(|_: &Cut, _, cx| cx.stop_propagation())
+            })
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 this.complete(false, window, cx);
@@ -1501,13 +1687,9 @@ impl Render for CommandLineState {
                             .text_color(tokens.color.accent)
                             .font_weight(FontWeight::BOLD)
                             // Input mode says so in words, not only colour.
-                            .child(if self.control.is_some() {
-                                SharedString::new_static("input ›")
-                            } else {
-                                SharedString::new_static("$")
-                            }),
+                            .child(prefix),
                     )
-                    .child(div().flex_1().child(Input::new(&self.input)))
+                    .child(div().flex_1().child(Input::new(field)))
                     .when(self.run.is_some() && !self.output_visible, |this| {
                         this.child(
                             div()

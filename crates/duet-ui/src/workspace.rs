@@ -9856,12 +9856,39 @@ mod tests {
         });
     }
 
+    /// The history file's text, or empty when there is none yet.
+    fn history_file_text() -> String {
+        duet_config::paths::cmdline_history_path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default()
+    }
+
+    /// Starts `line` from the command line and waits until its answer
+    /// field shows `prompt` (masked when `masked`).
+    fn start_prompting(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        line: &str,
+        prompt: &str,
+        masked: bool,
+    ) -> Entity<CommandLineState> {
+        let cl = type_into_command_line(workspace, vcx, line);
+        vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+        wait_until_no_draw(vcx, |vcx| {
+            cl.read_with(vcx, |cl, _| {
+                cl.partial_line() == Some(prompt) && cl.is_masked() == masked
+            })
+        });
+        cl
+    }
+
     /// G3 UAT regression (a): an interactive command used to get
     /// end-of-file at its first prompt (stdin was `/dev/null`). Now the
-    /// prompt shows as the pane's last line, the field says it is in
-    /// input mode, Enter answers through the command's stdin, the answer
-    /// is echoed after the prompt and is not recorded in the history; a
-    /// password prompt masks the field and echoes `••••`.
+    /// prompt shows as the pane's last line, a separate answer field says
+    /// it is in input mode, Enter answers through the command's stdin,
+    /// the answer is echoed after the prompt and never recorded in the
+    /// history; a password prompt masks the field and echoes `••••`.
     #[gpui::test]
     fn command_line_answers_an_interactive_prompt(cx: &mut TestAppContext) {
         use crate::command_line::ExitStatus;
@@ -9871,27 +9898,24 @@ mod tests {
             let _ = vcx.update(|window, cx| window.draw(cx));
             let line = "printf 'Name? '; read name; echo \"hello $name\"; \
                         printf 'Password: '; read pw; echo \"got ${#pw}\"";
-            let cl = type_into_command_line(&workspace, vcx, line);
-            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
-            wait_until_no_draw(vcx, |vcx| {
-                cl.read_with(vcx, |cl, _| cl.partial_line() == Some("Name? "))
-            });
-            cl.read_with(vcx, |cl, _| {
+            let cl = start_prompting(&workspace, vcx, line, "Name? ", false);
+            cl.read_with(vcx, |cl, cx| {
                 assert!(cl.is_running());
                 assert!(
                     cl.placeholder_text().starts_with("Input for “printf"),
                     "{}",
                     cl.placeholder_text()
                 );
-                assert!(!cl.is_masked());
+                assert_eq!(cl.answer_value(cx).as_deref(), Some(""));
             });
-            type_into_command_line(&workspace, vcx, "duet");
+            vcx.simulate_input("duet");
             vcx.simulate_keystrokes("enter");
             wait_until_no_draw(vcx, |vcx| {
-                cl.read_with(vcx, |cl, _| cl.partial_line() == Some("Password: "))
+                cl.read_with(vcx, |cl, _| {
+                    cl.partial_line() == Some("Password: ") && cl.is_masked()
+                })
             });
-            assert!(cl.read_with(vcx, |cl, _| cl.is_masked()), "secret prompt");
-            type_into_command_line(&workspace, vcx, "hunter2");
+            vcx.simulate_input("hunter2");
             vcx.simulate_keystrokes("enter");
             wait_until_no_draw(vcx, |vcx| {
                 cl.read_with(vcx, |cl, _| {
@@ -9910,68 +9934,217 @@ mod tests {
                     ["Name? duet", "hello duet", "Password: ••••", "got 7"]
                 );
                 assert!(!cl.is_running());
-                assert!(!cl.is_masked());
-                assert!(cl.placeholder_text().starts_with("Command line"));
-                assert_eq!(cl.value(cx), "", "the answer left the field");
+                assert_eq!(cl.answer_value(cx), None, "the answer field is gone");
+                assert_eq!(cl.value(cx), "");
                 let history: Vec<&str> = (0..cl.history().len())
                     .filter_map(|i| cl.history().get(i))
                     .collect();
                 assert!(history.contains(&line));
                 assert!(!history.contains(&"duet"), "a reply is not a command");
-                assert!(!history.contains(&"hunter2"));
+                assert!(!history.iter().any(|h| h.contains("hunter2")));
             });
         });
     }
 
-    /// Review fix: a half-typed secret never outlives its mask. The
-    /// command prints a line while the user types at `Password:` (the
-    /// mask and the text stay), then exits before Enter: the field is
-    /// cleared as the mask comes off, so the secret is neither shown,
-    /// nor run as a command, nor saved in the history.
+    /// Security review: a typed secret can't be brought back with undo
+    /// or redo -- not in the next answer field after it was sent, not in
+    /// the command field after the command exited, and not after an
+    /// unsent answer was discarded.
     #[gpui::test]
-    fn command_line_clears_a_half_typed_secret_when_the_mask_comes_off(cx: &mut TestAppContext) {
+    fn command_line_undo_never_restores_a_secret(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let dir = tempfile::tempdir().unwrap();
             focus_left_panel_at(&workspace, vcx, dir.path());
             let _ = vcx.update(|window, cx| window.draw(cx));
-            for (line, noise) in [
-                ("printf 'Password: '; cat >/dev/null", false),
-                (
-                    "printf 'Password: '; sleep 0.3; echo noise; cat >/dev/null",
-                    true,
-                ),
-            ] {
-                let cl = type_into_command_line(&workspace, vcx, line);
-                vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
-                wait_until_no_draw(vcx, |vcx| cl.read_with(vcx, |cl, _| cl.is_masked()));
-                let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
-                type_into_command_line(&workspace, vcx, "hunter2");
-                if noise {
-                    // Output while the secret is being typed keeps the mask
-                    // and the text.
-                    wait_until_no_draw(vcx, |vcx| {
-                        cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l.ends_with("noise")))
-                    });
-                    cl.read_with(vcx, |cl, cx| {
-                        assert!(cl.is_masked(), "still masked after a line");
-                        assert_eq!(cl.value(cx), "hunter2");
-                    });
-                }
-                // The command ends before Enter (Ctrl+D ends `cat`).
-                vcx.simulate_keystrokes("ctrl-d");
-                wait_until_no_draw(vcx, |vcx| {
-                    cl.read_with(vcx, |cl, _| {
-                        cl.run_info().is_some_and(|r| r.status.is_some())
-                    })
-                });
-                cl.read_with(vcx, |cl, cx| {
-                    assert_eq!(cl.value(cx), "", "the half-typed secret is gone");
-                    assert!(!cl.is_masked());
-                    assert_eq!(cl.run_info().unwrap().line, line, "nothing else ran");
-                    assert_eq!(cl.history().len(), history_before, "history unchanged");
-                    assert!(!cl.output_lines().any(|l| l.contains("hunter2")));
-                });
+            let undo_redo = "ctrl-z ctrl-z ctrl-z ctrl-y ctrl-y ctrl-y ctrl-z ctrl-y";
+
+            // Sent: the next answer field has no undo history.
+            let cl = start_prompting(
+                &workspace,
+                vcx,
+                "printf 'Password: '; read -r pw; printf 'Again? '; read -r x; echo done",
+                "Password: ",
+                true,
+            );
+            let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
+            vcx.simulate_input("hunter2");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| cl.partial_line() == Some("Again? "))
+            });
+            vcx.simulate_keystrokes(undo_redo);
+            assert_eq!(
+                cl.read_with(vcx, |cl, cx| cl.answer_value(cx)).as_deref(),
+                Some("")
+            );
+            // The command exits; the command field has no undo of it either.
+            vcx.simulate_keystrokes("ctrl-d");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                        && cl.output_lines().any(|l| l == "done")
+                })
+            });
+            if cl.read_with(vcx, |cl, _| cl.answer_ended()) {
+                vcx.dispatch_action(duet_widgets::input::Escape);
             }
+            vcx.simulate_keystrokes(undo_redo);
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(cl.answer_value(cx), None);
+                assert_eq!(cl.value(cx), "", "nothing restored in the command field");
+            });
+
+            // Unsent and discarded (Esc): gone with its field.
+            let cl = start_prompting(
+                &workspace,
+                vcx,
+                "printf 'Password: '; cat >/dev/null",
+                "Password: ",
+                true,
+            );
+            vcx.simulate_input("hunter2");
+            vcx.simulate_keystrokes("ctrl-d");
+            wait_until_no_draw(vcx, |vcx| cl.read_with(vcx, |cl, _| cl.answer_ended()));
+            vcx.dispatch_action(duet_widgets::input::Escape);
+            vcx.simulate_keystrokes(undo_redo);
+            vcx.simulate_keystrokes("enter");
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(cl.answer_value(cx), None);
+                assert_eq!(cl.value(cx), "");
+                assert_eq!(
+                    cl.run_info().unwrap().line,
+                    "printf 'Password: '; cat >/dev/null",
+                    "nothing else ran"
+                );
+                assert_eq!(cl.history().len(), history_before + 1);
+                assert!(!cl.output_lines().any(|l| l.contains("hunter2")));
+            });
+            assert!(!history_file_text().contains("hunter2"));
+        });
+    }
+
+    /// Security review: Shift+Enter at a masked prompt neither runs the
+    /// secret in a terminal nor saves it to the history.
+    #[gpui::test]
+    fn command_line_shift_enter_never_runs_an_answer(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            // A "terminal" that leaves a marker if anything launches it.
+            let marker = dir.path().join("launched");
+            let terminal = dir.path().join("term.sh");
+            std::fs::write(
+                &terminal,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // SAFETY: nextest runs each test in its own process.
+            unsafe { std::env::set_var("TERMINAL", &terminal) };
+
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let line = "printf 'Password: '; cat >/dev/null";
+            let cl = start_prompting(&workspace, vcx, line, "Password: ", true);
+            let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
+            wait_until_no_draw(vcx, |_| history_file_text().contains("cat >/dev/null"));
+            let file_before = history_file_text();
+            vcx.simulate_input("hunter2");
+            vcx.simulate_keystrokes("shift-enter");
+            vcx.dispatch_action(crate::command_line::RunInTerminal);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            vcx.run_until_parked();
+            cl.read_with(vcx, |cl, _| {
+                assert!(cl.is_running(), "the command still runs");
+                assert_eq!(cl.run_info().unwrap().line, line);
+                assert_eq!(cl.history().len(), history_before);
+            });
+            assert_eq!(history_file_text(), file_before);
+            assert!(!marker.exists(), "no terminal was launched");
+        });
+    }
+
+    /// Security review: a masked answer can't be copied or cut (keys or
+    /// the widget's context-menu actions), and Tab starts no completion.
+    #[gpui::test]
+    fn command_line_masked_answer_refuses_copy_cut_and_completion(cx: &mut TestAppContext) {
+        use duet_widgets::input::{Copy, Cut};
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("hunter2-file"), "x").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let cl = start_prompting(
+                &workspace,
+                vcx,
+                "printf 'Password: '; cat >/dev/null",
+                "Password: ",
+                true,
+            );
+            vcx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".into()));
+            vcx.simulate_input("hunter2");
+            vcx.simulate_keystrokes("ctrl-a ctrl-x");
+            vcx.simulate_keystrokes("ctrl-a ctrl-insert");
+            vcx.simulate_keystrokes("ctrl-a");
+            vcx.dispatch_action(Copy);
+            vcx.dispatch_action(Cut);
+            assert_eq!(
+                vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("sentinel")
+            );
+            // End the selection, then Tab: no completion of the secret.
+            vcx.simulate_keystrokes("end tab");
+            vcx.run_until_parked();
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(cl.answer_value(cx).as_deref(), Some("hunter2"), "not cut");
+                assert!(cl.completion_candidates().is_empty(), "no completion");
+                assert!(cl.is_running());
+            });
+        });
+    }
+
+    /// Security review: a command that ends while its answer is being
+    /// typed (sudo or ssh timing out) keeps the masked answer as "not
+    /// sent"; the rest of the keystrokes and Enter discard it, nothing
+    /// runs and nothing is saved. Output printed meanwhile keeps the mask.
+    #[gpui::test]
+    fn command_line_keystrokes_after_a_timeout_exit_are_not_run(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let line = "printf 'Password: '; sleep 0.3; echo noise; sleep 0.3";
+            let cl = start_prompting(&workspace, vcx, line, "Password: ", true);
+            let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
+            vcx.simulate_input("hun");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l.ends_with("noise")))
+            });
+            assert!(
+                cl.read_with(vcx, |cl, _| cl.is_masked()),
+                "a line keeps the mask"
+            );
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                })
+            });
+            cl.read_with(vcx, |cl, cx| {
+                assert!(cl.answer_ended(), "kept as not sent");
+                assert!(cl.is_masked(), "still masked");
+                assert_eq!(cl.answer_value(cx).as_deref(), Some("hun"));
+            });
+            vcx.simulate_input("ter2");
+            vcx.simulate_keystrokes("enter");
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(cl.answer_value(cx), None, "Enter discarded it");
+                assert_eq!(cl.value(cx), "", "nothing reached the command field");
+                assert_eq!(cl.run_info().unwrap().line, line, "nothing else ran");
+                assert_eq!(cl.history().len(), history_before);
+                assert!(!cl.output_lines().any(|l| l.contains("hun")));
+            });
+            assert!(!history_file_text().contains("hunter2"));
+            assert!(!history_file_text().contains("ter2"));
         });
     }
 
@@ -9998,9 +10171,9 @@ mod tests {
                 Some("Enter: send input · Ctrl+D: end input · Ctrl+C: stop (twice: kill)".into())
             );
 
-            // Selected text: Ctrl+C copies, the command keeps running,
-            // the footer says what the next press does.
-            type_into_command_line(&workspace, vcx, "copy me");
+            // Selected text (unmasked answer): Ctrl+C copies, the command
+            // keeps running, the footer says what the next press does.
+            vcx.simulate_input("copy me");
             vcx.simulate_keystrokes("ctrl-a ctrl-c");
             assert_eq!(
                 vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
@@ -10028,8 +10201,17 @@ mod tests {
                 );
                 assert!(!cl.is_running());
                 assert!(cl.output_lines().any(|l| l == "^C"));
-                assert_eq!(cl.footer_text(), None, "no terminal hint after ^C");
             });
+            // The answer held "copy me": kept as not sent; Esc discards it.
+            if cl.read_with(vcx, |cl, _| cl.answer_ended()) {
+                vcx.dispatch_action(duet_widgets::input::Escape);
+            }
+            assert_eq!(cl.read_with(vcx, |cl, cx| cl.answer_value(cx)), None);
+            assert_eq!(
+                cl.read_with(vcx, |cl, _| cl.footer_text().map(str::to_string)),
+                None,
+                "no terminal hint after ^C"
+            );
 
             // Killed by a signal of its own: the run ends all the same.
             type_into_command_line(&workspace, vcx, "kill -TERM $$");
@@ -10073,7 +10255,7 @@ mod tests {
             });
             vcx.dispatch_action(duet_widgets::input::Escape);
             assert!(!cl.read_with(vcx, |cl, _| cl.output_visible()));
-            type_into_command_line(&workspace, vcx, "typed");
+            vcx.simulate_input("typed");
             vcx.simulate_keystrokes("enter");
             assert!(cl.read_with(vcx, |cl, _| cl.output_visible()), "re-shown");
             // `cat` echoes the line back before Ctrl+D ends its input.

@@ -239,24 +239,37 @@ write off; a live check of the mouse-only palette path on GNOME and KDE.
 **Symptom:** TC runs a console command typed in its command line in a
 console window; Duet's Enter runs it in a capture pane above the line.
 Since the G3 UAT fix the pane answers prompts: the unterminated prompt
-is the pane's last line, the field switches to input mode (prefix
-`input ›`, placeholder "Input for “…” (Enter sends it, Ctrl+C stops the
-command)"), Enter sends the field's text to the command's stdin (echoed
-after the prompt, not added to the history; `••••` and a masked field
-when the prompt ends in password/passphrase/PIN/token), Ctrl+D ends its
-input, and Ctrl+C with no text selected stops it (SIGINT to its process
-group, SIGKILL on a second press; with a selection it copies, and the
-footer says the next press stops the command). Esc keeps the field in
-input mode; if it hid the pane, the next Enter shows it again. What the
-pane still cannot do:
+is the pane's last line and a separate **answer field** takes the
+command field's place (prefix `input ›`, placeholder "Input for “…”
+(Enter sends it, Ctrl+C stops the command)"). Enter sends its text to
+the command's stdin (echoed after the prompt; `••••` and a masked field
+when the prompt asks for a password, passphrase, PIN or token), Ctrl+D
+ends its input, and Ctrl+C with no text selected stops the command
+(SIGINT to its process group, SIGKILL on a second press; with a
+selection in an unmasked answer it copies, and the footer says the next
+press stops the command). The answer field is created fresh for every
+answer and dropped when the command exits, so an answer is never in the
+command history, the command field, completion, or an undo stack, and
+Shift+Enter, Tab, Up/Down and Ctrl+Enter do nothing in it; a masked
+answer can't be copied or cut. If the command ends while an answer is
+being typed (text in the field, or a key in the last second), the field
+stays, masked if it was, as "not sent" until Enter or Esc discards it,
+so the rest of the keystrokes never run as a command. Esc drops typed
+text (a fresh field), then hides the pane; if it hid the pane, the next
+Enter shows it again. What the pane still cannot do:
+
+- An answer typed **before its prompt arrives** is not masked (the mask
+  follows the prompt), and a prompt that ends in a newline, or that
+  doesn't match the words above, never masks: such a password shows on
+  screen as typed. It is still never saved or run as a command (the
+  answer field doesn't feed the history), but it is echoed in the pane.
 
 - The command has **no terminal** (it runs in its own session), so
   anything that needs one fails with its own message instead of
   prompting: `sudo` asking for a password ("a terminal is required"),
   `ssh` password prompts, `vim`/`less`/`top` and other full-screen
   programs. `bash`'s `read -p` prints its prompt only on a terminal, so
-  the prompt text is missing there (the answer still works). A password
-  prompt that doesn't end in one of the words above is echoed in clear.
+  the prompt text is missing there (the answer still works).
 - **Signals reach only the command's process group.** Something it
   started that left the group (`setsid`, a daemon, a program that makes
   its own group) survives Ctrl+C and the second, killing press; a job
