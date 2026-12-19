@@ -949,7 +949,16 @@ impl Panel {
                         .max_w(px(TAB_MAX_WIDTH))
                         .truncate()
                         .child(label)
-                        .context_menu(move |menu, _window, _cx| {
+                        .context_menu(move |menu, _window, cx| {
+                            // Focus returns to the panel's table when the
+                            // menu closes, rather than staying on the
+                            // closed menu.
+                            let menu = match weak_panel.upgrade() {
+                                Some(panel) => {
+                                    menu.action_context(panel.read(cx).active_focus_handle(cx))
+                                }
+                                None => menu,
+                            };
                             tab_menu(menu, ix, &menu_state, &weak_panel)
                         }),
                 )
