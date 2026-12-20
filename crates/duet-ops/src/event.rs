@@ -68,16 +68,20 @@ pub struct ProgressSnapshot {
     /// finishing (`finishing_ms`); never negative, and the executor is
     /// responsible for the "never runs backwards for more than one sample"
     /// AC (T-5.1.11), not this type. Held at its last value while
-    /// `stalled`.
+    /// `stalled_ms` is set.
     pub eta_secs: Option<u64>,
-    /// A copy is in flight but nothing has been reported for several
-    /// times the usual gap between reports (at least 5 s): `eta_secs` is
-    /// the last estimate before the stall, not a new one.
+    /// A copy is in flight, something was reported before, and nothing
+    /// has been for several times the usual gap between reports (at least
+    /// 5 s) with no flush or conflict prompt to wait for: milliseconds
+    /// since anything moved. `eta_secs` is then the last estimate before
+    /// the stall, not a new one. `None` otherwise.
     #[serde(default)]
-    pub stalled: bool,
-    /// Every byte and file has been handed over and the job is still
-    /// running -- batched copies waiting for their flush, metadata steps:
-    /// milliseconds since then. `None` while there is copying left.
+    pub stalled_ms: Option<u64>,
+    /// Every copy has been handed over in full (or will never be: skipped,
+    /// failed) and the job is still running -- batched copies waiting for
+    /// their flush, metadata steps: milliseconds since then. `None` while
+    /// there is copying left. Keeps counting while the job is paused: the
+    /// flush a pause starts runs on.
     #[serde(default)]
     pub finishing_ms: Option<u64>,
 }

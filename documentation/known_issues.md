@@ -862,16 +862,18 @@ PR #101 (both merged 2026-12-18).
   Bytes count when `copy_file_range`/`write` return, so on a slow disk
   the bar reaches 100% while the data is still in the page cache, and a
   batched copy's files are "on disk" only after its group commit. The
-  progress line now says so -- "17/17 copied • 0 on disk • … •
-  Finishing — writing to disk • 0:12 elapsed" with a striped bar,
-  instead of "0/17 files • … • 125 B/s • ETA 0:00" with an empty one --
-  but the finishing stage has no progress or ETA of its own. Also: a
-  copy that stops reporting for max(5 s, 3 × its usual gap) with no
-  flush running is called "stalled", which a very slow network mount
-  can trigger before its first report; and a rising ETA climbs at most
-  10% of its starting value per second, so after a sudden large
-  slowdown it can take a while to reach the true figure. **To close
-  this out** (option B): a "written to disk" stage from per-file kernel
+  progress line now says so -- "17/17 copied • Saving to disk… • 0:12
+  elapsed" with a striped bar, instead of "0/17 files • … • 125 B/s •
+  ETA 0:00" with an empty one -- but the saving stage has no progress or
+  ETA of its own, and while copying the files are counted as completed
+  only (how many are still waiting for the disk is not shown). Also: a
+  copy that has reported before and then reports nothing for max(5 s,
+  3 × its usual gap), with no flush or prompt to wait for, shows "no
+  progress for N s"; a rising ETA climbs at most 10% of its starting
+  value per second, so after a sudden large slowdown it can take a while
+  to reach the true figure; the indeterminate bar has no accessible
+  description (GPUI has no accessibility API; T-9.1.15). **To close this
+  out** (option B): a "written to disk" stage from per-file kernel
   writeback counters.
 - **FR-OPS-02: queued jobs could not be reordered from the UI.**
   *Closed 2026-12-17 by PR #90 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`

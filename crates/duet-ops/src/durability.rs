@@ -205,6 +205,7 @@ enum Message {
 pub(crate) struct SyncWindow {
     tx: std_mpsc::Sender<Message>,
     next_id: Arc<AtomicU64>,
+    flushing: Arc<AtomicU64>,
 }
 
 impl SyncWindow {
@@ -219,6 +220,7 @@ impl SyncWindow {
     pub(crate) fn spawn_with(fs: Arc<dyn FileSystem>, limits: Limits) -> Option<SyncWindow> {
         let handle = tokio::runtime::Handle::current();
         let (tx, rx) = std_mpsc::channel();
+        let flushing = Arc::new(AtomicU64::new(0));
         // A thread of its own, not a task: the flush deadline must fire
         // even when every runtime worker is blocked -- a conflict prompt
         // is answered synchronously on a worker thread -- and the flush
@@ -242,6 +244,7 @@ impl SyncWindow {
             flush_soon: false,
             starved: false,
             devices: HashMap::new(),
+            flushing: Arc::clone(&flushing),
         };
         // Detached: it ends once every sender is gone.
         std::thread::Builder::new()
@@ -251,7 +254,16 @@ impl SyncWindow {
         Some(SyncWindow {
             tx,
             next_id: Arc::new(AtomicU64::new(0)),
+            flushing,
         })
+    }
+
+    /// Nonzero while the coordinator is making a window durable (its
+    /// `syncfs` or per-file syncs are running). For the progress display
+    /// only: copies that stop while this is set are waiting for the disk,
+    /// not stalled. Decides nothing.
+    pub(crate) fn flush_gauge(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.flushing)
     }
 
     /// Asks for the current window to be flushed without waiting for more
@@ -424,6 +436,9 @@ struct Coordinator {
     starved: bool,
     /// `st_dev` of each directory seen, for grouping.
     devices: HashMap<VPath, Option<u64>>,
+    /// Nonzero while a window is being made durable; read by the progress
+    /// sampler only (see [`SyncWindow::flush_gauge`]).
+    flushing: Arc<AtomicU64>,
 }
 
 impl Coordinator {
@@ -544,7 +559,9 @@ impl Coordinator {
         // its number in the job (0 for the first).
         duet_vfs::failpoint::hit("sync_window.before_flush", self.flushes);
         self.flushes += 1;
+        self.flushing.fetch_add(1, Ordering::Relaxed);
         let results = self.make_durable(&waiters);
+        self.flushing.fetch_sub(1, Ordering::Relaxed);
         for (waiter, result) in waiters.into_iter().zip(results) {
             if let Some(parked) = self.members.get_mut(&waiter.id)
                 && *parked
