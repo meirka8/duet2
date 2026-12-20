@@ -857,14 +857,43 @@ pub fn list_trash_entries_with_mounts(
     xdg_data_home: &Path,
     mounts: &MountScan,
 ) -> Result<Vec<TrashEntry>, TrashError> {
+    list_trash_with_mounts(xdg_data_home, mounts).map(|listing| listing.entries)
+}
+
+/// What [`list_trash_with_mounts`] found: the entries, plus every
+/// per-mount trash that exists but could not be read, so a browser can
+/// say that something was left out instead of showing an empty or short
+/// list as if it were complete.
+#[derive(Debug, Default)]
+pub struct TrashListing {
+    pub entries: Vec<TrashEntry>,
+    /// One [`TrashError::Io`] per per-mount trash root whose `info`
+    /// directory exists but could not be read (its `path` names that
+    /// directory).
+    pub unreadable: Vec<TrashError>,
+}
+
+/// [`list_trash_entries_with_mounts`], also reporting the per-mount
+/// trash roots it had to skip ([`TrashListing::unreadable`]).
+///
+/// # Errors
+/// Same as [`list_trash_entries`]: only the home trash is fatal.
+pub fn list_trash_with_mounts(
+    xdg_data_home: &Path,
+    mounts: &MountScan,
+) -> Result<TrashListing, TrashError> {
     let mut entries = list_trash_root(&xdg_data_home.join("Trash"), None)?;
     let raw_candidates = match mounts {
         MountScan::System => real_mountinfo_candidates(),
         MountScan::Explicit(paths) => paths.clone(),
     };
     let candidates = dedup_and_exclude_home_dev(xdg_data_home, &raw_candidates);
-    entries.extend(list_entries_from_candidate_topdirs(&candidates));
-    Ok(entries)
+    let per_mount = list_candidate_topdirs(&candidates);
+    entries.extend(per_mount.entries);
+    Ok(TrashListing {
+        entries,
+        unreadable: per_mount.unreadable,
+    })
 }
 
 /// [`list_trash_entries`] with an explicit candidate topdir list instead of
@@ -917,18 +946,28 @@ fn list_trash_entries_with_candidates(
 /// A per-mount trash root that exists (passes the safety checks above) but
 /// whose `info` directory can't actually be read for some other reason is
 /// tolerated the same way a single malformed `.trashinfo` is: that one
-/// root contributes nothing, the rest of the candidates are unaffected.
+/// root contributes nothing, the rest of the candidates are unaffected
+/// ([`list_candidate_topdirs`] keeps its error, for
+/// [`TrashListing::unreadable`]).
+#[cfg(test)]
 fn list_entries_from_candidate_topdirs(candidates: &[PathBuf]) -> Vec<TrashEntry> {
+    list_candidate_topdirs(candidates).entries
+}
+
+/// [`list_entries_from_candidate_topdirs`], keeping the read failures of
+/// the roots it skipped ([`TrashListing::unreadable`]).
+fn list_candidate_topdirs(candidates: &[PathBuf]) -> TrashListing {
     let uid = rustix::process::getuid().as_raw();
-    let mut entries = Vec::new();
+    let mut listing = TrashListing::default();
     for topdir in candidates {
         let root = find_method_one_root(topdir, uid).or_else(|| find_method_two_root(topdir, uid));
         let Some(root) = root else { continue };
-        if let Ok(found) = list_trash_root(&root, Some(topdir)) {
-            entries.extend(found);
+        match list_trash_root(&root, Some(topdir)) {
+            Ok(found) => listing.entries.extend(found),
+            Err(err) => listing.unreadable.push(err),
         }
     }
-    entries
+    listing
 }
 
 /// [`list_trash_entries`]'s dev-based hygiene pass over a raw candidate
@@ -2036,6 +2075,34 @@ mod tests {
     }
 
     // -- list_entries_from_candidate_topdirs (T-5.3.2 phase 2's pure merge) --
+
+    /// A per-mount trash whose `info` directory can't be read is skipped
+    /// but reported, naming that directory.
+    #[test]
+    fn list_candidate_topdirs_reports_an_unreadable_per_mount_trash() {
+        let topdir = TempDir::new().unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let root = topdir.path().join(format!(".Trash-{uid}"));
+        let info = root.join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::create_dir_all(root.join("files")).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&info, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = std::fs::read_dir(&info).is_ok();
+
+        let listing = list_candidate_topdirs(&[topdir.path().to_path_buf()]);
+        std::fs::set_permissions(&info, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if readable_anyway {
+            eprintln!("running as a user that reads mode-000 directories: not verified here");
+            return;
+        }
+        assert!(listing.entries.is_empty());
+        assert_eq!(listing.unreadable.len(), 1, "{:?}", listing.unreadable);
+        match &listing.unreadable[0] {
+            TrashError::Io { path, .. } => assert_eq!(path, &info),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     #[test]
     fn list_entries_from_candidate_topdirs_finds_a_dot_trash_dash_uid_root() {

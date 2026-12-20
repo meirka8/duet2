@@ -93,15 +93,15 @@ actions!(
 /// pattern this mirrors.
 pub fn bind_panel_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-t", TabNew, Some("Panel")),
-        KeyBinding::new("ctrl-w", TabClose, Some("Panel")),
-        KeyBinding::new("ctrl-tab", TabNext, Some("Panel")),
-        KeyBinding::new("ctrl-shift-tab", TabPrev, Some("Panel")),
+        KeyBinding::new("ctrl-t", TabNew, Some("Panel && !PopupMenu")),
+        KeyBinding::new("ctrl-w", TabClose, Some("Panel && !PopupMenu")),
+        KeyBinding::new("ctrl-tab", TabNext, Some("Panel && !PopupMenu")),
+        KeyBinding::new("ctrl-shift-tab", TabPrev, Some("Panel && !PopupMenu")),
         // `inferred`, not `known`, in keymap-tc.csv (plausible by browser
         // convention, chord not hand-verified against real TC) -- bound
         // anyway since it's low-risk and this is otherwise the only way
         // to exercise `reopen_closed` at all before T-4.3.6 exists.
-        KeyBinding::new("ctrl-shift-t", TabReopenClosed, Some("Panel")),
+        KeyBinding::new("ctrl-shift-t", TabReopenClosed, Some("Panel && !PopupMenu")),
     ]);
 }
 

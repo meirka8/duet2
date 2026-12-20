@@ -1101,30 +1101,6 @@ window opens, and armed a debug guard on config I/O (`duet_config::guard`).
   the window opens (a home directory on a stalled network mount shows no
   window until they finish or fail).
 
-## FR-CFG-07 / T-5.3.2: an unreadable per-mount trash is skipped without a notice
-
-**Symptom:** the trash browser (`Alt+T`, the palette) lists the home
-trash and every other mounted filesystem's own `.Trash/$uid` or
-`.Trash-$uid`. A per-mount trash that exists and passes the safety
-checks but whose `info` directory cannot be read (permissions changed
-outside Duet, an I/O error on a removable drive) contributes nothing,
-and the browser does not say that a trash was left out. A failure to
-read the *home* trash is reported, and closes the browser.
-
-**Root cause:** `duet_platform::trash::list_entries_from_candidate_topdirs`
-treats such a root like a malformed `.trashinfo`: tolerated and dropped.
-Its result is a plain `Vec<TrashEntry>`, so the UI has nothing to show.
-
-**Why deferred:** found while fixing the G3 UAT round 2 report ("open
-trash browser does nothing"), whose causes were the palette entry that
-was not wired and the browser appearing only after the scan; both are
-fixed. Changing the listing's return type is a `duet-platform` change
-for the vfs-engineer.
-
-**To close this out:** return the skipped roots (path and error)
-alongside the entries and show them as a line under the list ("Could not
-read the trash on /run/media/…: permission denied").
-
 ## T-4.1.1: the title bar follows the compositor's decoration choice
 
 **Symptom:** on a compositor that decorates windows (COSMIC, KDE, most
@@ -1138,4 +1114,8 @@ appearance notification and has not been seen on a real desktop.
 **Why recorded:** user-visible difference between desktops, by design
 (G3 UAT round 2, owner: "keep only the system one"). Headless tests can
 only force the client-decorated mode; the GNOME bar and the runtime
-switch are manual checks.
+switch are manual checks. The window title is "Duet — <active folder>".
+No installable `.desktop` file ships yet (only the S-8 packaging spike's
+`org.duet.HelloGpui.desktop`), so there is no `StartupWMClass=duet`
+for docks to group the window by; the window's Wayland `app_id` is
+`duet`. Left for phase 11 packaging.

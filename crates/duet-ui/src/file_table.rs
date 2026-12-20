@@ -2383,6 +2383,21 @@ impl FileTableDelegate {
 /// the delegate (which reads it) and the probe drawn in that row.
 type CursorBoundsSlot = Rc<Cell<Option<(usize, Bounds<Pixels>)>>>;
 
+/// The row menu opened from the keyboard (see
+/// [`FileTable::open_context_menu`]): the menu, what closes it, and the
+/// cursor-row bounds its position was last computed from.
+struct KeyboardMenu {
+    menu: Entity<PopupMenu>,
+    /// Closes the menu when it dismisses itself (Esc, an item, a click
+    /// outside) and when the focus leaves it any other way -- a key the
+    /// menu does not handle that opens something else, say -- so no menu
+    /// and no occluding layer is ever left over another surface.
+    _closers: [Subscription; 2],
+    /// The probe reading the anchor was computed from at render; a
+    /// different reading after the next paint asks for another frame.
+    anchored_to: Option<(usize, Bounds<Pixels>)>,
+}
+
 /// Records where the cursor row was painted -- see
 /// `FileTableDelegate::cursor_bounds`. An empty, absolutely positioned
 /// canvas over the row: it draws nothing and takes no input.
@@ -2791,14 +2806,64 @@ impl TableDelegate for FileTableDelegate {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        if !self.prepare_context_menu_row(row_ix) {
-            return menu;
+        if self.prepare_context_menu_row(row_ix) {
+            return self.row_menu_items(menu, window, cx);
         }
-        self.row_menu_items(menu, window, cx)
+        // ".." stands for the folder being shown: its menu acts on it,
+        // as the keyboard's does (`menu_for_row`).
+        if self.has_parent_row && row_ix == 0 {
+            self.clear_quick_search();
+            self.move_cursor_to(row_ix);
+            return self.directory_menu_items(menu);
+        }
+        menu
     }
 }
 
 impl FileTableDelegate {
+    /// The keyboard menu for display row `row_ix` (the cursor row): the
+    /// entry's menu, or on ".." the current folder's
+    /// ([`Self::directory_menu_items`]). Nothing is moved or selected.
+    fn menu_for_row(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        if self.prepare_keyboard_menu_row(row_ix) {
+            self.row_menu_items(menu, window, cx)
+        } else {
+            self.directory_menu_items(menu)
+        }
+    }
+
+    /// The menu of the folder the panel shows (on its ".." row): only
+    /// commands that already work, each dispatched from this table as if
+    /// typed in it -- Paste here (Ctrl+V), New Folder (F7), Add to
+    /// Hotlist (Ctrl+Shift+D), Reread (Ctrl+R).
+    fn directory_menu_items(&self, menu: PopupMenu) -> PopupMenu {
+        let menu = match &self.table_focus {
+            Some(handle) => menu.action_context(handle.clone()),
+            None => menu,
+        };
+        let item = |label: &'static str, action: fn() -> Box<dyn gpui::Action>| {
+            let focus = self.table_focus.clone();
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                dispatch_from_table(focus.as_ref(), action(), window, cx);
+            })
+        };
+        menu.item(item("Paste", || Box::new(crate::workspace::PasteFiles)))
+            .item(item("New Folder\u{2026}", || {
+                Box::new(crate::workspace::MkdirDialog)
+            }))
+            .separator()
+            .item(item("Add Folder to Hotlist", || {
+                Box::new(crate::workspace::AddCurrentDirToHotlist)
+            }))
+            .item(item("Reread", || Box::new(Reread)))
+    }
+
     /// The row context menu's items, for the cursor row as it now
     /// stands -- shared by the right-click menu ([`TableDelegate::
     /// context_menu`]) and the keyboard one ([`FileTable::
@@ -3283,21 +3348,21 @@ const SELECTION_KEYS: &str = "FileTable && !PopupMenu";
 
 pub fn bind_file_table_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("up", CursorUp, Some("FileTable")),
-        KeyBinding::new("down", CursorDown, Some("FileTable")),
-        KeyBinding::new("home", CursorHome, Some("FileTable")),
-        KeyBinding::new("ctrl-home", CursorHome, Some("FileTable")),
-        KeyBinding::new("end", CursorEnd, Some("FileTable")),
-        KeyBinding::new("ctrl-end", CursorEnd, Some("FileTable")),
-        KeyBinding::new("pageup", CursorPageUp, Some("FileTable")),
-        KeyBinding::new("pagedown", CursorPageDown, Some("FileTable")),
-        KeyBinding::new("insert", ToggleSelectionAndAdvance, Some("FileTable")),
-        KeyBinding::new("space", ToggleSelection, Some("FileTable")),
-        KeyBinding::new("*", InvertSelection, Some("FileTable")),
-        KeyBinding::new("ctrl-+", SelectAll, Some("FileTable")),
-        KeyBinding::new("ctrl--", DeselectAll, Some("FileTable")),
-        KeyBinding::new("ctrl-add", SelectAll, Some("FileTable")),
-        KeyBinding::new("ctrl-subtract", DeselectAll, Some("FileTable")),
+        KeyBinding::new("up", CursorUp, Some(SELECTION_KEYS)),
+        KeyBinding::new("down", CursorDown, Some(SELECTION_KEYS)),
+        KeyBinding::new("home", CursorHome, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-home", CursorHome, Some(SELECTION_KEYS)),
+        KeyBinding::new("end", CursorEnd, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-end", CursorEnd, Some(SELECTION_KEYS)),
+        KeyBinding::new("pageup", CursorPageUp, Some(SELECTION_KEYS)),
+        KeyBinding::new("pagedown", CursorPageDown, Some(SELECTION_KEYS)),
+        KeyBinding::new("insert", ToggleSelectionAndAdvance, Some(SELECTION_KEYS)),
+        KeyBinding::new("space", ToggleSelection, Some(SELECTION_KEYS)),
+        KeyBinding::new("*", InvertSelection, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-+", SelectAll, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl--", DeselectAll, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-add", SelectAll, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-subtract", DeselectAll, Some(SELECTION_KEYS)),
         // FR-SEL-03, TC 11 parity (design.md Appendix A): top row first,
         // keypad after it so the keypad binding wins a keypad press.
         KeyBinding::new("+", TopRowPlus, Some(SELECTION_KEYS)),
@@ -3309,45 +3374,49 @@ pub fn bind_file_table_keys(cx: &mut App) {
         KeyBinding::new("alt-subtract", UnselectSameExtension, Some(SELECTION_KEYS)),
         // Duet's own key: TC 11 has no default one (Appendix A.4).
         KeyBinding::new("alt-shift-add", SelectSameName, Some(SELECTION_KEYS)),
-        KeyBinding::new("shift-up", ExtendSelectionUp, Some("FileTable")),
-        KeyBinding::new("shift-down", ExtendSelectionDown, Some("FileTable")),
-        KeyBinding::new("shift-home", ExtendSelectionToTop, Some("FileTable")),
-        KeyBinding::new("shift-end", ExtendSelectionToBottom, Some("FileTable")),
-        KeyBinding::new("shift-pageup", ExtendSelectionPageUp, Some("FileTable")),
-        KeyBinding::new("shift-pagedown", ExtendSelectionPageDown, Some("FileTable")),
-        KeyBinding::new("enter", EnterDirectory, Some("FileTable")),
-        KeyBinding::new("ctrl-pagedown", EnterDirectory, Some("FileTable")),
-        KeyBinding::new("backspace", NavigateParentBackspace, Some("FileTable")),
-        KeyBinding::new("ctrl-pageup", NavigateParent, Some("FileTable")),
+        KeyBinding::new("shift-up", ExtendSelectionUp, Some(SELECTION_KEYS)),
+        KeyBinding::new("shift-down", ExtendSelectionDown, Some(SELECTION_KEYS)),
+        KeyBinding::new("shift-home", ExtendSelectionToTop, Some(SELECTION_KEYS)),
+        KeyBinding::new("shift-end", ExtendSelectionToBottom, Some(SELECTION_KEYS)),
+        KeyBinding::new("shift-pageup", ExtendSelectionPageUp, Some(SELECTION_KEYS)),
+        KeyBinding::new(
+            "shift-pagedown",
+            ExtendSelectionPageDown,
+            Some(SELECTION_KEYS),
+        ),
+        KeyBinding::new("enter", EnterDirectory, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-pagedown", EnterDirectory, Some(SELECTION_KEYS)),
+        KeyBinding::new("backspace", NavigateParentBackspace, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-pageup", NavigateParent, Some(SELECTION_KEYS)),
         // Not from docs/keymap-tc.csv (no row binds Alt+Up to anything) --
         // added on request as a third, common-convention way to go up,
         // alongside the two TC-verified ones above.
-        KeyBinding::new("alt-up", NavigateParent, Some("FileTable")),
-        KeyBinding::new("ctrl-\\", NavigateRoot, Some("FileTable")),
-        KeyBinding::new("alt-home", NavigateHome, Some("FileTable")),
-        KeyBinding::new("alt-left", HistoryBack, Some("FileTable")),
-        KeyBinding::new("alt-right", HistoryForward, Some("FileTable")),
-        KeyBinding::new("escape", QuickSearchCancel, Some("FileTable")),
+        KeyBinding::new("alt-up", NavigateParent, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-\\", NavigateRoot, Some(SELECTION_KEYS)),
+        KeyBinding::new("alt-home", NavigateHome, Some(SELECTION_KEYS)),
+        KeyBinding::new("alt-left", HistoryBack, Some(SELECTION_KEYS)),
+        KeyBinding::new("alt-right", HistoryForward, Some(SELECTION_KEYS)),
+        KeyBinding::new("escape", QuickSearchCancel, Some(SELECTION_KEYS)),
         // `panel.reread` (docs/keymap-tc.csv rows 14-15, TC's F2 and
         // Ctrl+R): rereads the listing, keeping the selection (FR-SEL-04).
-        KeyBinding::new("f2", Reread, Some("FileTable")),
-        KeyBinding::new("ctrl-r", Reread, Some("FileTable")),
-        KeyBinding::new("ctrl-p", QuickFilterToggle, Some("FileTable")),
+        KeyBinding::new("f2", Reread, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-r", Reread, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-p", QuickFilterToggle, Some(SELECTION_KEYS)),
         // T-4.2.5 view modes (`view.mode_*` in docs/keymap-tc.csv; Ctrl+3
         // is TC's Wide view, which FR-NAV-04 doesn't list -- Thumbnails
         // takes the slot, see task.md's deviation note) and the tree
         // toggle (`panel.toggle_tree`).
-        KeyBinding::new("ctrl-1", ViewBrief, Some("FileTable")),
-        KeyBinding::new("ctrl-2", ViewFull, Some("FileTable")),
-        KeyBinding::new("ctrl-3", ViewThumbnails, Some("FileTable")),
-        KeyBinding::new("ctrl-f10", ToggleTree, Some("FileTable")),
-        KeyBinding::new("ctrl-f3", SortByName, Some("FileTable")),
-        KeyBinding::new("ctrl-f4", SortByExtension, Some("FileTable")),
-        KeyBinding::new("ctrl-f5", SortByDate, Some("FileTable")),
-        KeyBinding::new("ctrl-f6", SortBySize, Some("FileTable")),
-        KeyBinding::new("ctrl-f7", SortUnsorted, Some("FileTable")),
-        KeyBinding::new("left", CursorLeft, Some("FileTable")),
-        KeyBinding::new("right", CursorRight, Some("FileTable")),
+        KeyBinding::new("ctrl-1", ViewBrief, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-2", ViewFull, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-3", ViewThumbnails, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-f10", ToggleTree, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-f3", SortByName, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-f4", SortByExtension, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-f5", SortByDate, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-f6", SortBySize, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-f7", SortUnsorted, Some(SELECTION_KEYS)),
+        KeyBinding::new("left", CursorLeft, Some(SELECTION_KEYS)),
+        KeyBinding::new("right", CursorRight, Some(SELECTION_KEYS)),
         // Not while a row menu is open: the menu is drawn inside the
         // table, so its keys would otherwise reopen it over itself.
         KeyBinding::new("shift-f10", OpenContextMenu, Some(SELECTION_KEYS)),
@@ -3423,7 +3492,7 @@ pub struct FileTable {
     /// The row context menu opened from the keyboard (Shift+F10, Menu),
     /// while it is open -- see [`Self::open_context_menu`]. The
     /// subscription closes it when the menu dismisses itself.
-    keyboard_menu: Option<(Entity<PopupMenu>, Subscription)>,
+    keyboard_menu: Option<KeyboardMenu>,
     thumb_scroll: UniformListScrollHandle,
     brief_scroll: ScrollHandle,
     /// The Tree view, created on first use.
@@ -4192,41 +4261,78 @@ impl FileTable {
     /// there either), in the Tree view, or over a menu already open. A
     /// running quick search ends first, as a right-click ends it.
     pub(crate) fn open_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.keyboard_menu.is_some() || self.view_mode == ViewMode::Tree {
+        if self.keyboard_menu.is_some() {
+            return;
+        }
+        if self.view_mode == ViewMode::Tree {
+            window.push_notification(Notification::info("No menu in Tree view."), cx);
             return;
         }
         self.exit_quick_search(cx);
-        let delegate = self.state.read(cx).delegate();
-        let Some(row) = delegate.display_row() else {
+        let Some(row) = self.state.read(cx).delegate().display_row() else {
             return;
         };
-        if !delegate.prepare_keyboard_menu_row(row) {
-            return;
+        // The menu hangs below the cursor row: bring that row into view
+        // first (the wheel can have scrolled it away).
+        match self.view_mode {
+            ViewMode::Full => self
+                .state
+                .update(cx, |state, cx| state.scroll_to_row(row, cx)),
+            _ => self.grid_scrolled_cursor = None,
         }
         let state = self.state.clone();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             state.update(cx, |state, cx| {
-                state.delegate_mut().row_menu_items(menu, window, cx)
+                state.delegate_mut().menu_for_row(row, menu, window, cx)
             })
         });
+        if menu.read(cx).is_empty() {
+            return;
+        }
+        let menu_focus = menu.focus_handle(cx);
         let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.keyboard_menu = None;
             cx.notify();
         });
-        window.focus(&menu.focus_handle(cx));
-        self.keyboard_menu = Some((menu, dismissed));
+        let focus_left = cx.on_focus_out(&menu_focus, window, |this, _, _, cx| {
+            this.keyboard_menu = None;
+            cx.notify();
+        });
+        window.focus(&menu_focus);
+        self.keyboard_menu = Some(KeyboardMenu {
+            menu,
+            _closers: [dismissed, focus_left],
+            anchored_to: None,
+        });
         cx.notify();
     }
 
     /// The keyboard-opened row menu as drawn: over a window-sized layer
     /// that takes the mouse (a click outside closes the menu, as
     /// `gpui_component`'s right-click `ContextMenu` does), anchored by
-    /// [`keyboard_menu_anchor`] and kept inside the window.
-    fn render_keyboard_menu(&self, window: &Window, cx: &App) -> Option<AnyElement> {
-        let (menu, _) = self.keyboard_menu.as_ref()?;
+    /// [`keyboard_menu_anchor`] and kept inside the window. The anchor
+    /// uses the cursor row's bounds from the last paint; when this
+    /// frame's paint finds them different, [`Self::recheck_menu_anchor`]
+    /// asks for one more frame.
+    fn render_keyboard_menu(&mut self, window: &Window, cx: &App) -> Option<AnyElement> {
+        // The focus went elsewhere (a click into another surface, a
+        // dialog opened from code): the menu is done. Backs up the
+        // focus-out subscription, which only hears changes GPUI reports
+        // between two painted frames.
+        if let Some(keyboard_menu) = &self.keyboard_menu
+            && !keyboard_menu
+                .menu
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
+            self.keyboard_menu = None;
+        }
+        let keyboard_menu = self.keyboard_menu.as_mut()?;
         let delegate = self.state.read(cx).delegate();
+        let probed = delegate.cursor_bounds.get();
+        keyboard_menu.anchored_to = probed;
         let anchor = keyboard_menu_anchor(
-            delegate.cursor_bounds.get(),
+            probed,
             delegate.display_row().unwrap_or(0),
             self.viewport_origin,
         );
@@ -4242,7 +4348,11 @@ impl FileTable {
                             gpui::anchored()
                                 .position(anchor)
                                 .snap_to_window_with_margin(px(8.))
-                                .child(menu.clone()),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "file-table-keyboard-menu".into())
+                                        .child(keyboard_menu.menu.clone()),
+                                ),
                         ),
                 ),
             )
@@ -4251,10 +4361,23 @@ impl FileTable {
         )
     }
 
+    /// Called after the body painted (the measuring canvas): if the
+    /// cursor row now sits somewhere other than where the open menu was
+    /// anchored, render again so the menu follows it.
+    fn recheck_menu_anchor(&mut self, cx: &mut Context<Self>) {
+        let Some(keyboard_menu) = &self.keyboard_menu else {
+            return;
+        };
+        let probed = self.state.read(cx).delegate().cursor_bounds.get();
+        if probed != keyboard_menu.anchored_to {
+            cx.notify();
+        }
+    }
+
     /// The open keyboard menu, if any.
     #[cfg(test)]
     pub(crate) fn keyboard_menu(&self) -> Option<Entity<PopupMenu>> {
-        self.keyboard_menu.as_ref().map(|(menu, _)| menu.clone())
+        self.keyboard_menu.as_ref().map(|km| km.menu.clone())
     }
 
     /// The listing's top edge in the window, as last painted.
@@ -6436,10 +6559,22 @@ impl Render for FileTable {
         let this = cx.weak_entity();
         let body = self.render_body(window, cx);
         let keyboard_menu = self.render_keyboard_menu(window, cx);
+        // Runs before the body's prepaint: the cursor row's probe sets the
+        // slot again only if that row is painted this frame, so a row
+        // scrolled out of view never leaves stale bounds behind.
+        let clear_probe = {
+            let slot = self.state.read(cx).delegate().cursor_bounds.clone();
+            gpui::canvas(move |_, _, _| slot.set(None), |_, _, _, _| {})
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_0()
+        };
         div()
             .size_full()
             .key_context("FileTable")
             .track_focus(&self.focus_handle)
+            .child(clear_probe)
             // `.track_focus()` only *registers* this div against
             // `focus_handle` -- it doesn't grab focus on click by itself,
             // and nothing else in the render tree does either (confirmed
@@ -6490,32 +6625,31 @@ impl Render for FileTable {
             .capture_key_down(|_event, _window, cx| {
                 suppress_row_hover(cx);
             })
-            .on_key_down(
-                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
-                    if this.view_mode == ViewMode::Tree {
-                        return; // the tree has no quick-search
-                    }
-                    let modifiers = &event.keystroke.modifiers;
-                    if modifiers.control
-                        || modifiers.alt
-                        || modifiers.platform
-                        || modifiers.function
-                    {
-                        return;
-                    }
-                    let Some(key_char) = event.keystroke.key_char.as_deref() else {
-                        return;
-                    };
-                    let mut chars = key_char.chars();
-                    let Some(c) = chars.next() else {
-                        return;
-                    };
-                    if chars.next().is_some() {
-                        return;
-                    }
-                    this.push_quick_search_char(c, cx);
-                }),
-            )
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.view_mode == ViewMode::Tree {
+                    return; // the tree has no quick-search
+                }
+                // Not while a row menu (drawn inside this table) has
+                // the keyboard: typing there must not search.
+                if !this.focus_handle.is_focused(window) {
+                    return;
+                }
+                let modifiers = &event.keystroke.modifiers;
+                if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+                    return;
+                }
+                let Some(key_char) = event.keystroke.key_char.as_deref() else {
+                    return;
+                };
+                let mut chars = key_char.chars();
+                let Some(c) = chars.next() else {
+                    return;
+                };
+                if chars.next().is_some() {
+                    return;
+                }
+                this.push_quick_search_char(c, cx);
+            }))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _event, window, _cx| {
@@ -6750,7 +6884,10 @@ impl Render for FileTable {
                 gpui::canvas(
                     move |bounds, _window, cx| {
                         // T-4.2.5: the grid views size themselves from this.
-                        let _ = this.update(cx, |this, cx| this.record_viewport(bounds, cx));
+                        let _ = this.update(cx, |this, cx| {
+                            this.record_viewport(bounds, cx);
+                            this.recheck_menu_anchor(cx);
+                        });
                         state.update(cx, |state, cx| {
                             let delegate = state.delegate_mut();
                             if delegate.apply_responsive_widths(f32::from(bounds.size.width)) {

@@ -263,6 +263,10 @@ pub(crate) struct TrashDialogState {
     /// the per-mount candidates) never reads as "the key did nothing"
     /// (G3 UAT round 2).
     loading: bool,
+    /// The scan's read failures for per-mount trashes it had to skip
+    /// ([`duet_ops::TrashListing::unreadable`]), already worded: shown
+    /// under the list so a short or empty list never reads as complete.
+    unreadable: Vec<String>,
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
@@ -306,6 +310,7 @@ impl TrashDialogState {
             busy: false,
             confirm_armed: None,
             loading,
+            unreadable: Vec::new(),
             focus_handle,
             workspace,
             tokio_handle,
@@ -316,13 +321,24 @@ impl TrashDialogState {
     }
 
     /// The scan's result: replaces the "Reading the trash…" state with
-    /// the entries, newest first (an empty list shows "Trash is empty").
-    pub(crate) fn finish_loading(&mut self, mut entries: Vec<TrashEntry>, cx: &mut Context<Self>) {
+    /// the entries, newest first (an empty list shows "Trash is empty"),
+    /// and the trashes that could not be read. Any `D`/`E` armed before
+    /// the list was on screen is dropped: a confirmation only counts for
+    /// what the user saw (the key handlers ignore presses while loading,
+    /// this is the second line of defence).
+    pub(crate) fn finish_loading(
+        &mut self,
+        mut entries: Vec<TrashEntry>,
+        unreadable: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_at));
         self.entries = entries;
+        self.unreadable = unreadable;
         self.marked.clear();
         self.cursor = 0;
         self.loading = false;
+        self.confirm_armed = None;
         cx.notify();
     }
 
@@ -432,6 +448,9 @@ impl TrashDialogState {
     /// Enter (`trash.restore`): no confirmation gate (see the module doc
     /// comment) -- runs immediately against [`Self::target_indices`].
     fn restore_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
         self.disarm_confirm();
         let indices = self.target_indices();
         self.run_jobs(TrashAction::Restore, indices, window, cx);
@@ -440,7 +459,7 @@ impl TrashDialogState {
     /// `D` (`trash.delete_selected`): gated by [`Self::press_confirm_gated`],
     /// targets [`Self::target_indices`] (marked, or cursor row).
     fn delete_selected_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.loading {
             return;
         }
         let armed = self.press_confirm_gated(ConfirmKind::DeleteSelected, cx);
@@ -455,7 +474,7 @@ impl TrashDialogState {
     /// for this command is just `trash_browser`, with no
     /// `selection.nonempty` clause, unlike `trash.delete_selected`.
     fn empty_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.loading {
             return;
         }
         let armed = self.press_confirm_gated(ConfirmKind::Empty, cx);
@@ -638,8 +657,24 @@ impl Focusable for TrashDialogState {
     }
 }
 
-fn plural(count: usize) -> &'static str {
-    if count == 1 { "" } else { "s" }
+/// The dialog's title. Whole sentences per case (ready for Fluent's
+/// plural selection), and never a bare "Trash is empty" when a trash
+/// could not be read: its contents are unknown.
+fn trash_dialog_title(loading: bool, count: usize, any_unreadable: bool) -> String {
+    match (loading, count) {
+        (true, _) => "Trash".to_string(),
+        (false, 0) if any_unreadable => "No items in the trash that could be read".to_string(),
+        (false, 0) => "Trash is empty".to_string(),
+        (false, 1) => "Trash \u{2014} 1 item".to_string(),
+        (false, n) => format!("Trash \u{2014} {n} items"),
+    }
+}
+
+/// The one wording for a trash that could not be read, used by the
+/// dialog's footer and by the workspace's notice alike: always names
+/// the directory (`TrashError`'s display starts with the path).
+pub(crate) fn trash_read_error(err: &duet_ops::TrashError) -> String {
+    format!("Couldn't read the trash at {err}")
 }
 
 /// The status-line hint -- changes shape depending on
@@ -683,17 +718,28 @@ fn trash_dialog_hint(
 impl Render for TrashDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
-        let title = if self.loading {
-            "Reading the trash\u{2026}".to_string()
-        } else if self.entries.is_empty() {
-            "Trash is empty".to_string()
-        } else {
-            format!(
-                "Trash \u{2014} {} item{}",
-                self.entries.len(),
-                plural(self.entries.len())
-            )
-        };
+        let title = trash_dialog_title(
+            self.loading,
+            self.entries.len(),
+            !self.unreadable.is_empty(),
+        );
+        let reading = self.loading.then(|| {
+            div()
+                .px_2()
+                .py_1()
+                .text_color(tokens.color.statusbar_fg)
+                .child("Reading the trash\u{2026}")
+        });
+        let unreadable: Vec<_> = self
+            .unreadable
+            .iter()
+            .map(|line| {
+                div()
+                    .text_size(px(11.))
+                    .text_color(tokens.color.warning_fg)
+                    .child(line.clone())
+            })
+            .collect();
 
         let rows: Vec<_> = self
             .entries
@@ -734,8 +780,10 @@ impl Render for TrashDialogState {
                     .gap_1()
                     .max_h(px(360.))
                     .overflow_y_scroll()
+                    .children(reading)
                     .children(rows),
             )
+            .children(unreadable)
             .child(
                 div()
                     .text_size(px(11.))
@@ -852,10 +900,31 @@ mod tests {
     // -- plural / trash_dialog_hint -----------------------------------------
 
     #[test]
-    fn plural_is_empty_only_for_exactly_one() {
-        assert_eq!(plural(1), "");
-        assert_eq!(plural(0), "s");
-        assert_eq!(plural(2), "s");
+    fn the_title_is_a_whole_sentence_per_count() {
+        assert_eq!(trash_dialog_title(true, 0, false), "Trash");
+        assert_eq!(trash_dialog_title(false, 0, false), "Trash is empty");
+        assert_eq!(trash_dialog_title(false, 1, false), "Trash \u{2014} 1 item");
+        assert_eq!(trash_dialog_title(false, 3, true), "Trash \u{2014} 3 items");
+    }
+
+    #[test]
+    fn an_unreadable_trash_never_reads_as_empty() {
+        let title = trash_dialog_title(false, 0, true);
+        assert_ne!(title, "Trash is empty");
+        assert!(title.contains("could be read"), "{title}");
+    }
+
+    #[test]
+    fn a_read_error_names_the_directory() {
+        let err = duet_ops::TrashError::Io {
+            path: PathBuf::from("/media/usb/.Trash-1000/info"),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        let text = trash_read_error(&err);
+        assert!(
+            text.starts_with("Couldn't read the trash at /media/usb/.Trash-1000/info: "),
+            "{text}"
+        );
     }
 
     #[test]
