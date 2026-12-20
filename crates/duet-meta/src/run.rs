@@ -286,6 +286,15 @@ impl RunControl {
         }
     }
 
+    /// The command's process group id, once it is running.
+    #[cfg(test)]
+    pub(crate) fn pgid(&self) -> Option<i32> {
+        lock_state(&self.state)
+            .pgid
+            .map(Pid::as_raw_nonzero)
+            .map(|p| p.get())
+    }
+
     /// SIGHUP to the group if it is still running: what closing a
     /// terminal does. For application quit, where nothing is dropped.
     pub fn hang_up(&self) {
@@ -640,7 +649,7 @@ fn wait_child(child: &mut Child, state: &Mutex<ProcState>) -> RunStatus {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const LONG: Duration = Duration::from_secs(20);
@@ -694,6 +703,46 @@ mod tests {
             if hit {
                 return;
             }
+        }
+    }
+
+    /// Waits until a process named `comm` runs in process group `pgid`
+    /// (read from `/proc`). An interrupt sent the instant a command
+    /// prints can land while `sh` (dash) is still between its builtin
+    /// `echo` and the `exec` of the next program: dash catches SIGINT in
+    /// `-c` mode, and a SIGINT caught just before `exec` is lost with the
+    /// handler. A user can't press Ctrl+C that fast; the tests interrupt
+    /// once the long-running program itself is there, as a user would.
+    pub(crate) fn wait_for_program_in_group(pgid: i32, comm: &str) {
+        let deadline = Instant::now() + LONG;
+        loop {
+            let found = std::fs::read_dir("/proc")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| {
+                    let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                        return false;
+                    };
+                    // pid (comm) state ppid pgrp ...
+                    let Some((head, rest)) = stat.rsplit_once(") ") else {
+                        return false;
+                    };
+                    let name = head.split_once(" (").map(|(_, n)| n);
+                    let pgrp = rest
+                        .split_whitespace()
+                        .nth(2)
+                        .and_then(|g| g.parse::<i32>().ok());
+                    name == Some(comm) && pgrp == Some(pgid)
+                });
+            if found {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{comm} never ran in group {pgid}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -778,6 +827,7 @@ mod tests {
             "echo started; sleep 30; echo not-reached",
             |control, rx, events| {
                 wait_for(rx, events, |e| *e == RunEvent::Line("started".into()));
+                wait_for_program_in_group(control.pgid().unwrap(), "sleep");
                 assert_eq!(control.interrupt(), Interrupt::Interrupted);
             },
         );
@@ -800,6 +850,7 @@ mod tests {
         let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
         let (events, status) = run_sh("echo started; sleep 30", |control, rx, events| {
             wait_for(rx, events, |e| *e == RunEvent::Line("started".into()));
+            wait_for_program_in_group(control.pgid().unwrap(), "sleep");
             assert_eq!(control.interrupt(), Interrupt::Interrupted);
         });
         unsafe { libc::signal(libc::SIGINT, previous) };
