@@ -263,6 +263,14 @@ Enter shows it again. What the pane still cannot do:
   doesn't match the words above, never masks: such a password shows on
   screen as typed. It is still never saved or run as a command (the
   answer field doesn't feed the history), but it is echoed in the pane.
+- A masked answer field always survives the command's exit as "not
+  sent" (even with nothing typed, e.g. a `read -t` that timed out),
+  until Enter or Esc discards it. **Memory only:** gpui-component's
+  input and its right-click menu reference each other, so a dropped
+  answer field is never freed. Duet empties it before dropping it, but
+  the widget's undo history (with the typed text) can't be cleared from
+  outside and stays in process memory, unreachable from the UI, until
+  Duet exits.
 
 - The command has **no terminal** (it runs in its own session), so
   anything that needs one fails with its own message instead of

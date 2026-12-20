@@ -752,6 +752,7 @@ impl CommandLineState {
         if focused {
             input.update(cx, |state, cx| state.focus(window, cx));
         }
+        self.release_answer(window, cx);
         self.answer = Some(AnswerField {
             input,
             masked: false,
@@ -766,12 +767,30 @@ impl CommandLineState {
     /// gives the focus back to the command field if the answer had it.
     fn discard_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.has_focus(window, cx);
-        self.answer = None;
+        self.release_answer(window, cx);
         if focused {
             self.input.update(cx, |state, cx| state.focus(window, cx));
         }
         self.refresh_footer();
         cx.notify();
+    }
+
+    /// Takes the answer field away, emptied first. gpui-component's
+    /// `InputState` and its right-click menu hold each other, so a
+    /// dropped field is never freed; emptying it keeps its text out of
+    /// what lingers. (Its undo history can't be cleared from outside the
+    /// widget and lingers too, unreachable from the UI: `known_issues.md`.)
+    fn release_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(answer) = self.answer.take() {
+            answer
+                .input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn answer_entity(&self) -> Option<gpui::WeakEntity<InputState>> {
+        self.answer.as_ref().map(|a| a.input.downgrade())
     }
 
     fn answer_text(&self, cx: &App) -> String {
@@ -1131,10 +1150,17 @@ impl CommandLineState {
     /// rest of a password typed across the exit never reaches the command
     /// field.
     fn end_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.has_focus(window, cx);
+        let secret_showing = self.partial.as_ref().is_some_and(|p| is_secret_prompt(p));
         let Some(answer) = self.answer.as_mut() else {
             return;
         };
-        let typing = !answer.input.read(cx).value().is_empty()
+        // A masked field (or a focused one under a secret prompt) always
+        // stays: a prompt that timed out before anything was typed must
+        // not hand the password typed next to the command field.
+        let typing = answer.masked
+            || (focused && secret_showing)
+            || !answer.input.read(cx).value().is_empty()
             || answer
                 .last_edit
                 .is_some_and(|at| at.elapsed() < LATE_TYPING);

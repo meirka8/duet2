@@ -308,12 +308,18 @@ pub fn spawn(plan: &LaunchPlan) -> Result<Child, LaunchError> {
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
-        // SAFETY: `setsid` is async-signal-safe and touches no memory
-        // shared with the parent; it only detaches the child from Duet's
-        // session so a terminal hang-up never reaches it.
+        // SAFETY: runs in the forked child before exec and calls only
+        // async-signal-safe functions (`setsid`, `sigaction`,
+        // `sigemptyset`, `sigprocmask`), touching no memory shared with
+        // the parent. `setsid` detaches the child from Duet's session so
+        // a terminal hang-up never reaches it; resetting the signals
+        // undoes an ignored SIGINT inherited from whatever started Duet,
+        // which the hold-open wrapper's `trap` could not undo, so Ctrl+C
+        // in the terminal window works.
         unsafe {
             command.pre_exec(|| {
                 libc_setsid();
+                crate::run::reset_child_signals();
                 Ok(())
             });
         }
@@ -409,14 +415,22 @@ mod tests {
             ],
             true,
         );
-        let mut child = Command::new(&argv[0])
+        let mut command = Command::new(&argv[0]);
+        command
             .args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+            .process_group(0);
+        // SAFETY: as in `spawn`, which does the same reset: only
+        // async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                crate::run::reset_child_signals();
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap());
         let mut first = String::new();
         out.read_line(&mut first).unwrap();

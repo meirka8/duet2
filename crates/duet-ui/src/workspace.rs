@@ -9875,9 +9875,12 @@ mod tests {
     ) -> Entity<CommandLineState> {
         let cl = type_into_command_line(workspace, vcx, line);
         vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+        // On a loaded machine a short-lived prompt may already have been
+        // finished into a line (the command exited) by the first check.
         wait_until_no_draw(vcx, |vcx| {
             cl.read_with(vcx, |cl, _| {
-                cl.partial_line() == Some(prompt) && cl.is_masked() == masked
+                (cl.partial_line() == Some(prompt) || cl.output_lines().last() == Some(prompt))
+                    && cl.is_masked() == masked
             })
         });
         cl
@@ -10020,6 +10023,87 @@ mod tests {
                 assert!(!cl.output_lines().any(|l| l.contains("hunter2")));
             });
             assert!(!history_file_text().contains("hunter2"));
+        });
+    }
+
+    /// Re-audit: a masked prompt that times out before anything was
+    /// typed keeps its (masked) field as "not sent", so the password typed
+    /// next is discarded by Enter or Esc instead of landing in the command
+    /// field, running and being saved. A normal command works afterwards.
+    #[gpui::test]
+    fn command_line_a_timed_out_masked_prompt_keeps_its_field(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let line = "printf 'Password: '; sleep 1";
+            for discard in ["enter", "escape"] {
+                let cl = start_prompting(&workspace, vcx, line, "Password: ", true);
+                let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
+                // Nothing typed; the prompt times out.
+                wait_until_no_draw(vcx, |vcx| {
+                    cl.read_with(vcx, |cl, _| {
+                        cl.run_info().is_some_and(|r| r.status.is_some())
+                    })
+                });
+                cl.read_with(vcx, |cl, cx| {
+                    assert!(cl.answer_ended(), "kept as not sent");
+                    assert!(cl.is_masked());
+                    assert_eq!(cl.answer_value(cx).as_deref(), Some(""));
+                });
+                vcx.simulate_input("hunter2");
+                vcx.simulate_keystrokes(discard);
+                cl.read_with(vcx, |cl, cx| {
+                    assert_eq!(cl.answer_value(cx), None, "{discard} discarded it");
+                    assert_eq!(cl.value(cx), "", "nothing reached the command field");
+                    assert_eq!(cl.run_info().unwrap().line, line, "nothing else ran");
+                    assert_eq!(cl.history().len(), history_before);
+                    assert!(!cl.output_lines().any(|l| l.contains("hunter2")));
+                });
+                assert!(!history_file_text().contains("hunter2"));
+            }
+            // The command line works as usual afterwards.
+            let cl = type_into_command_line(&workspace, vcx, "echo still-works");
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l == "still-works"))
+            });
+        });
+    }
+
+    /// Re-audit (memory): a sent answer's field is emptied when it is
+    /// replaced -- gpui-component keeps dropped input fields alive, so
+    /// what lingers must not hold the answer.
+    #[gpui::test]
+    fn command_line_a_sent_answer_field_is_emptied(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let cl = start_prompting(
+                &workspace,
+                vcx,
+                "printf 'Name? '; read -r n; echo hi",
+                "Name? ",
+                false,
+            );
+            let sent = cl.read_with(vcx, |cl, _| cl.answer_entity()).unwrap();
+            vcx.simulate_input("secret");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                        && cl.output_lines().any(|l| l == "hi")
+                })
+            });
+            let lingering = vcx.update(|_, cx| {
+                sent.upgrade()
+                    .map(|input| input.read(cx).value().to_string())
+            });
+            assert!(
+                lingering.as_deref().is_none_or(str::is_empty),
+                "the sent field still holds {lingering:?}"
+            );
         });
     }
 

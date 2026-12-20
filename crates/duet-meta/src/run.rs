@@ -457,12 +457,17 @@ fn spawn_child(shell: &str, line: &str, cwd: &Path) -> Result<Spawned, String> {
         .stderr(writer_err);
     {
         use std::os::unix::process::CommandExt as _;
-        // SAFETY: `setsid` is async-signal-safe and touches no memory
-        // shared with the parent. It gives the child its own session and
-        // process group and no controlling terminal (module doc).
+        // SAFETY: runs in the forked child before exec and calls only
+        // async-signal-safe functions (`setsid`, `sigaction`,
+        // `sigemptyset`, `sigprocmask`), touching no memory shared with
+        // the parent. `setsid` gives the child its own session and
+        // process group and no controlling terminal (module doc);
+        // `reset_child_signals` undoes an ignored SIGINT inherited from
+        // whatever started Duet.
         unsafe {
             command.pre_exec(|| {
                 rustix::process::setsid().map_err(std::io::Error::from)?;
+                reset_child_signals();
                 Ok(())
             });
         }
@@ -476,6 +481,42 @@ fn spawn_child(shell: &str, line: &str, cwd: &Path) -> Result<Spawned, String> {
         .take()
         .ok_or_else(|| "stdin pipe missing".to_string())?;
     Ok((child, reader, stdin))
+}
+
+/// Signals reset to their default action in a child before exec.
+const RESET_SIGNALS: [libc::c_int; 9] = [
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTSTP,
+    libc::SIGTTIN,
+    libc::SIGTTOU,
+    libc::SIGPIPE,
+    libc::SIGHUP,
+    libc::SIGTERM,
+    libc::SIGCHLD,
+];
+
+/// For a child between fork and exec: the job-control and termination
+/// signals back to their default action, and an empty signal mask. An
+/// *ignored* signal survives exec, and a POSIX shell can't un-ignore a
+/// signal that was ignored when it started -- so when Duet itself was
+/// started with SIGINT ignored (a background launch, some session
+/// managers, CI), Ctrl+C would never reach the command. Only
+/// async-signal-safe calls; errors are ignored (nothing to report to).
+pub(crate) fn reset_child_signals() {
+    // SAFETY: plain FFI calls on stack values; `sigaction`, `sigemptyset`
+    // and `sigprocmask` are async-signal-safe (POSIX.1-2017 §2.4.3).
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in RESET_SIGNALS {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+        let mut empty: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut empty);
+        libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+    }
 }
 
 fn write_input(mut stdin: std::process::ChildStdin, input: &mpsc::Receiver<InputMsg>) {
@@ -746,6 +787,26 @@ mod tests {
         );
         assert!(!lines(&events).contains(&"not-reached"));
         assert_eq!(exited(&events), (false, false), "nothing survived");
+    }
+
+    /// CI regression: when the process that starts the command has
+    /// SIGINT ignored (inherited across exec, and a POSIX shell can't
+    /// un-ignore it), Ctrl+C still interrupts, because the child resets
+    /// its dispositions and mask before exec. Each test runs in its own
+    /// process under nextest; the disposition is restored at the end.
+    #[test]
+    fn interrupt_works_when_duet_was_started_with_sigint_ignored() {
+        // SAFETY: plain FFI; restores the previous disposition below.
+        let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let (events, status) = run_sh("echo started; sleep 30", |control, rx, events| {
+            wait_for(rx, events, |e| *e == RunEvent::Line("started".into()));
+            assert_eq!(control.interrupt(), Interrupt::Interrupted);
+        });
+        unsafe { libc::signal(libc::SIGINT, previous) };
+        assert!(
+            matches!(status, RunStatus::Signal(2) | RunStatus::Code(130)),
+            "{status:?} {events:?}"
+        );
     }
 
     /// A command that ignores SIGINT is killed by the second interrupt.
