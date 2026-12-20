@@ -50,4 +50,27 @@ pub trait SyncHandle: Send + Sync {
     /// if it is not -- including a writeback that failed since the handle
     /// was opened, or before and unreported.
     fn sync_data(&self) -> duet_types::Result<()>;
+
+    /// How much of the file's content the kernel still holds unwritten
+    /// (dirty or under writeback), for a progress display. **Never a
+    /// durability answer**: a page written back is not yet known durable,
+    /// and only [`Self::sync_data`] says so. Does not block for long (one
+    /// `cachestat(2)` on Linux 6.5+), but call it off the UI thread like
+    /// the rest. The default, for a backend that cannot tell, is
+    /// [`PendingBytes::Unsupported`].
+    fn pending_bytes(&self) -> PendingBytes {
+        PendingBytes::Unsupported
+    }
+}
+
+/// The answer of [`SyncHandle::pending_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingBytes {
+    /// Bytes of the file's content still dirty or under writeback.
+    Bytes(u64),
+    /// The backend or the kernel cannot tell (`ENOSYS`: older than 6.5).
+    Unsupported,
+    /// The kernel refused to tell (`EPERM`: the caller does not own the
+    /// file nor may write it -- e.g. files made by the privileged helper).
+    Refused,
 }

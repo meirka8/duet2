@@ -868,10 +868,15 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
 ///   ETA, since the flush reports no progress to estimate from, and
 ///   "0:00" would be a promise it does not keep.
 ///
+/// - finishing with an on-disk figure (option B, `bytes_on_disk`): "17/17
+///   copied • on disk 1.4 GB of 2.1 GB • 98.0 MB/s • 0:07 left", the speed
+///   and time left those of the flush; "17/17 copied • 5 on disk • …" once
+///   some files are confirmed ([`copied_and_on_disk`]); "… • confirming… •
+///   0:12 elapsed" once everything is written back and only the
+///   `fdatasync`s that vouch for it are left.
+///
 /// Files are counted once, as completed, while copying: "2 on disk"
-/// beside "5 copied" read as data at risk (UX review). The two-count form
-/// is kept for option B, when the disk stage gets progress of its own
-/// ([`copied_and_on_disk`]).
+/// beside "5 copied" read as data at risk (UX review).
 fn live_progress_line(totals: LineTotals, sample: &ProgressSnapshot) -> String {
     let (head, tail) = live_progress_parts(totals, sample);
     format!("{head} \u{2022} {tail}")
@@ -912,9 +917,8 @@ fn files_done_text(done: u64, total: u64) -> String {
     }
 }
 
-/// The two-count form, "5/17 copied • 2 on disk", for option B (a "written
-/// to disk" stage with progress of its own); not shown today.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The two-count form, "17/17 copied • 5 on disk", shown while finishing
+/// once some files are confirmed durable.
 fn copied_and_on_disk(copied: u64, on_disk: u64, total: u64) -> String {
     format!("{copied}/{total} copied \u{2022} {on_disk} on disk")
 }
@@ -930,12 +934,43 @@ fn live_progress_parts(totals: LineTotals, sample: &ProgressSnapshot) -> (String
     let files_total = totals.files;
     if let Some(ms) = sample.finishing_ms {
         let waiting_for_disk = copied > sample.files_done || sample.files_awaiting_sync > 0;
-        let head = format!("{copied}/{files_total} copied");
-        let elapsed = format_eta_secs(ms / 1000);
-        let tail = if waiting_for_disk {
-            format!("Saving to disk\u{2026} \u{2022} {elapsed} elapsed")
+        // Once some files are confirmed, both counts (option B); before
+        // that "0 on disk" would read as data at risk (UX review of A).
+        let head = if waiting_for_disk && sample.files_done > 0 {
+            copied_and_on_disk(copied, sample.files_done, files_total)
         } else {
-            format!("Finishing\u{2026} \u{2022} {elapsed} elapsed")
+            format!("{copied}/{files_total} copied")
+        };
+        let elapsed = format_eta_secs(ms / 1000);
+        let tail = match sample.bytes_on_disk.filter(|_| waiting_for_disk) {
+            // Everything written back, the `fdatasync`s not yet answered.
+            Some(on_disk) if on_disk >= sample.bytes_done => {
+                format!("confirming\u{2026} \u{2022} {elapsed} elapsed")
+            }
+            Some(on_disk) => {
+                let mut written = String::new();
+                write_byte_count(&mut written, on_disk);
+                let mut handed = String::new();
+                write_byte_count(&mut handed, sample.bytes_done);
+                let mut speed = String::new();
+                write_byte_count(&mut speed, sample.throughput_bytes_per_sec);
+                match (sample.throughput_bytes_per_sec > 0, sample.eta_secs) {
+                    (true, Some(eta)) => format!(
+                        "on disk {written} of {handed} \u{2022} {speed}/s \u{2022} {} left",
+                        format_eta_secs(eta)
+                    ),
+                    (true, None) => {
+                        format!("on disk {written} of {handed} \u{2022} {speed}/s")
+                    }
+                    (false, _) => {
+                        format!("on disk {written} of {handed} \u{2022} {elapsed} elapsed")
+                    }
+                }
+            }
+            None if waiting_for_disk => {
+                format!("Saving to disk\u{2026} \u{2022} {elapsed} elapsed")
+            }
+            None => format!("Finishing\u{2026} \u{2022} {elapsed} elapsed"),
         };
         return (head, tail);
     }
@@ -1074,10 +1109,19 @@ fn current_file_line(
     let syncing = sample.files_awaiting_sync;
     let Some(step) = sample.current_file_step else {
         return Some(match sample.finishing_ms {
-            Some(ms) => CurrentFileLine {
-                stripes: Some(stripe_offset(ms, motion)),
-                ..CurrentFileLine::default()
-            },
+            // With an on-disk figure the job's bar shows real progress;
+            // stripes only while there is none, or while confirming.
+            Some(ms)
+                if sample
+                    .bytes_on_disk
+                    .is_none_or(|on_disk| on_disk >= sample.bytes_done) =>
+            {
+                CurrentFileLine {
+                    stripes: Some(stripe_offset(ms, motion)),
+                    ..CurrentFileLine::default()
+                }
+            }
+            Some(_) => CurrentFileLine::default(),
             None => CurrentFileLine {
                 figures: if syncing > 0 {
                     writing_files_to_disk(syncing)
@@ -1241,6 +1285,59 @@ const PERCENT_LABEL_WIDTH: f32 = 32.;
 /// Height of a progress bar, its 1 px frame included.
 const PROGRESS_BAR_HEIGHT: f32 = 6.;
 
+/// Of the job's planned bytes, the share the kernel has written to disk
+/// (`ProgressSnapshot::bytes_on_disk`, option B); `None` without that
+/// figure or without bytes to measure against.
+fn on_disk_fraction(job: &Job, sample: Option<&ProgressSnapshot>) -> Option<f32> {
+    let on_disk = sample?.bytes_on_disk?;
+    let total = job.plan.totals.bytes;
+    (total > 0).then(|| fraction(on_disk, total))
+}
+
+/// The job's bar in two tones: handed over but still in memory (the fill
+/// colour, faded) up to `in_memory`, written to disk (the fill colour)
+/// up to `on_disk`. Same frame as [`progress_bar`]; three `div`s.
+fn two_tone_bar(
+    row_id: u64,
+    in_memory: f32,
+    on_disk: f32,
+    tokens: &TokenPalette,
+) -> impl IntoElement {
+    let on_disk = on_disk.min(in_memory);
+    div()
+        .debug_selector(move || format!("operation-manager-on-disk-bar-{row_id}"))
+        .relative()
+        .flex_none()
+        .w_full()
+        .h(px(PROGRESS_BAR_HEIGHT))
+        .border_1()
+        .border_color(tokens.color.statusbar_fg)
+        .bg(tokens.color.progress_track)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .h_full()
+                .w(gpui::relative(in_memory))
+                .bg(tokens.color.progress_bar.opacity(IN_MEMORY_OPACITY)),
+        )
+        .child(
+            div()
+                .debug_selector(move || format!("operation-manager-on-disk-fill-{row_id}"))
+                .absolute()
+                .top_0()
+                .left_0()
+                .h_full()
+                .w(gpui::relative(on_disk))
+                .bg(tokens.color.progress_bar),
+        )
+}
+
+/// How strongly the in-memory part of [`two_tone_bar`] is drawn against
+/// the on-disk part: distinct, still clearly "filled" against the track.
+const IN_MEMORY_OPACITY: f32 = 0.45;
+
 /// A thin horizontal bar filled to `fraction`, in the theme's progress
 /// colours, inside a 1 px frame in the row's text colour. The frame is
 /// what keeps the bar visible on a selected row: the track and fill alone
@@ -1350,6 +1447,7 @@ fn render_job_row(
             overall_percent_text(job, progress.as_ref()),
         )
     });
+    let on_disk_fraction = on_disk_fraction(job, progress.as_ref());
     div()
         .id(("operation-manager-row", id as usize))
         .debug_selector(move || format!("operation-manager-row-{id}"))
@@ -1386,12 +1484,10 @@ fn render_job_row(
                     .h(px(CURRENT_FILE_LINE_HEIGHT))
                     .items_center()
                     .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(progress_bar(overall, tokens)),
-                    )
+                    .child(div().flex_1().min_w_0().map(|this| match on_disk_fraction {
+                        Some(disk) => this.child(two_tone_bar(id, overall, disk, tokens)),
+                        None => this.child(progress_bar(overall, tokens)),
+                    }))
                     .child(
                         div()
                             .debug_selector(move || format!("operation-manager-percent-{id}"))
@@ -1795,6 +1891,66 @@ mod tests {
         assert_eq!(
             copied_and_on_disk(5, 2, 17),
             "5/17 copied \u{2022} 2 on disk"
+        );
+    }
+
+    /// Option B's finishing line: on-disk bytes with the flush's speed and
+    /// time left; both counts once some files are confirmed; "confirming…"
+    /// once everything is written back; option A's line without a figure.
+    #[test]
+    fn progress_line_while_finishing_with_bytes_on_disk() {
+        const TOTAL: u64 = 2_254_857_830; // 2.1 "GB"
+        const WRITTEN: u64 = 1_503_238_554; // 1.4 "GB"
+        let totals = LineTotals {
+            files: 17,
+            bytes: TOTAL,
+        };
+        let finishing = ProgressSnapshot {
+            files_copied: 17,
+            bytes_done: TOTAL,
+            files_awaiting_sync: 17,
+            finishing_ms: Some(12_000),
+            throughput_bytes_per_sec: 98 * 1024 * 1024,
+            eta_secs: Some(7),
+            bytes_on_disk: Some(WRITTEN),
+            ..ProgressSnapshot::default()
+        };
+        assert_eq!(
+            live_progress_line(totals, &finishing),
+            "17/17 copied \u{2022} on disk 1.4 GB of 2.1 GB \u{2022} 98.0 MB/s \u{2022} 0:07 left"
+        );
+        assert_eq!(
+            live_progress_line(
+                totals,
+                &ProgressSnapshot {
+                    files_done: 5,
+                    ..finishing
+                }
+            ),
+            "17/17 copied \u{2022} 5 on disk \u{2022} on disk 1.4 GB of 2.1 GB \u{2022} \
+             98.0 MB/s \u{2022} 0:07 left"
+        );
+        assert_eq!(
+            live_progress_line(
+                totals,
+                &ProgressSnapshot {
+                    bytes_on_disk: Some(TOTAL),
+                    eta_secs: None,
+                    throughput_bytes_per_sec: 0,
+                    ..finishing
+                }
+            ),
+            "17/17 copied \u{2022} confirming\u{2026} \u{2022} 0:12 elapsed"
+        );
+        assert_eq!(
+            live_progress_line(
+                totals,
+                &ProgressSnapshot {
+                    bytes_on_disk: None,
+                    ..finishing
+                }
+            ),
+            "17/17 copied \u{2022} Saving to disk\u{2026} \u{2022} 0:12 elapsed"
         );
     }
 
@@ -2202,6 +2358,51 @@ mod tests {
         // The job's percentage beside its bar, inside the row.
         let percent = vcx.debug_bounds("operation-manager-percent-1").unwrap();
         assert!(percent.right() <= row.right(), "{percent:?}");
+    }
+
+    /// Option B as drawn: while finishing with an on-disk figure the job's
+    /// bar is two-toned -- its on-disk part as wide as that share of the
+    /// bar -- no stripes are drawn, and the stage "on disk … • … left" is
+    /// drawn whole inside the row.
+    #[gpui::test]
+    fn a_finishing_row_with_bytes_on_disk_draws_a_two_tone_bar(cx: &mut gpui::TestAppContext) {
+        let job = job(1, JobKind::Copy, running(0)); // 10 files, 1 KB
+        let sample = ProgressSnapshot {
+            files_awaiting_sync: 10,
+            files_copied: 10,
+            finishing_ms: Some(3_000),
+            throughput_bytes_per_sec: 256,
+            eta_secs: Some(3),
+            bytes_on_disk: Some(256),
+            ..snapshot(0, 1024, 0, None)
+        };
+        let text = progress_line(&job, Some(sample));
+        assert_eq!(
+            text,
+            "10/10 copied \u{2022} on disk 256 B of 1.0 KB \u{2022} 256 B/s \u{2022} 0:03 left"
+        );
+        let vcx = draw_rows(cx, 480., vec![(job, Some(sample), false)]);
+        let row = vcx.debug_bounds("operation-manager-row-1").unwrap();
+        assert!(
+            vcx.debug_bounds("operation-manager-stripes-1").is_none(),
+            "the bar shows real progress: no stripes"
+        );
+        let bar = vcx
+            .debug_bounds("operation-manager-on-disk-bar-1")
+            .expect("a two-tone bar");
+        let fill = vcx
+            .debug_bounds("operation-manager-on-disk-fill-1")
+            .expect("its on-disk part");
+        let share = fill.size.width / bar.size.width;
+        assert!(
+            (0.2..0.3).contains(&share),
+            "on-disk part {share} of the bar"
+        );
+        let stage = vcx.debug_bounds("operation-manager-stage-1").unwrap();
+        assert!(
+            stage.right() <= row.right(),
+            "stage {stage:?} outside {row:?}"
+        );
     }
 
     #[test]

@@ -22,6 +22,9 @@ futures-util.workspace = true
 # rationale on pinning/scope; every other module in this crate stays
 # syscall-free.
 rustix = { workspace = true, features = ["system"] }
+# `local::cachestat` only: `cachestat(2)` has no `rustix` wrapper yet, so it
+# goes through `libc::syscall` (already in the tree through `duet-meta`).
+libc = "0.2"
 rayon.workspace = true
 
 [features]

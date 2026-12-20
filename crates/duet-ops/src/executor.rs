@@ -480,6 +480,14 @@ struct ProgressCounters {
     /// The job's [`SyncWindow`] flush gauge (nonzero while a window is
     /// being made durable); a zero of its own without a window.
     window_flushes: Arc<AtomicU64>,
+    /// The job's window's on-disk figure (option B), display only; `None`
+    /// without a window (per-file durability: each copy is on disk once
+    /// its own `fsync` returns, and the stage this measures does not
+    /// arise).
+    disk: Option<Arc<crate::disk_progress::DiskProgress>>,
+    /// Bytes of batched copies the buffered fallback made durable on its
+    /// own (its commit `fsync`s): on disk without passing the window.
+    on_disk_inline: AtomicU64,
 }
 
 impl ProgressCounters {
@@ -796,13 +804,16 @@ impl SlidingRate {
         // amount kept as an offset, so the rate the copies have been
         // making is kept. Clearing the window instead made one skipped
         // file reset every copy's estimate to "--".
+        // Saturating: a counter that wraps (a decrement below zero on a
+        // `u64` reads as a huge value, and back) must never panic the
+        // sampler; the estimate is then merely wrong for a moment.
         if let Some(last) = self.last_net
             && done < last
         {
-            self.taken += last - done;
+            self.taken = self.taken.saturating_add(last - done);
         }
         self.last_net = Some(done);
-        let done = done + self.taken;
+        let done = done.saturating_add(self.taken);
         match self.samples.back().copied() {
             None => self.samples.push_back((now, done)),
             Some((last_at, last)) if done > last => {
@@ -912,17 +923,25 @@ struct Tick {
     /// Copy steps handed over in full or abandoned: equal to the planned
     /// count once nothing is left to copy, whatever the sources' sizes did.
     copy_steps_settled: u64,
+    /// Bytes the kernel has written to disk of what was handed over
+    /// ([`crate::disk_progress`]); `None` without a source.
+    on_disk: Option<u64>,
 }
 
 /// What the sampler reports for one tick, besides the raw counters.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Estimate {
     /// Bytes per second to show; `0` when there is no meaningful rate.
+    /// While finishing with an on-disk figure, the rate it grows at.
     throughput: u64,
+    /// While finishing with an on-disk figure, the time until the rest is
+    /// written; `None` once nothing is left ("confirming…").
     eta_secs: Option<u64>,
     /// Milliseconds since anything moved, while stalled.
     stalled_ms: Option<u64>,
     finishing_ms: Option<u64>,
+    /// `Tick::on_disk`, never more than what was handed over.
+    bytes_on_disk: Option<u64>,
 }
 
 /// A brief exit from the finishing stage shorter than this does not
@@ -957,6 +976,8 @@ struct EtaEstimator {
     /// When the finishing stage was last left (see
     /// [`FINISHING_GRACE_SECS`]).
     finishing_left: Option<f64>,
+    /// The on-disk figure while finishing: the flush's own rate.
+    disk: Regime,
 }
 
 impl EtaEstimator {
@@ -974,6 +995,7 @@ impl EtaEstimator {
             climb_from: None,
             finishing_since: None,
             finishing_left: None,
+            disk: Regime::default(),
         }
     }
 
@@ -1001,7 +1023,11 @@ impl EtaEstimator {
     ///   "0:00" would be a promise the flush does not keep -- and
     ///   `finishing_ms` counts the time spent so. It keeps counting while
     ///   the job is paused: a pause flushes the window at once
-    ///   (`wait_out_pause`), and that flush runs on.
+    ///   (`wait_out_pause`), and that flush runs on. With an on-disk
+    ///   figure (`tick.on_disk`, option B) the stage has progress of its
+    ///   own: the speed is the rate that figure grows at, the ETA the time
+    ///   until the rest is written (same climb rule), `None` once it all is
+    ///   and only the `fdatasync`s are left. Display only.
     /// - **Climb.** T-5.1.11's AC, "never runs backwards for more than one
     ///   sample": an increase is allowed only after a sample that was not
     ///   one, and is capped at [`ETA_CLIMB_PER_SEC`] of the value the climb
@@ -1018,6 +1044,7 @@ impl EtaEstimator {
             small_abandoned,
             large_abandoned,
             copy_steps_settled,
+            on_disk,
         } = tick;
         let dt = self.last_tick.map_or(0.0, |last| (now - last).max(0.0));
         self.last_tick = Some(now);
@@ -1066,6 +1093,7 @@ impl EtaEstimator {
             .saturating_sub(large_done);
         let copy_steps = self.totals.copy_steps;
         let settled = copy_steps > 0 && copy_steps_settled >= copy_steps;
+        let entering = self.finishing_since.is_none();
         if settled {
             self.finishing_left = None;
             self.finishing_since.get_or_insert(now);
@@ -1076,15 +1104,57 @@ impl EtaEstimator {
                 self.finishing_left = None;
             }
         }
+        // Never more on disk than was handed over.
+        let bytes_on_disk = on_disk.map(|d| d.min(bytes_done));
         if let Some(since) = self.finishing_since {
-            self.last_reported = None;
-            self.backward_pending = false;
-            self.climb_from = None;
+            if entering {
+                // The copy's ETA says nothing about the flush's.
+                self.last_reported = None;
+                self.backward_pending = false;
+                self.climb_from = None;
+                // Anchored at what is already on disk: what the kernel
+                // wrote back while copying is not the flush's speed.
+                self.disk = Regime {
+                    last_done: bytes_on_disk.unwrap_or(0),
+                    ..Regime::default()
+                };
+            }
+            let finishing_ms = Some(((now - since) * 1000.0).round() as u64);
+            let Some(on_disk) = bytes_on_disk else {
+                self.last_reported = None;
+                return Estimate {
+                    throughput,
+                    eta_secs: None,
+                    stalled_ms: None,
+                    finishing_ms,
+                    bytes_on_disk: None,
+                };
+            };
+            // The flush is all that moves now: speed and time left come
+            // from the bytes written to disk (option B). Display only.
+            if !self.disk.started {
+                // The figure may arrive after the stage began.
+                self.disk.last_done = on_disk;
+            }
+            self.disk.advance(dt, true, on_disk);
+            let left = bytes_done.saturating_sub(on_disk);
+            let raw = if left == 0 {
+                None
+            } else {
+                self.disk.eta(left).map(|s| s.round() as u64)
+            };
+            let eta_secs = self.clamp_rise(raw, now);
+            let throughput = if left == 0 {
+                0
+            } else {
+                self.disk.rate.rate().unwrap_or(0.0).round() as u64
+            };
             return Estimate {
                 throughput,
-                eta_secs: None,
+                eta_secs,
                 stalled_ms: None,
-                finishing_ms: Some(((now - since) * 1000.0).round() as u64),
+                finishing_ms,
+                bytes_on_disk: Some(on_disk),
             };
         }
 
@@ -1094,6 +1164,7 @@ impl EtaEstimator {
                 eta_secs: self.last_reported,
                 stalled_ms,
                 finishing_ms: None,
+                bytes_on_disk,
             };
         }
 
@@ -1104,6 +1175,21 @@ impl EtaEstimator {
             (Some(s), Some(l)) => Some(s.max(l).round() as u64),
             _ => None,
         };
+        let reported = self.clamp_rise(raw, now);
+        Estimate {
+            throughput,
+            eta_secs: reported,
+            stalled_ms: None,
+            finishing_ms: None,
+            bytes_on_disk,
+        }
+    }
+
+    /// T-5.1.11's "never runs backwards for more than one sample": `raw`
+    /// may rise only after a sample that did not, and by at most
+    /// [`ETA_CLIMB_PER_SEC`] of the climb's starting value per second.
+    /// Returns (and remembers) the value to report.
+    fn clamp_rise(&mut self, raw: Option<u64>, now: f64) -> Option<u64> {
         let reported = match (raw, self.last_reported) {
             (Some(raw), Some(last)) if raw > last => {
                 let (from, since) = *self.climb_from.get_or_insert((last, now));
@@ -1130,12 +1216,7 @@ impl EtaEstimator {
             }
         };
         self.last_reported = reported;
-        Estimate {
-            throughput,
-            eta_secs: reported,
-            stalled_ms: None,
-            finishing_ms: None,
-        }
+        reported
     }
 }
 
@@ -1235,6 +1316,7 @@ pub async fn execute(
             .as_ref()
             .map(SyncWindow::flush_gauge)
             .unwrap_or_default(),
+        disk: sync_window.as_ref().map(SyncWindow::disk_progress),
         ..ProgressCounters::default()
     };
     let ctx = ExecutorContext {
@@ -3281,6 +3363,17 @@ async fn copy_file_step(
     } else {
         expected_size.max(credited_this_attempt.load(Ordering::Relaxed))
     };
+    // A batched copy the buffered fallback made: its commit already
+    // `fsync`ed it, so it is on disk without passing the window (display
+    // only, taken back with the rest).
+    let on_disk_inline = is_fallback_copy
+        && lane.is_some_and(|lane| lane.participant.is_some())
+        && ctx.counters.disk.is_some();
+    if on_disk_inline {
+        ctx.counters
+            .on_disk_inline
+            .fetch_add(credited_total, Ordering::Relaxed);
+    }
     let take_back_credit = || {
         ctx.counters
             .bytes_done
@@ -3288,6 +3381,11 @@ async fn copy_file_step(
         if is_large {
             ctx.counters
                 .large_bytes_done
+                .fetch_sub(credited_total, Ordering::Relaxed);
+        }
+        if on_disk_inline {
+            ctx.counters
+                .on_disk_inline
                 .fetch_sub(credited_total, Ordering::Relaxed);
         }
     };
@@ -3904,6 +4002,13 @@ fn spawn_progress_sampler(
                 small_abandoned,
                 large_abandoned,
                 copy_steps_settled: copy_steps_copied + abandoned_copy_steps,
+                // Display only: read off the window's tracker, which its
+                // own thread keeps up to date; nothing here blocks.
+                on_disk: counters
+                    .disk
+                    .as_ref()
+                    .and_then(|disk| disk.on_disk())
+                    .map(|d| d.saturating_add(counters.on_disk_inline.load(Ordering::Relaxed))),
             });
             let current = counters.current_file();
             let files_awaiting_sync = u32::try_from(awaiting_sync).unwrap_or(u32::MAX);
@@ -3922,6 +4027,7 @@ fn spawn_progress_sampler(
                 eta_secs: estimate.eta_secs,
                 stalled_ms: estimate.stalled_ms,
                 finishing_ms: estimate.finishing_ms,
+                bytes_on_disk: estimate.bytes_on_disk,
             };
             if events
                 .send(JobEvent::Progress { job_id, snapshot })
@@ -5971,6 +6077,95 @@ mod tests {
         assert!(next.throughput > 0, "{next:?}");
     }
 
+    /// A counter that wraps (a take-back below zero reads as a huge `u64`,
+    /// then a small one again) must never panic the estimator; sampling
+    /// goes on and the estimate recovers once the counter is sane again
+    /// (safety review of option A: `done + taken` overflowed).
+    #[test]
+    fn a_wrapped_counter_does_not_panic_and_sampling_continues() {
+        let mut eta = est(0, 1_000_000_000);
+        eta.sample(large_tick(0.0, 0));
+        eta.sample(large_tick(0.1, 10_000_000));
+        eta.sample(large_tick(0.2, u64::MAX - 5)); // wrapped below zero
+        eta.sample(large_tick(0.3, 3)); // and back
+        eta.sample(large_tick(0.4, u64::MAX));
+        let mut done = 3;
+        let mut last = Estimate::default();
+        for i in 5..40u32 {
+            done += 10_000_000;
+            last = eta.sample(large_tick(f64::from(i) * 0.1, done));
+        }
+        assert!(last.throughput > 0, "{last:?}");
+        // The rate the window yields directly, too.
+        let mut rate = SlidingRate::default();
+        rate.observe(0.0, 10);
+        rate.observe(1.0, u64::MAX);
+        rate.observe(2.0, 0);
+        rate.observe(3.0, u64::MAX);
+        rate.observe(4.0, 5);
+        let _ = rate.rate();
+    }
+
+    /// Finishing with an on-disk figure (option B): the speed is the rate
+    /// the figure grows at and the ETA the time until the rest is written;
+    /// once everything is written back and only the `fdatasync`s are
+    /// left, no ETA ("confirming…"). Without a figure, option A's plain
+    /// stage.
+    #[test]
+    fn finishing_with_bytes_on_disk_has_its_own_rate_and_eta() {
+        const TOTAL: u64 = 1_000_000_000;
+        let mut eta = est(0, TOTAL);
+        eta.sample(large_tick(0.0, 0));
+        for i in 1..=10u32 {
+            eta.sample(Tick {
+                copy_steps_settled: u64::from(i == 10),
+                on_disk: Some(0),
+                ..large_tick(f64::from(i) * 0.1, u64::from(i) * 100_000_000)
+            });
+        }
+        // The flush writes 100 MB/s, reported twice a second.
+        let mut last = Estimate::default();
+        for i in 1..=40u32 {
+            let now = 1.0 + f64::from(i) * 0.1;
+            let on_disk = u64::from(i / 5) * 50_000_000;
+            last = eta.sample(Tick {
+                large_active: false,
+                waiting: true,
+                copy_steps_settled: 1,
+                on_disk: Some(on_disk),
+                ..large_tick(now, TOTAL)
+            });
+            assert!(last.finishing_ms.is_some());
+            assert_eq!(last.bytes_on_disk, Some(on_disk));
+        }
+        // 400 MB on disk, 600 MB left at 100 MB/s: about 6 s.
+        assert!(
+            last.throughput.abs_diff(100_000_000) <= 10_000_000,
+            "{last:?}"
+        );
+        let left = last.eta_secs.expect("an ETA for the flush");
+        assert!((5..=7).contains(&left), "{last:?}");
+        // All written back: confirming, no ETA, no speed.
+        let confirming = eta.sample(Tick {
+            large_active: false,
+            waiting: true,
+            copy_steps_settled: 1,
+            on_disk: Some(TOTAL),
+            ..large_tick(5.2, TOTAL)
+        });
+        assert_eq!(confirming.eta_secs, None, "{confirming:?}");
+        assert_eq!(confirming.throughput, 0, "{confirming:?}");
+        assert_eq!(confirming.bytes_on_disk, Some(TOTAL));
+        // Never more on disk than was handed over.
+        let clamped = eta.sample(Tick {
+            large_active: false,
+            copy_steps_settled: 1,
+            on_disk: Some(TOTAL * 2),
+            ..large_tick(5.3, TOTAL)
+        });
+        assert_eq!(clamped.bytes_on_disk, Some(TOTAL));
+    }
+
     /// Before the first report there is no "no progress" to speak of: a
     /// copy that has reported nothing yet for a long time is not stalled
     /// (the UI says "waiting…").
@@ -6419,6 +6614,169 @@ mod tests {
     /// GiB) and would vary wildly by machine; a fixed, paced read rate
     /// keeps the corpus modest (under 1 GiB) and the measured duration
     /// portable across environments.
+    /// Option B against a real disk: a batched copy of
+    /// `DUET_BENCH_DISK_PROGRESS_MIB` (default 2048) MiB into
+    /// `DUET_BENCH_DISK_PROGRESS_DIR` (skipped without it), printing, once a
+    /// second, the snapshot's `bytes_done`/`bytes_on_disk` beside the
+    /// sectors the device reports written (`/sys/dev/block/M:m/stat`) since
+    /// the copy began, and at the end the CPU time of the on-disk sampler
+    /// thread. Everything it writes is removed. A measurement, not a
+    /// pass/fail test: it asserts only that the figure reached the total.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disk_progress_tracks_a_real_disk() {
+        let Ok(base) = std::env::var("DUET_BENCH_DISK_PROGRESS_DIR") else {
+            eprintln!(
+                "disk_progress_tracks_a_real_disk: skipped -- set \
+                 DUET_BENCH_DISK_PROGRESS_DIR to a directory on the disk to measure"
+            );
+            return;
+        };
+        let mib: u64 = std::env::var("DUET_BENCH_DISK_PROGRESS_MIB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2048);
+        let root = tempfile::tempdir_in(&base).unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        const FILES: u64 = 8;
+        let per_file = mib * 1024 * 1024 / FILES;
+        let mut chunk = vec![0u8; 4 * 1024 * 1024];
+        for (i, b) in chunk.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(2_654_435_761) >> 13) as u8;
+        }
+        for f in 0..FILES {
+            use std::io::Write;
+            let mut out = std::fs::File::create(src.join(format!("f{f}.bin"))).unwrap();
+            let mut written = 0;
+            while written < per_file {
+                let n = chunk.len().min((per_file - written) as usize);
+                chunk[0] = f as u8 ^ (written as u8);
+                out.write_all(&chunk[..n]).unwrap();
+                written += n as u64;
+            }
+            out.sync_all().unwrap();
+        }
+        let dev = {
+            use std::os::unix::fs::MetadataExt;
+            let rdev = std::fs::metadata(&dst).unwrap().dev();
+            format!(
+                "/sys/dev/block/{}:{}/stat",
+                rustix::fs::major(rdev),
+                rustix::fs::minor(rdev)
+            )
+        };
+        let sectors_written = || -> Option<u64> {
+            std::fs::read_to_string(&dev)
+                .ok()?
+                .split_whitespace()
+                .nth(6)?
+                .parse()
+                .ok()
+        };
+        let sampler_cpu_ticks = || -> Option<u64> {
+            for task in std::fs::read_dir("/proc/self/task").ok()? {
+                let task = task.ok()?.path();
+                let comm = std::fs::read_to_string(task.join("comm")).unwrap_or_default();
+                if comm.trim() == "duet-disk-progr" {
+                    let stat = std::fs::read_to_string(task.join("stat")).ok()?;
+                    let after = stat.rsplit_once(')')?.1;
+                    let fields: Vec<&str> = after.split_whitespace().collect();
+                    let utime: u64 = fields.get(11)?.parse().ok()?;
+                    let stime: u64 = fields.get(12)?.parse().ok()?;
+                    return Some(utime + stime);
+                }
+            }
+            None
+        };
+
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = plan_tree_copy(&*fs, &src, &dst).await;
+        assert_eq!(plan.options.durability, Durability::Batched);
+        let total = plan.totals.bytes;
+        let state = TempDir::new().unwrap();
+        let journal = Journal::open(JobIdT(1), state.path()).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sectors_at_start = sectors_written();
+        let started = Instant::now();
+        let job = tokio::spawn(execute(
+            fs,
+            JobIdT(1),
+            JobKind::Copy,
+            plan,
+            journal,
+            4,
+            tx,
+            ExecutionControl::new(),
+            None,
+        ));
+        let system_pending = || LocalFs.pending_writeback_bytes();
+        eprintln!("t_s   handed_MiB  on_disk_MiB  device_MiB  sys_dirty+wb_MiB  stage");
+        let mut last_print = Instant::now() - Duration::from_secs(2);
+        let mut max_on_disk = 0;
+        let mut cpu_ticks = 0;
+        let mut deviations: Vec<f64> = Vec::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                JobEvent::Progress { snapshot, .. } => {
+                    cpu_ticks = sampler_cpu_ticks().unwrap_or(cpu_ticks);
+                    max_on_disk = max_on_disk.max(snapshot.bytes_on_disk.unwrap_or(0));
+                    if last_print.elapsed() >= Duration::from_secs(1) {
+                        last_print = Instant::now();
+                        let device = sectors_written()
+                            .zip(sectors_at_start)
+                            .map(|(now, at)| (now - at) * 512);
+                        let mib = |b: u64| b as f64 / 1_048_576.0;
+                        if let (Some(on_disk), Some(device), Some(_)) =
+                            (snapshot.bytes_on_disk, device, snapshot.finishing_ms)
+                        {
+                            deviations.push(mib(on_disk) - mib(device.min(total)));
+                        }
+                        eprintln!(
+                            "{:5.1} {:10.0} {:12} {:11} {:17} {}",
+                            started.elapsed().as_secs_f64(),
+                            mib(snapshot.bytes_done),
+                            snapshot
+                                .bytes_on_disk
+                                .map_or("-".to_string(), |b| format!("{:.0}", mib(b))),
+                            device.map_or("-".to_string(), |b| format!("{:.0}", mib(b))),
+                            system_pending().map_or("-".to_string(), |b| format!("{:.0}", mib(b))),
+                            if snapshot.finishing_ms.is_some() {
+                                "finishing"
+                            } else {
+                                "copying"
+                            }
+                        );
+                    }
+                }
+                JobEvent::Finished { .. } => break,
+                _ => {}
+            }
+        }
+        let report = job.await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let ticks_per_sec = 100.0; // USER_HZ
+        eprintln!(
+            "disk_progress_tracks_a_real_disk: {} MiB in {:.1} s; on-disk figure reached {:.0} \
+             MiB of {:.0}; finishing-stage on_disk minus device-written: {:?} MiB; sampler \
+             thread CPU {:.2} s over the job ({:.3}% of one core)",
+            total / 1_048_576,
+            elapsed.as_secs_f64(),
+            max_on_disk as f64 / 1_048_576.0,
+            total as f64 / 1_048_576.0,
+            deviations
+                .iter()
+                .map(|d| d.round() as i64)
+                .collect::<Vec<_>>(),
+            cpu_ticks as f64 / ticks_per_sec,
+            cpu_ticks as f64 / ticks_per_sec / elapsed.as_secs_f64() * 100.0,
+        );
+        drop(root);
+        assert!(max_on_disk > 0, "the on-disk figure never moved");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn eta_accuracy_is_within_20_percent_after_ten_seconds() {
         if std::env::var("DUET_BENCH_ETA_ACCURACY").as_deref() != Ok("1") {
@@ -8096,12 +8454,17 @@ mod tests {
         live_handles: Arc<std::sync::atomic::AtomicUsize>,
         most_handles: Arc<std::sync::atomic::AtomicUsize>,
         refused_handles: Arc<std::sync::atomic::AtomicUsize>,
+        /// What every handle answers to `pending_bytes` (capped at the
+        /// file's size by the tracker): a test's stand-in for `cachestat`,
+        /// whose answer on the test's tmpfs means nothing.
+        fake_pending: Arc<AtomicU64>,
     }
 
     /// A `LocalFs` handle that counts itself out of [`FlushFs`]'s cap.
     struct CappedHandle {
         inner: Box<dyn duet_vfs::SyncHandle>,
         live: Arc<std::sync::atomic::AtomicUsize>,
+        fake_pending: Arc<AtomicU64>,
     }
 
     impl duet_vfs::SyncHandle for CappedHandle {
@@ -8110,6 +8473,9 @@ mod tests {
         }
         fn sync_data(&self) -> Result<()> {
             self.inner.sync_data()
+        }
+        fn pending_bytes(&self) -> duet_vfs::PendingBytes {
+            duet_vfs::PendingBytes::Bytes(self.fake_pending.load(Ordering::SeqCst))
         }
     }
 
@@ -8131,6 +8497,7 @@ mod tests {
                 live_handles: Arc::default(),
                 most_handles: Arc::default(),
                 refused_handles: Arc::default(),
+                fake_pending: Arc::new(AtomicU64::new(u64::MAX)),
             }
         }
     }
@@ -8217,6 +8584,7 @@ mod tests {
                 Ok(Some(inner)) => Ok(Some(Box::new(CappedHandle {
                     inner,
                     live: Arc::clone(&self.live_handles),
+                    fake_pending: Arc::clone(&self.fake_pending),
                 }))),
                 other => {
                     self.live_handles.fetch_sub(1, Ordering::SeqCst);
@@ -9270,6 +9638,188 @@ mod tests {
         assert!(matches!(run, StepRun::Cancelled), "{run:?}");
         assert_counters_returned(&counters, 0);
         assert_eq!(names_in(dst.path()), vec!["big.bin".to_string()]);
+    }
+
+    /// Option B through the real pipeline: while the window's flush is
+    /// held, the snapshot's `bytes_on_disk` follows what the staged files'
+    /// handles report as written back -- nothing at first, everything once
+    /// they are clean -- and the job is then confirming (no ETA), still
+    /// not done: the window's answer, not this figure, completes the copies.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bytes_on_disk_rises_to_the_total_during_a_held_flush() {
+        const FILES: usize = 6;
+        let src = TempDir::new().unwrap();
+        small_files(src.path(), FILES);
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let copied_into = dst.path().join(src.path().file_name().unwrap());
+        let fs = FlushFs::new(&copied_into);
+        fs.hold.store(true, Ordering::SeqCst);
+        let hold = Arc::clone(&fs.hold);
+        let pending = Arc::clone(&fs.fake_pending);
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
+        let total = plan.totals.bytes;
+        let journal = Journal::open(JobIdT(1), state.path()).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let job = tokio::spawn(execute(
+            fs,
+            JobIdT(1),
+            JobKind::Copy,
+            plan,
+            journal,
+            3,
+            tx,
+            ExecutionControl::new(),
+            None,
+        ));
+        let mut next = async || loop {
+            let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
+            else {
+                panic!("no progress sample while the flush is held");
+            };
+            if let JobEvent::Progress { snapshot, .. } = event {
+                return snapshot;
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let parked = loop {
+            assert!(Instant::now() < deadline, "the copies never all parked");
+            let snapshot = next().await;
+            if snapshot.files_awaiting_sync == FILES as u32 && snapshot.finishing_ms.is_some() {
+                break snapshot;
+            }
+        };
+        assert_eq!(
+            parked.bytes_on_disk,
+            Some(0),
+            "nothing written back yet: {parked:?}"
+        );
+
+        pending.store(0, Ordering::SeqCst);
+        let clean = loop {
+            assert!(
+                Instant::now() < deadline,
+                "bytes_on_disk never reached the total"
+            );
+            let snapshot = next().await;
+            if snapshot.bytes_on_disk == Some(total) {
+                break snapshot;
+            }
+        };
+        assert_eq!(
+            clean.files_done, 0,
+            "the figure completes nothing: {clean:?}"
+        );
+        assert!(clean.finishing_ms.is_some(), "{clean:?}");
+        assert_eq!(clean.eta_secs, None, "confirming: {clean:?}");
+
+        hold.store(false, Ordering::SeqCst);
+        let report = tokio::time::timeout(Duration::from_secs(20), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.files_completed, FILES as u64);
+    }
+
+    /// The batched entry flush fails after the copies were renamed into
+    /// place: each step fails, its progress credit is handed back
+    /// (`files_copied == files_done`), it counts once as abandoned, and
+    /// the published copy stays whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_batched_entry_sync_returns_the_counters() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        // Data flush passes, the entry flush fails.
+        let mut fs = FaultFs::new(dst.path());
+        fs.fail_dir_sync = true;
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let (mut ctx, counters) =
+            step_context(Arc::clone(&fs), state.path(), ConflictPolicy::Skip, false);
+        let window = SyncWindow::spawn(fs).expect("a window");
+        let participant = window.join(1).pop();
+        ctx.sync_window = Some(window);
+        let lane = CopyLane {
+            stage: Arc::new(Semaphore::new(1)),
+            publish: Arc::new(Semaphore::new(1)),
+            held: Mutex::new(None),
+            participant,
+        };
+        let run = run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await;
+        assert!(
+            matches!(run, StepRun::Done(StepOutcome::Failed(_))),
+            "{run:?}"
+        );
+        assert_counters_returned(&counters, 1);
+        assert_eq!(names_in(dst.path()), vec!["big.bin".to_string()]);
+        assert_eq!(
+            std::fs::read(dst.path().join("big.bin")).unwrap(),
+            std::fs::read(src.path().join("big.bin")).unwrap()
+        );
+    }
+
+    /// A move whose destination folder cannot be made durable after the
+    /// copy is published keeps its source: the gated removal does not
+    /// run. (A move is always per-file durable -- `needs_durable_publish`
+    /// -- so this is where its entry sync can fail.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_whose_entry_sync_fails_keeps_its_source() {
+        // A cross-device move (copy, then the gated removal): the source in
+        // the system temp directory, the destination under the crate.
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let same_device = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(src.path()).unwrap().dev()
+                == std::fs::metadata(dst.path()).unwrap().dev()
+        };
+        if same_device {
+            eprintln!("a_move_whose_entry_sync_fails_keeps_its_source: one filesystem; skipped");
+            return;
+        }
+        std::fs::write(src.path().join("big.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
+        let mut fs = FaultFs::new(dst.path());
+        fs.fail_dir_sync = true;
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let plan = crate::mover::plan_move(
+            &*fs,
+            &[vpath_for(&src.path().join("big.bin"))],
+            &vpath_for(dst.path()),
+            PlanOptions::default(),
+            &crate::planner::CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        let journal = Journal::open(JobIdT(1), state.path()).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let report = execute(
+            fs,
+            JobIdT(1),
+            JobKind::Move,
+            plan,
+            journal,
+            2,
+            tx,
+            ExecutionControl::new(),
+            None,
+        )
+        .await;
+        assert!(
+            !report.errors.is_empty(),
+            "the entry sync failure is reported"
+        );
+        assert!(
+            src.path().join("big.bin").exists(),
+            "the source of a move whose copy is not durable must survive"
+        );
     }
 
     /// A batched copy waiting in the sync window is not the current file:

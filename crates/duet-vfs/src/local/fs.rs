@@ -319,6 +319,11 @@ impl SyncHandle for LocalSyncHandle {
         rustix::fs::fdatasync(&self.fd)
             .map_err(|e| super::pathutil::rustix_err("fdatasync", &self.path, e))
     }
+
+    fn pending_bytes(&self) -> crate::PendingBytes {
+        use std::os::fd::AsFd;
+        super::cachestat::pending_bytes(self.fd.as_fd())
+    }
 }
 
 /// One of the descriptors [`LocalFs::sync_handle`] may keep open at once,
