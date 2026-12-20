@@ -23,7 +23,7 @@ Preconditions are boolean predicates over UI-state context terms, evaluated by t
 
 ## Summary
 
-Total entries: **311**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
+Total entries: **313**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
 
 ---
 
@@ -339,6 +339,8 @@ Total entries: **311**, across 23 categories. Every id named in `design.md` §9.
 | cmdline.history_next | Recall the next command-line history entry | Command line & terminal | `cmdline` | FR-TOOL-06 |
 | cmdline.complete | Autocomplete the current command-line token | Command line & terminal | `cmdline` | FR-TOOL-06 |
 | cmdline.clear | Clear the command line | Command line & terminal | `cmdline` | |
+| cmdline.interrupt | Interrupt the running command (a second time kills it) | Command line & terminal | `cmdline` | FR-TOOL-06, Ctrl+C in the command line while a command runs and no text is selected; SIGINT, then SIGKILL, to its process group |
+| cmdline.end_input | Close the running command's input (end of file) | Command line & terminal | `cmdline` | FR-TOOL-06, Ctrl+D in the command line while a command runs |
 | terminal.toggle | Toggle the embedded terminal panel | Command line & terminal | `app` | FR-TOOL-07 |
 | terminal.focus | Focus the embedded terminal | Command line & terminal | `terminal.visible` | FR-TOOL-07 |
 | terminal.sync_cwd | Sync the terminal's cwd to the active panel | Command line & terminal | `terminal.visible` | FR-TOOL-07 |

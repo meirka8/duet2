@@ -19,9 +19,11 @@
 //! (the XDG terminal-exec proposal, where installed), else the desktop's
 //! configured terminal (`gsettings` on GNOME), else the first of a
 //! well-known list on `$PATH`. A script run "in a terminal" is wrapped
-//! so the window stays open until Enter after it exits -- otherwise a
-//! script that prints and quits flashes a window for a frame, which is
-//! what Total Commander avoids with its own "keep window open" wrapper.
+//! so the window stays open until a key is pressed after it exits --
+//! otherwise a script that prints and quits flashes a window for a
+//! frame, which is what Total Commander avoids with its own "keep window
+//! open" wrapper. The wrapper survives a Ctrl+C aimed at the command
+//! ([`HOLD_OPEN_SCRIPT`]).
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -136,6 +138,51 @@ const KNOWN_TERMINALS: &[(&str, &str)] = &[
     ("xterm", "-e"),
 ];
 
+/// The `sh -c` script that runs `"$0" "$@"` in a terminal and keeps the
+/// window open afterwards (G3 UAT fix). Before, a Ctrl+C typed at the
+/// command also killed this wrapper (SIGINT goes to the terminal's whole
+/// foreground group), and terminals such as GNOME Console keep a tab
+/// whose process died by a signal open as a dead, read-only view: no key
+/// closed it and the user was stuck. Now:
+///
+/// - `trap : INT QUIT` lets the wrapper survive the signal; a *trapped*
+///   (not ignored) signal is reset to its default in the command, so
+///   Ctrl+C still interrupts the command itself;
+/// - `trap '' TSTP`: Ctrl+Z can't suspend the command and leave a frozen
+///   tab (there is no job control to resume it); the ignored disposition
+///   is inherited, so Ctrl+Z does nothing in the window. (Where the
+///   wrapper leads its own session, the kernel already drops a terminal
+///   stop for that orphaned group; the trap covers terminals that start
+///   it some other way.)
+/// - the exit status is printed (`[exit 130]` after Ctrl+C);
+/// - keys typed ahead while the command ran are discarded, then any
+///   single fresh key closes the window (Enter, Esc, Ctrl+C, Ctrl+Z: the
+///   terminal is put in non-canonical mode with signals off, so every
+///   key is just a byte); without a terminal it falls back to `read`;
+/// - the wrapper always exits 0, so the terminal closes cleanly.
+///
+/// POSIX `sh` only (dash runs it on Debian/Ubuntu). The `[exit N]` line
+/// is not translated (it runs outside Duet).
+///
+/// Closing the window instead sends SIGHUP, which ends the wrapper and
+/// the command the ordinary way. Duet never waits on any of this on the
+/// UI thread: the launched child is reaped by its own thread.
+pub const HOLD_OPEN_SCRIPT: &str = "trap : INT QUIT
+trap '' TSTP
+\"$0\" \"$@\"
+duet_rc=$?
+printf '\\n[exit %s] Press any key to close.' \"$duet_rc\"
+if duet_tty=$(stty -g 2>/dev/null); then
+  stty -icanon -isig -echo min 0 time 0 2>/dev/null
+  dd bs=4096 count=1 >/dev/null 2>&1
+  stty min 1 time 0 2>/dev/null
+  dd bs=1 count=1 >/dev/null 2>&1
+  stty \"$duet_tty\" 2>/dev/null
+else
+  read -r _
+fi
+exit 0";
+
 impl TerminalLauncher {
     /// The launcher for a named emulator, if it is installed.
     fn for_program(program: &str) -> Option<Self> {
@@ -195,16 +242,14 @@ impl TerminalLauncher {
     }
 
     /// Wraps `argv` so it runs inside this terminal and, when
-    /// `hold_open`, waits for Enter after the command exits.
+    /// `hold_open`, waits for a key after the command exits
+    /// ([`HOLD_OPEN_SCRIPT`]).
     pub fn wrap(&self, argv: &[String], hold_open: bool) -> Vec<String> {
         let mut out = self.prefix.clone();
         if hold_open {
             out.push("sh".to_string());
             out.push("-c".to_string());
-            out.push(
-                "\"$0\" \"$@\"; status=$?; printf '\\n[exit %s] Press Enter to close.' \"$status\"; read -r _"
-                    .to_string(),
-            );
+            out.push(HOLD_OPEN_SCRIPT.to_string());
             out.extend(argv.iter().cloned());
         } else {
             out.extend(argv.iter().cloned());
@@ -263,12 +308,18 @@ pub fn spawn(plan: &LaunchPlan) -> Result<Child, LaunchError> {
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
-        // SAFETY: `setsid` is async-signal-safe and touches no memory
-        // shared with the parent; it only detaches the child from Duet's
-        // session so a terminal hang-up never reaches it.
+        // SAFETY: runs in the forked child before exec and calls only
+        // async-signal-safe functions (`setsid`, `sigaction`,
+        // `sigemptyset`, `sigprocmask`), touching no memory shared with
+        // the parent. `setsid` detaches the child from Duet's session so
+        // a terminal hang-up never reaches it; resetting the signals
+        // undoes an ignored SIGINT inherited from whatever started Duet,
+        // which the hold-open wrapper's `trap` could not undo, so Ctrl+C
+        // in the terminal window works.
         unsafe {
             command.pre_exec(|| {
                 libc_setsid();
+                crate::run::reset_child_signals();
                 Ok(())
             });
         }
@@ -336,13 +387,199 @@ mod tests {
         );
         let held = term.wrap(&["ls".to_string()], true);
         assert_eq!(&held[..4], &["kgx", "--", "sh", "-c"]);
-        assert!(held[4].contains("Press Enter"));
+        assert_eq!(held[4], HOLD_OPEN_SCRIPT);
+        assert!(held[4].contains("Press any key"));
         assert_eq!(held[5], "ls");
         assert_eq!(
             TerminalLauncher::for_program("xterm").map(|t| t.prefix.len()),
             program_exists("xterm").then_some(2)
         );
         assert!(TerminalLauncher::for_program("not-a-terminal-xyz").is_none());
+    }
+
+    /// G3 UAT regression: Ctrl+C in the terminal sends SIGINT to the
+    /// whole foreground group. The old wrapper died with the command, and
+    /// GNOME Console then kept the dead tab open with no key closing it.
+    /// The wrapper must survive, report the interrupted command's status
+    /// and exit 0 once its hold-open prompt is answered.
+    #[test]
+    fn the_hold_open_wrapper_survives_an_interrupted_command() {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        let term = TerminalLauncher { prefix: Vec::new() };
+        let argv = term.wrap(
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo started; sleep 30; echo not-reached".to_string(),
+            ],
+            true,
+        );
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        // SAFETY: as in `spawn`, which does the same reset: only
+        // async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                crate::run::reset_child_signals();
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut first = String::new();
+        out.read_line(&mut first).unwrap();
+        assert_eq!(first.trim(), "started");
+        // What the terminal does on Ctrl+C: SIGINT to the whole group.
+        rustix::process::kill_process_group(
+            rustix::process::Pid::from_child(&child),
+            rustix::process::Signal::INT,
+        )
+        .unwrap();
+        let mut rest = Vec::new();
+        let mut buf = [0u8; 256];
+        while !String::from_utf8_lossy(&rest).contains("Press any key") {
+            let n = out.read(&mut buf).unwrap();
+            assert!(
+                n > 0,
+                "the wrapper died: {:?}",
+                String::from_utf8_lossy(&rest)
+            );
+            rest.extend_from_slice(&buf[..n]);
+        }
+        let rest = String::from_utf8_lossy(&rest);
+        assert!(rest.contains("[exit 130]"), "{rest}");
+        assert!(!rest.contains("not-reached"));
+        // Answer the prompt (no terminal here: end of input does it).
+        drop(child.stdin.take());
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), None, "not killed by the signal");
+        assert_eq!(status.code(), Some(0), "closes cleanly");
+    }
+
+    /// The wrapper on a real terminal (a pty that is the wrapper's
+    /// controlling terminal): Ctrl+Z during the command does not freeze
+    /// it, keys typed ahead while it ran don't close the window, and a
+    /// fresh Ctrl+C at the prompt is just a key that closes it, exit 0.
+    ///
+    /// The Ctrl+Z part does not exercise `trap '' TSTP`: the wrapper leads
+    /// its own session here, so the kernel already drops a terminal
+    /// SIGTSTP for that orphaned process group. It does check that the
+    /// signal key flushes nothing the test relies on.
+    #[test]
+    fn the_hold_open_wrapper_waits_for_a_fresh_key_on_a_terminal() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        use std::time::{Duration, Instant};
+
+        let master =
+            rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
+                .unwrap();
+        rustix::pty::grantpt(&master).unwrap();
+        rustix::pty::unlockpt(&master).unwrap();
+        let slave_name = rustix::pty::ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(slave_name.to_str().unwrap())
+            .unwrap();
+
+        let term = TerminalLauncher { prefix: Vec::new() };
+        let argv = term.wrap(
+            &["sh".to_string(), "-c".to_string(), "sleep 1".to_string()],
+            true,
+        );
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap());
+        // SAFETY: setsid and TIOCSCTTY are async-signal-safe syscalls on
+        // the child's own fds.
+        unsafe {
+            command.pre_exec(|| {
+                rustix::process::setsid().map_err(std::io::Error::from)?;
+                rustix::process::ioctl_tiocsctty(std::io::stdin()).map_err(std::io::Error::from)?;
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(command);
+
+        let mut master = std::fs::File::from(master);
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut reader = master.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // While the command runs: a Ctrl+Z, then typed-ahead keys (after
+        // it: the terminal flushes its input queue on a signal key).
+        std::thread::sleep(Duration::from_millis(200));
+        master.write_all(b"\x1a").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        master.write_all(b"abc").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("Press any key") {
+            let chunk = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "no prompt (frozen by Ctrl+Z?): {:?}",
+                        String::from_utf8_lossy(&seen)
+                    )
+                });
+            seen.extend_from_slice(&chunk);
+        }
+        assert!(String::from_utf8_lossy(&seen).contains("[exit 0]"));
+        // Wait until the wrapper is reading its closing key: canonical
+        // mode off and VMIN 1 (the flush before it runs with VMIN 0).
+        loop {
+            let termios = rustix::termios::tcgetattr(&slave).unwrap();
+            if !termios
+                .local_modes
+                .contains(rustix::termios::LocalModes::ICANON)
+                && termios.special_codes[rustix::termios::SpecialCodeIndex::VMIN] == 1
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the wrapper never waits for a key"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Had the typed-ahead "abc" survived, the 1-byte read would
+        // return at once and the wrapper exit.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the typed-ahead keys must not close the window"
+        );
+
+        master.write_all(b"\x03").unwrap();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "a fresh key closes the window");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.signal(), None, "Ctrl+C at the prompt is a key");
+        assert_eq!(status.code(), Some(0));
     }
 
     #[test]
