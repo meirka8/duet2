@@ -358,6 +358,10 @@ pub struct Appearance {
     pub icon_theme: String,
     /// Disable to render text-only rows.
     pub show_icons: bool,
+    /// Keep indicators still (the operation manager's indeterminate bar):
+    /// the text beside them already says what is happening. On by
+    /// default; GPUI exposes no desktop reduced-motion preference to follow.
+    pub reduce_motion: bool,
 }
 
 impl Default for Appearance {
@@ -372,6 +376,7 @@ impl Default for Appearance {
             row_height: "compact".into(),
             icon_theme: "system".into(),
             show_icons: true,
+            reduce_motion: true,
         }
     }
 }

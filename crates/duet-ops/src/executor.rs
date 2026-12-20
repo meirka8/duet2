@@ -134,21 +134,42 @@
 //! [`COPY_BUFFER_BYTES`] already uses, on the reasoning that a file
 //! smaller than one copy buffer is dominated by per-file overhead no
 //! matter what) into one of two regimes, each tracked by its own pair of
-//! atomics on [`ProgressCounters`] (`small_files_done`/`large_bytes_done`)
-//! alongside the pre-existing whole-job `files_done`/`bytes_done` (left
-//! untouched — this is additive, not a replacement).
+//! atomics on [`ProgressCounters`] (`small_files_copied`/
+//! `large_bytes_done`) alongside the whole-job `files_done`/`bytes_done`.
+//! Both count work handed over to the destination (bytes when
+//! `copy_file_range`/`write` return, files when their content is complete),
+//! not work known to be on disk: the estimate is about the copying, and
+//! a batched copy's flushes come after (see "Finishing" below).
 //!
-//! [`EtaEstimator`] is the pure (no atomics, no async) core: fed a
-//! `(small_done, large_done)` pair once per 100ms sampler tick (mirroring
-//! `throughput_bytes_per_sec`'s own existing "assume exactly 100ms between
-//! ticks" convention rather than measuring real elapsed time — consistent
-//! with the pre-existing `* 10` conversion just below), it maintains an
-//! independent EWMA rate for each regime (files/sec for small, bytes/sec
-//! for large), updated only on ticks where that regime actually made
-//! progress — a barrier-step stretch (a `SetMeta`/`CreateDir` run with no
-//! `CopyFile` in it) leaves both rates exactly where they were rather than
-//! decaying them toward zero, which would otherwise make the ETA spike
-//! upward for every barrier step in a plan. `sample()` combines the two
+//! [`EtaEstimator`] is the pure (no atomics, no async) core: fed the
+//! cumulative counters and the real time of each 100 ms sampler tick, it
+//! keeps one rate per regime (files/s for small, bytes/s for large, plus
+//! bytes/s across both for the speed shown) as the progress *reported*
+//! over a sliding window of about [`RATE_WINDOW_SECS`] ([`SlidingRate`]),
+//! on a clock that runs only while a copy of that regime is in flight
+//! ([`Regime`]). A tick with nothing new changes no rate: a 64 MiB
+//! `copy_file_range` report every few seconds gives the same rate as a
+//! steady trickle of the same average, and a barrier stretch (a
+//! `SetMeta`/`CreateDir` run with no `CopyFile` in it) neither decays nor
+//! stretches it. (The per-tick EMA this replaced decayed ×0.7 on every
+//! empty tick: on a rotating disk the speed fell to "125 B/s" while the
+//! last files flushed and the ETA climbed from seconds to millions of
+//! seconds between two reports, G3 test day 2026-12-19.) Between reports
+//! the ETA counts down by at most the usual gap between them. Nothing
+//! reported for max([`STALL_FLOOR_SECS`], [`STALL_GAP_FACTOR`] × that gap)
+//! while a copy is in flight is a *stall*: the ETA holds and the speed is
+//! not shown. Once every byte and file has been handed over but the job
+//! is still running -- batched copies waiting for their group commit,
+//! metadata steps -- it is *finishing*: no ETA (the flush gives no
+//! progress to estimate from, and "0:00" would be a promise it does not
+//! keep) and `finishing_ms` counts the time spent so.
+//!
+//! design.md §9.3 asks for an exponentially-weighted average; the
+//! averaging here is over a window instead (only the gap between reports
+//! is an EMA), because an EMA folded per tick cannot tell an empty tick
+//! from a slow one. The dual regimes, the point of §9.3's sentence, stay.
+//!
+//! `sample()` combines the two
 //! regimes' individual ETAs with `max`, not a sum: both regimes are
 //! drained by the same shared, `concurrency`-bounded worker pool (not two
 //! independent resource lanes), so each regime's own observed rate
@@ -163,13 +184,13 @@
 //! AC): a noisy single-tick rate dip is expected and shouldn't be hidden
 //! (the estimate should still visibly react), but an ETA that keeps
 //! climbing tick after tick reads as broken, not as an estimator being
-//! honest about a slowdown. `EtaEstimator` allows exactly one consecutive
-//! increase over the previous reported value; a second one in a row is
-//! clamped to hold at the last reported value instead of climbing further,
-//! until a tick produces a value that isn't an increase, which clears the
-//! clamp. See [`EtaEstimator::sample`]'s own doc comment and
-//! `eta_never_increases_for_more_than_one_consecutive_sample` for the
-//! exact rule and a test that would fail without it.
+//! honest about a slowdown. `EtaEstimator` allows an increase over the
+//! previous reported value only after a sample that was not one, and caps
+//! each rise so a climb is linear: per second, at most
+//! [`ETA_CLIMB_PER_SEC`] of the value the climb started from (at least one
+//! second per second). See [`EtaEstimator::sample`]'s own doc comment and
+//! `eta_never_increases_for_more_than_one_consecutive_sample` /
+//! `a_rising_eta_climbs_linearly_and_bounded` for the exact rule.
 //!
 //! # Current-file progress (FR-OPS-03)
 //!
@@ -201,7 +222,7 @@
 //! rollback. The slab is a `Mutex<Vec>` taken twice per attempt and once
 //! per sample; bytes go to a per-entry atomic, never through the lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -391,18 +412,17 @@ fn needs_durable_publish(plan: &Plan) -> bool {
 /// atomics are an executor-internal implementation detail... `Job` itself
 /// is the queue-visible *snapshot* type."
 ///
-/// `small_files_done`/`large_bytes_done` (T-5.1.11) are additive to, not a
-/// replacement for, `files_done`/`bytes_done`: they feed
+/// `small_files_copied`/`large_bytes_done` (T-5.1.11) are additive to, not
+/// a replacement for, `files_done`/`bytes_done`: they feed
 /// [`EtaEstimator`]'s dual-regime rate estimate specifically, split by
 /// [`is_small_file`] -- see the module doc comment's "Progress and ETA"
 /// section.
-/// `small_active`/`large_active` (this fix) count how many `copy_file_step`
-/// attempts of each regime are genuinely mid-flight *right now* -- see
-/// [`ActiveGuard`] and [`EtaEstimator::sample`]'s own doc comments for why
-/// this is what lets the estimator tell a real zero-progress tick (a copy
-/// is running but hasn't reported a chunk yet -- decay the rate) apart from
-/// a genuine idle gap between steps or during a pause (hold the rate
-/// steady, T-5.1.11's own original design).
+/// `small_active`/`large_active` count how many `copy_file_step` attempts
+/// of each regime are genuinely mid-flight *right now* -- see
+/// [`ActiveGuard`] and [`EtaEstimator::sample`]'s own doc comments: only
+/// while one is does that regime's clock run, so a barrier step, a pause
+/// or a wait for a flush neither stretches its rate window nor counts as
+/// a stall.
 ///
 /// `active_copies`/`awaiting_sync` feed the "current file" half of
 /// FR-OPS-03's two-level progress -- see the module doc comment's
@@ -411,7 +431,6 @@ fn needs_durable_publish(plan: &Plan) -> bool {
 struct ProgressCounters {
     files_done: AtomicU64,
     bytes_done: AtomicU64,
-    small_files_done: AtomicU64,
     large_bytes_done: AtomicU64,
     small_active: AtomicU64,
     large_active: AtomicU64,
@@ -421,6 +440,113 @@ struct ProgressCounters {
     /// flush before (or after) they are published. Not "copying": no
     /// bytes move for them, so they are never the current file.
     awaiting_sync: AtomicU64,
+    /// Per-file copies inside their own inline `fsync` (the accelerated
+    /// path's `sync` before publish, the buffered path's commit, the
+    /// destination folder's `sync` after publish, a link's folder). They
+    /// keep their current-file slot (see "Current-file progress"); this
+    /// only tells the estimator that a quiet stretch is a flush, not a
+    /// stall.
+    inline_syncs: AtomicU64,
+    /// Files whose content has been handed over in full: counted when a
+    /// copy's last byte is written (before its flushes, its publish and
+    /// its step's completion), and taken back if that attempt then ends
+    /// any way but `Succeeded`. A link counts when it is made. Never less
+    /// than `files_done` for long (see [`CopiedCredit`]); with it, the
+    /// "17/17 copied" of the finishing line. Display only.
+    files_copied: AtomicU64,
+    /// The small-regime share of `files_copied`, which the small regime of
+    /// [`EtaEstimator`] counts (it used to count completed steps, a
+    /// `small_files_done` that is gone): a batched small file waits for a
+    /// group commit long after its content is written, and the estimate is
+    /// about the copying, not the flush.
+    small_files_copied: AtomicU64,
+    /// `CopyFile`/`Reflink` steps with a kept or pending [`CopiedCredit`]:
+    /// `files_copied` without the links. With `abandoned_copy_steps`, what
+    /// tells the estimator every copy has been handed over -- by count, so
+    /// a source that grew or shrank since planning neither starts the
+    /// finishing stage early nor keeps it from starting.
+    copy_steps_copied: AtomicU64,
+    /// Copy steps that ended for good without `Succeeded` (skipped,
+    /// failed, or gated behind a step that was), and their share of the
+    /// regime totals, which the estimator takes off what is left to do.
+    /// Counted once per step, by [`ProgressCounters::abandon`]; the
+    /// attempt itself has handed back its byte and file credit.
+    abandoned_copy_steps: AtomicU64,
+    abandoned_small_files: AtomicU64,
+    abandoned_large_bytes: AtomicU64,
+    /// Live conflict prompts open (`resolve_conflict`): waiting for the
+    /// user is not a stall.
+    awaiting_answer: AtomicU64,
+    /// The job's [`SyncWindow`] flush gauge (nonzero while a window is
+    /// being made durable); a zero of its own without a window.
+    window_flushes: Arc<AtomicU64>,
+}
+
+impl ProgressCounters {
+    /// Counts `step` as abandoned if it is a copy: it will never be
+    /// handed over, so the estimate must stop waiting for it.
+    fn abandon(&self, step: &Step) {
+        if let Step::CopyFile { size, .. } | Step::Reflink { size, .. } = step {
+            if is_small_file(*size) {
+                self.abandoned_small_files.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.abandoned_large_bytes
+                    .fetch_add(*size, Ordering::Relaxed);
+            }
+            // Release: pairs with the sampler's Acquire (see there).
+            self.abandoned_copy_steps.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// A copy's credit in `files_copied` (and `small_files_copied` for a
+/// small file), taken when its content is complete and handed back on drop
+/// unless [`CopiedCredit::keep`] was called -- every way out of
+/// `copy_file_step` short of `Succeeded` returns it, so a retried, skipped
+/// or failed attempt is never counted as copied. A pair of monotonic
+/// counters rather than an "in between" gauge added to `files_done`: the
+/// sampler reads the two separately, and a gauge moving into `files_done`
+/// between those two loads could show one file too few and then one more
+/// again, which the estimator would take for a retry.
+struct CopiedCredit<'a> {
+    counters: &'a ProgressCounters,
+    small: bool,
+    kept: bool,
+}
+
+impl<'a> CopiedCredit<'a> {
+    fn new(counters: &'a ProgressCounters, small: bool) -> Self {
+        counters.files_copied.fetch_add(1, Ordering::Relaxed);
+        counters.copy_steps_copied.fetch_add(1, Ordering::Relaxed);
+        if small {
+            counters.small_files_copied.fetch_add(1, Ordering::Relaxed);
+        }
+        CopiedCredit {
+            counters,
+            small,
+            kept: false,
+        }
+    }
+
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for CopiedCredit<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.counters.files_copied.fetch_sub(1, Ordering::Relaxed);
+            self.counters
+                .copy_steps_copied
+                .fetch_sub(1, Ordering::Relaxed);
+            if self.small {
+                self.counters
+                    .small_files_copied
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// The slab of copies in flight, in the order they started. A `Vec`, not a
@@ -543,9 +669,9 @@ impl Drop for CurrentCopyGuard<'_> {
 /// `naive_copy` call), not the whole step's retry loop: the moment an
 /// attempt is interrupted by a pause, this guard drops and the counter
 /// goes back to 0 *before* `run_step_with_retry` blocks in
-/// `wait_out_pause` -- so a real pause still reads as "inactive" (hold the
-/// rate steady) exactly as it did before this fix, and only genuine
-/// mid-copy gaps between chunk deliveries read as "active" (decay it).
+/// `wait_out_pause` -- so a real pause reads as "inactive" (the regime's
+/// clock stops), and only genuine mid-copy gaps between chunk deliveries
+/// read as "active" (the clock runs, towards a stall if they go on).
 ///
 /// Also counts `ProgressCounters::awaiting_sync` for a batched copy while
 /// it waits for its flushes: the same "one in, one out on every exit".
@@ -579,249 +705,437 @@ fn is_small_file(size: u64) -> bool {
     size < SMALL_FILE_REGIME_THRESHOLD_BYTES
 }
 
-/// Sums `plan.steps` into `(total_small_files, total_large_bytes)` --
-/// [`EtaEstimator`]'s two "how much work exists in each regime" totals,
-/// computed once up front (mirroring how [`PlanTotals`] itself is computed
-/// once at plan time, not re-derived every tick). Zero-byte files count as
-/// small (the file-count-based small regime handles a zero-byte file
-/// exactly as well as any other tiny one).
-fn regime_totals(steps: &[Step]) -> (u64, u64) {
-    let mut total_small_files = 0u64;
-    let mut total_large_bytes = 0u64;
+/// [`EtaEstimator`]'s "how much work exists" totals, summed once up front
+/// from the steps this execution will run (mirroring how [`PlanTotals`]
+/// itself is computed once at plan time, not re-derived every tick).
+/// A resumed job is executed with [`crate::recovery::ResumePlan::plan`],
+/// which holds only the steps still to run, so its totals are the
+/// remainder; a step in it that ends up gated behind a skipped or failed
+/// one is taken off at run time ([`ProgressCounters::abandon`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RegimeTotals {
+    /// Copies below [`SMALL_FILE_REGIME_THRESHOLD_BYTES`] (zero-byte
+    /// files included: the file-count-based small regime handles them
+    /// exactly as well as any other tiny one).
+    small_files: u64,
+    /// Planned bytes of the other copies.
+    large_bytes: u64,
+    /// Every `CopyFile`/`Reflink` step, both regimes.
+    copy_steps: u64,
+}
+
+fn regime_totals(steps: &[Step]) -> RegimeTotals {
+    let mut totals = RegimeTotals::default();
     for step in steps {
         if let Step::CopyFile { size, .. } | Step::Reflink { size, .. } = step {
             if is_small_file(*size) {
-                total_small_files += 1;
+                totals.small_files += 1;
             } else {
-                total_large_bytes += *size;
+                totals.large_bytes += *size;
             }
+            totals.copy_steps += 1;
         }
     }
-    (total_small_files, total_large_bytes)
+    totals
 }
 
-/// How heavily each tick's freshly observed instantaneous rate is weighted
-/// against the running EWMA -- large enough to converge well within
-/// T-5.1.11's own "within 20% after the first 10s" AC (10s at 100ms/tick
-/// is up to 100 ticks; this converges in a handful), small enough that one
-/// unusually fast or slow 100ms tick doesn't swing the estimate wildly.
-/// No numeric guidance exists in design.md/task.md for the exact figure --
-/// chosen and tested empirically, mirroring `RETRYABLE_MAX_ATTEMPTS`'s own
-/// "documented, deliberately conservative choice" precedent.
-const ETA_EWMA_ALPHA: f64 = 0.3;
+/// How far back [`SlidingRate`] looks: the rate is the progress reported
+/// over (roughly) the last this-many seconds of copying. Long enough to
+/// span several 64 MiB `copy_file_range` reports even when they arrive
+/// seconds apart (four copies sharing a rotating disk, measured on the G3
+/// test day), short enough that a real change of speed shows within a few
+/// seconds.
+const RATE_WINDOW_SECS: f64 = 8.0;
+/// A copy is *stalled* once it has reported nothing for at least this
+/// long ...
+const STALL_FLOOR_SECS: f64 = 5.0;
+/// ... and for at least this many times the usual gap between its
+/// reports, so a slow copy whose 64 MiB reports come 6 s apart is not
+/// called stalled between every two of them.
+const STALL_GAP_FACTOR: f64 = 3.0;
+/// Weight of each newly observed gap between two progress reports in the
+/// running average of gaps.
+const GAP_EMA_ALPHA: f64 = 0.3;
+/// With nothing being copied (barrier steps, a pause, files waiting for
+/// their flush), the speed stays on screen for this long after the last
+/// byte and is then replaced by "—".
+const RATE_LINGER_SECS: f64 = 0.5;
+/// How fast a rising ETA may climb: per second of real time, this share of
+/// the value it had when the climb began, and never less than one second
+/// per second. Linear within one climb, so it cannot run away the way the
+/// old per-tick EMA did (3 → 47 → 8 704 180 s in five seconds, G3 test
+/// day).
+const ETA_CLIMB_PER_SEC: f64 = 0.1;
 
-/// A single decaying-EMA rate estimate, in units-per-second, folded from
-/// successive 100ms-tick deltas. `update`'s three-way split (fresh
-/// instantaneous rate on a nonzero delta; decay the existing rate on a
-/// zero delta when `decay_when_idle`; hold it exactly steady on a zero
-/// delta otherwise) is the one place this decision is made -- shared by
-/// [`EtaEstimator`]'s two per-regime rates (files/sec and bytes/sec) and
-/// [`spawn_progress_sampler`]'s own combined displayed-throughput rate
-/// (bytes/sec across both regimes), so the *mechanism* (an EWMA that can
-/// decay or hold) never drifts between the ETA calculation and what's
-/// shown on screen -- but the two callers deliberately choose opposite
-/// policies for what a zero-delta tick means while genuinely idle:
-///
-/// - `EtaEstimator::sample` passes `small_active`/`large_active` --
-///   decay only while a copy of that regime is actually mid-flight,
-///   hold steady during a real barrier pause (no copy of that regime
-///   running at all). See that function's own doc comment for why: an
-///   ETA that decayed to near-zero during an ordinary `SetMeta`/
-///   `Verify` pause would spike back up the instant real copying
-///   resumes, which is worse than a frozen number for a moment.
-/// - [`spawn_progress_sampler`]'s own `throughput_rate` passes a bare
-///   `true`, unconditionally -- a zero-delta tick always decays the
-///   *displayed speed*, active or not. Confirmed via a real
-///   reproduction (a genuine multi-gigabyte multi-file copy, real
-///   disk): once every `CopyFile`/`Reflink` step in a job finishes and
-///   it moves into barrier steps, the previous `small_active ||
-///   large_active`-gated version held the last real rate frozen for
-///   the *entire* barrier phase -- 15+ real seconds in that
-///   reproduction -- displaying e.g. "195 MB/s" while zero bytes were
-///   moving. Unlike the ETA (a single number that's fine to leave
-///   momentarily stale), a speed reading that says "actively
-///   transferring at X MB/s" while nothing is transferring is simply
-///   wrong, not just imprecise -- so this rate always trends towards
-///   zero once real progress stops, regardless of why.
-#[derive(Debug, Default, Clone, Copy)]
-struct RateEma {
-    ema: Option<f64>,
+/// A rate over a sliding window of progress reports, in units per second
+/// of the clock it is fed (see [`Regime`]): the units moved between the
+/// oldest report still in the window and the newest, divided by the time
+/// between them. An empty tick changes nothing -- the rate is a property
+/// of the reports, not of how often they are sampled -- so 64 MiB lumps
+/// with seconds between them give the same rate as a steady trickle of
+/// the same average speed, and nothing decays towards "125 B/s" while
+/// nothing is reported (the per-tick EMA this replaces did both).
+#[derive(Debug, Default, Clone)]
+struct SlidingRate {
+    /// `(clock, cumulative count)` at the window's anchor and at each
+    /// report since, oldest first. The anchor is where counting started
+    /// (or the newest report that fell out of the window).
+    samples: VecDeque<(f64, u64)>,
+    /// Running average of the time between two reports.
+    gap_ema: Option<f64>,
+    /// The last count observed, as fed (net of take-backs).
+    last_net: Option<u64>,
+    /// Everything taken back so far; `samples` hold `count + taken`.
+    taken: u64,
 }
 
-impl RateEma {
-    fn update(&mut self, delta: u64, decay_when_idle: bool) {
-        if delta > 0 {
-            let instant_rate = delta as f64 * 10.0; // per-100ms -> per-second
-            self.ema = Some(match self.ema {
-                None => instant_rate,
-                Some(prev) => ETA_EWMA_ALPHA * instant_rate + (1.0 - ETA_EWMA_ALPHA) * prev,
-            });
-        } else if decay_when_idle {
-            self.ema = self.ema.map(|prev| (1.0 - ETA_EWMA_ALPHA) * prev);
+impl SlidingRate {
+    fn observe(&mut self, now: f64, done: u64) {
+        // An attempt took its credit back (a retry, a skip, a failure):
+        // the window counts what was handed over gross, the taken-back
+        // amount kept as an offset, so the rate the copies have been
+        // making is kept. Clearing the window instead made one skipped
+        // file reset every copy's estimate to "--".
+        if let Some(last) = self.last_net
+            && done < last
+        {
+            self.taken += last - done;
+        }
+        self.last_net = Some(done);
+        let done = done + self.taken;
+        match self.samples.back().copied() {
+            None => self.samples.push_back((now, done)),
+            Some((last_at, last)) if done > last => {
+                // A gap is only measured between two reports, never from
+                // the anchor (the wait for the first one is not a gap).
+                if self.samples.len() >= 2 {
+                    let gap = (now - last_at).max(0.0);
+                    self.gap_ema = Some(match self.gap_ema {
+                        None => gap,
+                        Some(prev) => GAP_EMA_ALPHA * gap + (1.0 - GAP_EMA_ALPHA) * prev,
+                    });
+                }
+                self.samples.push_back((now, done));
+                while self.samples.len() > 2 && self.samples[1].0 <= now - RATE_WINDOW_SECS {
+                    self.samples.pop_front();
+                }
+            }
+            Some(_) => {}
         }
     }
 
     fn rate(&self) -> Option<f64> {
-        self.ema
+        let (&(from_at, from), &(to_at, to)) = (self.samples.front()?, self.samples.back()?);
+        (to_at > from_at && to > from).then(|| (to - from) as f64 / (to_at - from_at))
+    }
+
+    /// Clock reading of the newest report, `None` before the first.
+    fn last_report(&self) -> Option<f64> {
+        (self.samples.len() >= 2).then(|| self.samples.back().map(|s| s.0))?
     }
 }
 
-/// The pure (no atomics, no I/O, no async) dual-regime EWMA ETA core --
-/// see the module doc comment's "Progress and ETA" section for the full
-/// design rationale. Kept separate from [`spawn_progress_sampler`] so its
-/// tick-by-tick behaviour (convergence speed, the backward-run clamp) is
-/// directly unit-testable against a synthetic sequence of `sample()` calls
-/// instead of needing a real 10-second wall-clock test.
+/// One progress counter with its own clock: the clock advances only on
+/// ticks where that counter's work is in flight (or moved), so a barrier
+/// step, a pause or a stretch of the other regime's files neither stretches
+/// the window nor counts as a gap.
+#[derive(Debug, Default, Clone)]
+struct Regime {
+    clock: f64,
+    started: bool,
+    last_done: u64,
+    rate: SlidingRate,
+}
+
+impl Regime {
+    /// Folds one tick in; returns whether the counter moved.
+    fn advance(&mut self, dt: f64, active: bool, done: u64) -> bool {
+        let moved = done != self.last_done;
+        if active || moved {
+            if !self.started {
+                self.started = true;
+                self.rate.observe(self.clock, self.last_done);
+            }
+            self.clock += dt;
+            self.rate.observe(self.clock, done);
+        }
+        self.last_done = done;
+        moved
+    }
+
+    /// Seconds of this regime's clock since its last report (or since it
+    /// started, before the first).
+    fn since_report(&self) -> f64 {
+        let at = self
+            .rate
+            .last_report()
+            .or_else(|| self.rate.samples.front().map(|s| s.0))
+            .unwrap_or(self.clock);
+        (self.clock - at).max(0.0)
+    }
+
+    /// Seconds until `remaining` units are done at this regime's rate,
+    /// counted down between reports (by at most the usual gap, so a late
+    /// report does not drive the estimate to zero); `None` without a rate.
+    fn eta(&self, remaining: u64) -> Option<f64> {
+        if remaining == 0 {
+            return Some(0.0);
+        }
+        let rate = self.rate.rate().filter(|r| *r > 0.0)?;
+        let countdown = self.since_report().min(self.rate.gap_ema.unwrap_or(0.0));
+        Some((remaining as f64 / rate - countdown).max(0.0))
+    }
+}
+
+/// One sampler tick's input to [`EtaEstimator::sample`]: the cumulative
+/// counters and what is in flight, at `now` seconds since the job started.
+#[derive(Debug, Clone, Copy, Default)]
+struct Tick {
+    now: f64,
+    /// Small files whose content is complete (`small_files_copied`).
+    small_done: u64,
+    /// Bytes of large files handed over (`large_bytes_done`).
+    large_done: u64,
+    /// Bytes of both regimes handed over (`bytes_done`): the speed shown.
+    bytes_done: u64,
+    small_active: bool,
+    large_active: bool,
+    /// The copies are waiting on something other than their own bytes: a
+    /// window flush actually running, a per-file copy's own `fsync`, or a
+    /// conflict prompt the user has not answered. A quiet stretch then is
+    /// not a stall.
+    waiting: bool,
+    /// Small files / large bytes that will never be handed over (their
+    /// steps were skipped or failed): taken off the totals.
+    small_abandoned: u64,
+    large_abandoned: u64,
+    /// Copy steps handed over in full or abandoned: equal to the planned
+    /// count once nothing is left to copy, whatever the sources' sizes did.
+    copy_steps_settled: u64,
+}
+
+/// What the sampler reports for one tick, besides the raw counters.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Estimate {
+    /// Bytes per second to show; `0` when there is no meaningful rate.
+    throughput: u64,
+    eta_secs: Option<u64>,
+    /// Milliseconds since anything moved, while stalled.
+    stalled_ms: Option<u64>,
+    finishing_ms: Option<u64>,
+}
+
+/// A brief exit from the finishing stage shorter than this does not
+/// restart its clock: a skipped last file hands its credit back a moment
+/// before it is counted as abandoned.
+const FINISHING_GRACE_SECS: f64 = 1.0;
+
+/// The pure (no atomics, no I/O, no async) progress estimator -- see the
+/// module doc comment's "Progress and ETA" section. Fed the cumulative
+/// counters and the time of each sampler tick, so its behaviour is
+/// unit-testable against synthetic sequences instead of real wall-clock
+/// runs.
 struct EtaEstimator {
-    total_small_files: u64,
-    total_large_bytes: u64,
-    small_rate: RateEma,
-    large_rate: RateEma,
-    last_small_done: u64,
-    last_large_done: u64,
+    totals: RegimeTotals,
+    small: Regime,
+    large: Regime,
+    /// Both regimes' bytes together: the displayed speed.
+    bytes: Regime,
+    last_tick: Option<f64>,
+    /// When (wall clock) any counter last moved.
+    last_move: Option<f64>,
+    /// `bytes`' clock reading when any counter last moved: what a stall is
+    /// measured against (it only advances while something is copying).
+    last_move_clock: f64,
     last_reported: Option<u64>,
-    /// `true` once this tick's report is a same-or-lower-than-`last_reported`
-    /// value has NOT yet happened since the last increase -- i.e. whether
-    /// the *next* increase, if any, must be clamped. See `sample`'s doc
-    /// comment.
+    /// Whether the previous report was an increase (the next may not be).
     backward_pending: bool,
+    /// `(reported ETA, wall clock)` when the current climb began.
+    climb_from: Option<(u64, f64)>,
+    /// When (wall clock) every copy had been handed over.
+    finishing_since: Option<f64>,
+    /// When the finishing stage was last left (see
+    /// [`FINISHING_GRACE_SECS`]).
+    finishing_left: Option<f64>,
 }
 
 impl EtaEstimator {
-    fn new(total_small_files: u64, total_large_bytes: u64) -> Self {
+    fn new(totals: RegimeTotals) -> Self {
         EtaEstimator {
-            total_small_files,
-            total_large_bytes,
-            small_rate: RateEma::default(),
-            large_rate: RateEma::default(),
-            last_small_done: 0,
-            last_large_done: 0,
+            totals,
+            small: Regime::default(),
+            large: Regime::default(),
+            bytes: Regime::default(),
+            last_tick: None,
+            last_move: None,
+            last_move_clock: 0.0,
             last_reported: None,
             backward_pending: false,
+            climb_from: None,
+            finishing_since: None,
+            finishing_left: None,
         }
     }
 
-    /// Folds one 100ms tick's cumulative regime-done counters into the
-    /// estimator and returns the ETA (in whole seconds) to report for this
-    /// tick, or `None` if a regime with outstanding work has no rate
-    /// estimate yet.
+    /// Folds one tick, at `now` seconds since the job started, into the
+    /// estimator.
     ///
-    /// Backward-run rule (T-5.1.11's own AC, verbatim: "never runs
-    /// backwards for more than one sample"): if this tick's freshly
-    /// computed estimate is strictly greater than the *previously
-    /// reported* value, it is allowed through once: `last_reported`
-    /// updates to the new, higher value, but a note is kept that the next
-    /// increase (if any) must be suppressed. If the very next tick would
-    /// also increase, the increase is dropped and `last_reported` is
-    /// repeated unchanged instead -- so any real slowdown is still visible
-    /// (one honest jump), but the value can never climb two ticks running.
-    /// Any tick whose estimate is flat or lower clears the pending flag,
-    /// so a later, separate slowdown gets its own one free jump again.
-    ///
-    /// `small_active`/`large_active` (added alongside the accelerated-copy
-    /// incremental-progress fix): whether at least one `copy_file_step`
-    /// attempt of that regime is genuinely mid-flight right now (see
-    /// `ActiveGuard`'s own doc comment). Before this fix, a zero-delta tick
-    /// was *always* skipped -- correct for a real barrier pause (no copy of
-    /// this regime is running at all, so freezing the rate instead of
-    /// decaying it towards zero avoids a spurious ETA spike right as the
-    /// job resumes, T-5.1.11's own original AC), but *wrong* once
-    /// `accelerated_copy` started reporting in coarse ~64 MiB bursts
-    /// (T-5.1.4/the incremental-progress fix): most 100ms ticks during an
-    /// otherwise-healthy copy are legitimately zero-delta too, and
-    /// excluding all of them from the average means the EMA is computed
-    /// only over the "burst" instants -- each of which overstates the true
-    /// rate, since it's crediting several real 100ms-widths of transfer to
-    /// one tick. The result was a systematically over-optimistic ETA that
-    /// stayed "stuck" on a too-low number for far longer than that number
-    /// implied. Now: a zero-delta tick while the regime is `_active` feeds
-    /// an honest `0.0` into the same EWMA (a real data point, not an
-    /// exclusion), so the average correctly reflects the gaps between
-    /// bursts, not just the bursts themselves; a zero-delta tick while
-    /// *inactive* still holds the rate steady exactly as before.
-    fn sample(
-        &mut self,
-        small_done: u64,
-        large_done: u64,
-        small_active: bool,
-        large_active: bool,
-    ) -> Option<u64> {
-        let small_delta = small_done.saturating_sub(self.last_small_done);
-        let large_delta = large_done.saturating_sub(self.last_large_done);
-        self.last_small_done = small_done;
-        self.last_large_done = large_done;
+    /// - **Rate.** Each regime (files/s for small files, bytes/s for large
+    ///   ones, bytes/s for the displayed speed) is a [`SlidingRate`] on
+    ///   its own [`Regime`] clock; empty ticks do not decay it.
+    /// - **ETA.** The larger of the two regimes' ETAs (they share one
+    ///   worker pool, so the job ends when the slower one does); `None`
+    ///   until every regime with work left has a rate.
+    /// - **Stall.** Something is being copied but no counter has moved for
+    ///   max([`STALL_FLOOR_SECS`], [`STALL_GAP_FACTOR`] × the usual gap):
+    ///   the ETA holds its last value and the speed is not shown.
+    ///   Extrapolating a rate through a stall is what made the ETA explode.
+    ///   `stalled_ms` is set only after the first progress report and when
+    ///   nothing is being waited for (`tick.waiting`: a flush running, a
+    ///   conflict prompt open): copies that stop while the disk writes back
+    ///   are waiting for it, not stuck.
+    /// - **Finishing.** Every copy step has been handed over or abandoned
+    ///   (counted, not summed in bytes, so a source that changed size
+    ///   since planning does not move it) and the job is still running --
+    ///   batched copies waiting for their flush, metadata steps: no ETA --
+    ///   "0:00" would be a promise the flush does not keep -- and
+    ///   `finishing_ms` counts the time spent so. It keeps counting while
+    ///   the job is paused: a pause flushes the window at once
+    ///   (`wait_out_pause`), and that flush runs on.
+    /// - **Climb.** T-5.1.11's AC, "never runs backwards for more than one
+    ///   sample": an increase is allowed only after a sample that was not
+    ///   one, and is capped at [`ETA_CLIMB_PER_SEC`] of the value the climb
+    ///   started from per second, so even a long climb is linear.
+    fn sample(&mut self, tick: Tick) -> Estimate {
+        let Tick {
+            now,
+            small_done,
+            large_done,
+            bytes_done,
+            small_active,
+            large_active,
+            waiting,
+            small_abandoned,
+            large_abandoned,
+            copy_steps_settled,
+        } = tick;
+        let dt = self.last_tick.map_or(0.0, |last| (now - last).max(0.0));
+        self.last_tick = Some(now);
+        let copying = small_active || large_active;
+        let small_moved = self.small.advance(dt, small_active, small_done);
+        let large_moved = self.large.advance(dt, large_active, large_done);
+        let bytes_moved = self.bytes.advance(dt, copying, bytes_done);
+        if small_moved || large_moved || bytes_moved {
+            self.last_move = Some(now);
+            self.last_move_clock = self.bytes.clock;
+        }
 
-        self.small_rate.update(small_delta, small_active);
-        self.large_rate.update(large_delta, large_active);
+        let usual_gap = [&self.small, &self.large, &self.bytes]
+            .iter()
+            .filter_map(|r| r.rate.gap_ema)
+            .fold(0.0, f64::max);
+        let stall_after = STALL_FLOOR_SECS.max(STALL_GAP_FACTOR * usual_gap);
+        let quiet = copying && self.bytes.clock - self.last_move_clock > stall_after;
+        // Never before the first report: until then there is no rate to
+        // measure "no progress" against (the UI says "waiting…").
+        let stalled_ms = self
+            .last_move
+            .filter(|_| quiet && !waiting)
+            .map(|at| ((now - at).max(0.0) * 1000.0).round() as u64);
 
-        let remaining_small = self.total_small_files.saturating_sub(small_done);
-        let remaining_large = self.total_large_bytes.saturating_sub(large_done);
-
-        let small_eta = if remaining_small == 0 {
-            Some(0.0)
+        let recently_moved = self
+            .last_move
+            .is_some_and(|at| now - at <= RATE_LINGER_SECS);
+        let throughput = if (copying && !quiet) || recently_moved {
+            self.bytes.rate.rate().unwrap_or(0.0).round() as u64
         } else {
-            self.small_rate
-                .rate()
-                .filter(|r| *r > 0.0)
-                .map(|r| remaining_small as f64 / r)
-        };
-        let large_eta = if remaining_large == 0 {
-            Some(0.0)
-        } else {
-            self.large_rate
-                .rate()
-                .filter(|r| *r > 0.0)
-                .map(|r| remaining_large as f64 / r)
+            0
         };
 
-        // `max`, not `+`: both regimes are drained by the same shared,
-        // `concurrency`-bounded worker pool (see the module doc comment's
-        // "Concurrency model" section), not two independent resource
-        // lanes -- each regime's own observed rate already reflects
-        // whatever share of the pool it's actually been getting while
-        // sharing it with the other regime. The job as a whole finishes
-        // once the slower-to-clear regime clears, not after the sum of
-        // both as if they ran one after the other.
-        let raw = match (small_eta, large_eta) {
+        // What is left, with what will never come taken off; `done` may
+        // overshoot (a source that grew), hence saturating.
+        let remaining_small = self
+            .totals
+            .small_files
+            .saturating_sub(small_abandoned)
+            .saturating_sub(small_done);
+        let remaining_large = self
+            .totals
+            .large_bytes
+            .saturating_sub(large_abandoned)
+            .saturating_sub(large_done);
+        let copy_steps = self.totals.copy_steps;
+        let settled = copy_steps > 0 && copy_steps_settled >= copy_steps;
+        if settled {
+            self.finishing_left = None;
+            self.finishing_since.get_or_insert(now);
+        } else if self.finishing_since.is_some() {
+            let left = *self.finishing_left.get_or_insert(now);
+            if now - left > FINISHING_GRACE_SECS {
+                self.finishing_since = None;
+                self.finishing_left = None;
+            }
+        }
+        if let Some(since) = self.finishing_since {
+            self.last_reported = None;
+            self.backward_pending = false;
+            self.climb_from = None;
+            return Estimate {
+                throughput,
+                eta_secs: None,
+                stalled_ms: None,
+                finishing_ms: Some(((now - since) * 1000.0).round() as u64),
+            };
+        }
+
+        if quiet {
+            return Estimate {
+                throughput: 0,
+                eta_secs: self.last_reported,
+                stalled_ms,
+                finishing_ms: None,
+            };
+        }
+
+        let raw = match (
+            self.small.eta(remaining_small),
+            self.large.eta(remaining_large),
+        ) {
             (Some(s), Some(l)) => Some(s.max(l).round() as u64),
             _ => None,
         };
-
         let reported = match (raw, self.last_reported) {
             (Some(raw), Some(last)) if raw > last => {
-                if self.backward_pending {
-                    // This suppressed tick itself "pays for" one more
-                    // increase -- reset the flag here, not only on a flat
-                    // -or-lower tick. Without this, a *sustained* climb
-                    // (every raw value strictly higher than the last, which
-                    // this fix's own active-zero-delta decay makes a real,
-                    // common case -- see `ActiveGuard`'s doc comment) would
-                    // set `backward_pending` once and then never see a
-                    // flat-or-lower tick to clear it, freezing the reported
-                    // value forever instead of merely slowing its climb.
-                    // Resetting here instead produces an alternating
-                    // allow/suppress/allow/... pattern for a sustained
-                    // climb -- still never two *reported* increases back to
-                    // back (this arm only ever fires right after an
-                    // allowed increase, so the suppressed tick's own
-                    // neighbor pair is a flat, never a second increase),
-                    // but the real trend keeps surfacing every other tick
-                    // instead of vanishing.
+                let (from, since) = *self.climb_from.get_or_insert((last, now));
+                let slope = (ETA_CLIMB_PER_SEC * from as f64).max(1.0);
+                let allowed = (from as f64 + slope * (now - since)).floor() as u64;
+                let capped = raw.min(allowed);
+                if self.backward_pending || capped <= last {
                     self.backward_pending = false;
                     Some(last)
                 } else {
                     self.backward_pending = true;
-                    Some(raw)
+                    Some(capped)
                 }
             }
             (Some(raw), _) => {
                 self.backward_pending = false;
+                self.climb_from = None;
                 Some(raw)
             }
-            (None, _) => None,
+            (None, _) => {
+                self.backward_pending = false;
+                self.climb_from = None;
+                None
+            }
         };
         self.last_reported = reported;
-        reported
+        Estimate {
+            throughput,
+            eta_secs: reported,
+            stalled_ms: None,
+            finishing_ms: None,
+        }
     }
 }
 
@@ -916,12 +1230,19 @@ pub async fn execute(
     // No window could be started: every copy is made durable on its own,
     // which keeps the guarantee at the per-file price.
     let durable_publish = durable_publish || (wants_window && sync_window.is_none());
+    let counters = ProgressCounters {
+        window_flushes: sync_window
+            .as_ref()
+            .map(SyncWindow::flush_gauge)
+            .unwrap_or_default(),
+        ..ProgressCounters::default()
+    };
     let ctx = ExecutorContext {
         fs,
         job_id,
         journal,
         control,
-        counters: Arc::new(ProgressCounters::default()),
+        counters: Arc::new(counters),
         events: events.clone(),
         outcomes: Arc::new(Mutex::new(HashMap::new())),
         default_conflict,
@@ -931,7 +1252,7 @@ pub async fn execute(
         sync_window,
     };
 
-    let (total_small_files, total_large_bytes) = regime_totals(&plan.steps);
+    let totals = regime_totals(&plan.steps);
     // Held in an abort-on-drop guard: if a worker panics (its `expect`
     // below re-raises the panic here) or this future is dropped, the
     // sampler must not live on, sending samples for a job that is gone.
@@ -939,8 +1260,7 @@ pub async fn execute(
         job_id,
         Arc::clone(&ctx.counters),
         events.clone(),
-        total_small_files,
-        total_large_bytes,
+        totals,
     )));
 
     let mut report = JobReport {
@@ -1173,6 +1493,7 @@ async fn run_batch(
         if let Err(e) = ctx.journal.append_all(intents).await {
             for (i, step) in plan.steps[window_start..end].iter().enumerate() {
                 let step_index = (window_start + i) as u32;
+                ctx.counters.abandon(step);
                 apply_outcome(
                     report,
                     step_index,
@@ -1353,6 +1674,7 @@ async fn run_step_with_retry(
                     })
                     .await
                 {
+                    ctx.counters.abandon(step);
                     return StepRun::Done(StepOutcome::Failed(StepFailure {
                         step_index,
                         path: step_primary_path(step),
@@ -1442,6 +1764,11 @@ async fn run_step_with_retry(
                 }),
             }
         };
+        // Progress only: a copy decided any way but `Succeeded` is never
+        // handed over, so the estimate stops waiting for it.
+        if !matches!(outcome, StepOutcome::Succeeded) {
+            ctx.counters.abandon(step);
+        }
         remove_abandoned_partials(ctx, step, &mut abandoned_partials).await;
         // T-10.2.1 crash point: the step's side effect is finished (or was
         // skipped/failed) and its `Completion` has not been handed to the
@@ -2114,7 +2441,12 @@ async fn resolve_conflict(
         source_meta,
         dest_meta,
     };
-    let resolution = resolver.resolve(&prompt);
+    // Waiting for the user, not stalled: a per-file copy keeps its copy
+    // slot (and so reads as "copying") while its prompt is open.
+    let resolution = {
+        let _waiting = ActiveGuard::new(&ctx.counters.awaiting_answer);
+        resolver.resolve(&prompt)
+    };
     if resolution.scope == ConflictScope::AllRemaining {
         *ctx.sticky_conflict.lock().unwrap() = Some(resolution.clone());
     }
@@ -2308,7 +2640,11 @@ async fn symlink_step(
     if ctx.durable_publish
         && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
         && let Some(parent) = link_path.parent()
-        && let Err(e) = ctx.fs.sync(&parent).await
+        && let Err(e) = {
+            // Writing, not stalled, for the progress estimate.
+            let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+            ctx.fs.sync(&parent).await
+        }
     {
         return Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
             step_index,
@@ -2321,7 +2657,8 @@ async fn symlink_step(
     }
     if matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
         // The live "n/m files" counter, for the same reason `apply_outcome`
-        // counts a link in the final report.
+        // counts a link in the final report. Copied and on disk at once.
+        ctx.counters.files_copied.fetch_add(1, Ordering::Relaxed);
         ctx.counters.files_done.fetch_add(1, Ordering::Relaxed);
     }
     Ok(attempt)
@@ -2844,7 +3181,11 @@ async fn copy_file_step(
             // published (the naive fallback below needs no such call: its
             // `AsyncWriteCommit::commit` already `fsync`s what it staged).
             if ctx.durable_publish
-                && let Err(e) = ctx.fs.sync(&partial).await
+                && let Err(e) = {
+                    // Writing, not stalled, for the progress estimate.
+                    let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+                    ctx.fs.sync(&partial).await
+                }
             {
                 let credited = expected_size.max(credited_this_attempt.load(Ordering::Relaxed));
                 ctx.counters
@@ -2950,6 +3291,10 @@ async fn copy_file_step(
                 .fetch_sub(credited_total, Ordering::Relaxed);
         }
     };
+
+    // Copied, not yet complete: the credit is handed back on every way
+    // out of this function except a `Succeeded` attempt, below.
+    let copied_credit = CopiedCredit::new(&ctx.counters, is_small_file(expected_size));
 
     // T-10.2.1 crash point: the partial holds the complete content and has
     // not been renamed onto the destination yet.
@@ -3073,7 +3418,11 @@ async fn copy_file_step(
         };
         if let Err(e) = answer {
             // Same as the per-file path below: reported, never retried (a
-            // redo would only collide with the file just published).
+            // redo would only collide with the file just published). The
+            // progress counters give its bytes back, like every attempt
+            // that does not end `Succeeded`: the step's size is then
+            // counted once, as abandoned (`ProgressCounters::abandon`).
+            take_back_credit();
             return Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
                 step_index,
                 path: Some(published_at.clone()),
@@ -3087,13 +3436,18 @@ async fn copy_file_step(
     }
     if ctx.durable_publish
         && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
-        && let Err(e) = ctx.fs.sync(&published_dir).await
+        && let Err(e) = {
+            // Writing, not stalled, for the progress estimate.
+            let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+            ctx.fs.sync(&published_dir).await
+        }
     {
         // The content is durable and published, but the directory entry
         // naming it is not known to be. Reported as a failure, never
         // retried (a redo would only collide with the file just
         // published): the gated source removal then does not run, which
-        // is the whole point.
+        // is the whole point. Its progress credit goes back as above.
+        take_back_credit();
         return Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
             step_index,
             path: Some(dest.clone()),
@@ -3105,6 +3459,7 @@ async fn copy_file_step(
     }
     match &attempt {
         StepAttempt::Done(StepOutcome::Succeeded) => {
+            copied_credit.keep();
             ctx.counters.files_done.fetch_add(1, Ordering::Relaxed);
             // `bytes_done`/`large_bytes_done` are no longer touched here:
             // both the accelerated path (via `on_progress` above, plus its
@@ -3113,26 +3468,20 @@ async fn copy_file_step(
             // attempt took) have already credited this file's bytes
             // incrementally by the time execution reaches this point.
             // Crediting `expected_size` again here would double-count
-            // every successful copy.
-            //
-            // T-5.1.11: `small_files_done` is a real, unrelated, one-
-            // per-file counter (not bytes) that `EtaEstimator`'s small-file
-            // regime tracks by count rather than by size, so it still
-            // needs an explicit increment regardless of which copy path
-            // was used.
-            if is_small_file(expected_size) {
-                ctx.counters
-                    .small_files_done
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            // every successful copy. The small regime's file count is
+            // `small_files_copied`, credited by `copied_credit` when the
+            // content was complete and kept just above.
         }
         StepAttempt::Done(StepOutcome::Skipped { .. }) => {
             // Not published anywhere -- clean up the staged copy so a
             // skipped step doesn't leave an orphaned `.duet-partial-*`
             // file behind.
+            take_back_credit();
             let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
         }
-        _ => {}
+        // Failed (a conflict answer that could not be applied) or
+        // interrupted during the publish: nothing of this attempt counts.
+        _ => take_back_credit(),
     }
     Ok(attempt)
 }
@@ -3262,7 +3611,12 @@ async fn naive_copy(
             duet_vfs::failpoint::hit("copy.mid_write", u64::from(step_index));
         }
     }
-    if let Err(e) = writer.commit().await {
+    // The commit `fsync`s what was staged: on a slow disk the longest part
+    // of the copy, with no bytes reported -- writing, not stalled.
+    let flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+    let committed = writer.commit().await;
+    drop(flushing);
+    if let Err(e) = committed {
         // Nothing was published; take this attempt's credit back so a
         // retry does not count the file twice.
         ctx.counters.bytes_done.fetch_sub(copied, Ordering::Relaxed);
@@ -3508,57 +3862,66 @@ fn spawn_progress_sampler(
     job_id: JobId,
     counters: Arc<ProgressCounters>,
     events: mpsc::UnboundedSender<JobEvent>,
-    total_small_files: u64,
-    total_large_bytes: u64,
+    totals: RegimeTotals,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
-        let mut last_bytes = 0u64;
-        let mut eta = EtaEstimator::new(total_small_files, total_large_bytes);
-        // The *displayed* throughput number, smoothed by the same `RateEma`
-        // `EtaEstimator`'s own two per-regime rates use -- see `RateEma`'s
-        // own doc comment for why sharing the mechanism matters, and for
-        // why this call site always passes `decay_when_idle = true`
-        // (unlike `EtaEstimator`'s own per-regime rates): driven by
-        // combined `bytes_done` (both regimes together, matching what's
-        // actually shown as "bytes done"), this rate must trend towards
-        // zero the moment real progress stops, for any reason, so the
-        // speed reading never claims an idle job is still transferring
-        // data.
-        let mut throughput_rate = RateEma::default();
+        let mut eta = EtaEstimator::new(totals);
+        // Real elapsed time, not "one tick = 100 ms": a tick can be late
+        // (a busy runtime), and the sliding rate divides by time.
+        let started = tokio::time::Instant::now();
         loop {
             interval.tick().await;
+            // Acquire, and before `copy_steps_copied`: a step is counted
+            // abandoned (Release) only after its attempt handed its credit
+            // back, so this pair can show one step too few for a tick
+            // (which the finishing grace absorbs), never one too many.
+            let abandoned_copy_steps = counters.abandoned_copy_steps.load(Ordering::Acquire);
+            let copy_steps_copied = counters.copy_steps_copied.load(Ordering::Relaxed);
+            let small_abandoned = counters.abandoned_small_files.load(Ordering::Relaxed);
+            let large_abandoned = counters.abandoned_large_bytes.load(Ordering::Relaxed);
             let bytes_done = counters.bytes_done.load(Ordering::Relaxed);
             let files_done = counters.files_done.load(Ordering::Relaxed);
-            let small_files_done = counters.small_files_done.load(Ordering::Relaxed);
+            let files_copied = counters.files_copied.load(Ordering::Relaxed);
+            let small_files_copied = counters.small_files_copied.load(Ordering::Relaxed);
             let large_bytes_done = counters.large_bytes_done.load(Ordering::Relaxed);
             let small_active = counters.small_active.load(Ordering::Relaxed) > 0;
             let large_active = counters.large_active.load(Ordering::Relaxed) > 0;
-            let bytes_delta = bytes_done.saturating_sub(last_bytes);
-            last_bytes = bytes_done;
-            // Always decay on a zero-delta tick, active or not -- see
-            // `throughput_rate`'s own doc comment above and `RateEma`'s.
-            throughput_rate.update(bytes_delta, true);
-            let throughput = throughput_rate.rate().unwrap_or(0.0).round() as u64;
-            let eta_secs = eta.sample(
-                small_files_done,
-                large_bytes_done,
+            let awaiting_sync = counters.awaiting_sync.load(Ordering::Relaxed);
+            // Not "anything parked in the window" (that is nearly always
+            // true under batched durability): a flush actually running.
+            let waiting = counters.inline_syncs.load(Ordering::Relaxed) > 0
+                || counters.window_flushes.load(Ordering::Relaxed) > 0
+                || counters.awaiting_answer.load(Ordering::Relaxed) > 0;
+            let estimate = eta.sample(Tick {
+                now: started.elapsed().as_secs_f64(),
+                small_done: small_files_copied,
+                large_done: large_bytes_done,
+                bytes_done,
                 small_active,
                 large_active,
-            );
+                waiting,
+                small_abandoned,
+                large_abandoned,
+                copy_steps_settled: copy_steps_copied + abandoned_copy_steps,
+            });
             let current = counters.current_file();
-            let files_awaiting_sync =
-                u32::try_from(counters.awaiting_sync.load(Ordering::Relaxed)).unwrap_or(u32::MAX);
+            let files_awaiting_sync = u32::try_from(awaiting_sync).unwrap_or(u32::MAX);
             let snapshot = ProgressSnapshot {
                 files_done,
+                // Loaded separately: a file counted in `files_done` since
+                // `files_copied` was read is copied too.
+                files_copied: files_copied.max(files_done),
                 bytes_done,
                 current_file_step: current.step,
                 current_file_bytes_done: current.bytes_done,
                 current_file_bytes_total: current.bytes_total,
                 files_in_flight: current.active,
                 files_awaiting_sync,
-                throughput_bytes_per_sec: throughput,
-                eta_secs,
+                throughput_bytes_per_sec: estimate.throughput,
+                eta_secs: estimate.eta_secs,
+                stalled_ms: estimate.stalled_ms,
+                finishing_ms: estimate.finishing_ms,
             };
             if events
                 .send(JobEvent::Progress { job_id, snapshot })
@@ -5055,10 +5418,51 @@ mod tests {
 
     // ---- T-5.1.11: progress and ETA --------------------------------------
 
+    /// An estimator for `small_files` small copies and one large copy of
+    /// `large_bytes` (none if `0`). Ticks that leave `copy_steps_settled`
+    /// at `0` never reach the finishing stage.
+    fn est(small_files: u64, large_bytes: u64) -> EtaEstimator {
+        EtaEstimator::new(RegimeTotals {
+            small_files,
+            large_bytes,
+            copy_steps: small_files + u64::from(large_bytes > 0),
+        })
+    }
+
+    /// A tick of a large-files-only copy at `now`, `large_done` bytes in,
+    /// the copy in flight.
+    fn large_tick(now: f64, large_done: u64) -> Tick {
+        Tick {
+            now,
+            large_done,
+            bytes_done: large_done,
+            large_active: true,
+            ..Tick::default()
+        }
+    }
+
+    /// Feeds `eta` ticks every 100 ms from `from` to `to` (exclusive) with
+    /// the counters at `done`, the copy in flight; returns the estimates.
+    fn quiet_ticks(eta: &mut EtaEstimator, from: f64, to: f64, done: u64) -> Vec<Estimate> {
+        let mut out = Vec::new();
+        let mut at = from;
+        while at < to - 1e-9 {
+            out.push(eta.sample(large_tick(at, done)));
+            at += 0.1;
+        }
+        out
+    }
+
     #[test]
     fn eta_is_none_before_any_regime_has_a_rate() {
-        let mut eta = EtaEstimator::new(10, 1_000_000);
-        assert_eq!(eta.sample(0, 0, true, true), None);
+        let mut eta = est(10, 1_000_000);
+        let estimate = eta.sample(Tick {
+            small_active: true,
+            large_active: true,
+            ..Tick::default()
+        });
+        assert_eq!(estimate.eta_secs, None);
+        assert_eq!(estimate.throughput, 0);
     }
 
     /// Outstanding work in *both* regimes, but only one has produced a rate
@@ -5067,15 +5471,25 @@ mod tests {
     /// report a number that only accounts for half the job.
     #[test]
     fn eta_is_none_while_only_one_of_two_regimes_with_outstanding_work_has_a_rate() {
-        let mut eta = EtaEstimator::new(1_000, 1_000_000);
+        let mut eta = est(1_000, 1_000_000);
+        let both = |now, small_done, large_done| Tick {
+            now,
+            small_done,
+            large_done,
+            bytes_done: large_done,
+            small_active: true,
+            large_active: true,
+            ..Tick::default()
+        };
+        eta.sample(both(0.0, 0, 0));
         assert_eq!(
-            eta.sample(0, 100_000, true, true),
+            eta.sample(both(0.1, 0, 100_000)).eta_secs,
             None,
             "large moved, small hasn't"
         );
         assert!(
-            eta.sample(50, 200_000, true, true).is_some(),
-            "both regimes have now produced at least one real delta"
+            eta.sample(both(0.2, 50, 200_000)).eta_secs.is_some(),
+            "both regimes have now produced at least one report"
         );
     }
 
@@ -5084,21 +5498,23 @@ mod tests {
     /// waiting for a rate that regime will never produce.
     #[test]
     fn eta_ignores_a_regime_with_no_outstanding_work() {
-        let mut eta = EtaEstimator::new(1_000, 0);
-        // No large-regime work is planned at all, so it can never be
-        // genuinely "active" -- `large_active: false` throughout.
-        assert_eq!(eta.sample(0, 0, true, false), None);
-        // 10 files in one 100ms tick -> 100 files/sec instantaneous rate;
-        // 990 remaining / 100/s = 9.9s, rounds to 10. The empty large
-        // regime contributes a fixed `Some(0.0)` and never blocks this.
-        assert_eq!(eta.sample(10, 0, true, false), Some(10));
+        let mut eta = est(1_000, 0);
+        let small = |now, small_done| Tick {
+            now,
+            small_done,
+            small_active: true,
+            ..Tick::default()
+        };
+        assert_eq!(eta.sample(small(0.0, 0)).eta_secs, None);
+        // 10 files in 100 ms -> 100 files/s; 990 remaining / 100/s = 9.9 s,
+        // rounds to 10. The empty large regime never blocks this.
+        assert_eq!(eta.sample(small(0.1, 10)).eta_secs, Some(10));
     }
 
-    /// Constant, non-adversarial per-tick progress in both regimes -- the
-    /// EWMA reaches its fixed point immediately (a constant instantaneous
-    /// rate blended with itself via `alpha` is still that same rate), so
-    /// the reported ETA should land very close to the true remaining time
-    /// computed directly from the (known, constant) rates. This is the
+    /// Constant, non-adversarial per-tick progress in both regimes: the
+    /// windowed rate is exactly the true rate, so the reported ETA should
+    /// land very close to the true remaining time computed directly from
+    /// the (known, constant) rates. This is the
     /// arithmetic half of T-5.1.11's own AC ("within 20% after 10s") --
     /// [`verify_throughput_overhead_is_measured_and_documented`]'s sibling
     /// `DUET_BENCH_ETA_ACCURACY`-gated test below covers the real-I/O,
@@ -5110,16 +5526,28 @@ mod tests {
         // own 1 MiB, so this is a genuine mixed-regime scenario.
         let total_small_files = 100_000u64;
         let total_large_bytes = 2_000_000_000u64; // ~1.9 GiB
-        let mut eta = EtaEstimator::new(total_small_files, total_large_bytes);
+        let mut eta = est(total_small_files, total_large_bytes);
 
         let mut small_done = 0u64;
         let mut large_done = 0u64;
         let mut last = None;
         // 100 ticks = 10s, matching the AC's own "after the first 10s".
-        for _ in 0..100 {
-            small_done += 20;
-            large_done += 2_000_000;
-            last = eta.sample(small_done, large_done, true, true);
+        for i in 0..=100 {
+            if i > 0 {
+                small_done += 20;
+                large_done += 2_000_000;
+            }
+            last = eta
+                .sample(Tick {
+                    now: f64::from(i) * 0.1,
+                    small_done,
+                    large_done,
+                    bytes_done: large_done,
+                    small_active: true,
+                    large_active: true,
+                    ..Tick::default()
+                })
+                .eta_secs;
         }
 
         let small_rate = 200.0; // files/sec
@@ -5138,31 +5566,31 @@ mod tests {
     }
 
     /// T-5.1.11's own AC, verbatim: "never runs backwards for more than one
-    /// sample." Establishes a fast rate, then feeds several consecutively
-    /// *slower* (but still nonzero -- a real slowdown, not a barrier-step
-    /// pause) ticks in a row, which pulls the EWMA down and would otherwise
-    /// make the raw ETA climb every single tick. Across the reported
-    /// sequence, no value may be strictly greater than the one immediately
-    /// before it more than once in a row.
+    /// sample." Establishes a fast rate, then feeds a long run of *slower*
+    /// (but still nonzero -- a real slowdown, not a barrier-step pause)
+    /// ticks, which pulls the windowed rate down and makes the raw ETA
+    /// climb tick after tick. Across the reported sequence, no value may be
+    /// strictly greater than the one immediately before it more than once
+    /// in a row.
     #[test]
     fn eta_never_increases_for_more_than_one_consecutive_sample() {
-        let mut eta = EtaEstimator::new(0, 1_000_000_000);
+        let mut eta = est(0, 1_000_000_000);
         let mut large_done = 0u64;
         let mut reported = Vec::new();
+        let mut now = 0.0;
+        reported.push(eta.sample(large_tick(now, 0)).eta_secs);
 
-        // No small-regime work is planned at all (`EtaEstimator::new(0,
-        // ..)`), so it can never be genuinely "active" -- `small_active:
-        // false` throughout; the large regime is steadily copying the
-        // whole time, hence `large_active: true`.
-        // Warm up at a fast, steady rate (10 MiB/tick = 100 MiB/sec).
+        // Warm up at a fast, steady rate (10 MB/tick = 100 MB/s).
         for _ in 0..10 {
+            now += 0.1;
             large_done += 10_000_000;
-            reported.push(eta.sample(0, large_done, false, true));
+            reported.push(eta.sample(large_tick(now, large_done)).eta_secs);
         }
-        // Then a real, sustained slowdown: 1 MiB/tick for many ticks.
-        for _ in 0..30 {
+        // Then a real, sustained slowdown: 1 MB/tick for many ticks.
+        for _ in 0..150 {
+            now += 0.1;
             large_done += 1_000_000;
-            reported.push(eta.sample(0, large_done, false, true));
+            reported.push(eta.sample(large_tick(now, large_done)).eta_secs);
         }
 
         let values: Vec<u64> = reported.into_iter().flatten().collect();
@@ -5186,78 +5614,414 @@ mod tests {
         );
     }
 
-    /// The fix this test exists for: before it, a zero-delta tick was
-    /// *always* skipped, regardless of whether a copy was actually running
-    /// -- correct for a genuine barrier pause, wrong for a coarse-grained
-    /// accelerated copy whose `on_progress` calls land every few ticks
-    /// instead of every tick. Establishes a steady rate, then feeds several
-    /// zero-delta ticks with `large_active: true` (a copy is genuinely
-    /// mid-flight, just hasn't reported a chunk on these particular ticks)
-    /// and checks the reported ETA rises across them -- proof the rate is
-    /// actually decaying, not frozen.
+    /// Empty ticks while a copy is in flight (a 64 MiB `copy_file_range`
+    /// call that has not returned yet) are not evidence of a slower copy:
+    /// the rate is the reports', so neither the speed nor the ETA's basis
+    /// moves. The ETA counts down through them instead of climbing (the
+    /// per-tick EMA this replaced decayed ×0.7 on each one, so the ETA
+    /// rose between every two reports).
     #[test]
-    fn eta_decays_towards_zero_across_zero_delta_ticks_while_the_regime_is_active() {
-        let mut eta = EtaEstimator::new(0, 1_000_000_000);
+    fn an_empty_tick_does_not_decay_the_rate() {
+        let mut eta = est(0, 1_000_000_000);
         let mut large_done = 0u64;
-        // Warm up at 10 MiB/tick (100 MiB/sec) for a stable starting rate.
-        for _ in 0..10 {
+        eta.sample(large_tick(0.0, 0));
+        // 10 MB/tick (100 MB/s) for a second.
+        let mut warm = Estimate::default();
+        for i in 1..=10 {
             large_done += 10_000_000;
-            eta.sample(0, large_done, false, true);
+            warm = eta.sample(large_tick(f64::from(i) * 0.1, large_done));
         }
-        let warm = eta
-            .sample(0, large_done, false, true)
-            .expect("a warmed-up steady rate must report a real ETA");
+        let warm_eta = warm.eta_secs.expect("a steady rate must report an ETA");
+        assert_eq!(warm.throughput, 100_000_000);
 
-        // Several ticks with no new bytes, but the regime is *active* --
-        // a real copy syscall is in flight, just hasn't landed a chunk yet.
-        let mut last = warm;
-        let mut saw_an_increase = false;
-        for _ in 0..5 {
-            let next = eta
-                .sample(0, large_done, false, true)
-                .expect("an already-established rate must not vanish to None");
-            if next > last {
-                saw_an_increase = true;
-            }
+        let mut last = warm_eta;
+        for estimate in quiet_ticks(&mut eta, 1.1, 1.6, large_done) {
+            assert_eq!(
+                estimate.throughput, warm.throughput,
+                "the speed moved on an empty tick: {estimate:?}"
+            );
+            let next = estimate
+                .eta_secs
+                .expect("an established rate must not vanish");
+            assert!(
+                next <= last,
+                "the ETA rose on an empty tick: {last} -> {next}"
+            );
+            assert_eq!(estimate.stalled_ms, None);
             last = next;
         }
+    }
+
+    /// A zero-delta tick while the regime is *inactive* (no copy of this
+    /// regime is running at all -- a genuine barrier pause between steps,
+    /// e.g. waiting on `SetMeta`/`Verify`) holds the ETA exactly steady:
+    /// the regime's clock is stopped, so nothing counts down or towards a
+    /// stall either.
+    #[test]
+    fn eta_holds_steady_across_zero_delta_ticks_while_the_regime_is_inactive() {
+        let mut eta = est(0, 1_000_000_000);
+        let mut large_done = 0u64;
+        eta.sample(large_tick(0.0, 0));
+        let mut warm = None;
+        for i in 1..=10 {
+            large_done += 10_000_000;
+            warm = eta
+                .sample(large_tick(f64::from(i) * 0.1, large_done))
+                .eta_secs;
+        }
+        let warm = warm.expect("a warmed-up steady rate must report a real ETA");
+
+        // Now a real barrier pause, 30 s long: nothing of this regime runs.
+        for i in 0..300 {
+            let estimate = eta.sample(Tick {
+                large_active: false,
+                ..large_tick(1.1 + f64::from(i) * 0.1, large_done)
+            });
+            assert_eq!(
+                estimate.eta_secs,
+                Some(warm),
+                "ETA moved during a genuine barrier pause (regime inactive)"
+            );
+            assert_eq!(estimate.stalled_ms, None, "a barrier pause is not a stall");
+        }
+    }
+
+    /// The G3 test-day shape (2026-12-19: 17 files, 2.1 GB, four copies
+    /// sharing a rotating ext4 disk): `copy_file_range` reports in 64 MiB
+    /// lumps that land 1 to 4 s apart. The old estimator showed an ETA
+    /// running 3 s → 47 s → 8 704 180 s and back. After the first 10 s
+    /// every reported ETA must stay within a factor of two of the true
+    /// remaining time at the true average rate, the speed must never fall
+    /// below half the slowest lump's own rate, and nothing is a stall.
+    #[test]
+    fn sixty_four_mib_lumps_seconds_apart_keep_the_eta_in_a_sane_band() {
+        const LUMP: u64 = 64 * 1024 * 1024;
+        const TOTAL: u64 = 2_100_000_000;
+        let gaps = [1.0, 3.5, 2.0, 4.0, 1.5, 3.0, 1.0, 2.5, 4.0, 1.0];
+        let mean_gap = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        let true_rate = LUMP as f64 / mean_gap;
+
+        let mut eta = est(0, TOTAL);
+        let mut done = 0u64;
+        let mut next_lump_at = gaps[0];
+        let mut lump = 0usize;
+        let mut tick = 0u32;
+        let mut checked = 0u32;
+        loop {
+            let now = f64::from(tick) * 0.1;
+            if now + 1e-9 >= next_lump_at {
+                done = (done + LUMP).min(TOTAL);
+                lump += 1;
+                next_lump_at += gaps[lump % gaps.len()];
+            }
+            let estimate = eta.sample(large_tick(now, done));
+            if done == TOTAL {
+                break;
+            }
+            assert_eq!(
+                estimate.stalled_ms, None,
+                "a 4 s gap is not a stall, at {now:.1}s"
+            );
+            if now >= 10.0 {
+                let reported = estimate.eta_secs.expect("a rate after 10 s") as f64;
+                let truth = (TOTAL - done) as f64 / true_rate;
+                assert!(
+                    reported <= 2.0 * truth + 2.0 && reported >= 0.5 * truth - 2.0,
+                    "at {now:.1}s the ETA is {reported}s, the true remaining time {truth:.1}s"
+                );
+                assert!(
+                    estimate.throughput as f64 >= LUMP as f64 / 4.0 / 2.0,
+                    "at {now:.1}s the speed shown is {} B/s",
+                    estimate.throughput
+                );
+                checked += 1;
+            }
+            tick += 1;
+        }
         assert!(
-            saw_an_increase,
-            "ETA never rose across active zero-delta ticks -- the rate looks frozen, not decaying"
+            checked > 300,
+            "the copy ended too soon to test: {checked} ticks"
         );
     }
 
-    /// The regression-test twin of the one above: a zero-delta tick while
-    /// the regime is *inactive* (no copy of this regime is running at all
-    /// -- a genuine barrier pause between steps, e.g. waiting on `SetMeta`/
-    /// `Verify`) must still hold the rate exactly steady, precisely
-    /// T-5.1.11's own original behavior. Without this distinction, the fix
-    /// above would reintroduce the very bug T-5.1.11 was written to avoid:
-    /// an ETA that spikes upward during an ordinary barrier pause and has
-    /// to re-ramp back down once real copying resumes.
+    /// Once nothing is being copied, the speed shown is either the real
+    /// rate (for half a second) or nothing at all, never a decayed remnant
+    /// such as the "125 B/s" the G3 test day showed while the last files
+    /// flushed.
     #[test]
-    fn eta_holds_steady_across_zero_delta_ticks_while_the_regime_is_inactive() {
-        let mut eta = EtaEstimator::new(0, 1_000_000_000);
-        let mut large_done = 0u64;
-        for _ in 0..10 {
-            large_done += 10_000_000;
-            eta.sample(0, large_done, false, true);
+    fn the_speed_is_the_real_rate_or_nothing_never_a_decayed_remnant() {
+        let mut eta = est(0, 1_000_000_000);
+        eta.sample(large_tick(0.0, 0));
+        let mut done = 0;
+        for i in 1..=20 {
+            done += 10_000_000;
+            eta.sample(large_tick(f64::from(i) * 0.1, done));
         }
-        let warm = eta
-            .sample(0, large_done, false, true)
-            .expect("a warmed-up steady rate must report a real ETA");
+        for i in 0..300 {
+            let now = 2.1 + f64::from(i) * 0.1;
+            let estimate = eta.sample(Tick {
+                large_active: false,
+                ..large_tick(now, done)
+            });
+            assert!(
+                estimate.throughput == 0 || estimate.throughput == 100_000_000,
+                "at {now:.1}s the speed shown is {} B/s",
+                estimate.throughput
+            );
+            if now > 2.0 + RATE_LINGER_SECS + 0.1 {
+                assert_eq!(estimate.throughput, 0, "at {now:.1}s");
+            }
+        }
+    }
 
-        // Now a real barrier pause: nothing of this regime is running.
-        for _ in 0..10 {
-            let next = eta
-                .sample(0, large_done, false, false)
-                .expect("a held-steady rate must not vanish to None");
+    /// A copy in flight that reports nothing for longer than
+    /// max(5 s, 3 × its usual gap) is stalled: the ETA holds the last
+    /// value it had before, the speed is not shown, and `stalled_ms` says
+    /// how long nothing has moved -- unless a flush or a prompt is what the
+    /// copies wait for (same hold, no stall). The next report ends it.
+    #[test]
+    fn a_stall_holds_the_last_eta_and_hides_the_speed() {
+        for waiting in [false, true] {
+            let mut eta = est(0, 10_000_000_000);
+            let mut done = 0;
+            eta.sample(large_tick(0.0, 0));
+            let mut before = Estimate::default();
+            // A 10 MB report every second for 10 s.
+            for i in 1..=100 {
+                if i % 10 == 0 {
+                    done += 10_000_000;
+                }
+                before = eta.sample(large_tick(f64::from(i) * 0.1, done));
+            }
+            let held = before.eta_secs.expect("a steady rate");
+            let quiet: Vec<Estimate> = (101..300)
+                .map(|i| {
+                    eta.sample(Tick {
+                        waiting,
+                        ..large_tick(f64::from(i) * 0.1, done)
+                    })
+                })
+                .collect();
+            let resumed = eta.sample(large_tick(30.0, done + 10_000_000));
             assert_eq!(
-                next, warm,
-                "ETA moved during a genuine barrier pause (regime inactive) -- it must hold \
-                 exactly steady, matching T-5.1.11's own original AC"
+                resumed.stalled_ms, None,
+                "a report ends the stall: {resumed:?}"
+            );
+            assert!(resumed.throughput > 0, "{resumed:?}");
+            // Last report at 10.0 s; 10.0 + 5 s floor (the usual gap is 1 s).
+            for (i, estimate) in quiet.iter().enumerate() {
+                let now = 10.1 + i as f64 * 0.1;
+                if now < 15.0 - 1e-9 {
+                    assert_eq!(
+                        estimate.stalled_ms, None,
+                        "too early at {now:.1}s: {estimate:?}"
+                    );
+                } else if now > 15.2 {
+                    let expected = (!waiting).then(|| ((now - 10.0) * 1000.0).round() as u64);
+                    assert_eq!(
+                        estimate.stalled_ms.map(|ms| ms / 100),
+                        expected.map(|ms| ms / 100),
+                        "at {now:.1}s: {estimate:?}"
+                    );
+                    assert_eq!(estimate.throughput, 0, "at {now:.1}s");
+                    assert!(
+                        estimate.eta_secs.is_some_and(|e| e <= held),
+                        "the stall did not hold the ETA ({held}s before) at {now:.1}s: \
+                         {estimate:?}"
+                    );
+                    assert_eq!(
+                        estimate.eta_secs,
+                        quiet[quiet.len() - 1].eta_secs,
+                        "the held ETA moved"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every copy handed over, the job still running (batched copies
+    /// waiting for their group commit): no ETA, `finishing_ms` counting
+    /// from that moment, not stalled however long it lasts. A retry that
+    /// takes a copy back ends it once it has lasted past the grace; one
+    /// that is back within the grace does not restart the clock.
+    #[test]
+    fn all_copies_handed_over_is_the_finishing_stage() {
+        let mut eta = est(0, 100_000_000);
+        eta.sample(large_tick(0.0, 0));
+        for i in 1..=10u32 {
+            let estimate = eta.sample(Tick {
+                copy_steps_settled: u64::from(i == 10),
+                ..large_tick(f64::from(i) * 0.1, u64::from(i) * 10_000_000)
+            });
+            if i < 10 {
+                assert_eq!(estimate.finishing_ms, None);
+            } else {
+                assert_eq!(estimate.finishing_ms, Some(0));
+                assert_eq!(estimate.eta_secs, None, "no 0:00 while the flush runs");
+            }
+        }
+        let flushing = |now: f64, settled: u64| Tick {
+            large_active: false,
+            waiting: true,
+            copy_steps_settled: settled,
+            ..large_tick(now, 100_000_000)
+        };
+        for i in 1..=300u32 {
+            let estimate = eta.sample(flushing(1.0 + f64::from(i) * 0.1, 1));
+            assert_eq!(
+                estimate.finishing_ms,
+                Some(u64::from(i) * 100),
+                "{estimate:?}"
+            );
+            assert_eq!(estimate.eta_secs, None);
+            assert_eq!(estimate.stalled_ms, None);
+        }
+        // Out for half a second (inside the grace): the clock runs on.
+        assert!(eta.sample(flushing(31.1, 0)).finishing_ms.is_some());
+        assert_eq!(eta.sample(flushing(31.6, 1)).finishing_ms, Some(30_600));
+        // Out for good: the stage ends after the grace.
+        eta.sample(large_tick(31.7, 90_000_000));
+        let retried = eta.sample(large_tick(32.9, 90_000_000));
+        assert_eq!(retried.finishing_ms, None, "{retried:?}");
+    }
+
+    /// A copy skipped or failed is never handed over: its share comes off
+    /// the totals, so the ETA covers only what is left and the finishing
+    /// stage starts once the rest is in -- not never (G3 review).
+    #[test]
+    fn an_abandoned_copy_is_taken_off_the_totals() {
+        // Ten small files; the fifth is skipped after the first four.
+        let mut eta = est(10, 0);
+        let small = |now: f64, done: u64, abandoned: u64| Tick {
+            now,
+            small_done: done,
+            small_active: true,
+            small_abandoned: abandoned,
+            copy_steps_settled: done + abandoned,
+            ..Tick::default()
+        };
+        eta.sample(small(0.0, 0, 0));
+        for i in 1..=4u32 {
+            eta.sample(small(f64::from(i), u64::from(i), 0));
+        }
+        // 1 file/s, 5 left (not 6): 5 s.
+        assert_eq!(eta.sample(small(4.5, 4, 1)).eta_secs, Some(5));
+        let mut last = None;
+        for i in 5..=9u32 {
+            last = Some(eta.sample(small(f64::from(i), u64::from(i), 1)));
+        }
+        assert_eq!(last.unwrap().finishing_ms, Some(0), "{last:?}");
+    }
+
+    /// The finishing stage is decided by count, not bytes: a source that
+    /// shrank since planning (fewer bytes than planned) still finishes, and
+    /// one that grew (more bytes) does not start finishing while another
+    /// copy is still going.
+    #[test]
+    fn a_source_that_changed_size_does_not_move_the_finishing_stage() {
+        // Two large files of 100 MB planned.
+        let totals = RegimeTotals {
+            small_files: 0,
+            large_bytes: 200_000_000,
+            copy_steps: 2,
+        };
+        // Shrunk: both done at 150 MB in all.
+        let mut eta = EtaEstimator::new(totals);
+        eta.sample(large_tick(0.0, 0));
+        eta.sample(Tick {
+            copy_steps_settled: 1,
+            ..large_tick(1.0, 50_000_000)
+        });
+        let shrunk = eta.sample(Tick {
+            copy_steps_settled: 2,
+            ..large_tick(2.0, 150_000_000)
+        });
+        assert_eq!(shrunk.finishing_ms, Some(0), "{shrunk:?}");
+
+        // Grown: the first is 250 MB, the second still copying.
+        let mut eta = EtaEstimator::new(totals);
+        eta.sample(large_tick(0.0, 0));
+        let grown = eta.sample(Tick {
+            copy_steps_settled: 1,
+            ..large_tick(1.0, 250_000_000)
+        });
+        assert_eq!(grown.finishing_ms, None, "{grown:?}");
+    }
+
+    /// A credit taken back (a skipped or retried file) re-bases the window
+    /// rather than clearing it: the other copies' rate, and so the ETA,
+    /// stay (G3 review: "Skip all" over small files flickered to "--").
+    #[test]
+    fn a_counter_taken_back_keeps_the_rate() {
+        let mut eta = est(0, 1_000_000_000);
+        eta.sample(large_tick(0.0, 0));
+        let mut done = 0;
+        for i in 1..=20u32 {
+            done += 10_000_000;
+            eta.sample(large_tick(f64::from(i) * 0.1, done));
+        }
+        let before = eta.sample(large_tick(2.1, done));
+        done -= 30_000_000; // one attempt hands back 30 MB
+        let after = eta.sample(large_tick(2.2, done));
+        assert!(after.eta_secs.is_some(), "{after:?}");
+        assert_eq!(after.throughput, before.throughput, "{after:?}");
+        done += 10_000_000;
+        let next = eta.sample(large_tick(2.3, done));
+        assert!(next.eta_secs.is_some(), "{next:?}");
+        assert!(next.throughput > 0, "{next:?}");
+    }
+
+    /// Before the first report there is no "no progress" to speak of: a
+    /// copy that has reported nothing yet for a long time is not stalled
+    /// (the UI says "waiting…").
+    #[test]
+    fn nothing_is_stalled_before_the_first_report() {
+        let mut eta = est(0, 1_000_000_000);
+        for estimate in quiet_ticks(&mut eta, 0.0, 30.0, 0) {
+            assert_eq!(estimate.stalled_ms, None, "{estimate:?}");
+        }
+    }
+
+    /// A sudden hundredfold slowdown makes the raw ETA climb from ~90 s to
+    /// ~9 000 s within the rate window. The reported ETA may only climb
+    /// linearly: per second at most 10% of the value the climb started
+    /// from, and never two samples in a row.
+    #[test]
+    fn a_rising_eta_climbs_linearly_and_bounded() {
+        let mut eta = est(0, 10_000_000_000);
+        let mut done = 0;
+        let mut now = 0.0;
+        eta.sample(large_tick(now, 0));
+        let mut start = None;
+        for _ in 0..100 {
+            now += 0.1;
+            done += 10_000_000;
+            start = eta.sample(large_tick(now, done)).eta_secs;
+        }
+        let start = start.expect("a steady rate") as f64;
+        let climb_began = now;
+        let mut values = Vec::new();
+        for _ in 0..200 {
+            now += 0.1;
+            done += 100_000;
+            let reported = eta.sample(large_tick(now, done)).eta_secs.expect("a rate");
+            let bound = start + (0.1 * start).max(1.0) * (now - climb_began) + 1.0;
+            assert!(
+                (reported as f64) <= bound,
+                "at {now:.1}s the ETA is {reported}s, past the linear bound {bound:.0}s"
+            );
+            values.push(reported);
+        }
+        for triple in values.windows(3) {
+            assert!(
+                !(triple[1] > triple[0] && triple[2] > triple[1]),
+                "two increases in a row: {triple:?}"
             );
         }
+        assert!(
+            *values.last().unwrap() as f64 > start * 2.0,
+            "the slowdown never showed: {values:?}"
+        );
     }
 
     /// The most direct regression test for the live-UAT report this fix
@@ -5296,17 +6060,24 @@ mod tests {
         // positive (and the true-remaining-time math stays meaningful)
         // across every cycle sampled below, including the last one.
         let total_large_bytes = 10_000_000_000u64; // ~9.3 GiB
-        let mut eta = EtaEstimator::new(0, total_large_bytes);
+        let mut eta = est(0, total_large_bytes);
         let mut large_done = 0u64;
+        let mut tick = 0u32;
+        let mut sample = |eta: &mut EtaEstimator, large_done: u64| {
+            let estimate = eta.sample(large_tick(f64::from(tick) * 0.1, large_done));
+            tick += 1;
+            estimate.eta_secs
+        };
+        sample(&mut eta, 0);
 
         // Warm up for 10 cycles so the periodic steady state is reached
         // before any measurement starts.
         for _ in 0..10 {
-            large_done += BURST_BYTES;
-            eta.sample(0, large_done, false, true);
             for _ in 0..ZERO_TICKS_PER_BURST {
-                eta.sample(0, large_done, false, true);
+                sample(&mut eta, large_done);
             }
+            large_done += BURST_BYTES;
+            sample(&mut eta, large_done);
         }
 
         // Now average the reported ETA (converted back to an implied rate,
@@ -5320,19 +6091,13 @@ mod tests {
             }
         };
         for _ in 0..20 {
-            large_done += BURST_BYTES;
-            record(
-                eta.sample(0, large_done, false, true),
-                large_done,
-                &mut implied_rates,
-            );
             for _ in 0..ZERO_TICKS_PER_BURST {
-                record(
-                    eta.sample(0, large_done, false, true),
-                    large_done,
-                    &mut implied_rates,
-                );
+                let report = sample(&mut eta, large_done);
+                record(report, large_done, &mut implied_rates);
             }
+            large_done += BURST_BYTES;
+            let report = sample(&mut eta, large_done);
+            record(report, large_done, &mut implied_rates);
         }
 
         let mean_implied_rate = implied_rates.iter().sum::<f64>() / implied_rates.len() as f64;
@@ -5353,45 +6118,45 @@ mod tests {
     /// -smoothing fix shipped: that fix only touched `EtaEstimator`'s own
     /// internal rate, never the separately-computed, unsmoothed `bytes_done`
     /// -delta value the UI actually displays as throughput. Reproduces the
-    /// exact bursty shape directly against [`RateEma`] (no executor, no
-    /// I/O -- deterministic): a burst tick, then several zero-delta ticks
-    /// with the regime genuinely active. Before wiring `RateEma` into
-    /// [`spawn_progress_sampler`]'s own displayed-throughput calculation,
-    /// every one of those zero-delta ticks would have reported a bare `0`;
-    /// now every one of them must report a real, decaying-but-nonzero rate.
+    /// exact bursty shape directly against [`EtaEstimator`] (no executor,
+    /// no I/O -- deterministic): a burst tick, then several zero-delta
+    /// ticks with the regime genuinely active. Every one of them must show
+    /// the burst's real rate, not `0`.
     #[test]
     fn displayed_throughput_never_drops_to_zero_across_active_gaps() {
         const BURST_BYTES: u64 = 64 * 1024 * 1024;
-        const ZERO_TICKS_PER_BURST: usize = 4;
+        const ZERO_TICKS_PER_BURST: u32 = 4;
 
-        let mut rate = RateEma::default();
-        // Warm up with one burst so there's a real rate to decay from.
-        rate.update(BURST_BYTES, true);
-        let mut last = rate.rate().expect("a real burst must produce a real rate");
-        assert!(last > 0.0);
-
-        let mut saw_a_decrease = false;
-        for tick in 0..ZERO_TICKS_PER_BURST {
-            rate.update(0, true);
-            let displayed = rate.rate().unwrap_or(0.0);
-            assert!(
-                displayed.round() as u64 > 0,
-                "displayed throughput dropped to 0 on active zero-delta tick {tick} -- exactly \
-                 the reported 'blinking between a real number and 0' symptom"
-            );
-            // Not just "still nonzero" (frozen would trivially satisfy that
-            // too) -- must be genuinely decaying, proving this isn't just
-            // holding the last burst's value steady.
-            if displayed < last {
-                saw_a_decrease = true;
+        let mut eta = est(0, 10 * BURST_BYTES);
+        eta.sample(large_tick(0.0, 0));
+        let mut done = 0;
+        let mut tick = 0u32;
+        for _ in 0..5 {
+            for _ in 0..ZERO_TICKS_PER_BURST {
+                tick += 1;
+                let shown = eta
+                    .sample(large_tick(f64::from(tick) * 0.1, done))
+                    .throughput;
+                if done > 0 {
+                    assert!(
+                        shown > 0,
+                        "displayed throughput dropped to 0 on active zero-delta tick {tick} -- \
+                         the reported 'blinking between a real number and 0' symptom"
+                    );
+                }
             }
-            last = displayed;
+            tick += 1;
+            done += BURST_BYTES;
+            let shown = eta
+                .sample(large_tick(f64::from(tick) * 0.1, done))
+                .throughput;
+            // One burst every 0.5 s.
+            let true_rate = BURST_BYTES * 2;
+            assert!(
+                shown.abs_diff(true_rate) <= true_rate / 100,
+                "{shown} B/s shown, {true_rate} B/s real"
+            );
         }
-        assert!(
-            saw_a_decrease,
-            "displayed throughput never decreased across active zero-delta ticks -- it looks \
-             frozen at the last burst's value, not decaying"
-        );
     }
 
     /// Regression test for a live-UAT report found testing T-5.2.3: once a
@@ -5399,49 +6164,37 @@ mod tests {
     /// barrier steps (`SetMeta` et al.), the displayed throughput stayed
     /// frozen at the last real rate -- 15+ real seconds, in the
     /// reproduction that found this -- instead of trending toward zero,
-    /// showing e.g. "195 MB/s" while nothing was transferring. This is
-    /// deliberately the *opposite* assertion of the old (now-wrong) test
-    /// this replaced, which checked that the displayed rate held exactly
-    /// steady once inactive -- correct for `EtaEstimator`'s own per-regime
-    /// rates (see `eta_holds_steady_across_zero_delta_ticks_while_the_
-    /// regime_is_inactive`, unaffected by this fix), wrong for what's
-    /// shown on screen as "current speed." `spawn_progress_sampler`'s own
-    /// `throughput_rate.update(bytes_delta, true)` call is the fix --
-    /// `decay_when_idle` is always `true` there, so this test exercises
-    /// exactly that call shape directly against `RateEma`.
+    /// showing e.g. "195 MB/s" while nothing was transferring. It is not
+    /// decayed either (that showed "125 B/s" on the G3 test day): half a
+    /// second after the last byte, with no copy in flight, the speed is
+    /// gone (`0`, which the UI shows as "—").
     #[test]
-    fn displayed_throughput_decays_towards_zero_once_the_copy_goes_idle() {
-        let mut rate = RateEma::default();
-        rate.update(64 * 1024 * 1024, true);
-        let warm = rate.rate().expect("a real burst must produce a real rate");
-
-        let mut last = warm;
-        let mut saw_a_decrease = false;
-        for _ in 0..20 {
-            rate.update(0, true);
-            let current = rate.rate().unwrap_or(0.0);
-            if current < last {
-                saw_a_decrease = true;
-            }
-            last = current;
-        }
+    fn displayed_throughput_goes_away_once_the_copy_goes_idle() {
+        let mut eta = est(0, 1_000_000_000);
+        eta.sample(large_tick(0.0, 0));
+        let warm = eta.sample(large_tick(0.1, 64 * 1024 * 1024)).throughput;
+        assert!(warm > 0, "a real burst must produce a real rate");
+        let idle: Vec<u64> = (2..22)
+            .map(|i| {
+                eta.sample(Tick {
+                    large_active: false,
+                    ..large_tick(f64::from(i) * 0.1, 64 * 1024 * 1024)
+                })
+                .throughput
+            })
+            .collect();
         assert!(
-            saw_a_decrease,
-            "displayed throughput never decreased across 20 idle ticks -- it looks frozen at \
-             the last real rate ({warm}), exactly the reported 'stuck at a stale nonzero speed \
-             during a barrier pause' bug"
+            idle.iter().all(|&shown| shown == 0 || shown == warm),
+            "neither the real rate nor nothing: {idle:?}"
         );
-        // After 20 ticks of continuous 0.7x decay from a real rate, the
-        // value must have become negligible, not just "a little lower."
         assert!(
-            last < warm * 0.01,
-            "displayed throughput only decayed to {last} after 20 idle ticks (started at \
-             {warm}) -- expected it to have trended to near zero by now"
+            idle[6..].iter().all(|&shown| shown == 0),
+            "still showing a speed {RATE_LINGER_SECS}s after the copy went idle: {idle:?}"
         );
     }
 
     /// The real, end-to-end shape of the bug above: a genuine `execute()`
-    /// run (not a synthetic `RateEma` sequence) where the one `CopyFile`
+    /// run (not a synthetic estimator sequence) where the one `CopyFile`
     /// step finishes quickly, then a deliberately slow `set_meta` (a
     /// small `LocalFs`-delegating wrapper, real I/O otherwise) holds the
     /// job in its `SetMeta` barrier step for several real sampler ticks
@@ -6194,12 +6947,11 @@ mod tests {
         // (bytes_done < total_size) and all reporting nonzero throughput.
         // The old raw-delta bug could produce at most a run of length 1
         // (one lucky sample landing right when a whole file's bytes jumped
-        // in). The follow-up fix (smoothing the *displayed* throughput with
-        // the same `RateEma` `EtaEstimator`'s own per-regime rates use --
-        // see that struct's own doc comment) goes further still: every
+        // in). The displayed throughput is now `EtaEstimator`'s windowed
+        // rate over the progress reports (see `SlidingRate`), so every
         // mid-copy sample *after real progress has actually started*
-        // should now be nonzero, since a zero-delta tick while a copy is
-        // genuinely active decays the rate instead of ever reporting a
+        // should be nonzero: a zero-delta tick while a copy is genuinely
+        // active leaves the rate as it was instead of ever reporting a
         // bare `0`. `bytes_done > 0` (not just `< total_size`) excludes
         // the small handful of samples that can genuinely land before any
         // `on_progress` call has ever fired at all -- there is no rate to
@@ -8113,8 +8865,7 @@ mod tests {
             JobIdT(1),
             Arc::new(ProgressCounters::default()),
             tx,
-            0,
-            0,
+            RegimeTotals::default(),
         )));
         // It is running: a sample arrives.
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -8128,6 +8879,397 @@ mod tests {
         })
         .await
         .expect("the sampler kept running after its guard was dropped");
+    }
+
+    /// A copy's "copied" credit stays only if its attempt succeeds: a
+    /// skipped, failed or interrupted attempt hands it back, so the
+    /// progress line never counts a file that was not published.
+    #[test]
+    fn a_copy_is_counted_as_copied_only_if_its_attempt_succeeds() {
+        let counters = ProgressCounters::default();
+        drop(CopiedCredit::new(&counters, true));
+        assert_eq!(counters.files_copied.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.small_files_copied.load(Ordering::Relaxed), 0);
+        CopiedCredit::new(&counters, true).keep();
+        CopiedCredit::new(&counters, false).keep();
+        assert_eq!(counters.files_copied.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.small_files_copied.load(Ordering::Relaxed), 1);
+    }
+
+    /// `LocalFs` with injected faults for the progress-counter cases below:
+    /// a failing `sync` of a staged file or of the destination folder, and
+    /// a buffered write whose commit fails (forcing the buffered path by
+    /// declining `server_side_copy`).
+    struct FaultFs {
+        dest_dir: PathBuf,
+        fail_partial_sync: bool,
+        fail_dir_sync: bool,
+        fail_commit: bool,
+    }
+
+    impl FaultFs {
+        fn new(dest_dir: &Path) -> FaultFs {
+            FaultFs {
+                dest_dir: dest_dir.to_path_buf(),
+                fail_partial_sync: false,
+                fail_dir_sync: false,
+                fail_commit: false,
+            }
+        }
+    }
+
+    fn injected(p: &VPath) -> Box<VfsError> {
+        Box::new(VfsError::new(ErrorKind::Fatal, "injected failure").with_path(p.clone()))
+    }
+
+    /// A buffered write whose commit fails after cleaning up after itself.
+    struct FailingCommit(Box<dyn duet_vfs::AsyncWriteCommit>);
+
+    impl tokio::io::AsyncWrite for FailingCommit {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut *self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut *self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut *self.0).poll_shutdown(cx)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl duet_vfs::AsyncWriteCommit for FailingCommit {
+        async fn commit(self: Box<Self>) -> Result<duet_vfs::CommitOutcome> {
+            self.0.abort().await?;
+            Err(Box::new(VfsError::new(
+                ErrorKind::Fatal,
+                "injected commit failure",
+            )))
+        }
+        async fn abort(self: Box<Self>) -> Result<()> {
+            self.0.abort().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FileSystem for FaultFs {
+        fn scheme(&self) -> &'static str {
+            LocalFs.scheme()
+        }
+        fn caps(&self) -> duet_types::Caps {
+            LocalFs.caps()
+        }
+        fn read_dir(
+            &self,
+            p: &VPath,
+            opts: duet_vfs::ListOpts,
+        ) -> futures_util::stream::BoxStream<'_, Result<Vec<duet_vfs::DirEntry>>> {
+            LocalFs.read_dir(p, opts)
+        }
+        async fn stat(&self, p: &VPath, follow: bool) -> Result<duet_types::Metadata> {
+            LocalFs.stat(p, follow).await
+        }
+        async fn volume_stats(&self, p: &VPath) -> Result<duet_vfs::VolumeStats> {
+            LocalFs.volume_stats(p).await
+        }
+        async fn open_read(&self, p: &VPath) -> Result<Box<dyn duet_vfs::AsyncReadSeek>> {
+            LocalFs.open_read(p).await
+        }
+        async fn open_write(
+            &self,
+            p: &VPath,
+            o: WriteOpts,
+        ) -> Result<Box<dyn duet_vfs::AsyncWriteCommit>> {
+            let writer = LocalFs.open_write(p, o).await?;
+            if self.fail_commit {
+                Ok(Box::new(FailingCommit(writer)))
+            } else {
+                Ok(writer)
+            }
+        }
+        async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> Result<()> {
+            LocalFs.create_dir(p, mode).await
+        }
+        async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
+            LocalFs.remove(p, kind).await
+        }
+        async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
+            LocalFs.rename(from, to, flags).await
+        }
+        async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
+            LocalFs.link(source, dest).await
+        }
+        async fn symlink(&self, target: &str, link_path: &VPath) -> Result<()> {
+            LocalFs.symlink(target, link_path).await
+        }
+        async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
+            LocalFs.set_meta(p, m).await
+        }
+        fn watch(
+            &self,
+            p: &VPath,
+        ) -> Result<futures_util::stream::BoxStream<'_, duet_vfs::ChangeEvent>> {
+            LocalFs.watch(p)
+        }
+        async fn server_side_copy(
+            &self,
+            from: &VPath,
+            to: &VPath,
+            on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+        ) -> Result<duet_vfs::CopyOutcome> {
+            if self.fail_commit {
+                return Ok(duet_vfs::CopyOutcome::Unsupported);
+            }
+            LocalFs.server_side_copy(from, to, on_progress).await
+        }
+        async fn sync(&self, p: &VPath) -> Result<()> {
+            let is_dir = p == &vpath_for(&self.dest_dir);
+            let is_partial = p
+                .inner()
+                .file_name()
+                .is_some_and(|n| n.starts_with(".duet-partial-"));
+            if (is_dir && self.fail_dir_sync) || (is_partial && self.fail_partial_sync) {
+                return Err(injected(p));
+            }
+            LocalFs.sync(p).await
+        }
+    }
+
+    /// A per-file context over `fs` for running one step directly, and its
+    /// counters.
+    fn step_context(
+        fs: Arc<dyn FileSystem>,
+        state: &Path,
+        default_conflict: ConflictPolicy,
+        durable_publish: bool,
+    ) -> (ExecutorContext, Arc<ProgressCounters>) {
+        let journal = JournalHandle::spawn(Journal::open(JobIdT(1), state).unwrap());
+        let (events, _rx) = mpsc::unbounded_channel();
+        let counters = Arc::new(ProgressCounters::default());
+        let ctx = ExecutorContext {
+            fs,
+            job_id: JobIdT(1),
+            journal,
+            control: ExecutionControl::new(),
+            counters: Arc::clone(&counters),
+            events,
+            outcomes: Arc::new(Mutex::new(HashMap::new())),
+            default_conflict,
+            resolver: None,
+            sticky_conflict: Arc::new(Mutex::new(None)),
+            durable_publish,
+            sync_window: None,
+        };
+        (ctx, counters)
+    }
+
+    /// Every progress counter a copy credits is back where it started, the
+    /// step counted once as abandoned, and no gauge left raised.
+    fn assert_counters_returned(counters: &ProgressCounters, abandoned: u64) {
+        let load = |c: &AtomicU64| c.load(Ordering::SeqCst);
+        assert_eq!(load(&counters.files_copied), load(&counters.files_done));
+        assert_eq!(load(&counters.files_done), 0);
+        assert_eq!(load(&counters.copy_steps_copied), 0);
+        assert_eq!(load(&counters.small_files_copied), 0);
+        assert_eq!(load(&counters.bytes_done), 0);
+        assert_eq!(load(&counters.large_bytes_done), 0);
+        assert_eq!(load(&counters.abandoned_copy_steps), abandoned);
+        assert_eq!(load(&counters.inline_syncs), 0);
+        assert_eq!(load(&counters.awaiting_sync), 0);
+        assert_eq!(load(&counters.awaiting_answer), 0);
+        assert_eq!(load(&counters.small_active), 0);
+        assert_eq!(load(&counters.large_active), 0);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A 2 MiB (large-regime) copy step from `src` into `dst`.
+    fn large_copy_step(src: &Path, dst: &Path) -> Step {
+        const SIZE: usize = 2 * 1024 * 1024;
+        std::fs::write(src.join("big.bin"), vec![7u8; SIZE]).unwrap();
+        Step::CopyFile {
+            source: vpath_for(&src.join("big.bin")),
+            dest: vpath_for(&dst.join("big.bin")),
+            size: SIZE as u64,
+            conflict: None,
+        }
+    }
+
+    /// A copy that ends `Skipped` on a conflict hands back everything it
+    /// credited -- files and bytes -- and counts once as abandoned:
+    /// `files_copied == files_done` at the end, no staged file left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_skipped_copy_leaves_copied_equal_to_done() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        std::fs::write(dst.path().join("big.bin"), b"already here").unwrap();
+        let (ctx, counters) =
+            step_context(Arc::new(LocalFs), state.path(), ConflictPolicy::Skip, false);
+        let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+        assert!(
+            matches!(run, StepRun::Done(StepOutcome::Skipped { .. })),
+            "{run:?}"
+        );
+        assert_counters_returned(&counters, 1);
+        assert_eq!(
+            counters.abandoned_large_bytes.load(Ordering::SeqCst),
+            2 * 1024 * 1024
+        );
+        assert_eq!(names_in(dst.path()), vec!["big.bin".to_string()]);
+        assert_eq!(
+            std::fs::read(dst.path().join("big.bin")).unwrap(),
+            b"already here"
+        );
+    }
+
+    /// The per-file `fsync` of the staged content fails (durable publish):
+    /// the step fails, the counters return, nothing is left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_staged_file_sync_returns_the_counters() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        let mut fs = FaultFs::new(dst.path());
+        fs.fail_partial_sync = true;
+        let (ctx, counters) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, true);
+        let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+        assert!(
+            matches!(run, StepRun::Done(StepOutcome::Failed(_))),
+            "{run:?}"
+        );
+        assert_counters_returned(&counters, 1);
+        assert!(
+            names_in(dst.path()).is_empty(),
+            "{:?}",
+            names_in(dst.path())
+        );
+    }
+
+    /// The buffered path's commit fails: same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_buffered_commit_returns_the_counters() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        let mut fs = FaultFs::new(dst.path());
+        fs.fail_commit = true;
+        let (ctx, counters) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, true);
+        let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+        assert!(
+            matches!(run, StepRun::Done(StepOutcome::Failed(_))),
+            "{run:?}"
+        );
+        assert_counters_returned(&counters, 1);
+        assert!(
+            names_in(dst.path()).is_empty(),
+            "{:?}",
+            names_in(dst.path())
+        );
+    }
+
+    /// The destination folder's `fsync` fails after the publish: the step
+    /// fails (the copy stays, whole, and nothing staged), and the progress
+    /// counters do not count it as copied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_folder_sync_after_publish_returns_the_counters() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        let mut fs = FaultFs::new(dst.path());
+        fs.fail_dir_sync = true;
+        let (ctx, counters) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, true);
+        let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+        assert!(
+            matches!(run, StepRun::Done(StepOutcome::Failed(_))),
+            "{run:?}"
+        );
+        assert_counters_returned(&counters, 1);
+        assert_eq!(names_in(dst.path()), vec!["big.bin".to_string()]);
+        assert_eq!(
+            std::fs::read(dst.path().join("big.bin")).unwrap(),
+            std::fs::read(src.path().join("big.bin")).unwrap()
+        );
+    }
+
+    /// Cancelled while the published copy's entry waits for a window flush
+    /// that does not return: the copy stays whole, nothing staged is left,
+    /// and every counter and gauge is back to zero (a cancel abandons
+    /// nothing: the job ends).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_during_the_entry_sync_returns_the_counters() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        let mut fs = FlushFs::new(dst.path());
+        // The content's flush passes; the entry's does not return.
+        fs.hold_from = 1;
+        fs.hold.store(true, Ordering::SeqCst);
+        let hold = Arc::clone(&fs.hold);
+        let flushes = Arc::clone(&fs.flushes);
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let (mut ctx, counters) =
+            step_context(Arc::clone(&fs), state.path(), ConflictPolicy::Skip, false);
+        let window = SyncWindow::spawn(fs).expect("a window");
+        let participant = window.join(1).pop();
+        ctx.sync_window = Some(window);
+        let control = ctx.control.clone();
+        let task = tokio::spawn(async move {
+            let lane = CopyLane {
+                stage: Arc::new(Semaphore::new(1)),
+                publish: Arc::new(Semaphore::new(1)),
+                held: Mutex::new(None),
+                participant,
+            };
+            run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while flushes.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "the entry's flush never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(counters.awaiting_sync.load(Ordering::SeqCst), 1);
+        control.cancel();
+        let run = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("a cancel must not wait for the held flush")
+            .unwrap();
+        hold.store(false, Ordering::SeqCst);
+        assert!(matches!(run, StepRun::Cancelled), "{run:?}");
+        assert_counters_returned(&counters, 0);
+        assert_eq!(names_in(dst.path()), vec!["big.bin".to_string()]);
     }
 
     /// A batched copy waiting in the sync window is not the current file:
@@ -8176,6 +9318,28 @@ mod tests {
         };
         assert_eq!(parked.current_file_step, None, "{parked:?}");
         assert_eq!(parked.files_in_flight, 0, "{parked:?}");
+        // Copied, not on disk: the progress line's "6/6 copied • 0 on disk",
+        // and the finishing stage, not an ETA of 0:00 or a stall.
+        assert_eq!(parked.files_copied, FILES as u64, "{parked:?}");
+        assert_eq!(parked.files_done, 0, "{parked:?}");
+        assert!(parked.finishing_ms.is_some(), "{parked:?}");
+        assert_eq!(parked.eta_secs, None, "{parked:?}");
+        assert_eq!(parked.stalled_ms, None, "{parked:?}");
+
+        // Still finishing, its clock running, while the flush is held.
+        let later = loop {
+            let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
+            else {
+                panic!("no progress sample while the flush is held");
+            };
+            if let JobEvent::Progress { snapshot, .. } = event
+                && snapshot.finishing_ms > parked.finishing_ms
+            {
+                break snapshot;
+            }
+        };
+        assert_eq!(later.files_done, 0, "{later:?}");
+        assert_eq!(later.stalled_ms, None, "{later:?}");
 
         hold.store(false, Ordering::SeqCst);
         let report = tokio::time::timeout(Duration::from_secs(20), job)

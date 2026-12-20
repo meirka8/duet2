@@ -1329,6 +1329,9 @@ pub struct Workspace {
     /// defensive fallback to permanent, not an error). Irrelevant to
     /// Shift+F8, which forces permanent regardless.
     delete_default_permanent: bool,
+    /// `appearance.reduce_motion`, read once at startup: whether the
+    /// operation manager's indeterminate bar stays still.
+    reduce_motion: bool,
     /// `operations.default_conflict_policy`, read once at startup (see
     /// `StartupConfig`): the choice the F5/F6 dialog opens
     /// with.
@@ -1603,6 +1606,7 @@ impl Workspace {
         // once here alongside every other `settings.toml`-derived default.
         let confirm_delete = settings.operations.confirm_delete.clone();
         let delete_default_permanent = delete_default_permanent(&settings);
+        let reduce_motion = settings.appearance.reduce_motion;
         let default_conflict_choice =
             ConflictChoice::from_setting(&settings.operations.default_conflict_policy);
         let restore_selection_after_operation =
@@ -2014,6 +2018,7 @@ impl Workspace {
             search_memory: SearchMemory::default(),
             confirm_delete,
             delete_default_permanent,
+            reduce_motion,
             default_conflict_choice,
             tokio_handle: tokio_handle.clone(),
             queue,
@@ -4858,6 +4863,12 @@ impl Workspace {
     /// data yet") since there is nothing to synthesize for either.
     pub(crate) fn job_progress_snapshot(&self, id: JobId) -> Option<ProgressSnapshot> {
         self.job_progress.get(&id).copied()
+    }
+
+    /// `appearance.reduce_motion` (read at startup): the operation
+    /// manager keeps its indeterminate bar still when set.
+    pub(crate) fn reduce_motion(&self) -> bool {
+        self.reduce_motion
     }
 
     /// `JobEvent::QueuePausedForSpace` (FR-OPS-02, T-5.1.10): records the

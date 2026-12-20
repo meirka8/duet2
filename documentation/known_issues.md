@@ -861,6 +861,24 @@ PR #101 (both merged 2026-12-18).
   a batched durability flush are shown as "writing N to disk", not as
   current. Only the source's name is shown, not its target directory.
   The status-bar tray still shows aggregates only.
+- **Open: FR-OPS-03, a copy's progress is what was handed to the
+  kernel, not what is on disk** (2026-12-20, `fix/G3-copy-progress-display`).
+  Bytes count when `copy_file_range`/`write` return, so on a slow disk
+  the bar reaches 100% while the data is still in the page cache, and a
+  batched copy's files are "on disk" only after its group commit. The
+  progress line now says so -- "17/17 copied • Saving to disk… • 0:12
+  elapsed" with a striped bar, instead of "0/17 files • … • 125 B/s •
+  ETA 0:00" with an empty one -- but the saving stage has no progress or
+  ETA of its own, and while copying the files are counted as completed
+  only (how many are still waiting for the disk is not shown). Also: a
+  copy that has reported before and then reports nothing for max(5 s,
+  3 × its usual gap), with no flush or prompt to wait for, shows "no
+  progress for N s"; a rising ETA climbs at most 10% of its starting
+  value per second, so after a sudden large slowdown it can take a while
+  to reach the true figure; the indeterminate bar has no accessible
+  description (GPUI has no accessibility API; T-9.1.15). **To close this
+  out** (option B): a "written to disk" stage from per-file kernel
+  writeback counters.
 - **FR-OPS-02: queued jobs could not be reordered from the UI.**
   *Closed 2026-12-17 by PR #90 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
   in the operation manager move a waiting job; a started job cannot be

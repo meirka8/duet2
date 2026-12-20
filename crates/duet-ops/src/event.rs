@@ -23,7 +23,15 @@ use crate::step::StepKind;
 /// thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProgressSnapshot {
+    /// Files whose step has completed: copied *and*, under batched
+    /// durability, flushed and published -- "on disk".
     pub files_done: u64,
+    /// Files whose content has been handed over in full, `files_done`
+    /// included: a batched copy counts here as soon as its last byte is
+    /// written and in `files_done` only once its flushes have answered.
+    /// Never less than `files_done`; `0` from a sender that predates it.
+    #[serde(default)]
+    pub files_copied: u64,
     pub bytes_done: u64,
     /// The `plan.steps` index of the file currently being copied — the
     /// "current file" half of FR-OPS-03's "two-level progress (current
@@ -51,12 +59,31 @@ pub struct ProgressSnapshot {
     /// are published. They are done copying, not yet done.
     #[serde(default)]
     pub files_awaiting_sync: u32,
+    /// The speed over the last few seconds of copying; `0` when there is
+    /// none to show (nothing reported yet, stalled, or nothing copying for
+    /// more than half a second).
     pub throughput_bytes_per_sec: u64,
-    /// `None` until the dual-regime EMA (design.md §9.3) has enough samples
-    /// to estimate; never negative, and the executor is responsible for the
-    /// "never runs backwards for more than one sample" AC (T-5.1.11), not
-    /// this type.
+    /// `None` until the dual-regime estimate (design.md §9.3) has a rate
+    /// for every regime with work left, and again once the job is
+    /// finishing (`finishing_ms`); never negative, and the executor is
+    /// responsible for the "never runs backwards for more than one sample"
+    /// AC (T-5.1.11), not this type. Held at its last value while
+    /// `stalled_ms` is set.
     pub eta_secs: Option<u64>,
+    /// A copy is in flight, something was reported before, and nothing
+    /// has been for several times the usual gap between reports (at least
+    /// 5 s) with no flush or conflict prompt to wait for: milliseconds
+    /// since anything moved. `eta_secs` is then the last estimate before
+    /// the stall, not a new one. `None` otherwise.
+    #[serde(default)]
+    pub stalled_ms: Option<u64>,
+    /// Every copy has been handed over in full (or will never be: skipped,
+    /// failed) and the job is still running -- batched copies waiting for
+    /// their flush, metadata steps: milliseconds since then. `None` while
+    /// there is copying left. Keeps counting while the job is paused: the
+    /// flush a pause starts runs on.
+    #[serde(default)]
+    pub finishing_ms: Option<u64>,
 }
 
 /// An event a running/queued [`Job`](crate::Job) emits, for the UI (or any
