@@ -869,9 +869,10 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
 ///   "0:00" would be a promise it does not keep.
 ///
 /// - finishing with an on-disk figure (option B, `bytes_on_disk`): "17/17
-///   copied • on disk 1.4 GB of 2.1 GB • 98.0 MB/s • 0:07 left", the speed
-///   and time left those of the flush; "17/17 copied • 5 on disk • …" once
-///   some files are confirmed ([`copied_and_on_disk`]); "… • confirming… •
+///   copied • 1.4 GB of 2.1 GB written • 98.0 MB/s • 0:07 left", the speed
+///   and time left those of the flush; "17/17 copied • 5 files on disk •
+///   …" once some files are confirmed ([`copied_and_on_disk`]); "… •
+///   Confirming… •
 ///   0:12 elapsed" once everything is written back and only the
 ///   `fdatasync`s that vouch for it are left.
 ///
@@ -917,10 +918,14 @@ fn files_done_text(done: u64, total: u64) -> String {
     }
 }
 
-/// The two-count form, "17/17 copied • 5 on disk", shown while finishing
-/// once some files are confirmed durable.
+/// The two-count form, "17/17 copied • 5 files on disk", shown while
+/// finishing once some files are confirmed durable; each count a whole
+/// message with its own plural.
 fn copied_and_on_disk(copied: u64, on_disk: u64, total: u64) -> String {
-    format!("{copied}/{total} copied \u{2022} {on_disk} on disk")
+    match on_disk {
+        1 => format!("{copied}/{total} copied \u{2022} 1 file on disk"),
+        _ => format!("{copied}/{total} copied \u{2022} {on_disk} files on disk"),
+    }
 }
 
 /// [`live_progress_line`] in two parts, the counts ("3/17 files • 1.2 GB
@@ -945,7 +950,7 @@ fn live_progress_parts(totals: LineTotals, sample: &ProgressSnapshot) -> (String
         let tail = match sample.bytes_on_disk.filter(|_| waiting_for_disk) {
             // Everything written back, the `fdatasync`s not yet answered.
             Some(on_disk) if on_disk >= sample.bytes_done => {
-                format!("confirming\u{2026} \u{2022} {elapsed} elapsed")
+                format!("Confirming\u{2026} \u{2022} {elapsed} elapsed")
             }
             Some(on_disk) => {
                 let mut written = String::new();
@@ -956,14 +961,12 @@ fn live_progress_parts(totals: LineTotals, sample: &ProgressSnapshot) -> (String
                 write_byte_count(&mut speed, sample.throughput_bytes_per_sec);
                 match (sample.throughput_bytes_per_sec > 0, sample.eta_secs) {
                     (true, Some(eta)) => format!(
-                        "on disk {written} of {handed} \u{2022} {speed}/s \u{2022} {} left",
+                        "{written} of {handed} written \u{2022} {speed}/s \u{2022} {} left",
                         format_eta_secs(eta)
                     ),
-                    (true, None) => {
-                        format!("on disk {written} of {handed} \u{2022} {speed}/s")
-                    }
+                    (true, None) => format!("{written} of {handed} written \u{2022} {speed}/s"),
                     (false, _) => {
-                        format!("on disk {written} of {handed} \u{2022} {elapsed} elapsed")
+                        format!("{written} of {handed} written \u{2022} {elapsed} elapsed")
                     }
                 }
             }
@@ -1272,7 +1275,13 @@ fn overall_percent_text(job: &Job, sample: Option<&ProgressSnapshot>) -> String 
     };
     let totals = &job.plan.totals;
     let value = if totals.bytes > 0 {
-        percent(sample.bytes_done, totals.bytes)
+        // While finishing with an on-disk figure the bar's solid part is
+        // what counts: the share written, not the 100% handed over.
+        let done = match (sample.finishing_ms, sample.bytes_on_disk) {
+            (Some(_), Some(on_disk)) => on_disk,
+            _ => sample.bytes_done,
+        };
+        percent(done, totals.bytes)
     } else {
         percent(sample.files_done, totals.files)
     };
@@ -1890,7 +1899,11 @@ mod tests {
     fn the_two_count_form_is_kept_for_option_b() {
         assert_eq!(
             copied_and_on_disk(5, 2, 17),
-            "5/17 copied \u{2022} 2 on disk"
+            "5/17 copied \u{2022} 2 files on disk"
+        );
+        assert_eq!(
+            copied_and_on_disk(5, 1, 17),
+            "5/17 copied \u{2022} 1 file on disk"
         );
     }
 
@@ -1917,7 +1930,7 @@ mod tests {
         };
         assert_eq!(
             live_progress_line(totals, &finishing),
-            "17/17 copied \u{2022} on disk 1.4 GB of 2.1 GB \u{2022} 98.0 MB/s \u{2022} 0:07 left"
+            "17/17 copied \u{2022} 1.4 GB of 2.1 GB written \u{2022} 98.0 MB/s \u{2022} 0:07 left"
         );
         assert_eq!(
             live_progress_line(
@@ -1927,7 +1940,7 @@ mod tests {
                     ..finishing
                 }
             ),
-            "17/17 copied \u{2022} 5 on disk \u{2022} on disk 1.4 GB of 2.1 GB \u{2022} \
+            "17/17 copied \u{2022} 5 files on disk \u{2022} 1.4 GB of 2.1 GB written \u{2022} \
              98.0 MB/s \u{2022} 0:07 left"
         );
         assert_eq!(
@@ -1940,7 +1953,7 @@ mod tests {
                     ..finishing
                 }
             ),
-            "17/17 copied \u{2022} confirming\u{2026} \u{2022} 0:12 elapsed"
+            "17/17 copied \u{2022} Confirming\u{2026} \u{2022} 0:12 elapsed"
         );
         assert_eq!(
             live_progress_line(
@@ -2379,8 +2392,10 @@ mod tests {
         let text = progress_line(&job, Some(sample));
         assert_eq!(
             text,
-            "10/10 copied \u{2022} on disk 256 B of 1.0 KB \u{2022} 256 B/s \u{2022} 0:03 left"
+            "10/10 copied \u{2022} 256 B of 1.0 KB written \u{2022} 256 B/s \u{2022} 0:03 left"
         );
+        // The percentage is the share written, not the 100% handed over.
+        assert_eq!(overall_percent_text(&job, Some(&sample)), "25%");
         let vcx = draw_rows(cx, 480., vec![(job, Some(sample), false)]);
         let row = vcx.debug_bounds("operation-manager-row-1").unwrap();
         assert!(

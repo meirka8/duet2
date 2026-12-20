@@ -61,12 +61,7 @@ const SYS_CACHESTAT: Option<libc::c_long> = Some(451);
 const SYS_CACHESTAT: Option<libc::c_long> = None;
 
 fn page_size() -> u64 {
-    static PAGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PAGE.get_or_init(|| {
-        // SAFETY: `sysconf` reads a constant; `_SC_PAGESIZE` is valid.
-        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        u64::try_from(size).ok().filter(|&s| s > 0).unwrap_or(4096)
-    })
+    rustix::param::page_size() as u64
 }
 
 /// Dirty plus writeback bytes of the whole file behind `fd`.

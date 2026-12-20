@@ -88,7 +88,8 @@ pub struct ProgressSnapshot {
     /// batched copy, from each staged file's page cache (`cachestat`), or
     /// from the system's Dirty+Writeback when that cannot be asked. While
     /// `finishing_ms` is set, `throughput_bytes_per_sec` and `eta_secs`
-    /// then describe this figure. **Display only**: written back is not
+    /// then describe this figure. A lower bound: it may lag what is on
+    /// disk, never exceed it. **Display only**: written back is not
     /// known durable; a file is durable once the window's `fdatasync` says
     /// so. `None` without a source (per-file durability, or no way to
     /// tell); never more than `bytes_done`.

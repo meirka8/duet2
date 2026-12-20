@@ -63,8 +63,10 @@ pub trait SyncHandle: Send + Sync {
     }
 }
 
-/// The answer of [`SyncHandle::pending_bytes`].
+/// The answer of [`SyncHandle::pending_bytes`]. Non-exhaustive: a caller
+/// treats an answer it does not know as "cannot tell".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PendingBytes {
     /// Bytes of the file's content still dirty or under writeback.
     Bytes(u64),

@@ -463,6 +463,15 @@ struct Coordinator {
     next_track: u64,
 }
 
+impl Drop for Coordinator {
+    /// The window is gone (every handle and participant dropped, or its
+    /// thread never started): the on-disk sampler ends now, not at its
+    /// next wake-up.
+    fn drop(&mut self) {
+        self.disk.close();
+    }
+}
+
 impl Coordinator {
     fn run(mut self, rx: std_mpsc::Receiver<Message>) {
         loop {

@@ -870,22 +870,28 @@ PR #101 (both merged 2026-12-18).
   day). *Option A (PR #107)* named the stage ("17/17 copied • Saving to
   disk… • 0:12 elapsed"). *Closed by option B
   (`feature/G3-copy-progress-on-disk`)*: the stage has progress of its
-  own -- "17/17 copied • on disk 1.4 GB of 2.1 GB • 98 MB/s • 0:07 left"
-  with a two-tone job bar (in memory / on disk), then "confirming…"
-  while the `fdatasync`s that vouch for the files run -- from each staged
-  file's page cache (`cachestat(2)`, Linux 6.5+), display only. What
+  own -- "17/17 copied • 1.4 GB of 2.1 GB written • 98 MB/s • 0:07 left"
+  with a two-tone job bar (in memory / on disk) and the written share as
+  its percentage, then "Confirming…" while the `fdatasync`s that vouch
+  for the files run -- from each staged file's page cache
+  (`cachestat(2)`, Linux 6.5+), display only. The figure is a lower
+  bound: it may lag what is on disk, never run ahead of it. What
   remains:
   - Without `cachestat` (older kernels) or when it is refused (files the
-    privileged helper made), the figure is estimated from the machine's
-    Dirty+Writeback growth, which other programs' writes make too low
-    ("less on disk" than true); without either, option A's stage.
+    privileged helper made), the figure counts all of the machine's
+    Dirty+Writeback as this copy's, up to what waits: still never high,
+    but while other programs have dirty data it reads low -- often
+    nothing until the machine's backlog falls below what the copy has
+    waiting. Without either source, option A's stage.
   - Only batched copies have the stage; per-file durability (moves, the
     `PerFile` setting) makes each file durable before the next, and has
     no on-disk figure.
-  - Measured on a rotating disk (2 GiB, eight files): the figure tracked
-    the system's Dirty+Writeback within about 30 MiB and trailed the
-    device's written sectors by a steady 250–300 MiB (filesystem
-    metadata and pages still under writeback count as not yet on disk).
+  - Measured on a rotating disk (2 GiB, eight files, two runs): the
+    figure never ran ahead of the device's written sectors and ended
+    equal to the total; it trailed them by 250–300 MiB in one run and by
+    up to 775 MiB early in the other (pages queued for writeback count as
+    not yet on disk until their I/O completes, as does filesystem
+    metadata), within 120 MiB from the middle of the flush on.
   - While copying, files are counted as completed only.
   - A copy that has reported before and then reports nothing for max(5
     s, 3 × its usual gap), with no flush or prompt to wait for, shows "no

@@ -6602,18 +6602,6 @@ mod tests {
         );
     }
 
-    /// T-5.1.11's own AC, verbatim, at real scale: "ETA on a mixed corpus
-    /// is within 20% after the first 10 s." Needs genuine, sustained
-    /// progress spanning at least 10 real seconds -- gated like this
-    /// crate's existing `DUET_BENCH_VERIFY_LARGE`/`duet-vfs`'s own
-    /// `DUET_BENCH_LARGE_COPY` precedent, not run by default. Uses
-    /// [`PacedFs`] rather than raw tmpfs throughput: tmpfs copies several
-    /// GiB in a couple of real seconds (confirmed empirically while
-    /// building this test), so reaching a genuine 10+ second run on raw
-    /// disk speed alone would need an unreasonably large corpus (tens of
-    /// GiB) and would vary wildly by machine; a fixed, paced read rate
-    /// keeps the corpus modest (under 1 GiB) and the measured duration
-    /// portable across environments.
     /// Option B against a real disk: a batched copy of
     /// `DUET_BENCH_DISK_PROGRESS_MIB` (default 2048) MiB into
     /// `DUET_BENCH_DISK_PROGRESS_DIR` (skipped without it), printing, once a
@@ -6774,9 +6762,24 @@ mod tests {
             cpu_ticks as f64 / ticks_per_sec / elapsed.as_secs_f64() * 100.0,
         );
         drop(root);
-        assert!(max_on_disk > 0, "the on-disk figure never moved");
+        assert_eq!(
+            max_on_disk, total,
+            "the on-disk figure must reach the total before the job ends"
+        );
     }
 
+    /// T-5.1.11's own AC, verbatim, at real scale: "ETA on a mixed corpus
+    /// is within 20% after the first 10 s." Needs genuine, sustained
+    /// progress spanning at least 10 real seconds -- gated like this
+    /// crate's existing `DUET_BENCH_VERIFY_LARGE`/`duet-vfs`'s own
+    /// `DUET_BENCH_LARGE_COPY` precedent, not run by default. Uses
+    /// [`PacedFs`] rather than raw tmpfs throughput: tmpfs copies several
+    /// GiB in a couple of real seconds (confirmed empirically while
+    /// building this test), so reaching a genuine 10+ second run on raw
+    /// disk speed alone would need an unreasonably large corpus (tens of
+    /// GiB) and would vary wildly by machine; a fixed, paced read rate
+    /// keeps the corpus modest (under 1 GiB) and the measured duration
+    /// portable across environments.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn eta_accuracy_is_within_20_percent_after_ten_seconds() {
         if std::env::var("DUET_BENCH_ETA_ACCURACY").as_deref() != Ok("1") {
@@ -9769,22 +9772,26 @@ mod tests {
     /// -- so this is where its entry sync can fail.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_move_whose_entry_sync_fails_keeps_its_source() {
-        // A cross-device move (copy, then the gated removal): the source in
-        // the system temp directory, the destination under the crate.
-        let (src, dst, state) = (
-            TempDir::new().unwrap(),
-            tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap(),
-            TempDir::new().unwrap(),
-        );
-        let same_device = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(src.path()).unwrap().dev()
-                == std::fs::metadata(dst.path()).unwrap().dev()
-        };
-        if same_device {
-            eprintln!("a_move_whose_entry_sync_fails_keeps_its_source: one filesystem; skipped");
+        // A cross-device move (copy, then the gated removal): the
+        // destination under the crate, the source on another filesystem --
+        // the system temp directory where that is one (a tmpfs `/tmp`), else
+        // `/dev/shm` (CI runners keep `/tmp` on the root filesystem, with
+        // the checkout, but `/dev/shm` is a tmpfs there too).
+        use std::os::unix::fs::MetadataExt;
+        let dst = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let dst_dev = std::fs::metadata(dst.path()).unwrap().dev();
+        let src = [std::env::temp_dir(), PathBuf::from("/dev/shm")]
+            .into_iter()
+            .filter(|dir| std::fs::metadata(dir).is_ok_and(|m| m.dev() != dst_dev))
+            .find_map(|dir| tempfile::tempdir_in(dir).ok());
+        let Some(src) = src else {
+            eprintln!(
+                "a_move_whose_entry_sync_fails_keeps_its_source: no second filesystem \
+                 (neither the temp directory nor /dev/shm); skipped"
+            );
             return;
-        }
+        };
+        let state = TempDir::new().unwrap();
         std::fs::write(src.path().join("big.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
         let mut fs = FaultFs::new(dst.path());
         fs.fail_dir_sync = true;

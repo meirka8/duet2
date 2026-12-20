@@ -18,7 +18,7 @@ rustix.workspace = true
 # Resetting signal dispositions and the mask in a child before exec
 # (`run::reset_child_signals`): rustix has no safe sigaction. Same
 # version the lock already carries through std-adjacent crates.
-libc = "0.2"
+libc.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
