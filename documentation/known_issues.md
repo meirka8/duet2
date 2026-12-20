@@ -1104,3 +1104,22 @@ window opens, and armed a debug guard on config I/O (`duet_config::guard`).
   it.** The startup reads take as long as before; they simply run before
   the window opens (a home directory on a stalled network mount shows no
   window until they finish or fail).
+
+## T-4.1.1: the title bar follows the compositor's decoration choice
+
+**Symptom:** on a compositor that decorates windows (COSMIC, KDE, most
+X11 window managers) Duet shows only the compositor's title bar. On
+GNOME (Mutter offers no server-side decorations to Wayland clients)
+Duet draws its own bar with move, double-click maximise and the window
+buttons. The switch at runtime (a compositor that changes its answer
+while the window is open) is handled by re-rendering on GPUI's
+appearance notification and has not been seen on a real desktop.
+
+**Why recorded:** user-visible difference between desktops, by design
+(G3 UAT round 2, owner: "keep only the system one"). Headless tests can
+only force the client-decorated mode; the GNOME bar and the runtime
+switch are manual checks. The window title is "Duet — <active folder>".
+No installable `.desktop` file ships yet (only the S-8 packaging spike's
+`org.duet.HelloGpui.desktop`), so there is no `StartupWMClass=duet`
+for docks to group the window by; the window's Wayland `app_id` is
+`duet`. Left for phase 11 packaging.

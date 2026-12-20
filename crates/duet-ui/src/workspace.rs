@@ -18,7 +18,7 @@ use duet_config::{HotlistEntry, SessionTab};
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictResolver, JobEvent, JobId, JobKind, JobOutcome, JobReport,
     JournalReader, MountScan, PlanOptions, ProgressSnapshot, QueueManager, RecoveryReport,
-    TrashEntry, list_trash_entries_with_mounts, plan_copy, plan_move,
+    list_trash_with_mounts, plan_copy, plan_move,
 };
 use duet_platform::clipboard::CutMarkerConvention;
 use duet_types::{UnixPathBuf, VPath};
@@ -335,54 +335,114 @@ fn bind_workspace_keys(cx: &mut App) {
         // menu keeps its own keys.
         KeyBinding::new("ctrl-left", TransferLeft, Some("FileTable && !PopupMenu")),
         KeyBinding::new("ctrl-right", TransferRight, Some("FileTable && !PopupMenu")),
-        KeyBinding::new("ctrl-shift-left", ResizeSplitterLeft, Some("FileTable")),
-        KeyBinding::new("ctrl-shift-right", ResizeSplitterRight, Some("FileTable")),
-        KeyBinding::new("ctrl-shift-up", ResizeSplitterUp, Some("FileTable")),
-        KeyBinding::new("ctrl-shift-down", ResizeSplitterDown, Some("FileTable")),
-        KeyBinding::new("tab", FocusOtherPanel, Some("FileTable")),
-        KeyBinding::new("ctrl-shift-p", OpenCommandPalette, Some("Workspace")),
-        KeyBinding::new("ctrl-d", OpenHotlist, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-d", AddCurrentDirToHotlist, Some("Workspace")),
+        KeyBinding::new(
+            "ctrl-shift-left",
+            ResizeSplitterLeft,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-right",
+            ResizeSplitterRight,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-up",
+            ResizeSplitterUp,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-down",
+            ResizeSplitterDown,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new("tab", FocusOtherPanel, Some("FileTable && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-shift-p",
+            OpenCommandPalette,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new("ctrl-d", OpenHotlist, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-shift-d",
+            AddCurrentDirToHotlist,
+            Some("Workspace && !PopupMenu"),
+        ),
         // Scoped to "HotlistOverlay" (the overlay card's own key context,
         // not "Workspace") -- these three should only ever fire while the
         // overlay is actually open and its list has an entry to act on.
         KeyBinding::new("delete", HotlistRemoveEntry, Some("HotlistOverlay")),
         KeyBinding::new("ctrl-up", HotlistMoveUp, Some("HotlistOverlay")),
         KeyBinding::new("ctrl-down", HotlistMoveDown, Some("HotlistOverlay")),
-        KeyBinding::new("f5", CopyDialog, Some("Workspace")),
-        KeyBinding::new("f6", MoveDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-o", OpenOperationManager, Some("Workspace")),
-        KeyBinding::new("f8", DeleteDialog, Some("Workspace")),
-        KeyBinding::new("delete", DeleteDialog, Some("Workspace")),
-        KeyBinding::new("shift-f8", DeletePermanentDialog, Some("Workspace")),
-        KeyBinding::new("shift-delete", DeletePermanentDialog, Some("Workspace")),
-        KeyBinding::new("f7", MkdirDialog, Some("Workspace")),
-        KeyBinding::new("shift-f6", RenameDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-s", SymlinkDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-h", HardlinkDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-a", AttributesDialog, Some("Workspace")),
-        KeyBinding::new("alt-t", OpenTrashDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-l", GotoPath, Some("FileTable")),
-        KeyBinding::new("f3", ViewFile, Some("FileTable")),
-        KeyBinding::new("ctrl-q", QuickViewToggle, Some("Workspace")),
-        KeyBinding::new("alt-f7", OpenSearchDialog, Some("Workspace")),
-        KeyBinding::new("f9", OpenSearchDialog, Some("Workspace")),
+        KeyBinding::new("f5", CopyDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("f6", MoveDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-o",
+            OpenOperationManager,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new("f8", DeleteDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("delete", DeleteDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "shift-f8",
+            DeletePermanentDialog,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "shift-delete",
+            DeletePermanentDialog,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new("f7", MkdirDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("shift-f6", RenameDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-shift-s",
+            SymlinkDialog,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-h",
+            HardlinkDialog,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new("ctrl-a", AttributesDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("alt-t", OpenTrashDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("ctrl-l", GotoPath, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("f3", ViewFile, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-q", QuickViewToggle, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("alt-f7", OpenSearchDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("f9", OpenSearchDialog, Some("Workspace && !PopupMenu")),
         // Tab from inside the quick view goes back to the file panel;
         // "QuickView" is only on the embedded viewer, never the F3 one.
         KeyBinding::new("tab", FocusOtherPanel, Some("QuickView")),
-        KeyBinding::new("ctrl-c", CopyFiles, Some("FileTable")),
-        KeyBinding::new("ctrl-insert", CopyFiles, Some("FileTable")),
-        KeyBinding::new("ctrl-x", CutFiles, Some("FileTable")),
-        KeyBinding::new("ctrl-v", PasteFiles, Some("FileTable")),
-        KeyBinding::new("shift-insert", PasteFiles, Some("FileTable")),
-        KeyBinding::new("ctrl-enter", CmdlineInsertName, Some("FileTable")),
-        KeyBinding::new("ctrl-shift-enter", CmdlineInsertPath, Some("FileTable")),
-        KeyBinding::new("alt-f8", CmdlineFocusHistory, Some("Workspace")),
+        KeyBinding::new("ctrl-c", CopyFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-insert", CopyFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-x", CutFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-v", PasteFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("shift-insert", PasteFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-enter",
+            CmdlineInsertName,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-enter",
+            CmdlineInsertPath,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "alt-f8",
+            CmdlineFocusHistory,
+            Some("Workspace && !PopupMenu"),
+        ),
         // Duet addition (design.md Appendix A.4): a plain focus toggle
         // between the active panel and the command line. TC needs none
         // because typed letters go to its command line; here they are
         // quick-search (FR-NAV-13). The VS Code / terminal-toggle chord.
-        KeyBinding::new("ctrl-`", CmdlineToggleFocus, Some("Workspace")),
+        KeyBinding::new(
+            "ctrl-`",
+            CmdlineToggleFocus,
+            Some("Workspace && !PopupMenu"),
+        ),
     ]);
 }
 
@@ -536,7 +596,8 @@ pub fn run() {
         // `TitleBar::title_bar_options()`'s own defaults
         // (`appears_transparent`/`traffic_light_position`) are tuned to
         // match the `duet_widgets::layout::TitleBar` element this window
-        // renders as its own root child below; only `title` is overridden
+        // renders as its own root child when client-decorated (see
+        // `Workspace::draws_own_title_bar`); only `title` is overridden
         // here since that default is deliberately `None` (a bare-bones
         // titlebar embedder has nowhere to put a title string, so the
         // element itself renders one instead -- see this window's root
@@ -547,6 +608,13 @@ pub fn run() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(titlebar),
+                // Ask the compositor to decorate the window (GPUI's own
+                // default, spelled out): where it agrees (COSMIC, KDE,
+                // X11 window managers) its title bar is the only one, and
+                // where it can't (GNOME's Mutter) the window stays
+                // client-decorated and draws `TitleBar` itself -- see
+                // `Workspace::draws_own_title_bar`.
+                window_decorations: Some(gpui::WindowDecorations::Server),
                 window_min_size: Some(size(px(640.0), px(420.0))),
                 app_id: Some("duet".into()),
                 ..Default::default()
@@ -902,6 +970,18 @@ const QUICK_VIEW_DEBOUNCE: std::time::Duration = std::time::Duration::from_milli
 pub struct Workspace {
     demo: DemoState,
     focus_handle: FocusHandle,
+    /// Re-renders when the window's decoration mode changes (GPUI
+    /// reports an xdg-decoration reconfigure as an appearance change), so
+    /// Duet's own title bar comes and goes with it -- see
+    /// [`Self::draws_own_title_bar`].
+    _decorations_watch: Subscription,
+    /// The folder the window title last named -- see
+    /// [`Self::sync_window_title`].
+    window_title_dir: Option<PathBuf>,
+    /// Tests only: the decoration mode to render for, since GPUI's test
+    /// window always reports server-side decorations.
+    #[cfg(test)]
+    force_client_decorations: Option<bool>,
     /// Where the trash browser (`Alt+T`, [`Self::open_trash_dialog`]) looks
     /// for per-mount trash roots. `MountScan::System` -- the real mount
     /// table -- everywhere except tests, which set `MountScan::Explicit`
@@ -911,6 +991,10 @@ pub struct Workspace {
     /// like the XDG ones because there is no environment knob for
     /// `/proc/self/mountinfo`; it has to be an explicit policy.
     trash_mount_scan: MountScan,
+    /// Tests only: when set, each trash scan waits for one permit before
+    /// it reads anything, so a test can act while a scan is running.
+    #[cfg(test)]
+    trash_scan_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// T-4.3.4: the path bar in its editing face, when open -- at most one
     /// across both panels (`PathBarState::side` says which); `None` means
     /// both headers show their breadcrumb. See `crate::path_bar`.
@@ -1871,6 +1955,8 @@ impl Workspace {
             demo: DemoState::Loading,
             focus_handle: cx.focus_handle(),
             trash_mount_scan: MountScan::System,
+            #[cfg(test)]
+            trash_scan_gate: None,
             path_bar: None,
             path_bar_previous_focus: None,
             orientation,
@@ -1944,7 +2030,45 @@ impl Workspace {
             pending_conflict_requests: std::collections::VecDeque::new(),
             conflict_resolver,
             theme: None,
+            _decorations_watch: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            window_title_dir: None,
+            #[cfg(test)]
+            force_client_decorations: None,
         }
+    }
+
+    /// Keeps the window title at "Duet — <active panel's folder>", as TC
+    /// names its window after the source path; what the compositor's
+    /// title bar and the task switcher show. Compares one path per frame
+    /// and formats only when it changed.
+    fn sync_window_title(&mut self, window: &mut Window, cx: &App) {
+        let panel = match self.active_side(cx) {
+            PanelSide::Left => &self.left_panel,
+            PanelSide::Right => &self.right_panel,
+        };
+        let table = panel.read(cx).active_table().read(cx);
+        let dir = table.current_dir();
+        if self.window_title_dir.as_deref() == Some(dir) {
+            return;
+        }
+        window.set_window_title(&window_title(dir));
+        self.window_title_dir = Some(dir.to_path_buf());
+    }
+
+    /// Whether this window draws Duet's own title bar: only when the
+    /// compositor left the decorations to the client. GPUI asks for
+    /// server-side decorations by default (xdg-decoration on Wayland,
+    /// `_MOTIF_WM_HINTS` on X11); COSMIC, KDE and most X11 window managers
+    /// grant them and draw their own title bar, so a second one inside
+    /// the window was redundant (G3 UAT round 2). GNOME's Mutter offers no
+    /// xdg-decoration, so the window stays client-decorated there and the
+    /// bar below provides move, maximise and the window buttons.
+    fn draws_own_title_bar(&self, window: &Window) -> bool {
+        #[cfg(test)]
+        if let Some(client) = self.force_client_decorations {
+            return client;
+        }
+        duet_widgets::compat::is_client_decorated(window)
     }
 
     /// `ws.theme_mut()` is used only by [`crate::theme_controller`]'s live
@@ -2253,6 +2377,18 @@ impl Workspace {
             }
             "panel.transfer_right" => {
                 self.transfer_from(self.palette_target_panel, PanelSide::Right, window, cx);
+                true
+            }
+            "trash.open_browser" => {
+                // The palette restores its saved focus when it closes,
+                // right after this returns, so the browser must keep the
+                // keyboard; Esc on the browser goes back to that panel
+                // rather than to the closed palette.
+                let was_open = self.trash_dialog.is_some();
+                self.open_trash_dialog(window, cx);
+                if !was_open && self.trash_dialog.is_some() {
+                    self.trash_dialog_previous_focus = self.palette_previous_focus.take();
+                }
                 true
             }
             "tool.search" => {
@@ -4148,18 +4284,17 @@ impl Workspace {
         cx.notify();
     }
 
-    /// `trash.open_browser` (`Alt+T`): scans the real trash
-    /// (`duet_ops::list_trash_entries`) off the UI thread and, once that
-    /// succeeds, shows T-5.3.2 phase 2's browser dialog. See
-    /// `crate::trash_dialog`'s module doc comment for why this is
-    /// asynchronous (unlike `open_delete_dialog`'s synchronous directory
-    /// check) and for why an empty scan still opens the dialog rather than
-    /// silently declining to.
+    /// `trash.open_browser` (`Alt+T`, or the palette): opens T-5.3.2
+    /// phase 2's browser at once, in its "Reading the trash…" state, and
+    /// scans the real trash (`duet_ops::list_trash_entries`) off the UI
+    /// thread to fill it in. See `crate::trash_dialog`'s module doc
+    /// comment for why this is asynchronous and for why an empty scan
+    /// still shows the dialog ("Trash is empty").
     ///
-    /// A no-op if the dialog is already open, or if `$XDG_DATA_HOME` can't
-    /// even be resolved (the same rare XDG-resolution failure every other
-    /// path in this file tolerates) -- both surfaced the same way every
-    /// sibling "can't even start" case is: a toast, not a panic.
+    /// A no-op if the dialog is already open. `$XDG_DATA_HOME` that can't
+    /// be resolved, or a scan that fails, is a toast (the dialog closes
+    /// again on a failed scan); a result that arrives after the user
+    /// closed the dialog is dropped.
     fn open_trash_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.trash_dialog.is_some() {
             return;
@@ -4174,59 +4309,57 @@ impl Workspace {
                 return;
             }
         };
+        let dialog = self.show_trash_dialog(window, cx);
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mounts = self.trash_mount_scan.clone();
+        #[cfg(test)]
+        let gate = self.trash_scan_gate.clone();
         self.tokio_handle.spawn(async move {
-            let result = list_trash_entries_with_mounts(&xdg_data_home, &mounts);
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("never closed").forget();
+            }
+            let result = list_trash_with_mounts(&xdg_data_home, &mounts);
             let _ = tx.send(result);
         });
         let weak_workspace = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
                 let outcome = rx.await;
-                let _ =
-                    weak_workspace.update_in(
-                        cx,
-                        |this: &mut Workspace, window, cx| match outcome {
-                            Ok(Ok(mut entries)) => {
-                                entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_at));
-                                this.show_trash_dialog(entries, window, cx);
-                            }
-                            Ok(Err(err)) => {
-                                this.push_pending_notice(
-                                    NoticeLevel::Error,
-                                    format!("Couldn't read the trash: {err}"),
-                                    cx,
-                                );
-                            }
-                            Err(_) => {
-                                this.push_pending_notice(
-                                    NoticeLevel::Error,
-                                    "The trash scan task was dropped before completing."
-                                        .to_string(),
-                                    cx,
-                                );
-                            }
-                        },
-                    );
+                let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
+                    if this.trash_dialog.as_ref() != Some(&dialog) {
+                        return; // closed (or reopened) while scanning
+                    }
+                    let message = match outcome {
+                        Ok(Ok(listing)) => {
+                            let unreadable = listing
+                                .unreadable
+                                .iter()
+                                .map(crate::trash_dialog::trash_read_error)
+                                .collect();
+                            dialog.update(cx, |dialog, cx| {
+                                dialog.finish_loading(listing.entries, unreadable, cx)
+                            });
+                            return;
+                        }
+                        Ok(Err(err)) => crate::trash_dialog::trash_read_error(&err),
+                        Err(_) => "Couldn't read the trash. Try again.".to_string(),
+                    };
+                    this.close_trash_dialog(window, cx);
+                    this.push_pending_notice(NoticeLevel::Error, message, cx);
+                });
             })
             .detach();
     }
 
-    /// Constructs, stores and focuses the trash dialog --
-    /// [`Self::open_trash_dialog`]'s one "actually show it" path, reached
-    /// only from that method's own scan continuation (which always has a
-    /// live `Window` -- see `crate::trash_dialog`'s module doc comment).
+    /// Constructs, stores and focuses the trash dialog in its loading
+    /// state -- [`Self::open_trash_dialog`]'s "show it" half.
     fn show_trash_dialog(
         &mut self,
-        entries: Vec<TrashEntry>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if self.trash_dialog.is_some() {
-            return;
-        }
+    ) -> Entity<TrashDialogState> {
         self.trash_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
         let tokio_handle = self.tokio_handle.clone();
@@ -4235,7 +4368,7 @@ impl Workspace {
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
         let state = cx.new(|cx| {
             TrashDialogState::new(
-                entries,
+                None,
                 workspace,
                 tokio_handle,
                 queue,
@@ -4245,8 +4378,9 @@ impl Workspace {
                 cx,
             )
         });
-        self.trash_dialog = Some(state);
+        self.trash_dialog = Some(state.clone());
         cx.notify();
+        state
     }
 
     /// Closes T-5.3.2 phase 2's trash browser -- Escape's path. There is
@@ -5191,6 +5325,7 @@ impl Render for Workspace {
         let bg = theme.background;
         let fg = theme.foreground;
         let viewport_height = window.viewport_size().height;
+        self.sync_window_title(window, cx);
 
         // T-5.2.1: the one deferred close path with no live `Window` --
         // see `pending_focus_restore`'s doc comment. Drained before the
@@ -5406,36 +5541,36 @@ impl Render for Workspace {
                 let side = this.focused_panel_side(window, cx);
                 this.open_path_bar(side, window, cx);
             }))
-            // Client-side window chrome: on Linux, GPUI defaults every
-            // window to *client* decorations unless the compositor
-            // explicitly negotiates server-side ones (most Wayland
-            // compositors don't) -- without this, there is no drag-to-
-            // move, minimize, or maximize at all, and the window can only
-            // be resized via `Root`'s own already-decoration-aware
-            // `window_border()` edge hit-testing (`duet_widgets::layout`'s
-            // own doc comment has the full story). `TitleBar::new()`'s own
-            // `WindowControls` no-ops into native traffic lights on macOS
-            // and is Linux-only in practice for this project.
-            // UAT regression: this root's own `.track_focus(..)` above makes
-            // GPUI register an automatic "focus me on mouse-down" listener
-            // for the whole root, and the titlebar is a plain child of it
-            // with no focus story of its own -- so every click on the drag
-            // region (a window move, or the double-click that maximizes on
-            // Linux) bubbled up and handed keyboard focus to the workspace
-            // root, silently deactivating whichever panel had it. GPUI's
-            // documented opt-out is `prevent_default()` from a mouse-down
-            // listener that runs before the root's (bubble phase runs
-            // innermost-first, so this wrapper's listener does). It only
-            // suppresses that focus transfer: `TitleBar`'s own listeners
-            // (drag-to-move, double-click-to-maximize) and its control
-            // icons' `on_click` handlers are explicit listeners, unaffected.
-            .child(
-                gpui::div()
-                    .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
-                        window.prevent_default();
-                    })
-                    .child(TitleBar::new().child(gpui::div().px_2().child("Duet"))),
-            )
+            // Duet's own title bar, drawn only on a client-decorated
+            // window (GNOME's Mutter, which offers no server-side
+            // decorations) -- see `draws_own_title_bar`. Without it such
+            // a window has no drag-to-move, minimise or maximise at all;
+            // resizing comes from `Root`'s own decoration-aware
+            // `window_border()` edges (`duet_widgets::layout`'s doc
+            // comment has the full story).
+            // UAT regression (PR #60): this root's own `.track_focus(..)`
+            // above makes GPUI register an automatic "focus me on
+            // mouse-down" listener for the whole root, and the titlebar is
+            // a plain child of it with no focus story of its own -- so
+            // every click on the drag region (a window move, or the
+            // double-click that maximizes on Linux) bubbled up and handed
+            // keyboard focus to the workspace root, silently deactivating
+            // whichever panel had it. GPUI's documented opt-out is
+            // `prevent_default()` from a mouse-down listener that runs
+            // before the root's (bubble phase runs innermost-first, so
+            // this wrapper's listener does). It only suppresses that focus
+            // transfer: `TitleBar`'s own listeners (drag-to-move,
+            // double-click-to-maximize) and its control icons' `on_click`
+            // handlers are explicit listeners, unaffected.
+            .when(self.draws_own_title_bar(window), |this| {
+                this.child(
+                    gpui::div()
+                        .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
+                            window.prevent_default();
+                        })
+                        .child(TitleBar::new().child(gpui::div().px_2().child("Duet"))),
+                )
+            })
             .child(gpui::div().flex_1().p_2().child(self.dual_pane(window, cx)))
             .child(self.command_line_row(cx))
             .child(self.status_bar_row(cx))
@@ -5492,6 +5627,11 @@ impl Render for Workspace {
                 this.child(search_dialog_overlay(&state, viewport_height, cx))
             })
     }
+}
+
+/// The window title for a panel showing `dir`.
+fn window_title(dir: &Path) -> String {
+    format!("Duet \u{2014} {}", dir.display())
 }
 
 /// The Find Files card's height when the window has room for it: the form
@@ -7247,6 +7387,10 @@ mod tests {
     #[gpui::test]
     fn clicking_the_titlebar_drag_region_keeps_panel_focus(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
+            workspace.update(vcx, |ws, cx| {
+                ws.force_client_decorations = Some(true);
+                cx.notify();
+            });
             focus_left_panel(&workspace, vcx);
             let left_handle =
                 workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
@@ -7262,6 +7406,61 @@ mod tests {
                     "a titlebar click must leave keyboard focus on the panel that had it"
                 );
             });
+        });
+    }
+
+    #[test]
+    fn the_window_title_names_the_folder() {
+        assert_eq!(
+            window_title(Path::new("/home/u/src")),
+            "Duet \u{2014} /home/u/src"
+        );
+    }
+
+    /// The title follows the active panel's folder.
+    #[gpui::test]
+    fn the_window_title_follows_the_active_panels_folder(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            navigate_panel_to(vcx, &left_table, dir.path().to_path_buf());
+            focus_left_panel(&workspace, vcx);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let shown = workspace.read_with(vcx, |ws, _| ws.window_title_dir.clone());
+            assert_eq!(shown.as_deref(), Some(dir.path()));
+        });
+    }
+
+    /// G3 UAT round 2 (COSMIC): a server-decorated window shows only the
+    /// compositor's title bar; a client-decorated one (GNOME) keeps Duet's.
+    /// The panels move up into the space the bar took.
+    #[gpui::test]
+    fn the_own_title_bar_is_drawn_only_for_client_decorations(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            let panel_top = |vcx: &mut VisualTestContext| {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                left_table.read_with(vcx, |t, _| t.viewport_origin_y())
+            };
+
+            let draws = vcx.update(|window, cx| workspace.read(cx).draws_own_title_bar(window));
+            assert!(!draws, "the test window is server-decorated: no own bar");
+            let server_top = panel_top(vcx);
+
+            workspace.update(vcx, |ws, cx| {
+                ws.force_client_decorations = Some(true);
+                cx.notify();
+            });
+            let draws = vcx.update(|window, cx| workspace.read(cx).draws_own_title_bar(window));
+            assert!(draws);
+            let client_top = panel_top(vcx);
+            assert!(
+                client_top > server_top,
+                "the bar takes room above the panels only when drawn \
+                 ({client_top} vs {server_top})"
+            );
         });
     }
 
@@ -9297,6 +9496,302 @@ mod tests {
                 assert_eq!(ws.focused_panel_side(window, cx), PanelSide::Right);
                 assert_eq!(ws.active_side(cx), PanelSide::Right);
             });
+        });
+    }
+
+    /// G3 UAT round 2: Shift+F10 opens the same row menu from the
+    /// keyboard, on the focused panel's cursor row, below that row (not
+    /// at the mouse), and its items act on that panel -- here "Open 40
+    /// Files With…" in the right panel.
+    #[gpui::test]
+    fn shift_f10_opens_the_row_menu_on_the_focused_panel(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
+            let _fixture = OpenerFixture::install(data_dir, vcx);
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            let expected =
+                context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            right_table.update(vcx, |table, cx| table.move_cursor_to(5, cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            vcx.simulate_keystrokes("shift-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let menu = right_table
+                .read_with(vcx, |t, _| t.keyboard_menu())
+                .expect("Shift+F10 opens the row menu");
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            assert!(left_table.read_with(vcx, |t, _| t.keyboard_menu().is_none()));
+            let menu_has_focus = vcx.update(|window, cx| menu.focus_handle(cx).is_focused(window));
+            assert!(menu_has_focus, "the menu takes the keyboard");
+
+            // Anchored just below the cursor row, inside the right panel.
+            let (row, bounds) = right_table
+                .read_with(vcx, |t, cx| t.cursor_row_bounds(cx))
+                .expect("the cursor row was painted");
+            assert_eq!(row, 5);
+            let window_width = vcx.update(|window, _| window.viewport_size().width);
+            assert!(
+                bounds.origin.x > window_width / 2.,
+                "the cursor row probed is the right panel's"
+            );
+            assert_menu_below_row(vcx, bounds);
+
+            vcx.simulate_keystrokes("down down enter"); // "Open 40 Files With…"
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.open_with.is_some())
+            });
+            let mut paths = workspace.read_with(vcx, |ws, cx| {
+                ws.open_with
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .delegate()
+                    .paths
+                    .clone()
+            });
+            paths.sort();
+            assert_eq!(paths, expected, "the chooser targets the right panel");
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_none()));
+        });
+    }
+
+    /// The keyboard's Menu (Application) key -- gpui names it `menu` --
+    /// opens the same menu; Esc closes it and the keyboard is back on
+    /// the table, where the arrow keys move the cursor again.
+    #[gpui::test]
+    fn the_menu_key_opens_the_row_menu_and_esc_returns_to_the_table(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            // Norton mode, where a right-click selects its row: the
+            // keyboard menu must not.
+            right_table.update(vcx, |table, cx| {
+                table.state().update(cx, |state, _| {
+                    let delegate = state.delegate_mut();
+                    delegate.deselect_all();
+                    delegate.set_mouse_mode(file_table::MouseMode::Norton);
+                });
+                table.move_cursor_to(3, cx);
+            });
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            vcx.simulate_keystrokes("menu");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+            // A second Menu press inside the menu doesn't stack another.
+            vcx.simulate_keystrokes("menu");
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+
+            vcx.simulate_keystrokes("escape");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_none()));
+            let table_focus = right_table.read_with(vcx, |t, cx| t.focus_handle(cx));
+            let back = vcx.update(|window, _| table_focus.is_focused(window));
+            assert!(back, "Esc returns the keyboard to the table");
+            let selected = right_table.read_with(vcx, |t, cx| {
+                t.state().read(cx).delegate().model().selection().len()
+            });
+            assert_eq!(
+                selected, 0,
+                "opening the menu from the keyboard selects nothing"
+            );
+
+            let row_before =
+                right_table.read_with(vcx, |t, cx| t.state().read(cx).delegate().display_row());
+            vcx.simulate_keystrokes("down");
+            let row_after =
+                right_table.read_with(vcx, |t, cx| t.state().read(cx).delegate().display_row());
+            assert_eq!(row_after, row_before.map(|r| r + 1));
+        });
+    }
+
+    /// The painted keyboard menu sits just below `row`, a little in
+    /// from its left edge (the wrapper's own painted origin).
+    fn assert_menu_below_row(vcx: &mut VisualTestContext, row: gpui::Bounds<Pixels>) {
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let menu = vcx
+            .debug_bounds("file-table-keyboard-menu")
+            .expect("the keyboard menu was painted");
+        // Within a pixel: the anchored element snaps to device pixels.
+        let below = row.origin.y + row.size.height;
+        assert!(
+            (menu.origin.y - below).abs() <= px(1.),
+            "{menu:?} vs {row:?}"
+        );
+        assert!(
+            menu.origin.x > row.origin.x && menu.origin.x < row.origin.x + row.size.width,
+            "{menu:?} vs {row:?}"
+        );
+    }
+
+    /// Review: with the cursor row scrolled out of view by the wheel, the
+    /// probe forgets its bounds (no stale anchor), and Shift+F10 brings
+    /// the row back into view and opens the menu below it.
+    #[gpui::test]
+    fn shift_f10_after_scrolling_the_cursor_away_anchors_on_the_row(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            right_table.update(vcx, |table, cx| table.move_cursor_to(2, cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(
+                right_table
+                    .read_with(vcx, |t, cx| t.cursor_row_bounds(cx))
+                    .is_some()
+            );
+
+            // What a wheel does: the list scrolls, the cursor stays.
+            right_table.update(vcx, |table, cx| {
+                table.state().update(cx, |state, cx| {
+                    state
+                        .vertical_scroll_handle
+                        .scroll_to_item_strict(40, gpui::ScrollStrategy::Top);
+                    cx.notify();
+                });
+            });
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(
+                right_table.read_with(vcx, |t, cx| t.cursor_row_bounds(cx)),
+                None,
+                "a row scrolled out of view leaves no bounds behind"
+            );
+
+            vcx.simulate_keystrokes("shift-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let (row, bounds) = right_table
+                .read_with(vcx, |t, cx| t.cursor_row_bounds(cx))
+                .expect("opening the menu scrolled the cursor row back into view");
+            assert_eq!(row, 2);
+            assert_menu_below_row(vcx, bounds);
+        });
+    }
+
+    /// Review: a key the menu does not handle (Alt+T, F7) does nothing
+    /// while it is open -- no dialog opens under a leftover menu -- and
+    /// the menu closes once the focus leaves it by any other way.
+    #[gpui::test]
+    fn the_keyboard_menu_keeps_workspace_keys_out_and_closes_on_focus_loss(
+        cx: &mut TestAppContext,
+    ) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            right_table.update(vcx, |table, cx| table.move_cursor_to(3, cx));
+            vcx.simulate_keystrokes("shift-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+
+            vcx.simulate_keystrokes("alt-t f7 a");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.read_with(vcx, |ws, _| {
+                assert!(ws.trash_dialog.is_none() && ws.mkdir_dialog.is_none());
+            });
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+            assert!(
+                right_table
+                    .read_with(vcx, |t, cx| t
+                        .state()
+                        .read(cx)
+                        .delegate()
+                        .quick_search_mode())
+                    .is_none(),
+                "typing in the menu does not start a quick search"
+            );
+
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            vcx.update(|window, _| window.focus(&left_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(
+                right_table.read_with(vcx, |t, _| t.keyboard_menu().is_none()),
+                "the menu closes when the focus leaves it"
+            );
+        });
+    }
+
+    /// The same keys are kept out of the right-click menu, which would
+    /// otherwise take the focus back from the dialog they open.
+    #[gpui::test]
+    fn the_right_click_menu_keeps_workspace_keys_out(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let size = vcx.update(|window, _| window.viewport_size());
+            let at = gpui::point(size.width * 0.75, size.height * 0.5);
+            vcx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+            vcx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            vcx.simulate_keystrokes("alt-t f7");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.read_with(vcx, |ws, _| {
+                assert!(ws.trash_dialog.is_none() && ws.mkdir_dialog.is_none());
+            });
+        });
+    }
+
+    /// UX review: on ".." the keyboard opens the folder's own menu (only
+    /// commands that work), acting on the panel it was opened from; a
+    /// right-click on ".." opens the same one.
+    #[gpui::test]
+    fn shift_f10_on_the_parent_row_opens_the_folder_menu(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            right_table.update(vcx, |table, cx| table.move_cursor_to(0, cx));
+            vcx.simulate_keystrokes("shift-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+
+            vcx.simulate_keystrokes("down down enter"); // "New Folder…"
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.mkdir_dialog.is_some())
+            });
+            let dest = workspace.read_with(vcx, |ws, cx| {
+                ws.mkdir_dialog
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .destination_value(cx)
+            });
+            let right = right_dir.path().to_string_lossy().into_owned();
+            assert!(
+                dest.starts_with(&right),
+                "{dest} is in the right panel's folder"
+            );
+        });
+    }
+
+    /// UX review: in Tree view the key says why nothing opens.
+    #[gpui::test]
+    fn shift_f10_in_tree_view_says_there_is_no_menu(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let before = vcx.update(|window, cx| window.notifications(cx).len());
+            vcx.simulate_keystrokes("shift-f10");
+            let after = vcx.update(|window, cx| window.notifications(cx).len());
+            assert_eq!(after, before + 1, "a notice explains the missing menu");
         });
     }
 
@@ -15612,7 +16107,11 @@ mod tests {
         vcx: &mut VisualTestContext,
     ) -> Entity<TrashDialogState> {
         wait_until(vcx, |vcx| {
-            workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_some())
+            workspace.read_with(vcx, |ws, cx| {
+                ws.trash_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| !dialog.read(cx).is_loading())
+            })
         });
         workspace
             .read_with(vcx, |ws, _| ws.trash_dialog.clone())
@@ -15918,6 +16417,59 @@ mod tests {
         });
     }
 
+    /// G3 UAT round 2: "Open trash browser command does nothing". The
+    /// real key, typed into a focused panel, opens the browser.
+    #[gpui::test]
+    fn alt_t_typed_in_a_panel_opens_the_trash_browser(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("alt-t");
+            let state = trash_dialog_state(&workspace, vcx);
+            let focused = vcx.update(|window, cx| state.focus_handle(cx).is_focused(window));
+            assert!(focused, "the browser takes the keyboard");
+        });
+    }
+
+    /// G3 UAT round 2: the palette's "Open Trash Browser" entry opens the
+    /// browser instead of saying it isn't wired up.
+    #[gpui::test]
+    fn the_palette_opens_the_trash_browser(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            run_palette_entry(&workspace, vcx, "trash.open_browser");
+            let state = trash_dialog_state(&workspace, vcx);
+            let focused = vcx.update(|window, cx| state.focus_handle(cx).is_focused(window));
+            assert!(
+                focused,
+                "the browser takes the keyboard after the palette closes"
+            );
+            state.read_with(vcx, |s, _| assert!(s.entries().is_empty()));
+
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_none()));
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            let back = vcx.update(|window, _| left_handle.is_focused(window));
+            assert!(back, "Esc returns to the panel the palette was opened from");
+        });
+    }
+
+    /// The browser shows up on the keypress itself, before the scan has
+    /// answered, so a slow scan never looks like a dead key.
+    #[gpui::test]
+    fn the_trash_browser_opens_before_the_scan_answers(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            workspace.update_in(vcx, |ws, window, cx| ws.open_trash_dialog(window, cx));
+            let dialog = workspace
+                .read_with(vcx, |ws, _| ws.trash_dialog.clone())
+                .expect("open synchronously, in the loading state");
+            assert!(dialog.read_with(vcx, |d, _| d.is_loading()));
+            let state = trash_dialog_state(&workspace, vcx);
+            assert_eq!(state, dialog, "the scan fills the same dialog in");
+        });
+    }
+
     /// A genuine `duet_ops::TrashError` from the scan (the trash `info`
     /// directory exists but can't be read at all, per `duet_platform::
     /// trash::list_trash_entries`'s own documented error case -- distinct
@@ -15926,7 +16478,7 @@ mod tests {
     /// test re-proves) surfaces a notice rather than crashing, and the
     /// dialog does not open with whatever partial/garbage data.
     #[gpui::test]
-    fn a_trash_scan_failure_surfaces_a_notice_and_does_not_open_the_dialog(
+    fn a_trash_scan_failure_closes_the_browser_with_a_notice_and_returns_focus(
         cx: &mut TestAppContext,
     ) {
         with_workspace(cx, |workspace, vcx| {
@@ -15945,7 +16497,7 @@ mod tests {
                 // untested results" convention `duet_platform::trash`'s own
                 // permission-dependent tests already follow.
                 eprintln!(
-                    "a_trash_scan_failure_surfaces_a_notice_and_does_not_open_the_dialog: \
+                    "a_trash_scan_failure_closes_the_browser_with_a_notice_and_returns_focus: \
                      running as a user that can read a mode-000 directory -- not verified here"
                 );
                 std::fs::set_permissions(&info_dir, std::fs::Permissions::from_mode(0o700))
@@ -15964,9 +16516,119 @@ mod tests {
             workspace.read_with(vcx, |ws, _| {
                 assert!(
                     ws.trash_dialog.is_none(),
-                    "a scan that fails outright must not open the dialog"
+                    "a scan that fails outright closes the browser"
                 );
             });
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            let back = vcx.update(|window, _| left_handle.is_focused(window));
+            assert!(back, "the keyboard is back on the panel");
+        });
+    }
+
+    /// Runs the GPUI side a few times while the test's Tokio worker
+    /// finishes what it was released to do (a gated trash scan).
+    fn settle(vcx: &mut VisualTestContext) {
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
+    }
+
+    /// Opens the browser with its scan held at the gate.
+    fn open_trash_browser_gated(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> (Arc<tokio::sync::Semaphore>, Entity<TrashDialogState>) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        workspace.update(vcx, |ws, _| ws.trash_scan_gate = Some(gate.clone()));
+        focus_left_panel(workspace, vcx);
+        vcx.simulate_keystrokes("alt-t");
+        let dialog = workspace
+            .read_with(vcx, |ws, _| ws.trash_dialog.clone())
+            .expect("the browser opens on the keypress");
+        assert!(dialog.read_with(vcx, |d, _| d.is_loading()));
+        (gate, dialog)
+    }
+
+    /// Review: `E` pressed before the list is on screen must not arm the
+    /// purge, or the next `E` would empty a trash the user never saw.
+    #[gpui::test]
+    fn e_pressed_while_the_trash_loads_purges_nothing(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("trash", "always", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                seed_trashed_file(&workspace, vcx, dir.path(), "keep.txt");
+                let (gate, dialog) = open_trash_browser_gated(&workspace, vcx);
+
+                vcx.simulate_keystrokes("e d enter");
+                assert!(!dialog.read_with(vcx, |d, _| d.confirm_armed()));
+
+                gate.add_permits(1);
+                let state = trash_dialog_state(&workspace, vcx);
+                assert_eq!(state, dialog);
+                let content = state.read_with(vcx, |d, _| {
+                    assert!(!d.confirm_armed(), "nothing armed when the list arrives");
+                    assert_eq!(d.entries().len(), 1);
+                    d.entries()[0].content_path.clone()
+                });
+
+                vcx.simulate_keystrokes("e");
+                settle(vcx);
+                state.read_with(vcx, |d, _| {
+                    assert!(d.confirm_armed(), "the first E after loading only arms");
+                    assert_eq!(d.entries().len(), 1);
+                });
+                assert!(content.exists(), "nothing was purged");
+            },
+        );
+    }
+
+    /// Esc while the scan runs closes the browser; the late result is
+    /// dropped instead of reopening it, and the panel has the keyboard.
+    #[gpui::test]
+    fn esc_while_the_trash_loads_drops_the_late_result(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (gate, _dialog) = open_trash_browser_gated(&workspace, vcx);
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_none()));
+
+            gate.add_permits(1);
+            settle(vcx);
+            assert!(workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_none()));
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            let back = vcx.update(|window, _| left_handle.is_focused(window));
+            assert!(back, "Esc returns the keyboard to the panel");
+        });
+    }
+
+    /// Closed and reopened while the first scan still runs: the first
+    /// scan's result does not fill the second browser.
+    #[gpui::test]
+    fn a_stale_trash_scan_does_not_fill_a_reopened_browser(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (gate, first) = open_trash_browser_gated(&workspace, vcx);
+            vcx.simulate_keystrokes("escape");
+            vcx.simulate_keystrokes("alt-t");
+            let second = workspace
+                .read_with(vcx, |ws, _| ws.trash_dialog.clone())
+                .expect("reopened");
+            assert_ne!(first, second);
+
+            gate.add_permits(1); // the first scan (FIFO) finishes
+            settle(vcx);
+            assert_eq!(gate.available_permits(), 0);
+            assert!(
+                second.read_with(vcx, |d, _| d.is_loading()),
+                "the first scan's result was dropped"
+            );
+
+            gate.add_permits(1);
+            let state = trash_dialog_state(&workspace, vcx);
+            assert_eq!(state, second);
         });
     }
 
