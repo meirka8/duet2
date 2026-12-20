@@ -97,7 +97,7 @@ F10,menu.activate,menu_equiv,global,Activate/focus the main menu bar (standard W
 F9,menu.source_panel,menu_equiv,panel,Activate the menu above the source panel (left or right),known,TC help 'Keyboard layout': 'Activate menu above source window (left or right)'; Duet has no menu bar and gives F9 to tool.search instead -- design.md Appendix A.4
 Alt+F4,app.quit,menu_equiv,global,Quit Total Commander,known,
 Alt,menu.activate,menu_equiv,global,Activate/focus the main menu bar (alternate to F10),known,
-Shift+F10,menu.context,menu_equiv,global,"Open the context menu for the item under cursor (Windows-standard 'Application key' equivalent, not TC-specific)",known,
+Shift+F10,menu.context,menu_equiv,global,"Open the context menu for the item under cursor (Windows-standard 'Application key' equivalent, not TC-specific)",known,"Duet: the file panel's row menu on the cursor row, below that row; the keyboard Menu key does the same (design.md Appendix A.4)"
 Esc,dlg.cancel,menu_equiv,global,Cancel the current dialog / clear the command line / close an overlay,known,
 Enter,dlg.confirm,menu_equiv,global,Confirm the dialog's default action,known,
 Alt+F,menu.open_files_menu,menu_equiv,global,Open the 'Files' top-level menu (standard Win32 mnemonic underline),known,Not TC-specific; other top-level menu mnemonics follow the same convention but individual letters were not all verified

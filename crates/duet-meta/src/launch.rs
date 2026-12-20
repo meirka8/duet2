@@ -435,6 +435,10 @@ mod tests {
         let mut first = String::new();
         out.read_line(&mut first).unwrap();
         assert_eq!(first.trim(), "started");
+        // Interrupt once `sleep` runs, as a user would (see
+        // `wait_for_program_in_group`: dash loses a SIGINT caught just
+        // before it execs).
+        crate::run::tests::wait_for_program_in_group(child.id() as i32, "sleep");
         // What the terminal does on Ctrl+C: SIGINT to the whole group.
         rustix::process::kill_process_group(
             rustix::process::Pid::from_child(&child),

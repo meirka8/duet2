@@ -144,7 +144,8 @@ pub use deleter::{
 // crate-graph shape `documentation/design.md` §8.1 lays out (`duet-ops`
 // sits between `duet-platform`/`duet-vfs` and `duet-ui`).
 pub use duet_platform::trash::{
-    MountScan, TrashEntry, TrashError, list_trash_entries, list_trash_entries_with_mounts,
+    MountScan, TrashEntry, TrashError, TrashListing, list_trash_entries,
+    list_trash_entries_with_mounts, list_trash_with_mounts,
 };
 pub use event::{JobEvent, ProgressSnapshot};
 pub use executor::{ControlState, ExecutionControl, execute, suggested_concurrency};

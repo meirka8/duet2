@@ -20,7 +20,7 @@
 //! be awkward or has already changed shape -- not preemptively, and not
 //! to pad the module.
 
-use gpui::{App, Window};
+use gpui::{App, Decorations, Window};
 
 /// Sync `gpui-component`'s theme (light/dark palette) with the desktop's
 /// current appearance, given a real, open `Window`.
@@ -64,3 +64,39 @@ pub fn sync_theme_with_window(window: &mut Window, cx: &mut App) {
 /// only has to update this alias, and implementers write `TableRow`
 /// rather than the upstream type.
 pub type TableRow = gpui::Stateful<gpui::Div>;
+
+/// Whether the window ended up with client-side decorations -- the app
+/// must draw its own title bar and window buttons -- rather than
+/// server-side ones the compositor draws.
+///
+/// Wrapped because this is young, still-moving GPUI surface: the
+/// `Decorations`/`WindowDecorations` split, the default request (server
+/// since GPUI 0.2) and how a compositor's answer is reported (an
+/// xdg-decoration `configure`, surfaced as an appearance change) have all
+/// shifted between releases, and `duet-ui`'s chrome decision should not
+/// have to follow each change.
+pub fn is_client_decorated(window: &Window) -> bool {
+    decorations_are_client(window.window_decorations())
+}
+
+fn decorations_are_client(decorations: Decorations) -> bool {
+    matches!(decorations, Decorations::Client { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::Tiling;
+
+    use super::*;
+
+    #[test]
+    fn only_client_decorations_need_the_apps_own_title_bar() {
+        assert!(!decorations_are_client(Decorations::Server));
+        assert!(decorations_are_client(Decorations::Client {
+            tiling: Tiling::default()
+        }));
+        assert!(decorations_are_client(Decorations::Client {
+            tiling: Tiling::tiled()
+        }));
+    }
+}
