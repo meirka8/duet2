@@ -287,7 +287,11 @@ Enter shows it again. What the pane still cannot do:
   and the exit adds "The command exited; something it started is still
   running and writing here." (or "…still running in the background.")
   while its output keeps arriving. A command that traps SIGINT needs the
-  second press.
+  second press. With `dash` as the shell, a Ctrl+C in the
+  first instant of a command (before the shell has started the
+  program) can be absorbed by dash, which catches SIGINT in `-c` mode;
+  the second press (SIGKILL) always works. Any terminal running dash
+  has the same race.
 - Output is plain text (no colours, no cursor control): the last 2000
   lines, each cut at 4 KiB; a `\r` progress bar shows only its latest
   state.
