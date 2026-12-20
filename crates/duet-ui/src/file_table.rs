@@ -40,6 +40,7 @@
 //! Caching an owned `SharedString` per name once, alongside size/date,
 //! avoids both the leak and any unsafe lifetime extension.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -66,12 +67,13 @@ use duet_widgets::toast::Notification;
 use futures_util::StreamExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, ClickEvent, Context,
-    Entity, EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle, ImageSource,
-    InteractiveElement as _, IntoElement, KeyBinding, Modifiers, MouseButton, ParentElement as _,
-    Pixels, Render, ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, StyledText, UniformListScrollHandle, WeakEntity,
-    Window, actions, div, img, point, px, uniform_list,
+    AnyElement, AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, ClickEvent,
+    Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, ImageSource, InteractiveElement as _, IntoElement, KeyBinding, Modifiers,
+    MouseButton, ParentElement as _, Pixels, Render, ScrollHandle, ScrollStrategy,
+    ScrollWheelEvent, SharedString, Size, StatefulInteractiveElement as _, Styled as _, StyledText,
+    Subscription, UniformListScrollHandle, WeakEntity, Window, actions, div, img, point, px,
+    uniform_list,
 };
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -502,6 +504,12 @@ pub struct FileTableDelegate {
     /// from whatever its focus fallback names (G3 UAT: "Open With" from
     /// the right panel's menu launched the left panel's cursor file).
     table_focus: Option<FocusHandle>,
+    /// Where the cursor row (or grid cell) was last painted, with its
+    /// display row: the keyboard-opened context menu (Shift+F10, the
+    /// Menu key) is anchored there. Written by a probe the cursor row
+    /// alone carries (`cursor_bounds_probe`), so it costs one tiny
+    /// element per frame, never one per row.
+    cursor_bounds: CursorBoundsSlot,
     /// T-4.3.8's middle-click "open in a new tab" gesture -- see
     /// [`NewTabHandler`]'s doc comment and `render_tr`'s
     /// `with_middle_click_new_tab`. Always `Some` once
@@ -622,6 +630,7 @@ impl FileTableDelegate {
             cursor_on_parent: false,
             mouse_mode: MouseMode::default(),
             table_focus: None,
+            cursor_bounds: Rc::default(),
             new_tab_handler: None,
             quick_search: None,
             cut_names: None,
@@ -1341,6 +1350,14 @@ impl FileTableDelegate {
             self.toggle_cursor_selection();
         }
         true
+    }
+
+    /// The keyboard counterpart of [`Self::prepare_context_menu_row`]:
+    /// the menu opens on the cursor row as it is, so nothing moves and
+    /// nothing is selected (Norton mode's select-on-right-click is a
+    /// mouse convention). `false` for the ".." row, which has no menu.
+    fn prepare_keyboard_menu_row(&self, row_ix: usize) -> bool {
+        self.model_row(row_ix).is_some()
     }
 
     /// Whether the cursor row is a selected entry (never the ".." row).
@@ -2343,6 +2360,11 @@ impl FileTableDelegate {
             };
             cell = cell.relative().child(frame);
         }
+        if is_cursor {
+            cell = cell
+                .relative()
+                .child(cursor_bounds_probe(&self.cursor_bounds, row_ix));
+        }
         if paint != CursorPaint::Filled
             && !(self.has_parent_row && row_ix == 0)
             && self.is_cut(row_ix - self.parent_offset())
@@ -2354,6 +2376,46 @@ impl FileTableDelegate {
         } else {
             self.with_middle_click_new_tab(cell, row_ix - self.parent_offset())
         }
+    }
+}
+
+/// The cursor row's last painted bounds and display row, shared between
+/// the delegate (which reads it) and the probe drawn in that row.
+type CursorBoundsSlot = Rc<Cell<Option<(usize, Bounds<Pixels>)>>>;
+
+/// Records where the cursor row was painted -- see
+/// `FileTableDelegate::cursor_bounds`. An empty, absolutely positioned
+/// canvas over the row: it draws nothing and takes no input.
+fn cursor_bounds_probe(slot: &CursorBoundsSlot, row_ix: usize) -> impl IntoElement {
+    let slot = slot.clone();
+    gpui::canvas(
+        move |bounds, _window, _cx| slot.set(Some((row_ix, bounds))),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Where a keyboard-opened row menu appears: just below the cursor row,
+/// a little in from its left edge (over the name, where the eye already
+/// is), or at the top-left of the listing when the cursor row was not
+/// painted (scrolled out, or not drawn yet).
+pub(crate) fn keyboard_menu_anchor(
+    cursor: Option<(usize, Bounds<Pixels>)>,
+    cursor_row: usize,
+    listing_origin: gpui::Point<Pixels>,
+) -> gpui::Point<Pixels> {
+    match cursor {
+        Some((row, bounds)) if row == cursor_row => {
+            let inset = (bounds.size.width / 2.).min(px(24.));
+            point(
+                bounds.origin.x + inset,
+                bounds.origin.y + bounds.size.height,
+            )
+        }
+        _ => point(listing_origin.x + px(24.), listing_origin.y + px(24.)),
     }
 }
 
@@ -2514,6 +2576,12 @@ impl TableDelegate for FileTableDelegate {
         let row = if paint == CursorPaint::Frame {
             row.relative()
                 .child(inactive_cursor_frame(tokens.color.cursor_inactive))
+        } else {
+            row
+        };
+        let row = if is_cursor {
+            row.relative()
+                .child(cursor_bounds_probe(&self.cursor_bounds, row_ix))
         } else {
             row
         };
@@ -2720,12 +2788,27 @@ impl TableDelegate for FileTableDelegate {
         &mut self,
         row_ix: usize,
         menu: PopupMenu,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         if !self.prepare_context_menu_row(row_ix) {
             return menu;
         }
+        self.row_menu_items(menu, window, cx)
+    }
+}
+
+impl FileTableDelegate {
+    /// The row context menu's items, for the cursor row as it now
+    /// stands -- shared by the right-click menu ([`TableDelegate::
+    /// context_menu`]) and the keyboard one ([`FileTable::
+    /// open_context_menu`]), so both offer exactly the same commands.
+    fn row_menu_items(
+        &mut self,
+        menu: PopupMenu,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
         // The menu belongs to this table: closing it puts the focus back
         // here (`gpui_component` leaves it on the dead menu otherwise,
         // and neither panel would take the keyboard).
@@ -3154,6 +3237,13 @@ actions!(
     [QuickSearchCancel, QuickFilterToggle, Reread]
 );
 
+// `menu.context` (`docs/keymap-tc.csv`: Shift+F10, the Windows-standard
+// equivalent of the Menu/Application key): the row context menu, opened
+// from the keyboard on the cursor row. gpui's Linux backend names the
+// Menu key `menu` (its xkb keysym name, lowercased -- the same name the
+// Windows backend gives VK_APPS), so both keys bind to the one action.
+actions!(duet_file_table, [OpenContextMenu]);
+
 // FR-NAV-06's keyboard sorting, `docs/keymap-tc.csv`'s `sort.*` rows (TC
 // 11: Ctrl+F3 name, Ctrl+F4 extension, Ctrl+F5 date, Ctrl+F6 size,
 // Ctrl+F7 unsorted; the mapping is not hand-verified on TC 11). The
@@ -3258,6 +3348,10 @@ pub fn bind_file_table_keys(cx: &mut App) {
         KeyBinding::new("ctrl-f7", SortUnsorted, Some("FileTable")),
         KeyBinding::new("left", CursorLeft, Some("FileTable")),
         KeyBinding::new("right", CursorRight, Some("FileTable")),
+        // Not while a row menu is open: the menu is drawn inside the
+        // table, so its keys would otherwise reopen it over itself.
+        KeyBinding::new("shift-f10", OpenContextMenu, Some(SELECTION_KEYS)),
+        KeyBinding::new("menu", OpenContextMenu, Some(SELECTION_KEYS)),
     ]);
 }
 
@@ -3323,6 +3417,13 @@ pub struct FileTable {
     /// The table body's measured size (the canvas in `render`), which the
     /// Brief and Thumbnails layouts and the tree's paging need.
     viewport: Size<Pixels>,
+    /// Where that canvas sits in the window -- the keyboard menu's
+    /// fallback anchor ([`keyboard_menu_anchor`]).
+    viewport_origin: gpui::Point<Pixels>,
+    /// The row context menu opened from the keyboard (Shift+F10, Menu),
+    /// while it is open -- see [`Self::open_context_menu`]. The
+    /// subscription closes it when the menu dismisses itself.
+    keyboard_menu: Option<(Entity<PopupMenu>, Subscription)>,
     thumb_scroll: UniformListScrollHandle,
     brief_scroll: ScrollHandle,
     /// The Tree view, created on first use.
@@ -3988,6 +4089,8 @@ impl FileTable {
             view_mode: ViewMode::Full,
             list_mode: ViewMode::Full,
             viewport: Size::default(),
+            viewport_origin: gpui::Point::default(),
+            keyboard_menu: None,
             thumb_scroll: UniformListScrollHandle::new(),
             brief_scroll: ScrollHandle::new(),
             tree: None,
@@ -4078,8 +4181,98 @@ impl FileTable {
         self.tree = Some(tree);
     }
 
+    /// `menu.context` (Shift+F10, the Menu key): opens the row context
+    /// menu for the cursor row -- the same items the right-click menu
+    /// builds ([`FileTableDelegate::row_menu_items`]), acting on this
+    /// table's panel, anchored below the cursor row rather than at the
+    /// mouse. Up/Down/Enter work inside it (it takes the focus), and Esc
+    /// closes it with the focus back on this table (its action context).
+    ///
+    /// Nothing opens on the ".." row (the right-click menu has nothing
+    /// there either), in the Tree view, or over a menu already open. A
+    /// running quick search ends first, as a right-click ends it.
+    pub(crate) fn open_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keyboard_menu.is_some() || self.view_mode == ViewMode::Tree {
+            return;
+        }
+        self.exit_quick_search(cx);
+        let delegate = self.state.read(cx).delegate();
+        let Some(row) = delegate.display_row() else {
+            return;
+        };
+        if !delegate.prepare_keyboard_menu_row(row) {
+            return;
+        }
+        let state = self.state.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+            state.update(cx, |state, cx| {
+                state.delegate_mut().row_menu_items(menu, window, cx)
+            })
+        });
+        let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.keyboard_menu = None;
+            cx.notify();
+        });
+        window.focus(&menu.focus_handle(cx));
+        self.keyboard_menu = Some((menu, dismissed));
+        cx.notify();
+    }
+
+    /// The keyboard-opened row menu as drawn: over a window-sized layer
+    /// that takes the mouse (a click outside closes the menu, as
+    /// `gpui_component`'s right-click `ContextMenu` does), anchored by
+    /// [`keyboard_menu_anchor`] and kept inside the window.
+    fn render_keyboard_menu(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        let (menu, _) = self.keyboard_menu.as_ref()?;
+        let delegate = self.state.read(cx).delegate();
+        let anchor = keyboard_menu_anchor(
+            delegate.cursor_bounds.get(),
+            delegate.display_row().unwrap_or(0),
+            self.viewport_origin,
+        );
+        let window_size = window.bounds().size;
+        Some(
+            gpui::deferred(
+                gpui::anchored().position(point(px(0.), px(0.))).child(
+                    div()
+                        .w(window_size.width)
+                        .h(window_size.height)
+                        .occlude()
+                        .child(
+                            gpui::anchored()
+                                .position(anchor)
+                                .snap_to_window_with_margin(px(8.))
+                                .child(menu.clone()),
+                        ),
+                ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// The open keyboard menu, if any.
+    #[cfg(test)]
+    pub(crate) fn keyboard_menu(&self) -> Option<Entity<PopupMenu>> {
+        self.keyboard_menu.as_ref().map(|(menu, _)| menu.clone())
+    }
+
+    /// The listing's top edge in the window, as last painted.
+    #[cfg(test)]
+    pub(crate) fn viewport_origin_y(&self) -> f32 {
+        f32::from(self.viewport_origin.y)
+    }
+
+    /// The cursor row's painted bounds, if the probe saw it.
+    #[cfg(test)]
+    pub(crate) fn cursor_row_bounds(&self, cx: &App) -> Option<(usize, Bounds<Pixels>)> {
+        self.state.read(cx).delegate().cursor_bounds.get()
+    }
+
     /// The measuring canvas's report -- see the `viewport` field.
-    fn record_viewport(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) {
+    fn record_viewport(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.viewport_origin = bounds.origin;
+        let size = bounds.size;
         if (self.viewport.width - size.width).abs() >= px(1.0)
             || (self.viewport.height - size.height).abs() >= px(1.0)
         {
@@ -4552,7 +4745,7 @@ impl FileTable {
     /// jumping to either end is definitionally leaving the current view
     /// unless the whole listing already fits on screen, in which case
     /// `scroll_to_row` is a harmless no-op.
-    fn move_cursor_to(&mut self, row: usize, cx: &mut Context<Self>) {
+    pub(crate) fn move_cursor_to(&mut self, row: usize, cx: &mut Context<Self>) {
         if self.view_mode == ViewMode::Tree {
             if let Some(tree) = &self.tree {
                 tree.update(cx, |tree, cx| {
@@ -6242,6 +6435,7 @@ impl Render for FileTable {
         let state = self.state.clone();
         let this = cx.weak_entity();
         let body = self.render_body(window, cx);
+        let keyboard_menu = self.render_keyboard_menu(window, cx);
         div()
             .size_full()
             .key_context("FileTable")
@@ -6413,6 +6607,9 @@ impl Render for FileTable {
             .on_action(cx.listener(|this, _: &QuickFilterToggle, _window, cx| {
                 this.toggle_quick_filter(cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenContextMenu, window, cx| {
+                this.open_context_menu(window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleSelectionAndAdvance, _window, cx| {
                     this.toggle_selection_and_advance(cx);
@@ -6553,7 +6750,7 @@ impl Render for FileTable {
                 gpui::canvas(
                     move |bounds, _window, cx| {
                         // T-4.2.5: the grid views size themselves from this.
-                        let _ = this.update(cx, |this, cx| this.record_viewport(bounds.size, cx));
+                        let _ = this.update(cx, |this, cx| this.record_viewport(bounds, cx));
                         state.update(cx, |state, cx| {
                             let delegate = state.delegate_mut();
                             if delegate.apply_responsive_widths(f32::from(bounds.size.width)) {
@@ -6563,9 +6760,15 @@ impl Render for FileTable {
                     },
                     |_, _, _, _| {},
                 )
+                // Pinned to the corner: an absolute box with no inset
+                // sits where the flow would have put it (below the body),
+                // which gave the right size but not the right origin.
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full(),
             )
+            .children(keyboard_menu)
     }
 }
 
@@ -7444,6 +7647,45 @@ mod tests {
         assert!(delegate.prepare_context_menu_row(3)); // display row 3 = model row 2 = f2
         assert_eq!(delegate.cursor_row(), Some(2));
         assert!(!delegate.cursor_on_parent());
+    }
+
+    #[test]
+    fn keyboard_menu_row_prep_leaves_cursor_and_selection_alone() {
+        let mut delegate = FileTableDelegate::new(five_file_model());
+        delegate.set_has_parent_row(true);
+        delegate.set_mouse_mode(MouseMode::Norton);
+        delegate.move_cursor_to(2);
+
+        assert!(delegate.prepare_keyboard_menu_row(2));
+        assert_eq!(delegate.cursor_row(), Some(1));
+        assert!(!delegate.cursor_is_selected(), "no Norton-style select");
+        assert!(!delegate.prepare_keyboard_menu_row(0), "no menu on \"..\"");
+    }
+
+    #[test]
+    fn keyboard_menu_anchors_below_the_cursor_row_or_at_the_listing() {
+        let row = Bounds::new(point(px(500.), px(200.)), gpui::size(px(400.), px(20.)));
+        let origin = point(px(500.), px(60.));
+        assert_eq!(
+            keyboard_menu_anchor(Some((4, row)), 4, origin),
+            point(px(524.), px(220.)),
+            "just below the row, a little in from its left edge"
+        );
+        let narrow = Bounds::new(point(px(10.), px(0.)), gpui::size(px(30.), px(20.)));
+        assert_eq!(
+            keyboard_menu_anchor(Some((1, narrow)), 1, origin),
+            point(px(25.), px(20.)),
+            "the inset never passes the middle of a narrow cell"
+        );
+        assert_eq!(
+            keyboard_menu_anchor(Some((3, row)), 4, origin),
+            point(px(524.), px(84.)),
+            "bounds painted for another row are stale: the listing's corner"
+        );
+        assert_eq!(
+            keyboard_menu_anchor(None, 0, origin),
+            point(px(524.), px(84.))
+        );
     }
 
     #[test]

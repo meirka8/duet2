@@ -48,11 +48,14 @@
 //! already painting -- `Workspace::open_trash_dialog` therefore follows
 //! T-5.2.8's own `open_attributes_dialog` shape for its single-target
 //! `stat` prefill: `tokio_handle.spawn` the blocking scan, a `oneshot` back,
-//! then `window.spawn`/`update_in` to actually construct and show this
-//! dialog -- never a synchronous call on the GPUI thread. A scan failure
-//! (a genuine `TrashError::Io`, e.g. the trash `info` directory exists but
-//! isn't readable) is reported as a toast and the dialog simply isn't
-//! opened, the same "notice, not a crash" handling T-5.2.5's own
+//! then `window.spawn`/`update_in` to fill this dialog in -- never a
+//! synchronous call on the GPUI thread. The dialog itself opens at once,
+//! titled "Reading the trash…" ([`TrashDialogState::finish_loading`]
+//! replaces that with the entries), so the keypress always shows
+//! something even when the per-mount pass is slow (G3 UAT round 2). A scan
+//! failure (a genuine `TrashError::Io`, e.g. the trash `info` directory
+//! exists but isn't readable) closes it again and is reported as a toast,
+//! the same "notice, not a crash" handling T-5.2.5's own
 //! `scan_startup_recovery_reports` failure path already establishes --
 //! there is nothing useful to show once the read itself failed. A single
 //! malformed `.trashinfo` sidecar is *not* such a failure: phase 1's own
@@ -254,6 +257,12 @@ pub(crate) struct TrashDialogState {
     busy: bool,
     /// See the module doc comment's "confirmation gate" section.
     confirm_armed: Option<(ConfirmKind, Instant)>,
+    /// `true` from the keypress until the scan's result arrives
+    /// ([`Self::finish_loading`]): the dialog opens at once, saying it is
+    /// reading the trash, so a slow scan (a stalled network mount among
+    /// the per-mount candidates) never reads as "the key did nothing"
+    /// (G3 UAT round 2).
+    loading: bool,
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
@@ -267,9 +276,11 @@ pub(crate) struct TrashDialogState {
 }
 
 impl TrashDialogState {
+    /// `entries` is `None` while the scan is still running: the dialog
+    /// shows "Reading the trash…" until [`Self::finish_loading`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        mut entries: Vec<TrashEntry>,
+        entries: Option<Vec<TrashEntry>>,
         workspace: WeakEntity<Workspace>,
         tokio_handle: tokio::runtime::Handle,
         queue: Arc<QueueManager>,
@@ -283,6 +294,8 @@ impl TrashDialogState {
         // again here costs nothing on a "usually small, occasionally a few
         // hundred" list and keeps this invariant enforced at the one place
         // that can never be bypassed by a future second call site.
+        let loading = entries.is_none();
+        let mut entries = entries.unwrap_or_default();
         entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_at));
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
@@ -292,6 +305,7 @@ impl TrashDialogState {
             cursor: 0,
             busy: false,
             confirm_armed: None,
+            loading,
             focus_handle,
             workspace,
             tokio_handle,
@@ -299,6 +313,23 @@ impl TrashDialogState {
             state_dir,
             conflict_resolver,
         }
+    }
+
+    /// The scan's result: replaces the "Reading the trash…" state with
+    /// the entries, newest first (an empty list shows "Trash is empty").
+    pub(crate) fn finish_loading(&mut self, mut entries: Vec<TrashEntry>, cx: &mut Context<Self>) {
+        entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_at));
+        self.entries = entries;
+        self.marked.clear();
+        self.cursor = 0;
+        self.loading = false;
+        cx.notify();
+    }
+
+    /// Whether the scan is still running -- see the `loading` field.
+    #[cfg(test)]
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
     }
 
     /// Test-only accessors -- same reasoning as every sibling dialog's own
@@ -615,7 +646,15 @@ fn plural(count: usize) -> &'static str {
 /// [`TrashDialogState::busy`]/`confirm_armed`, mirroring `crate::
 /// recovery_dialog::RecoveryDialogState::render`'s own busy-vs-idle hint
 /// swap.
-fn trash_dialog_hint(busy: bool, confirm_armed: Option<ConfirmKind>, marked: usize) -> String {
+fn trash_dialog_hint(
+    loading: bool,
+    busy: bool,
+    confirm_armed: Option<ConfirmKind>,
+    marked: usize,
+) -> String {
+    if loading {
+        return "Esc close".to_string();
+    }
     if busy {
         return "Working\u{2026}".to_string();
     }
@@ -644,7 +683,9 @@ fn trash_dialog_hint(busy: bool, confirm_armed: Option<ConfirmKind>, marked: usi
 impl Render for TrashDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
-        let title = if self.entries.is_empty() {
+        let title = if self.loading {
+            "Reading the trash\u{2026}".to_string()
+        } else if self.entries.is_empty() {
             "Trash is empty".to_string()
         } else {
             format!(
@@ -670,6 +711,7 @@ impl Render for TrashDialogState {
             .collect();
 
         let hint = trash_dialog_hint(
+            self.loading,
             self.busy,
             self.confirm_armed.map(|(kind, _)| kind),
             self.marked.len(),
@@ -819,24 +861,29 @@ mod tests {
     #[test]
     fn trash_dialog_hint_shows_working_while_busy_regardless_of_confirm_state() {
         assert_eq!(
-            trash_dialog_hint(true, Some(ConfirmKind::Empty), 0),
+            trash_dialog_hint(false, true, Some(ConfirmKind::Empty), 0),
             "Working\u{2026}"
         );
     }
 
     #[test]
+    fn trash_dialog_hint_while_loading_offers_only_escape() {
+        assert_eq!(trash_dialog_hint(true, false, None, 0), "Esc close");
+    }
+
+    #[test]
     fn trash_dialog_hint_names_the_armed_action() {
-        let text = trash_dialog_hint(false, Some(ConfirmKind::DeleteSelected), 2);
+        let text = trash_dialog_hint(false, false, Some(ConfirmKind::DeleteSelected), 2);
         assert!(text.starts_with("Press D again"), "{text}");
-        let text = trash_dialog_hint(false, Some(ConfirmKind::Empty), 0);
+        let text = trash_dialog_hint(false, false, Some(ConfirmKind::Empty), 0);
         assert!(text.starts_with("Press E again"), "{text}");
     }
 
     #[test]
     fn trash_dialog_hint_reports_the_marked_count_when_idle() {
-        let text = trash_dialog_hint(false, None, 3);
+        let text = trash_dialog_hint(false, false, None, 3);
         assert!(text.contains("3 marked"), "{text}");
-        let text = trash_dialog_hint(false, None, 0);
+        let text = trash_dialog_hint(false, false, None, 0);
         assert!(text.contains("cursor row"), "{text}");
     }
 
