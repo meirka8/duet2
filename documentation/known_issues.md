@@ -879,7 +879,8 @@ PR #101 (both merged 2026-12-18).
   remains:
   - Without `cachestat` (older kernels) or when it is refused (files the
     privileged helper made), the figure counts all of the machine's
-    Dirty+Writeback as this copy's, up to what waits: still never high,
+    Dirty+Writeback+WritebackTmp (the last: FUSE writeback-cache pages)
+    as this copy's, up to what waits: still never high,
     but while other programs have dirty data it reads low -- often
     nothing until the machine's backlog falls below what the copy has
     waiting. Without either source, option A's stage.

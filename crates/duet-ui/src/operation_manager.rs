@@ -872,9 +872,8 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
 ///   copied • 1.4 GB of 2.1 GB written • 98.0 MB/s • 0:07 left", the speed
 ///   and time left those of the flush; "17/17 copied • 5 files on disk •
 ///   …" once some files are confirmed ([`copied_and_on_disk`]); "… •
-///   Confirming… •
-///   0:12 elapsed" once everything is written back and only the
-///   `fdatasync`s that vouch for it are left.
+///   Confirming… • 0:12 elapsed" once everything is written back and only
+///   the `fdatasync`s that vouch for it are left.
 ///
 /// Files are counted once, as completed, while copying: "2 on disk"
 /// beside "5 copied" read as data at risk (UX review).

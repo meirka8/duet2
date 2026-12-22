@@ -223,7 +223,7 @@
 //! per sample; bytes go to a per-entry atomic, never through the lock.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -3374,6 +3374,9 @@ async fn copy_file_step(
             .on_disk_inline
             .fetch_add(credited_total, Ordering::Relaxed);
     }
+    // Set once the window answers this attempt's data flush "durable":
+    // its `DiskProgress` then counts the file as confirmed.
+    let data_confirmed = AtomicBool::new(false);
     let take_back_credit = || {
         ctx.counters
             .bytes_done
@@ -3387,6 +3390,14 @@ async fn copy_file_step(
             ctx.counters
                 .on_disk_inline
                 .fetch_sub(credited_total, Ordering::Relaxed);
+        }
+        // The window confirmed this attempt's content (counted on disk as
+        // `expected_size`); the attempt is not kept, so neither is that,
+        // or a retry would count it twice. Display only.
+        if data_confirmed.load(Ordering::Relaxed)
+            && let Some(disk) = &ctx.counters.disk
+        {
+            disk.retract(expected_size);
         }
     };
 
@@ -3442,7 +3453,8 @@ async fn copy_file_step(
             // yet known durable.
             duet_vfs::failpoint::hit("copy.awaiting_data_sync", u64::from(step_index));
             match wait_unless_cancelled(ctx, durable).await {
-                Some(Ok(())) => {}
+                // The window settled the file "confirmed" before answering.
+                Some(Ok(())) => data_confirmed.store(true, Ordering::Relaxed),
                 Some(Err(e)) => {
                     // Not durable, and never will be by this attempt: a
                     // retry (`ENOSPC` pauses the job first) stages afresh,
@@ -8461,6 +8473,8 @@ mod tests {
         /// file's size by the tracker): a test's stand-in for `cachestat`,
         /// whose answer on the test's tmpfs means nothing.
         fake_pending: Arc<AtomicU64>,
+        /// Renames still to fail (with a retryable error) before they work.
+        fail_renames: Arc<std::sync::atomic::AtomicU32>,
     }
 
     /// A `LocalFs` handle that counts itself out of [`FlushFs`]'s cap.
@@ -8501,6 +8515,7 @@ mod tests {
                 most_handles: Arc::default(),
                 refused_handles: Arc::default(),
                 fake_pending: Arc::new(AtomicU64::new(u64::MAX)),
+                fail_renames: Arc::default(),
             }
         }
     }
@@ -8543,6 +8558,16 @@ mod tests {
             LocalFs.remove(p, kind).await
         }
         async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
+            if self
+                .fail_renames
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(Box::new(
+                    VfsError::new(ErrorKind::Retryable, "injected rename failure")
+                        .with_path(to.clone()),
+                ));
+            }
             LocalFs.rename(from, to, flags).await
         }
         async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
@@ -9763,6 +9788,101 @@ mod tests {
         assert_eq!(
             std::fs::read(dst.path().join("big.bin")).unwrap(),
             std::fs::read(src.path().join("big.bin")).unwrap()
+        );
+    }
+
+    /// A batched context over `fs` with a real sync window whose on-disk
+    /// tracker feeds the counters, and one copy lane in it.
+    fn batched_step_context(
+        fs: Arc<dyn FileSystem>,
+        state: &Path,
+        default_conflict: ConflictPolicy,
+    ) -> (ExecutorContext, Arc<ProgressCounters>, CopyLane) {
+        let window = SyncWindow::spawn(Arc::clone(&fs)).expect("a window");
+        let counters = Arc::new(ProgressCounters {
+            disk: Some(window.disk_progress()),
+            window_flushes: window.flush_gauge(),
+            ..ProgressCounters::default()
+        });
+        let (mut ctx, _) = step_context(fs, state, default_conflict, false);
+        ctx.counters = Arc::clone(&counters);
+        let participant = window.join(1).pop();
+        ctx.sync_window = Some(window);
+        let lane = CopyLane {
+            stage: Arc::new(Semaphore::new(1)),
+            publish: Arc::new(Semaphore::new(1)),
+            held: Mutex::new(None),
+            participant,
+        };
+        (ctx, counters, lane)
+    }
+
+    /// A copy whose data flush was confirmed and which a conflict answer
+    /// then skips is not on disk: the tracker's confirmation is retracted
+    /// with the rest of its credit (review of B: it stayed, and with
+    /// another file still all dirty the UI showed "Confirming…" with a full
+    /// bar). The raw, unclamped figure is checked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmed_copy_then_skipped_is_retracted_from_on_disk() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        std::fs::write(dst.path().join("big.bin"), b"already here").unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(FlushFs::new(dst.path()));
+        let (ctx, counters, lane) = batched_step_context(fs, state.path(), ConflictPolicy::Skip);
+        let run = run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await;
+        assert!(
+            matches!(run, StepRun::Done(StepOutcome::Skipped { .. })),
+            "{run:?}"
+        );
+        let disk = counters.disk.as_ref().unwrap();
+        assert_eq!(
+            disk.on_disk(),
+            Some(0),
+            "a skipped copy counted as on disk: {disk:?}"
+        );
+        assert_counters_returned(&counters, 1);
+        // Another file, all dirty, parked afterwards: nothing on disk, so
+        // the stage cannot read "Confirming…".
+        disk.track(1_000, 10, None);
+        assert!(disk.on_disk().unwrap_or(0) < 10, "{disk:?}");
+    }
+
+    /// A rename that fails after the data flush was confirmed is retried,
+    /// staging and confirming the file again: it is on disk once, not
+    /// twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retried_rename_after_a_confirmed_flush_is_not_counted_twice() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        let fs = FlushFs::new(dst.path());
+        fs.fail_renames.store(1, Ordering::SeqCst);
+        let fails_left = Arc::clone(&fs.fail_renames);
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let (ctx, counters, lane) = batched_step_context(fs, state.path(), ConflictPolicy::Skip);
+        let run = run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await;
+        assert!(
+            matches!(run, StepRun::Done(StepOutcome::Succeeded)),
+            "{run:?}"
+        );
+        assert_eq!(
+            fails_left.load(Ordering::SeqCst),
+            0,
+            "the rename never failed"
+        );
+        let size = 2 * 1024 * 1024;
+        assert_eq!(counters.bytes_done.load(Ordering::SeqCst), size);
+        assert_eq!(
+            counters.disk.as_ref().unwrap().on_disk(),
+            Some(size),
+            "confirmed once, not twice"
         );
     }
 

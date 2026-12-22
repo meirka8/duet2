@@ -446,4 +446,15 @@ pub trait FileSystem: Send + Sync {
     fn pending_writeback_bytes(&self) -> Option<u64> {
         None
     }
+
+    /// An upper bound on the written data the backend still holds
+    /// unflushed, all filesystems together, for a progress display that
+    /// must never claim more on disk than is (`LocalFs`: `Dirty` +
+    /// `Writeback` + `WritebackTmp`, the last being FUSE writeback-cache
+    /// pages). Kept apart from [`Self::pending_writeback_bytes`] so the
+    /// display cannot move that one's flush decision. The provided
+    /// implementation returns `pending_writeback_bytes`.
+    fn pending_writeback_upper_bound(&self) -> Option<u64> {
+        self.pending_writeback_bytes()
+    }
 }

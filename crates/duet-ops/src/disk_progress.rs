@@ -33,15 +33,25 @@
 //! the query) or will not (`EPERM`: files the privileged helper made, not
 //! ours to inspect), or a file was parked without a handle, the job
 //! switches for good to a system-wide bound: *all* of the machine's
-//! Dirty+Writeback (`/proc/meminfo`) is taken to be ours, up to what is
-//! waiting. That can only overstate what is pending -- our pending pages
-//! are part of the machine's -- so the figure stays a lower bound; with
-//! other programs' dirty data about it reads low, often nothing, until the
-//! machine's backlog falls below what waits. (A baseline taken at the
-//! start, even ratcheted down, could read high once other programs' data
-//! drained: their share would be credited to us.) Without that either
-//! ([`FileSystem::pending_writeback_bytes`] is `None`), nothing is
-//! reported and the UI shows the plain finishing stage.
+//! Dirty+Writeback+WritebackTmp (`/proc/meminfo`; the last holds FUSE
+//! writeback-cache pages, which are in neither of the other two) is taken
+//! to be ours, up to what is waiting. That can only overstate what is
+//! pending -- our pending pages are part of the machine's -- so the figure
+//! stays a lower bound; with other programs' dirty data about it reads
+//! low, often nothing, until the machine's backlog falls below what
+//! waits. (A baseline taken at the start, even ratcheted down, could read
+//! high once other programs' data drained: their share would be credited
+//! to us.) The figure comes from
+//! [`FileSystem::pending_writeback_upper_bound`], kept apart from the
+//! window's own `pending_writeback_bytes` so the display cannot move its
+//! flush decision. Without it (`None`), nothing is reported and the UI
+//! shows the plain finishing stage.
+//!
+//! A confirmed file whose copy attempt is then not kept (its rename
+//! failed and it is staged again, a conflict answer skipped it, its entry
+//! flush failed, the job was cancelled) is retracted by the executor
+//! ([`DiskProgress::retract`]), so it is never counted twice or counted
+//! while absent.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -209,6 +219,19 @@ impl DiskProgress {
         self.publish(&mut track, None);
     }
 
+    /// A file the window confirmed (`settle(key, true)`, `bytes` of it)
+    /// belongs to a copy attempt that is not kept after all -- its rename
+    /// failed and it is staged again, it was cancelled, its entry flush
+    /// failed, a conflict answer skipped it. Its confirmed share goes, or
+    /// the figure would count it twice after a retry, or count a file that
+    /// is not there.
+    pub(crate) fn retract(&self, bytes: u64) {
+        let mut track = self.lock();
+        track.confirmed = track.confirmed.saturating_sub(bytes);
+        track.system_floor = track.system_floor.saturating_sub(bytes);
+        self.publish(&mut track, None);
+    }
+
     /// The window is gone: the sampler ends at once.
     pub(crate) fn close(&self) {
         self.lock().closed = true;
@@ -329,7 +352,7 @@ impl DiskProgress {
         let _ = std::thread::Builder::new()
             .name("duet-disk-progress".into())
             .spawn(move || {
-                let system = move || fs.pending_writeback_bytes();
+                let system = move || fs.pending_writeback_upper_bound();
                 // Whether the system-wide source exists at all, asked once
                 // (outside the lock) when it is first needed.
                 let mut system_known: Option<bool> = None;
@@ -356,14 +379,25 @@ impl DiskProgress {
                         continue;
                     }
                     progress.scan(&system);
-                    let track = progress.lock();
-                    if track.closed {
-                        return;
+                    // The full interval, whatever `track` notifies meanwhile
+                    // (a burst of parks would otherwise rescan after each);
+                    // only `close` ends it early.
+                    let deadline = Instant::now() + SAMPLE_INTERVAL;
+                    let mut track = progress.lock();
+                    loop {
+                        if track.closed {
+                            return;
+                        }
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        track = progress
+                            .wake
+                            .wait_timeout(track, left)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
                     }
-                    let _ = progress
-                        .wake
-                        .wait_timeout(track, SAMPLE_INTERVAL)
-                        .unwrap_or_else(|e| e.into_inner());
                 }
             });
     }
@@ -671,10 +705,65 @@ mod tests {
         let weak = Arc::downgrade(&progress);
         progress.close();
         drop(progress);
-        let deadline = Instant::now() + Duration::from_millis(300);
+        // Well under the sampler's own interval would do; 2 s leaves room
+        // for a loaded CI machine.
+        let deadline = Instant::now() + Duration::from_secs(2);
         while weak.strong_count() > 0 {
             assert!(Instant::now() < deadline, "the sampler outlived its window");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A burst of parks does not make the sampler rescan after each: only
+    /// the first track wakes it from idle, and the timed wait between
+    /// scans runs its full interval.
+    #[test]
+    fn a_burst_of_tracks_does_not_rescan_after_each() {
+        let progress = Arc::new(DiskProgress::default());
+        DiskProgress::spawn_sampler(&progress, Arc::new(duet_vfs::LocalFs));
+        let handles: Vec<_> = (0..200)
+            .map(|_| FakeHandle::new(PendingBytes::Bytes(5)).0)
+            .collect();
+        for (key, handle) in handles.iter().enumerate() {
+            progress.track(key as u64, 10, dyn_handle(handle));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let scans = progress.scan_stats().0;
+        progress.close();
+        assert!(scans <= 2, "{scans} scans for one burst of 200 parks");
+    }
+
+    /// A confirmed file whose copy attempt is not kept (its rename failed,
+    /// a conflict skipped it) is retracted: the figure drops by it, in
+    /// either mode, and a retry is not counted twice.
+    #[test]
+    fn a_retracted_confirmation_is_not_counted_twice() {
+        // Per file.
+        let progress = DiskProgress::default();
+        let (a, _) = FakeHandle::new(PendingBytes::Bytes(0));
+        let (b, _) = FakeHandle::new(PendingBytes::Bytes(100));
+        progress.track(1, 100, dyn_handle(&a));
+        progress.track(2, 100, dyn_handle(&b));
+        progress.scan(&no_system);
+        progress.settle(1, true);
+        assert_eq!(progress.on_disk(), Some(100));
+        progress.retract(100);
+        assert_eq!(progress.on_disk(), Some(0), "B is all dirty, A is gone");
+        // A staged again and confirmed again: once, not twice.
+        let (again, _) = FakeHandle::new(PendingBytes::Bytes(0));
+        progress.track(3, 100, dyn_handle(&again));
+        progress.scan(&no_system);
+        progress.settle(3, true);
+        assert_eq!(progress.on_disk(), Some(100));
+
+        // System-wide: the floor goes too.
+        let progress = DiskProgress::default();
+        progress.track(1, 100, None);
+        progress.track(2, 100, None);
+        progress.scan(&|| Some(100));
+        progress.settle(1, true);
+        assert_eq!(progress.on_disk(), Some(100));
+        progress.retract(100);
+        assert_eq!(progress.on_disk(), Some(0));
     }
 }
