@@ -105,6 +105,8 @@ use duet_types::{ErrorKind, Result, VPath, VfsError};
 use duet_vfs::{FileSystem, SyncFsOutcome, SyncHandle};
 use tokio::sync::oneshot;
 
+use crate::disk_progress::DiskProgress;
+
 /// A window is flushed once it holds this many staged files ...
 ///
 /// The plan was 256 files and 100 ms. Measured on a rotating disk
@@ -206,6 +208,7 @@ pub(crate) struct SyncWindow {
     tx: std_mpsc::Sender<Message>,
     next_id: Arc<AtomicU64>,
     flushing: Arc<AtomicU64>,
+    disk: Arc<DiskProgress>,
 }
 
 impl SyncWindow {
@@ -221,6 +224,8 @@ impl SyncWindow {
         let handle = tokio::runtime::Handle::current();
         let (tx, rx) = std_mpsc::channel();
         let flushing = Arc::new(AtomicU64::new(0));
+        let disk = Arc::new(DiskProgress::default());
+        DiskProgress::spawn_sampler(&disk, Arc::clone(&fs));
         // A thread of its own, not a task: the flush deadline must fire
         // even when every runtime worker is blocked -- a conflict prompt
         // is answered synchronously on a worker thread -- and the flush
@@ -245,6 +250,8 @@ impl SyncWindow {
             starved: false,
             devices: HashMap::new(),
             flushing: Arc::clone(&flushing),
+            disk: Arc::clone(&disk),
+            next_track: 0,
         };
         // Detached: it ends once every sender is gone.
         std::thread::Builder::new()
@@ -255,7 +262,15 @@ impl SyncWindow {
             tx,
             next_id: Arc::new(AtomicU64::new(0)),
             flushing,
+            disk,
         })
+    }
+
+    /// How much of the staged content handed to this window the kernel
+    /// has written back (see [`crate::disk_progress`]). For the progress
+    /// display only; decides nothing.
+    pub(crate) fn disk_progress(&self) -> Arc<DiskProgress> {
+        Arc::clone(&self.disk)
     }
 
     /// Nonzero while the coordinator is making a window durable (its
@@ -375,6 +390,8 @@ struct Waiter {
     target: SyncTarget,
     bytes: u64,
     handle: Option<Arc<dyn SyncHandle>>,
+    /// Its key in the window's [`DiskProgress`], for a staged file.
+    track: Option<u64>,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -439,6 +456,20 @@ struct Coordinator {
     /// Nonzero while a window is being made durable; read by the progress
     /// sampler only (see [`SyncWindow::flush_gauge`]).
     flushing: Arc<AtomicU64>,
+    /// Staged files handed to the window, for the on-disk display only
+    /// (see [`crate::disk_progress`]).
+    disk: Arc<DiskProgress>,
+    /// The next key a staged file is tracked under in `disk`.
+    next_track: u64,
+}
+
+impl Drop for Coordinator {
+    /// The window is gone (every handle and participant dropped, or its
+    /// thread never started): the on-disk sampler ends now, not at its
+    /// next wake-up.
+    fn drop(&mut self) {
+        self.disk.close();
+    }
 }
 
 impl Coordinator {
@@ -507,14 +538,24 @@ impl Coordinator {
                     self.opened = Some(Instant::now());
                 }
                 self.bytes = self.bytes.saturating_add(bytes);
-                if matches!(target, SyncTarget::Data(_)) {
+                let handle: Option<Arc<dyn SyncHandle>> = handle.map(Arc::from);
+                let track = if matches!(target, SyncTarget::Data(_)) {
                     self.files += 1;
-                }
+                    let key = self.next_track;
+                    self.next_track += 1;
+                    // Display only: a clone of the handle, kept alive by
+                    // the tracker while it is asked.
+                    self.disk.track(key, bytes, handle.clone());
+                    Some(key)
+                } else {
+                    None
+                };
                 self.window.push(Waiter {
                     id,
                     target,
                     bytes,
-                    handle: handle.map(Arc::from),
+                    handle,
+                    track,
                     reply,
                 });
             }
@@ -568,6 +609,11 @@ impl Coordinator {
             {
                 *parked = false;
                 self.unparked += 1;
+            }
+            // Display only, and before the answer goes out: the file is
+            // confirmed on disk (or forgotten) by the time its copy moves on.
+            if let Some(key) = waiter.track {
+                self.disk.settle(key, result.is_ok());
             }
             // A waiter that stopped listening (its job was cancelled) has
             // already removed its staged file.

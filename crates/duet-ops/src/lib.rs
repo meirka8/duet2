@@ -114,6 +114,7 @@ mod attributes;
 mod conflict;
 mod creators;
 mod deleter;
+mod disk_progress;
 mod durability;
 mod event;
 mod executor;

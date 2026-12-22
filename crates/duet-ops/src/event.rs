@@ -84,6 +84,17 @@ pub struct ProgressSnapshot {
     /// flush a pause starts runs on.
     #[serde(default)]
     pub finishing_ms: Option<u64>,
+    /// Of `bytes_done`, how much the kernel has written to disk -- for a
+    /// batched copy, from each staged file's page cache (`cachestat`), or
+    /// from the system's Dirty+Writeback when that cannot be asked. While
+    /// `finishing_ms` is set, `throughput_bytes_per_sec` and `eta_secs`
+    /// then describe this figure. A lower bound: it may lag what is on
+    /// disk, never exceed it. **Display only**: written back is not
+    /// known durable; a file is durable once the window's `fdatasync` says
+    /// so. `None` without a source (per-file durability, or no way to
+    /// tell); never more than `bytes_done`.
+    #[serde(default)]
+    pub bytes_on_disk: Option<u64>,
 }
 
 /// An event a running/queued [`Job`](crate::Job) emits, for the UI (or any

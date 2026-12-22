@@ -1785,6 +1785,7 @@ dependencies = [
  "duet-types",
  "futures-core",
  "futures-util",
+ "libc",
  "rayon",
  "rustix 1.1.6",
  "tempfile",
