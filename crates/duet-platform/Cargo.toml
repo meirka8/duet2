@@ -32,6 +32,29 @@ duet-types = { path = "../duet-types" }
 # crate graph keeps `duet-platform` a peer of `duet-vfs`, not a consumer of
 # it -- see `documentation/design.md` §8.3's component diagram).
 rustix = { workspace = true }
+# T-6.1.14 (ADR-005: mounts via udisks2 over zbus, no GIO). zbus 6, not
+# the 5.x gpui pulls in through oo7: 6.0 folded zvariant/zbus_names into
+# zbus itself, so this direct dependency carries none of the
+# RUSTSEC-2026-0370..0372 "unmaintained" crates (deny.toml). Client side
+# only (`proxy`), on the caller's Tokio runtime (`tokio`), no zbus-owned
+# executor threads (`default-features = false` drops `default-rt`).
+# Held below 6.7: zbus 6.7's zocket/zruntime need libc >= 0.2.191, which
+# dropped `libc::ENOATTR` and so breaks xattr 0.2.3 (gpui <- gpui_http_client
+# <- zed-async-tar). Lift the cap when the gpui bump leaves xattr 0.2 behind.
+zbus = { version = ">=6.6, <6.7", default-features = false, features = ["tokio", "proxy"] }
+# The mounts service's tasks, channels and the POLLPRI watch on
+# /proc/self/mountinfo (`AsyncFd` with `Interest::PRIORITY` needs `net`).
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
+tracing = { workspace = true }
+# `zbus::MessageStream` is a `futures_core::Stream`; `StreamExt::next`.
+futures-util = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.12"
+# busy.rs's per-thread cwd test gives one thread its own cwd (CLONE_FS).
+rustix = { workspace = true, features = ["thread"] }
+# The mock udisks2 service in tests/drives.rs serves interfaces and an
+# ObjectManager on a private dbus-daemon.
+zbus = { version = ">=6.6, <6.7", default-features = false, features = ["tokio", "proxy", "service", "object-manager"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }

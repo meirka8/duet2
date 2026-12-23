@@ -16,8 +16,11 @@
 //! the GNOME/KDE cut markers), encode and decode only -- the transport is
 //! `duet-ui`'s, through the vendored gpui's data device. T-5.1.8 adds
 //! [`access`]: `rm`'s "is this file write-protected?" check, which a
-//! permanent delete asks about before it removes anything.
+//! permanent delete asks about before it removes anything. T-6.1.14 adds
+//! [`mounts`]: the drive list behind the drive bar (udisks2 over zbus,
+//! `/proc/self/mountinfo`, GVFS) with mount, unmount and eject.
 
 pub mod access;
 pub mod clipboard;
+pub mod mounts;
 pub mod trash;

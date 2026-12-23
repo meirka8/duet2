@@ -4,7 +4,8 @@
 #   advisories -- RustSec vulnerability/unmaintained/yanked database
 #   licenses   -- every crate's license must be on the allow-list below
 #   bans       -- duplicate versions are reported (warn, not deny: every
-#                 duplicate in this graph today comes in through gpui)
+#                 duplicate in this graph today comes in through gpui;
+#                 zbus 5 + 6 is gpui's 5.x beside duet-platform's 6.x)
 #   sources    -- only crates.io and this repo's own `vendor/` path patches
 
 [graph]
@@ -28,9 +29,13 @@ ignore = [
     { id = "RUSTSEC-2024-0384", reason = "instant via notify-types 1.0 (notify 7); revisit at the next notify bump" },
     # Published 2026-10; all four reach us only through gpui/gpui-component.
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml via serde_yaml <- rust-i18n <- gpui-component 0.5.1" },
-    { id = "RUSTSEC-2026-0370", reason = "zvariant via zbus <- oo7 (keyring) <- gpui 0.2.2; Duet does not use gpui's credential API" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names via zbus <- oo7 <- gpui 0.2.2" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via zbus <- oo7 <- gpui 0.2.2" },
+    # The three below are "unmaintained" notices: zbus 6.0 absorbed these
+    # crates. Duet's own D-Bus code (duet-platform::mounts, T-6.1.14) is on
+    # zbus 6 and pulls none of them; only gpui's zbus 5.x copy does (oo7
+    # keyring + ashpd portals). Drop these when the gpui bump moves to zbus 6.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5 via zbus 5 <- oo7/ashpd <- gpui 0.2.2 only; Duet's own zbus is 6.x, which does not use zvariant" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4 via zbus 5 <- oo7/ashpd <- gpui 0.2.2 only; Duet's own zbus is 6.x" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5 via zbus_macros 5 <- oo7 <- gpui 0.2.2 only; Duet's own zbus is 6.x" },
     # Published 2026-11; reaches us only through gpui's http client.
     { id = "RUSTSEC-2026-0441", reason = "pin-utils via async-std <- zed-async-tar <- gpui_http_client <- gpui 0.2.2" },
     # Published 2026-11. (The same month's rustix and libz-sys advisories
