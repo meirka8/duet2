@@ -16,6 +16,11 @@
 //!   and reached through the router (`Vfs`), which proves the router passes
 //!   every call through faithfully.
 //!
+//! T-6.1.2 moved the read-only checks (listing, `stat`, reading, symlinks,
+//! read-only capability honesty) into `duet_vfs::conformance`, so archive
+//! backends run the same ones; each backend module below runs them through
+//! `read_only_conformance!`, and this file keeps the write side.
+//!
 //! Tests tied to the local kernel (permission enforcement, `NAME_MAX`, real
 //! volume sizes) run against `LocalFs` only.
 //!
@@ -27,11 +32,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use duet_types::{Authority, Caps, ErrorKind, MetaPatch, MountId, Scheme, UnixPathBuf, VPath};
+use duet_vfs::conformance::{Features, Mounted, ReadOnlyBackend, Tree, TreeEntry};
 use duet_vfs::memfs::MemFs;
 use duet_vfs::{FileSystem, ListOpts, MountTable, RemoveKind, RenameFlags, Vfs, WriteOpts};
 use futures_util::StreamExt;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// What backs a fixture, for setting it up beside the trait.
 enum Setup {
@@ -183,89 +189,6 @@ fn expect_err<T>(r: duet_types::Result<T>) -> Box<duet_types::VfsError> {
     }
 }
 
-// ============================== Listing ==============================
-
-async fn list_empty_directory_yields_nothing(f: Fixture) {
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::names_only()).await;
-    assert!(entries.is_empty());
-}
-
-async fn list_single_file(f: Fixture) {
-    f.write("a.txt", b"hi").await;
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::names_only()).await;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, "a.txt");
-}
-
-async fn list_multiple_files_all_present(f: Fixture) {
-    for name in ["a.txt", "b.txt", "c.txt"] {
-        f.write(name, b"x").await;
-    }
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::names_only()).await;
-    let mut names: Vec<_> = entries.iter().map(|e| e.name.clone()).collect();
-    names.sort();
-    assert_eq!(names, vec!["a.txt", "b.txt", "c.txt"]);
-}
-
-async fn list_includes_subdirectories(f: Fixture) {
-    f.mkdir("subdir").await;
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::full()).await;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].metadata.kind, duet_types::EntryKind::Directory);
-}
-
-async fn list_includes_hidden_dotfiles(f: Fixture) {
-    f.write(".hidden", b"x").await;
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::names_only()).await;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, ".hidden");
-}
-
-async fn list_names_only_still_reports_a_kind(f: Fixture) {
-    f.write("a.txt", b"x").await;
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::names_only()).await;
-    // names_only is a hint to skip *expensive* metadata (stat calls), not a
-    // promise to omit the (cheap, d_type-derived) file-type classification.
-    assert_eq!(entries[0].metadata.kind, duet_types::EntryKind::File);
-}
-
-async fn list_full_reports_size(f: Fixture) {
-    f.write("a.txt", b"hello world").await;
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::full()).await;
-    assert_eq!(entries[0].metadata.size, 11);
-}
-
-async fn list_many_entries_all_arrive_across_chunks(f: Fixture) {
-    for i in 0..500 {
-        f.write(&format!("f{i:04}.txt"), b"x").await;
-    }
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::names_only()).await;
-    assert_eq!(entries.len(), 500);
-}
-
-async fn list_nonexistent_directory_errors_not_found(f: Fixture) {
-    let missing = f.path("does-not-exist");
-    let mut stream = f.fs.read_dir(&missing, ListOpts::names_only());
-    let first = stream.next().await.expect("at least one item").unwrap_err();
-    assert_eq!(first.kind(), ErrorKind::NotFound);
-}
-
-async fn list_a_file_not_a_directory_errors_conflict(f: Fixture) {
-    let file = f.path("a.txt");
-    f.write("a.txt", b"x").await;
-    let mut stream = f.fs.read_dir(&file, ListOpts::names_only());
-    let first = stream.next().await.expect("at least one item").unwrap_err();
-    assert_eq!(first.kind(), ErrorKind::Conflict);
-}
-
-// ============================== Metadata ==============================
-
-async fn stat_reports_correct_size(f: Fixture) {
-    f.write("a.txt", b"exactly16bytes!!").await;
-    let meta = f.fs.stat(&f.path("a.txt"), false).await.unwrap();
-    assert_eq!(meta.size, 16);
-}
-
 #[tokio::test]
 async fn volume_stats_reports_nonzero_real_capacity() {
     // Can't assert exact figures (the test runner's real filesystem, not
@@ -275,31 +198,6 @@ async fn volume_stats_reports_nonzero_real_capacity() {
     let stats = f.fs.volume_stats(&f.root).await.unwrap();
     assert!(stats.total_bytes > 0);
     assert!(stats.available_bytes <= stats.total_bytes);
-}
-
-async fn volume_stats_on_nonexistent_path_is_not_found(f: Fixture) {
-    let err =
-        f.fs.volume_stats(&f.path("does-not-exist"))
-            .await
-            .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::NotFound);
-}
-
-async fn stat_reports_file_kind(f: Fixture) {
-    f.write("a.txt", b"x").await;
-    let meta = f.fs.stat(&f.path("a.txt"), false).await.unwrap();
-    assert_eq!(meta.kind, duet_types::EntryKind::File);
-}
-
-async fn stat_reports_directory_kind(f: Fixture) {
-    f.mkdir("d").await;
-    let meta = f.fs.stat(&f.path("d"), false).await.unwrap();
-    assert_eq!(meta.kind, duet_types::EntryKind::Directory);
-}
-
-async fn stat_nonexistent_path_is_not_found(f: Fixture) {
-    let err = f.fs.stat(&f.path("nope"), false).await.unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::NotFound);
 }
 
 async fn stat_mode_round_trips_through_set_meta(f: Fixture) {
@@ -331,15 +229,6 @@ async fn stat_mtime_round_trips_through_set_meta(f: Fixture) {
     .unwrap();
     let meta = f.fs.stat(&p, false).await.unwrap();
     assert_eq!(meta.modified.unwrap().secs, 1_000_000_000);
-}
-
-async fn set_meta_empty_patch_is_a_harmless_no_op(f: Fixture) {
-    f.write("a.txt", b"x").await;
-    let p = f.path("a.txt");
-    let before = f.fs.stat(&p, false).await.unwrap();
-    f.fs.set_meta(&p, &MetaPatch::default()).await.unwrap();
-    let after = f.fs.stat(&p, false).await.unwrap();
-    assert_eq!(before.mode, after.mode);
 }
 
 async fn set_meta_xattr_round_trips(f: Fixture) {
@@ -470,55 +359,6 @@ async fn remove_recursive_deletes_nested_tree(f: Fixture) {
     assert!(f.fs.stat(&f.path("d"), false).await.is_err());
 }
 
-// ============================== Symlinks ==============================
-// LocalFs's trait surface reads/stats symlinks (no `create_symlink` method
-// exists on `FileSystem` yet -- that's a later ops-engine task per
-// FR-OPS-01), so fixtures create the symlink directly via `std::os::unix`
-// and these tests verify LocalFs's *read-side* behavior against it.
-
-async fn stat_symlink_no_follow_reports_symlink_kind(f: Fixture) {
-    f.write("target.txt", b"x").await;
-    f.symlink("target.txt", "link").await;
-    let meta = f.fs.stat(&f.path("link"), false).await.unwrap();
-    assert_eq!(meta.kind, duet_types::EntryKind::Symlink);
-}
-
-async fn stat_symlink_follow_reports_target_kind(f: Fixture) {
-    f.write("target.txt", b"hello").await;
-    f.symlink("target.txt", "link").await;
-    let meta = f.fs.stat(&f.path("link"), true).await.unwrap();
-    assert_eq!(meta.kind, duet_types::EntryKind::File);
-    assert_eq!(meta.size, 5);
-}
-
-async fn stat_broken_symlink_no_follow_still_reports_symlink_kind(f: Fixture) {
-    f.symlink("does-not-exist", "broken").await;
-    let meta = f.fs.stat(&f.path("broken"), false).await.unwrap();
-    assert_eq!(meta.kind, duet_types::EntryKind::Symlink);
-}
-
-async fn stat_broken_symlink_follow_is_not_found(f: Fixture) {
-    f.symlink("does-not-exist", "broken").await;
-    let err = f.fs.stat(&f.path("broken"), true).await.unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::NotFound);
-}
-
-async fn list_dir_containing_a_symlink_reports_symlink_kind_by_default(f: Fixture) {
-    f.write("target.txt", b"x").await;
-    f.symlink("target.txt", "link").await;
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::full()).await;
-    let link = entries.iter().find(|e| e.name == "link").unwrap();
-    assert_eq!(link.metadata.kind, duet_types::EntryKind::Symlink);
-}
-
-// ============================== Permissions ==============================
-
-async fn open_read_on_a_directory_is_conflict_not_a_hang(f: Fixture) {
-    f.mkdir("d").await;
-    let err = expect_err(f.fs.open_read(&f.path("d")).await);
-    assert_eq!(err.kind(), ErrorKind::Conflict);
-}
-
 #[tokio::test]
 async fn open_read_unreadable_file_is_permission_denied() {
     if unsafe { libc_geteuid() } == 0 {
@@ -639,32 +479,6 @@ async fn filename_one_byte_over_name_max_fails_cleanly() {
     );
 }
 
-async fn deeply_nested_unicode_path_round_trips(f: Fixture) {
-    f.mkdir("目录/子目录").await;
-    let nested = f.path("目录").join("子目录").unwrap();
-    let entries = read_all_chunks(&f.fs, &nested, ListOpts::names_only()).await;
-    assert!(entries.is_empty());
-}
-
-// ============================== Capability honesty ==============================
-// A backend claiming a Caps flag must actually back it: these tests would
-// catch a backend that lies about what it supports.
-
-async fn caps_random_read_is_honest(f: Fixture) {
-    assert!(f.fs.caps_for(&f.root).contains(Caps::RANDOM_READ));
-    f.write("a.txt", b"0123456789").await;
-    let mut reader = f.fs.open_read(&f.path("a.txt")).await.unwrap();
-    // Seek to the middle and read the tail -- proves this isn't just
-    // sequential-only despite claiming RANDOM_READ.
-    reader
-        .seek(std::io::SeekFrom::Start(5))
-        .await
-        .expect("RANDOM_READ claimed but seek failed");
-    let mut buf = Vec::new();
-    reader.read_to_end(&mut buf).await.unwrap();
-    assert_eq!(buf, b"56789");
-}
-
 async fn caps_rename_is_honest(f: Fixture) {
     assert!(f.fs.caps_for(&f.root).contains(Caps::RENAME));
     f.write("a.txt", b"x").await;
@@ -749,21 +563,6 @@ async fn caps_cheap_stat_matches_reality_names_only_is_fast(f: Fixture) {
     // tests). This test only asserts the capability flag is set, which is
     // what a caller actually branches on.
     assert!(f.fs.caps_for(&f.root).contains(Caps::CHEAP_STAT));
-}
-
-async fn caps_watch_absent_or_honest(f: Fixture) {
-    let result = f.fs.watch(&f.root);
-    if f.fs.caps_for(&f.root).contains(Caps::WATCH) {
-        assert!(
-            result.is_ok(),
-            "WATCH claimed but watch() failed immediately"
-        );
-    } else {
-        // Per fs.rs's doc comment: a backend without WATCH must fail
-        // immediately with Fatal, not return a stream that silently never
-        // yields -- that's the actual dishonesty this test guards against.
-        assert_eq!(expect_err(result).kind(), ErrorKind::Fatal);
-    }
 }
 
 async fn caps_reflink_absent_or_server_side_copy_is_honest(f: Fixture) {
@@ -861,66 +660,73 @@ async fn open_write_discard_explicitly_cleans_up(f: Fixture) {
     assert!(f.fs.stat(&p, false).await.is_err());
 }
 
-async fn read_dir_following_symlinks_reports_target_kind(f: Fixture) {
-    f.mkdir("realdir").await;
-    f.symlink("realdir", "link-to-dir").await;
-    let entries = read_all_chunks(&f.fs, &f.root, ListOpts::full().following_symlinks()).await;
-    let link = entries.iter().find(|e| e.name == "link-to-dir").unwrap();
-    assert_eq!(link.metadata.kind, duet_types::EntryKind::Directory);
-}
-
-async fn directory_size_is_a_defined_value_not_a_hard_error(f: Fixture) {
-    // design.md's "0 for directories on backends that don't report a
-    // meaningful directory size" describes backends with *no* size
-    // concept for directories. LocalFs is not one of those: it honestly
-    // passes through the kernel's own `st_size` for the directory inode
-    // (a small, filesystem-defined value -- e.g. 40 on tmpfs -- which is
-    // NOT the recursive tree size FR-SEL-02's directory-size feature
-    // computes separately). The AC this test actually protects is "stat
-    // on a directory returns Ok with *some* defined size, never panics
-    // or errors" -- asserting a specific magic number would be testing
-    // this filesystem's implementation detail, not LocalFs's contract.
-    f.mkdir("d").await;
-    let meta = f.fs.stat(&f.path("d"), false).await.unwrap();
-    let _ = meta.size; // defined (didn't panic/error) is the whole assertion.
-}
-
 // ============================== Backends ==============================
 
-/// Runs each backend-independent test above against every backend.
+/// The three backends as [`ReadOnlyBackend`]s for the shared read-only
+/// suite: the tree is written beside the trait, as the tests above do.
+#[derive(Clone, Copy)]
+enum Ro {
+    Local,
+    Mem,
+    Routed,
+}
+
+#[async_trait::async_trait]
+impl ReadOnlyBackend for Ro {
+    fn features(&self) -> Features {
+        Features {
+            symlinks: true,
+            explicit_dirs: true,
+            expected_caps: Caps::RANDOM_READ | Caps::CHEAP_STAT,
+        }
+    }
+
+    async fn build(&self, tree: &Tree) -> Mounted {
+        let f = match self {
+            Ro::Local => Fixture::local(),
+            Ro::Mem => Fixture::memfs(),
+            Ro::Routed => Fixture::routed(),
+        };
+        for d in tree.all_dirs() {
+            f.mkdir(&d).await;
+        }
+        for e in &tree.entries {
+            match e {
+                TreeEntry::File { path, contents } => f.write(path, contents).await,
+                TreeEntry::Dir { .. } => {}
+                TreeEntry::Symlink { path, target } => f.symlink(target, path).await,
+            }
+        }
+        Mounted {
+            fs: f.fs.clone(),
+            root: f.root.clone(),
+            keep: Box::new(f),
+        }
+    }
+}
+
+/// Runs each backend-independent test above, and the shared read-only
+/// suite (`duet_vfs::conformance`), against every backend.
 macro_rules! for_each_backend {
     ($($name:ident),* $(,)?) => {
         mod local {
             $(#[tokio::test] async fn $name() { super::$name(super::Fixture::local()).await })*
+            duet_vfs::read_only_conformance!(super::Ro::Local);
         }
         mod memfs {
             $(#[tokio::test] async fn $name() { super::$name(super::Fixture::memfs()).await })*
+            duet_vfs::read_only_conformance!(super::Ro::Mem);
         }
         mod routed {
             $(#[tokio::test] async fn $name() { super::$name(super::Fixture::routed()).await })*
+            duet_vfs::read_only_conformance!(super::Ro::Routed);
         }
     };
 }
 
 for_each_backend!(
-    list_empty_directory_yields_nothing,
-    list_single_file,
-    list_multiple_files_all_present,
-    list_includes_subdirectories,
-    list_includes_hidden_dotfiles,
-    list_names_only_still_reports_a_kind,
-    list_full_reports_size,
-    list_many_entries_all_arrive_across_chunks,
-    list_nonexistent_directory_errors_not_found,
-    list_a_file_not_a_directory_errors_conflict,
-    stat_reports_correct_size,
-    volume_stats_on_nonexistent_path_is_not_found,
-    stat_reports_file_kind,
-    stat_reports_directory_kind,
-    stat_nonexistent_path_is_not_found,
     stat_mode_round_trips_through_set_meta,
     stat_mtime_round_trips_through_set_meta,
-    set_meta_empty_patch_is_a_harmless_no_op,
     set_meta_xattr_round_trips,
     rename_simple_success,
     rename_default_replaces_existing_destination,
@@ -933,18 +739,10 @@ for_each_backend!(
     remove_empty_dir_kind_on_nonempty_dir_is_conflict,
     remove_empty_dir_kind_succeeds_when_truly_empty,
     remove_recursive_deletes_nested_tree,
-    stat_symlink_no_follow_reports_symlink_kind,
-    stat_symlink_follow_reports_target_kind,
-    stat_broken_symlink_no_follow_still_reports_symlink_kind,
-    stat_broken_symlink_follow_is_not_found,
-    list_dir_containing_a_symlink_reports_symlink_kind_by_default,
-    open_read_on_a_directory_is_conflict_not_a_hang,
     unicode_filename_round_trips_through_write_and_list,
     unicode_filename_stat_round_trips,
     unicode_filename_rename_round_trips,
     long_filename_within_temp_sibling_headroom_succeeds,
-    deeply_nested_unicode_path_round_trips,
-    caps_random_read_is_honest,
     caps_rename_is_honest,
     caps_atomic_replace_is_honest,
     caps_symlink_is_honest,
@@ -952,7 +750,6 @@ for_each_backend!(
     caps_permissions_is_honest,
     caps_timestamps_is_honest,
     caps_cheap_stat_matches_reality_names_only_is_fast,
-    caps_watch_absent_or_honest,
     caps_reflink_absent_or_server_side_copy_is_honest,
     create_dir_succeeds_in_an_existing_parent,
     create_dir_on_existing_path_is_conflict,
@@ -962,7 +759,5 @@ for_each_backend!(
     open_write_to_missing_parent_is_not_found,
     open_write_uncommitted_leaves_no_destination_file,
     open_write_discard_explicitly_cleans_up,
-    read_dir_following_symlinks_reports_target_kind,
-    directory_size_is_a_defined_value_not_a_hard_error,
     create_dir_honors_explicit_mode,
 );

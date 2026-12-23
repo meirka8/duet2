@@ -5,6 +5,8 @@
 use std::cell::Cell;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use duet_types::{ErrorKind, Result, VfsError};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -47,11 +49,46 @@ impl std::error::Error for Cancelled {}
 /// Cancellation (`MountOptions::cancel`) does not interrupt a read in
 /// progress; every later `read`/`seek` fails with an error the parser
 /// cannot mistake for a retryable one, and `run` reports the whole open as
-/// cancelled (`ErrorKind::Retryable`).
+/// cancelled (`ErrorKind::Retryable`). Dropping the future `run` returns
+/// (the user left the archive mid-open) has the same effect on the parse
+/// still running on the pool, without cancelling the caller's token.
 pub struct BlockingSource {
     inner: Box<dyn AsyncReadSeek>,
     handle: Handle,
     cancel: CancelToken,
+    /// Set when the `run` future is dropped before the parse finished.
+    abandoned: Arc<AtomicBool>,
+}
+
+/// Marks the parse abandoned unless `run` saw it finish.
+struct AbandonOnDrop {
+    flag: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Clears `IN_RUN` when the parser returns or panics, so a pool thread
+/// is never left marked as inside `run`.
+struct InRunScope;
+
+impl InRunScope {
+    fn enter() -> Self {
+        IN_RUN.with(|f| f.set(true));
+        InRunScope
+    }
+}
+
+impl Drop for InRunScope {
+    fn drop(&mut self) {
+        IN_RUN.with(|f| f.set(false));
+    }
 }
 
 impl BlockingSource {
@@ -68,19 +105,24 @@ impl BlockingSource {
         let inner = src.fs.open_read(&src.path).await?;
         let handle = Handle::current();
         let cancel = src.options.cancel.clone();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let mut guard = AbandonOnDrop {
+            flag: abandoned.clone(),
+            finished: false,
+        };
         let mut source = BlockingSource {
             inner,
             handle: handle.clone(),
             cancel: cancel.clone(),
+            abandoned,
         };
         let joined = handle
             .spawn_blocking(move || {
-                IN_RUN.with(|f| f.set(true));
-                let out = parse(&mut source);
-                IN_RUN.with(|f| f.set(false));
-                out
+                let _scope = InRunScope::enter();
+                parse(&mut source)
             })
             .await;
+        guard.finished = true;
         let result = joined.map_err(|e| {
             Box::new(VfsError::new(
                 ErrorKind::Fatal,
@@ -111,7 +153,7 @@ impl BlockingSource {
                 "BlockingSource used outside BlockingSource::run",
             ));
         }
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || self.abandoned.load(Ordering::SeqCst) {
             return Err(io::Error::other(Cancelled));
         }
         Ok(())
@@ -198,12 +240,74 @@ mod tests {
         assert!(err.to_string().contains("cancelled"), "{err}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_open_stops_the_blocking_parse() {
+        let options = MountOptions::default();
+        let token = options.cancel.clone();
+        let src = source(&[7u8; 16], options);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            BlockingSource::run(&src, move |r| {
+                started_tx.send(()).unwrap();
+                // A parser that keeps reading until its source fails.
+                let mut b = [0u8; 1];
+                let e = loop {
+                    match r.read(&mut b) {
+                        Ok(_n) => continue,
+                        Err(e) => break e,
+                    }
+                };
+                done_tx.send(BlockingSource::io_error(e).kind()).unwrap();
+                Ok(())
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        task.abort();
+        let kind = tokio::task::spawn_blocking(move || done_rx.recv().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            kind,
+            ErrorKind::Retryable,
+            "the parse saw the open abandoned"
+        );
+        assert!(!token.is_cancelled(), "the caller's token is left alone");
+    }
+
+    #[test]
+    fn a_panicking_parser_does_not_leave_the_pool_thread_marked() {
+        // One blocking thread, so the second task runs where the first
+        // panicked.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let src = source(b"x", MountOptions::default());
+            let err = BlockingSource::run(&src, |_| -> Result<()> { panic!("parser bug") })
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Fatal);
+            let marked = tokio::task::spawn_blocking(|| IN_RUN.with(|f| f.get()))
+                .await
+                .unwrap();
+            assert!(!marked, "IN_RUN left set after a panic");
+        });
+    }
+
     #[tokio::test]
     async fn outside_run_reads_fail_instead_of_panicking() {
         let mut s = BlockingSource {
             inner: Box::new(std::io::Cursor::new(vec![0u8; 4])),
             handle: Handle::current(),
             cancel: CancelToken::new(),
+            abandoned: Arc::new(AtomicBool::new(false)),
         };
         let e = s.read(&mut [0u8; 4]).unwrap_err();
         assert!(e.to_string().contains("outside"), "{e}");

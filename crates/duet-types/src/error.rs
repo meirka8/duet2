@@ -203,6 +203,11 @@ impl VfsError {
         self.path.as_ref()
     }
 
+    /// The human-readable message, without the kind or the path.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     pub fn is_retryable(&self) -> bool {
         self.kind.is_retryable()
     }

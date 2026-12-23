@@ -10,7 +10,8 @@
 //!
 //! Feature `test-backends` adds [`memfs::MemFs`], an in-memory backend for
 //! tests elsewhere in the workspace (it stands in for a remote until
-//! Phase 7).
+//! Phase 7). Feature `conformance` adds [`conformance`], the read-only
+//! conformance suite backend crates run against themselves (T-6.1.2).
 
 mod copy;
 mod dir_entry;
@@ -25,6 +26,8 @@ mod watch;
 mod write_opts;
 
 pub mod archive;
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
 pub mod failpoint;
 pub mod local;
 #[cfg(any(test, feature = "test-backends"))]
