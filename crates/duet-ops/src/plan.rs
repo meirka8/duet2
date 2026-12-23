@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::anchor::DeviceAnchor;
 use crate::conflict::ConflictPolicy;
 use crate::step::Step;
 
@@ -135,6 +136,13 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub totals: PlanTotals,
     pub options: PlanOptions,
+    /// The folders the job works in and the device each was on when it
+    /// was planned: the executor stops the job when one of them is no
+    /// longer there (an unmounted drive; see [`DeviceAnchor`]). Empty for a
+    /// plan with nothing to guard, and in journals written before the field
+    /// existed.
+    #[serde(default)]
+    pub anchors: Vec<DeviceAnchor>,
 }
 
 impl Plan {
@@ -148,7 +156,14 @@ impl Plan {
             steps,
             totals,
             options,
+            anchors: Vec::new(),
         }
+    }
+
+    /// The same plan, guarded by `anchors` (see [`Plan::anchors`]).
+    pub fn with_anchors(mut self, anchors: Vec<DeviceAnchor>) -> Self {
+        self.anchors = anchors;
+        self
     }
 
     /// Computes [`PlanTotals`] from a step list. Exposed separately from

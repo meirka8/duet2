@@ -72,6 +72,7 @@ use duet_types::{EntryKind, MetaPatch, Metadata, VPath, VfsError};
 use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
+use crate::anchor::AnchorBuilder;
 use crate::plan::{Plan, PlanOptions};
 use crate::step::{Step, VerifyAlgorithm};
 
@@ -434,6 +435,10 @@ pub async fn plan_copy(
     // a directory nor a regular file, in discovery order -- deferred for
     // the same batching reason (see the module doc comment).
     let mut deferred_non_regular: Vec<Step> = Vec::new();
+    // The folders this job works in and their devices, so the executor
+    // can stop it if one is unmounted underneath it (`crate::anchor`).
+    let mut anchors = AnchorBuilder::default();
+    anchors.destination(fs, dest_dir).await;
 
     for source in sources {
         if cancel.is_cancelled() {
@@ -448,6 +453,7 @@ pub async fn plan_copy(
             .map_err(|_| PlannerError::NoFileName(source.clone()))?;
         let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
         refuse_same_file(fs, source, &meta, &dest).await?;
+        anchors.source(fs, source, &meta).await;
         match meta.kind {
             EntryKind::Directory => {
                 steps.push(Step::CreateDir {
@@ -613,7 +619,7 @@ pub async fn plan_copy(
         });
     }
 
-    Ok(Plan::new(steps, options))
+    Ok(Plan::new(steps, options).with_anchors(anchors.finish()))
 }
 
 #[cfg(test)]

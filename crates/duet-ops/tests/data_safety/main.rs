@@ -27,6 +27,8 @@
 //! - [`privileged`] -- the cases that need root: a loop-device filesystem
 //!   and `dm-flakey`. `#[ignore]`d in an ordinary run and run by CI's
 //!   `data-safety (privileged)` job; see that module.
+//! - [`unmount`] -- a drive unmounted under a job: the device guard stops
+//!   it, and nothing lands on the filesystem underneath the mount point.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.
 //!
@@ -44,6 +46,7 @@ mod privileged;
 mod scenarios;
 mod sigkill_matrix;
 mod sigkill_sweep;
+mod unmount;
 
 /// The child half of every crash test: a no-op unless this process was
 /// spawned by [`harness::Child::spawn`], in which case it runs one job and

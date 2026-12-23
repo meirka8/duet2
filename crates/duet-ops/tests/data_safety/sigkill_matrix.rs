@@ -1609,3 +1609,81 @@ fn writetrashinfo_sigkill_after_completion_record_content_not_yet_moved_is_resum
         },
     );
 }
+
+/// The device guard's rows (`docs/crash-safety.md`, "Device guard"): a
+/// cross-device move onto a drive that is unmounted right after the
+/// second file is published, killed at `failpoint`. The kill lands while
+/// the drive is away; the recovery runs once it is back, under another
+/// device number (`unmount::Device::Remounted`).
+#[track_caller]
+fn device_guard_row(failpoint: &str, at_crash: impl Fn(&Crashed<'_>)) {
+    use crate::unmount::{Device, MOUNT_MARKER};
+    for resume_it in [true, false] {
+        let world = World::with_second_device();
+        let scenario = scenarios::move_tree_onto_a_drive(&world);
+        let before = world.capture();
+        let mut spec = scenario.spec(&world, Backend::Device(Device::UnmountAfterPublishes(2)));
+        // One copy at a time: the second publish is the last thing done on
+        // the drive before it goes, with nothing else racing it.
+        spec.concurrency = 1;
+        crash_at(&world, &spec, failpoint);
+        let crashed = inspect(&world, &scenario, before);
+        // Nothing was published on the drive after it went: exactly the
+        // two files published before.
+        let drive = world.far().join(MOUNT_MARKER);
+        let published = crashed
+            .after
+            .nodes
+            .iter()
+            .filter(|(path, node)| {
+                path.starts_with(&drive)
+                    && matches!(node, Node::File { .. })
+                    && !crate::model::is_partial(path)
+            })
+            .count();
+        assert_eq!(
+            published, 2,
+            "files on the drive: {:#?}",
+            crashed.after.nodes
+        );
+        // No source was removed: every source file is where it was.
+        for (path, node) in &crashed.before.nodes {
+            if path.starts_with(world.root.join("src")) {
+                assert_eq!(crashed.after.get(path), Some(node), "{}", path.display());
+            }
+        }
+        assert!(crashed.report().was_interrupted());
+        at_crash(&crashed);
+        let back = Backend::Device(Device::Remounted);
+        if resume_it {
+            finish_by_resume(&crashed, back);
+        } else {
+            finish_by_discard(&crashed, back);
+        }
+    }
+}
+
+#[test]
+fn deviceguard_sigkill_when_the_guard_stops_the_job_nothing_after_the_unmount_is_written() {
+    device_guard_row("guard.stopped", |c| {
+        // The step that found the drive gone is in flight: intent, no
+        // completion.
+        assert!(
+            c.statuses
+                .iter()
+                .any(|status| matches!(status, StepStatus::InFlight { .. })),
+            "{:?}",
+            c.statuses
+        );
+    });
+}
+
+#[test]
+fn deviceguard_sigkill_after_the_stopped_job_is_reported_before_job_finished_resume_finishes() {
+    // The job has stopped and reported; whether the failures' own
+    // (unawaited) completions made it to disk before the kill is up to the
+    // journal writer's batching, so the row claims only what
+    // `device_guard_row` checks: nothing published after the unmount, no
+    // source removed, and a journal that recovery finishes.
+    device_guard_row("journal.job_finished.before_write", |_| {});
+}
