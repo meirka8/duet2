@@ -193,4 +193,45 @@ impl MountId {
             MountId::Root { .. } => None,
         }
     }
+
+    /// How many mounts this one is stacked on: `0` for a root mount, `1`
+    /// for `zip:file:///a.zip!/`, `2` for a zip inside that zip, and so
+    /// on. The mount table caps this at `vfs.max_nesting` (FR-VFS-05).
+    pub fn depth(&self) -> usize {
+        let mut depth = 0;
+        let mut cur = self;
+        while let MountId::Nested { parent, .. } = cur {
+            depth += 1;
+            cur = parent.mount();
+        }
+        depth
+    }
+
+    /// The root mount at the bottom of this mount's nesting chain
+    /// (`sftp://host` for `zip:zip:sftp://host/a.zip!/b.zip!/`); `self`
+    /// for a root mount.
+    pub fn root(&self) -> &MountId {
+        let mut cur = self;
+        while let MountId::Nested { parent, .. } = cur {
+            cur = parent.mount();
+        }
+        cur
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VPath;
+
+    #[test]
+    fn depth_and_root_walk_the_nesting_chain() {
+        let local: VPath = "file:///a.zip".parse().unwrap();
+        assert_eq!(local.mount().depth(), 0);
+        assert_eq!(local.mount().root(), &MountId::local());
+
+        let two: VPath = "zip:tar:sftp://h/x.tar!/a.zip!/in".parse().unwrap();
+        assert_eq!(two.mount().depth(), 2);
+        assert_eq!(two.mount().root().scheme().as_str(), "sftp");
+    }
 }

@@ -85,7 +85,7 @@ pub use io::atomic_write;
 pub use mask_history::MaskHistory;
 pub use migrate::{Migration, MigrationRegistry};
 pub use session::{Session, SessionPanel, SessionSortColumn, SessionTab};
-pub use settings::{ColumnLayout, ColumnSpec, Settings, SettingsFile};
+pub use settings::{ColumnLayout, ColumnSpec, Settings, SettingsFile, Vfs as VfsSettings};
 pub use theme::{ThemeDocument, ThemeTokensDocument};
 pub use watch::{ConfigWatcher, watch};
 pub use writer::{SerialWriter, SettingsPatch, SettingsWriter};

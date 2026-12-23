@@ -15,6 +15,11 @@
 //!   directory on remove, etc. Feeds the conflict-resolution UI.
 //! - [`ErrorKind::Fatal`] — anything else; ends the job `Failed`.
 //!
+//! Three narrower kinds were added with the mount table (T-6.1.1):
+//! [`ErrorKind::NeedsPassword`] and [`ErrorKind::BadPassword`] for
+//! encrypted containers, and [`ErrorKind::CrossMount`], the virtual
+//! filesystem's `EXDEV`.
+//!
 //! [`VfsError`] is the concrete error type carrying a classified kind plus
 //! context (which `VPath`, and the underlying `io::Error`/source, if any).
 //! [`Result`] is the crate-wide alias `design.md` §9.1's `FileSystem` trait
@@ -53,7 +58,8 @@ pub mod errno {
     pub const EHOSTUNREACH: i32 = 113;
 }
 
-/// The six-way classification every VFS/ops failure is bucketed into.
+/// The classification every VFS/ops failure is bucketed into: the six
+/// buckets above plus the three mount-table kinds.
 ///
 /// `Serialize`/`Deserialize` (added for T-2.3.1) are load-bearing, not
 /// decorative: `duet-ops`'s crash-safe journal and `JobReport` persist a
@@ -84,6 +90,20 @@ pub enum ErrorKind {
     /// Anything not covered above. Ends the job `Failed`.
     #[error("fatal error")]
     Fatal,
+    /// The container (an encrypted archive) needs a password or other
+    /// secret that was not supplied. The caller asks the user and retries
+    /// with one (`duet_vfs::mount::MountOptions`).
+    #[error("a password is required")]
+    NeedsPassword,
+    /// The secret supplied for the container was wrong. Retry with another.
+    #[error("the password is wrong")]
+    BadPassword,
+    /// A two-path operation (`rename`, `link`) whose paths are in different
+    /// mounts -- the `EXDEV` of the virtual filesystem. The engine falls
+    /// back to copy-then-remove, exactly as for a cross-device move.
+    /// (`LocalFs` still reports a real `EXDEV` as `Fatal`.)
+    #[error("cross-mount operation")]
+    CrossMount,
 }
 
 impl ErrorKind {
