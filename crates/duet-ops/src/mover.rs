@@ -96,6 +96,7 @@ use duet_types::{EntryKind, Metadata, VPath};
 use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
+use crate::anchor::AnchorBuilder;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{
     CancelToken, Carry, HardlinkGraph, PlannerError, metadata_to_patch, non_regular_step,
@@ -175,6 +176,10 @@ pub async fn plan_move(
         .await
         .map_err(PlannerError::Vfs)?
         .dev;
+    // The folders this job works in and their devices, so the executor
+    // can stop it if one is unmounted underneath it (`crate::anchor`).
+    let mut anchors = AnchorBuilder::default();
+    anchors.destination(fs, dest_dir).await;
 
     // Phase 1: same-device vs cross-device, per top-level source.
     let mut cross_device: Vec<CrossDeviceEntry> = Vec::new();
@@ -191,6 +196,7 @@ pub async fn plan_move(
             .map_err(|_| PlannerError::NoFileName(source.clone()))?;
         let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
         refuse_same_file(fs, source, &meta, &dest).await?;
+        anchors.source(fs, source, &meta).await;
 
         // Whatever kind of entry this is: a rename carries a symlink (as
         // the link itself), a fifo, a socket or a device node as readily
@@ -475,7 +481,7 @@ pub async fn plan_move(
         });
     }
 
-    Ok(Plan::new(steps, options))
+    Ok(Plan::new(steps, options).with_anchors(anchors.finish()))
 }
 
 #[cfg(test)]

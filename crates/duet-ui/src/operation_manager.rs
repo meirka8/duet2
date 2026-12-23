@@ -1600,6 +1600,7 @@ mod tests {
                 hardlinks_preserved: 0,
             },
             options: PlanOptions::default(),
+            anchors: Vec::new(),
         }
     }
 

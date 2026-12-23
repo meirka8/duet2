@@ -266,6 +266,20 @@ impl FileSystem for LocalFs {
         let tmp = meminfo_kib(&meminfo, "WritebackTmp:").unwrap_or(0);
         Some((meminfo_kib(&meminfo, "Dirty:")? + meminfo_kib(&meminfo, "Writeback:")? + tmp) * 1024)
     }
+
+    /// One `statx` asking for nothing beyond the always-filled basics and
+    /// the mount id: no extended attributes, ACL or label, unlike `stat`.
+    async fn device_of(&self, p: &VPath) -> Result<crate::DeviceIdentity> {
+        let path = real_path(p);
+        // The path as it is, not as UTF-8: a non-UTF-8 name must not turn
+        // into "" (NotFound, which the device guard reads as "gone").
+        let (dev, mount_id) =
+            statx::device_of(CWD, &path).map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
+        Ok(crate::DeviceIdentity {
+            dev: Some(dev),
+            mount_id,
+        })
+    }
 }
 
 /// The value of `key` (e.g. `"Dirty:"`) in `/proc/meminfo`, in KiB. The

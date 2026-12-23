@@ -110,6 +110,7 @@
 //!   support, and `journal`'s own module doc comment for exactly how much
 //!   of that proof this task covers versus leaves to T-10.2.1.
 
+mod anchor;
 mod attributes;
 mod conflict;
 mod creators;
@@ -129,6 +130,7 @@ mod rerun;
 mod step;
 mod trash_restore;
 
+pub use anchor::{AnchorRole, DeviceAnchor};
 pub use attributes::plan_attributes;
 pub use conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
