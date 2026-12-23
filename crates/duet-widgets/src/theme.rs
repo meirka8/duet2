@@ -314,13 +314,16 @@ fn built_in_light_hex() -> (
         ("panel_bg_inactive", "#e6e9ef"),
         ("panel_fg_active", "#4c4f69"),
         ("panel_fg_inactive", "#5c5f77"),
-        ("cursor_bg", "#1e66f5"),
+        // Latte's blue (#1e66f5) a shade darker, so `cursor_fg` on it
+        // reaches WCAG AA (4.9:1; Latte's own pair is 4.3:1).
+        ("cursor_bg", "#1a5fe6"),
         ("cursor_fg", "#eff1f5"),
         ("cursor_inactive", "#1a52c4"),
         ("selection_bg", "#bcc0cc"),
         ("selection_fg", "#4c4f69"),
         ("header_bg", "#e6e9ef"),
-        ("header_fg", "#6c6f85"),
+        // Latte's subtext1 rather than subtext0 (#6c6f85, 4.1:1), for AA.
+        ("header_fg", "#5c5f77"),
         ("statusbar_bg", "#dce0e8"),
         ("statusbar_fg", "#4c4f69"),
         ("border_default", "#ccd0da"),
@@ -772,6 +775,33 @@ mod tests {
             }
             let ratio = contrast(color.progress_bar, color.progress_track);
             assert!(ratio >= 3.0, "{mode:?}: fill on track is {ratio:.2}:1");
+        }
+    }
+
+    /// Text pairs the panels and the drive menu (T-6.1.14) draw: WCAG AA
+    /// (4.5:1) in both built-in themes, and a control outline in
+    /// `panel_fg_inactive` at 3:1 (SC 1.4.11).
+    #[test]
+    fn header_cursor_and_secondary_text_reach_aa_in_both_built_in_themes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let color = TokenPalette::built_in(mode).color;
+            for (what, fg, bg) in [
+                ("header_fg on header_bg", color.header_fg, color.header_bg),
+                ("cursor_fg on cursor_bg", color.cursor_fg, color.cursor_bg),
+                (
+                    "panel_fg_inactive on panel_bg_active",
+                    color.panel_fg_inactive,
+                    color.panel_bg_active,
+                ),
+                (
+                    "panel_fg_active on panel_bg_active",
+                    color.panel_fg_active,
+                    color.panel_bg_active,
+                ),
+            ] {
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= 4.5, "{mode:?}: {what} is {ratio:.2}:1");
+            }
         }
     }
 
