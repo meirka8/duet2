@@ -978,6 +978,10 @@ pub struct Workspace {
     /// The folder the window title last named -- see
     /// [`Self::sync_window_title`].
     window_title_dir: Option<PathBuf>,
+    /// That title, formatted once per change, for Duet's own title bar
+    /// on a client-decorated window (GNOME), so it reads the same as the
+    /// task switcher.
+    window_title_text: SharedString,
     /// Tests only: the decoration mode to render for, since GPUI's test
     /// window always reports server-side decorations.
     #[cfg(test)]
@@ -2043,6 +2047,7 @@ impl Workspace {
             theme: None,
             _decorations_watch: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             window_title_dir: None,
+            window_title_text: SharedString::from("Duet"),
             #[cfg(test)]
             force_client_decorations: None,
         }
@@ -2062,7 +2067,9 @@ impl Workspace {
         if self.window_title_dir.as_deref() == Some(dir) {
             return;
         }
-        window.set_window_title(&window_title(dir));
+        let title = window_title(dir);
+        window.set_window_title(&title);
+        self.window_title_text = SharedString::from(title);
         self.window_title_dir = Some(dir.to_path_buf());
     }
 
@@ -5589,7 +5596,30 @@ impl Render for Workspace {
                         .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
                             window.prevent_default();
                         })
-                        .child(TitleBar::new().child(gpui::div().px_2().child("Duet"))),
+                        .child(
+                            TitleBar::new().child(
+                                // A long path is cut at the end with "…",
+                                // never pushing the window buttons off the
+                                // bar. `flex_1().w_0()` gives the text the
+                                // bar's free width instead of its own
+                                // (TitleBar's inner row cannot shrink below
+                                // its content); `line_clamp(1)` is what
+                                // truncates. Not `whitespace_nowrap`: GPUI
+                                // then keeps the first, unconstrained
+                                // measurement and never applies the
+                                // ellipsis.
+                                gpui::div()
+                                    .debug_selector(|| "own-title".into())
+                                    .px_2()
+                                    .flex_1()
+                                    .w_0()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .line_clamp(1)
+                                    .child(self.window_title_text.clone()),
+                            ),
+                        ),
                 )
             })
             .child(gpui::div().flex_1().p_2().child(self.dual_pane(window, cx)))
@@ -7450,6 +7480,41 @@ mod tests {
             let _ = vcx.update(|window, cx| window.draw(cx));
             let shown = workspace.read_with(vcx, |ws, _| ws.window_title_dir.clone());
             assert_eq!(shown.as_deref(), Some(dir.path()));
+            // Duet's own bar (GNOME) shows the same text as the window title.
+            let text = workspace.read_with(vcx, |ws, _| ws.window_title_text.clone());
+            assert_eq!(text.as_ref(), window_title(dir.path()));
+        });
+    }
+
+    /// GNOME (client-decorated): Duet's own bar shows the folder, and a
+    /// path far wider than the window is cut short instead of pushing the
+    /// three window buttons (34 px each) off the bar.
+    #[gpui::test]
+    fn a_long_folder_in_the_own_title_bar_leaves_the_window_buttons(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            workspace.update(vcx, |ws, cx| {
+                ws.force_client_decorations = Some(true);
+                cx.notify();
+            });
+            let root = tempfile::tempdir().unwrap();
+            let mut deep = root.path().to_path_buf();
+            for _ in 0..6 {
+                deep.push("a-rather-long-directory-name-for-the-title-bar");
+            }
+            std::fs::create_dir_all(&deep).unwrap();
+            focus_left_panel_at(&workspace, vcx, &deep);
+            let width = px(400.);
+            vcx.simulate_resize(gpui::size(width, px(300.)));
+            vcx.run_until_parked();
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let title = vcx
+                .debug_bounds("own-title")
+                .expect("the own title bar is drawn");
+            assert!(
+                title.right() <= width - px(3. * 34.),
+                "the title ends at {:?}, over the window buttons",
+                title.right()
+            );
         });
     }
 
