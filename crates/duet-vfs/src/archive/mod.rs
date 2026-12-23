@@ -1,2 +1,4 @@
 // SPDX-License-Identifier: MIT
-//! Archive FileSystem backend(s). Populated starting Phase 3 (local) / Phase 6 (archive) / Phase 7 (remote).
+//! Archive backends do not live here: they are in `crates/duet-archive`
+//! (ADR-008), which registers each format with the mount table
+//! ([`crate::mount`]) through `MountProvider`.

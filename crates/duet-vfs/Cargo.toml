@@ -41,10 +41,14 @@ failpoints = []
 # T-6.1.1: `memfs::MemFs`, an in-memory backend for tests (it stands in for
 # `sftp:` until Phase 7). Never enabled in a shipped build.
 test-backends = []
+# T-6.1.2: `conformance`, the backend-independent read-only conformance
+# suite (`read_only_conformance!`), for backend crates' own tests
+# (`duet-archive`). Never enabled in a shipped build.
+conformance = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util"] }
 tempfile = "3.12"
 proptest.workspace = true
 # Integration tests (`tests/`) need `MemFs`, which is behind a feature.
-duet-vfs = { path = ".", features = ["test-backends"] }
+duet-vfs = { path = ".", features = ["test-backends", "conformance"] }

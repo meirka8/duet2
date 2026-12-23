@@ -1,0 +1,30 @@
+[package]
+name = "duet-archive"
+description = "Archive formats as read-only filesystems: probe, index, member-name sanitiser, limits, formats (ADR-008)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# No new third-party crates (T-6.1.2): the framework and the `ar` format
+# are built on what `duet-vfs` already uses. Format codecs (zip, tar, ...)
+# arrive with their own rows, feature-gated (design.md §7.5, NFR-09).
+duet-types = { path = "../duet-types" }
+duet-vfs = { path = "../duet-vfs" }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+futures-core.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util"] }
+tempfile = "3.12"
+proptest.workspace = true
+duet-vfs = { path = "../duet-vfs", features = ["test-backends", "conformance"] }

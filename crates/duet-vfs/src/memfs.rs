@@ -180,6 +180,32 @@ impl Tree {
         ))
     }
 
+    /// `key` with symlinks among its directory components resolved (the
+    /// last component is left alone), as a path walk does. Only the read
+    /// side (`read_dir`, `stat`, `open_read`) uses it: the write-side
+    /// methods still treat a symlinked parent as missing, a known gap of
+    /// this test backend (LocalFs follows such parents through the kernel).
+    fn resolve_parents(&self, key: &str, p: &VPath) -> Result<String> {
+        let comps: Vec<&str> = key.split('/').filter(|c| !c.is_empty()).collect();
+        let Some((last, dirs)) = comps.split_last() else {
+            return Ok(key.to_string());
+        };
+        let mut cur = String::from("/");
+        for c in dirs {
+            let next = if cur == "/" {
+                format!("/{c}")
+            } else {
+                format!("{cur}/{c}")
+            };
+            cur = self.follow(&next, p)?;
+        }
+        Ok(if cur == "/" {
+            format!("/{last}")
+        } else {
+            format!("{cur}/{last}")
+        })
+    }
+
     fn get(&self, key: &str, p: &VPath) -> Result<&Node> {
         self.nodes
             .get(key)
@@ -368,6 +394,7 @@ impl FileSystem for MemFs {
         let result = (|| {
             let key = Self::key(p)?;
             let tree = self.tree();
+            let key = tree.resolve_parents(&key, p)?;
             let dir = tree.follow(&key, p)?;
             match tree.get(&dir, p)?.kind {
                 NodeKind::Dir => {}
@@ -397,6 +424,7 @@ impl FileSystem for MemFs {
     async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
         let key = Self::key(p)?;
         let tree = self.tree();
+        let key = tree.resolve_parents(&key, p)?;
         let key = if follow { tree.follow(&key, p)? } else { key };
         let node = tree.get(&key, p)?;
         Ok(tree.metadata(&key, node))
@@ -411,6 +439,7 @@ impl FileSystem for MemFs {
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         let key = Self::key(p)?;
         let tree = self.tree();
+        let key = tree.resolve_parents(&key, p)?;
         let key = tree.follow(&key, p)?;
         let data = match &tree.get(&key, p)?.kind {
             NodeKind::File(d) => d.clone(),
