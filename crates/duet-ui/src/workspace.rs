@@ -51,6 +51,9 @@ use crate::conflict_dialog::{
 };
 use crate::copy_move_dialog::{ConflictChoice, CopyMoveDialogState, bind_copy_move_dialog_keys};
 use crate::delete_dialog::{DeleteDialogState, bind_delete_dialog_keys};
+use crate::drive_menu::{
+    DriveAction, DriveBackend, DriveMenu, DriveMenuEvent, bind_drive_menu_keys,
+};
 use crate::file_table::{
     self, FileTable, FileTableSettings, MouseMode, QuickSearchMode, write_byte_count,
 };
@@ -71,6 +74,7 @@ use crate::theme_controller::{ThemeController, ThemeFiles};
 use crate::trash_dialog::{TrashDialogState, bind_trash_dialog_keys};
 use crate::view_mode::ViewMode;
 use crate::viewer::{QuickTarget, ViewerState};
+use duet_platform::mounts::{DriveError, VolumeId};
 
 // FR-NAV-01's "keyboard resize": while a panel has focus, adjust the
 // splitter ratio without touching the mouse. Bound below to
@@ -325,6 +329,15 @@ actions!(duet_workspace, [QuickViewToggle]);
 // would only work with a panel focused.
 actions!(duet_workspace, [OpenSearchDialog]);
 
+// T-6.1.14's drive menu (`drive.change_left` / `drive.change_right`,
+// FR-NAV-11): TC's Alt+F1 / Alt+F2 open a drive list for the left /
+// right panel whichever panel has the focus (`docs/keymap-tc.csv`,
+// "known"). GNOME grabs both by default (`panel-main-menu`,
+// `panel-run-dialog`; KDE takes them for its launcher and KRunner), so
+// Alt+Shift+F1 / Alt+Shift+F2 open the same menus too (design.md
+// Appendix A.4). The menu's own keys are in `crate::drive_menu`.
+actions!(duet_workspace, [DriveChangeLeft, DriveChangeRight]);
+
 /// Registers the workspace's own keybindings. Called once from [`run`],
 /// before any window opens. `Some("Workspace")` scopes the splitter
 /// bindings to elements tagged with that key context -- see the root
@@ -410,6 +423,24 @@ fn bind_workspace_keys(cx: &mut App) {
         KeyBinding::new("f3", ViewFile, Some("FileTable && !PopupMenu")),
         KeyBinding::new("ctrl-q", QuickViewToggle, Some("Workspace && !PopupMenu")),
         KeyBinding::new("alt-f7", OpenSearchDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("alt-f1", DriveChangeLeft, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("alt-f2", DriveChangeRight, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "alt-shift-f1",
+            DriveChangeLeft,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "alt-shift-f2",
+            DriveChangeRight,
+            Some("Workspace && !PopupMenu"),
+        ),
+        // In the open drive menu (a `PopupMenu`): the same keys switch it
+        // to the other panel, or close it when it is already that panel's.
+        KeyBinding::new("alt-f1", DriveChangeLeft, Some("DriveMenu")),
+        KeyBinding::new("alt-f2", DriveChangeRight, Some("DriveMenu")),
+        KeyBinding::new("alt-shift-f1", DriveChangeLeft, Some("DriveMenu")),
+        KeyBinding::new("alt-shift-f2", DriveChangeRight, Some("DriveMenu")),
         KeyBinding::new("f9", OpenSearchDialog, Some("Workspace && !PopupMenu")),
         // Tab from inside the quick view goes back to the file panel;
         // "QuickView" is only on the embedded viewer, never the F3 one.
@@ -573,6 +604,7 @@ pub fn run() {
         bind_trash_dialog_keys(cx);
         bind_search_dialog_keys(cx);
         bind_mask_dialog_keys(cx);
+        bind_drive_menu_keys(cx);
 
         // T-4.2.6: the icon tables load on the Tokio runtime; every
         // window refreshes once they are in.
@@ -640,6 +672,13 @@ pub fn run() {
                 );
                 workspace.update(cx, |ws, cx| {
                     ws.theme = Some(theme);
+                    // T-6.1.14: the drives service starts now, so the
+                    // first Alt+F1 already has the volumes. No I/O here:
+                    // it reads and watches on the core runtime.
+                    ws.drive_backend = Some(Arc::new(duet_platform::mounts::Drives::start(
+                        &tokio_handle,
+                        duet_platform::mounts::DrivesConfig::default(),
+                    )));
                     cx.notify();
                 });
 
@@ -1196,6 +1235,25 @@ pub struct Workspace {
     /// doesn't open the overlay, since it needs the exact same "which
     /// panel is the user actually working in" answer.
     hotlist_target_panel: PanelSide,
+    /// T-6.1.14: the drives service (udisks2, the mount table, GVFS),
+    /// started by `run` once the window is up, or on the first drive menu
+    /// if nothing started it (tests put a double here instead).
+    pub(crate) drive_backend: Option<Arc<dyn DriveBackend>>,
+    /// `Some` while the drive menu (Alt+F1 / Alt+F2) is open.
+    pub(crate) drive_menu: Option<Entity<DriveMenu>>,
+    /// Where the focus goes back to when the drive menu closes.
+    drive_menu_previous_focus: Option<FocusHandle>,
+    /// The workspace's subscription to the open menu's events.
+    drive_menu_events: Option<Subscription>,
+    /// Counts drive menu openings: a mount navigates only for the opening
+    /// that asked for it.
+    drive_menu_serial: u64,
+    /// Drive actions in flight, by volume. Owned here, not by the menu,
+    /// so their outcome is reported after the menu closed too.
+    drive_pending: HashMap<VolumeId, DrivePending>,
+    /// Every drive notice shown, for the tests.
+    #[cfg(test)]
+    drive_notices: Vec<String>,
     /// T-5.3.4: `Some` while the "Open With" chooser is up -- see
     /// `open_with.rs`.
     open_with: Option<Entity<ListState<OpenWithDelegate>>>,
@@ -1516,6 +1574,13 @@ pub(crate) struct PendingNotice {
     message: String,
 }
 
+/// A drive action in flight (`Workspace::drive_pending`).
+struct DrivePending {
+    action: DriveAction,
+    /// The menu opening that asked, and its panel; `None` from elsewhere.
+    from_menu: Option<(u64, PanelSide)>,
+}
+
 /// Which of the two panels a palette-dispatched tab command should apply
 /// to -- see the `palette_target_panel` field's doc comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1759,7 +1824,18 @@ impl Workspace {
             );
             let loaded = tc_csv::load();
             let resolved = keymap::resolve_with_locations([loaded.layer]);
-            Rc::new(PaletteIndex::build(&registry, &resolved))
+            let mut index = PaletteIndex::build(&registry, &resolved);
+            // Second keys Duet binds besides TC's (design.md Appendix
+            // A.4), shown next to them.
+            for (id, key) in [
+                ("drive.change_left", "alt-shift-f1"),
+                ("drive.change_right", "alt-shift-f2"),
+            ] {
+                if let (Ok(id), Ok(key)) = (CommandId::new(id), keymap::KeyChord::parse(key)) {
+                    index.add_binding(&id, key);
+                }
+            }
+            Rc::new(index)
         };
 
         // T-4.3.5: loaded once, here, same "no live-reload path yet"
@@ -1998,6 +2074,14 @@ impl Workspace {
             hotlist: None,
             hotlist_previous_focus: None,
             hotlist_target_panel: PanelSide::Left,
+            drive_backend: None,
+            drive_menu: None,
+            drive_menu_previous_focus: None,
+            drive_menu_events: None,
+            drive_menu_serial: 0,
+            drive_pending: HashMap::new(),
+            #[cfg(test)]
+            drive_notices: Vec::new(),
             open_with: None,
             open_with_previous_focus: None,
             copy_move_dialog: None,
@@ -2514,6 +2598,29 @@ impl Workspace {
                 self.add_dir_to_hotlist_for_panel(self.palette_target_panel, window, cx);
                 true
             }
+            // The palette closes (restoring its focus) after this returns,
+            // so the menu opens after that, keeping its own focus.
+            "drive.change_left" | "drive.change_right" | "drive.open_bar" | "drive.mount"
+            | "panel.change_drive" => {
+                let side = match id.as_str() {
+                    "drive.change_left" => PanelSide::Left,
+                    "drive.change_right" => PanelSide::Right,
+                    _ => self.palette_target_panel,
+                };
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_drive_menu(side, window, cx);
+                });
+                true
+            }
+            "drive.unmount" | "drive.eject" => {
+                let action = if id.as_str() == "drive.unmount" {
+                    DriveAction::Unmount
+                } else {
+                    DriveAction::Eject
+                };
+                self.drive_action_on_panel_volume(self.palette_target_panel, action, window, cx);
+                true
+            }
             "panel.reread" => {
                 let table = panel.read(cx).active_table().clone();
                 table.update(cx, |table, cx| table.reread_current_dir(true, cx));
@@ -3000,6 +3107,365 @@ impl Workspace {
             table.navigate_to_path(PathBuf::from(dir), window, cx);
         });
         self.close_hotlist(window, cx);
+    }
+
+    /// The drives service, started here if `run` did not (it does no I/O
+    /// itself: everything it reads runs on the core runtime).
+    fn drive_backend(&mut self) -> Arc<dyn DriveBackend> {
+        let tokio = self.tokio_handle.clone();
+        self.drive_backend
+            .get_or_insert_with(|| {
+                Arc::new(duet_platform::mounts::Drives::start(
+                    &tokio,
+                    duet_platform::mounts::DrivesConfig::default(),
+                ))
+            })
+            .clone()
+    }
+
+    /// The folder `side`'s panel shows.
+    fn panel_dir(&self, side: PanelSide, cx: &App) -> PathBuf {
+        let panel = match side {
+            PanelSide::Left => &self.left_panel,
+            PanelSide::Right => &self.right_panel,
+        };
+        panel
+            .read(cx)
+            .active_table()
+            .read(cx)
+            .current_dir()
+            .to_path_buf()
+    }
+
+    /// Alt+F1 / Alt+F2 (`drive.change_left` / `drive.change_right`): opens
+    /// the drive menu for `side`; pressed again for the same panel it
+    /// closes, for the other panel it moves there.
+    fn toggle_drive_menu(&mut self, side: PanelSide, window: &mut Window, cx: &mut Context<Self>) {
+        let open_for = self.drive_menu.as_ref().map(|m| m.read(cx).target());
+        match open_for {
+            Some(open) if open == side => self.close_drive_menu(window, cx),
+            Some(_) => {
+                // Closing gives the focus back first, so the reopened menu
+                // returns it to the same place.
+                self.close_drive_menu(window, cx);
+                self.open_drive_menu(side, window, cx);
+            }
+            None => self.open_drive_menu(side, window, cx),
+        }
+    }
+
+    /// The actions in flight, as the menu shows them.
+    fn drive_pending_map(&self) -> HashMap<VolumeId, DriveAction> {
+        self.drive_pending
+            .iter()
+            .map(|(id, p)| (id.clone(), p.action))
+            .collect()
+    }
+
+    /// Opens the drive menu over `side`'s panel (a no-op if one is open).
+    pub(crate) fn open_drive_menu(
+        &mut self,
+        side: PanelSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drive_menu.is_some() {
+            return;
+        }
+        let backend = self.drive_backend();
+        let tokio = self.tokio_handle.clone();
+        let hotlist = self.hotlist_entries.clone();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let panel_dir = self.panel_dir(side, cx);
+        let pending = self.drive_pending_map();
+        let menu = cx
+            .new(|cx| DriveMenu::new(side, backend, tokio, hotlist, home, panel_dir, pending, cx));
+        self.drive_menu_events = Some(cx.subscribe_in(&menu, window, Self::on_drive_menu_event));
+        self.drive_menu_previous_focus = window.focused(cx);
+        self.drive_menu_serial += 1;
+        let handle = menu.read(cx).focus_handle(cx);
+        window.focus(&handle);
+        self.drive_menu = Some(menu);
+        cx.notify();
+    }
+
+    /// Closes the drive menu and gives the focus back. Actions it asked
+    /// for carry on and still report; a mount that finishes later no
+    /// longer moves the panel.
+    pub(crate) fn close_drive_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drive_menu = None;
+        self.drive_menu_events = None;
+        if let Some(handle) = self.drive_menu_previous_focus.take() {
+            window.focus(&handle);
+        }
+        cx.notify();
+    }
+
+    /// Shows `side`'s panel at `path` and gives it the focus, closing the
+    /// menu (TC moves to the panel whose drive was changed).
+    fn open_from_drive_menu(
+        &mut self,
+        side: PanelSide,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drive_menu = None;
+        self.drive_menu_events = None;
+        self.drive_menu_previous_focus = None;
+        self.navigate_panel_to_path(side, path, window, cx);
+        let panel = match side {
+            PanelSide::Left => &self.left_panel,
+            PanelSide::Right => &self.right_panel,
+        };
+        let handle = panel.read(cx).active_focus_handle(cx);
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    fn on_drive_menu_event(
+        &mut self,
+        menu: &Entity<DriveMenu>,
+        event: &DriveMenuEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            DriveMenuEvent::Open(path) => {
+                let side = menu.read(cx).target();
+                self.open_from_drive_menu(side, path.clone(), window, cx);
+            }
+            DriveMenuEvent::Request { action, id, label } => {
+                let side = menu.read(cx).target();
+                let serial = self.drive_menu_serial;
+                self.start_drive_action(
+                    *action,
+                    id.clone(),
+                    label.clone(),
+                    Some((serial, side)),
+                    window,
+                    cx,
+                );
+            }
+            DriveMenuEvent::Dismiss => self.close_drive_menu(window, cx),
+        }
+    }
+
+    /// A drive notice: a toast, and in tests a log to assert on.
+    fn drive_notice(&mut self, level: NoticeLevel, message: String, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.drive_notices.push(message.clone());
+        self.push_pending_notice(level, message, cx);
+    }
+
+    fn sync_drive_menu_pending(&self, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.drive_menu {
+            let pending = self.drive_pending_map();
+            menu.update(cx, |m, cx| m.set_pending(pending, cx));
+        }
+    }
+
+    /// Runs `action` on volume `id`, from the menu (`from_menu`: which
+    /// opening of it, and its panel) or the palette. Unmount and eject
+    /// first check Duet's own queue: an unfinished job reading or writing
+    /// under one of the mounts it takes away would otherwise carry on
+    /// against the folder the mount covered. The outcome is a notice
+    /// whether or not the menu is still open; only a mount navigates, and
+    /// only while the menu that asked is still open.
+    fn start_drive_action(
+        &mut self,
+        action: DriveAction,
+        id: VolumeId,
+        label: String,
+        from_menu: Option<(u64, PanelSide)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drive_pending.contains_key(&id) {
+            return;
+        }
+        let backend = self.drive_backend();
+        let mounts = crate::drive_menu::affected_mount_points(&backend.snapshot(), &id, action);
+        let jobs = if action == DriveAction::Mount {
+            Vec::new()
+        } else {
+            self.queue.snapshot()
+        };
+        self.drive_pending
+            .insert(id.clone(), DrivePending { action, from_menu });
+        self.sync_drive_menu_pending(cx);
+        if from_menu.is_none() {
+            window.push_notification(
+                Notification::info(crate::drive_menu::started_notice(action, &label)),
+                cx,
+            );
+        }
+        let tokio = self.tokio_handle.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let blocking =
+                tokio.spawn_blocking(move || crate::drive_menu::job_on_mounts(&jobs, &mounts));
+            // Fail closed: a check that did not finish is not "no job".
+            let Ok(in_use) = blocking.await else {
+                let _ = this.update(cx, |this, cx| {
+                    this.drive_pending.remove(&id);
+                    this.sync_drive_menu_pending(cx);
+                    let msg = crate::drive_menu::queue_check_failed(action, &label);
+                    this.drive_notice(NoticeLevel::Error, msg, cx);
+                });
+                return;
+            };
+            if let Some(job) = in_use {
+                let _ = this.update(cx, |this, cx| {
+                    this.drive_pending.remove(&id);
+                    this.sync_drive_menu_pending(cx);
+                    let msg = crate::drive_menu::job_refusal(action, &label, &job);
+                    this.drive_notice(NoticeLevel::Error, msg, cx);
+                });
+                return;
+            }
+            let rx = crate::drive_menu::spawn_drive_action(&backend, &tokio, action, &id);
+            let result = rx.await.unwrap_or(Err(DriveError::Cancelled));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_drive_action(action, &id, &label, result, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn finish_drive_action(
+        &mut self,
+        action: DriveAction,
+        id: &VolumeId,
+        label: &str,
+        result: Result<Option<PathBuf>, DriveError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from_menu = self.drive_pending.remove(id).and_then(|p| p.from_menu);
+        self.sync_drive_menu_pending(cx);
+        match result {
+            Ok(Some(path)) => {
+                // Navigate only for the menu that asked, still open.
+                if let Some((serial, side)) = from_menu
+                    && serial == self.drive_menu_serial
+                    && self.drive_menu.is_some()
+                {
+                    self.open_from_drive_menu(side, path, window, cx);
+                }
+            }
+            Ok(None) => {
+                if let Some(msg) = crate::drive_menu::success_notice(action, label) {
+                    self.drive_notice(NoticeLevel::Success, msg, cx);
+                }
+            }
+            Err(err) => {
+                if let Some(msg) = crate::drive_menu::failure_notice(action, label, &err) {
+                    self.drive_notice(NoticeLevel::Error, msg, cx);
+                }
+            }
+        }
+    }
+
+    /// The open drive menu, positioned over `side`'s panel, below its
+    /// header; drawn after (on top of) both panels. The right panel's
+    /// grows leftwards so a narrow panel does not push it off the window.
+    fn drive_menu_anchor(&self, side: PanelSide, cx: &App) -> Option<gpui::AnyElement> {
+        let menu = self.drive_menu.as_ref()?;
+        if menu.read(cx).target() != side {
+            return None;
+        }
+        let anchor = gpui::div()
+            .absolute()
+            .top(px(30.))
+            .max_h(gpui::relative(0.9));
+        let anchor = if side == PanelSide::Right && self.orientation == PanelOrientation::SideBySide
+        {
+            anchor.right(px(6.))
+        } else {
+            anchor.left(px(6.))
+        };
+        Some(
+            gpui::deferred(anchor.child(menu.clone()))
+                .with_priority(1)
+                .into_any_element(),
+        )
+    }
+
+    /// The palette's `drive.unmount` / `drive.eject`: finds, off the UI
+    /// thread, the volume the panel's folder is really on (symlinks
+    /// resolved, same filesystem), then opens the drive menu on it asking
+    /// for a confirmation that names it. Refuses when it cannot tell.
+    fn drive_action_on_panel_volume(
+        &mut self,
+        side: PanelSide,
+        action: DriveAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = self.panel_dir(side, cx);
+        let backend = self.drive_backend();
+        let snapshot = backend.snapshot();
+        let tokio = self.tokio_handle.clone();
+        // Where the focus is once the palette has closed: the question is
+        // only asked if it is still there when the answer comes (resolving
+        // can take seconds on a hung mount), so it never lands on top of
+        // a dialog or menu opened meanwhile and takes its Enter.
+        let expected_focus = self
+            .palette_previous_focus
+            .clone()
+            .or_else(|| window.focused(cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let resolution =
+                crate::drive_menu::resolve_volume_off_thread(tokio, snapshot.clone(), dir.clone())
+                    .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let moved_on = this.panel_dir(side, cx) != dir
+                    || expected_focus
+                        .as_ref()
+                        .is_none_or(|handle| !handle.is_focused(window));
+                if moved_on {
+                    let message = "Duet stopped before asking: the folder or the window changed \
+                                   while it looked for the drive. Run the command again.";
+                    #[cfg(test)]
+                    this.drive_notices.push(message.to_owned());
+                    window.push_notification(Notification::info(message), cx);
+                    return;
+                }
+                let volume = match &resolution {
+                    crate::drive_menu::Resolution::Found(id) => snapshot.volume(id),
+                    _ => None,
+                };
+                let allowed = volume.is_some_and(|v| crate::drive_menu::palette_may_act(v, action));
+                let message = match (&resolution, allowed, action) {
+                    (_, true, _) => None,
+                    (crate::drive_menu::Resolution::Ambiguous, _, _) => {
+                        Some("Duet can\u{2019}t tell which drive this folder is on.")
+                    }
+                    (_, _, DriveAction::Eject) => {
+                        Some("The folder shown is not on a drive Duet can eject.")
+                    }
+                    _ => Some("The folder shown is not on a volume Duet can unmount."),
+                };
+                if let Some(message) = message {
+                    #[cfg(test)]
+                    this.drive_notices.push(message.to_owned());
+                    window.push_notification(Notification::info(message), cx);
+                    return;
+                }
+                let Some(volume) = volume else {
+                    return;
+                };
+                let (id, label) = (volume.id.clone(), crate::drive_menu::volume_label(volume));
+                if this.drive_menu.is_some() {
+                    this.close_drive_menu(window, cx);
+                }
+                this.open_drive_menu(side, window, cx);
+                if let Some(menu) = this.drive_menu.clone() {
+                    menu.update(cx, |m, cx| m.ask(action, id, label, cx));
+                }
+            });
+        })
+        .detach();
     }
 
     /// `Ctrl+Shift+D` (`AddCurrentDirToHotlist`, `hotlist.add`):
@@ -5020,8 +5486,10 @@ impl Workspace {
                     .child(
                         gpui::div()
                             .size_full()
+                            .relative()
                             .debug_selector(|| "workspace-left-panel".into())
-                            .child(left_content),
+                            .child(left_content)
+                            .children(self.drive_menu_anchor(PanelSide::Left, cx)),
                     ),
             )
             .child(
@@ -5031,8 +5499,10 @@ impl Workspace {
                     .child(
                         gpui::div()
                             .size_full()
+                            .relative()
                             .debug_selector(|| "workspace-right-panel".into())
-                            .child(right_content),
+                            .child(right_content)
+                            .children(self.drive_menu_anchor(PanelSide::Right, cx)),
                     ),
             )
             .on_resize(
@@ -5564,6 +6034,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenSearchDialog, window, cx| {
                 this.open_search_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DriveChangeLeft, window, cx| {
+                this.toggle_drive_menu(PanelSide::Left, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DriveChangeRight, window, cx| {
+                this.toggle_drive_menu(PanelSide::Right, window, cx);
             }))
             .on_action(cx.listener(|this, _: &GotoPath, window, cx| {
                 let side = this.focused_panel_side(window, cx);
@@ -7295,6 +7771,7 @@ mod tests {
             bind_trash_dialog_keys(cx);
             bind_search_dialog_keys(cx);
             bind_mask_dialog_keys(cx);
+            bind_drive_menu_keys(cx);
         });
 
         // Read on this thread before it is marked, as `run` does.
@@ -18678,6 +19155,580 @@ mod tests {
             let state = open_mask_dialog_state(&workspace, vcx);
             vcx.dispatch_action(crate::mask_dialog::MaskHistoryOlder);
             state.read_with(vcx, |state, cx| assert_eq!(state.value(cx), "*.png"));
+        });
+    }
+
+    // ---- T-6.1.14: the drive menu (Alt+F1 / Alt+F2) ------------------
+
+    fn focus_right_panel(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+        let handle = workspace.read_with(vcx, |ws, cx| {
+            ws.right_panel.read(cx).active_focus_handle(cx)
+        });
+        vcx.update(|window, _cx| window.focus(&handle));
+        let _ = vcx.update(|window, cx| window.draw(cx));
+    }
+
+    fn install_fake_drives(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        volumes: Vec<duet_platform::mounts::Volume>,
+    ) -> Arc<crate::drive_menu::fake::FakeDrives> {
+        let fake = crate::drive_menu::fake::FakeDrives::new(volumes);
+        let backend: Arc<dyn DriveBackend> = fake.clone();
+        workspace.update(vcx, |ws, _| ws.drive_backend = Some(backend));
+        fake
+    }
+
+    fn drive_menu_side(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> Option<PanelSide> {
+        workspace.read_with(vcx, |ws, cx| {
+            ws.drive_menu.as_ref().map(|m| m.read(cx).target())
+        })
+    }
+
+    fn drive_notices(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Vec<String> {
+        workspace.read_with(vcx, |ws, _| ws.drive_notices.clone())
+    }
+
+    fn draw(vcx: &mut VisualTestContext) {
+        let _ = vcx.update(|window, cx| window.draw(cx));
+    }
+
+    fn canonical_tempdir() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap();
+        let s = path.to_str().unwrap().to_owned();
+        (dir, s)
+    }
+
+    #[gpui::test]
+    fn alt_f1_targets_the_left_panel_from_the_right_and_esc_gives_the_focus_back(
+        cx: &mut TestAppContext,
+    ) {
+        with_workspace(cx, |workspace, vcx| {
+            install_fake_drives(&workspace, vcx, vec![]);
+            focus_right_panel(&workspace, vcx);
+            let right = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+
+            vcx.simulate_keystrokes("alt-f1");
+            draw(vcx);
+            assert_eq!(drive_menu_side(&workspace, vcx), Some(PanelSide::Left));
+            let menu_focus = workspace.read_with(vcx, |ws, cx| {
+                ws.drive_menu.as_ref().unwrap().read(cx).focus_handle(cx)
+            });
+            vcx.update(|window, _| assert!(menu_focus.is_focused(window)));
+
+            // While it is open the workspace's keys are off: F7 opens no
+            // dialog under it.
+            vcx.simulate_keystrokes("f7");
+            workspace.read_with(vcx, |ws, _| assert!(ws.mkdir_dialog.is_none()));
+
+            vcx.simulate_keystrokes("escape");
+            draw(vcx);
+            assert_eq!(drive_menu_side(&workspace, vcx), None);
+            vcx.update(|window, _| assert!(right.is_focused(window), "Esc gives the focus back"));
+        });
+    }
+
+    #[gpui::test]
+    fn alt_f2_then_alt_f1_moves_the_menu_and_the_same_key_closes_it(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            install_fake_drives(&workspace, vcx, vec![]);
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("alt-f2");
+            draw(vcx);
+            assert_eq!(drive_menu_side(&workspace, vcx), Some(PanelSide::Right));
+            vcx.simulate_keystrokes("alt-f1");
+            draw(vcx);
+            assert_eq!(drive_menu_side(&workspace, vcx), Some(PanelSide::Left));
+            vcx.simulate_keystrokes("alt-f1");
+            draw(vcx);
+            assert_eq!(drive_menu_side(&workspace, vcx), None);
+            // The GNOME-safe alternates open the same menus.
+            vcx.simulate_keystrokes("alt-shift-f2");
+            draw(vcx);
+            assert_eq!(drive_menu_side(&workspace, vcx), Some(PanelSide::Right));
+        });
+    }
+
+    #[gpui::test]
+    fn enter_in_the_right_drive_menu_navigates_the_right_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let (mount, mount_str) = canonical_tempdir();
+            install_fake_drives(
+                &workspace,
+                vcx,
+                vec![crate::drive_menu::fake::stick(
+                    "sdb1",
+                    "STICK",
+                    Some(&mount_str),
+                )],
+            );
+            focus_left_panel_at(&workspace, vcx, left_dir.path());
+
+            vcx.simulate_keystrokes("alt-f2 s enter");
+            draw(vcx);
+            assert_eq!(
+                drive_menu_side(&workspace, vcx),
+                None,
+                "Enter closes the menu"
+            );
+            let (left, right) = workspace.read_with(vcx, |ws, cx| {
+                (
+                    ws.left_panel.read(cx).active_table().clone(),
+                    ws.right_panel.read(cx).active_table().clone(),
+                )
+            });
+            let mount_path = PathBuf::from(&mount_str);
+            wait_until(vcx, |vcx| {
+                right.read_with(vcx, |t, _| t.current_dir() == mount_path)
+            });
+            left.read_with(vcx, |t, _| {
+                assert_eq!(t.current_dir(), left_dir.path(), "the left panel stays")
+            });
+            let right_focus = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| {
+                assert!(
+                    right_focus.is_focused(window),
+                    "the changed panel gets the focus"
+                )
+            });
+            drop(mount);
+        });
+    }
+
+    #[gpui::test]
+    fn mounting_from_the_menu_opens_the_new_mount_in_the_target_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let mount = tempfile::tempdir().unwrap();
+            let fake = install_fake_drives(
+                &workspace,
+                vcx,
+                vec![crate::drive_menu::fake::stick("sdc1", "Camera", None)],
+            );
+            let answer = fake.hold_next();
+            focus_right_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("alt-f1 c enter");
+            wait_until(vcx, |_| fake.calls() == ["mount sdc1"]);
+            assert_eq!(drive_menu_side(&workspace, vcx), Some(PanelSide::Left));
+            let menu = workspace.read_with(vcx, |ws, _| ws.drive_menu.clone().unwrap());
+            assert!(
+                menu.read_with(vcx, |m, _| m.is_pending(&VolumeId::new("sdc1"))),
+                "the row says Mounting… while udisks (and polkit) answer"
+            );
+
+            answer.send(Ok(Some(mount.path().to_path_buf()))).unwrap();
+            let left =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            wait_until(vcx, |vcx| {
+                left.read_with(vcx, |t, _| t.current_dir() == mount.path())
+            });
+            assert_eq!(drive_menu_side(&workspace, vcx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_mount_after_the_menu_closed_does_not_move_the_panel_but_a_failure_still_says_so(
+        cx: &mut TestAppContext,
+    ) {
+        with_workspace(cx, |workspace, vcx| {
+            let start = tempfile::tempdir().unwrap();
+            let mount = tempfile::tempdir().unwrap();
+            let fake = install_fake_drives(
+                &workspace,
+                vcx,
+                vec![
+                    crate::drive_menu::fake::stick("sdc1", "Camera", None),
+                    crate::drive_menu::fake::stick("sdd1", "Disk", None),
+                ],
+            );
+            focus_left_panel_at(&workspace, vcx, start.path());
+            let left =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+
+            let ok = fake.hold_next();
+            vcx.simulate_keystrokes("alt-f1 c enter");
+            wait_until(vcx, |_| fake.calls().len() == 1);
+            vcx.simulate_keystrokes("escape");
+            draw(vcx);
+            ok.send(Ok(Some(mount.path().to_path_buf()))).unwrap();
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.drive_pending.is_empty())
+            });
+            left.read_with(vcx, |t, _| {
+                assert_eq!(
+                    t.current_dir(),
+                    start.path(),
+                    "no navigation for a closed menu"
+                )
+            });
+
+            let failed = fake.hold_next();
+            vcx.simulate_keystrokes("alt-f1 d enter");
+            wait_until(vcx, |_| fake.calls().len() == 2);
+            vcx.simulate_keystrokes("escape");
+            draw(vcx);
+            failed.send(Err(DriveError::NotAuthorized)).unwrap();
+            wait_until(vcx, |vcx| !drive_notices(&workspace, vcx).is_empty());
+            assert_eq!(
+                drive_notices(&workspace, vcx),
+                ["Could not mount \u{201c}Disk\u{201d}: not authorized."]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn an_unmount_reports_after_the_menu_closed_and_shows_pending_on_reopen(
+        cx: &mut TestAppContext,
+    ) {
+        with_workspace(cx, |workspace, vcx| {
+            let fake = install_fake_drives(
+                &workspace,
+                vcx,
+                vec![crate::drive_menu::fake::stick(
+                    "sdb1",
+                    "STICK",
+                    Some("/run/media/test/STICK"),
+                )],
+            );
+            focus_left_panel(&workspace, vcx);
+            let answer = fake.hold_next();
+            vcx.simulate_keystrokes("alt-f1 s delete");
+            wait_until(vcx, |_| fake.calls() == ["unmount sdb1"]);
+            vcx.simulate_keystrokes("escape");
+            draw(vcx);
+            vcx.simulate_keystrokes("alt-f1");
+            draw(vcx);
+            let menu = workspace.read_with(vcx, |ws, _| ws.drive_menu.clone().unwrap());
+            assert!(menu.read_with(vcx, |m, _| m.is_pending(&VolumeId::new("sdb1"))));
+            vcx.simulate_keystrokes("escape");
+            draw(vcx);
+            // The volume leaves the list as udisks answers (a power-off).
+            fake.publish(vec![]);
+            answer.send(Ok(None)).unwrap();
+            wait_until(vcx, |vcx| !drive_notices(&workspace, vcx).is_empty());
+            assert_eq!(
+                drive_notices(&workspace, vcx),
+                ["\u{201c}STICK\u{201d} was unmounted."]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn after_the_selected_drive_vanishes_shift_delete_reaches_no_other_drive(
+        cx: &mut TestAppContext,
+    ) {
+        with_workspace(cx, |workspace, vcx| {
+            let stick = |id, label, mp| crate::drive_menu::fake::stick(id, label, Some(mp));
+            let fake = install_fake_drives(
+                &workspace,
+                vcx,
+                vec![
+                    stick("sdb1", "STICK", "/run/media/test/STICK"),
+                    stick("sdc1", "OTHER", "/run/media/test/OTHER"),
+                ],
+            );
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("alt-f1 s shift-delete");
+            wait_until(vcx, |_| fake.calls() == ["eject sdb1"]);
+            fake.publish(vec![stick("sdc1", "OTHER", "/run/media/test/OTHER")]);
+            let menu = workspace.read_with(vcx, |ws, _| ws.drive_menu.clone().unwrap());
+            wait_until(vcx, |vcx| {
+                menu.read_with(vcx, |m, _| !m.items().iter().any(|i| i.label == "STICK"))
+            });
+            vcx.simulate_keystrokes("shift-delete shift-delete delete");
+            draw(vcx);
+            assert_eq!(fake.calls(), ["eject sdb1"], "no second backend call");
+        });
+    }
+
+    #[gpui::test]
+    fn an_unfinished_job_on_the_drive_stops_the_unmount(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (mount, mount_str) = canonical_tempdir();
+            let fake = install_fake_drives(
+                &workspace,
+                vcx,
+                vec![crate::drive_menu::fake::stick(
+                    "sdb1",
+                    "STICK",
+                    Some(&mount_str),
+                )],
+            );
+            // A queue whose runtime never runs: the job stays unfinished.
+            let idle = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let queue = Arc::new(QueueManager::with_runtime(1, tx, idle.handle().clone()));
+            let p = |s: &str| VPath::local(UnixPathBuf::new(s).unwrap());
+            let state = tempfile::tempdir().unwrap();
+            queue.enqueue(
+                JobKind::Copy,
+                duet_ops::Plan::new(
+                    vec![duet_ops::Step::CopyFile {
+                        source: p("/home/me/a"),
+                        dest: p(&format!("{mount_str}/a")),
+                        size: 1,
+                        conflict: None,
+                    }],
+                    PlanOptions::default(),
+                ),
+                0,
+                Arc::new(LocalFs),
+                state.path().to_path_buf(),
+                1,
+                None,
+            );
+            workspace.update(vcx, |ws, _| ws.queue = queue);
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("alt-f1 s delete");
+            wait_until(vcx, |vcx| !drive_notices(&workspace, vcx).is_empty());
+            assert!(fake.calls().is_empty(), "the backend is never asked");
+            let notice = &drive_notices(&workspace, vcx)[0];
+            assert!(
+                notice
+                    .starts_with("\u{201c}STICK\u{201d} is not unmounted: Duet's Copy operation #"),
+                "{notice}"
+            );
+            drop(mount);
+        });
+    }
+
+    #[gpui::test]
+    fn palette_unmount_and_eject_ask_naming_the_panel_drive_then_act(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (mount, mount_str) = canonical_tempdir();
+            let fake = install_fake_drives(
+                &workspace,
+                vcx,
+                vec![crate::drive_menu::fake::stick(
+                    "sdb1",
+                    "STICK",
+                    Some(&mount_str),
+                )],
+            );
+            focus_left_panel_at(&workspace, vcx, Path::new(&mount_str));
+            for (id, call) in [
+                ("drive.unmount", "unmount sdb1"),
+                ("drive.eject", "eject sdb1"),
+            ] {
+                workspace.update_in(vcx, |ws, window, cx| {
+                    ws.palette_target_panel = PanelSide::Left;
+                    ws.dispatch_palette_command(&CommandId::new(id).unwrap(), id, window, cx);
+                });
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, cx| {
+                        ws.drive_menu
+                            .as_ref()
+                            .is_some_and(|m| m.read(cx).is_asking())
+                    })
+                });
+                assert!(
+                    !fake.calls().iter().any(|c| c == call),
+                    "nothing happens before the answer"
+                );
+                vcx.simulate_keystrokes("enter");
+                wait_until(vcx, |_| fake.calls().iter().any(|c| c == call));
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| ws.drive_pending.is_empty())
+                });
+                vcx.simulate_keystrokes("escape");
+                draw(vcx);
+            }
+            assert_eq!(fake.calls(), ["unmount sdb1", "eject sdb1"]);
+            drop(mount);
+        });
+    }
+
+    #[gpui::test]
+    fn palette_unmount_on_a_folder_of_no_volume_says_so(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_mount, mount_str) = canonical_tempdir();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let fake = install_fake_drives(
+                &workspace,
+                vcx,
+                vec![crate::drive_menu::fake::stick(
+                    "sdb1",
+                    "STICK",
+                    Some(&mount_str),
+                )],
+            );
+            focus_left_panel_at(&workspace, vcx, elsewhere.path());
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.palette_target_panel = PanelSide::Left;
+                ws.dispatch_palette_command(
+                    &CommandId::new("drive.unmount").unwrap(),
+                    "Unmount",
+                    window,
+                    cx,
+                );
+            });
+            wait_until(vcx, |vcx| !drive_notices(&workspace, vcx).is_empty());
+            assert_eq!(
+                drive_notices(&workspace, vcx),
+                ["The folder shown is not on a volume Duet can unmount."]
+            );
+            assert_eq!(drive_menu_side(&workspace, vcx), None);
+            assert!(fake.calls().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn palette_drive_mount_opens_the_menu_and_keeps_the_focus_on_it(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            install_fake_drives(&workspace, vcx, vec![]);
+            focus_right_panel(&workspace, vcx);
+            workspace.update_in(vcx, |ws, window, cx| ws.open_command_palette(window, cx));
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.palette_target_panel = PanelSide::Right;
+                ws.dispatch_palette_command(
+                    &CommandId::new("drive.mount").unwrap(),
+                    "Mount",
+                    window,
+                    cx,
+                );
+            });
+            draw(vcx);
+            assert_eq!(drive_menu_side(&workspace, vcx), Some(PanelSide::Right));
+            let menu_focus = workspace.read_with(vcx, |ws, cx| {
+                ws.drive_menu.as_ref().unwrap().read(cx).focus_handle(cx)
+            });
+            vcx.update(|window, _| {
+                assert!(
+                    menu_focus.is_focused(window),
+                    "the palette's focus restore does not take the focus from the menu"
+                )
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn the_palette_row_shows_both_drive_menu_keys(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            workspace.read_with(vcx, |ws, _| {
+                let entry = ws
+                    .palette_index
+                    .iter()
+                    .find(|e| e.id.as_str() == "drive.change_left")
+                    .unwrap();
+                let row = crate::command_palette::PaletteRow::for_entry(0, entry);
+                assert_eq!(row.binding(), "alt-f1 / alt-shift-f1");
+                // Other multi-bound commands keep both keys too.
+                let entry = ws
+                    .palette_index
+                    .iter()
+                    .find(|e| e.id.as_str() == "ops.delete")
+                    .unwrap();
+                let row = crate::command_palette::PaletteRow::for_entry(0, entry);
+                assert!(row.binding().contains(" / "), "{}", row.binding());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn a_late_drive_answer_does_not_ask_over_whatever_was_opened_meanwhile(
+        cx: &mut TestAppContext,
+    ) {
+        with_workspace(cx, |workspace, vcx| {
+            let (mount, mount_str) = canonical_tempdir();
+            let other = tempfile::tempdir().unwrap();
+            let fake = install_fake_drives(
+                &workspace,
+                vcx,
+                vec![crate::drive_menu::fake::stick(
+                    "sdb1",
+                    "STICK",
+                    Some(&mount_str),
+                )],
+            );
+            focus_left_panel_at(&workspace, vcx, Path::new(&mount_str));
+            let stopped = "Duet stopped before asking: the folder or the window changed while \
+                           it looked for the drive. Run the command again.";
+
+            // The focus moves on (the command line, standing in for any
+            // dialog or menu) before the answer is back.
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.palette_target_panel = PanelSide::Left;
+                ws.dispatch_palette_command(
+                    &CommandId::new("drive.unmount").unwrap(),
+                    "Unmount",
+                    window,
+                    cx,
+                );
+                ws.focus_command_line(false, window, cx);
+            });
+            wait_until(vcx, |vcx| !drive_notices(&workspace, vcx).is_empty());
+            assert_eq!(drive_notices(&workspace, vcx), [stopped]);
+            assert_eq!(drive_menu_side(&workspace, vcx), None, "no question");
+
+            // The panel's folder changes before the answer is back.
+            focus_left_panel(&workspace, vcx);
+            let other_path = other.path().to_path_buf();
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.dispatch_palette_command(
+                    &CommandId::new("drive.unmount").unwrap(),
+                    "Unmount",
+                    window,
+                    cx,
+                );
+                ws.navigate_panel_to_path(PanelSide::Left, other_path, window, cx);
+            });
+            wait_until(vcx, |vcx| drive_notices(&workspace, vcx).len() == 2);
+            assert_eq!(drive_notices(&workspace, vcx)[1], stopped);
+            assert_eq!(drive_menu_side(&workspace, vcx), None);
+            assert!(fake.calls().is_empty());
+            drop(mount);
+        });
+    }
+
+    #[gpui::test]
+    fn a_held_enter_does_not_answer_the_question(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (mount, mount_str) = canonical_tempdir();
+            let fake = install_fake_drives(
+                &workspace,
+                vcx,
+                vec![crate::drive_menu::fake::stick(
+                    "sdb1",
+                    "STICK",
+                    Some(&mount_str),
+                )],
+            );
+            focus_left_panel_at(&workspace, vcx, Path::new(&mount_str));
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.palette_target_panel = PanelSide::Left;
+                ws.dispatch_palette_command(
+                    &CommandId::new("drive.eject").unwrap(),
+                    "Eject",
+                    window,
+                    cx,
+                );
+            });
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, cx| {
+                    ws.drive_menu
+                        .as_ref()
+                        .is_some_and(|m| m.read(cx).is_asking())
+                })
+            });
+            vcx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                is_held: true,
+            });
+            draw(vcx);
+            assert!(fake.calls().is_empty(), "a repeating Enter answers nothing");
+            vcx.simulate_keystrokes("enter");
+            wait_until(vcx, |_| fake.calls() == ["eject sdb1"]);
+            drop(mount);
         });
     }
 }
