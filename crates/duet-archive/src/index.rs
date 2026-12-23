@@ -158,14 +158,41 @@ struct Resolved {
     hops: usize,
 }
 
-/// A path walk in progress (see `ArchiveIndex::step`).
+/// A path walk in progress (see `ArchiveIndex::step`). It reads its
+/// components lazily out of `path` (a lookup's path, or a link's target as
+/// the index stores it), so a paused walk costs a few words, not a copy of
+/// its target split into strings.
 #[derive(Debug)]
-struct WalkState {
+struct WalkState<'a> {
     cur: NodeId,
-    pending: VecDeque<String>,
+    path: &'a str,
+    /// Where the next component starts; past `path.len()` when done.
+    pos: usize,
     follow_last: bool,
     hops: usize,
     budget: usize,
+}
+
+impl<'a> WalkState<'a> {
+    /// The next component (as `str::split('/')` would yield it), where it
+    /// started, and whether more follow.
+    fn next_component(&mut self) -> Option<(&'a str, usize, bool)> {
+        if self.pos > self.path.len() {
+            return None;
+        }
+        let start = self.pos;
+        let rest = &self.path[start..];
+        match rest.find('/') {
+            Some(i) => {
+                self.pos = start + i + 1;
+                Some((&rest[..i], start, true))
+            }
+            None => {
+                self.pos = self.path.len() + 1;
+                Some((rest, start, false))
+            }
+        }
+    }
 }
 
 enum Step {
@@ -303,7 +330,9 @@ impl<L> ArchiveIndex<L> {
     pub fn lookup(&self, path: &UnixPathBuf, follow_last: bool) -> Result<NodeId, LookupError> {
         let mut st = WalkState {
             cur: ROOT,
-            pending: path.components().map(str::to_owned).collect(),
+            path: path.as_str(),
+            // Past the leading `/`.
+            pos: 1,
             follow_last,
             hops: 0,
             budget: MAX_LOOKUP_COMPONENTS,
@@ -332,8 +361,8 @@ impl<L> ArchiveIndex<L> {
     }
 
     /// The walk of link `id`'s own target, from where the link is.
-    fn link_walk(&self, id: NodeId) -> WalkState {
-        let target = match &self.node(id).kind {
+    fn link_walk(&self, id: NodeId) -> WalkState<'_> {
+        let target: &str = match &self.node(id).kind {
             NodeKind::Symlink { target } => target,
             _ => unreachable!("link_walk is only called for links"),
         };
@@ -343,7 +372,8 @@ impl<L> ArchiveIndex<L> {
             } else {
                 self.node(id).parent
             },
-            pending: target.split('/').map(str::to_owned).collect(),
+            path: target,
+            pos: 0,
             follow_last: true,
             hops: 1,
             budget: MAX_LOOKUP_COMPONENTS,
@@ -354,11 +384,11 @@ impl<L> ArchiveIndex<L> {
     /// not known yet (`Need`; the walk can be resumed once it is).
     fn step(
         &self,
-        st: &mut WalkState,
+        st: &mut WalkState<'_>,
         known: &HashMap<NodeId, Resolved>,
         in_progress: &HashSet<NodeId>,
     ) -> Step {
-        while let Some(c) = st.pending.pop_front() {
+        while let Some((c, start, more)) = st.next_component() {
             let Some(left) = st.budget.checked_sub(1) else {
                 return Step::Done(Err(LookupError::Loop));
             };
@@ -376,11 +406,11 @@ impl<L> ArchiveIndex<L> {
             let NodeKind::Dir { children } = &self.node(st.cur).kind else {
                 return Step::Done(Err(LookupError::NotADirectory));
             };
-            let Some(&child) = children.get(c.as_str()) else {
+            let Some(&child) = children.get(c) else {
                 return Step::Done(Err(LookupError::NotFound));
             };
             let is_link = matches!(self.node(child).kind, NodeKind::Symlink { .. });
-            if !(is_link && (st.follow_last || !st.pending.is_empty())) {
+            if !(is_link && (st.follow_last || more)) {
                 st.cur = child;
                 continue;
             }
@@ -401,7 +431,7 @@ impl<L> ArchiveIndex<L> {
                 }
                 None => {
                     // Resume at this component once `child` is resolved.
-                    st.pending.push_front(c);
+                    st.pos = start;
                     st.budget += 1;
                     return Step::Need(child);
                 }
@@ -427,18 +457,35 @@ impl<L> ArchiveIndex<L> {
                 continue;
             }
             in_progress.insert(id);
-            let mut stack = vec![(id, self.link_walk(id))];
-            while let Some((link, st)) = stack.last_mut() {
+            let mut stack = VecDeque::from([(id, self.link_walk(id))]);
+            while let Some((link, st)) = stack.back_mut() {
                 match self.step(st, &known, &in_progress) {
                     Step::Done(target) => {
                         let (link, hops) = (*link, st.hops);
                         known.insert(link, Resolved { target, hops });
                         in_progress.remove(&link);
-                        stack.pop();
+                        stack.pop_back();
                     }
                     Step::Need(next) => {
+                        if stack.len() > MAX_LINK_HOPS {
+                            // The bottom link's resolution goes through
+                            // every link above it and `next`: more than
+                            // MAX_LINK_HOPS links, so it is a loop. Settling
+                            // it keeps the stack at most MAX_LINK_HOPS + 1
+                            // deep, however long the chain.
+                            if let Some((bottom, _)) = stack.pop_front() {
+                                known.insert(
+                                    bottom,
+                                    Resolved {
+                                        target: Err(LookupError::Loop),
+                                        hops: MAX_LINK_HOPS + 1,
+                                    },
+                                );
+                                in_progress.remove(&bottom);
+                            }
+                        }
                         in_progress.insert(next);
-                        stack.push((next, self.link_walk(next)));
+                        stack.push_back((next, self.link_walk(next)));
                     }
                 }
             }
@@ -1171,7 +1218,8 @@ mod tests {
             };
             link(&mut b, &format!("l{i}"), &("./".repeat(2000) + &next));
         }
-        for n in 0..100_000 {
+        // Fan-in: as many links as `max_members` leaves, all into the chain.
+        for n in 0..(1_000_000 - 40) {
             link(&mut b, &format!("d/x{n}"), "/l0");
         }
         let started = std::time::Instant::now();
@@ -1187,6 +1235,154 @@ mod tests {
         assert!(took.as_secs() < 30, "took {took:?}");
         // 40 hops: one more link in front is a loop.
         assert!(idx.lookup(&p("/l0"), true).is_ok());
+    }
+
+    #[test]
+    fn link_resolution_semantics_table() {
+        let mut b = builder();
+        file(&mut b, "top.txt", 1);
+        file(&mut b, "a/b/c.txt", 2);
+        file(&mut b, "x/y.txt", 3);
+        link(&mut b, "a/b/to_x", "../../x");
+        link(&mut b, "to_dir", "a/b");
+        link(&mut b, "to_root", "/");
+        link(&mut b, "rel_root", ".");
+        link(&mut b, "d/cyc", "../d/cyc2");
+        link(&mut b, "d/cyc2", "cyc");
+        link(&mut b, "loopdir", "loopdir/x");
+        link(&mut b, "ab_cycle", "ba_cycle/z");
+        link(&mut b, "ba_cycle", "ab_cycle");
+        // 40 hops resolve, 41 do not: h1 -> ... -> h40 -> top.txt.
+        for i in 1..=40 {
+            let t = if i == 40 {
+                "top.txt".to_string()
+            } else {
+                format!("h{}", i + 1)
+            };
+            link(&mut b, &format!("h{i}"), &t);
+        }
+        link(&mut b, "h0", "h1");
+        let idx = b.finish().unwrap();
+        let get = |s: &str| {
+            idx.lookup(&p(s), true)
+                .map(|id| (idx.kind(id), idx.file(id).map(|f| *f.data)))
+        };
+        use EntryKind::*;
+        type Want = Result<(EntryKind, Option<u32>), LookupError>;
+        let table: &[(&str, Want)] = &[
+            // `..` through a link to a directory climbs from the target.
+            ("/to_dir/..", Ok((Directory, None))),
+            ("/to_dir/../b/c.txt", Ok((File, Some(2)))),
+            ("/to_dir/to_x/y.txt", Ok((File, Some(3)))),
+            ("/a/b/to_x/../top.txt", Ok((File, Some(1)))),
+            // A link to the root, then `..`: above the root is NotFound.
+            ("/to_root/top.txt", Ok((File, Some(1)))),
+            ("/to_root/..", Err(LookupError::NotFound)),
+            ("/rel_root/a/b/c.txt", Ok((File, Some(2)))),
+            ("/..", Err(LookupError::NotFound)),
+            ("/a/../../top.txt", Err(LookupError::NotFound)),
+            // Cycles, directly and through a directory component.
+            ("/d/cyc", Err(LookupError::Loop)),
+            ("/loopdir", Err(LookupError::Loop)),
+            ("/ab_cycle", Err(LookupError::Loop)),
+            ("/ba_cycle", Err(LookupError::Loop)),
+            // The 40/41-hop boundary.
+            ("/h1", Ok((File, Some(1)))),
+            ("/h0", Err(LookupError::Loop)),
+            // A non-directory in the middle.
+            ("/top.txt/x", Err(LookupError::NotADirectory)),
+        ];
+        for (path, want) in table {
+            assert_eq!(&get(path), want, "{path}");
+        }
+        // Not following the last component returns the link itself.
+        let l = idx.lookup(&p("/h0"), false).unwrap();
+        assert_eq!(idx.kind(l), Symlink);
+    }
+
+    fn hwm_kib() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .and_then(|v| v.trim().trim_end_matches(" kB").trim().parse().ok())
+            .unwrap()
+    }
+
+    /// A chain of links whose 4096-byte targets are padded with `/`
+    /// (`L0 -> "L1////…"`), as long as `max_name_bytes` allows. Paused
+    /// walks used to hold each target split into strings and the stack
+    /// grew to the whole chain (6.5 GB at the default limit).
+    #[test]
+    fn a_long_chain_of_padded_links_resolves_in_bounded_memory() {
+        let limits = ArchiveLimits {
+            max_name_bytes: 64 * 1024 * 1024,
+            ..ArchiveLimits::DEFAULT
+        };
+        let mut b = IndexBuilder::<u64>::new(limits, NameOptions::UNIX, 1 << 20);
+        let mut n = 0u64;
+        loop {
+            let mut t = format!("L{}", n + 1);
+            while t.len() < 4096 {
+                t.push('/');
+            }
+            let r = b.add(RawMember {
+                name: format!("L{n}").as_bytes(),
+                kind: RawKind::Symlink {
+                    target: t.into_bytes(),
+                },
+                meta: MemberMeta::default(),
+            });
+            if r.is_err() {
+                break;
+            }
+            n += 1;
+        }
+        assert!(n > 15_000, "{n} links");
+        let started = std::time::Instant::now();
+        let idx = b.finish().unwrap();
+        let took = started.elapsed();
+        assert_eq!(idx.lookup(&p("/L0"), true), Err(LookupError::Loop));
+        let hwm = hwm_kib() / 1024;
+        // The index itself holds ~64 MiB of targets; the walks add a few
+        // KiB. Unfixed, this chain needed ~1.6 GB.
+        assert!(hwm < 400, "high-water mark {hwm} MiB");
+        assert!(took.as_secs() < 30, "took {took:?}");
+    }
+
+    /// The safety audit's repro at the default limits (65k padded links).
+    /// Run with `cargo test --release -p duet-archive -- --ignored
+    /// padded_chain_at_default --nocapture`.
+    #[test]
+    #[ignore = "measurement, run by hand"]
+    fn padded_chain_at_default_limits_measurement() {
+        let mut b = IndexBuilder::<u64>::new(ArchiveLimits::DEFAULT, NameOptions::UNIX, 1 << 20);
+        let mut n = 0u64;
+        loop {
+            let mut t = format!("L{}", n + 1);
+            while t.len() < 4096 {
+                t.push('/');
+            }
+            let r = b.add(RawMember {
+                name: format!("L{n}").as_bytes(),
+                kind: RawKind::Symlink {
+                    target: t.into_bytes(),
+                },
+                meta: MemberMeta::default(),
+            });
+            if r.is_err() {
+                break;
+            }
+            n += 1;
+        }
+        let started = std::time::Instant::now();
+        let idx = b.finish().unwrap();
+        eprintln!(
+            "{n} links, finish {:?}, VmHWM {} MiB, L0 {:?}",
+            started.elapsed(),
+            hwm_kib() / 1024,
+            idx.lookup(&p("/L0"), true)
+        );
     }
 
     #[test]
