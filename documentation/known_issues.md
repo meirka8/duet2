@@ -687,6 +687,68 @@ compares that.)
   the second finds the first's work done or collides with it and
   reports skips -- but confusing.
 
+## FR-OPS-07: what the device guard does not catch
+
+**Found during:** the safety audit of the drive menu (unmount/eject),
+2026-12-23. A copy or move now stops when its destination folder, or a
+folder its sources are in, is no longer on the drive (device and, where
+known, mount) it was on when the job was planned
+(`crates/duet-ops/src/anchor.rs`). What remains:
+
+- **A 100 ms grace.** Steps that only stage a small copy (under 1 MiB),
+  read, or set metadata accept a check of the folder made up to 100 ms
+  earlier (none from before a pause, once a waiting task has seen the
+  resume). In that window after an unmount a small copy can stage its
+  file on the filesystem underneath -- it is removed, not published --
+  and a `SetMeta` can change the times or mode of an entry of the same
+  name that sits *under* the mount point (one put there before the drive
+  was mounted over it). Everything that creates, publishes, renames,
+  links or removes, and every larger copy, is checked at that moment.
+- **The instant between a check and the system call** is not covered:
+  that one step may act on the filesystem underneath, and the job stops
+  at its next check.
+- **Without mount ids** (kernels before 5.8, backends other than
+  `LocalFs`), a bind mount of the *same* filesystem taken away keeps its
+  device number and is not noticed, nor is an unmount followed by a
+  remount under the same number between two checks. With mount ids, a
+  drive unmounted and mounted again mid-job stops the job even though it
+  is the same drive (re-run then finishes it).
+- **An automount that expires during a long pause** (autofs, NFS) and
+  comes back with a new device number or mount id stops the job although
+  nothing is wrong; "re-run failed" finishes it.
+- **Mounts nested inside the destination or source folder** are not
+  watched; only the folders the job was started on are.
+- **A re-run or resume records the devices again**, since device numbers
+  change across a re-plug or reboot. It refuses a folder that was a mount
+  point when the job was planned and is not one now. A destination that
+  was not a mount point itself (`/media/usb/backup` rather than
+  `/media/usb`) is usually missing once the drive is gone, and the job
+  stops on that instead -- unless a folder of the same name exists on the
+  filesystem under the empty mount point. Then the rebuilt plan records
+  *that* folder and writes the rest of the job there. Nothing is lost (a
+  move removes each source only after its copy there is complete), but
+  the files are not on the drive.
+- **The 1 MiB threshold uses the size recorded at plan time.** A file that
+  has grown past it since may start within the 100 ms grace; the check
+  before its publish still removes the staged copy instead of publishing
+  it.
+- **A source folder that disappears** (renamed or deleted by someone)
+  fails only the steps that needed it, like any missing source; it does
+  not stop the job.
+- **Only copies and moves are guarded.** Delete, trash, attributes and the
+  single-entry creators (F7, rename, links) carry no anchors, and neither
+  does a backend that reports no device number. A future remote backend
+  that reports one would pay a round trip per `Now` check unless it
+  answers `FileSystem::device_of` cheaply (or with no device, opting out).
+- **A copy staged on the drive before it went away** and stopped at its
+  publish cannot remove its `.duet-partial-*` file (it is on the drive,
+  out of reach): the marked file stays there, as in "scratch files survive
+  when their own cleanup fails" below.
+- **A stopped job reports every step it did not start** as "not
+  attempted" (one line per step in the error report), which is what lets
+  "re-run failed" redo all of it; the first error says why. Steps held
+  back only by a skipped prerequisite are not listed again.
+
 ## G3 audit (2026-12-02): P0 clauses found unimplemented or silently wrong
 
 **Found during:** the Gate G3 requirement audit
