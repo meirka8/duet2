@@ -73,6 +73,35 @@ impl PaletteRow {
     }
 }
 
+impl PaletteRow {
+    /// The row for `entry`: every binding it has, not only the first
+    /// (TC's key and Duet's desktop-safe second key, `Alt+F1 /
+    /// Alt+Shift+F1`).
+    pub(crate) fn for_entry(ix: usize, entry: &PaletteEntry) -> Self {
+        Self::new(
+            ix,
+            entry.title.to_string().into(),
+            entry.category.to_string().into(),
+            binding_text(entry).into(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn binding(&self) -> &str {
+        &self.binding
+    }
+}
+
+/// All of an entry's bindings, joined with " / ".
+pub(crate) fn binding_text(entry: &PaletteEntry) -> String {
+    entry
+        .bindings
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 impl Selectable for PaletteRow {
     fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
@@ -102,11 +131,13 @@ impl RenderOnce for PaletteRow {
             .items_center()
             .bg(bg)
             .text_color(fg)
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_0p5()
+                    .min_w_0()
                     .child(div().child(self.title))
                     .child(
                         div()
@@ -115,8 +146,11 @@ impl RenderOnce for PaletteRow {
                             .child(self.category),
                     ),
             )
+            // Two bindings fit beside the title; the title wraps first.
             .child(
                 div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child(self.binding),
@@ -199,17 +233,7 @@ impl ListDelegate for CommandPaletteDelegate {
         _cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let entry = self.matches.get(ix.row)?;
-        let binding = entry
-            .bindings
-            .first()
-            .map(|b| b.to_string())
-            .unwrap_or_default();
-        Some(PaletteRow::new(
-            ix.row,
-            entry.title.to_string().into(),
-            entry.category.to_string().into(),
-            binding.into(),
-        ))
+        Some(PaletteRow::for_entry(ix.row, entry))
     }
 
     fn set_selected_index(
