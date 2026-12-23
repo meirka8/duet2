@@ -332,18 +332,28 @@ mod tests {
             .collect()
     }
 
-    /// Every `FileSystem` method is forwarded by the router. A provided
+    /// Every `FileSystem` method is overridden by the router (each one
+    /// forwards to the backend serving the path, or answers for the whole
+    /// router on purpose, as `caps` does). A provided
     /// method left to its default answers for the router, not for the
     /// backend serving the path: `pending_writeback_upper_bound` once fell
     /// back that way to a figure that leaves out FUSE writeback pages, and
     /// the on-disk progress figure could then read high.
     #[test]
-    fn the_router_forwards_every_file_system_method() {
+    fn the_router_overrides_every_file_system_method() {
         let trait_methods = methods_after(include_str!("../fs.rs"), "pub trait FileSystem");
         let forwarded = methods_after(include_str!("router.rs"), "impl FileSystem for Vfs {");
         assert!(
             trait_methods.len() > 10,
             "parsed the trait: {trait_methods:?}"
+        );
+        // The router overrides everything, so the counts match too: a
+        // trait method the parser cannot see (`unsafe fn`, an attribute
+        // on the same line) still fails here.
+        assert_eq!(
+            trait_methods.len(),
+            forwarded.len(),
+            "trait {trait_methods:?} vs router {forwarded:?}"
         );
         let missing: Vec<_> = trait_methods
             .iter()
