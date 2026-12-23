@@ -105,6 +105,8 @@ use duet_types::{ErrorKind, Result, VPath, VfsError};
 use duet_vfs::{FileSystem, SyncFsOutcome, SyncHandle};
 use tokio::sync::oneshot;
 
+use crate::disk_progress::DiskProgress;
+
 /// A window is flushed once it holds this many staged files ...
 ///
 /// The plan was 256 files and 100 ms. Measured on a rotating disk
@@ -205,6 +207,8 @@ enum Message {
 pub(crate) struct SyncWindow {
     tx: std_mpsc::Sender<Message>,
     next_id: Arc<AtomicU64>,
+    flushing: Arc<AtomicU64>,
+    disk: Arc<DiskProgress>,
 }
 
 impl SyncWindow {
@@ -219,6 +223,9 @@ impl SyncWindow {
     pub(crate) fn spawn_with(fs: Arc<dyn FileSystem>, limits: Limits) -> Option<SyncWindow> {
         let handle = tokio::runtime::Handle::current();
         let (tx, rx) = std_mpsc::channel();
+        let flushing = Arc::new(AtomicU64::new(0));
+        let disk = Arc::new(DiskProgress::default());
+        DiskProgress::spawn_sampler(&disk, Arc::clone(&fs));
         // A thread of its own, not a task: the flush deadline must fire
         // even when every runtime worker is blocked -- a conflict prompt
         // is answered synchronously on a worker thread -- and the flush
@@ -242,6 +249,9 @@ impl SyncWindow {
             flush_soon: false,
             starved: false,
             devices: HashMap::new(),
+            flushing: Arc::clone(&flushing),
+            disk: Arc::clone(&disk),
+            next_track: 0,
         };
         // Detached: it ends once every sender is gone.
         std::thread::Builder::new()
@@ -251,7 +261,24 @@ impl SyncWindow {
         Some(SyncWindow {
             tx,
             next_id: Arc::new(AtomicU64::new(0)),
+            flushing,
+            disk,
         })
+    }
+
+    /// How much of the staged content handed to this window the kernel
+    /// has written back (see [`crate::disk_progress`]). For the progress
+    /// display only; decides nothing.
+    pub(crate) fn disk_progress(&self) -> Arc<DiskProgress> {
+        Arc::clone(&self.disk)
+    }
+
+    /// Nonzero while the coordinator is making a window durable (its
+    /// `syncfs` or per-file syncs are running). For the progress display
+    /// only: copies that stop while this is set are waiting for the disk,
+    /// not stalled. Decides nothing.
+    pub(crate) fn flush_gauge(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.flushing)
     }
 
     /// Asks for the current window to be flushed without waiting for more
@@ -343,6 +370,17 @@ impl Drop for Participant {
 /// The answer to one [`Participant::park`].
 pub(crate) struct Durable(oneshot::Receiver<Result<()>>);
 
+impl Durable {
+    /// Stops listening: the answer, if the window had already sent it, or
+    /// `None`. After this the window's send fails, so exactly one side --
+    /// the caller when this returns `Some(Ok(()))`, the window otherwise --
+    /// takes back a confirmation the on-disk figure already counted.
+    pub(crate) fn cancel(&mut self) -> Option<Result<()>> {
+        self.0.close();
+        self.0.try_recv().ok()
+    }
+}
+
 impl Future for Durable {
     type Output = Result<()>;
 
@@ -363,6 +401,8 @@ struct Waiter {
     target: SyncTarget,
     bytes: u64,
     handle: Option<Arc<dyn SyncHandle>>,
+    /// Its key in the window's [`DiskProgress`], for a staged file.
+    track: Option<u64>,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -424,6 +464,23 @@ struct Coordinator {
     starved: bool,
     /// `st_dev` of each directory seen, for grouping.
     devices: HashMap<VPath, Option<u64>>,
+    /// Nonzero while a window is being made durable; read by the progress
+    /// sampler only (see [`SyncWindow::flush_gauge`]).
+    flushing: Arc<AtomicU64>,
+    /// Staged files handed to the window, for the on-disk display only
+    /// (see [`crate::disk_progress`]).
+    disk: Arc<DiskProgress>,
+    /// The next key a staged file is tracked under in `disk`.
+    next_track: u64,
+}
+
+impl Drop for Coordinator {
+    /// The window is gone (every handle and participant dropped, or its
+    /// thread never started): the on-disk sampler ends now, not at its
+    /// next wake-up.
+    fn drop(&mut self) {
+        self.disk.close();
+    }
 }
 
 impl Coordinator {
@@ -492,14 +549,24 @@ impl Coordinator {
                     self.opened = Some(Instant::now());
                 }
                 self.bytes = self.bytes.saturating_add(bytes);
-                if matches!(target, SyncTarget::Data(_)) {
+                let handle: Option<Arc<dyn SyncHandle>> = handle.map(Arc::from);
+                let track = if matches!(target, SyncTarget::Data(_)) {
                     self.files += 1;
-                }
+                    let key = self.next_track;
+                    self.next_track += 1;
+                    // Display only: a clone of the handle, kept alive by
+                    // the tracker while it is asked.
+                    self.disk.track(key, bytes, handle.clone());
+                    Some(key)
+                } else {
+                    None
+                };
                 self.window.push(Waiter {
                     id,
                     target,
                     bytes,
-                    handle: handle.map(Arc::from),
+                    handle,
+                    track,
                     reply,
                 });
             }
@@ -544,7 +611,9 @@ impl Coordinator {
         // its number in the job (0 for the first).
         duet_vfs::failpoint::hit("sync_window.before_flush", self.flushes);
         self.flushes += 1;
+        self.flushing.fetch_add(1, Ordering::Relaxed);
         let results = self.make_durable(&waiters);
+        self.flushing.fetch_sub(1, Ordering::Relaxed);
         for (waiter, result) in waiters.into_iter().zip(results) {
             if let Some(parked) = self.members.get_mut(&waiter.id)
                 && *parked
@@ -552,9 +621,18 @@ impl Coordinator {
                 *parked = false;
                 self.unparked += 1;
             }
+            // Display only, and before the answer goes out: the file is
+            // confirmed on disk (or forgotten) by the time its copy moves on.
+            let confirmed = waiter
+                .track
+                .map_or(0, |key| self.disk.settle(key, result.is_ok()));
             // A waiter that stopped listening (its job was cancelled) has
-            // already removed its staged file.
-            let _ = waiter.reply.send(result);
+            // already removed its staged file -- and, having closed its end
+            // before this answer arrived, will not take the confirmation
+            // back itself (`Durable::cancel`), so it goes here.
+            if waiter.reply.send(result).is_err() && confirmed > 0 {
+                self.disk.retract(confirmed);
+            }
         }
     }
 
@@ -1185,6 +1263,81 @@ mod tests {
         // The first window: one flush. The eight that queued meanwhile:
         // one more, not four.
         assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 2);
+    }
+
+    /// A copy cancelled while its window is being flushed stops listening
+    /// before the answer: the window, not the copy, takes back the
+    /// confirmation it counted, so the on-disk figure never keeps a file
+    /// that is removed. Each confirmation is taken back exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmation_nobody_hears_is_taken_back_by_the_window() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        fs.hold.store(true, Ordering::SeqCst);
+        let window = SyncWindow::spawn_with(
+            fs.clone(),
+            Limits {
+                max_files: 1,
+                ..LONG
+            },
+        )
+        .unwrap();
+        let disk = window.disk_progress();
+        let members = window.join(2);
+        let mut cancelled = members[0].park(data(0), 100, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs.sync_fs_calls.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the window never flushed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Cancelled mid-flush: no answer yet, so the copy retracts nothing.
+        assert!(cancelled.cancel().is_none());
+        fs.hold.store(false, Ordering::SeqCst);
+        // The coordinator answers in order: once the next file is answered,
+        // the first window's answer has been sent to no one.
+        tokio::time::timeout(Duration::from_secs(10), members[1].park(data(1), 100, None))
+            .await
+            .expect("the second file is answered")
+            .unwrap();
+        assert_eq!(
+            disk.confirmed(),
+            100,
+            "only the file still listening counts"
+        );
+    }
+
+    /// Cancelled after the answer arrived: the copy hears "durable" from
+    /// `cancel` and takes the confirmation back itself; the window sees a
+    /// delivered answer and does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmation_already_delivered_is_left_to_the_copy() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(
+            fs.clone(),
+            Limits {
+                max_files: 1,
+                ..LONG
+            },
+        )
+        .unwrap();
+        let disk = window.disk_progress();
+        let members = window.join(1);
+        let mut heard = members[0].park(data(0), 100, None);
+        // Wait for the answer itself (sent just after `settle`), then cancel.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while heard.0.is_empty() {
+            assert!(Instant::now() < deadline, "the answer never arrived");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(matches!(heard.cancel(), Some(Ok(()))));
+        // Its window is done; were the window to retract too, it would
+        // have done so before this point.
+        assert_eq!(disk.confirmed(), 100, "the window retracted nothing");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

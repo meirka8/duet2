@@ -215,30 +215,113 @@ vendored gpui with a selection owner that answers `TARGETS` with every
 custom type (and the text types), the same DUET PATCH shape as the
 Wayland one.
 
-## FR-TOOL-06 / T-5.3.5: the command line has no job control and captures output only
+## FR-CFG-05 / T-5.3.3: copy names / copy paths also write PRIMARY
 
-**Symptom:** a command started with Enter runs to completion; there is
-no key to interrupt or kill it (Ctrl+C in the field is text copy, per
-Appendix A.1.1), and a command that waits for input (`sudo`, `vim`,
-`less` without a pipe) sits there with stdin closed. The output pane
-shows the last 2000 lines of combined stdout/stderr as plain text:
-no colours, no cursor control. Alt+F8 focuses the line and recalls the
-newest entry and Ctrl+` toggles focus between panel and command line;
-there is no scrollable history *dropdown* as in TC's command line.
+**Behaviour:** `clipboard.copy_name` and `clipboard.copy_path` put the
+names or paths on the clipboard *and* on the PRIMARY selection
+(design.md Appendix A.4), so Shift+Insert or a middle click in a terminal
+pastes them. A PRIMARY selection the user made elsewhere (text selected
+in another window) is replaced. File copies (Ctrl+C, Ctrl+X) leave
+PRIMARY alone.
+
+**Limits:** on Wayland, PRIMARY is set through the compositor's
+primary-selection protocol using the serial of the last input event. A
+command picked from the palette with the mouse only can leave that
+serial stale, and a compositor may then ignore the PRIMARY write; the
+clipboard itself is still set. Some compositors do not offer PRIMARY
+at all.
+
+**To close this out:** if users ask, a setting to turn the PRIMARY
+write off; a live check of the mouse-only palette path on GNOME and KDE.
+
+## FR-TOOL-06 / T-5.3.5: the command line's Enter captures output in a pane, not a terminal
+
+**Symptom:** TC runs a console command typed in its command line in a
+console window; Duet's Enter runs it in a capture pane above the line.
+Since the G3 UAT fix the pane answers prompts: the unterminated prompt
+is the pane's last line and a separate **answer field** takes the
+command field's place (prefix `input ›`, placeholder "Input for “…”
+(Enter sends it, Ctrl+C stops the command)"). Enter sends its text to
+the command's stdin (echoed after the prompt; `••••` and a masked field
+when the prompt asks for a password, passphrase, PIN or token), Ctrl+D
+ends its input, and Ctrl+C with no text selected stops the command
+(SIGINT to its process group, SIGKILL on a second press; with a
+selection in an unmasked answer it copies, and the footer says the next
+press stops the command). The answer field is created fresh for every
+answer and dropped when the command exits, so an answer is never in the
+command history, the command field, completion, or an undo stack, and
+Shift+Enter, Tab, Up/Down and Ctrl+Enter do nothing in it; a masked
+answer can't be copied or cut. If the command ends while an answer is
+being typed (text in the field, or a key in the last second), the field
+stays, masked if it was, as "not sent" until Enter or Esc discards it,
+so the rest of the keystrokes never run as a command. Esc drops typed
+text (a fresh field), then hides the pane; if it hid the pane, the next
+Enter shows it again. What the pane still cannot do:
+
+- An answer typed **before its prompt arrives** is not masked (the mask
+  follows the prompt), and a prompt that ends in a newline, or that
+  doesn't match the words above, never masks: such a password shows on
+  screen as typed. It is still never saved or run as a command (the
+  answer field doesn't feed the history), but it is echoed in the pane.
+- A masked answer field always survives the command's exit as "not
+  sent" (even with nothing typed, e.g. a `read -t` that timed out),
+  until Enter or Esc discards it. **Memory only:** gpui-component's
+  input and its right-click menu reference each other, so a dropped
+  answer field is never freed. Duet empties it before dropping it, but
+  the widget's undo history (with the typed text) can't be cleared from
+  outside and stays in process memory, unreachable from the UI, until
+  Duet exits.
+
+- The command has **no terminal** (it runs in its own session), so
+  anything that needs one fails with its own message instead of
+  prompting: `sudo` asking for a password ("a terminal is required"),
+  `ssh` password prompts, `vim`/`less`/`top` and other full-screen
+  programs. `bash`'s `read -p` prints its prompt only on a terminal, so
+  the prompt text is missing there (the answer still works).
+- **Signals reach only the command's process group.** Something it
+  started that left the group (`setsid`, a daemon, a program that makes
+  its own group) survives Ctrl+C and the second, killing press; a job
+  left in the group by `cmd &` can't be signalled once the shell has
+  exited (the group id is only trusted while the shell is unreaped).
+  Neither is claimed killed: the second press shows `^C (kill sent)`,
+  and the exit adds "The command exited; something it started is still
+  running and writing here." (or "…still running in the background.")
+  while its output keeps arriving. A command that traps SIGINT needs the
+  second press. With `dash` as the shell, a Ctrl+C in the
+  first instant of a command (before the shell has started the
+  program) can be absorbed by dash, which catches SIGINT in `-c` mode;
+  the second press (SIGKILL) always works. Any terminal running dash
+  has the same race.
+- Output is plain text (no colours, no cursor control): the last 2000
+  lines, each cut at 4 KiB; a `\r` progress bar shows only its latest
+  state.
+- After a non-zero exit (other than a Ctrl+C), the footer reads "Exit N.
+  Needs a terminal? Up, then Shift+Enter runs it in a window." (Shift+
+  Enter is TC's behaviour). Alt+F8 focuses the line and recalls the
+  newest entry and Ctrl+` toggles focus between panel and command line;
+  there is no scrollable history *dropdown* as in TC's command line.
+- Shift+Enter's window: Ctrl+Z does nothing in it (SIGTSTP is ignored,
+  so the tab can't freeze); keys typed while the command ran are
+  discarded, then any key closes it (Ctrl+C and Ctrl+Z included);
+  Ctrl+C at the command, a non-zero exit, a signal and closing the
+  window all end cleanly. Its `[exit N] Press any key to close.` line
+  is not translated (it is printed by a shell script outside Duet).
+- A command still running when Duet quits gets SIGHUP, as when a
+  terminal closes; one that ignores SIGHUP keeps running.
 
 **Root cause:** scope. The capture pane is a pipe reader, not a PTY;
 the real terminal (T-9.1.11, `alacritty_terminal`) is where interactive
-and screen-oriented commands belong, and Shift+Enter already hands such
-a command to the user's terminal emulator. A kill needs process-group
-signalling plumbed through the pane header, a small follow-up once the
-embedded terminal's own job model exists.
+and screen-oriented commands belong, and Shift+Enter hands such a
+command to the user's terminal emulator.
 
 **Why deferred:** the AC (`make` from the panel, Ctrl+Enter, persistent
-history) is met; interactive commands have a working route (Shift+Enter).
+history) is met; prompts are answerable in the pane and full-terminal
+commands have a working route (Shift+Enter).
 
-**To close this out:** a "stop" control in the output pane header that
-sends SIGTERM to the command's process group; the history dropdown as a
-`List` overlay reusing the hotlist pattern when a TC user asks for it.
+**To close this out:** run Enter's command on a PTY once the embedded
+terminal (T-9.1.11) exists, or route lines that need one there; the
+history dropdown as a `List` overlay reusing the hotlist pattern when a
+TC user asks for it.
 
 ## FR-TOOL-01 / T-5.3.6: the viewer's gaps -- detection, wrapping, persistence, zoom
 
@@ -614,7 +697,15 @@ They are grouped here rather than given a section each because they
 share one cause (a scope cut written in a code comment and never
 carried to this file) and one closing condition (G3). The first three
 produced a wrong result from an operation that reported success, and
-come first for that reason; the first of them is closed.
+come first for that reason; all three are closed (PRs #85, #89, #90).
+
+**Status on 2026-12-18** (`main` at `7169cf9`; G3 gate report "Update,
+18 December"): every entry below is closed except the three marked
+**Open**: metadata failures going to stderr (FR-OPS-05), a setting
+changed by another program being lost, and a job killed just after it
+finished not showing its report again. Closed after `7169cf9`: the
+watcher under FR-SEL-04 by PR #100, and FR-NAV-03's locked tabs by
+PR #101 (both merged 2026-12-18).
 
 - **FR-OPS-01: a copy or move left out symlinks and special files and
   said nothing.** *Closed 2026-12-17 by PR #85*: symlinks are recreated
@@ -622,7 +713,7 @@ come first for that reason; the first of them is closed.
   over is in "FR-OPS-01: what a copy or move does not carry over, and
   says so" above.
 - **FR-OPS-05: a sparse file was filled in when copied on ext4 or
-  tmpfs.** *Closed 2026-12-17 by `feature/G3-sparse-copy`*: the
+  tmpfs.** *Closed 2026-12-17 by PR #89 (`feature/G3-sparse-copy`)*: the
   `copy_file_range` rung walks the source's data extents with
   `SEEK_DATA`/`SEEK_HOLE` and copies only those, so every rung of the
   ladder keeps holes (`probe::copy_file_range_rung_preserves_holes`,
@@ -637,8 +728,8 @@ come first for that reason; the first of them is closed.
   read-only file that carries a `user.` xattr failed with `EACCES`,
   because the read-only mode was applied before the xattr.
 - **FR-OPS-02 / T-5.1.10: running out of space paused the queue without
-  saying why, and nothing lifted the pause.** *Closed 2026-12-17
-  (`feature/G3-queue-controls`)*: one persistent notice names the full
+  saying why, and nothing lifted the pause.** *Closed 2026-12-17 by
+  PR #90 (`feature/G3-queue-controls`)*: one persistent notice names the full
   filesystem by its mount point, the operation manager shows the same
   in a banner, and `Shift+R` there resumes the queue. Duet does not
   watch free space itself: the user frees space, then resumes. A job
@@ -646,7 +737,7 @@ come first for that reason; the first of them is closed.
   name is found by `st_dev`, so on btrfs it may be a subvolume's root
   rather than the mount point.
 - **FR-SEL-03: no select or unselect by mask, no mask history, no
-  select-same-name.** *Closed 2026-12-17 (branch
+  select-same-name.** *Closed 2026-12-17 by PR #92 (branch
   `feature/G3-selection-masks`)*: Num + / Num − open a Select group /
   Unselect group dialog (TC mask syntax via `duet-search`, a word without
   wildcards is the exact name, files only unless Alt+D or Shift+Num +
@@ -658,7 +749,7 @@ come first for that reason; the first of them is closed.
   still differs from TC is listed in "FR-SEL-03: what the mask dialog
   does differently from TC" below.
 - **FR-SEL-02: Space toggles the selection but does not compute a
-  directory's size.** *Closed 2026-12-17 (branch
+  directory's size.** *Closed 2026-12-17 by PR #97 (branch
   `feature/G3-selection-refresh-dirsize`)*: Space on a directory selects
   it and computes its recursive size; Space on a selected directory
   deselects it without walking again. Walks run one at a time on one
@@ -675,21 +766,25 @@ come first for that reason; the first of them is closed.
   "≥ size" and a notice says how many folders were skipped. A directory
   that cannot be read at all shows `<DIR>` again and a notice says why.
   What differs from TC: TC enters mount points and counts each hard link;
-  computed sizes are not kept across a reread or a restart (T-3.2.8: a
-  persisted cache keyed on the top directory's `(dev, ino, mtime)` would
-  serve stale sizes after a change deep inside it).
+  computed sizes are not kept across a restart (T-3.2.8: a persisted
+  cache keyed on the top directory's `(dev, ino, mtime)` would serve
+  stale sizes after a change deep inside it). Across a reread (F2, a
+  finished job, a live refresh) they are kept unless the folder's own
+  modification time moved -- see "T-3.2.5: what live refresh does not
+  do".
 - **FR-SEL-04: the selection is cleared when a job finishes.** *Closed
-  2026-12-17 (branch `feature/G3-selection-refresh-dirsize`)*: a reread
+  2026-12-17 by PR #97 (branch `feature/G3-selection-refresh-dirsize`)*: a reread
   keeps the selected entries that still exist selected and the cursor on
   its entry (on the same row if the entry is gone). The reread after a
   finished job follows `selection.restore_selection_after_operation`
   (default on); every other reread -- F2 or Ctrl+R (`panel.reread`, as
   in TC), the palette, the reread after a command-line command -- keeps
-  the selection. Still open: the directory watcher (T-3.2.5) is not
-  connected to the UI, so a change made outside Duet appears only after
-  a reread.
+  the selection. The directory watcher (T-3.2.5) is connected since
+  2026-12-18 (branch `feature/G3-live-refresh`): a change made outside
+  Duet appears by itself, keeping the selection and the cursor; see
+  "T-3.2.5: what live refresh does not do" below.
 - **FR-NAV-06: the sort settings were ignored and sorting needed the
-  mouse.** *Closed 2026-12-17 (branch `feature/G3-sorting`)*:
+  mouse.** *Closed 2026-12-17 by PR #96 (branch `feature/G3-sorting`)*:
   `panels.sort_directories_first`, `natural_sort` and
   `case_sensitive_sort` are read off the UI thread at startup and
   followed when `settings.toml` changes (the visible tab of each panel
@@ -700,32 +795,158 @@ come first for that reason; the first of them is closed.
   What still differs is in "FR-NAV-06: what sorting does not do yet"
   below.
 - **FR-NAV-01: no stacked panel arrangement.**
-  `panel.toggle_horizontal_split` is in `docs/commands.md` and answers
-  "isn't wired up yet".
+  *Closed 2026-12-17 by PR #95 (`feature/G3-stacked-panels`)*:
+  `panel.toggle_horizontal_split` (palette) stacks the panels, left one
+  on top, and back; the choice is saved as `panels.orientation`.
+  `Ctrl+Shift+Left`/`Ctrl+Shift+Right` resize in both arrangements, and
+  `Ctrl+Shift+Up`/`Ctrl+Shift+Down` when stacked (Left/Up shrink the
+  first panel, which is the top one when stacked); stacked, each panel
+  keeps at least a quarter of the height. There is no default key for
+  the toggle, as in TC 11, and no menu entry, since Duet has no menu bar.
+- **`Ctrl+Left`/`Ctrl+Right` resized the splitter instead of TC's
+  transfer.** From d6646c4 these keys moved the splitter, undocumented,
+  shadowing TC's `cm_TransferLeft`/`cm_TransferRight`. *Closed
+  2026-12-17 by PR #95 (`feature/G3-stacked-panels`)*: they open the directory
+  under the cursor (the current directory on a file or `..`) in the left
+  or right panel (top or bottom when stacked), and the splitter moved to
+  `Ctrl+Shift` + arrow keys (design.md Appendix A.4). One difference
+  from TC remains: with text in the command line TC moves the
+  command-line cursor by a word, while in Duet the key does nothing
+  until the command line itself has the focus. A symlink to a directory
+  under the cursor is treated as a file (the panel's own directory is
+  opened in the other panel), the same as Enter treats it today. The TC semantics come
+  from its documentation and have not been checked against a running
+  TC 11 (`uncertain` in `docs/keymap-tc.csv`).
+- **Settings written by the UI could replace a hand-edited
+  `settings.toml`.** Every save of the splitter ratio, a column layout
+  (and, on this branch, the orientation) fell back to an empty document
+  when the file failed to load, so one typo followed by one splitter
+  drag left a file with a single key; two saves at once could also lose
+  one of the changes. The hotlist save had the same fallback for
+  `hotlist.toml`. *Closed 2026-12-17 by PR #95
+  (`feature/G3-stacked-panels`)*:
+  `settings.toml` is written only by one settings writer
+  (`duet_config::SettingsWriter`), which coalesces changes and creates
+  the file only when it is missing. A file that cannot be read or
+  parsed, or that a newer Duet wrote (`schema_version` above 1), is not
+  changed: the change is dropped, the user sees once "Couldn't save the
+  setting -- settings.toml can't be read: ... Fix the file; Duet will not
+  change it until then.", and the next change after the fix is written.
+  A key the file holds as a table, or under a non-table parent, is left
+  out and reported; the other keys are still saved. `hotlist.toml` and
+  `session.json` are written by a second, serial writer that runs the
+  latest save of each file in order; the hotlist save also starts empty
+  only when the file is missing. Both writers are shared by all windows.
+  Quitting waits up to 500 ms (once, not per window) for queued saves; a
+  save queued after that wait, by a window closing later in the quit, is
+  best-effort and can be lost. Every config save keeps a symlinked file
+  a symlink when the link is the user's own (a link owned by someone
+  else, or, for root, one leading to a file root does not own, is
+  replaced by a regular file instead of followed), keeps the file's
+  permission bits (not setuid/setgid/sticky), and leaves no temp file
+  behind on failure.
+- **Open: a setting changed by another program can be lost.** The
+  settings writer loads `settings.toml`, sets its keys and saves it; a
+  change another program (an editor, a dotfiles sync) writes between that
+  load and save is overwritten. The window is short (one save). Apart
+  from the three sort settings (FR-NAV-06), the running app does not
+  reload `settings.toml` when it changes, so an edit made while Duet
+  runs takes effect at the next start.
 - **FR-OPS-03: no current-file progress.** The operation manager showed
   the job's totals only; the per-file fields were always 0.
-  *Closed 2026-12-17 (`feature/G3-current-file-progress`)*: a running
+  *Closed 2026-12-17 by PR #98 (`feature/G3-current-file-progress`)*: a running
   job's row shows the file being copied (or verified) with its own bar.
   With several copies in flight it names the one that started first and
   adds "+N copying alongside"; files that finished copying and wait for
   a batched durability flush are shown as "writing N to disk", not as
   current. Only the source's name is shown, not its target directory.
   The status-bar tray still shows aggregates only.
+- **FR-OPS-03: a copy's progress was what was handed to the kernel, not
+  what is on disk** (2026-12-20). Bytes count when
+  `copy_file_range`/`write` return, so on a slow disk the bar reached
+  100% while the data was still in the page cache, and a batched copy's
+  files are "on disk" only after its group commit ("0/17 files • 2.1 GB
+  of 2.1 GB • 125 B/s • ETA 0:00" for half a minute on the G3 test
+  day). *Option A (PR #107)* named the stage ("17/17 copied • Saving to
+  disk… • 0:12 elapsed"). *Closed by option B
+  (`feature/G3-copy-progress-on-disk`)*: the stage has progress of its
+  own -- "17/17 copied • 1.4 GB of 2.1 GB written • 98 MB/s • 0:07 left"
+  with a two-tone job bar (in memory / on disk) and the written share as
+  its percentage, then "Confirming…" while the `fdatasync`s that vouch
+  for the files run -- from each staged file's page cache
+  (`cachestat(2)`, Linux 6.5+), display only. The figure is a lower
+  bound: it may lag what is on disk, never run ahead of it. What
+  remains:
+  - Without `cachestat` (older kernels) or when it is refused (files the
+    privileged helper made), the figure counts all of the machine's
+    Dirty+Writeback+WritebackTmp (the last: FUSE writeback-cache pages)
+    as this copy's, up to what waits: still never high,
+    but while other programs have dirty data it reads low -- often
+    nothing until the machine's backlog falls below what the copy has
+    waiting. Without either source, option A's stage.
+  - Only batched copies have the stage; per-file durability (moves, the
+    `PerFile` setting) makes each file durable before the next, and has
+    no on-disk figure.
+  - Measured on a rotating disk (2 GiB, eight files, two runs): the
+    figure never ran ahead of the device's written sectors and ended
+    equal to the total; it trailed them by 250–300 MiB in one run and by
+    up to 775 MiB early in the other (pages queued for writeback count as
+    not yet on disk until their I/O completes, as does filesystem
+    metadata), within 120 MiB from the middle of the flush on.
+  - While copying, files are counted as completed only.
+  - A copy that has reported before and then reports nothing for max(5
+    s, 3 × its usual gap), with no flush or prompt to wait for, shows "no
+    progress for N s"; a rising ETA climbs at most 10% of its starting
+    value per second, so after a sudden large slowdown it can take a
+    while to reach the true figure; the bars have no accessible
+    description (GPUI has no accessibility API; T-9.1.15).
 - **FR-OPS-02: queued jobs could not be reordered from the UI.**
-  *Closed 2026-12-17 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
+  *Closed 2026-12-17 by PR #90 (`feature/G3-queue-controls`)*: `Ctrl+Up`/`Ctrl+Down`
   in the operation manager move a waiting job; a started job cannot be
   moved and the manager says so.
-- **Smaller**: the cursor row looks the same in the active and the
-  target panel (FR-NAV-02); "lock with directory changes allowed" has
-  no behaviour of its own (FR-NAV-03); the footer counted directories in
-  "m files" and added a selected directory's inode size to x so x could
-  exceed y (FR-SEL-05; *closed 2026-12-17*, branch
-  `feature/G3-selection-masks`: files and folders are counted apart and
-  no byte figure includes a directory's inode size, only a size Space
-  computed); metadata that
-  could not be applied to a copy (xattrs, ACL, ownership) is written to
-  stderr, not to the job report (FR-OPS-05).
-- **A job killed just after it finished does not show its report
+- **FR-NAV-02: the cursor row looked the same in the active and the
+  target panel.** *Closed 2026-12-17 by PR #95*: the target panel draws
+  its cursor as a 2 px `cursor_inactive` frame; while the command line or
+  a dialog has the focus, the panel the user came from stays the active
+  one, cursor, header and border alike.
+- **FR-SEL-05: the footer counted directories in "m files" and added a
+  selected directory's inode size to x, so x could exceed y.** *Closed
+  2026-12-17 by PR #92*: files and folders are counted apart and no byte
+  figure includes a directory's inode size, only a size Space computed.
+- **FR-NAV-03: "lock with directory changes allowed" had no behaviour
+  of its own.** *Closed 2026-12-18 by PR #101
+  (`feature/G3-locked-tab-dir-changes`)*: such a tab keeps its locked
+  directory and returns to it as TC's does; what differs from TC is in
+  the entry below.
+- **FR-NAV-03: what differs from TC's "Locked, but directory changes
+  allowed" tabs** (2026-12-18, `feature/G3-locked-tab-dir-changes`).
+  Such a tab returns to its locked directory when it is left for
+  another tab, when its header is clicked while active, on `Ctrl+\`,
+  on `tab.goto_locked_dir` and after a restart, as TC 11 does by
+  default. Not reproduced: TC's option to keep the tab where it was on
+  a tab change ("Return to locked tab root directory on tab change",
+  `DirTabRevert=0`) has no Duet setting; TC's tooltip with both paths
+  is a label instead (`![L+] base › here`, the second part cut with an
+  ellipsis); TC marks both lock kinds with `*`, Duet writes `[L]` and
+  `[L+]` so the two can be told apart; TC keeps a directory other than
+  the locked one through a restart made with `cm_Exit 1`/`2` (its
+  restart command), Duet has no such restart and always restores such a
+  tab at its locked directory. Duet's own rule, owner decision (G3
+  review): when the locked directory is deleted or renamed away while
+  the tab shows it (also when the tab is sent back to it), the tab walks up to the nearest folder that can
+  be listed, as any panel does, and that folder becomes its locked
+  directory; the usual "no longer exists" notice adds "this tab's
+  locked folder is now ...". At start-up the existing rule for every
+  tab applies instead: an `[L+]` tab is saved at its locked directory,
+  and if that directory no longer exists the tab is not restored, like
+  any other saved tab whose directory is gone (`resolve_panel_session`);
+  the owner confirmed this rule on 2026-12-18 and it stays as is. What TC does in either case is
+  not known. The
+  behaviour was taken from TC's change log, not checked against a
+  running TC 11 (design.md Appendix A, A.4).
+- **Open: FR-OPS-05, metadata that could not be applied to a copy**
+  (xattrs, ACL, ownership) is written to stderr, not to the job report.
+- **Open: a job killed just after it finished does not show its report
   again** (found 2026-12-17). Once `JobFinished` is durable, startup
   recovery has nothing to offer for the job: it lists only jobs with
   work or scratch files left. If Duet dies between that record and the
@@ -783,6 +1004,94 @@ come first for that reason; the first of them is closed.
 - **A re-sort runs on the UI thread.** A header click, a sort key or a
   settings change re-sorts the listing synchronously: for a 1M-entry
   directory that is a visible pause (`docs/perf-baseline.md`, "Sorting").
+
+## T-3.2.5: what live refresh does not do
+
+**Found during:** connecting `duet-index`'s watcher to the panels
+(branch `feature/G3-live-refresh`, 2026-12-18; G3 audit "not blocking"
+note). The visible tab of each panel follows changes other programs
+make to its directory (`panels.auto_refresh`, default on). When the
+shown directory is deleted, renamed away or replaced by a file, the
+panel moves up to the nearest directory that still exists, with the
+cursor on the vanished name if an entry of that name is there, and a
+notice says so (TC's behaviour); one that can no longer be read keeps
+its listing, says so once and stops being watched. What live refresh
+does not do:
+
+- **It rereads the whole directory, not a diff, and not within 100 ms
+  of every change.** `DirectoryModel::apply_diff` (T-3.2.7) is not
+  built, so each refresh lists the directory again and rebuilds the
+  model on the UI thread. The first change after a quiet spell shows
+  after the 50 ms debounce plus one listing; changes that keep coming
+  show at most every 500 ms, and a very large directory under constant
+  change (where a rebuild itself is slow) every 8× the rebuild's cost,
+  up to every 5 s, so the UI thread spends at most about an eighth of
+  its time on them. *To close:* T-3.2.7's diff path.
+- **A computed folder size is not dropped when something deep inside the
+  folder changes.** The watch is non-recursive: it sees a folder created,
+  deleted, renamed or touched, and drops that folder's computed size
+  then (and whenever the folder's own modification time moved), but a
+  file growing two levels down leaves the old size showing until Space
+  is pressed on it again. F2 and the reread after a job keep computed
+  sizes by the same rule (the folder's own modification time), so they
+  do not clear such a size either.
+- **Network and FUSE mounts are polled every 1 to 30 seconds** (faster
+  while they change), in addition to inotify, which only sees changes
+  made through this machine. A directory on such a mount shows a change
+  made elsewhere up to 30 s late; the panel's footer says "polling for
+  changes".
+- **Out of inotify watches or instances, the panel polls instead** (same
+  interval; the footer says "polling for changes"), and one warning per
+  session names the limit: `fs.inotify.max_user_watches`,
+  `fs.inotify.max_user_instances`, or Duet's own open-file limit
+  (`ulimit -n`). Raising it restores immediate updates.
+- **A hung network mount can stall live refresh for its panel.** Pointing
+  the watch (`statfs`, `inotify_add_watch`) runs on the core runtime's
+  blocking pool, one job per panel; on a hard NFS mount whose server is
+  gone those calls may not return, and that panel's watch then stays on
+  the previous directory (one blocked thread per panel, not per
+  navigation). Listing such a directory hangs the same way, so the panel
+  shows it loading anyway.
+- **A quick search or filter holds refreshes back** until it ends (a
+  refresh would drop the filter or move the match); the listing then
+  catches up within half a second.
+- **Symlinks:** a symlink in the directory that is pointed elsewhere by
+  removing and recreating it shows as such; one retargeted in place
+  (`ln -sfn` replaces it, which is seen) is fine, but a change inside the
+  symlink's target is not seen. A panel showing a directory reached
+  through a symlink watches the directory the link pointed to when the
+  watch was set up; if the link is retargeted, the panel follows the new
+  target only on the next navigation or F2.
+- **Between reading a listing and the watch starting, only entries added,
+  removed or renamed are caught** (the directory's modification time is
+  compared, to avoid listing every directory twice per navigation); a
+  file rewritten in place in that window (tens of milliseconds) shows its
+  new size only on the next change or F2. A tab shown again is compared
+  entry by entry.
+- **`rmdir d && mkdir d` on an empty shown directory that something
+  else holds open** (a shell's working directory) produces no inotify
+  event at all, so the panel keeps watching the old, deleted directory
+  until the next F2 or navigation (an F2 notices the new inode and
+  re-points the watch). With entries in `d`, their removal is reported
+  and the panel re-points by itself.
+- **If no ancestor of a vanished directory can be listed** (the whole
+  mount is gone), the panel keeps the listing, says the folder can't be
+  reached, and stops following it until it navigates. This case has no
+  automated test.
+- **Names that are not valid UTF-8** are compared as the listing stores
+  them (with invalid bytes replaced), so two names in one directory that
+  differ only in invalid bytes are one name to live refresh: selecting
+  one and refreshing may select both, and a computed size may land on
+  either.
+- **Not refreshed live:** the Tree view's own directory tree, a fed search
+  listing (it is not the directory's listing; F2 re-stats its entries),
+  and hidden tabs (each compares what it shows with the disk when shown
+  again and rereads if they differ). In Brief and Thumbnails views a
+  refresh does not keep the view's scroll position anchored as the Full
+  view does.
+- **`panels.auto_refresh` is read at startup**, like the other panel
+  settings; changing it takes effect at the next start. With it off the
+  footer says "auto-refresh off".
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 
@@ -875,3 +1184,42 @@ until it lands, none of this is visible in the app.
   `cargo run -p duet-platform --example drives_watch`.
   `udisksctl loop-setup` would automate it but needs polkit
   authorisation, which an unattended run does not have.
+
+## UI-thread I/O left after the startup-config change
+
+**Found during:** the startup-config review fix (branch
+`refactor/settings-load-once`, 2026-12-18), which moved every config
+read out of `Workspace::new` into `StartupConfig::load`, run before the
+window opens, and armed a debug guard on config I/O (`duet_config::guard`).
+
+- **Starting the theme-file watch still touches the filesystem on the UI
+  thread.** `theme_controller::spawn_file_watch` creates `themes/` with
+  `std::fs::create_dir_all` and registers an inotify watch, at startup and
+  on every desktop light/dark switch. Both are single metadata syscalls
+  on the config directory, not reads, and neither goes through
+  `duet-config`'s guarded I/O, so the guard does not see them. Moving the
+  watch start to the core runtime (as `SortPrefs::install_from` does)
+  would close it.
+- **A slow config directory now delays the window instead of freezing
+  it.** The startup reads take as long as before; they simply run before
+  the window opens (a home directory on a stalled network mount shows no
+  window until they finish or fail).
+
+## T-4.1.1: the title bar follows the compositor's decoration choice
+
+**Symptom:** on a compositor that decorates windows (COSMIC, KDE, most
+X11 window managers) Duet shows only the compositor's title bar. On
+GNOME (Mutter offers no server-side decorations to Wayland clients)
+Duet draws its own bar with move, double-click maximise and the window
+buttons. The switch at runtime (a compositor that changes its answer
+while the window is open) is handled by re-rendering on GPUI's
+appearance notification and has not been seen on a real desktop.
+
+**Why recorded:** user-visible difference between desktops, by design
+(G3 UAT round 2, owner: "keep only the system one"). Headless tests can
+only force the client-decorated mode; the GNOME bar and the runtime
+switch are manual checks. The window title is "Duet — <active folder>".
+No installable `.desktop` file ships yet (only the S-8 packaging spike's
+`org.duet.HelloGpui.desktop`), so there is no `StartupWMClass=duet`
+for docks to group the window by; the window's Wayland `app_id` is
+`duet`. Left for phase 11 packaging.

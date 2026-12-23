@@ -7,11 +7,13 @@
 //! `docs/keymap-tc.csv` binding (`Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`/
 //! `Ctrl+Shift+Tab`/`Ctrl+Shift+T`) are wired up as GPUI actions in
 //! [`bind_panel_keys`]; the rest (`tab.duplicate`, `tab.lock`,
-//! `tab.lock_dir_change`, `tab.close_others`, `tab.move_left`,
-//! `tab.move_right`) have no keymap-tc.csv row at all -- same as
-//! T-4.3.1's `nav.open_parent_and_select` -- so they're implemented as
-//! plain public methods, reachable only once T-4.3.6's command palette
-//! exists to invoke them, not left unimplemented.
+//! `tab.lock_dir_change`, `tab.goto_locked_dir`, `tab.close_others`,
+//! `tab.move_left`, `tab.move_right`) have no keymap-tc.csv row at all --
+//! same as T-4.3.1's `nav.open_parent_and_select` -- so they're
+//! implemented as plain public methods, reached through the command
+//! palette (T-4.3.6); the lock commands are also on a tab header's
+//! right-click menu. The lock states and what each does are on
+//! [`TabLock`].
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -20,18 +22,20 @@ use duet_config::{SessionPanel, SessionSortColumn, SessionTab};
 use duet_index::SortColumn;
 use duet_widgets::{
     layout::{h_flex, v_flex},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     theme::TokenPalette,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, actions, div, px,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, actions, div, px,
 };
 
 use crate::columns::ColumnLayoutStore;
 use crate::file_table::{
     FileTable, FileTableEvent, FileTableSettings, LockedNavigationHandler, TabRestore,
 };
+use crate::live_refresh::PanelWatch;
 use crate::view_mode::ViewMode;
 
 /// `duet_config::SessionSortColumn` (plus `SessionTab::unsorted`) ->
@@ -89,42 +93,142 @@ actions!(
 /// pattern this mirrors.
 pub fn bind_panel_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-t", TabNew, Some("Panel")),
-        KeyBinding::new("ctrl-w", TabClose, Some("Panel")),
-        KeyBinding::new("ctrl-tab", TabNext, Some("Panel")),
-        KeyBinding::new("ctrl-shift-tab", TabPrev, Some("Panel")),
+        KeyBinding::new("ctrl-t", TabNew, Some("Panel && !PopupMenu")),
+        KeyBinding::new("ctrl-w", TabClose, Some("Panel && !PopupMenu")),
+        KeyBinding::new("ctrl-tab", TabNext, Some("Panel && !PopupMenu")),
+        KeyBinding::new("ctrl-shift-tab", TabPrev, Some("Panel && !PopupMenu")),
         // `inferred`, not `known`, in keymap-tc.csv (plausible by browser
         // convention, chord not hand-verified against real TC) -- bound
         // anyway since it's low-risk and this is otherwise the only way
         // to exercise `reopen_closed` at all before T-4.3.6 exists.
-        KeyBinding::new("ctrl-shift-t", TabReopenClosed, Some("Panel")),
+        KeyBinding::new("ctrl-shift-t", TabReopenClosed, Some("Panel && !PopupMenu")),
     ]);
 }
 
-/// One tab: its own independent [`FileTable`] plus the two TC lock flags
-/// (design.md FR-NAV-03). `locked_navigation`'s callback (installed on
-/// `table` via [`FileTable::set_locked_navigation`] whenever these flags
-/// change -- see [`Panel::apply_lock_state`]) is what actually enforces
-/// them; these two bools are the source of truth that callback is
-/// recomputed from, and what `docs/commands.md`'s `tab.lock`/
-/// `tab.lock_dir_change` toggle.
+/// A tab's lock state, Total Commander's three tab options (FR-NAV-03;
+/// TC 11's `cm_SetTabOptionNormal`/`cm_SetTabOptionPathLocked`/
+/// `cm_SetTabOptionPathResets`):
+///
+/// - `Unlocked`: a normal tab.
+/// - `Locked` ("Lock tab"): the tab never leaves its directory; any
+///   navigation opens a new, unlocked tab instead
+///   ([`Panel::apply_lock_state`]).
+/// - `DirChangesAllowed` ("Locked, but directory changes allowed"): the
+///   tab navigates in place, but keeps `base`, its locked directory, and
+///   goes back to it when the user switches to another tab
+///   ([`Panel::leave_tab`]), clicks its header while it is active, runs
+///   `tab.goto_locked_dir`, or presses `Ctrl+\` (`nav.root`) in it. A
+///   restart restores it at `base` ([`Panel::snapshot`]). See design.md
+///   Appendix A, A.4, for the TC sources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TabLock {
+    Unlocked,
+    Locked,
+    DirChangesAllowed { base: PathBuf },
+}
+
+impl TabLock {
+    /// The state `session.json`'s two flags describe for a tab saved at
+    /// `dir`. `lock_dir_change` alone (only a hand-edited file has it
+    /// without `locked`) still means the directory-changes kind, the
+    /// same "it implies locked" rule [`Panel::toggle_lock_dir_change`]
+    /// follows. The base is `dir`: [`Panel::snapshot`] writes a
+    /// directory-changes tab at its base, and a file from a build that
+    /// had no base wrote the directory the tab was locked in, or one the
+    /// user went to afterwards -- either is a usable base.
+    fn from_flags(locked: bool, lock_dir_change: bool, dir: &std::path::Path) -> Self {
+        match (locked, lock_dir_change) {
+            (_, true) => Self::DirChangesAllowed {
+                base: dir.to_path_buf(),
+            },
+            (true, false) => Self::Locked,
+            (false, false) => Self::Unlocked,
+        }
+    }
+
+    /// `session.json`'s `(locked, lock_dir_change)` pair.
+    fn flags(&self) -> (bool, bool) {
+        match self {
+            Self::Unlocked => (false, false),
+            Self::Locked => (true, false),
+            Self::DirChangesAllowed { .. } => (true, true),
+        }
+    }
+
+    /// The locked directory of a "directory changes allowed" tab.
+    fn base(&self) -> Option<&PathBuf> {
+        match self {
+            Self::DirChangesAllowed { base } => Some(base),
+            Self::Unlocked | Self::Locked => None,
+        }
+    }
+}
+
+/// One tab: its own independent [`FileTable`] plus its TC lock state
+/// (design.md FR-NAV-03). `locked_navigation`'s callback and the
+/// table's lock root (installed on `table` whenever `lock` changes --
+/// see [`Panel::apply_lock_state`]) are what enforce it; `lock` is the
+/// source of truth both are recomputed from, and what
+/// `docs/commands.md`'s `tab.lock`/`tab.lock_dir_change` toggle.
 struct TabEntry {
     table: Entity<FileTable>,
-    locked: bool,
-    lock_dir_change: bool,
+    lock: TabLock,
+}
+
+impl TabEntry {
+    /// Locked, of either kind.
+    #[cfg(test)]
+    fn locked(&self) -> bool {
+        self.lock.flags().0
+    }
+
+    /// Locked with directory changes allowed.
+    #[cfg(test)]
+    fn lock_dir_change(&self) -> bool {
+        self.lock.flags().1
+    }
+
+    /// Whether a "directory changes allowed" tab shows something other
+    /// than its locked directory: another directory, or a fed search
+    /// result (T-5.3.7) even when that result's root is the base.
+    /// `false` for the other two lock states.
+    fn away_from_base(&self, cx: &App) -> bool {
+        let Some(base) = self.lock.base() else {
+            return false;
+        };
+        let table = self.table.read(cx);
+        table.current_dir() != base.as_path() || table.fed_listing().is_some()
+    }
+
+    /// The directory and cursor entry to remember for this tab when it is
+    /// saved to `session.json` or closed: a "directory changes allowed"
+    /// tab is remembered at its locked directory (TC restores it there
+    /// after a restart), with no cursor entry when it was elsewhere --
+    /// that name belongs to another directory's listing.
+    fn remembered_place(&self, cx: &App) -> (PathBuf, Option<String>) {
+        let table = self.table.read(cx);
+        match self.lock.base() {
+            Some(base) if self.away_from_base(cx) => (base.clone(), None),
+            _ => (
+                table.current_dir().to_path_buf(),
+                table.cursor_entry_name(cx),
+            ),
+        }
+    }
 }
 
 /// What [`Panel::reopen_closed`] needs to recreate a tab exactly as it was
 /// when [`Panel::close_active`]/[`Panel::close_others`] removed it --
-/// directory, lock flags, and (T-4.3.7) cursor position + sort, mirroring
+/// directory, lock state, and (T-4.3.7) cursor position + sort, mirroring
 /// `duet_config::session::SessionTab`'s own fields (native
 /// `duet_index::SortColumn` here rather than `SessionSortColumn`, since
 /// this never gets serialized -- it only ever feeds back into a
-/// [`TabRestore`]).
+/// [`TabRestore`]). A "directory changes allowed" tab is remembered at
+/// its locked directory, as for a restart ([`TabEntry::remembered_place`]):
+/// closing it is leaving it.
 struct ClosedTab {
     dir: PathBuf,
-    locked: bool,
-    lock_dir_change: bool,
+    lock: TabLock,
     cursor_name: Option<String>,
     sort: (SortColumn, bool),
     view: ViewMode,
@@ -150,6 +254,9 @@ pub struct Panel {
     /// T-4.2.4: the workspace-wide column layout store every tab's
     /// `FileTable` observes -- see `columns.rs`.
     layout_store: Entity<ColumnLayoutStore>,
+    /// T-3.2.5: this panel's one directory watch, for its whole life;
+    /// the visible tab points it, and its events go to the visible tab.
+    watch: PanelWatch,
 }
 
 impl Panel {
@@ -176,6 +283,20 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Self {
         debug_assert!(!tabs.is_empty(), "Panel must be constructed with >=1 tab");
+        let (watch, mut live_events) = PanelWatch::new();
+        // Ends when the watch is gone (the panel and its tabs dropped).
+        cx.spawn(async move |panel, cx| {
+            while let Some(event) = live_events.recv().await {
+                let routed = panel.update(cx, |panel, cx| {
+                    let table = panel.active_table().clone();
+                    table.update(cx, |table, cx| table.live_event(event, cx));
+                });
+                if routed.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut panel = Self {
             tabs: Vec::new(),
             active: 0,
@@ -183,6 +304,7 @@ impl Panel {
             tokio_handle,
             file_table_settings,
             layout_store,
+            watch,
         };
         for tab in tabs {
             let restore = TabRestore {
@@ -199,14 +321,8 @@ impl Panel {
                     panel.file_table_settings.default_view
                 },
             };
-            panel.add_tab_entry(
-                tab.dir,
-                tab.locked,
-                tab.lock_dir_change,
-                restore,
-                window,
-                cx,
-            );
+            let lock = TabLock::from_flags(tab.locked, tab.lock_dir_change, &tab.dir);
+            panel.add_tab_entry(tab.dir, lock, restore, window, cx);
         }
         panel.active = active.min(panel.tabs.len().saturating_sub(1));
         // FR-NAV-06: a change to the sort settings re-sorts the visible
@@ -217,7 +333,24 @@ impl Panel {
             table.update(cx, |table, cx| table.apply_sort_prefs(cx));
         })
         .detach();
+        panel.sync_visibility(cx);
         panel
+    }
+
+    /// T-3.2.5: tells every tab whether it is the one shown, so that only
+    /// the active tab points the panel's watch. Hidden tabs first, so the
+    /// shown one is the last to touch it. Called whenever the active tab
+    /// may have changed (`focus_active_tab`) and once at construction.
+    fn sync_visibility(&self, cx: &mut App) {
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if ix != self.active {
+                tab.table
+                    .update(cx, |table, cx| table.set_visible(false, cx));
+            }
+        }
+        self.active_table()
+            .clone()
+            .update(cx, |table, cx| table.set_visible(true, cx));
     }
 
     /// Creates a real, independent `FileTable` for `dir`, subscribes to
@@ -232,8 +365,7 @@ impl Panel {
     fn add_tab_entry(
         &mut self,
         dir: PathBuf,
-        locked: bool,
-        lock_dir_change: bool,
+        lock: TabLock,
         restore: TabRestore,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -267,8 +399,18 @@ impl Panel {
         });
         cx.subscribe(
             &table,
-            |_this, _table, event: &FileTableEvent, cx| match event {
+            |this, table, event: &FileTableEvent, cx| match event {
                 FileTableEvent::DirectoryChanged | FileTableEvent::ViewModeChanged => cx.notify(),
+                // FR-NAV-03: the tab's locked directory vanished and the
+                // walk up moved it (`FileTable::directory_gone`).
+                FileTableEvent::LockRootMoved(base) => {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.table == table)
+                        && let TabLock::DirChangesAllowed { base: old } = &mut tab.lock
+                    {
+                        *old = base.clone();
+                    }
+                    cx.notify();
+                }
             },
         )
         .detach();
@@ -311,27 +453,23 @@ impl Panel {
             );
         });
 
-        self.tabs.push(TabEntry {
-            table,
-            locked,
-            lock_dir_change,
-        });
+        let watch = self.watch.clone();
+        table.update(cx, |table, _| table.set_panel_watch(watch));
+        self.tabs.push(TabEntry { table, lock });
         let ix = self.tabs.len() - 1;
         self.apply_lock_state(ix, cx);
         ix
     }
 
-    /// Pushes tab `ix`'s current `locked`/`lock_dir_change` flags into its
-    /// `FileTable` as a redirect callback (or clears it). TC semantics:
-    /// `locked && !lock_dir_change` is the state that actually blocks
-    /// in-place navigation (`lock_dir_change` is a *modifier* of a locked
-    /// tab that explicitly permits it to still change directory in
-    /// place -- both flags are still recorded and shown either way, only
-    /// the enforcement differs). Called after every mutation of either
-    /// flag, and once at tab creation.
+    /// Pushes tab `ix`'s lock state into its `FileTable`: a redirect
+    /// callback for a plain lock (`TabLock::Locked`, the one state that
+    /// blocks in-place navigation), and the lock root `Ctrl+\` goes to
+    /// for `TabLock::DirChangesAllowed`. Called after every change of
+    /// `lock`, and once at tab creation.
     fn apply_lock_state(&mut self, ix: usize, cx: &mut Context<Self>) {
         let tab = &self.tabs[ix];
-        let handler: Option<LockedNavigationHandler> = if tab.locked && !tab.lock_dir_change {
+        let lock_root = tab.lock.base().cloned();
+        let handler: Option<LockedNavigationHandler> = if tab.lock == TabLock::Locked {
             let weak_panel = cx.entity().downgrade();
             // Neither `Window` nor `Context<FileTable>` (what `navigate_to`
             // actually holds when it calls this) implements `VisualContext`
@@ -359,7 +497,61 @@ impl Panel {
             None
         };
         let table = self.tabs[ix].table.clone();
-        table.update(cx, |table, _cx| table.set_locked_navigation(handler));
+        table.update(cx, |table, _cx| {
+            table.set_locked_navigation(handler);
+            table.set_lock_root(lock_root);
+        });
+    }
+
+    /// Sends tab `ix` back to its locked directory if it is a
+    /// "directory changes allowed" tab showing something else; otherwise
+    /// a no-op. A real navigation: the directory it was in goes onto the
+    /// tab's back history.
+    fn return_to_base(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        if !tab.away_from_base(cx) {
+            return;
+        }
+        let Some(base) = tab.lock.base().cloned() else {
+            return;
+        };
+        let table = tab.table.clone();
+        table.update(cx, |table, cx| table.navigate_to_path(base, window, cx));
+    }
+
+    /// Makes `ix` the active tab and moves focus to it. Every command
+    /// that changes the active tab goes through here (closing one goes
+    /// through [`ClosedTab`] instead), because of TC's "Return to locked
+    /// tab root directory on tab change" (on by default,
+    /// `DirTabRevert=1`): a "directory changes allowed" tab the user
+    /// leaves goes back to its locked directory, so it is there when the
+    /// user returns. TC's option to turn this off is not offered (see
+    /// `documentation/known_issues.md`).
+    ///
+    /// The outgoing tab goes back only after it is hidden
+    /// (`focus_active_tab` -> `sync_visibility`), so the panel's one
+    /// live-refresh watch (T-3.2.5) moves straight to the newly shown
+    /// tab: the hidden tab reloads its base without watching it, and
+    /// points the watch there, checking its listing in full, when it is
+    /// shown again (`FileTable::set_visible`).
+    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let outgoing = self.active;
+        self.active = ix;
+        self.focus_active_tab(window, cx);
+        if outgoing != ix {
+            self.return_to_base(outgoing, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// `tab.goto_locked_dir` (TC's `cm_GoToLockedDir`, no default key),
+    /// and a click on the active tab's header: a "directory changes
+    /// allowed" tab goes back to its locked directory. A no-op on any
+    /// other tab, and when already there.
+    pub fn go_to_locked_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.return_to_base(self.active, window, cx);
     }
 
     /// Opens a fresh, unlocked tab at `dir` and makes it active -- what a
@@ -375,10 +567,8 @@ impl Panel {
             sort: self.active_table().read(cx).sort_state(cx),
             view: self.active_table().read(cx).view_mode(),
         };
-        let ix = self.add_tab_entry(dir, false, false, restore, window, cx);
-        self.active = ix;
-        self.focus_active_tab(window, cx);
-        cx.notify();
+        let ix = self.add_tab_entry(dir, TabLock::Unlocked, restore, window, cx);
+        self.activate(ix, window, cx);
     }
 
     /// T-5.3.7's "feed to panel": shows a search result set (entries named
@@ -393,8 +583,7 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tab = &self.tabs[self.active];
-        if tab.locked && !tab.lock_dir_change {
+        if self.tabs[self.active].lock == TabLock::Locked {
             self.open_redirected_tab(root.clone(), window, cx);
         }
         let table = self.active_table().clone();
@@ -421,29 +610,40 @@ impl Panel {
             sort: self.active_table().read(cx).sort_state(cx),
             view: self.active_table().read(cx).view_mode(),
         };
-        let ix = self.add_tab_entry(dir, false, false, restore, window, cx);
-        self.active = ix;
-        self.focus_active_tab(window, cx);
-        cx.notify();
+        let ix = self.add_tab_entry(dir, TabLock::Unlocked, restore, window, cx);
+        self.activate(ix, window, cx);
     }
 
     /// `tab.duplicate` (no default key -- see the module doc comment):
     /// opens a new tab at the active tab's directory *and* copies its
-    /// lock flags, cursor position, and sort -- unlike `tab.new`, this is
-    /// a literal clone.
+    /// lock state (a "directory changes allowed" copy keeps the same
+    /// locked directory), cursor position, and sort -- unlike `tab.new`,
+    /// this is a literal clone. The source tab is left, so it goes back
+    /// to its own locked directory ([`Self::activate`]).
     pub fn duplicate_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = &self.tabs[self.active];
         let dir = active.table.read(cx).current_dir().to_path_buf();
-        let (locked, lock_dir_change) = (active.locked, active.lock_dir_change);
+        let lock = active.lock.clone();
         let restore = TabRestore {
             cursor_name: active.table.read(cx).cursor_entry_name(cx),
             sort: active.table.read(cx).sort_state(cx),
             view: active.table.read(cx).view_mode(),
         };
-        let ix = self.add_tab_entry(dir, locked, lock_dir_change, restore, window, cx);
-        self.active = ix;
-        self.focus_active_tab(window, cx);
-        cx.notify();
+        let ix = self.add_tab_entry(dir, lock, restore, window, cx);
+        self.activate(ix, window, cx);
+    }
+
+    /// What `closed_stack` keeps of a tab being closed.
+    fn closed_tab(tab: &TabEntry, cx: &App) -> ClosedTab {
+        let (dir, cursor_name) = tab.remembered_place(cx);
+        let table = tab.table.read(cx);
+        ClosedTab {
+            dir,
+            lock: tab.lock.clone(),
+            cursor_name,
+            sort: table.sort_state(cx),
+            view: table.view_mode(),
+        }
     }
 
     /// Ctrl+W (`tab.close`): closes the active tab, remembering it on
@@ -456,14 +656,10 @@ impl Panel {
             return;
         }
         let closed = self.tabs.remove(self.active);
-        self.closed_stack.push(ClosedTab {
-            dir: closed.table.read(cx).current_dir().to_path_buf(),
-            locked: closed.locked,
-            lock_dir_change: closed.lock_dir_change,
-            cursor_name: closed.table.read(cx).cursor_entry_name(cx),
-            sort: closed.table.read(cx).sort_state(cx),
-            view: closed.table.read(cx).view_mode(),
-        });
+        closed
+            .table
+            .update(cx, |table, _| table.stop_live_refresh());
+        self.closed_stack.push(Self::closed_tab(&closed, cx));
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
@@ -482,14 +678,8 @@ impl Panel {
         let keep = self.tabs.remove(self.active);
         let removed: Vec<TabEntry> = std::mem::take(&mut self.tabs);
         for t in removed {
-            self.closed_stack.push(ClosedTab {
-                dir: t.table.read(cx).current_dir().to_path_buf(),
-                locked: t.locked,
-                lock_dir_change: t.lock_dir_change,
-                cursor_name: t.table.read(cx).cursor_entry_name(cx),
-                sort: t.table.read(cx).sort_state(cx),
-                view: t.table.read(cx).view_mode(),
-            });
+            t.table.update(cx, |table, _| table.stop_live_refresh());
+            self.closed_stack.push(Self::closed_tab(&t, cx));
         }
         self.tabs.push(keep);
         self.active = 0;
@@ -511,17 +701,8 @@ impl Panel {
             sort: closed.sort,
             view: closed.view,
         };
-        let ix = self.add_tab_entry(
-            closed.dir,
-            closed.locked,
-            closed.lock_dir_change,
-            restore,
-            window,
-            cx,
-        );
-        self.active = ix;
-        self.focus_active_tab(window, cx);
-        cx.notify();
+        let ix = self.add_tab_entry(closed.dir, closed.lock, restore, window, cx);
+        self.activate(ix, window, cx);
     }
 
     /// Ctrl+Tab (`tab.next`): wraps from the last tab to the first.
@@ -529,9 +710,7 @@ impl Panel {
         if self.tabs.len() <= 1 {
             return;
         }
-        self.active = (self.active + 1) % self.tabs.len();
-        self.focus_active_tab(window, cx);
-        cx.notify();
+        self.activate((self.active + 1) % self.tabs.len(), window, cx);
     }
 
     /// Ctrl+Shift+Tab (`tab.prev`): wraps from the first tab to the last.
@@ -539,9 +718,8 @@ impl Panel {
         if self.tabs.len() <= 1 {
             return;
         }
-        self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
-        self.focus_active_tab(window, cx);
-        cx.notify();
+        let ix = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        self.activate(ix, window, cx);
     }
 
     /// Tab-strip click-to-switch, and also `tab.goto_index`'s
@@ -552,7 +730,24 @@ impl Panel {
     /// race, not a bug.
     pub fn switch_to(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() && ix != self.active {
-            self.active = ix;
+            self.activate(ix, window, cx);
+        }
+    }
+
+    /// A left click on tab `ix`'s header: switches to it, or, when it is
+    /// already the active tab, takes a "directory changes allowed" tab
+    /// back to its locked directory (TC's history.txt, 28.01.15: a click
+    /// on such a tab's header "returns to base directory of that tab").
+    ///
+    /// A click on the active tab of the panel that does not have the
+    /// focus only focuses it: the first click activates the panel, and
+    /// only a click in the focused panel goes back to the base.
+    fn click_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix != self.active {
+            self.switch_to(ix, window, cx);
+        } else if self.active_focus_handle(cx).is_focused(window) {
+            self.go_to_locked_dir(window, cx);
+        } else {
             self.focus_active_tab(window, cx);
             cx.notify();
         }
@@ -575,36 +770,61 @@ impl Panel {
     /// `SortPrefs` observer in [`Self::new`]); a hidden one catches up
     /// here, when it is shown (a no-op when it is already current).
     fn focus_active_tab(&self, window: &mut Window, cx: &mut App) {
+        self.sync_visibility(cx);
         let table = self.active_table().clone();
         table.update(cx, |table, cx| table.apply_sort_prefs(cx));
         let handle = table.read(cx).focus_handle(cx);
         window.focus(&handle);
     }
 
-    /// `tab.lock` (no default key): toggles the active tab's base lock.
-    /// Unlocking also clears `lock_dir_change` -- that flag only means
-    /// anything for a locked tab.
+    /// `tab.lock` (no default key): toggles "Lock tab". The three lock
+    /// states are exclusive, as TC's tab options are (normal / locked /
+    /// locked with directory changes allowed), so `tab.lock` and
+    /// `tab.lock_dir_change` each switch their own state on, or back to
+    /// a normal tab when it is already on. A tab is always locked where
+    /// it stands: a "directory changes allowed" tab away from its locked
+    /// directory becomes locked in the directory it shows, as in TC
+    /// (history.txt, 06.01.20: locking such a tab "permanently" in a
+    /// different directory retitles it to that directory).
     pub fn toggle_lock(&mut self, cx: &mut Context<Self>) {
-        let ix = self.active;
-        self.tabs[ix].locked = !self.tabs[ix].locked;
-        if !self.tabs[ix].locked {
-            self.tabs[ix].lock_dir_change = false;
-        }
+        self.toggle_lock_at(self.active, cx);
+    }
+
+    /// [`Self::toggle_lock`] on tab `ix` (the tab strip's context menu
+    /// acts on the right-clicked tab, active or not).
+    fn toggle_lock_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        tab.lock = match tab.lock {
+            TabLock::Locked => TabLock::Unlocked,
+            TabLock::Unlocked | TabLock::DirChangesAllowed { .. } => TabLock::Locked,
+        };
         self.apply_lock_state(ix, cx);
         cx.notify();
     }
 
-    /// `tab.lock_dir_change` (no default key): toggles the "allow
-    /// directory changes while locked" modifier. Turning it on implies
-    /// `locked` (TC semantics: this is a *kind* of locked tab, not an
-    /// independent state) -- turning it off leaves `locked` exactly as it
-    /// was.
+    /// `tab.lock_dir_change` (no default key): toggles "Locked, but
+    /// directory changes allowed" (see [`Self::toggle_lock`] for how the
+    /// two toggles relate). Turning it on makes the directory the tab
+    /// shows now its locked directory; turning it off leaves a normal tab
+    /// where it stands.
     pub fn toggle_lock_dir_change(&mut self, cx: &mut Context<Self>) {
-        let ix = self.active;
-        self.tabs[ix].lock_dir_change = !self.tabs[ix].lock_dir_change;
-        if self.tabs[ix].lock_dir_change {
-            self.tabs[ix].locked = true;
-        }
+        self.toggle_lock_dir_change_at(self.active, cx);
+    }
+
+    /// [`Self::toggle_lock_dir_change`] on tab `ix`.
+    fn toggle_lock_dir_change_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let lock = match tab.lock {
+            TabLock::Unlocked | TabLock::Locked => TabLock::DirChangesAllowed {
+                base: tab.table.read(cx).current_dir().to_path_buf(),
+            },
+            TabLock::DirChangesAllowed { .. } => TabLock::Unlocked,
+        };
+        self.tabs[ix].lock = lock;
         self.apply_lock_state(ix, cx);
         cx.notify();
     }
@@ -650,6 +870,13 @@ impl Panel {
     /// `persist_session` to write into `session.json`. `App`, not
     /// `Context<Self>`, because this only reads -- callers hold this
     /// panel entity itself borrowed via `.read(cx)` already.
+    ///
+    /// A "directory changes allowed" tab is written at its locked
+    /// directory, wherever it is now ([`TabEntry::remembered_place`]): TC
+    /// restores such a tab at its locked directory after a restart, and
+    /// that makes `dir` the base [`TabLock::from_flags`] reads back. No
+    /// separate base field is needed, and a build that predates this one
+    /// reads the file the same way.
     pub fn snapshot(&self, cx: &App) -> SessionPanel {
         SessionPanel {
             tabs: self
@@ -659,11 +886,13 @@ impl Panel {
                     let table = t.table.read(cx);
                     let (sort_column, sort_ascending) = table.sort_state(cx);
                     let (sort_column, unsorted) = sort_column_to_session(sort_column);
+                    let (dir, cursor_name) = t.remembered_place(cx);
+                    let (locked, lock_dir_change) = t.lock.flags();
                     SessionTab {
-                        dir: table.current_dir().to_path_buf(),
-                        locked: t.locked,
-                        lock_dir_change: t.lock_dir_change,
-                        cursor_name: table.cursor_entry_name(cx),
+                        dir,
+                        locked,
+                        lock_dir_change,
+                        cursor_name,
                         sort_column,
                         sort_ascending,
                         unsorted,
@@ -678,6 +907,8 @@ impl Panel {
     fn render_tab_strip(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = TokenPalette::current(cx);
         let active_ix = self.active;
+        let weak_panel = cx.entity().downgrade();
+        let panel_id = cx.entity_id();
         h_flex()
             .w_full()
             .gap_px()
@@ -690,26 +921,110 @@ impl Panel {
                 } else {
                     (tokens.color.statusbar_bg, tokens.color.statusbar_fg)
                 };
-                div()
-                    .id(("tab", ix))
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .bg(bg)
-                    .text_color(fg)
-                    .text_size(px(11.))
-                    .border_b_2()
-                    .border_color(if active {
-                        tokens.color.border_focus
-                    } else {
-                        bg
-                    })
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.switch_to(ix, window, cx);
-                    }))
-                    .child(label)
+                let menu_state = TabMenuState {
+                    lock: tab.lock.clone(),
+                    can_go_to_base: active && tab.away_from_base(cx),
+                };
+                let weak_panel = weak_panel.clone();
+                // The slot gives each tab's context menu its own element
+                // id scope: `context_menu` names its element
+                // "context-menu", the same for every tab.
+                div().id(("tab-slot", ix)).child(
+                    div()
+                        .id(("tab", ix))
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .bg(bg)
+                        .text_color(fg)
+                        .text_size(px(11.))
+                        .border_b_2()
+                        .border_color(if active {
+                            tokens.color.border_focus
+                        } else {
+                            bg
+                        })
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.click_tab(ix, window, cx);
+                        }))
+                        // A right-click on a tab activates its panel, as in
+                        // TC (the active tab stays the active tab); the tab
+                        // menu then opens over the active panel.
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(|this, _event, window, cx| {
+                                this.focus_active_tab(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .debug_selector(move || format!("panel-tab-{panel_id}-{ix}"))
+                        .max_w(px(TAB_MAX_WIDTH))
+                        .truncate()
+                        .child(label)
+                        .context_menu(move |menu, _window, cx| {
+                            // Focus returns to the panel's table when the
+                            // menu closes, rather than staying on the
+                            // closed menu.
+                            let menu = match weak_panel.upgrade() {
+                                Some(panel) => {
+                                    menu.action_context(panel.read(cx).active_focus_handle(cx))
+                                }
+                                None => menu,
+                            };
+                            tab_menu(menu, ix, &menu_state, &weak_panel)
+                        }),
+                )
             }))
     }
+}
+
+/// What a tab's context menu shows, read when the strip renders.
+struct TabMenuState {
+    lock: TabLock,
+    /// The tab is the active one and away from its locked directory.
+    can_go_to_base: bool,
+}
+
+/// A tab header's right-click menu: TC's tab menu entries for the lock
+/// options, acting on the right-clicked tab (`ix`), which need not be the
+/// active one. "Go to locked directory" acts on the active tab only (the
+/// other tabs are already at their locked directory, [`Panel::activate`]),
+/// so it is enabled only there, and only away from the base.
+fn tab_menu(
+    menu: PopupMenu,
+    ix: usize,
+    state: &TabMenuState,
+    panel: &WeakEntity<Panel>,
+) -> PopupMenu {
+    let lock_panel = panel.clone();
+    let dir_change_panel = panel.clone();
+    let goto_panel = panel.clone();
+    menu.item(
+        PopupMenuItem::new("Lock tab")
+            .checked(state.lock == TabLock::Locked)
+            .on_click(move |_, _window, app| {
+                let _ = lock_panel.update(app, |panel, cx| panel.toggle_lock_at(ix, cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Locked, but directory changes allowed")
+            .checked(state.lock.base().is_some())
+            .on_click(move |_, _window, app| {
+                let _ = dir_change_panel
+                    .update(app, |panel, cx| panel.toggle_lock_dir_change_at(ix, cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Go to locked directory")
+            .disabled(!state.can_go_to_base)
+            .on_click(move |_, window, app| {
+                let _ = goto_panel.update(app, |panel, cx| {
+                    if panel.active == ix {
+                        panel.go_to_locked_dir(window, cx);
+                    }
+                });
+            }),
+    )
 }
 
 /// The tab strip's label for `tab`: its directory's file name (or the
@@ -718,22 +1033,62 @@ impl Panel {
 /// anywhere in this app (T-4.2.6 is still pending), so this matches the
 /// rest of the UI's current all-text chrome rather than introducing the
 /// first icon glyph in a tab label specifically.
+///
+/// `[L]` marks a locked tab, `[L+]` one locked with directory changes
+/// allowed (TC marks both with `*`; Duet tells them apart in text, not by
+/// colour). A `[L+]` tab is titled by its locked directory, as in TC;
+/// away from it, the label starts with `!` (TC's marker, e.g.
+/// `!*windows`) and names where the tab is after a `›`, since TC 11 shows
+/// both directories: `![L+] projects › src`.
+///
+/// The `here` part of an away `[L+]` label is cut to
+/// [`TAB_LABEL_HERE_CHARS`] characters with an ellipsis, and the strip
+/// also caps each header's width ([`TAB_MAX_WIDTH`]), so a deep
+/// directory name cannot push the other tabs off a narrow or stacked
+/// panel.
 fn tab_label(tab: &TabEntry, cx: &App) -> SharedString {
     let table = tab.table.read(cx);
-    let dir = table.current_dir();
-    let name = match table.fed_listing() {
+    let here = match table.fed_listing() {
         // T-5.3.7: a fed search result set.
         Some(fed) => format!("Search: {}", fed.label),
-        None => dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| dir.display().to_string()),
+        None => dir_label(table.current_dir()),
     };
-    match (tab.locked, tab.lock_dir_change) {
-        (true, true) => format!("[L+] {name}").into(),
-        (true, false) => format!("[L] {name}").into(),
-        (false, _) => name.into(),
+    match &tab.lock {
+        TabLock::Unlocked => here.into(),
+        TabLock::Locked => format!("[L] {here}").into(),
+        TabLock::DirChangesAllowed { base } if tab.away_from_base(cx) => format!(
+            "![L+] {} › {}",
+            dir_label(base),
+            ellipsize(&here, TAB_LABEL_HERE_CHARS)
+        )
+        .into(),
+        TabLock::DirChangesAllowed { .. } => format!("[L+] {here}").into(),
     }
+}
+
+/// How many characters of the current directory an away `[L+]` label
+/// shows before the ellipsis.
+const TAB_LABEL_HERE_CHARS: usize = 16;
+
+/// The widest a tab header gets; longer labels end in an ellipsis.
+const TAB_MAX_WIDTH: f32 = 220.;
+
+/// `text` cut to `max` characters, the last of them an ellipsis.
+fn ellipsize(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// A directory's name for a tab label: its last component, or the whole
+/// path for one with none (`/`).
+fn dir_label(dir: &std::path::Path) -> String {
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.display().to_string())
 }
 
 impl Render for Panel {
@@ -842,6 +1197,7 @@ mod tests {
             quick_search_idle_timeout: Duration::from_millis(1200),
             default_view: ViewMode::Full,
             remember_view_per_tab: true,
+            auto_refresh: true,
         };
         let mut panel_cell: Option<Entity<Panel>> = None;
         let (_root, vcx) = cx.add_window_view(|window, cx| {
@@ -938,7 +1294,7 @@ mod tests {
                         "Ctrl+T duplicates the active tab's directory"
                     );
                     assert!(
-                        !panel.tabs[1].locked,
+                        !panel.tabs[1].locked(),
                         "a plain new tab is never locked, even if the source tab was"
                     );
                 });
@@ -1102,8 +1458,8 @@ mod tests {
                 panel.read_with(vcx, |panel, cx| {
                     assert_eq!(panel.tabs.len(), 2);
                     assert_eq!(panel.active, 1);
-                    assert!(panel.tabs[1].locked);
-                    assert!(panel.tabs[1].lock_dir_change);
+                    assert!(panel.tabs[1].locked());
+                    assert!(panel.tabs[1].lock_dir_change());
                     assert_eq!(panel.tabs[1].table.read(cx).current_dir(), dir_a.path());
                 });
             },
@@ -1120,8 +1476,8 @@ mod tests {
             |panel, vcx| {
                 panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock(cx));
                 panel.read_with(vcx, |panel, _| {
-                    assert!(panel.tabs[0].locked);
-                    assert!(!panel.tabs[0].lock_dir_change);
+                    assert!(panel.tabs[0].locked());
+                    assert!(!panel.tabs[0].lock_dir_change());
                 });
 
                 // Turning lock_dir_change on implies locked (TC semantics:
@@ -1129,17 +1485,556 @@ mod tests {
                 panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock(cx)); // unlock first
                 panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock_dir_change(cx));
                 panel.read_with(vcx, |panel, _| {
-                    assert!(panel.tabs[0].locked, "lock_dir_change implies locked");
-                    assert!(panel.tabs[0].lock_dir_change);
+                    assert!(panel.tabs[0].locked(), "lock_dir_change implies locked");
+                    assert!(panel.tabs[0].lock_dir_change());
                 });
 
-                // Unlocking clears lock_dir_change too -- it means nothing
-                // on an unlocked tab.
+                // The three states are exclusive: `tab.lock` on a
+                // directory-changes tab makes it a plain locked tab ...
                 panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock(cx));
                 panel.read_with(vcx, |panel, _| {
-                    assert!(!panel.tabs[0].locked);
-                    assert!(!panel.tabs[0].lock_dir_change);
+                    assert_eq!(panel.tabs[0].lock, TabLock::Locked);
                 });
+
+                // ... and `tab.lock_dir_change` on a directory-changes tab
+                // makes it a normal one.
+                panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock_dir_change(cx));
+                panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock_dir_change(cx));
+                panel.read_with(vcx, |panel, _| {
+                    assert!(!panel.tabs[0].locked());
+                    assert!(!panel.tabs[0].lock_dir_change());
+                });
+            },
+        );
+    }
+
+    /// A real dispatched `EnterDirectory` on the row of `name` in the
+    /// active tab, once its listing is in.
+    fn enter_dir_named(panel: &Entity<Panel>, vcx: &mut VisualTestContext, name: &str) {
+        let table = panel.read_with(vcx, |panel, _| panel.active_table().clone());
+        wait_until(vcx, |vcx| {
+            table.update(vcx, |table, cx| {
+                table.state().update(cx, |state, _| {
+                    state.delegate_mut().select_row_by_name_row(name).is_some()
+                })
+            })
+        });
+        let handle = panel.read_with(vcx, |panel, cx| panel.active_focus_handle(cx));
+        vcx.update(|window, _cx| window.focus(&handle));
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.dispatch_action(EnterDirectory);
+        vcx.run_until_parked();
+    }
+
+    fn current_dir_of(panel: &Entity<Panel>, vcx: &mut VisualTestContext, ix: usize) -> PathBuf {
+        panel.read_with(vcx, |panel, cx| {
+            panel.tabs[ix].table.read(cx).current_dir().to_path_buf()
+        })
+    }
+
+    /// FR-NAV-03's last clause: a tab locked with directory changes
+    /// allowed navigates in place (no new tab), keeps its locked
+    /// directory, and is labelled with it, `!` marking that it is
+    /// elsewhere.
+    #[gpui::test]
+    fn dir_change_locked_tab_navigates_in_place(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        let base_name = base
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        with_panel(
+            cx,
+            vec![session_tab(base.path().to_path_buf(), true, true)],
+            0,
+            |panel, vcx| {
+                panel.read_with(vcx, |panel, cx| {
+                    assert_eq!(
+                        tab_label(&panel.tabs[0], cx).as_ref(),
+                        format!("[L+] {base_name}")
+                    );
+                });
+                enter_dir_named(&panel, vcx, "sub");
+                panel.read_with(vcx, |panel, cx| {
+                    assert_eq!(panel.tabs.len(), 1, "no new tab opens");
+                    assert_eq!(
+                        panel.tabs[0].lock,
+                        TabLock::DirChangesAllowed {
+                            base: base.path().to_path_buf()
+                        }
+                    );
+                    assert_eq!(
+                        tab_label(&panel.tabs[0], cx).as_ref(),
+                        format!("![L+] {base_name} › sub")
+                    );
+                });
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path().join("sub"));
+            },
+        );
+    }
+
+    /// TC's "return to locked tab root directory on tab change": leaving
+    /// the tab (Ctrl+Tab, a new tab, a click on another tab) sends it
+    /// back to its locked directory.
+    #[gpui::test]
+    fn dir_change_locked_tab_returns_to_its_base_when_left(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        with_panel(
+            cx,
+            vec![
+                session_tab(base.path().to_path_buf(), true, true),
+                session_tab(other.path().to_path_buf(), false, false),
+            ],
+            0,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path().join("sub"));
+
+                panel.update_in(vcx, |panel, window, cx| panel.next_tab(window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+
+                // Ctrl+T from the locked tab: the new tab opens where the
+                // locked tab was, and the locked tab goes back.
+                panel.update_in(vcx, |panel, window, cx| panel.switch_to(0, window, cx));
+                enter_dir_named(&panel, vcx, "sub");
+                panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 2), base.path().join("sub"));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+            },
+        );
+    }
+
+    fn nav_generation_of(panel: &Entity<Panel>, vcx: &mut VisualTestContext, ix: usize) -> u64 {
+        panel.read_with(vcx, |panel, cx| {
+            panel.tabs[ix]
+                .table
+                .read(cx)
+                .state()
+                .read(cx)
+                .delegate()
+                .nav_generation()
+        })
+    }
+
+    /// `prev_tab` and a tab-strip click leave the tab too.
+    #[gpui::test]
+    fn dir_change_locked_tab_returns_on_prev_tab_and_click_elsewhere(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        with_panel(
+            cx,
+            vec![
+                session_tab(other.path().to_path_buf(), false, false),
+                session_tab(base.path().to_path_buf(), true, true),
+            ],
+            1,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                panel.update_in(vcx, |panel, window, cx| panel.prev_tab(window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 1), base.path());
+
+                panel.update_in(vcx, |panel, window, cx| panel.switch_to(1, window, cx));
+                enter_dir_named(&panel, vcx, "sub");
+                panel.update_in(vcx, |panel, window, cx| panel.click_tab(0, window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 1), base.path());
+            },
+        );
+    }
+
+    /// Duplicating an away `[L+]` tab: the copy keeps the place and the
+    /// locked directory, the source goes back to its base. Closing an
+    /// away tab and reopening it brings it back at its base.
+    #[gpui::test]
+    fn duplicate_and_reopen_of_an_away_dir_change_locked_tab(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        let locked_at_base = TabLock::DirChangesAllowed {
+            base: base.path().to_path_buf(),
+        };
+        with_panel(
+            cx,
+            vec![session_tab(base.path().to_path_buf(), true, true)],
+            0,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                panel.update_in(vcx, |panel, window, cx| panel.duplicate_active(window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+                assert_eq!(current_dir_of(&panel, vcx, 1), base.path().join("sub"));
+                panel.read_with(vcx, |panel, _| {
+                    assert_eq!(panel.active, 1);
+                    assert_eq!(panel.tabs[1].lock, locked_at_base);
+                });
+
+                // The copy is away from its base; close and reopen it.
+                panel.update_in(vcx, |panel, window, cx| panel.close_active(window, cx));
+                panel.update_in(vcx, |panel, window, cx| panel.reopen_closed(window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 1), base.path());
+                panel.read_with(vcx, |panel, _| {
+                    assert_eq!(panel.tabs[1].lock, locked_at_base);
+                });
+            },
+        );
+    }
+
+    /// The tab menu acts on the right-clicked tab, not the active one.
+    #[gpui::test]
+    fn tab_menu_lock_toggles_act_on_a_non_active_tab(cx: &mut TestAppContext) {
+        let (dir_a, dir_b) = two_dirs();
+        with_panel(
+            cx,
+            vec![
+                session_tab(dir_a.path().to_path_buf(), false, false),
+                session_tab(dir_b.path().to_path_buf(), false, false),
+            ],
+            0,
+            |panel, vcx| {
+                panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock_at(1, cx));
+                panel.read_with(vcx, |panel, _| {
+                    assert_eq!(panel.tabs[0].lock, TabLock::Unlocked);
+                    assert_eq!(panel.tabs[1].lock, TabLock::Locked);
+                });
+                panel.update_in(vcx, |panel, _window, cx| {
+                    panel.toggle_lock_dir_change_at(1, cx)
+                });
+                panel.read_with(vcx, |panel, _| {
+                    assert_eq!(panel.tabs[0].lock, TabLock::Unlocked);
+                    assert_eq!(
+                        panel.tabs[1].lock,
+                        TabLock::DirChangesAllowed {
+                            base: dir_b.path().to_path_buf()
+                        }
+                    );
+                    assert_eq!(panel.active, 0, "the menu does not switch tabs");
+                });
+            },
+        );
+    }
+
+    /// A click on the active tab of an unfocused panel only focuses it;
+    /// in the focused panel it goes back to the base. `Ctrl+\` at the
+    /// base does nothing (no relist, no history entry).
+    #[gpui::test]
+    fn header_click_needs_a_focused_panel_and_root_key_at_base_is_a_no_op(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        with_panel(
+            cx,
+            vec![session_tab(base.path().to_path_buf(), true, true)],
+            0,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                // Nothing focused: the click focuses the panel only.
+                vcx.update(|window, _cx| window.blur());
+                panel.update_in(vcx, |panel, window, cx| panel.click_tab(0, window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path().join("sub"));
+                let handle = panel.read_with(vcx, |panel, cx| panel.active_focus_handle(cx));
+                vcx.update(|window, _cx| assert!(handle.is_focused(window)));
+                panel.update_in(vcx, |panel, window, cx| panel.click_tab(0, window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+
+                let before = nav_generation_of(&panel, vcx, 0);
+                vcx.dispatch_action(NavigateRoot);
+                vcx.run_until_parked();
+                assert_eq!(nav_generation_of(&panel, vcx, 0), before, "no relist");
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+            },
+        );
+    }
+
+    /// Owner decision (G3 review): when the locked directory vanishes
+    /// while the tab shows it, the walk up moves the base there and the
+    /// notice says so -- once, with the tab shown, and when a tab that
+    /// was elsewhere is sent back to a base that is gone.
+    #[gpui::test]
+    fn a_vanished_locked_directory_moves_the_base_up(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("base");
+        let other = root.path().join("other");
+        let elsewhere = root.path().join("elsewhere");
+        for dir in [&base, &other, &elsewhere] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let lock_of = |panel: &Entity<Panel>, vcx: &mut VisualTestContext, ix: usize| {
+            panel.read_with(vcx, |panel, _| panel.tabs[ix].lock.clone())
+        };
+        let notice_of = |panel: &Entity<Panel>, vcx: &mut VisualTestContext, ix: usize| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.tabs[ix]
+                    .table
+                    .read(cx)
+                    .last_live_notice()
+                    .map(str::to_string)
+            })
+        };
+        with_panel(
+            cx,
+            vec![
+                session_tab(base.clone(), true, true),
+                session_tab(elsewhere.clone(), false, false),
+            ],
+            0,
+            |panel, vcx| {
+                // Shown at its base, which vanishes.
+                std::fs::remove_dir(&base).unwrap();
+                let table = panel.read_with(vcx, |panel, _| panel.tabs[0].table.clone());
+                table.update(vcx, |t, cx| t.relocate_for_test(cx));
+                wait_until(vcx, |vcx| {
+                    lock_of(&panel, vcx, 0)
+                        == TabLock::DirChangesAllowed {
+                            base: root.path().to_path_buf(),
+                        }
+                });
+                assert_eq!(current_dir_of(&panel, vcx, 0), root.path());
+                let notice = notice_of(&panel, vcx, 0).unwrap();
+                assert!(
+                    notice.ends_with(&format!(
+                        "this tab\u{2019}s locked folder is now \u{201c}{}\u{201d}.",
+                        root.path().display()
+                    )),
+                    "{notice}"
+                );
+
+                // Sent back on leaving to a base that is gone: lock it at
+                // `other` from `root`, step back to `root`, remove
+                // `other`, leave.
+                panel.update_in(vcx, |panel, _window, cx| {
+                    panel.toggle_lock_dir_change(cx); // off
+                });
+                enter_dir_named(&panel, vcx, "other");
+                panel.update_in(vcx, |panel, _window, cx| panel.toggle_lock_dir_change(cx));
+                let table = panel.read_with(vcx, |panel, _| panel.tabs[0].table.clone());
+                table.update_in(vcx, |t, window, cx| {
+                    t.navigate_to_path(root.path().to_path_buf(), window, cx)
+                });
+                vcx.run_until_parked();
+                std::fs::remove_dir(&other).unwrap();
+                panel.update_in(vcx, |panel, window, cx| panel.next_tab(window, cx));
+                wait_until(vcx, |vcx| {
+                    lock_of(&panel, vcx, 0)
+                        == TabLock::DirChangesAllowed {
+                            base: root.path().to_path_buf(),
+                        }
+                });
+                assert_eq!(current_dir_of(&panel, vcx, 0), root.path());
+            },
+        );
+    }
+
+    /// T-3.2.5 with the return on leaving: the tab sent back to its base
+    /// is hidden and does not watch; the shown tab holds the panel's
+    /// watch; back on the locked tab, it watches its base.
+    #[gpui::test]
+    fn dir_change_locked_tab_return_moves_the_live_watch(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        let watching = |panel: &Entity<Panel>, vcx: &mut VisualTestContext, ix: usize| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.tabs[ix]
+                    .table
+                    .read(cx)
+                    .watching()
+                    .map(|(dir, _)| dir.to_path_buf())
+            })
+        };
+        with_panel(
+            cx,
+            vec![
+                session_tab(base.path().to_path_buf(), true, true),
+                session_tab(other.path().to_path_buf(), false, false),
+            ],
+            0,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                assert_eq!(watching(&panel, vcx, 0), Some(base.path().join("sub")));
+
+                panel.update_in(vcx, |panel, window, cx| panel.next_tab(window, cx));
+                vcx.run_until_parked();
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+                assert_eq!(watching(&panel, vcx, 0), None, "hidden: not watching");
+                assert_eq!(watching(&panel, vcx, 1), Some(other.path().to_path_buf()));
+
+                panel.update_in(vcx, |panel, window, cx| panel.prev_tab(window, cx));
+                vcx.run_until_parked();
+                assert_eq!(watching(&panel, vcx, 0), Some(base.path().to_path_buf()));
+                assert_eq!(watching(&panel, vcx, 1), None);
+            },
+        );
+    }
+
+    /// The other ways back: a click on the active tab's header,
+    /// `tab.goto_locked_dir`, and `Ctrl+\` (`nav.root`), which goes to
+    /// the locked directory rather than `/` in such a tab.
+    #[gpui::test]
+    fn dir_change_locked_tab_returns_on_click_command_and_root_key(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        with_panel(
+            cx,
+            vec![session_tab(base.path().to_path_buf(), true, true)],
+            0,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                panel.update_in(vcx, |panel, window, cx| panel.click_tab(0, window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+
+                enter_dir_named(&panel, vcx, "sub");
+                panel.update_in(vcx, |panel, window, cx| panel.go_to_locked_dir(window, cx));
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+
+                enter_dir_named(&panel, vcx, "sub");
+                vcx.dispatch_action(NavigateRoot);
+                vcx.run_until_parked();
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+                panel.read_with(vcx, |panel, _| assert_eq!(panel.tabs.len(), 1));
+            },
+        );
+    }
+
+    /// Persistence: the session snapshot writes a directory-changes tab
+    /// at its locked directory (TC restores it there after a restart),
+    /// and a panel built from that snapshot -- the restart -- has the
+    /// same lock and base. An unlocked tab keeps where it is.
+    #[gpui::test]
+    fn dir_change_locked_tab_restores_at_its_base(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        let mut saved = None;
+        with_panel(
+            cx,
+            vec![session_tab(base.path().to_path_buf(), true, true)],
+            0,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                saved = Some(panel.read_with(vcx, |panel, cx| panel.snapshot(cx)));
+            },
+        );
+        let saved = saved.unwrap();
+        let tab = &saved.tabs[0];
+        assert_eq!(tab.dir, base.path(), "saved at the locked directory");
+        assert!(tab.locked && tab.lock_dir_change);
+        assert_eq!(
+            tab.cursor_name, None,
+            "the cursor name was in another directory"
+        );
+
+        // The restart: a panel built from what was saved (the file
+        // format itself round-trips in `duet-config`'s session tests).
+        with_panel(cx, saved.tabs, 0, |panel, vcx| {
+            panel.read_with(vcx, |panel, _| {
+                assert_eq!(
+                    panel.tabs[0].lock,
+                    TabLock::DirChangesAllowed {
+                        base: base.path().to_path_buf()
+                    }
+                );
+            });
+            assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+        });
+    }
+
+    /// A session written before tabs had a locked directory: its `dir`
+    /// (where the tab was when saved) becomes the locked directory, and
+    /// `lock_dir_change` without `locked` (only a hand-edited file has
+    /// that) still means the directory-changes kind. That the old file
+    /// itself parses is `duet-config`'s
+    /// `session::a_t_4_3_2_lock_dir_change_tab_still_loads`.
+    #[gpui::test]
+    fn old_session_tab_with_lock_dir_change_loads_with_dir_as_base(cx: &mut TestAppContext) {
+        let (dir_a, dir_b) = two_dirs();
+        with_panel(
+            cx,
+            vec![
+                session_tab(dir_a.path().to_path_buf(), true, true),
+                session_tab(dir_b.path().to_path_buf(), false, true),
+            ],
+            0,
+            |panel, vcx| {
+                panel.read_with(vcx, |panel, _| {
+                    for (tab, dir) in panel.tabs.iter().zip([dir_a.path(), dir_b.path()]) {
+                        assert_eq!(
+                            tab.lock,
+                            TabLock::DirChangesAllowed {
+                                base: dir.to_path_buf()
+                            }
+                        );
+                    }
+                });
+            },
+        );
+    }
+
+    /// T-4.3.2's AC, "20 tabs restore correctly after a restart": a panel
+    /// of 20 tabs, in all three lock states, saved and rebuilt from the
+    /// snapshot (the restart) has the same directories, locks, locked
+    /// directories and active tab.
+    #[gpui::test]
+    fn twenty_tabs_restore_through_a_snapshot(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let tabs: Vec<SessionTab> = (0..20)
+            .map(|i| {
+                let dir = root.path().join(format!("d{i:02}"));
+                std::fs::create_dir(&dir).unwrap();
+                session_tab(dir, i % 3 != 0, i % 3 == 2)
+            })
+            .collect();
+        let expected = tabs.clone();
+        let mut saved = None;
+        with_panel(cx, tabs, 13, |panel, vcx| {
+            saved = Some(panel.read_with(vcx, |panel, cx| panel.snapshot(cx)));
+        });
+        let saved = saved.unwrap();
+        assert_eq!(saved.active_tab, 13);
+        let pairs = |tabs: &[SessionTab]| -> Vec<(PathBuf, bool, bool)> {
+            tabs.iter()
+                .map(|t| (t.dir.clone(), t.locked, t.lock_dir_change))
+                .collect()
+        };
+        assert_eq!(pairs(&saved.tabs), pairs(&expected));
+
+        with_panel(cx, saved.tabs, saved.active_tab, |panel, vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                assert_eq!(panel.active, 13);
+                assert_eq!(panel.tabs.len(), 20);
+                for (tab, want) in panel.tabs.iter().zip(&expected) {
+                    assert_eq!(tab.table.read(cx).current_dir(), want.dir);
+                    assert_eq!(
+                        tab.lock,
+                        TabLock::from_flags(want.locked, want.lock_dir_change, &want.dir)
+                    );
+                }
+            });
+        });
+    }
+
+    /// A plain locked tab is unchanged by the new kind: entering a
+    /// directory still opens a new, unlocked tab, and the locked one
+    /// never moves (the `NavigateRoot` variant is
+    /// `locked_tab_navigation_opens_a_new_unlocked_tab_instead`).
+    #[gpui::test]
+    fn plain_locked_tab_enter_dir_still_opens_a_new_tab(cx: &mut TestAppContext) {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("sub")).unwrap();
+        with_panel(
+            cx,
+            vec![session_tab(base.path().to_path_buf(), true, false)],
+            0,
+            |panel, vcx| {
+                enter_dir_named(&panel, vcx, "sub");
+                panel.read_with(vcx, |panel, cx| {
+                    assert_eq!(panel.tabs.len(), 2);
+                    assert_eq!(panel.active, 1);
+                    assert!(!panel.tabs[1].locked());
+                    assert!(tab_label(&panel.tabs[0], cx).starts_with("[L] "));
+                });
+                assert_eq!(current_dir_of(&panel, vcx, 0), base.path());
+                assert_eq!(current_dir_of(&panel, vcx, 1), base.path().join("sub"));
             },
         );
     }
@@ -1172,7 +2067,7 @@ mod tests {
                     assert_eq!(panel.active, 1);
                     assert_eq!(panel.tabs[1].table.read(cx).current_dir(), dir_a.path());
                     assert!(
-                        panel.tabs[1].locked,
+                        panel.tabs[1].locked(),
                         "reopening restores the closed tab's lock flag"
                     );
                 });
@@ -1247,7 +2142,7 @@ mod tests {
             vec![session_tab(dir_a.path().to_path_buf(), true, false)],
             0,
             |panel, vcx| {
-                panel.read_with(vcx, |panel, _| assert!(panel.tabs[0].locked));
+                panel.read_with(vcx, |panel, _| assert!(panel.tabs[0].locked()));
 
                 let handle = panel.read_with(vcx, |panel, cx| panel.active_focus_handle(cx));
                 vcx.update(|window, _cx| window.focus(&handle));
@@ -1268,14 +2163,17 @@ mod tests {
                         dir_a.path(),
                         "the locked tab itself must never move"
                     );
-                    assert!(panel.tabs[0].locked, "the locked tab stays locked");
+                    assert!(panel.tabs[0].locked(), "the locked tab stays locked");
                     assert_eq!(panel.active, 1, "the new tab becomes active");
                     assert_eq!(
                         panel.tabs[1].table.read(cx).current_dir(),
                         std::path::Path::new("/"),
                         "the new tab lands at the target the locked tab tried to reach"
                     );
-                    assert!(!panel.tabs[1].locked, "the redirected new tab is unlocked");
+                    assert!(
+                        !panel.tabs[1].locked(),
+                        "the redirected new tab is unlocked"
+                    );
                 });
             },
         );

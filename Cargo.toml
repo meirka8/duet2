@@ -59,6 +59,10 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # than going through `std::fs`). Pinned to the version S-4's spike already
 # benchmarked against real hardware (documentation/spikes/S-4.md).
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+# The syscalls `rustix` has no safe wrapper for yet: `sigaction` in
+# `duet-meta` (child signal reset before exec) and `cachestat(2)` in
+# `duet-vfs::local` (the copy's "written to disk" figure).
+libc = "0.2"
 # Parallel batched `statx` (T-3.1.2, T-3.3.4's corpus materialization), per
 # S-4's finding that 12-16 threads captures the achievable win and an
 # unbounded pool is not needed.

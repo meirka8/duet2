@@ -18,7 +18,7 @@ use duet_config::{HotlistEntry, SessionTab};
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictResolver, JobEvent, JobId, JobKind, JobOutcome, JobReport,
     JournalReader, MountScan, PlanOptions, ProgressSnapshot, QueueManager, RecoveryReport,
-    TrashEntry, list_trash_entries_with_mounts, plan_copy, plan_move,
+    list_trash_with_mounts, plan_copy, plan_move,
 };
 use duet_platform::clipboard::CutMarkerConvention;
 use duet_types::{UnixPathBuf, VPath};
@@ -26,7 +26,7 @@ use duet_vfs::{FileSystem, ListOpts, LocalFs};
 use duet_widgets::{
     layout::{Root, TitleBar, WindowExt, h_flex, v_flex},
     list::{IndexPath, List, ListState},
-    resizable::{ResizableState, h_resizable, resizable_panel},
+    resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     theme::{ActiveTheme as _, TokenPalette},
     toast::Notification,
 };
@@ -67,14 +67,19 @@ use crate::panel::{Panel, bind_panel_keys};
 use crate::recovery_dialog::{RecoveryDialogState, bind_recovery_dialog_keys};
 use crate::rename_dialog::RenameDialogState;
 use crate::search_dialog::{SearchDialogState, SearchMemory, bind_search_dialog_keys};
-use crate::theme_controller::ThemeController;
+use crate::theme_controller::{ThemeController, ThemeFiles};
 use crate::trash_dialog::{TrashDialogState, bind_trash_dialog_keys};
 use crate::view_mode::ViewMode;
 use crate::viewer::{QuickTarget, ViewerState};
 
-// FR-NAV-01's "keyboard resize": while the workspace has focus, adjust the
-// splitter ratio without touching the mouse. Bound below to `ctrl-left`/
-// `ctrl-right`. `gpui-component`'s `ResizablePanelGroup` (T-4.1.2's
+// FR-NAV-01's "keyboard resize": while a panel has focus, adjust the
+// splitter ratio without touching the mouse. Bound below to
+// `ctrl-shift-left`/`ctrl-shift-right` (and `ctrl-shift-up`/`-down`, which
+// act only when the panels are stacked) -- a Duet addition (design.md
+// Appendix A.4): TC 11 has no splitter keys, and the plain `ctrl-left`/
+// `ctrl-right` these first used belong to TC's `cm_TransferLeft`/
+// `cm_TransferRight` (`TransferLeft`/`TransferRight` below).
+// `gpui-component`'s `ResizablePanelGroup` (T-4.1.2's
 // `duet_widgets::resizable` façade) has no keyboard-resize API of its own
 // to call into (verified by reading `gpui-component-0.5.1`'s
 // `resizable/mod.rs`: every size-mutating method is `pub(crate)`, so even
@@ -103,10 +108,21 @@ actions!(
     [
         ResizeSplitterLeft,
         ResizeSplitterRight,
+        ResizeSplitterUp,
+        ResizeSplitterDown,
         FocusOtherPanel,
         OpenCommandPalette
     ]
 );
+
+// TC 11's `cm_TransferLeft`/`cm_TransferRight` (`Ctrl+Left`/`Ctrl+Right`,
+// `panel.transfer_left`/`_right`): open the directory under the cursor --
+// or the panel's current directory, when the cursor is on a file or `..`
+// -- in the left (top, when stacked) or right (bottom) panel. The
+// direction is absolute, not "the other panel". Handled here because it
+// needs both panels; bound in the `"FileTable"` context, so a focused
+// command line keeps `Ctrl+Left`/`Right` for word movement.
+actions!(duet_workspace, [TransferLeft, TransferRight]);
 
 // T-4.3.5's directory hotlist (FR-NAV-08). `OpenHotlist` (`Ctrl+D`) is the
 // one binding `docs/keymap-tc.csv` actually documents (`hotlist.open`,
@@ -315,57 +331,201 @@ actions!(duet_workspace, [OpenSearchDialog]);
 /// view's `.key_context("Workspace")` in [`Workspace::render`].
 fn bind_workspace_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-left", ResizeSplitterLeft, Some("Workspace")),
-        KeyBinding::new("ctrl-right", ResizeSplitterRight, Some("Workspace")),
-        KeyBinding::new("tab", FocusOtherPanel, Some("FileTable")),
-        KeyBinding::new("ctrl-shift-p", OpenCommandPalette, Some("Workspace")),
-        KeyBinding::new("ctrl-d", OpenHotlist, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-d", AddCurrentDirToHotlist, Some("Workspace")),
+        // Not while a row's context menu is open over the table: the
+        // menu keeps its own keys.
+        KeyBinding::new("ctrl-left", TransferLeft, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-right", TransferRight, Some("FileTable && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-shift-left",
+            ResizeSplitterLeft,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-right",
+            ResizeSplitterRight,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-up",
+            ResizeSplitterUp,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-down",
+            ResizeSplitterDown,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new("tab", FocusOtherPanel, Some("FileTable && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-shift-p",
+            OpenCommandPalette,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new("ctrl-d", OpenHotlist, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-shift-d",
+            AddCurrentDirToHotlist,
+            Some("Workspace && !PopupMenu"),
+        ),
         // Scoped to "HotlistOverlay" (the overlay card's own key context,
         // not "Workspace") -- these three should only ever fire while the
         // overlay is actually open and its list has an entry to act on.
         KeyBinding::new("delete", HotlistRemoveEntry, Some("HotlistOverlay")),
         KeyBinding::new("ctrl-up", HotlistMoveUp, Some("HotlistOverlay")),
         KeyBinding::new("ctrl-down", HotlistMoveDown, Some("HotlistOverlay")),
-        KeyBinding::new("f5", CopyDialog, Some("Workspace")),
-        KeyBinding::new("f6", MoveDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-o", OpenOperationManager, Some("Workspace")),
-        KeyBinding::new("f8", DeleteDialog, Some("Workspace")),
-        KeyBinding::new("delete", DeleteDialog, Some("Workspace")),
-        KeyBinding::new("shift-f8", DeletePermanentDialog, Some("Workspace")),
-        KeyBinding::new("shift-delete", DeletePermanentDialog, Some("Workspace")),
-        KeyBinding::new("f7", MkdirDialog, Some("Workspace")),
-        KeyBinding::new("shift-f6", RenameDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-s", SymlinkDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-h", HardlinkDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-a", AttributesDialog, Some("Workspace")),
-        KeyBinding::new("alt-t", OpenTrashDialog, Some("Workspace")),
-        KeyBinding::new("ctrl-l", GotoPath, Some("FileTable")),
-        KeyBinding::new("f3", ViewFile, Some("FileTable")),
-        KeyBinding::new("ctrl-q", QuickViewToggle, Some("Workspace")),
-        KeyBinding::new("alt-f7", OpenSearchDialog, Some("Workspace")),
-        KeyBinding::new("f9", OpenSearchDialog, Some("Workspace")),
+        KeyBinding::new("f5", CopyDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("f6", MoveDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-o",
+            OpenOperationManager,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new("f8", DeleteDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("delete", DeleteDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "shift-f8",
+            DeletePermanentDialog,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "shift-delete",
+            DeletePermanentDialog,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new("f7", MkdirDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("shift-f6", RenameDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-shift-s",
+            SymlinkDialog,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-h",
+            HardlinkDialog,
+            Some("Workspace && !PopupMenu"),
+        ),
+        KeyBinding::new("ctrl-a", AttributesDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("alt-t", OpenTrashDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("ctrl-l", GotoPath, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("f3", ViewFile, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-q", QuickViewToggle, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("alt-f7", OpenSearchDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new("f9", OpenSearchDialog, Some("Workspace && !PopupMenu")),
         // Tab from inside the quick view goes back to the file panel;
         // "QuickView" is only on the embedded viewer, never the F3 one.
         KeyBinding::new("tab", FocusOtherPanel, Some("QuickView")),
-        KeyBinding::new("ctrl-c", CopyFiles, Some("FileTable")),
-        KeyBinding::new("ctrl-insert", CopyFiles, Some("FileTable")),
-        KeyBinding::new("ctrl-x", CutFiles, Some("FileTable")),
-        KeyBinding::new("ctrl-v", PasteFiles, Some("FileTable")),
-        KeyBinding::new("shift-insert", PasteFiles, Some("FileTable")),
-        KeyBinding::new("ctrl-enter", CmdlineInsertName, Some("FileTable")),
-        KeyBinding::new("ctrl-shift-enter", CmdlineInsertPath, Some("FileTable")),
-        KeyBinding::new("alt-f8", CmdlineFocusHistory, Some("Workspace")),
+        KeyBinding::new("ctrl-c", CopyFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-insert", CopyFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-x", CutFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("ctrl-v", PasteFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new("shift-insert", PasteFiles, Some("FileTable && !PopupMenu")),
+        KeyBinding::new(
+            "ctrl-enter",
+            CmdlineInsertName,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-enter",
+            CmdlineInsertPath,
+            Some("FileTable && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "alt-f8",
+            CmdlineFocusHistory,
+            Some("Workspace && !PopupMenu"),
+        ),
         // Duet addition (design.md Appendix A.4): a plain focus toggle
         // between the active panel and the command line. TC needs none
         // because typed letters go to its command line; here they are
         // quick-search (FR-NAV-13). The VS Code / terminal-toggle chord.
-        KeyBinding::new("ctrl-`", CmdlineToggleFocus, Some("Workspace")),
+        KeyBinding::new(
+            "ctrl-`",
+            CmdlineToggleFocus,
+            Some("Workspace && !PopupMenu"),
+        ),
     ]);
+}
+
+/// Everything the shell reads from disk to start: `settings.toml`, the
+/// session's tabs, the hotlist, the interrupted-operation scan and both
+/// theme files. [`run`] loads it once, before the window opens and before
+/// the UI thread is marked ("the UI thread does no I/O"); `run` and
+/// [`Workspace::new`] then read fields instead of files. Later changes
+/// reach the running app through `duet_config::watch` (sort settings,
+/// theme files) or are written by the app itself.
+pub(crate) struct StartupConfig {
+    settings_path: Option<PathBuf>,
+    settings: duet_config::Settings,
+    session_path: Option<PathBuf>,
+    /// Each panel's restored tabs and active index
+    /// ([`resolve_panel_session`]: tabs whose directory is gone are
+    /// dropped, which takes a `stat` each, so it is done here too; the
+    /// fallback tab opens in the process's working directory).
+    left_tabs: (Vec<SessionTab>, usize),
+    right_tabs: (Vec<SessionTab>, usize),
+    /// A `session.json` that exists but did not load (T-4.3.7).
+    session_notice: Option<String>,
+    hotlist_path: Option<PathBuf>,
+    hotlist_entries: Vec<HotlistEntry>,
+    state_dir: Option<PathBuf>,
+    /// T-5.2.5's startup recovery scan (FR-OPS-07).
+    recovery_reports: Vec<RecoveryReport>,
+    recovery_scan_notice: Option<String>,
+    themes: ThemeFiles,
+}
+
+impl StartupConfig {
+    /// Reads every startup document from its XDG location. Blocking I/O:
+    /// call it before marking the UI thread, or off it. Never fails: each
+    /// document degrades to its default the way its loader documents.
+    pub(crate) fn load() -> Self {
+        let settings_path = duet_config::paths::settings_path().ok();
+        let settings = settings_path
+            .as_deref()
+            .map(read_settings)
+            .unwrap_or_default();
+        let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let session_path = duet_config::paths::session_path().ok();
+        let (session, session_notice) = session_path
+            .as_deref()
+            .map(load_session_with_notice)
+            .unwrap_or((None, None));
+        let left_tabs = resolve_panel_session(session.as_ref().map(|s| &s.left), &initial_dir);
+        let right_tabs = resolve_panel_session(session.as_ref().map(|s| &s.right), &initial_dir);
+        let hotlist_path = duet_config::paths::hotlist_path().ok();
+        let hotlist_entries = hotlist_path
+            .as_deref()
+            .map(load_hotlist_entries)
+            .unwrap_or_default();
+        let state_dir = duet_config::paths::duet_state_dir().ok();
+        let (recovery_reports, recovery_scan_notice) = state_dir
+            .as_deref()
+            .map(scan_startup_recovery_reports)
+            .unwrap_or_default();
+        Self {
+            settings_path,
+            settings,
+            session_path,
+            left_tabs,
+            right_tabs,
+            session_notice,
+            hotlist_path,
+            hotlist_entries,
+            state_dir,
+            recovery_reports,
+            recovery_scan_notice,
+            themes: ThemeFiles::load(),
+        }
+    }
 }
 
 /// Opens the Duet application window.
 pub fn run() {
+    // Every config document the shell needs to start, read here, before
+    // the UI thread is marked below: `Workspace::new` and the app-wide
+    // installs read fields of this, not files.
+    let mut startup = StartupConfig::load();
+
     // T-3.1.6's UI-thread blocking guard, armed. `duet-vfs`'s every
     // `LocalFs` syscall wrapper `debug_assert!`s that it is *not* on the
     // thread flagged here, so a directory listing, `stat`, or copy that
@@ -377,6 +537,10 @@ pub fn run() {
     // drives the UI on this same thread, so marking it here is marking
     // the UI thread.
     duet_vfs::local::mark_ui_thread();
+    // The same guard for `duet-config`, which reads and writes with
+    // `std::fs` below `duet-vfs`: config I/O on this thread from here on
+    // panics in a debug build.
+    duet_config::guard::mark_ui_thread();
 
     // Kept alive for the whole process lifetime by living in this
     // function's stack frame, which does not return until
@@ -412,11 +576,7 @@ pub fn run() {
 
         // T-4.2.6: the icon tables load on the Tokio runtime; every
         // window refreshes once they are in.
-        let (icon_theme, show_icons) = duet_config::paths::settings_path()
-            .ok()
-            .as_deref()
-            .map(load_icon_settings)
-            .unwrap_or((None, true));
+        let (icon_theme, show_icons) = icon_settings(&startup.settings);
         crate::icons::IconCache::install(cx, tokio_handle.clone(), icon_theme, show_icons);
         // FR-NAV-06: the three sort settings, read and watched off the UI
         // thread; tables re-sort when they arrive or change.
@@ -424,28 +584,20 @@ pub fn run() {
         // T-5.3.3: which cut markers to emit, read once like the rest.
         CutMarks::install(
             cx,
-            duet_config::paths::settings_path()
-                .ok()
-                .as_deref()
-                .map(load_cut_marker_convention)
-                .unwrap_or_default(),
+            CutMarkerConvention::from_settings_str(
+                &startup.settings.clipboard.cut_marker_convention,
+            ),
         );
         // T-5.3.4: `[associations.overrides]`, read once like the rest.
-        LaunchSettings::install(
-            cx,
-            duet_config::paths::settings_path()
-                .ok()
-                .as_deref()
-                .map(load_association_overrides)
-                .unwrap_or_default(),
-        );
+        LaunchSettings::install(cx, startup.settings.associations.overrides.clone());
 
         let bounds = Bounds::centered(None, size(px(1024.0), px(700.0)), cx);
         // The window's own titlebar text/traffic-light metadata --
         // `TitleBar::title_bar_options()`'s own defaults
         // (`appears_transparent`/`traffic_light_position`) are tuned to
         // match the `duet_widgets::layout::TitleBar` element this window
-        // renders as its own root child below; only `title` is overridden
+        // renders as its own root child when client-decorated (see
+        // `Workspace::draws_own_title_bar`); only `title` is overridden
         // here since that default is deliberately `None` (a bare-bones
         // titlebar embedder has nowhere to put a title string, so the
         // element itself renders one instead -- see this window's root
@@ -456,6 +608,13 @@ pub fn run() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(titlebar),
+                // Ask the compositor to decorate the window (GPUI's own
+                // default, spelled out): where it agrees (COSMIC, KDE,
+                // X11 window managers) its title bar is the only one, and
+                // where it can't (GNOME's Mutter) the window stays
+                // client-decorated and draws `TitleBar` itself -- see
+                // `Workspace::draws_own_title_bar`.
+                window_decorations: Some(gpui::WindowDecorations::Server),
                 window_min_size: Some(size(px(640.0), px(420.0))),
                 app_id: Some("duet".into()),
                 ..Default::default()
@@ -469,8 +628,16 @@ pub fn run() {
                 // behaviour this one-shot call cannot provide on its own.
                 duet_widgets::compat::sync_theme_with_window(window, cx);
 
-                let workspace = cx.new(|cx| Workspace::new(window, cx, tokio_handle.clone()));
-                let theme = ThemeController::install(window, cx, workspace.clone());
+                let themes = std::mem::take(&mut startup.themes);
+                let workspace =
+                    cx.new(|cx| Workspace::new(window, cx, tokio_handle.clone(), startup));
+                let theme = ThemeController::install(
+                    window,
+                    cx,
+                    workspace.clone(),
+                    themes,
+                    tokio_handle.clone(),
+                );
                 workspace.update(cx, |ws, cx| {
                     ws.theme = Some(theme);
                     cx.notify();
@@ -586,6 +753,175 @@ const SPLITTER_MAX_RATIO: f32 = 0.85;
 /// `Ctrl+Left`/`Ctrl+Right`'s step size per keypress.
 const SPLITTER_KEYBOARD_STEP: f32 = 0.02;
 
+/// FR-NAV-01: how the two panels are arranged. `settings.toml`'s
+/// `panels.orientation`; `panel.toggle_horizontal_split` (TC 11's
+/// "Horizontal panels", palette only -- TC has no default key for it)
+/// switches between the two. `splitter_ratio` is the first panel's share
+/// in either arrangement, and `Ctrl+Left`/`Ctrl+Right` move the splitter
+/// in both: Left shrinks the first (left or top) panel, Right grows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PanelOrientation {
+    /// Left and right of a vertical splitter (the default).
+    #[default]
+    SideBySide,
+    /// One above the other, split by a horizontal bar.
+    Stacked,
+}
+
+impl PanelOrientation {
+    /// The `settings.toml` value; anything unknown reads as the default.
+    fn from_settings_str(value: &str) -> Self {
+        match value {
+            "stacked" => Self::Stacked,
+            _ => Self::SideBySide,
+        }
+    }
+
+    fn as_settings_str(self) -> &'static str {
+        match self {
+            Self::SideBySide => "side_by_side",
+            Self::Stacked => "stacked",
+        }
+    }
+
+    fn toggled(self) -> Self {
+        match self {
+            Self::SideBySide => Self::Stacked,
+            Self::Stacked => Self::SideBySide,
+        }
+    }
+
+    /// `ratio` narrowed to what this arrangement allows. Stacked panels
+    /// share the window's height, which is much less than its width, so
+    /// each keeps at least a quarter of it -- room for the header, the
+    /// footer and a few rows in a window of ordinary height.
+    fn clamp_ratio(self, ratio: f32) -> f32 {
+        match self {
+            Self::SideBySide => ratio.clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO),
+            Self::Stacked => ratio.clamp(STACKED_MIN_RATIO, STACKED_MAX_RATIO),
+        }
+    }
+}
+
+/// The app's writers of `settings.toml` (`duet_config::SettingsWriter`)
+/// and of `hotlist.toml`/`session.json` (`duet_config::SerialWriter`):
+/// one of each per app, shared by every window's [`Workspace`], so two
+/// windows never race on the same file and quitting flushes once, not
+/// once per window. A settings save error goes to every open window that
+/// subscribed (each shows the notice once).
+struct Persistence {
+    /// The `settings.toml` the writer was started for; a different path
+    /// (tests redirect `$XDG_CONFIG_HOME` per workspace) starts fresh
+    /// writers.
+    settings_path: Option<PathBuf>,
+    settings: Option<duet_config::SettingsWriter>,
+    state: Option<duet_config::SerialWriter>,
+    error_subscribers: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>>,
+}
+
+impl gpui::Global for Persistence {}
+
+impl Persistence {
+    /// The shared writers for `settings_path` (started on first use, with
+    /// the one quit-time flush registered then), plus a receiver of
+    /// settings save errors for the calling window.
+    fn subscribe(
+        settings_path: Option<PathBuf>,
+        cx: &mut App,
+    ) -> (
+        Option<duet_config::SettingsWriter>,
+        Option<duet_config::SerialWriter>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let fresh = !cx.has_global::<Self>() || cx.global::<Self>().settings_path != settings_path;
+        if fresh {
+            let first = !cx.has_global::<Self>();
+            cx.set_global(Self::start(settings_path));
+            if first {
+                // Quitting waits (at most `QUIT_FLUSH_BUDGET`, on this
+                // thread: gpui gives quit futures only 100 ms) for queued
+                // saves to land. Saves queued after this flush (a window
+                // closing later in the quit) are best-effort.
+                cx.on_app_quit(|cx| {
+                    let persistence = cx.global::<Self>();
+                    let late = duet_config::writer::flush_all(
+                        persistence.settings.as_ref(),
+                        persistence.state.as_ref(),
+                        QUIT_FLUSH_BUDGET,
+                    );
+                    if !late.is_empty() {
+                        tracing::warn!(
+                            target: "duet_ui::workspace",
+                            "quit before these were saved: {}",
+                            late.join(", ")
+                        );
+                    }
+                    async {}
+                })
+                .detach();
+            }
+        }
+        let persistence = cx.global::<Self>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        persistence
+            .error_subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
+        (persistence.settings.clone(), persistence.state.clone(), rx)
+    }
+
+    fn start(settings_path: Option<PathBuf>) -> Self {
+        let error_subscribers: Arc<
+            std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>,
+        > = Arc::default();
+        let subscribers = error_subscribers.clone();
+        let settings = settings_path.clone().and_then(|path| {
+            duet_config::SettingsWriter::spawn(path, move |err| {
+                let message = err.to_string();
+                // Windows that closed drop out here.
+                subscribers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|tx| tx.send(message.clone()).is_ok());
+            })
+            .map_err(|err| {
+                tracing::warn!(
+                    target: "duet_ui::workspace",
+                    "settings writer not started; changes will not be saved: {err}"
+                );
+            })
+            .ok()
+        });
+        // `hotlist.toml` and `session.json` are rewritten whole: one serial
+        // writer, latest content per file, so an older save can never land
+        // after a newer one.
+        let state =
+            duet_config::SerialWriter::spawn("state", |_: &str, _: &duet_config::ConfigError| {})
+                .map_err(|err| {
+                    tracing::warn!(
+                        target: "duet_ui::workspace",
+                        "state writer not started; hotlist and session will not be saved: {err}"
+                    );
+                })
+                .ok();
+        Self {
+            settings_path,
+            settings,
+            state,
+            error_subscribers,
+        }
+    }
+}
+
+/// How long quitting waits for queued settings and state saves.
+const QUIT_FLUSH_BUDGET: Duration = Duration::from_millis(500);
+
+/// The stacked arrangement's ratio range -- see
+/// [`PanelOrientation::clamp_ratio`].
+const STACKED_MIN_RATIO: f32 = 0.25;
+const STACKED_MAX_RATIO: f32 = 0.75;
+
 /// T-4.3.7's "kill -9 restores the full workspace": cursor position and
 /// sort state change far more often (every arrow key, every header
 /// click) than tab structure does. Hooking a dedicated event into every
@@ -634,6 +970,18 @@ const QUICK_VIEW_DEBOUNCE: std::time::Duration = std::time::Duration::from_milli
 pub struct Workspace {
     demo: DemoState,
     focus_handle: FocusHandle,
+    /// Re-renders when the window's decoration mode changes (GPUI
+    /// reports an xdg-decoration reconfigure as an appearance change), so
+    /// Duet's own title bar comes and goes with it -- see
+    /// [`Self::draws_own_title_bar`].
+    _decorations_watch: Subscription,
+    /// The folder the window title last named -- see
+    /// [`Self::sync_window_title`].
+    window_title_dir: Option<PathBuf>,
+    /// Tests only: the decoration mode to render for, since GPUI's test
+    /// window always reports server-side decorations.
+    #[cfg(test)]
+    force_client_decorations: Option<bool>,
     /// Where the trash browser (`Alt+T`, [`Self::open_trash_dialog`]) looks
     /// for per-mount trash roots. `MountScan::System` -- the real mount
     /// table -- everywhere except tests, which set `MountScan::Explicit`
@@ -643,6 +991,14 @@ pub struct Workspace {
     /// like the XDG ones because there is no environment knob for
     /// `/proc/self/mountinfo`; it has to be an explicit policy.
     trash_mount_scan: MountScan,
+    /// Tests only: when set, each trash scan waits for one permit before
+    /// it reads anything, so a test can act while a scan is running.
+    #[cfg(test)]
+    trash_scan_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Tests only: trash scan results that reached the workspace, whether
+    /// used or dropped as stale, so a test can wait for a late one.
+    #[cfg(test)]
+    trash_scan_answers: usize,
     /// T-4.3.4: the path bar in its editing face, when open -- at most one
     /// across both panels (`PathBarState::side` says which); `None` means
     /// both headers show their breadcrumb. See `crate::path_bar`.
@@ -653,8 +1009,11 @@ pub struct Workspace {
     /// has to read the bar entity while it is leased.
     path_bar_previous_focus: Option<FocusHandle>,
 
-    /// The dual-pane splitter's current left-panel fraction of the
-    /// workspace width, `[SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO]`.
+    /// Side by side or stacked (FR-NAV-01); see [`PanelOrientation`].
+    orientation: PanelOrientation,
+    /// The dual-pane splitter's current first-panel (left, or top when
+    /// stacked) fraction of the workspace width (height),
+    /// `[SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO]`.
     /// Authoritative source of truth for the ratio; `resizable_state`
     /// below is rebuilt from it on every *programmatic* (keyboard) change
     /// -- see that field's doc comment for why.
@@ -699,13 +1058,21 @@ pub struct Workspace {
     /// command line is being typed into. Updated in `render`.
     last_active_side: PanelSide,
 
-    /// `~/.config/duet/settings.toml` (or `None` if `$HOME`/
-    /// `$XDG_CONFIG_HOME` can't be resolved -- splitter-ratio persistence
-    /// is then skipped, not fatal).
-    settings_path: Option<PathBuf>,
+    /// The one writer of `~/.config/duet/settings.toml` while the app
+    /// runs (`duet_config::SettingsWriter`): the splitter ratio, the
+    /// panel orientation and column layouts go through it as patches, so
+    /// overlapping saves cannot lose a change and a file that does not
+    /// parse is never replaced. `None` if `$HOME`/`$XDG_CONFIG_HOME`
+    /// can't be resolved -- persistence is then skipped, not fatal.
+    settings_writer: Option<duet_config::SettingsWriter>,
+    /// The serial writer of `hotlist.toml` and `session.json`
+    /// (`duet_config::SerialWriter`): latest content per file wins, saves
+    /// never overtake each other. `None` only if its thread could not
+    /// start.
+    state_writer: Option<duet_config::SerialWriter>,
 
     /// `~/.local/state/duet/session.json` (or `None` for the same reason
-    /// `settings_path` can be) -- T-4.3.2's tab-list persistence. Every
+    /// `settings_writer` can be) -- T-4.3.2's tab-list persistence. Every
     /// structural tab change and every real directory change in either
     /// panel re-saves this (see [`Self::new`]'s `cx.observe` calls and
     /// `crate::file_table::FileTableEvent::DirectoryChanged`'s doc
@@ -795,9 +1162,9 @@ pub struct Workspace {
     /// Which panel a palette-invoked tab command applies to -- captured
     /// once, at `open_command_palette` time (before focus moves onto the
     /// palette's own query input, at which point neither panel would
-    /// read as focused any more). Defaults to the left panel if,
-    /// somehow, neither panel had focus when the palette opened (e.g. it
-    /// was invoked while the command line had focus).
+    /// read as focused any more). When neither panel had focus as the
+    /// palette opened (it was invoked from the command line, say), the
+    /// active panel (`focused_panel_side`'s fallback).
     palette_target_panel: PanelSide,
 
     /// `~/.config/duet/hotlist.toml`, or `None` if `$HOME`/
@@ -954,7 +1321,7 @@ pub struct Workspace {
     /// `operations.confirm_delete` (`"always"` | `"non_empty_dirs"` |
     /// `"never"`), read once at startup the same way every other
     /// `settings.toml`-derived field in this struct is (see
-    /// `load_confirm_delete_policy`). Kept as the raw string, matching
+    /// `StartupConfig`). Kept as the raw string, matching
     /// `duet_config::Operations`'s own representation -- there is no
     /// `duet-ui`-side enum for it and one value's worth of `match` doesn't
     /// earn one.
@@ -966,8 +1333,11 @@ pub struct Workspace {
     /// defensive fallback to permanent, not an error). Irrelevant to
     /// Shift+F8, which forces permanent regardless.
     delete_default_permanent: bool,
+    /// `appearance.reduce_motion`, read once at startup: whether the
+    /// operation manager's indeterminate bar stays still.
+    reduce_motion: bool,
     /// `operations.default_conflict_policy`, read once at startup (see
-    /// `load_default_conflict_choice`): the choice the F5/F6 dialog opens
+    /// `StartupConfig`): the choice the F5/F6 dialog opens
     /// with.
     default_conflict_choice: ConflictChoice,
 
@@ -1123,6 +1493,18 @@ pub(crate) enum NoticeLevel {
     Error,
 }
 
+/// The toast after copy names / copy paths. Whole sentences per count
+/// (one message id each once Fluent lands, T-9.1.14), never assembled
+/// from fragments.
+fn copied_text_notice(count: usize, names_only: bool) -> String {
+    match (names_only, count) {
+        (true, 1) => "Copied 1 name".to_string(),
+        (true, n) => format!("Copied {n} names"),
+        (false, 1) => "Copied 1 path".to_string(),
+        (false, n) => format!("Copied {n} paths"),
+    }
+}
+
 /// One deferred toast -- see [`Workspace::pending_notice`]'s doc comment
 /// for why these queue instead of overwriting.
 pub(crate) struct PendingNotice {
@@ -1162,79 +1544,81 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
         tokio_handle: tokio::runtime::Handle,
+        startup: StartupConfig,
     ) -> Self {
-        let settings_path = duet_config::paths::settings_path().ok();
-        let splitter_ratio = settings_path
-            .as_deref()
-            .map(load_splitter_ratio)
-            .unwrap_or(0.5)
+        let StartupConfig {
+            settings_path,
+            settings,
+            session_path,
+            left_tabs: (left_tabs, left_active),
+            right_tabs: (right_tabs, right_active),
+            session_notice: pending_notice,
+            hotlist_path,
+            hotlist_entries,
+            state_dir,
+            recovery_reports,
+            recovery_scan_notice,
+            themes: _,
+        } = startup;
+        let orientation = panel_orientation(&settings);
+        // The stored ratio, raw; the stacked range applies when drawing
+        // (`Self::effective_ratio`), so stacking never rewrites it.
+        let splitter_ratio = settings
+            .panels
+            .splitter_ratio
             .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
-        let file_table_settings = FileTableSettings {
-            mouse_mode: settings_path
-                .as_deref()
-                .map(load_mouse_mode)
-                .unwrap_or_default(),
-            quick_search_default_mode: settings_path
-                .as_deref()
-                .map(load_quick_search_default_mode)
-                .unwrap_or_default(),
-            quick_search_idle_timeout: settings_path
-                .as_deref()
-                .map(load_quick_search_idle_timeout)
-                .unwrap_or(Duration::from_millis(1200)),
-            default_view: settings_path
-                .as_deref()
-                .map(load_default_view)
-                .unwrap_or_default(),
-            remember_view_per_tab: settings_path
-                .as_deref()
-                .map(load_remember_view_per_tab)
-                .unwrap_or(true),
-        };
+        // The app-wide writers (one per app, not per window, so windows
+        // never race each other on the same file); a failed settings save
+        // is surfaced once as a notice (the loop below). The change is
+        // then dropped, and the next one is written once the file is
+        // fixed.
+        let (settings_writer, state_writer, mut errors_rx) =
+            Persistence::subscribe(settings_path.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            while let Some(err) = errors_rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    ws.push_pending_notice(
+                        NoticeLevel::Warning,
+                        format!(
+                            "Couldn't save the setting -- settings.toml can't be \
+                             read: {err}. Fix the file; Duet will not change it \
+                             until then."
+                        ),
+                        cx,
+                    );
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let file_table_settings = file_table_settings(&settings);
         // T-4.2.4: the one column layout every tab in both panels renders
         // from (see `columns.rs`), read once from `[panels.layouts.full]`
         // (built-in default when absent or unusable). Owned by the two
         // `Panel`s (every tab holds a handle); observed here to persist
-        // each change any table publishes to `settings.toml`, off the UI
-        // thread, exactly like `splitter_ratio`.
-        let column_layouts = cx.new(|_| {
-            ColumnLayoutStore::new(
-                settings_path
-                    .as_deref()
-                    .map(load_column_layout)
-                    .unwrap_or_default(),
-            )
-        });
+        // each change any table publishes to `settings.toml` through the
+        // settings writer, like `splitter_ratio`.
+        let column_layouts = cx.new(|_| ColumnLayoutStore::new(column_layout(&settings)));
         cx.observe(&column_layouts, |this, store, cx| {
             let layout = store.read(cx).full().to_config();
-            this.persist_column_layout(layout, cx);
+            this.persist_column_layout(layout);
         })
         .detach();
         // T-5.2.6: the two `[operations]`/`[trash]` values F8 needs, read
         // once here alongside every other `settings.toml`-derived default.
-        let confirm_delete = settings_path
-            .as_deref()
-            .map(load_confirm_delete_policy)
-            .unwrap_or_else(|| duet_config::Settings::default().operations.confirm_delete);
-        let delete_default_permanent = settings_path
-            .as_deref()
-            .map(load_delete_default_permanent)
-            .unwrap_or(false);
-        let default_conflict_choice = settings_path
-            .as_deref()
-            .map(load_default_conflict_choice)
-            .unwrap_or(ConflictChoice::Ask);
-        let restore_selection_after_operation = settings_path
-            .as_deref()
-            .map(load_restore_selection_after_operation)
-            .unwrap_or(true);
+        let confirm_delete = settings.operations.confirm_delete.clone();
+        let delete_default_permanent = delete_default_permanent(&settings);
+        let reduce_motion = settings.appearance.reduce_motion;
+        let default_conflict_choice =
+            ConflictChoice::from_setting(&settings.operations.default_conflict_policy);
+        let restore_selection_after_operation =
+            settings.selection.restore_selection_after_operation;
 
         // T-5.3.5: the command line runs `terminal.shell` with the active
         // panel's directory as cwd; its history lives under the state dir.
-        let shell = settings_path
-            .as_deref()
-            .map(load_shell)
-            .unwrap_or_else(|| crate::command_line::resolve_shell("$SHELL"));
+        let shell = crate::command_line::resolve_shell(&settings.terminal.shell);
         let history_path = duet_config::paths::cmdline_history_path().ok();
         let mask_history =
             crate::mask_dialog::MaskHistoryStore::new(duet_config::paths::mask_history_path().ok());
@@ -1281,11 +1665,10 @@ impl Workspace {
         });
 
         // T-4.2.1: the process's current directory is every fallback tab's
-        // fallback directory -- same directory the T-4.1.1 executor-wiring
-        // demo below counts, so the status bar's "N entries in <dir>" line
-        // and a freshly-installed left panel's actual row count are
-        // checkable against each other.
-        let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // fallback directory (`StartupConfig::load`) -- same directory the
+        // T-4.1.1 executor-wiring demo below counts, so the status bar's
+        // "N entries in <dir>" line and a freshly-installed left panel's
+        // actual row count are checkable against each other.
 
         // T-4.3.2: both panels are real now (the right one was still
         // `placeholder_panel` through T-4.2.x -- closing that gap landed
@@ -1302,16 +1685,8 @@ impl Workspace {
         // failed to load (corrupt JSON, a schema version this build
         // predates, permission denied, ...) is a real "we lost your
         // session" event, surfaced via `pending_notice` once a window
-        // exists to show it in (see that field's doc comment).
-        let session_path = duet_config::paths::session_path().ok();
-        let (session, pending_notice) = session_path
-            .as_deref()
-            .map(load_session_with_notice)
-            .unwrap_or((None, None));
-        let (left_tabs, left_active) =
-            resolve_panel_session(session.as_ref().map(|s| &s.left), &initial_dir);
-        let (right_tabs, right_active) =
-            resolve_panel_session(session.as_ref().map(|s| &s.right), &initial_dir);
+        // exists to show it in (see that field's doc comment). All of it
+        // was read by `StartupConfig::load`, before the window opened.
 
         let left_panel = cx.new(|cx| {
             Panel::new(
@@ -1387,11 +1762,7 @@ impl Workspace {
         // story as `palette_index` -- every add/remove/reorder updates
         // `hotlist_entries` and `hotlist_path` in lockstep from then on
         // (see `Self::persist_hotlist`), so there's nothing to re-read.
-        let hotlist_path = duet_config::paths::hotlist_path().ok();
-        let hotlist_entries = hotlist_path
-            .as_deref()
-            .map(load_hotlist_entries)
-            .unwrap_or_default();
+        // Read by `StartupConfig::load`.
 
         // T-4.3.7's original notice (see `pending_notice`'s doc comment)
         // becomes the queue's first, possible entry.
@@ -1415,22 +1786,13 @@ impl Workspace {
             queue_events_tx,
             tokio_handle.clone(),
         ));
-        let state_dir = duet_config::paths::duet_state_dir().ok();
 
         // T-5.2.5: the startup interrupted-operation recovery scan
-        // (FR-OPS-07) -- synchronous, like every other startup-time load
-        // in this constructor (`load_session_with_notice`,
-        // `load_hotlist_entries`, ...): `JournalReader::scan` only ever
-        // reads a handful of small journal files, and there is no live
-        // `Window` yet for an async round-trip to hand a result back into
-        // anyway. Folded into `pending_notice` exactly the way T-4.3.7's
+        // (FR-OPS-07), run by `StartupConfig::load` before the window
+        // opened. Folded into `pending_notice` exactly the way T-4.3.7's
         // own `session.json` load failure is -- "a file that exists and
         // failed to load is a real event" applies just as much to a
         // corrupt journal as to a corrupt session file.
-        let (recovery_reports, recovery_scan_notice) = state_dir
-            .as_deref()
-            .map(scan_startup_recovery_reports)
-            .unwrap_or_default();
         if let Some(message) = recovery_scan_notice {
             pending_notice.push(PendingNotice {
                 level: NoticeLevel::Error,
@@ -1601,8 +1963,13 @@ impl Workspace {
             demo: DemoState::Loading,
             focus_handle: cx.focus_handle(),
             trash_mount_scan: MountScan::System,
+            #[cfg(test)]
+            trash_scan_gate: None,
+            #[cfg(test)]
+            trash_scan_answers: 0,
             path_bar: None,
             path_bar_previous_focus: None,
+            orientation,
             splitter_ratio,
             resizable_state: cx.new(|_| ResizableState::default()),
             left_panel,
@@ -1610,7 +1977,8 @@ impl Workspace {
             function_keys: function_bar::build_function_bar(),
             command_line,
             last_active_side: PanelSide::Left,
-            settings_path,
+            settings_writer,
+            state_writer,
             session_path,
             pending_notice,
             pending_focus_restore: None,
@@ -1656,6 +2024,7 @@ impl Workspace {
             search_memory: SearchMemory::default(),
             confirm_delete,
             delete_default_permanent,
+            reduce_motion,
             default_conflict_choice,
             tokio_handle: tokio_handle.clone(),
             queue,
@@ -1672,7 +2041,45 @@ impl Workspace {
             pending_conflict_requests: std::collections::VecDeque::new(),
             conflict_resolver,
             theme: None,
+            _decorations_watch: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            window_title_dir: None,
+            #[cfg(test)]
+            force_client_decorations: None,
         }
+    }
+
+    /// Keeps the window title at "Duet — <active panel's folder>", as TC
+    /// names its window after the source path; what the compositor's
+    /// title bar and the task switcher show. Compares one path per frame
+    /// and formats only when it changed.
+    fn sync_window_title(&mut self, window: &mut Window, cx: &App) {
+        let panel = match self.active_side(cx) {
+            PanelSide::Left => &self.left_panel,
+            PanelSide::Right => &self.right_panel,
+        };
+        let table = panel.read(cx).active_table().read(cx);
+        let dir = table.current_dir();
+        if self.window_title_dir.as_deref() == Some(dir) {
+            return;
+        }
+        window.set_window_title(&window_title(dir));
+        self.window_title_dir = Some(dir.to_path_buf());
+    }
+
+    /// Whether this window draws Duet's own title bar: only when the
+    /// compositor left the decorations to the client. GPUI asks for
+    /// server-side decorations by default (xdg-decoration on Wayland,
+    /// `_MOTIF_WM_HINTS` on X11); COSMIC, KDE and most X11 window managers
+    /// grant them and draw their own title bar, so a second one inside
+    /// the window was redundant (G3 UAT round 2). GNOME's Mutter offers no
+    /// xdg-decoration, so the window stays client-decorated there and the
+    /// bar below provides move, maximise and the window buttons.
+    fn draws_own_title_bar(&self, window: &Window) -> bool {
+        #[cfg(test)]
+        if let Some(client) = self.force_client_decorations {
+            return client;
+        }
+        duet_widgets::compat::is_client_decorated(window)
     }
 
     /// `ws.theme_mut()` is used only by [`crate::theme_controller`]'s live
@@ -1684,18 +2091,53 @@ impl Workspace {
             .expect("ThemeController::install must run before any live theme callback fires")
     }
 
-    /// `Ctrl+Left`/`Ctrl+Right`: nudges `splitter_ratio` by
-    /// `SPLITTER_KEYBOARD_STEP` and forces a fresh `resizable_state` (see
-    /// that field's doc comment for why a fresh entity is required).
+    /// `mode`'s theme file as last read, for the theme controller's
+    /// light/dark switch.
+    pub(crate) fn theme_files(
+        &self,
+        mode: duet_widgets::theme::ThemeMode,
+    ) -> Option<&crate::theme_controller::ThemeFile> {
+        self.theme
+            .as_ref()
+            .and_then(|theme| theme.files().get(mode))
+    }
+
+    /// `Ctrl+Shift+Left`/`Ctrl+Shift+Right` (and `Up`/`Down`): nudges
+    /// `splitter_ratio` by `SPLITTER_KEYBOARD_STEP` and forces a fresh
+    /// `resizable_state` (see that field's doc comment for why a fresh
+    /// entity is required).
+    /// Starts from the ratio as drawn ([`Self::effective_ratio`]), so a
+    /// stacked panel moves on the first press even when the stored
+    /// side-by-side ratio is outside the stacked range.
     fn resize_splitter_by(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let new_ratio = (self.splitter_ratio + delta).clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
+        let new_ratio = self.orientation.clamp_ratio(self.effective_ratio() + delta);
         if (new_ratio - self.splitter_ratio).abs() < f32::EPSILON {
             return;
         }
         self.splitter_ratio = new_ratio;
         self.resizable_state = cx.new(|_| ResizableState::default());
-        self.persist_splitter_ratio(cx);
+        self.persist_splitter_ratio();
         cx.notify();
+    }
+
+    /// `panel.toggle_horizontal_split` (FR-NAV-01): switches between
+    /// side-by-side and stacked panels. The stored ratio is kept as it
+    /// is (stacked panels draw it narrowed to their range, see
+    /// [`Self::effective_ratio`]), so toggling back restores the
+    /// side-by-side split. The widget's stored pixel sizes belong to the
+    /// old axis, so `resizable_state` is replaced the same way a keyboard
+    /// resize replaces it. Saved through the settings writer.
+    fn toggle_panel_orientation(&mut self, cx: &mut Context<Self>) {
+        self.orientation = self.orientation.toggled();
+        self.resizable_state = cx.new(|_| ResizableState::default());
+        self.save_setting(orientation_patch(self.orientation));
+        cx.notify();
+    }
+
+    /// The first panel's share as drawn: the stored ratio, narrowed to
+    /// the current arrangement's range.
+    fn effective_ratio(&self) -> f32 {
+        self.orientation.clamp_ratio(self.splitter_ratio)
     }
 
     /// After a mouse drag completes, reconcile `splitter_ratio` from the
@@ -1707,51 +2149,31 @@ impl Workspace {
         if let [left, right] = sizes[..] {
             let total = left + right;
             if f32::from(total) > 0.0 {
-                self.splitter_ratio = (left / total).clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
-                self.persist_splitter_ratio(cx);
+                self.splitter_ratio = self.orientation.clamp_ratio(left / total);
+                self.persist_splitter_ratio();
             }
         }
     }
 
-    /// Saves `splitter_ratio` to `settings.toml` off the UI thread
-    /// (design.md §8.2: "main thread does no I/O, ever"). Best-effort: a
-    /// failure is logged, never surfaced as a crash -- losing the
-    /// persisted ratio for one session is not worth interrupting the user
-    /// over.
-    fn persist_splitter_ratio(&self, cx: &mut Context<Self>) {
-        let Some(path) = self.settings_path.clone() else {
-            return;
-        };
-        let ratio = self.splitter_ratio;
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = save_splitter_ratio(&path, ratio) {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "failed to persist splitter ratio: {err}"
-                    );
-                }
-            })
-            .detach();
+    /// Queues `patch` on the settings writer (`duet_config::writer`):
+    /// no I/O here (design.md §8.2, "main thread does no I/O, ever"). A
+    /// failed save is reported once as a notice and retried with the
+    /// next change; without a resolvable `settings.toml` path nothing is
+    /// saved.
+    fn save_setting(&self, patch: duet_config::SettingsPatch) {
+        if let Some(writer) = &self.settings_writer {
+            writer.send(patch);
+        }
     }
 
-    /// Saves the Full-view column layout to `settings.toml` off the UI
-    /// thread -- same best-effort contract as
-    /// [`Self::persist_splitter_ratio`].
-    fn persist_column_layout(&self, layout: duet_config::ColumnLayout, cx: &mut Context<Self>) {
-        let Some(path) = self.settings_path.clone() else {
-            return;
-        };
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = save_column_layout(&path, crate::columns::FULL_VIEW, &layout) {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "failed to persist column layout: {err}"
-                    );
-                }
-            })
-            .detach();
+    /// Saves `splitter_ratio` -- see [`Self::save_setting`].
+    fn persist_splitter_ratio(&self) {
+        self.save_setting(splitter_ratio_patch(self.splitter_ratio));
+    }
+
+    /// Saves the Full-view column layout -- see [`Self::save_setting`].
+    fn persist_column_layout(&self, layout: duet_config::ColumnLayout) {
+        self.save_setting(column_layout_patch(crate::columns::FULL_VIEW, &layout));
     }
 
     /// `Tab` (`focus.other_panel`): moves keyboard focus to whichever
@@ -1815,16 +2237,9 @@ impl Workspace {
             return;
         }
 
-        self.palette_target_panel = if self
-            .right_panel
-            .read(cx)
-            .active_focus_handle(cx)
-            .is_focused(window)
-        {
-            PanelSide::Right
-        } else {
-            PanelSide::Left
-        };
+        // The palette is not open yet, so this is the focused panel, or
+        // the active one when the focus is elsewhere (the command line).
+        self.palette_target_panel = self.focused_panel_side(window, cx);
         self.palette_previous_focus = window.focused(cx);
 
         let index = self.palette_index.clone();
@@ -1915,24 +2330,32 @@ impl Workspace {
                     .update(cx, |cl, cx| cl.replace_text(String::new(), window, cx));
                 true
             }
+            "cmdline.interrupt" => {
+                self.command_line.update(cx, |cl, cx| cl.interrupt(cx));
+                true
+            }
+            "cmdline.end_input" => {
+                self.command_line.update(cx, |cl, cx| cl.end_input(cx));
+                true
+            }
             "clipboard.copy" => {
-                self.copy_files_to_clipboard(false, window, cx);
+                self.copy_files_to_clipboard(self.palette_target_panel, false, window, cx);
                 true
             }
             "clipboard.cut" => {
-                self.copy_files_to_clipboard(true, window, cx);
+                self.copy_files_to_clipboard(self.palette_target_panel, true, window, cx);
                 true
             }
             "clipboard.paste" => {
-                self.paste_files_from_clipboard(window, cx);
+                self.paste_files_from_clipboard(self.palette_target_panel, window, cx);
                 true
             }
             "clipboard.copy_path" => {
-                self.copy_text_to_clipboard(false, window, cx);
+                self.copy_text_to_clipboard(self.palette_target_panel, false, window, cx);
                 true
             }
             "clipboard.copy_name" => {
-                self.copy_text_to_clipboard(true, window, cx);
+                self.copy_text_to_clipboard(self.palette_target_panel, true, window, cx);
                 true
             }
             "file.open_default" => {
@@ -1945,6 +2368,38 @@ impl Workspace {
             }
             "panel.quick_view" => {
                 self.toggle_quick_view(window, cx);
+                true
+            }
+            "panel.toggle_horizontal_split" => {
+                self.toggle_panel_orientation(cx);
+                true
+            }
+            "panel.resize_splitter_left" => {
+                self.resize_splitter_by(-SPLITTER_KEYBOARD_STEP, cx);
+                true
+            }
+            "panel.resize_splitter_right" => {
+                self.resize_splitter_by(SPLITTER_KEYBOARD_STEP, cx);
+                true
+            }
+            "panel.transfer_left" => {
+                self.transfer_from(self.palette_target_panel, PanelSide::Left, window, cx);
+                true
+            }
+            "panel.transfer_right" => {
+                self.transfer_from(self.palette_target_panel, PanelSide::Right, window, cx);
+                true
+            }
+            "trash.open_browser" => {
+                // The palette restores its saved focus when it closes,
+                // right after this returns, so the browser must keep the
+                // keyboard; Esc on the browser goes back to that panel
+                // rather than to the closed palette.
+                let was_open = self.trash_dialog.is_some();
+                self.open_trash_dialog(window, cx);
+                if !was_open && self.trash_dialog.is_some() {
+                    self.trash_dialog_previous_focus = self.palette_previous_focus.take();
+                }
                 true
             }
             "tool.search" => {
@@ -2028,6 +2483,10 @@ impl Workspace {
                 panel.update(cx, |panel, cx| panel.toggle_lock_dir_change(cx));
                 true
             }
+            "tab.goto_locked_dir" => {
+                panel.update(cx, |panel, cx| panel.go_to_locked_dir(window, cx));
+                true
+            }
             "tab.move_left" => {
                 panel.update(cx, |panel, cx| panel.move_active_left(cx));
                 true
@@ -2087,11 +2546,15 @@ impl Workspace {
         self.close_command_palette(window, cx);
     }
 
-    /// Which panel is currently focused -- the same capture-at-invocation
-    /// logic `open_command_palette` already established for
-    /// `palette_target_panel`, reused here for both `open_hotlist` and
-    /// `AddCurrentDirToHotlist` (which needs the same answer without
-    /// opening the overlay at all).
+    /// The panel a panel-targeted command acts on: the panel whose table
+    /// has the focus; from inside the quick view, the panel it follows.
+    /// When neither holds the focus (the palette, the command line, a
+    /// dialog, a context menu, nothing at all), the panel the user is
+    /// working in: `palette_target_panel` while the palette is open,
+    /// else [`Self::active_side`] -- the panel whose header shows as
+    /// active. It never falls back to a fixed side: a fixed left
+    /// fallback sent the right panel's "Open With…", copy names/paths and
+    /// clipboard commands to the left panel (G3 UAT).
     fn focused_panel_side(&self, window: &Window, cx: &App) -> PanelSide {
         if self
             .right_panel
@@ -2113,8 +2576,10 @@ impl Workspace {
             // T-5.3.8: commands from inside the preview act on the panel
             // whose cursor it follows.
             qv.side.other()
+        } else if self.command_palette.is_some() {
+            self.palette_target_panel
         } else {
-            PanelSide::Left
+            self.active_side(cx)
         }
     }
 
@@ -2176,11 +2641,20 @@ impl Workspace {
     /// active tab to `dir`, then closes the overlay. Goes through
     /// `FileTable::navigate_to_path` (T-4.3.5's own new entry point --
     /// `navigate_to` itself is private to `file_table`'s module).
-    /// T-5.3.3 `Ctrl+C` / `Ctrl+X`: the focused panel's selection (or
-    /// cursor entry) goes on the system clipboard as files; a cut marks
-    /// them dimmed until pasted.
-    fn copy_files_to_clipboard(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = match self.focused_panel_side(window, cx) {
+    /// T-5.3.3 `Ctrl+C` / `Ctrl+X`: `side`'s selection (or cursor entry)
+    /// goes on the system clipboard as files; a cut marks them dimmed
+    /// until pasted. `side` is the focused panel for a key, the panel
+    /// captured when the palette opened for a palette entry (the palette
+    /// holds focus while it runs one, so `focused_panel_side` would
+    /// answer the left panel whatever the user was in).
+    fn copy_files_to_clipboard(
+        &mut self,
+        side: PanelSide,
+        cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
@@ -2204,15 +2678,18 @@ impl Workspace {
         cx.notify();
     }
 
-    /// `clipboard.copy_path` / `clipboard.copy_name`: the selection as
-    /// text, one per line.
+    /// `clipboard.copy_path` / `clipboard.copy_name`: `side`'s selection
+    /// (or cursor entry) as text, one per line with no trailing newline
+    /// (so a paste into a shell prompt does not run it). `side` as for
+    /// `copy_files_to_clipboard`.
     fn copy_text_to_clipboard(
         &mut self,
+        side: PanelSide,
         names_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let panel = match self.focused_panel_side(window, cx) {
+        let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
@@ -2230,24 +2707,35 @@ impl Workspace {
             } else {
                 path.to_string_lossy().into_owned()
             };
+            if !text.is_empty() {
+                text.push('\n');
+            }
             text.push_str(&line);
-            text.push('\n');
         }
         clipboard::write_text(cx, text);
+        window.push_notification(
+            Notification::info(copied_text_notice(paths.len(), names_only)),
+            cx,
+        );
         cx.notify();
     }
 
     /// T-5.3.3 `Ctrl+V`: the files on the system clipboard are copied
-    /// (or moved, after a cut) into the focused panel's directory through
+    /// (or moved, after a cut) into `side`'s directory through
     /// the same planner and queue the F5/F6 dialog uses, conflicts going
     /// to the interactive resolver. A cut is cleared once its move is
     /// queued, as Nautilus does.
-    fn paste_files_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn paste_files_from_clipboard(
+        &mut self,
+        side: PanelSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(files) = clipboard::read_files(cx) else {
             window.push_notification(Notification::info("The clipboard holds no files."), cx);
             return;
         };
-        let panel = match self.focused_panel_side(window, cx) {
+        let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
@@ -2395,8 +2883,9 @@ impl Workspace {
         }
         let (tx, rx) = tokio::sync::oneshot::channel::<(Vec<String>, Vec<launcher::AppChoice>)>();
         let lookup_paths = paths.clone();
+        let source = launcher::TablesSource::current(cx);
         self.tokio_handle.spawn(async move {
-            let tables = launcher::tables();
+            let tables = source.resolve();
             let _ = tx.send(launcher::choices_for_many(&tables, &lookup_paths));
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -2431,7 +2920,13 @@ impl Workspace {
                         cx,
                     )
                 });
-                state.update(cx, |state, cx| state.focus(window, cx));
+                state.update(cx, |state, cx| {
+                    // The list's own index, not just the delegate's:
+                    // `ListState` only confirms on Enter with one set, so
+                    // without this Enter did nothing until an arrow key.
+                    state.set_selected_index(Some(IndexPath::new(0)), window, cx);
+                    state.focus(window, cx);
+                });
                 this.open_with = Some(state);
                 cx.notify();
             });
@@ -2459,8 +2954,9 @@ impl Workspace {
     ) {
         self.close_open_with(window, cx);
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let source = launcher::TablesSource::current(cx);
         self.tokio_handle.spawn(async move {
-            let tables = launcher::tables();
+            let tables = source.resolve();
             let result = launcher::plans_for_choice_many(&tables, &id, &paths)
                 .and_then(|plans| launcher::launch_all(&plans));
             let _ = tx.send(result);
@@ -2615,30 +3111,25 @@ impl Workspace {
         self.persist_hotlist(cx);
     }
 
-    /// Writes `self.hotlist_entries` to `hotlist_path` off the UI thread,
-    /// matching `persist_session`'s own "best-effort, log on failure,
-    /// never a crash" pattern. Called after every add/remove/reorder.
-    fn persist_hotlist(&self, cx: &mut Context<Self>) {
-        let Some(path) = self.hotlist_path.clone() else {
+    /// Writes `self.hotlist_entries` to `hotlist_path` through the state
+    /// writer (off the UI thread; the latest list wins). Best-effort: a
+    /// failure is logged, never a crash. Called after every
+    /// add/remove/reorder.
+    fn persist_hotlist(&self, _cx: &mut Context<Self>) {
+        let (Some(path), Some(writer)) = (self.hotlist_path.clone(), &self.state_writer) else {
             return;
         };
         let entries = self.hotlist_entries.clone();
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = save_hotlist_entries(&path, &entries) {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "failed to save hotlist.toml: {err}"
-                    );
-                }
-            })
-            .detach();
+        writer.send("hotlist.toml", move || {
+            save_hotlist_entries(&path, &entries)
+        });
     }
 
     /// Gathers both panels' *live* tab lists (real current directories,
     /// not whatever was last saved -- see `Panel::snapshot`'s doc comment)
-    /// and writes them to `session.json` off the UI thread, matching
-    /// [`Self::persist_splitter_ratio`]'s pattern exactly. Called by the
+    /// and writes them to `session.json` through the state writer (off
+    /// the UI thread; the latest session wins, so a save that took long
+    /// can never overwrite a newer one). Called by the
     /// `cx.observe` subscriptions [`Self::new`] sets up on both panels, so
     /// this fires on every structural tab change and every real directory
     /// change in either panel -- see the `session_path` field's doc
@@ -2653,16 +3144,11 @@ impl Workspace {
             left: self.left_panel.read(cx).snapshot(cx),
             right: self.right_panel.read(cx).snapshot(cx),
         };
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = duet_config::session::save(&path, &session) {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "failed to persist session: {err}"
-                    );
-                }
-            })
-            .detach();
+        if let Some(writer) = &self.state_writer {
+            writer.send("session.json", move || {
+                duet_config::session::save(&path, &session)
+            });
+        }
     }
 
     /// Pushes one deferred toast and wakes the next render -- the
@@ -3809,18 +4295,17 @@ impl Workspace {
         cx.notify();
     }
 
-    /// `trash.open_browser` (`Alt+T`): scans the real trash
-    /// (`duet_ops::list_trash_entries`) off the UI thread and, once that
-    /// succeeds, shows T-5.3.2 phase 2's browser dialog. See
-    /// `crate::trash_dialog`'s module doc comment for why this is
-    /// asynchronous (unlike `open_delete_dialog`'s synchronous directory
-    /// check) and for why an empty scan still opens the dialog rather than
-    /// silently declining to.
+    /// `trash.open_browser` (`Alt+T`, or the palette): opens T-5.3.2
+    /// phase 2's browser at once, in its "Reading the trash…" state, and
+    /// scans the real trash (`duet_ops::list_trash_entries`) off the UI
+    /// thread to fill it in. See `crate::trash_dialog`'s module doc
+    /// comment for why this is asynchronous and for why an empty scan
+    /// still shows the dialog ("Trash is empty").
     ///
-    /// A no-op if the dialog is already open, or if `$XDG_DATA_HOME` can't
-    /// even be resolved (the same rare XDG-resolution failure every other
-    /// path in this file tolerates) -- both surfaced the same way every
-    /// sibling "can't even start" case is: a toast, not a panic.
+    /// A no-op if the dialog is already open. `$XDG_DATA_HOME` that can't
+    /// be resolved, or a scan that fails, is a toast (the dialog closes
+    /// again on a failed scan); a result that arrives after the user
+    /// closed the dialog is dropped.
     fn open_trash_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.trash_dialog.is_some() {
             return;
@@ -3835,59 +4320,61 @@ impl Workspace {
                 return;
             }
         };
+        let dialog = self.show_trash_dialog(window, cx);
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mounts = self.trash_mount_scan.clone();
+        #[cfg(test)]
+        let gate = self.trash_scan_gate.clone();
         self.tokio_handle.spawn(async move {
-            let result = list_trash_entries_with_mounts(&xdg_data_home, &mounts);
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("never closed").forget();
+            }
+            let result = list_trash_with_mounts(&xdg_data_home, &mounts);
             let _ = tx.send(result);
         });
         let weak_workspace = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
                 let outcome = rx.await;
-                let _ =
-                    weak_workspace.update_in(
-                        cx,
-                        |this: &mut Workspace, window, cx| match outcome {
-                            Ok(Ok(mut entries)) => {
-                                entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_at));
-                                this.show_trash_dialog(entries, window, cx);
-                            }
-                            Ok(Err(err)) => {
-                                this.push_pending_notice(
-                                    NoticeLevel::Error,
-                                    format!("Couldn't read the trash: {err}"),
-                                    cx,
-                                );
-                            }
-                            Err(_) => {
-                                this.push_pending_notice(
-                                    NoticeLevel::Error,
-                                    "The trash scan task was dropped before completing."
-                                        .to_string(),
-                                    cx,
-                                );
-                            }
-                        },
-                    );
+                let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
+                    #[cfg(test)]
+                    {
+                        this.trash_scan_answers += 1;
+                    }
+                    if this.trash_dialog.as_ref() != Some(&dialog) {
+                        return; // closed (or reopened) while scanning
+                    }
+                    let message = match outcome {
+                        Ok(Ok(listing)) => {
+                            let unreadable = listing
+                                .unreadable
+                                .iter()
+                                .map(crate::trash_dialog::trash_read_error)
+                                .collect();
+                            dialog.update(cx, |dialog, cx| {
+                                dialog.finish_loading(listing.entries, unreadable, cx)
+                            });
+                            return;
+                        }
+                        Ok(Err(err)) => crate::trash_dialog::trash_read_error(&err),
+                        Err(_) => "Couldn't read the trash. Try again.".to_string(),
+                    };
+                    this.close_trash_dialog(window, cx);
+                    this.push_pending_notice(NoticeLevel::Error, message, cx);
+                });
             })
             .detach();
     }
 
-    /// Constructs, stores and focuses the trash dialog --
-    /// [`Self::open_trash_dialog`]'s one "actually show it" path, reached
-    /// only from that method's own scan continuation (which always has a
-    /// live `Window` -- see `crate::trash_dialog`'s module doc comment).
+    /// Constructs, stores and focuses the trash dialog in its loading
+    /// state -- [`Self::open_trash_dialog`]'s "show it" half.
     fn show_trash_dialog(
         &mut self,
-        entries: Vec<TrashEntry>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if self.trash_dialog.is_some() {
-            return;
-        }
+    ) -> Entity<TrashDialogState> {
         self.trash_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
         let tokio_handle = self.tokio_handle.clone();
@@ -3896,7 +4383,7 @@ impl Workspace {
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
         let state = cx.new(|cx| {
             TrashDialogState::new(
-                entries,
+                None,
                 workspace,
                 tokio_handle,
                 queue,
@@ -3906,8 +4393,9 @@ impl Workspace {
                 cx,
             )
         });
-        self.trash_dialog = Some(state);
+        self.trash_dialog = Some(state.clone());
         cx.notify();
+        state
     }
 
     /// Closes T-5.3.2 phase 2's trash browser -- Escape's path. There is
@@ -4387,6 +4875,12 @@ impl Workspace {
         self.job_progress.get(&id).copied()
     }
 
+    /// `appearance.reduce_motion` (read at startup): the operation
+    /// manager keeps its indeterminate bar still when set.
+    pub(crate) fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
     /// `JobEvent::QueuePausedForSpace` (FR-OPS-02, T-5.1.10): records the
     /// pause and shows the generic toast at once, then names the full
     /// filesystem off the UI thread and replaces the toast when the name
@@ -4445,73 +4939,94 @@ impl Workspace {
     fn dual_pane(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let theme = cx.theme();
-        let total = px(900.); // A reasonable initial estimate; the widget's own
-        // canvas-driven `adjust_to_container_size` immediately corrects this to
-        // the real measured width on first layout and on every subsequent
-        // window resize (see `gpui-component-0.5.1/src/resizable/mod.rs`), so
-        // this only affects the very first frame before layout has happened.
-        let left_w = total * self.splitter_ratio;
-        let right_w = total * (1.0 - self.splitter_ratio);
+        // A reasonable initial estimate of the split axis's length; the
+        // widget's own canvas-driven `adjust_to_container_size` immediately
+        // corrects this to the real measured width (height, when stacked)
+        // on first layout and on every subsequent window resize (see
+        // `gpui-component-0.5.1/src/resizable/mod.rs`), so this only
+        // affects the very first frame before layout has happened.
+        let total = match self.orientation {
+            PanelOrientation::SideBySide => px(900.),
+            PanelOrientation::Stacked => px(600.),
+        };
+        let ratio = self.effective_ratio();
+        let left_w = total * ratio;
+        let right_w = total * (1.0 - ratio);
 
         // FR-NAV-02's "active panel indicated by cursor rendering and
-        // header treatment": derived directly from real keyboard focus
-        // (`FocusHandle::is_focused`) rather than a separately-tracked
-        // `active_panel` field, so there's exactly one source of truth
-        // and no way for the two to drift apart. Both panels are real now
-        // (T-4.3.2) -- the header/footer text is always the *active tab's*
-        // path/stats within whichever panel, since that's the only thing
+        // header treatment": one rule, [`Self::active_side`], for the
+        // header, the border and the cursor (`sync_panel_cursors`), so
+        // they always agree. Both panels are real now (T-4.3.2) -- the
+        // header/footer text is always the *active tab's* path/stats
+        // within whichever panel, since that's the only thing
         // meaningfully "this panel's" state once a panel can hold more
         // than one directory at a time.
-        let (left_dir, left_footer, left_focused) =
-            panel_header_footer_active(&self.left_panel, window, cx);
-        let (right_dir, right_footer, right_focused) =
-            panel_header_footer_active(&self.right_panel, window, cx);
-        // T-4.3.4: while a panel's path bar is being edited, keyboard focus
-        // is in the bar's input, not the table -- the panel is still the
-        // active one as far as its chrome is concerned.
-        let editing = self.path_bar.as_ref().map(|bar| bar.read(cx).side());
-        let left_active = left_focused || editing == Some(PanelSide::Left);
-        let right_active = right_focused || editing == Some(PanelSide::Right);
+        let (left_dir, left_footer) = panel_header_footer(&self.left_panel, cx);
+        let (right_dir, right_footer) = panel_header_footer(&self.right_panel, cx);
+        let active_side = self.active_side(cx);
+        let left_active = active_side == PanelSide::Left;
+        let right_active = active_side == PanelSide::Right;
         let left_header = self.panel_header(PanelSide::Left, left_dir, tokens, cx);
         let right_header = self.panel_header(PanelSide::Right, right_dir, tokens, cx);
 
-        h_resizable("workspace-splitter")
+        let left_content = match self.quick_view_on(PanelSide::Left) {
+            Some(viewer) => {
+                quick_view_pane(viewer, window, cx, tokens, theme.border).into_any_element()
+            }
+            None => panel_view(
+                &self.left_panel,
+                left_header,
+                left_footer,
+                left_active,
+                tokens,
+                theme.border,
+            )
+            .into_any_element(),
+        };
+        let right_content = match self.quick_view_on(PanelSide::Right) {
+            Some(viewer) => {
+                quick_view_pane(viewer, window, cx, tokens, theme.border).into_any_element()
+            }
+            None => panel_view(
+                &self.right_panel,
+                right_header,
+                right_footer,
+                right_active,
+                tokens,
+                theme.border,
+            )
+            .into_any_element(),
+        };
+
+        // FR-NAV-01: side by side, or stacked (TC's "Horizontal panels").
+        // The left panel is the first one in both: on top when stacked.
+        let group = match self.orientation {
+            PanelOrientation::SideBySide => h_resizable("workspace-splitter"),
+            PanelOrientation::Stacked => v_resizable("workspace-splitter-stacked"),
+        };
+        group
             .with_state(&self.resizable_state)
             .child(
                 resizable_panel()
                     .size(left_w)
                     .size_range(px(160.)..Pixels::MAX)
-                    .child(match self.quick_view_on(PanelSide::Left) {
-                        Some(viewer) => quick_view_pane(viewer, window, cx, tokens, theme.border)
-                            .into_any_element(),
-                        None => panel_view(
-                            &self.left_panel,
-                            left_header,
-                            left_footer,
-                            left_active,
-                            tokens,
-                            theme.border,
-                        )
-                        .into_any_element(),
-                    }),
+                    .child(
+                        gpui::div()
+                            .size_full()
+                            .debug_selector(|| "workspace-left-panel".into())
+                            .child(left_content),
+                    ),
             )
             .child(
                 resizable_panel()
                     .size(right_w)
                     .size_range(px(160.)..Pixels::MAX)
-                    .child(match self.quick_view_on(PanelSide::Right) {
-                        Some(viewer) => quick_view_pane(viewer, window, cx, tokens, theme.border)
-                            .into_any_element(),
-                        None => panel_view(
-                            &self.right_panel,
-                            right_header,
-                            right_footer,
-                            right_active,
-                            tokens,
-                            theme.border,
-                        )
-                        .into_any_element(),
-                    }),
+                    .child(
+                        gpui::div()
+                            .size_full()
+                            .debug_selector(|| "workspace-right-panel".into())
+                            .child(right_content),
+                    ),
             )
             .on_resize(
                 cx.listener(|this, state: &Entity<ResizableState>, _window, cx| {
@@ -4550,6 +5065,81 @@ impl Workspace {
             Some(PanelSide::Right)
         } else {
             None
+        }
+    }
+
+    /// `Ctrl+Left`/`Ctrl+Right` from a focused panel: TC's
+    /// `cm_TransferLeft`/`cm_TransferRight` (see the actions' comment).
+    /// With text in the command line TC moves the command-line cursor
+    /// instead; Duet's panel cannot reach the line's cursor, so the key
+    /// does nothing then (`known_issues.md`).
+    fn transfer_to(&mut self, target: PanelSide, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = self.panel_side_with_focus(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if !self.command_line.read(cx).value(cx).is_empty() {
+            return;
+        }
+        self.transfer_from(source, target, window, cx);
+    }
+
+    /// Opens `source`'s transfer directory (`FileTable::transfer_dir`) in
+    /// `target`'s visible tab. Focus stays where it is, as in TC.
+    fn transfer_from(
+        &mut self,
+        source: PanelSide,
+        target: PanelSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = |side: PanelSide| match side {
+            PanelSide::Left => self.left_panel.read(cx).active_table().clone(),
+            PanelSide::Right => self.right_panel.read(cx).active_table().clone(),
+        };
+        let (source_table, target_table) = (panel(source), panel(target));
+        let dir = source_table.read(cx).transfer_dir(cx);
+        // A running quick search or filter ends, as on any navigation.
+        source_table.update(cx, |table, cx| table.exit_quick_search(cx));
+        if target_table.read(cx).current_dir() == dir {
+            return;
+        }
+        target_table.update(cx, |table, cx| table.navigate_to_path(dir, window, cx));
+    }
+
+    /// FR-NAV-02: the active panel, as both its chrome (header, border,
+    /// background) and its cursor show it. T-4.3.4: while a panel's path
+    /// bar is being edited the focus is in the bar, and that panel is the
+    /// active one; otherwise it is the panel that last held focus, which
+    /// stays active while a dialog, the palette or the command line has
+    /// the focus (TC keeps the source panel's cursor and header while its
+    /// command line is typed into), so the source of an F5 stays visible
+    /// behind the dialog. Called after `render` updates
+    /// `last_active_side`.
+    fn active_side(&self, cx: &App) -> PanelSide {
+        self.path_bar
+            .as_ref()
+            .map(|bar| bar.read(cx).side())
+            .unwrap_or(self.last_active_side)
+    }
+
+    /// FR-NAV-02: tells each panel's visible table whether it is the
+    /// active panel, which decides whether its cursor row is filled or
+    /// framed ([`Self::active_side`]). Only each panel's visible tab is
+    /// told; a hidden tab keeps the value it had when it was last shown,
+    /// and is corrected on the first frame it is visible again, before
+    /// its rows are drawn (this runs in the workspace's `render`, ahead
+    /// of the panels').
+    fn sync_panel_cursors(&self, cx: &mut Context<Self>) {
+        let active_side = self.active_side(cx);
+        for (side, panel) in [
+            (PanelSide::Left, &self.left_panel),
+            (PanelSide::Right, &self.right_panel),
+        ] {
+            let table = panel.read(cx).active_table().clone();
+            table.update(cx, |table, cx| {
+                table.set_panel_active(side == active_side, cx)
+            });
         }
     }
 
@@ -4756,6 +5346,7 @@ impl Render for Workspace {
         let bg = theme.background;
         let fg = theme.foreground;
         let viewport_height = window.viewport_size().height;
+        self.sync_window_title(window, cx);
 
         // T-5.2.1: the one deferred close path with no live `Window` --
         // see `pending_focus_restore`'s doc comment. Drained before the
@@ -4809,6 +5400,7 @@ impl Render for Workspace {
         if let Some(side) = self.panel_side_with_focus(window, cx) {
             self.last_active_side = side;
         }
+        self.sync_panel_cursors(cx);
         if std::mem::take(&mut self.pending_panel_refresh) {
             let keep_selection = std::mem::take(&mut self.pending_refresh_keeps_selection);
             for panel in [&self.left_panel, &self.right_panel] {
@@ -4825,6 +5417,26 @@ impl Render for Workspace {
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .on_action(cx.listener(|this, _: &TransferLeft, window, cx| {
+                this.transfer_to(PanelSide::Left, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TransferRight, window, cx| {
+                this.transfer_to(PanelSide::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResizeSplitterUp, _window, cx| {
+                if this.orientation == PanelOrientation::Stacked {
+                    this.resize_splitter_by(-SPLITTER_KEYBOARD_STEP, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ResizeSplitterDown, _window, cx| {
+                if this.orientation == PanelOrientation::Stacked {
+                    this.resize_splitter_by(SPLITTER_KEYBOARD_STEP, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ResizeSplitterLeft, _window, cx| {
                 this.resize_splitter_by(-SPLITTER_KEYBOARD_STEP, cx);
             }))
@@ -4850,19 +5462,24 @@ impl Render for Workspace {
                 this.toggle_command_line_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyFiles, window, cx| {
-                this.copy_files_to_clipboard(false, window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.copy_files_to_clipboard(side, false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CutFiles, window, cx| {
-                this.copy_files_to_clipboard(true, window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.copy_files_to_clipboard(side, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &PasteFiles, window, cx| {
-                this.paste_files_from_clipboard(window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.paste_files_from_clipboard(side, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyPaths, window, cx| {
-                this.copy_text_to_clipboard(false, window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.copy_text_to_clipboard(side, false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyNames, window, cx| {
-                this.copy_text_to_clipboard(true, window, cx);
+                let side = this.focused_panel_side(window, cx);
+                this.copy_text_to_clipboard(side, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenDefault, window, cx| {
                 this.open_cursor_default(window, cx);
@@ -4945,36 +5562,36 @@ impl Render for Workspace {
                 let side = this.focused_panel_side(window, cx);
                 this.open_path_bar(side, window, cx);
             }))
-            // Client-side window chrome: on Linux, GPUI defaults every
-            // window to *client* decorations unless the compositor
-            // explicitly negotiates server-side ones (most Wayland
-            // compositors don't) -- without this, there is no drag-to-
-            // move, minimize, or maximize at all, and the window can only
-            // be resized via `Root`'s own already-decoration-aware
-            // `window_border()` edge hit-testing (`duet_widgets::layout`'s
-            // own doc comment has the full story). `TitleBar::new()`'s own
-            // `WindowControls` no-ops into native traffic lights on macOS
-            // and is Linux-only in practice for this project.
-            // UAT regression: this root's own `.track_focus(..)` above makes
-            // GPUI register an automatic "focus me on mouse-down" listener
-            // for the whole root, and the titlebar is a plain child of it
-            // with no focus story of its own -- so every click on the drag
-            // region (a window move, or the double-click that maximizes on
-            // Linux) bubbled up and handed keyboard focus to the workspace
-            // root, silently deactivating whichever panel had it. GPUI's
-            // documented opt-out is `prevent_default()` from a mouse-down
-            // listener that runs before the root's (bubble phase runs
-            // innermost-first, so this wrapper's listener does). It only
-            // suppresses that focus transfer: `TitleBar`'s own listeners
-            // (drag-to-move, double-click-to-maximize) and its control
-            // icons' `on_click` handlers are explicit listeners, unaffected.
-            .child(
-                gpui::div()
-                    .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
-                        window.prevent_default();
-                    })
-                    .child(TitleBar::new().child(gpui::div().px_2().child("Duet"))),
-            )
+            // Duet's own title bar, drawn only on a client-decorated
+            // window (GNOME's Mutter, which offers no server-side
+            // decorations) -- see `draws_own_title_bar`. Without it such
+            // a window has no drag-to-move, minimise or maximise at all;
+            // resizing comes from `Root`'s own decoration-aware
+            // `window_border()` edges (`duet_widgets::layout`'s doc
+            // comment has the full story).
+            // UAT regression (PR #60): this root's own `.track_focus(..)`
+            // above makes GPUI register an automatic "focus me on
+            // mouse-down" listener for the whole root, and the titlebar is
+            // a plain child of it with no focus story of its own -- so
+            // every click on the drag region (a window move, or the
+            // double-click that maximizes on Linux) bubbled up and handed
+            // keyboard focus to the workspace root, silently deactivating
+            // whichever panel had it. GPUI's documented opt-out is
+            // `prevent_default()` from a mouse-down listener that runs
+            // before the root's (bubble phase runs innermost-first, so
+            // this wrapper's listener does). It only suppresses that focus
+            // transfer: `TitleBar`'s own listeners (drag-to-move,
+            // double-click-to-maximize) and its control icons' `on_click`
+            // handlers are explicit listeners, unaffected.
+            .when(self.draws_own_title_bar(window), |this| {
+                this.child(
+                    gpui::div()
+                        .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
+                            window.prevent_default();
+                        })
+                        .child(TitleBar::new().child(gpui::div().px_2().child("Duet"))),
+                )
+            })
             .child(gpui::div().flex_1().p_2().child(self.dual_pane(window, cx)))
             .child(self.command_line_row(cx))
             .child(self.status_bar_row(cx))
@@ -5031,6 +5648,11 @@ impl Render for Workspace {
                 this.child(search_dialog_overlay(&state, viewport_height, cx))
             })
     }
+}
+
+/// The window title for a panel showing `dir`.
+fn window_title(dir: &Path) -> String {
+    format!("Duet \u{2014} {}", dir.display())
 }
 
 /// The Find Files card's height when the window has room for it: the form
@@ -5834,6 +6456,14 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
         text.push_str(&format!(" \u{2014} {indicator}"));
     }
 
+    // T-3.2.5: say when this panel does not follow outside changes at
+    // once -- polled (a network or FUSE mount, or out of inotify watches)
+    // or live refresh switched off.
+    if let Some(marker) = table.live_refresh_marker() {
+        text.push_str(" \u{2014} ");
+        text.push_str(marker);
+    }
+
     text.into()
 }
 
@@ -5899,14 +6529,9 @@ fn panel_chrome(
 /// `Panel` method) because it needs `Window` for the focus check, which
 /// `Panel`'s own read-only accessors deliberately don't take (nothing
 /// inside `panel.rs` itself needs to know about focus).
-fn panel_header_footer_active(
-    panel: &Entity<Panel>,
-    window: &Window,
-    cx: &App,
-) -> (PanelHeader, SharedString, bool) {
+fn panel_header_footer(panel: &Entity<Panel>, cx: &App) -> (PanelHeader, SharedString) {
     let panel = panel.read(cx);
     let table = panel.active_table().read(cx);
-    let active = table.focus_handle(cx).is_focused(window);
     let header = PanelHeader {
         dir: table.current_dir().to_path_buf(),
         fed: table
@@ -5914,7 +6539,7 @@ fn panel_header_footer_active(
             .map(|fed| SharedString::from(format!("Search results: {}", fed.label))),
     };
     let footer = panel_footer_text(table, cx);
-    (header, footer, active)
+    (header, footer)
 }
 
 /// What a panel header shows: the directory, plus -- for a tab showing
@@ -6086,264 +6711,87 @@ fn resolve_panel_session(
     )
 }
 
-/// Reads `panels.splitter_ratio` from `settings.toml` at `path`. Any
-/// failure (missing file on first run, malformed TOML, ...) falls back to
-/// `Settings::default()`'s documented `0.5` -- this is the *initial*,
-/// synchronous, before-the-window-opens read `duet-config`'s own docs
-/// carve out as safe for the UI thread (a settings-UI-triggered reload
-/// after startup would instead go through `duet_config::watch`, not this
-/// function).
-fn load_splitter_ratio(path: &std::path::Path) -> f32 {
+/// Reads `settings.toml` at `path`, once, for [`StartupConfig::load`].
+/// Any failure (missing file on first run, malformed TOML, a schema this
+/// build predates, ...) falls back to `Settings::default()`'s documented
+/// values and is logged once. Blocking I/O: it runs before the window
+/// opens, never on the UI thread (`duet_config::guard`); a change made
+/// while Duet runs arrives through `duet_config::watch` instead.
+fn read_settings(path: &Path) -> duet_config::Settings {
     duet_config::settings::load(path)
         .and_then(|file| file.typed())
-        .map(|settings| settings.panels.splitter_ratio)
         .unwrap_or_else(|err| {
             tracing::info!(
                 target: "duet_ui::workspace",
-                "using default splitter ratio (settings.toml not loaded yet: {err})"
-            );
-            duet_config::Settings::default().panels.splitter_ratio
-        })
-}
-
-/// Reads `[panels.layouts.full]` (T-4.2.4) from `settings.toml` at
-/// `path`, same fallback tolerance as [`load_splitter_ratio`]; a section
-/// that is absent or unusable (see `ColumnLayout::from_config`) yields
-/// the built-in default layout.
-fn load_column_layout(path: &std::path::Path) -> ColumnLayout {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| {
-            settings
-                .panels
-                .layouts
-                .get(crate::columns::FULL_VIEW)
-                .and_then(ColumnLayout::from_config)
-                .unwrap_or_default()
-        })
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default column layout (settings.toml not loaded yet: {err})"
-            );
-            ColumnLayout::default()
-        })
-}
-
-/// Reads `terminal.shell` (T-5.3.5) from `settings.toml` at `path` and
-/// resolves it (`$SHELL` expanded, `/bin/sh` fallback); same tolerance as
-/// [`load_splitter_ratio`].
-fn load_shell(path: &std::path::Path) -> String {
-    let setting = duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.terminal.shell)
-        .unwrap_or_else(|_| duet_config::Settings::default().terminal.shell);
-    crate::command_line::resolve_shell(&setting)
-}
-
-/// Reads `clipboard.cut_marker_convention` (T-5.3.3) from `settings.toml`
-/// at `path`, same fallback tolerance as [`load_splitter_ratio`].
-fn load_cut_marker_convention(path: &std::path::Path) -> CutMarkerConvention {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| {
-            CutMarkerConvention::from_settings_str(&settings.clipboard.cut_marker_convention)
-        })
-        .unwrap_or_default()
-}
-
-/// Reads `[associations.overrides]` (T-5.3.4) from `settings.toml` at
-/// `path`, same fallback tolerance as [`load_splitter_ratio`].
-fn load_association_overrides(
-    path: &std::path::Path,
-) -> std::collections::BTreeMap<String, String> {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.associations.overrides)
-        .unwrap_or_default()
-}
-
-/// Reads `panels.default_view` (T-4.2.5) from `settings.toml` at `path`,
-/// same fallback tolerance as [`load_splitter_ratio`].
-fn load_default_view(path: &std::path::Path) -> ViewMode {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| ViewMode::from_settings_str(&settings.panels.default_view))
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default view mode (settings.toml not loaded yet: {err})"
-            );
-            ViewMode::Full
-        })
-}
-
-/// Reads `panels.remember_view_per_tab` (T-4.2.5), same tolerance.
-fn load_remember_view_per_tab(path: &std::path::Path) -> bool {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.panels.remember_view_per_tab)
-        .unwrap_or(true)
-}
-
-/// Reads `appearance.icon_theme` (`None` for `"system"`) and
-/// `appearance.show_icons` (T-4.2.6) from `settings.toml` at `path`, same
-/// fallback tolerance as [`load_splitter_ratio`].
-fn load_icon_settings(path: &std::path::Path) -> (Option<String>, bool) {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| {
-            let theme = settings.appearance.icon_theme.trim().to_string();
-            (
-                (!theme.is_empty() && theme != "system").then_some(theme),
-                settings.appearance.show_icons,
-            )
-        })
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default icon settings (settings.toml not loaded yet: {err})"
-            );
-            (None, true)
-        })
-}
-
-/// Reads `selection.mouse_mode` (FR-SEL-06) from `settings.toml` at
-/// `path`, same "missing/malformed file falls back to
-/// `Settings::default()`" tolerance as [`load_splitter_ratio`] --
-/// there's nothing to persist here (unlike `splitter_ratio`, this never
-/// changes at runtime yet), so this is the only place it's ever read.
-fn load_mouse_mode(path: &std::path::Path) -> MouseMode {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| MouseMode::from_settings_str(&settings.selection.mouse_mode))
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default mouse selection mode (settings.toml not loaded yet: {err})"
-            );
-            MouseMode::from_settings_str(&duet_config::Settings::default().selection.mouse_mode)
-        })
-}
-
-/// Reads `navigation.quick_search_mode` (FR-NAV-07) from `settings.toml`
-/// at `path`, same fallback tolerance as [`load_mouse_mode`].
-fn load_quick_search_default_mode(path: &std::path::Path) -> QuickSearchMode {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| QuickSearchMode::from_settings_str(&settings.navigation.quick_search_mode))
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default quick-search mode (settings.toml not loaded yet: {err})"
-            );
-            QuickSearchMode::from_settings_str(
-                &duet_config::Settings::default()
-                    .navigation
-                    .quick_search_mode,
-            )
-        })
-}
-
-/// Reads `navigation.quick_search_idle_timeout_ms` (FR-NAV-13) from
-/// `settings.toml` at `path`, same fallback tolerance as
-/// [`load_mouse_mode`]. Clamped to `docs/config-schema.md`'s documented
-/// `200..=5000` range so a hand-edited out-of-range value can't produce a
-/// timer that fires instantly or never.
-fn load_quick_search_idle_timeout(path: &std::path::Path) -> Duration {
-    let ms = duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.navigation.quick_search_idle_timeout_ms)
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using default quick-search idle timeout (settings.toml not loaded yet: {err})"
+                "using default settings (settings.toml not loaded: {err})"
             );
             duet_config::Settings::default()
+        })
+}
+
+/// `panels.orientation` (FR-NAV-01); anything unknown is side by side.
+fn panel_orientation(settings: &duet_config::Settings) -> PanelOrientation {
+    PanelOrientation::from_settings_str(&settings.panels.orientation)
+}
+
+/// `[panels.layouts.full]` (T-4.2.4); a section that is absent or
+/// unusable (see `ColumnLayout::from_config`) yields the built-in default
+/// layout.
+fn column_layout(settings: &duet_config::Settings) -> ColumnLayout {
+    settings
+        .panels
+        .layouts
+        .get(crate::columns::FULL_VIEW)
+        .and_then(ColumnLayout::from_config)
+        .unwrap_or_default()
+}
+
+/// `appearance.icon_theme` (`None` for `"system"`) and
+/// `appearance.show_icons` (T-4.2.6).
+fn icon_settings(settings: &duet_config::Settings) -> (Option<String>, bool) {
+    let theme = settings.appearance.icon_theme.trim().to_string();
+    (
+        (!theme.is_empty() && theme != "system").then_some(theme),
+        settings.appearance.show_icons,
+    )
+}
+
+/// The per-tab table settings (FR-SEL-06, FR-NAV-07, FR-NAV-13,
+/// T-4.2.5). The quick-search idle timeout is clamped to
+/// `docs/config-schema.md`'s documented `200..=5000` ms so a hand-edited
+/// out-of-range value can't produce a timer that fires instantly or never.
+fn file_table_settings(settings: &duet_config::Settings) -> FileTableSettings {
+    FileTableSettings {
+        mouse_mode: MouseMode::from_settings_str(&settings.selection.mouse_mode),
+        quick_search_default_mode: QuickSearchMode::from_settings_str(
+            &settings.navigation.quick_search_mode,
+        ),
+        quick_search_idle_timeout: Duration::from_millis(
+            settings
                 .navigation
                 .quick_search_idle_timeout_ms
-        });
-    Duration::from_millis(ms.clamp(200, 5000) as u64)
+                .clamp(200, 5000) as u64,
+        ),
+        default_view: ViewMode::from_settings_str(&settings.panels.default_view),
+        remember_view_per_tab: settings.panels.remember_view_per_tab,
+        auto_refresh: settings.panels.auto_refresh,
+    }
 }
 
-/// Reads `operations.confirm_delete` (T-5.2.6, FR-OPS-01) from
-/// `settings.toml` at `path`, same fallback tolerance as
-/// [`load_mouse_mode`]. Returned as the raw string; an unrecognized value
-/// is *not* rejected here -- `Workspace::open_delete_dialog`'s own `match`
-/// treats anything that isn't `"never"`/`"non_empty_dirs"` as `"always"`,
-/// the safest of the three (confirm rather than silently delete).
-fn load_confirm_delete_policy(path: &std::path::Path) -> String {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.operations.confirm_delete)
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using the default delete-confirmation policy (settings.toml not loaded yet: {err})"
-            );
-            duet_config::Settings::default().operations.confirm_delete
-        })
-}
-
-/// Reads `operations.default_conflict_policy` (FR-OPS-04) from
-/// `settings.toml` at `path`, same fallback tolerance as
-/// [`load_confirm_delete_policy`]: anything unreadable or unrecognised
-/// gives [`ConflictChoice::Ask`], the choice that never changes a file
-/// without asking.
-fn load_default_conflict_choice(path: &std::path::Path) -> ConflictChoice {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| ConflictChoice::from_setting(&settings.operations.default_conflict_policy))
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using the default conflict choice (settings.toml not loaded yet: {err})"
-            );
-            ConflictChoice::Ask
-        })
-}
-
-/// Reads `selection.restore_selection_after_operation` (FR-SEL-04) from
-/// `settings.toml` at `path`, same fallback tolerance as
-/// [`load_splitter_ratio`].
-fn load_restore_selection_after_operation(path: &std::path::Path) -> bool {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| settings.selection.restore_selection_after_operation)
-        .unwrap_or_else(|_| {
-            duet_config::Settings::default()
-                .selection
-                .restore_selection_after_operation
-        })
-}
-
-/// Reads `operations.delete_default` (T-5.2.6, FR-OPS-01/FR-CFG-07) from
-/// `settings.toml` at `path` and folds in `trash.enabled`, same fallback
-/// tolerance as [`load_mouse_mode`]. `docs/config-schema.md` documents that
+/// `operations.delete_default` (T-5.2.6, FR-OPS-01/FR-CFG-07) with
+/// `trash.enabled` folded in. `docs/config-schema.md` documents that
 /// "when `trash.enabled == false`, `delete_default` cannot be `trash`" --
 /// honored defensively here (that combination degrades to permanent)
 /// rather than treated as a config error: a delete must still work when
 /// someone hand-edits the two keys into disagreement.
-fn load_delete_default_permanent(path: &std::path::Path) -> bool {
-    duet_config::settings::load(path)
-        .and_then(|file| file.typed())
-        .map(|settings| {
-            settings.operations.delete_default == "permanent" || !settings.trash.enabled
-        })
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using the default delete target (settings.toml not loaded yet: {err})"
-            );
-            let defaults = duet_config::Settings::default();
-            defaults.operations.delete_default == "permanent" || !defaults.trash.enabled
-        })
+fn delete_default_permanent(settings: &duet_config::Settings) -> bool {
+    settings.operations.delete_default == "permanent" || !settings.trash.enabled
 }
 
-/// Reads `hotlist.toml`'s `entries` from `path` (T-4.3.5, FR-NAV-08).
-/// Same fallback tolerance as [`load_mouse_mode`] -- a missing file (no
-/// bookmarks saved yet, the ordinary case on first launch) or a malformed
-/// one both degrade to an empty hotlist rather than failing startup.
+/// Reads `hotlist.toml`'s `entries` from `path` (T-4.3.5, FR-NAV-08), for
+/// [`StartupConfig::load`]. A missing file (no bookmarks saved yet, the
+/// ordinary case on first launch) or a malformed one both degrade to an
+/// empty hotlist rather than failing startup.
 fn load_hotlist_entries(path: &std::path::Path) -> Vec<HotlistEntry> {
     duet_config::hotlist::load(path)
         .and_then(|file| file.typed())
@@ -6361,19 +6809,27 @@ fn load_hotlist_entries(path: &std::path::Path) -> Vec<HotlistEntry> {
 /// `schema_version` at the documented current version) if this is the
 /// first write. Round-trip preserving for every other key, per
 /// `duet-config`'s `ConfigFile::set` contract -- same pattern
-/// `save_splitter_ratio` already establishes for `settings.toml`.
+/// the settings writer (`duet_config::writer`) also follows: only a
+/// missing file starts from an empty document.
 fn save_hotlist_entries(
     path: &std::path::Path,
     entries: &[HotlistEntry],
 ) -> duet_config::Result<()> {
+    // Only a missing file starts from an empty list: a hotlist.toml that
+    // does not parse (a hand-edit typo) is left alone, not replaced.
     let mut file = match duet_config::hotlist::load(path) {
         Ok(file) => file,
-        Err(_) => duet_config::HotlistFile::from_str(
-            path,
-            "schema_version = 1\nentries = []\n",
-            &duet_config::MigrationRegistry::generic_v0_to_v1(),
-            duet_config::hotlist::HOTLIST_SCHEMA_VERSION,
-        )?,
+        Err(duet_config::ConfigError::Read { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            duet_config::HotlistFile::from_str(
+                path,
+                "schema_version = 1\nentries = []\n",
+                &duet_config::MigrationRegistry::generic_v0_to_v1(),
+                duet_config::hotlist::HOTLIST_SCHEMA_VERSION,
+            )?
+        }
+        Err(err) => return Err(err),
     };
     file.set(
         &["entries"],
@@ -6382,43 +6838,28 @@ fn save_hotlist_entries(
     file.save()
 }
 
-/// Writes `panels.splitter_ratio = ratio` to `settings.toml` at `path`,
-/// creating the file (with every other field at its documented default)
-/// if this is the first write. Round-trip preserving for every *other*
-/// key, per `duet-config`'s `ConfigFile::set` contract.
-fn save_splitter_ratio(path: &std::path::Path, ratio: f32) -> duet_config::Result<()> {
-    let mut file = match duet_config::settings::load(path) {
-        Ok(file) => file,
-        Err(_) => duet_config::SettingsFile::from_str(
-            path,
-            "schema_version = 1\n",
-            &duet_config::MigrationRegistry::settings(),
-            duet_config::settings::SETTINGS_SCHEMA_VERSION,
-        )?,
-    };
-    file.set(&["panels", "splitter_ratio"], ratio as f64);
-    file.save()
+/// `panels.splitter_ratio = ratio`, for the settings writer.
+/// Rounded to 4 decimals, so the file reads `0.52`, not
+/// `0.5199999809265137`.
+fn splitter_ratio_patch(ratio: f32) -> duet_config::SettingsPatch {
+    let rounded = (f64::from(ratio) * 10_000.0).round() / 10_000.0;
+    duet_config::SettingsPatch::new(&["panels", "splitter_ratio"], rounded)
 }
 
-/// The column-layout counterpart of [`save_splitter_ratio`]: writes
-/// `[panels.layouts.<view>]`, creating the file if needed and leaving
-/// every other key alone.
-fn save_column_layout(
-    path: &std::path::Path,
+/// `panels.orientation`, for the settings writer.
+fn orientation_patch(orientation: PanelOrientation) -> duet_config::SettingsPatch {
+    duet_config::SettingsPatch::new(&["panels", "orientation"], orientation.as_settings_str())
+}
+
+/// `[panels.layouts.<view>].columns`, for the settings writer.
+fn column_layout_patch(
     view: &str,
     layout: &duet_config::ColumnLayout,
-) -> duet_config::Result<()> {
-    let mut file = match duet_config::settings::load(path) {
-        Ok(file) => file,
-        Err(_) => duet_config::SettingsFile::from_str(
-            path,
-            "schema_version = 1\n",
-            &duet_config::MigrationRegistry::settings(),
-            duet_config::settings::SETTINGS_SCHEMA_VERSION,
-        )?,
-    };
-    duet_config::settings::set_column_layout(&mut file, view, layout);
-    file.save()
+) -> duet_config::SettingsPatch {
+    duet_config::SettingsPatch::new(
+        &["panels", "layouts", view, "columns"],
+        duet_config::settings::column_layout_value(layout),
+    )
 }
 
 /// Turns a finished T-5.2.1 copy/move job's outcome/report into one
@@ -6626,6 +7067,50 @@ mod tests {
 
     use super::*;
 
+    /// Marks the calling thread as the UI thread for both guards
+    /// (`duet_vfs::local` and `duet_config::guard`) until dropped.
+    struct UiThreadGuards;
+
+    impl UiThreadGuards {
+        fn arm() -> Self {
+            duet_vfs::local::mark_ui_thread();
+            duet_config::guard::mark_ui_thread();
+            Self
+        }
+    }
+
+    impl Drop for UiThreadGuards {
+        fn drop(&mut self) {
+            duet_vfs::local::unmark_ui_thread();
+            duet_config::guard::unmark_ui_thread();
+        }
+    }
+
+    /// `panels.splitter_ratio` as `settings.toml` at `path` has it now.
+    fn load_splitter_ratio(path: &Path) -> f32 {
+        read_settings(path).panels.splitter_ratio
+    }
+
+    /// `panels.orientation` as `settings.toml` at `path` has it now.
+    fn load_panel_orientation(path: &Path) -> PanelOrientation {
+        panel_orientation(&read_settings(path))
+    }
+
+    /// `[panels.layouts.full]` as `settings.toml` at `path` has it now.
+    fn load_column_layout(path: &Path) -> ColumnLayout {
+        column_layout(&read_settings(path))
+    }
+
+    /// `operations.confirm_delete` as `settings.toml` at `path` has it now.
+    fn load_confirm_delete_policy(path: &Path) -> String {
+        read_settings(path).operations.confirm_delete
+    }
+
+    /// The delete target as `settings.toml` at `path` has it now.
+    fn load_delete_default_permanent(path: &Path) -> bool {
+        delete_default_permanent(&read_settings(path))
+    }
+
     /// Serializes every test that touches `$XDG_CONFIG_HOME`/
     /// `$XDG_STATE_HOME` (env vars are process-global state, and `cargo
     /// test` runs tests concurrently across threads by default) --
@@ -6636,7 +7121,7 @@ mod tests {
     /// Builds a real `Workspace` (both panels, the palette index, the
     /// works) inside a real test window, with `$XDG_CONFIG_HOME`/
     /// `$XDG_STATE_HOME` pointed at a fresh tempdir for the duration of
-    /// `f` -- without this, `Workspace::new`'s `settings_path()`/
+    /// `f` -- without this, `StartupConfig::load`'s `settings_path()`/
     /// `session_path()` calls would read whatever the *real* machine
     /// running the test happens to have at `~/.config/duet`/
     /// `~/.local/state/duet`, making the test's behavior depend on the
@@ -6652,8 +7137,8 @@ mod tests {
 
     /// [`with_workspace`] plus two things only T-5.2.6's own tests need:
     /// a `settings.toml` written into the temporary `$XDG_CONFIG_HOME`
-    /// *before* `Workspace::new` reads it (the delete policy/default are
-    /// loaded exactly once, at construction), and the temporary
+    /// *before* `StartupConfig::load` reads it (the delete policy/default
+    /// are loaded exactly once, before construction), and the temporary
     /// `$XDG_DATA_HOME` handed to the closure so a trash-mode test can
     /// assert against `duet_config::paths::trash_files_dir()`'s real
     /// result without ever touching the machine's own
@@ -6672,7 +7157,7 @@ mod tests {
 
     /// [`with_configured_workspace`] plus one thing only T-5.2.5's own
     /// recovery tests need: a `pre_construct` hook that runs after
-    /// `$XDG_STATE_HOME` is redirected but *before* `Workspace::new`'s own
+    /// `$XDG_STATE_HOME` is redirected but *before* `StartupConfig::load`'s
     /// startup `JournalReader::scan` runs against it -- the one thing no
     /// existing helper offers, since every other test only ever needs to
     /// touch the redirected directories *after* construction (`with_
@@ -6681,7 +7166,7 @@ mod tests {
     /// (not the bare `$XDG_STATE_HOME` tempdir root -- i.e. exactly the
     /// path `Journal::open`/`JournalReader::scan` themselves use), so a
     /// test can write real journal files with `duet_ops::Journal` directly
-    /// and have `Workspace::new`'s scan see exactly what it wrote.
+    /// and have the startup scan see exactly what it wrote.
     ///
     /// A sibling function rather than a new parameter threaded through
     /// [`with_configured_workspace`] itself: every one of that function's
@@ -6746,7 +7231,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("settings.toml"), body).unwrap();
         }
-        // Runs after the redirect above but before `Workspace::new`'s own
+        // Runs after the redirect above but before `StartupConfig::load`'s
         // startup recovery scan -- see this function's own doc comment.
         // `duet_state_dir()` cannot fail here: `$XDG_STATE_HOME` was just
         // set, unconditionally, two lines above.
@@ -6782,12 +7267,18 @@ mod tests {
             bind_mask_dialog_keys(cx);
         });
 
+        // Read on this thread before it is marked, as `run` does.
+        let startup = StartupConfig::load();
         let mut workspace_cell: Option<Entity<Workspace>> = None;
+        // Construction runs with both UI-thread guards armed, as in `run`:
+        // a file read creeping back into `Workspace::new` panics here.
+        let armed = UiThreadGuards::arm();
         let (_root, vcx) = cx.add_window_view(|window, cx| {
-            let workspace = cx.new(|cx| Workspace::new(window, cx, tokio_handle.clone()));
+            let workspace = cx.new(|cx| Workspace::new(window, cx, tokio_handle.clone(), startup));
             workspace_cell = Some(workspace.clone());
             Root::new(workspace, window, cx)
         });
+        drop(armed);
         let workspace = workspace_cell.expect("the window-build closure always constructs one");
         // The per-mount half of the trash browser's scan reads the real
         // mount table, which no `$XDG_*` redirect above can touch -- so
@@ -6917,6 +7408,10 @@ mod tests {
     #[gpui::test]
     fn clicking_the_titlebar_drag_region_keeps_panel_focus(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
+            workspace.update(vcx, |ws, cx| {
+                ws.force_client_decorations = Some(true);
+                cx.notify();
+            });
             focus_left_panel(&workspace, vcx);
             let left_handle =
                 workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
@@ -6932,6 +7427,61 @@ mod tests {
                     "a titlebar click must leave keyboard focus on the panel that had it"
                 );
             });
+        });
+    }
+
+    #[test]
+    fn the_window_title_names_the_folder() {
+        assert_eq!(
+            window_title(Path::new("/home/u/src")),
+            "Duet \u{2014} /home/u/src"
+        );
+    }
+
+    /// The title follows the active panel's folder.
+    #[gpui::test]
+    fn the_window_title_follows_the_active_panels_folder(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            navigate_panel_to(vcx, &left_table, dir.path().to_path_buf());
+            focus_left_panel(&workspace, vcx);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let shown = workspace.read_with(vcx, |ws, _| ws.window_title_dir.clone());
+            assert_eq!(shown.as_deref(), Some(dir.path()));
+        });
+    }
+
+    /// G3 UAT round 2 (COSMIC): a server-decorated window shows only the
+    /// compositor's title bar; a client-decorated one (GNOME) keeps Duet's.
+    /// The panels move up into the space the bar took.
+    #[gpui::test]
+    fn the_own_title_bar_is_drawn_only_for_client_decorations(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            let panel_top = |vcx: &mut VisualTestContext| {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                left_table.read_with(vcx, |t, _| t.viewport_origin_y())
+            };
+
+            let draws = vcx.update(|window, cx| workspace.read(cx).draws_own_title_bar(window));
+            assert!(!draws, "the test window is server-decorated: no own bar");
+            let server_top = panel_top(vcx);
+
+            workspace.update(vcx, |ws, cx| {
+                ws.force_client_decorations = Some(true);
+                cx.notify();
+            });
+            let draws = vcx.update(|window, cx| workspace.read(cx).draws_own_title_bar(window));
+            assert!(draws);
+            let client_top = panel_top(vcx);
+            assert!(
+                client_top > server_top,
+                "the bar takes room above the panels only when drawn \
+                 ({client_top} vs {server_top})"
+            );
         });
     }
 
@@ -7272,9 +7822,9 @@ mod tests {
     /// from *live window focus*) they'd silently target the wrong panel:
     /// at the moment `dispatch_palette_command` runs, focus is still on
     /// the palette's own list (the palette only closes *after* dispatch
-    /// returns), so `focused_panel_side` sees neither panel focused and
-    /// falls back to `PanelSide::Left` regardless of which panel the user
-    /// actually meant. This drives the real `CommandPaletteDelegate::
+    /// returns), so `focused_panel_side` saw neither panel focused and
+    /// fell back to `PanelSide::Left` regardless of which panel the user
+    /// actually meant (it now falls back to `palette_target_panel`). This drives the real `CommandPaletteDelegate::
     /// confirm` path (not `dispatch_palette_command` called directly, so
     /// focus is genuinely on the palette when it runs) with the *right*
     /// panel focused beforehand, and confirms `hotlist.open` still targets
@@ -7662,6 +8212,7 @@ mod tests {
                 }]
             );
 
+            flush_state_writer(&workspace, vcx);
             let on_disk = duet_config::hotlist::load(&path.unwrap())
                 .unwrap()
                 .typed()
@@ -7709,6 +8260,7 @@ mod tests {
                 vec!["/b", "/a", "/c"]
             );
 
+            flush_state_writer(&workspace, vcx);
             let on_disk = duet_config::hotlist::load(&path.unwrap())
                 .unwrap()
                 .typed()
@@ -7769,6 +8321,7 @@ mod tests {
             });
             assert_eq!(entries.len(), 1);
 
+            flush_state_writer(&workspace, vcx);
             let on_disk = duet_config::hotlist::load(&path.unwrap())
                 .unwrap()
                 .typed()
@@ -7776,6 +8329,34 @@ mod tests {
                 .entries;
             assert_eq!(on_disk, entries);
         });
+    }
+
+    /// Waits for the workspace's hotlist/session saves to land: they run
+    /// on the state writer's own thread, which the gpui test executor
+    /// does not drive.
+    fn flush_state_writer(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+        let writer = workspace
+            .read_with(vcx, |ws, _| ws.state_writer.clone())
+            .expect("the state writer runs in tests");
+        assert!(writer.flush_timeout(Duration::from_secs(5)));
+    }
+
+    /// Writes `patch` to `path` through a settings writer of its own and
+    /// waits for it; panics if the writer reports an error.
+    fn save_now(path: &Path, patch: duet_config::SettingsPatch) {
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = failed.clone();
+        let writer = duet_config::SettingsWriter::spawn(path.to_path_buf(), move |err| {
+            tracing::error!("settings writer failed: {err}");
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .unwrap();
+        writer.send(patch);
+        writer.flush();
+        assert!(
+            !failed.load(std::sync::atomic::Ordering::SeqCst),
+            "save failed"
+        );
     }
 
     /// FR-NAV-01's "ratio persists per session", exercised end to end
@@ -7793,12 +8374,12 @@ mod tests {
 
         assert_eq!(load_splitter_ratio(&path), 0.5, "documented default");
 
-        save_splitter_ratio(&path, 0.27).expect("first save must create the file");
+        save_now(&path, splitter_ratio_patch(0.27));
         assert_eq!(load_splitter_ratio(&path), 0.27);
 
         // A second save (the "user dragged again" case) must not lose the
         // first write or any other section's defaults.
-        save_splitter_ratio(&path, 0.63).expect("second save must succeed");
+        save_now(&path, splitter_ratio_patch(0.63));
         assert_eq!(load_splitter_ratio(&path), 0.63);
 
         let on_disk = std::fs::read_to_string(&path).unwrap();
@@ -7819,11 +8400,507 @@ mod tests {
         )
         .unwrap();
 
-        save_splitter_ratio(&path, 0.8).unwrap();
+        save_now(&path, splitter_ratio_patch(0.8));
 
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("show_hidden = true"), "{on_disk}");
         assert!(on_disk.contains("splitter_ratio = 0.8"), "{on_disk}");
+    }
+
+    // -- FR-NAV-01: stacked panels, keyboard splitter resize -------------
+
+    #[test]
+    fn panel_orientation_round_trips_through_settings_toml_from_a_fresh_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        assert_eq!(
+            load_panel_orientation(&path),
+            PanelOrientation::SideBySide,
+            "documented default"
+        );
+
+        save_now(&path, splitter_ratio_patch(0.3));
+        save_now(&path, orientation_patch(PanelOrientation::Stacked));
+        assert_eq!(load_panel_orientation(&path), PanelOrientation::Stacked);
+        assert_eq!(load_splitter_ratio(&path), 0.3, "the ratio is left alone");
+
+        save_now(&path, orientation_patch(PanelOrientation::SideBySide));
+        assert_eq!(load_panel_orientation(&path), PanelOrientation::SideBySide);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("orientation = \"side_by_side\""),
+            "{on_disk}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_panel_orientation_reads_as_side_by_side() {
+        assert_eq!(
+            PanelOrientation::from_settings_str("diagonal"),
+            PanelOrientation::SideBySide
+        );
+        assert_eq!(
+            PanelOrientation::from_settings_str("stacked"),
+            PanelOrientation::Stacked
+        );
+    }
+
+    /// The two panels' on-screen bounds, from the last draw.
+    fn panel_bounds(vcx: &mut VisualTestContext) -> (gpui::Bounds<Pixels>, gpui::Bounds<Pixels>) {
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        (
+            vcx.debug_bounds("workspace-left-panel")
+                .expect("the left panel is drawn"),
+            vcx.debug_bounds("workspace-right-panel")
+                .expect("the right panel is drawn"),
+        )
+    }
+
+    fn assert_side_by_side(vcx: &mut VisualTestContext) {
+        let (left, right) = panel_bounds(vcx);
+        assert!(left.right() <= right.left(), "{left:?} / {right:?}");
+        assert_eq!(left.top(), right.top(), "{left:?} / {right:?}");
+    }
+
+    fn assert_stacked(vcx: &mut VisualTestContext) {
+        let (left, right) = panel_bounds(vcx);
+        assert!(left.bottom() <= right.top(), "{left:?} / {right:?}");
+        assert_eq!(left.left(), right.left(), "{left:?} / {right:?}");
+    }
+
+    fn toggle_horizontal_split(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+        workspace.update_in(vcx, |ws, window, cx| {
+            ws.dispatch_palette_command(
+                &CommandId::new("panel.toggle_horizontal_split").unwrap(),
+                "Toggle side-by-side vs. stacked panel layout",
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// FR-NAV-01 "side-by-side or stacked": the palette command stacks
+    /// the panels (left on top), the choice is written to
+    /// `settings.toml`, and a fresh workspace started on that file opens
+    /// stacked.
+    #[gpui::test]
+    fn toggle_horizontal_split_stacks_the_panels_and_survives_a_restart(cx: &mut TestAppContext) {
+        let mut saved_settings = String::new();
+        with_workspace(cx, |workspace, vcx| {
+            assert_side_by_side(vcx);
+
+            toggle_horizontal_split(&workspace, vcx);
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.orientation),
+                PanelOrientation::Stacked
+            );
+            assert_stacked(vcx);
+
+            let path = workspace
+                .read_with(vcx, |_, _| duet_config::paths::settings_path().ok())
+                .expect("the test redirects $XDG_CONFIG_HOME");
+            wait_until(vcx, |_| {
+                load_panel_orientation(&path) == PanelOrientation::Stacked
+            });
+            saved_settings = std::fs::read_to_string(&path).unwrap();
+        });
+
+        with_configured_workspace(cx, Some(&saved_settings), |workspace, vcx, _| {
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.orientation),
+                PanelOrientation::Stacked,
+                "the restarted workspace reads panels.orientation"
+            );
+            assert_stacked(vcx);
+
+            toggle_horizontal_split(&workspace, vcx);
+            assert_side_by_side(vcx);
+        });
+    }
+
+    /// FR-NAV-01 "keyboard-adjustable splitter", as real keystrokes from
+    /// a focused panel, in both arrangements: Ctrl+Shift+Right grows the
+    /// first panel and Ctrl+Shift+Left shrinks it (wider side by side,
+    /// taller stacked); when stacked Ctrl+Shift+Down/Up do the same, and
+    /// the stacked ratio stops at its narrower range. The ratio is saved.
+    #[gpui::test]
+    fn keyboard_splitter_resize_works_side_by_side_and_stacked(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let ratio =
+                |vcx: &mut VisualTestContext| workspace.read_with(vcx, |ws, _| ws.splitter_ratio);
+            focus_left_panel(&workspace, vcx);
+            let start = ratio(vcx);
+            let (before, _) = panel_bounds(vcx);
+
+            vcx.simulate_keystrokes("ctrl-shift-right");
+            assert!((ratio(vcx) - (start + SPLITTER_KEYBOARD_STEP)).abs() < 1e-4);
+            let (grown, _) = panel_bounds(vcx);
+            assert!(
+                grown.size.width > before.size.width,
+                "{before:?} -> {grown:?}"
+            );
+
+            vcx.simulate_keystrokes("ctrl-shift-left ctrl-shift-left");
+            assert!((ratio(vcx) - (start - SPLITTER_KEYBOARD_STEP)).abs() < 1e-4);
+            let (shrunk, _) = panel_bounds(vcx);
+            assert!(
+                shrunk.size.width < before.size.width,
+                "{before:?} -> {shrunk:?}"
+            );
+
+            // Up/Down only move a stacked splitter.
+            let side_by_side = ratio(vcx);
+            vcx.simulate_keystrokes("ctrl-shift-down");
+            assert_eq!(ratio(vcx), side_by_side);
+
+            toggle_horizontal_split(&workspace, vcx);
+            focus_left_panel(&workspace, vcx);
+            assert_stacked(vcx);
+            let (top_before, _) = panel_bounds(vcx);
+            let stacked_start = ratio(vcx);
+
+            vcx.simulate_keystrokes("ctrl-shift-down ctrl-shift-right");
+            assert!((ratio(vcx) - (stacked_start + 2.0 * SPLITTER_KEYBOARD_STEP)).abs() < 1e-4);
+            let (top_grown, _) = panel_bounds(vcx);
+            assert!(
+                top_grown.size.height > top_before.size.height,
+                "{top_before:?} -> {top_grown:?}"
+            );
+            assert_stacked(vcx);
+
+            vcx.simulate_keystrokes("ctrl-shift-up ctrl-shift-up ctrl-shift-left ctrl-shift-left");
+            let (top_shrunk, _) = panel_bounds(vcx);
+            assert!(
+                top_shrunk.size.height < top_before.size.height,
+                "{top_before:?} -> {top_shrunk:?}"
+            );
+
+            for _ in 0..30 {
+                vcx.simulate_keystrokes("ctrl-shift-up");
+            }
+            assert_eq!(
+                ratio(vcx),
+                STACKED_MIN_RATIO,
+                "a stacked panel keeps a quarter"
+            );
+            assert_stacked(vcx);
+
+            let path = workspace
+                .read_with(vcx, |_, _| duet_config::paths::settings_path().ok())
+                .expect("the test redirects $XDG_CONFIG_HOME");
+            let expected = ratio(vcx);
+            wait_until(vcx, |_| {
+                (load_splitter_ratio(&path) - expected).abs() < 1e-4
+            });
+        });
+    }
+
+    /// Toggling with a side-by-side ratio outside the stacked range draws
+    /// it narrowed, so neither stacked panel starts as a sliver, without
+    /// rewriting the stored side-by-side ratio.
+    #[gpui::test]
+    fn stacking_draws_an_extreme_ratio_narrowed(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            for _ in 0..30 {
+                vcx.simulate_keystrokes("ctrl-shift-left");
+            }
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.splitter_ratio),
+                SPLITTER_MIN_RATIO
+            );
+            toggle_horizontal_split(&workspace, vcx);
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| (ws.splitter_ratio, ws.effective_ratio())),
+                (SPLITTER_MIN_RATIO, STACKED_MIN_RATIO),
+                "drawn narrowed, stored as it was"
+            );
+            let (top, bottom) = panel_bounds(vcx);
+            assert!(
+                top.size.height > bottom.size.height / 4.0,
+                "{top:?} / {bottom:?}"
+            );
+
+            // Back side by side, the user's own split returns.
+            toggle_horizontal_split(&workspace, vcx);
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.effective_ratio()),
+                SPLITTER_MIN_RATIO
+            );
+        });
+    }
+
+    /// A Brief-view panel lays out again for the new arrangement: after
+    /// stacking, its measured body spans the full window width and fits
+    /// in the (now shorter) panel.
+    #[gpui::test]
+    fn a_brief_view_lays_out_again_after_stacking(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            table.update(vcx, |table, cx| table.set_view_mode(ViewMode::Brief, cx));
+            let (side_panel, _) = panel_bounds(vcx);
+            let side_viewport = table.read_with(vcx, |table, _| table.viewport());
+            assert!(side_viewport.width <= side_panel.size.width);
+
+            toggle_horizontal_split(&workspace, vcx);
+            let _ = panel_bounds(vcx);
+            let (top, _) = panel_bounds(vcx);
+            let (mode, viewport) =
+                table.read_with(vcx, |table, _| (table.view_mode(), table.viewport()));
+            assert_eq!(mode, ViewMode::Brief);
+            assert!(
+                viewport.width > side_viewport.width,
+                "{side_viewport:?} -> {viewport:?}"
+            );
+            assert!(viewport.height > px(0.) && viewport.height < top.size.height);
+        });
+    }
+
+    // -- TC's cm_TransferLeft / cm_TransferRight ---------------------------
+
+    /// `root` holding a directory `a` and a file `f.txt`, listed in the
+    /// left panel with the focus there and the cursor on `name`.
+    fn transfer_fixture(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        name: &str,
+    ) -> (tempfile::TempDir, Entity<FileTable>, Entity<FileTable>) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+        std::fs::write(root.path().join("f.txt"), b"f").unwrap();
+        focus_left_panel_at(workspace, vcx, root.path());
+        let (left, right) = workspace.read_with(vcx, |ws, cx| {
+            (
+                ws.left_panel.read(cx).active_table().clone(),
+                ws.right_panel.read(cx).active_table().clone(),
+            )
+        });
+        left.update(vcx, |table, cx| {
+            table.state_entity().update(cx, |state, _| {
+                assert!(state.delegate_mut().select_row_by_name_row(name).is_some());
+            });
+        });
+        (root, left, right)
+    }
+
+    fn current_dir_of(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> PathBuf {
+        table.read_with(vcx, |table, _| table.current_dir().to_path_buf())
+    }
+
+    /// Ctrl+Right opens the directory under the cursor in the right
+    /// panel and leaves the focus and the left panel where they were;
+    /// on a file it opens the left panel's own directory there.
+    #[gpui::test]
+    fn ctrl_right_opens_the_cursor_directory_in_the_right_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (root, left, right) = transfer_fixture(&workspace, vcx, "a");
+            vcx.simulate_keystrokes("ctrl-right");
+            let a = root.path().join("a");
+            wait_until(vcx, |vcx| current_dir_of(vcx, &right) == a);
+            assert_eq!(current_dir_of(vcx, &left), root.path());
+            assert_eq!(
+                workspace.update_in(vcx, |ws, window, cx| ws.panel_side_with_focus(window, cx)),
+                Some(PanelSide::Left),
+                "the focus stays in the source panel, as in TC"
+            );
+
+            left.update(vcx, |table, cx| {
+                table.state_entity().update(cx, |state, _| {
+                    assert!(
+                        state
+                            .delegate_mut()
+                            .select_row_by_name_row("f.txt")
+                            .is_some()
+                    );
+                });
+            });
+            vcx.simulate_keystrokes("ctrl-right");
+            wait_until(vcx, |vcx| current_dir_of(vcx, &right) == root.path());
+        });
+    }
+
+    /// The direction is absolute: Ctrl+Left from the left panel opens
+    /// the directory under the cursor in the left panel itself.
+    #[gpui::test]
+    fn ctrl_left_opens_the_cursor_directory_in_the_left_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (root, left, right) = transfer_fixture(&workspace, vcx, "a");
+            let right_before = current_dir_of(vcx, &right);
+            vcx.simulate_keystrokes("ctrl-left");
+            let a = root.path().join("a");
+            wait_until(vcx, |vcx| current_dir_of(vcx, &left) == a);
+            assert_eq!(current_dir_of(vcx, &right), right_before);
+        });
+    }
+
+    /// FR-NAV-03 with Ctrl+Right: into a locked target tab the directory
+    /// opens in a new tab of the target panel and the locked tab stays;
+    /// into a tab locked with directory changes allowed it opens in that
+    /// tab itself.
+    #[gpui::test]
+    fn ctrl_right_into_a_locked_target_tab_follows_its_lock_kind(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (root, left, right) = transfer_fixture(&workspace, vcx, "a");
+            let a = root.path().join("a");
+            let right_panel = workspace.read_with(vcx, |ws, _| ws.right_panel.clone());
+            let right_before = current_dir_of(vcx, &right);
+
+            right_panel.update(vcx, |panel, cx| panel.toggle_lock(cx));
+            vcx.simulate_keystrokes("ctrl-right");
+            wait_until(vcx, |vcx| {
+                right_panel.read_with(vcx, |panel, cx| {
+                    panel.active_table().read(cx).current_dir() == a
+                })
+            });
+            assert_eq!(
+                current_dir_of(vcx, &right),
+                right_before,
+                "the locked tab stays where it is"
+            );
+            let tab_count = |vcx: &mut VisualTestContext| {
+                right_panel.read_with(vcx, |panel, cx| panel.snapshot(cx).tabs.len())
+            };
+            assert_eq!(tab_count(vcx), 2);
+
+            // The new tab is unlocked; lock it at `a` with directory
+            // changes allowed and transfer `root` (cursor on a file).
+            right_panel.update(vcx, |panel, cx| panel.toggle_lock_dir_change(cx));
+            let new_tab = right_panel.read_with(vcx, |panel, _| panel.active_table().clone());
+            left.update(vcx, |table, cx| {
+                table.state_entity().update(cx, |state, _| {
+                    assert!(
+                        state
+                            .delegate_mut()
+                            .select_row_by_name_row("f.txt")
+                            .is_some()
+                    );
+                });
+            });
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-right");
+            wait_until(vcx, |vcx| current_dir_of(vcx, &new_tab) == root.path());
+            assert_eq!(tab_count(vcx), 2, "navigated in place, no new tab");
+        });
+    }
+
+    /// With text in the command line Ctrl+Left/Right do not transfer (TC
+    /// moves the command-line cursor then).
+    #[gpui::test]
+    fn ctrl_right_does_nothing_while_the_command_line_has_text(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (_root, _left, right) = transfer_fixture(&workspace, vcx, "a");
+            let right_before = current_dir_of(vcx, &right);
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.command_line
+                    .update(cx, |cl, cx| cl.replace_text("ls ".into(), window, cx));
+            });
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-right");
+            vcx.run_until_parked();
+            assert_eq!(current_dir_of(vcx, &right), right_before);
+        });
+    }
+
+    // -- FR-NAV-02: the active panel's cursor -----------------------------
+
+    /// Only the active panel fills its cursor row; the other draws a
+    /// frame, and the header follows the same rule. Tab moves both
+    /// across, and the command line taking the focus leaves them on the
+    /// panel the user came from.
+    #[gpui::test]
+    fn only_the_active_panel_fills_its_cursor(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let active = |vcx: &mut VisualTestContext| {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                workspace.read_with(vcx, |ws, cx| {
+                    let (left, right) = (
+                        ws.left_panel
+                            .read(cx)
+                            .active_table()
+                            .read(cx)
+                            .panel_active(cx),
+                        ws.right_panel
+                            .read(cx)
+                            .active_table()
+                            .read(cx)
+                            .panel_active(cx),
+                    );
+                    let header = ws.active_side(cx);
+                    assert_eq!(
+                        header == PanelSide::Left,
+                        left,
+                        "the header and the cursor agree"
+                    );
+                    (left, right)
+                })
+            };
+            focus_left_panel(&workspace, vcx);
+            assert_eq!(active(vcx), (true, false));
+
+            vcx.simulate_keystrokes("tab");
+            assert_eq!(active(vcx), (false, true));
+
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.focus_command_line(false, window, cx)
+            });
+            assert_eq!(
+                active(vcx),
+                (false, true),
+                "the command line keeps the source panel active"
+            );
+        });
+    }
+
+    // -- FR-NAV-08: back/forward history -----------------------------------
+
+    /// Enter, Alt+Left and Alt+Right as real keystrokes across three
+    /// directories (`root` -> `root/a` -> `root/a/b`): back twice, then
+    /// forward twice, and a further Alt+Right at the newest entry does
+    /// nothing. Replaces the manual UAT check the G3 audit found.
+    #[gpui::test]
+    fn history_back_forward_across_three_dirs(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let a = root.path().join("a");
+            let b = a.join("b");
+            std::fs::create_dir_all(&b).unwrap();
+            focus_left_panel_at(&workspace, vcx, root.path());
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+
+            let settle_in = |vcx: &mut VisualTestContext, dir: &Path| {
+                wait_until(vcx, |vcx| {
+                    table.read_with(vcx, |table, cx| {
+                        table.current_dir() == dir && !table.state().read(cx).delegate().loading(cx)
+                    })
+                });
+            };
+
+            // Row 0 is "..", row 1 the only subdirectory.
+            vcx.simulate_keystrokes("down enter");
+            settle_in(vcx, &a);
+            vcx.simulate_keystrokes("down enter");
+            settle_in(vcx, &b);
+
+            vcx.simulate_keystrokes("alt-left");
+            settle_in(vcx, &a);
+            vcx.simulate_keystrokes("alt-left");
+            settle_in(vcx, root.path());
+
+            vcx.simulate_keystrokes("alt-right");
+            settle_in(vcx, &a);
+            vcx.simulate_keystrokes("alt-right");
+            settle_in(vcx, &b);
+
+            vcx.simulate_keystrokes("alt-right");
+            vcx.run_until_parked();
+            assert_eq!(
+                table.read_with(vcx, |table, _| table.current_dir().to_path_buf()),
+                b,
+                "forward at the newest entry stays put"
+            );
+        });
     }
 
     #[test]
@@ -7836,12 +8913,12 @@ mod tests {
         let mut layout = ColumnLayout::default();
         layout.toggle(ColumnKind::Extension);
         layout.set_widths(&[0.0, 64.0, 120.0, 180.0]);
-        save_column_layout(&path, FULL_VIEW, &layout.to_config()).unwrap();
+        save_now(&path, column_layout_patch(FULL_VIEW, &layout.to_config()));
         assert_eq!(load_column_layout(&path), layout);
 
         // A second save (the user dragged again) replaces, never appends.
         layout.toggle(ColumnKind::Extension);
-        save_column_layout(&path, FULL_VIEW, &layout.to_config()).unwrap();
+        save_now(&path, column_layout_patch(FULL_VIEW, &layout.to_config()));
         assert_eq!(load_column_layout(&path), layout);
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(!on_disk.contains("\"ext\""), "{on_disk}");
@@ -7857,12 +8934,13 @@ mod tests {
             "schema_version = 1\n\n[panels]\nshow_hidden = true\nsplitter_ratio = 0.4\n",
         )
         .unwrap();
-        save_column_layout(
+        save_now(
             &path,
-            crate::columns::FULL_VIEW,
-            &ColumnLayout::default().to_config(),
-        )
-        .unwrap();
+            column_layout_patch(
+                crate::columns::FULL_VIEW,
+                &ColumnLayout::default().to_config(),
+            ),
+        );
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("show_hidden = true"), "{on_disk}");
         assert!(on_disk.contains("splitter_ratio = 0.4"), "{on_disk}");
@@ -8139,44 +9217,11 @@ mod tests {
     fn enter_on_a_file_launches_its_association_and_open_with_lists_it(cx: &mut TestAppContext) {
         use crate::file_table::EnterDirectory;
         with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
-            // Fixture: a data dir with mime/globs2, applications/ with the
-            // entry, mimeinfo.cache pointing the type at it -- and only
-            // that dir on XDG_DATA_DIRS so the machine's own apps stay out.
-            let prev_data_dirs = std::env::var_os("XDG_DATA_DIRS");
-            unsafe {
-                std::env::set_var("XDG_DATA_DIRS", data_dir);
-            }
-            let marker = data_dir.join("opened.marker");
-            let apps = data_dir.join("applications");
-            std::fs::create_dir_all(&apps).unwrap();
-            std::fs::create_dir_all(data_dir.join("mime")).unwrap();
-            std::fs::write(data_dir.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
-            let script = data_dir.join("opener.sh");
-            std::fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
-                    marker.display()
-                ),
-            )
-            .unwrap();
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            std::fs::write(
-                apps.join("opener.desktop"),
-                format!(
-                    "[Desktop Entry]\nType=Application\nName=Fixture Opener\nExec={} %F\nMimeType=text/plain;\n",
-                    script.display()
-                ),
-            )
-            .unwrap();
-            std::fs::write(
-                apps.join("mimeinfo.cache"),
-                "[MIME Cache]\ntext/plain=opener.desktop;\n",
-            )
-            .unwrap();
+            // Fixture: a MIME database and one desktop entry in the
+            // test's data dir, injected as the launch tables (the
+            // machine's own apps stay out; no environment change).
+            let fixture = OpenerFixture::install(data_dir, vcx);
+            let marker = fixture.marker.clone();
 
             let dir = tempfile::tempdir().unwrap();
             let note = dir.path().join("note.txt");
@@ -8266,13 +9311,631 @@ mod tests {
                     && recorded.contains(&*other.to_string_lossy()),
                 "one instance got both files: {recorded:?}"
             );
+        });
+    }
 
-            unsafe {
-                match prev_data_dirs {
-                    Some(v) => std::env::set_var("XDG_DATA_DIRS", v),
-                    None => std::env::remove_var("XDG_DATA_DIRS"),
-                }
+    /// A `text/plain` association confined to `data_dir`, injected into
+    /// the app as its launch tables (`launcher::TestLaunchTables`), so no
+    /// environment variable changes and the process-wide table cache is
+    /// never touched: "Fixture Opener", a `%F` script writing its
+    /// arguments, one per line, to [`Self::marker`] -- atomically (a
+    /// temporary file renamed into place), so a test that sees the
+    /// marker never reads it half-written.
+    struct OpenerFixture {
+        marker: PathBuf,
+    }
+
+    impl OpenerFixture {
+        fn install(data_dir: &Path, vcx: &mut VisualTestContext) -> Self {
+            let marker = data_dir.join("opened.marker");
+            let apps = data_dir.join("applications");
+            std::fs::create_dir_all(&apps).unwrap();
+            let script = data_dir.join("opener.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{m}.tmp' && mv '{m}.tmp' '{m}'\n",
+                    m = marker.display()
+                ),
+            )
+            .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
+            std::fs::write(
+                apps.join("opener.desktop"),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName=Fixture Opener\nExec={} %F\nMimeType=text/plain;\n",
+                    script.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                apps.join("mimeinfo.cache"),
+                "[MIME Cache]\ntext/plain=opener.desktop;\n",
+            )
+            .unwrap();
+            let mut mime = duet_meta::MimeDb::default();
+            mime.parse_globs2("50:text/plain:*.txt\n");
+            let associations =
+                duet_meta::AssociationDb::load(&[], vec![apps], &[data_dir.to_path_buf()]);
+            let tables = launcher::LaunchTables::from_parts(mime, associations);
+            vcx.update(|_, cx| {
+                cx.set_global(launcher::TestLaunchTables(std::sync::Arc::new(tables)));
+            });
+            Self { marker }
+        }
+
+        /// The launched files, sorted; empty while nothing was launched
+        /// (or the marker cannot be read).
+        fn recorded(&self) -> Vec<PathBuf> {
+            let mut paths: Vec<PathBuf> = std::fs::read_to_string(&self.marker)
+                .unwrap_or_default()
+                .lines()
+                .map(PathBuf::from)
+                .collect();
+            paths.sort();
+            paths
+        }
+    }
+
+    /// The row context menu's setup for the G3 UAT regression below: the
+    /// left panel at `left_dir` (one file under its cursor), the right
+    /// panel at `right_dir` with every file selected, `focus_right`
+    /// deciding which panel holds the focus. Returns the right panel's
+    /// selected paths, sorted.
+    fn context_menu_fixture(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        left_dir: &Path,
+        right_dir: &Path,
+        focus_right: bool,
+    ) -> Vec<PathBuf> {
+        std::fs::write(left_dir.join("left-cursor.txt"), b"left").unwrap();
+        let mut expected = Vec::new();
+        // Enough rows that the middle of the panel is a file row.
+        for i in 0..40 {
+            let path = right_dir.join(format!("right-{i:02}.txt"));
+            std::fs::write(&path, b"right").unwrap();
+            expected.push(path);
+        }
+        expected.sort();
+        let (left_table, right_table) = workspace.read_with(vcx, |ws, cx| {
+            (
+                ws.left_panel.read(cx).active_table().clone(),
+                ws.right_panel.read(cx).active_table().clone(),
+            )
+        });
+        navigate_panel_to(vcx, &left_table, left_dir.to_path_buf());
+        navigate_panel_to(vcx, &right_table, right_dir.to_path_buf());
+        wait_until(vcx, |vcx| {
+            left_table.read_with(vcx, |t, cx| {
+                t.cursor_entry_name(cx).as_deref() == Some("left-cursor.txt")
+            }) && right_table.read_with(vcx, |t, cx| {
+                t.state().read(cx).delegate().model().order().len() == expected.len()
+            })
+        });
+        right_table.update(vcx, |table, cx| {
+            table
+                .state()
+                .update(cx, |state, _| state.delegate_mut().select_all());
+        });
+        let handle = if focus_right {
+            right_table.read_with(vcx, |t, cx| t.focus_handle(cx))
+        } else {
+            left_table.read_with(vcx, |t, cx| t.focus_handle(cx))
+        };
+        vcx.update(|window, _cx| window.focus(&handle));
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        expected
+    }
+
+    /// Right-clicks the middle of the right panel (a file row, see
+    /// [`context_menu_fixture`]) and picks the menu's `item`-th entry
+    /// with the keyboard, as a user would with the mouse.
+    fn pick_right_panel_menu_item(vcx: &mut VisualTestContext, item: usize) {
+        let size = vcx.update(|window, _| window.viewport_size());
+        let at = gpui::point(size.width * 0.75, size.height * 0.5);
+        vcx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        for _ in 0..=item {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.simulate_keystrokes("enter");
+    }
+
+    /// G3 UAT regression (T-5.3.4): with the right panel active and a
+    /// selection there, the row menu counted the right panel's files but
+    /// "Open With…" offered, and launched, the left panel's cursor file:
+    /// the menu has the focus when its item runs, so the workspace saw
+    /// neither panel focused and fell back to the left one. Driven
+    /// through a real right-click and the menu's own keys.
+    #[gpui::test]
+    fn context_menu_open_with_targets_the_right_panels_selection(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
+            let fixture = OpenerFixture::install(data_dir, vcx);
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            let expected =
+                context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+
+            pick_right_panel_menu_item(vcx, 1); // "Open 40 Files With…"
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.open_with.is_some())
+            });
+            let mut paths = workspace.read_with(vcx, |ws, cx| {
+                ws.open_with
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .delegate()
+                    .paths
+                    .clone()
+            });
+            paths.sort();
+            assert_eq!(
+                paths, expected,
+                "the chooser targets the right panel's selection"
+            );
+
+            // Enter in the chooser launches exactly those files.
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            vcx.simulate_keystrokes("enter");
+            wait_until(vcx, |_| fixture.recorded() == expected);
+            let right_focus = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| {
+                assert!(
+                    right_focus.is_focused(window),
+                    "focus returns to the right panel"
+                );
+            });
+        });
+    }
+
+    /// The same for "Open" (the default application), and for a
+    /// right-click on the right panel while the *left* panel has the
+    /// focus: the right-click activates the right panel (as in TC), and
+    /// the menu acts on it.
+    #[gpui::test]
+    fn context_menu_open_targets_the_right_clicked_panel(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
+            let fixture = OpenerFixture::install(data_dir, vcx);
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            let expected =
+                context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), false);
+
+            pick_right_panel_menu_item(vcx, 0); // "Open 40 Files"
+            wait_until(vcx, |_| fixture.recorded() == expected);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.update_in(vcx, |ws, window, cx| {
+                assert_eq!(ws.focused_panel_side(window, cx), PanelSide::Right);
+                assert_eq!(ws.active_side(cx), PanelSide::Right);
+            });
+        });
+    }
+
+    /// G3 UAT round 2: Shift+F10 opens the same row menu from the
+    /// keyboard, on the focused panel's cursor row, below that row (not
+    /// at the mouse), and its items act on that panel -- here "Open 40
+    /// Files With…" in the right panel.
+    #[gpui::test]
+    fn shift_f10_opens_the_row_menu_on_the_focused_panel(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
+            let _fixture = OpenerFixture::install(data_dir, vcx);
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            let expected =
+                context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            right_table.update(vcx, |table, cx| table.move_cursor_to(5, cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            vcx.simulate_keystrokes("shift-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let menu = right_table
+                .read_with(vcx, |t, _| t.keyboard_menu())
+                .expect("Shift+F10 opens the row menu");
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            assert!(left_table.read_with(vcx, |t, _| t.keyboard_menu().is_none()));
+            let menu_has_focus = vcx.update(|window, cx| menu.focus_handle(cx).is_focused(window));
+            assert!(menu_has_focus, "the menu takes the keyboard");
+
+            // Anchored just below the cursor row, inside the right panel.
+            let (row, bounds) = right_table
+                .read_with(vcx, |t, cx| t.cursor_row_bounds(cx))
+                .expect("the cursor row was painted");
+            assert_eq!(row, 5);
+            let window_width = vcx.update(|window, _| window.viewport_size().width);
+            assert!(
+                bounds.origin.x > window_width / 2.,
+                "the cursor row probed is the right panel's"
+            );
+            assert_menu_below_row(vcx, bounds);
+
+            vcx.simulate_keystrokes("down down enter"); // "Open 40 Files With…"
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.open_with.is_some())
+            });
+            let mut paths = workspace.read_with(vcx, |ws, cx| {
+                ws.open_with
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .delegate()
+                    .paths
+                    .clone()
+            });
+            paths.sort();
+            assert_eq!(paths, expected, "the chooser targets the right panel");
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_none()));
+        });
+    }
+
+    /// The keyboard's Menu (Application) key -- gpui names it `menu` --
+    /// opens the same menu; Esc closes it and the keyboard is back on
+    /// the table, where the arrow keys move the cursor again.
+    #[gpui::test]
+    fn the_menu_key_opens_the_row_menu_and_esc_returns_to_the_table(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            // Norton mode, where a right-click selects its row: the
+            // keyboard menu must not.
+            right_table.update(vcx, |table, cx| {
+                table.state().update(cx, |state, _| {
+                    let delegate = state.delegate_mut();
+                    delegate.deselect_all();
+                    delegate.set_mouse_mode(file_table::MouseMode::Norton);
+                });
+                table.move_cursor_to(3, cx);
+            });
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            vcx.simulate_keystrokes("menu");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+            // A second Menu press inside the menu doesn't stack another.
+            vcx.simulate_keystrokes("menu");
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+
+            vcx.simulate_keystrokes("escape");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_none()));
+            let table_focus = right_table.read_with(vcx, |t, cx| t.focus_handle(cx));
+            let back = vcx.update(|window, _| table_focus.is_focused(window));
+            assert!(back, "Esc returns the keyboard to the table");
+            let selected = right_table.read_with(vcx, |t, cx| {
+                t.state().read(cx).delegate().model().selection().len()
+            });
+            assert_eq!(
+                selected, 0,
+                "opening the menu from the keyboard selects nothing"
+            );
+
+            let row_before =
+                right_table.read_with(vcx, |t, cx| t.state().read(cx).delegate().display_row());
+            vcx.simulate_keystrokes("down");
+            let row_after =
+                right_table.read_with(vcx, |t, cx| t.state().read(cx).delegate().display_row());
+            assert_eq!(row_after, row_before.map(|r| r + 1));
+        });
+    }
+
+    /// The painted keyboard menu sits just below `row`, a little in
+    /// from its left edge (the wrapper's own painted origin).
+    fn assert_menu_below_row(vcx: &mut VisualTestContext, row: gpui::Bounds<Pixels>) {
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let menu = vcx
+            .debug_bounds("file-table-keyboard-menu")
+            .expect("the keyboard menu was painted");
+        // Within a pixel: the anchored element snaps to device pixels.
+        let below = row.origin.y + row.size.height;
+        assert!(
+            (menu.origin.y - below).abs() <= px(1.),
+            "{menu:?} vs {row:?}"
+        );
+        assert!(
+            menu.origin.x > row.origin.x && menu.origin.x < row.origin.x + row.size.width,
+            "{menu:?} vs {row:?}"
+        );
+    }
+
+    /// Review: with the cursor row scrolled out of view by the wheel, the
+    /// probe forgets its bounds (no stale anchor), and Shift+F10 brings
+    /// the row back into view and opens the menu below it.
+    #[gpui::test]
+    fn shift_f10_after_scrolling_the_cursor_away_anchors_on_the_row(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            right_table.update(vcx, |table, cx| table.move_cursor_to(2, cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(
+                right_table
+                    .read_with(vcx, |t, cx| t.cursor_row_bounds(cx))
+                    .is_some()
+            );
+
+            // What a wheel does: the list scrolls, the cursor stays.
+            right_table.update(vcx, |table, cx| {
+                table.state().update(cx, |state, cx| {
+                    state
+                        .vertical_scroll_handle
+                        .scroll_to_item_strict(40, gpui::ScrollStrategy::Top);
+                    cx.notify();
+                });
+            });
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert_eq!(
+                right_table.read_with(vcx, |t, cx| t.cursor_row_bounds(cx)),
+                None,
+                "a row scrolled out of view leaves no bounds behind"
+            );
+
+            vcx.simulate_keystrokes("shift-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let (row, bounds) = right_table
+                .read_with(vcx, |t, cx| t.cursor_row_bounds(cx))
+                .expect("opening the menu scrolled the cursor row back into view");
+            assert_eq!(row, 2);
+            assert_menu_below_row(vcx, bounds);
+        });
+    }
+
+    /// Review: a key the menu does not handle (Alt+T, F7) does nothing
+    /// while it is open -- no dialog opens under a leftover menu -- and
+    /// the menu closes once the focus leaves it by any other way.
+    #[gpui::test]
+    fn the_keyboard_menu_keeps_workspace_keys_out_and_closes_on_focus_loss(
+        cx: &mut TestAppContext,
+    ) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            right_table.update(vcx, |table, cx| table.move_cursor_to(3, cx));
+            vcx.simulate_keystrokes("shift-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+
+            vcx.simulate_keystrokes("alt-t f7 a");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.read_with(vcx, |ws, _| {
+                assert!(ws.trash_dialog.is_none() && ws.mkdir_dialog.is_none());
+            });
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+            assert!(
+                right_table
+                    .read_with(vcx, |t, cx| t
+                        .state()
+                        .read(cx)
+                        .delegate()
+                        .quick_search_mode())
+                    .is_none(),
+                "typing in the menu does not start a quick search"
+            );
+
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            vcx.update(|window, _| window.focus(&left_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(
+                right_table.read_with(vcx, |t, _| t.keyboard_menu().is_none()),
+                "the menu closes when the focus leaves it"
+            );
+        });
+    }
+
+    /// The same keys are kept out of the right-click menu, which would
+    /// otherwise take the focus back from the dialog they open.
+    #[gpui::test]
+    fn the_right_click_menu_keeps_workspace_keys_out(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let size = vcx.update(|window, _| window.viewport_size());
+            let at = gpui::point(size.width * 0.75, size.height * 0.5);
+            vcx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+            vcx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            vcx.simulate_keystrokes("alt-t f7");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.read_with(vcx, |ws, _| {
+                assert!(ws.trash_dialog.is_none() && ws.mkdir_dialog.is_none());
+            });
+        });
+    }
+
+    /// UX review: on ".." the keyboard opens the folder's own menu (only
+    /// commands that work), acting on the panel it was opened from; a
+    /// right-click on ".." opens the same one.
+    #[gpui::test]
+    fn shift_f10_on_the_parent_row_opens_the_folder_menu(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, _data_dir| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            right_table.update(vcx, |table, cx| table.move_cursor_to(0, cx));
+            vcx.simulate_keystrokes("shift-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            assert!(right_table.read_with(vcx, |t, _| t.keyboard_menu().is_some()));
+
+            vcx.simulate_keystrokes("down down enter"); // "New Folder…"
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.mkdir_dialog.is_some())
+            });
+            let dest = workspace.read_with(vcx, |ws, cx| {
+                ws.mkdir_dialog
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .destination_value(cx)
+            });
+            let right = right_dir.path().to_string_lossy().into_owned();
+            assert!(
+                dest.starts_with(&right),
+                "{dest} is in the right panel's folder"
+            );
+        });
+    }
+
+    /// UX review: in Tree view the key says why nothing opens.
+    #[gpui::test]
+    fn shift_f10_in_tree_view_says_there_is_no_menu(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-f10");
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let before = vcx.update(|window, cx| window.notifications(cx).len());
+            vcx.simulate_keystrokes("shift-f10");
+            let after = vcx.update(|window, cx| window.notifications(cx).len());
+            assert_eq!(after, before + 1, "a notice explains the missing menu");
+        });
+    }
+
+    /// The centre of the element a `debug_selector` named `selector`.
+    fn debug_center(vcx: &mut VisualTestContext, selector: String) -> gpui::Point<Pixels> {
+        let selector: &'static str = Box::leak(selector.into_boxed_str());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not painted"))
+            .center()
+    }
+
+    /// Right-clicks at `at`, checks a menu took the focus from `table`,
+    /// and picks the menu's first enabled item with the keyboard.
+    fn right_click_and_pick_first(
+        vcx: &mut VisualTestContext,
+        at: gpui::Point<Pixels>,
+        table: &gpui::FocusHandle,
+    ) {
+        vcx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.update(|window, cx| {
+            assert!(
+                !table.is_focused(window),
+                "the menu holds the focus while open"
+            );
+            assert!(window.focused(cx).is_some(), "a menu is open");
+        });
+        vcx.simulate_keystrokes("down enter");
+        let _ = vcx.update(|window, cx| window.draw(cx));
+    }
+
+    /// G3 UAT follow-up: "Open With" from the palette with the right
+    /// panel focused targets the right panel's selection, and Esc in the
+    /// chooser hands the focus back to the right panel.
+    #[gpui::test]
+    fn palette_open_with_targets_the_right_panel_and_esc_returns_to_it(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, None, |workspace, vcx, data_dir| {
+            let _fixture = OpenerFixture::install(data_dir, vcx);
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            let expected =
+                context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), true);
+
+            run_palette_entry(&workspace, vcx, "file.open_with");
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.open_with.is_some())
+            });
+            let mut paths = workspace.read_with(vcx, |ws, cx| {
+                ws.open_with
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .delegate()
+                    .paths
+                    .clone()
+            });
+            paths.sort();
+            assert_eq!(paths, expected);
+
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.open_with.is_none()));
+            let right_focus = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| {
+                assert!(
+                    right_focus.is_focused(window),
+                    "Esc returns to the right panel"
+                );
+            });
+        });
+    }
+
+    /// The column-header menu and the tab menu give the focus back to
+    /// their panel after an item (they used to leave it on the closed
+    /// menu), and a right-click on either activates that panel.
+    #[gpui::test]
+    fn header_and_tab_menus_return_the_focus_to_their_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left_dir = tempfile::tempdir().unwrap();
+            let right_dir = tempfile::tempdir().unwrap();
+            context_menu_fixture(&workspace, vcx, left_dir.path(), right_dir.path(), false);
+            let (right_panel, right_table) = workspace.read_with(vcx, |ws, cx| {
+                (
+                    ws.right_panel.clone(),
+                    ws.right_panel.read(cx).active_table().clone(),
+                )
+            });
+            let right_focus = right_table.read_with(vcx, |t, cx| t.focus_handle(cx));
+            let state_id = right_table.read_with(vcx, |t, _| t.state().entity_id());
+            let left_focus =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+
+            // Column header: the left panel has the focus to begin with.
+            let header = debug_center(vcx, format!("file-table-header-{state_id}-0"));
+            right_click_and_pick_first(vcx, header, &right_focus);
+            vcx.update(|window, _| {
+                assert!(right_focus.is_focused(window), "back on the right table");
+            });
+            workspace.update_in(vcx, |ws, _, cx| {
+                assert_eq!(ws.active_side(cx), PanelSide::Right)
+            });
+
+            // Tab strip: the left panel has the focus again.
+            vcx.update(|window, _| window.focus(&left_focus));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let panel_id = right_panel.entity_id();
+            let tab = debug_center(vcx, format!("panel-tab-{panel_id}-0"));
+            right_click_and_pick_first(vcx, tab, &right_focus); // "Lock tab"
+            assert!(
+                right_panel.read_with(vcx, |p, cx| p.snapshot(cx).tabs[0].locked),
+                "the item ran"
+            );
+            vcx.update(|window, _| {
+                assert!(right_focus.is_focused(window), "back on the right table");
+            });
+            workspace.update_in(vcx, |ws, _, cx| {
+                assert_eq!(ws.active_side(cx), PanelSide::Right)
+            });
         });
     }
 
@@ -8411,6 +10074,199 @@ mod tests {
         });
     }
 
+    /// Runs palette entry `id` through the real `CommandPaletteDelegate::
+    /// confirm` path, so focus is on the palette (not a panel) while the
+    /// command runs -- exactly what the user does from Ctrl+Shift+P.
+    fn run_palette_entry(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, id: &str) {
+        workspace.update_in(vcx, |ws, window, cx| ws.open_command_palette(window, cx));
+        let state = workspace
+            .read_with(vcx, |ws, _| ws.command_palette.clone())
+            .expect("just opened");
+        state.update_in(vcx, |state, window, cx| {
+            state.delegate_mut().perform_search(id, window, cx).detach();
+        });
+        vcx.run_until_parked();
+        state.update_in(vcx, |state, window, cx| {
+            let ix = state
+                .delegate()
+                .match_index_of(id)
+                .expect("the palette lists the command");
+            state.delegate_mut().set_selected_index(
+                Some(duet_widgets::list::IndexPath::new(ix)),
+                window,
+                cx,
+            );
+            state.delegate_mut().confirm(false, window, cx);
+        });
+        assert!(workspace.read_with(vcx, |ws, _| ws.command_palette.is_none()));
+    }
+
+    /// G3 UAT regression: "copy names to clipboard" with files selected
+    /// in the *right* panel put nothing pasteable on the clipboard. The
+    /// commands are palette-only, and while the palette runs a command it
+    /// holds focus, so `focused_panel_side` fell back to the left panel
+    /// (whose cursor sat on `..`: "Nothing to copy.", clipboard untouched).
+    /// The clipboard commands must act on the panel focused when the
+    /// palette opened, and replace a previous file copy cleanly.
+    #[gpui::test]
+    fn palette_copy_names_and_paths_take_the_right_panels_selection(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left = tempfile::tempdir().unwrap();
+            let right = tempfile::tempdir().unwrap();
+            std::fs::write(left.path().join("left.txt"), b"l").unwrap();
+            std::fs::write(right.path().join("r1.txt"), b"1").unwrap();
+            std::fs::write(right.path().join("r 2.txt"), b"2").unwrap();
+
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            navigate_panel_to(vcx, &left_table, left.path().to_path_buf());
+            navigate_panel_to(vcx, &right_table, right.path().to_path_buf());
+            wait_until(vcx, |vcx| {
+                right_table.read_with(vcx, |t, cx| {
+                    t.state().read(cx).delegate().model().order().len() == 2
+                }) && left_table.read_with(vcx, |t, cx| {
+                    t.state().read(cx).delegate().model().order().len() == 1
+                })
+            });
+            right_table.update(vcx, |table, cx| {
+                table
+                    .state()
+                    .update(cx, |state, _| state.delegate_mut().select_all());
+            });
+            let right_handle = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| window.focus(&right_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            // A file copy first, so the names must replace it.
+            vcx.dispatch_action(CopyFiles);
+            assert!(vcx.update(|_, cx| clipboard::read_files(cx)).is_some());
+            vcx.update(|window, _| window.focus(&right_handle));
+
+            let mut expected_names: Vec<String> = ["r1.txt", "r 2.txt"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            expected_names.sort();
+
+            run_palette_entry(&workspace, vcx, "clipboard.copy_name");
+            let text = vcx
+                .update(|_, cx| cx.read_from_clipboard())
+                .and_then(|item| item.text())
+                .expect("text on the clipboard");
+            let mut names: Vec<String> = text.lines().map(str::to_string).collect();
+            names.sort();
+            assert_eq!(names, expected_names, "the right panel's selection");
+            assert!(
+                vcx.update(|_, cx| cx.read_from_clipboard())
+                    .is_some_and(|item| item.custom_mime_types().is_empty()),
+                "no file payloads linger from the earlier Ctrl+C"
+            );
+            assert_eq!(
+                vcx.update(|_, cx| cx.read_from_primary())
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(text.as_str()),
+                "Shift+Insert in a terminal reads PRIMARY"
+            );
+
+            // Palette closed, focus back on the right panel; full paths too.
+            run_palette_entry(&workspace, vcx, "clipboard.copy_path");
+            let text = vcx
+                .update(|_, cx| cx.read_from_clipboard())
+                .and_then(|item| item.text())
+                .expect("text on the clipboard");
+            let mut paths: Vec<String> = text.lines().map(str::to_string).collect();
+            paths.sort();
+            let mut expected_paths: Vec<String> = expected_names
+                .iter()
+                .map(|n| right.path().join(n).to_string_lossy().into_owned())
+                .collect();
+            expected_paths.sort();
+            assert_eq!(paths, expected_paths);
+
+            // clipboard.copy from the palette also takes the right panel.
+            run_palette_entry(&workspace, vcx, "clipboard.copy");
+            let files = vcx
+                .update(|_, cx| clipboard::read_files(cx))
+                .expect("files");
+            assert!(files.paths.iter().all(|p| p.parent() == Some(right.path())));
+            assert_eq!(files.paths.len(), 2);
+        });
+    }
+
+    #[test]
+    fn copied_text_notice_counts_names_and_paths() {
+        assert_eq!(copied_text_notice(1, true), "Copied 1 name");
+        assert_eq!(copied_text_notice(6, true), "Copied 6 names");
+        assert_eq!(copied_text_notice(1, false), "Copied 1 path");
+        assert_eq!(copied_text_notice(2, false), "Copied 2 paths");
+    }
+
+    /// G3 UAT, central half: with the focus on something that is neither
+    /// table -- here the command line, then nothing at all -- a
+    /// panel-targeted command acts on the active panel, not on a fixed
+    /// left fallback (which sent the right panel's commands left).
+    #[gpui::test]
+    fn panel_commands_without_a_focused_table_act_on_the_active_panel(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let left = tempfile::tempdir().unwrap();
+            let right = tempfile::tempdir().unwrap();
+            std::fs::write(left.path().join("left.txt"), b"l").unwrap();
+            std::fs::write(right.path().join("right.txt"), b"r").unwrap();
+            let (left_table, right_table) = workspace.read_with(vcx, |ws, cx| {
+                (
+                    ws.left_panel.read(cx).active_table().clone(),
+                    ws.right_panel.read(cx).active_table().clone(),
+                )
+            });
+            navigate_panel_to(vcx, &left_table, left.path().to_path_buf());
+            navigate_panel_to(vcx, &right_table, right.path().to_path_buf());
+            wait_until(vcx, |vcx| {
+                left_table.read_with(vcx, |t, cx| {
+                    t.cursor_entry_name(cx).as_deref() == Some("left.txt")
+                }) && right_table.read_with(vcx, |t, cx| {
+                    t.cursor_entry_name(cx).as_deref() == Some("right.txt")
+                })
+            });
+            let right_handle = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| window.focus(&right_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            // The command line takes the focus; the right panel stays the
+            // active one (its header), and commands act on it.
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.focus_command_line(false, window, cx)
+            });
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.update_in(vcx, |ws, window, cx| {
+                assert!(ws.panel_side_with_focus(window, cx).is_none());
+                assert_eq!(ws.active_side(cx), PanelSide::Right);
+                assert_eq!(ws.focused_panel_side(window, cx), PanelSide::Right);
+            });
+            // Routed from the command line up to the workspace.
+            vcx.dispatch_action(CopyNames);
+            assert_eq!(
+                vcx.update(|_, cx| cx.read_from_clipboard())
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("right.txt"),
+                "copy names took the right panel's cursor file"
+            );
+
+            // No focus at all: still the active panel.
+            vcx.update(|window, _| window.blur());
+            workspace.update_in(vcx, |ws, window, cx| {
+                assert_eq!(ws.focused_panel_side(window, cx), PanelSide::Right);
+            });
+        });
+    }
+
     /// T-5.3.5: focuses the command line and replaces its text.
     fn type_into_command_line(
         workspace: &Entity<Workspace>,
@@ -8475,10 +10331,13 @@ mod tests {
             let line = "printf 'alpha\\nbeta\\n'; pwd; exit 3";
             let cl = type_into_command_line(&workspace, vcx, line);
             vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
-            // The exit status arrives over a channel, not through a draw.
+            // The exit status arrives over a channel, not through a draw;
+            // wait for the output itself too, not only the exit.
             wait_until_no_draw(vcx, |vcx| {
                 cl.read_with(vcx, |cl, _| {
                     cl.run_info().is_some_and(|r| r.status.is_some())
+                        && cl.output_lines().any(|l| l == "beta")
+                        && cl.output_lines().count() >= 3
                 })
             });
             cl.read_with(vcx, |cl, cx| {
@@ -8510,6 +10369,516 @@ mod tests {
 
             vcx.dispatch_action(HistoryPrev);
             assert_eq!(cl.read_with(vcx, |cl, cx| cl.value(cx)), line, "Up recalls");
+        });
+    }
+
+    /// The history file's text, or empty when there is none yet.
+    fn history_file_text() -> String {
+        duet_config::paths::cmdline_history_path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default()
+    }
+
+    /// Starts `line` from the command line and waits until its answer
+    /// field shows `prompt` (masked when `masked`).
+    fn start_prompting(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        line: &str,
+        prompt: &str,
+        masked: bool,
+    ) -> Entity<CommandLineState> {
+        let cl = type_into_command_line(workspace, vcx, line);
+        vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+        // On a loaded machine a short-lived prompt may already have been
+        // finished into a line (the command exited) by the first check.
+        wait_until_no_draw(vcx, |vcx| {
+            cl.read_with(vcx, |cl, _| {
+                (cl.partial_line() == Some(prompt) || cl.output_lines().last() == Some(prompt))
+                    && cl.is_masked() == masked
+            })
+        });
+        cl
+    }
+
+    /// G3 UAT regression (a): an interactive command used to get
+    /// end-of-file at its first prompt (stdin was `/dev/null`). Now the
+    /// prompt shows as the pane's last line, a separate answer field says
+    /// it is in input mode, Enter answers through the command's stdin,
+    /// the answer is echoed after the prompt and never recorded in the
+    /// history; a password prompt masks the field and echoes `••••`.
+    #[gpui::test]
+    fn command_line_answers_an_interactive_prompt(cx: &mut TestAppContext) {
+        use crate::command_line::ExitStatus;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let line = "printf 'Name? '; read name; echo \"hello $name\"; \
+                        printf 'Password: '; read pw; echo \"got ${#pw}\"";
+            let cl = start_prompting(&workspace, vcx, line, "Name? ", false);
+            cl.read_with(vcx, |cl, cx| {
+                assert!(cl.is_running());
+                assert!(
+                    cl.placeholder_text().starts_with("Input for “printf"),
+                    "{}",
+                    cl.placeholder_text()
+                );
+                assert_eq!(cl.answer_value(cx).as_deref(), Some(""));
+            });
+            vcx.simulate_input("duet");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.partial_line() == Some("Password: ") && cl.is_masked()
+                })
+            });
+            vcx.simulate_input("hunter2");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                        && cl.output_lines().any(|l| l == "got 7")
+                })
+            });
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(
+                    cl.run_info().unwrap().status.unwrap().0,
+                    ExitStatus::Code(0)
+                );
+                let lines: Vec<&str> = cl.output_lines().collect();
+                assert_eq!(
+                    lines,
+                    ["Name? duet", "hello duet", "Password: ••••", "got 7"]
+                );
+                assert!(!cl.is_running());
+                assert_eq!(cl.answer_value(cx), None, "the answer field is gone");
+                assert_eq!(cl.value(cx), "");
+                let history: Vec<&str> = (0..cl.history().len())
+                    .filter_map(|i| cl.history().get(i))
+                    .collect();
+                assert!(history.contains(&line));
+                assert!(!history.contains(&"duet"), "a reply is not a command");
+                assert!(!history.iter().any(|h| h.contains("hunter2")));
+            });
+        });
+    }
+
+    /// Security review: a typed secret can't be brought back with undo
+    /// or redo -- not in the next answer field after it was sent, not in
+    /// the command field after the command exited, and not after an
+    /// unsent answer was discarded.
+    #[gpui::test]
+    fn command_line_undo_never_restores_a_secret(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let undo_redo = "ctrl-z ctrl-z ctrl-z ctrl-y ctrl-y ctrl-y ctrl-z ctrl-y";
+
+            // Sent: the next answer field has no undo history.
+            let cl = start_prompting(
+                &workspace,
+                vcx,
+                "printf 'Password: '; read -r pw; printf 'Again? '; read -r x; echo done",
+                "Password: ",
+                true,
+            );
+            let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
+            vcx.simulate_input("hunter2");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| cl.partial_line() == Some("Again? "))
+            });
+            vcx.simulate_keystrokes(undo_redo);
+            assert_eq!(
+                cl.read_with(vcx, |cl, cx| cl.answer_value(cx)).as_deref(),
+                Some("")
+            );
+            // The command exits; the command field has no undo of it either.
+            vcx.simulate_keystrokes("ctrl-d");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                        && cl.output_lines().any(|l| l == "done")
+                })
+            });
+            if cl.read_with(vcx, |cl, _| cl.answer_ended()) {
+                vcx.dispatch_action(duet_widgets::input::Escape);
+            }
+            vcx.simulate_keystrokes(undo_redo);
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(cl.answer_value(cx), None);
+                assert_eq!(cl.value(cx), "", "nothing restored in the command field");
+            });
+
+            // Unsent and discarded (Esc): gone with its field.
+            let cl = start_prompting(
+                &workspace,
+                vcx,
+                "printf 'Password: '; cat >/dev/null",
+                "Password: ",
+                true,
+            );
+            vcx.simulate_input("hunter2");
+            vcx.simulate_keystrokes("ctrl-d");
+            wait_until_no_draw(vcx, |vcx| cl.read_with(vcx, |cl, _| cl.answer_ended()));
+            vcx.dispatch_action(duet_widgets::input::Escape);
+            vcx.simulate_keystrokes(undo_redo);
+            vcx.simulate_keystrokes("enter");
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(cl.answer_value(cx), None);
+                assert_eq!(cl.value(cx), "");
+                assert_eq!(
+                    cl.run_info().unwrap().line,
+                    "printf 'Password: '; cat >/dev/null",
+                    "nothing else ran"
+                );
+                assert_eq!(cl.history().len(), history_before + 1);
+                assert!(!cl.output_lines().any(|l| l.contains("hunter2")));
+            });
+            assert!(!history_file_text().contains("hunter2"));
+        });
+    }
+
+    /// Re-audit: a masked prompt that times out before anything was
+    /// typed keeps its (masked) field as "not sent", so the password typed
+    /// next is discarded by Enter or Esc instead of landing in the command
+    /// field, running and being saved. A normal command works afterwards.
+    #[gpui::test]
+    fn command_line_a_timed_out_masked_prompt_keeps_its_field(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let line = "printf 'Password: '; sleep 1";
+            for discard in ["enter", "escape"] {
+                let cl = start_prompting(&workspace, vcx, line, "Password: ", true);
+                let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
+                // Nothing typed; the prompt times out.
+                wait_until_no_draw(vcx, |vcx| {
+                    cl.read_with(vcx, |cl, _| {
+                        cl.run_info().is_some_and(|r| r.status.is_some())
+                    })
+                });
+                cl.read_with(vcx, |cl, cx| {
+                    assert!(cl.answer_ended(), "kept as not sent");
+                    assert!(cl.is_masked());
+                    assert_eq!(cl.answer_value(cx).as_deref(), Some(""));
+                });
+                vcx.simulate_input("hunter2");
+                vcx.simulate_keystrokes(discard);
+                cl.read_with(vcx, |cl, cx| {
+                    assert_eq!(cl.answer_value(cx), None, "{discard} discarded it");
+                    assert_eq!(cl.value(cx), "", "nothing reached the command field");
+                    assert_eq!(cl.run_info().unwrap().line, line, "nothing else ran");
+                    assert_eq!(cl.history().len(), history_before);
+                    assert!(!cl.output_lines().any(|l| l.contains("hunter2")));
+                });
+                assert!(!history_file_text().contains("hunter2"));
+            }
+            // The command line works as usual afterwards.
+            let cl = type_into_command_line(&workspace, vcx, "echo still-works");
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l == "still-works"))
+            });
+        });
+    }
+
+    /// Re-audit (memory): a sent answer's field is emptied when it is
+    /// replaced -- gpui-component keeps dropped input fields alive, so
+    /// what lingers must not hold the answer.
+    #[gpui::test]
+    fn command_line_a_sent_answer_field_is_emptied(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let cl = start_prompting(
+                &workspace,
+                vcx,
+                "printf 'Name? '; read -r n; echo hi",
+                "Name? ",
+                false,
+            );
+            let sent = cl.read_with(vcx, |cl, _| cl.answer_entity()).unwrap();
+            vcx.simulate_input("secret");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                        && cl.output_lines().any(|l| l == "hi")
+                })
+            });
+            let lingering = vcx.update(|_, cx| {
+                sent.upgrade()
+                    .map(|input| input.read(cx).value().to_string())
+            });
+            assert!(
+                lingering.as_deref().is_none_or(str::is_empty),
+                "the sent field still holds {lingering:?}"
+            );
+        });
+    }
+
+    /// Security review: Shift+Enter at a masked prompt neither runs the
+    /// secret in a terminal nor saves it to the history.
+    #[gpui::test]
+    fn command_line_shift_enter_never_runs_an_answer(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            // A "terminal" that leaves a marker if anything launches it.
+            let marker = dir.path().join("launched");
+            let terminal = dir.path().join("term.sh");
+            std::fs::write(
+                &terminal,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // SAFETY: nextest runs each test in its own process.
+            unsafe { std::env::set_var("TERMINAL", &terminal) };
+
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let line = "printf 'Password: '; cat >/dev/null";
+            let cl = start_prompting(&workspace, vcx, line, "Password: ", true);
+            let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
+            wait_until_no_draw(vcx, |_| history_file_text().contains("cat >/dev/null"));
+            let file_before = history_file_text();
+            vcx.simulate_input("hunter2");
+            vcx.simulate_keystrokes("shift-enter");
+            vcx.dispatch_action(crate::command_line::RunInTerminal);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            vcx.run_until_parked();
+            cl.read_with(vcx, |cl, _| {
+                assert!(cl.is_running(), "the command still runs");
+                assert_eq!(cl.run_info().unwrap().line, line);
+                assert_eq!(cl.history().len(), history_before);
+            });
+            assert_eq!(history_file_text(), file_before);
+            assert!(!marker.exists(), "no terminal was launched");
+        });
+    }
+
+    /// Security review: a masked answer can't be copied or cut (keys or
+    /// the widget's context-menu actions), and Tab starts no completion.
+    #[gpui::test]
+    fn command_line_masked_answer_refuses_copy_cut_and_completion(cx: &mut TestAppContext) {
+        use duet_widgets::input::{Copy, Cut};
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("hunter2-file"), "x").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let cl = start_prompting(
+                &workspace,
+                vcx,
+                "printf 'Password: '; cat >/dev/null",
+                "Password: ",
+                true,
+            );
+            vcx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".into()));
+            vcx.simulate_input("hunter2");
+            vcx.simulate_keystrokes("ctrl-a ctrl-x");
+            vcx.simulate_keystrokes("ctrl-a ctrl-insert");
+            vcx.simulate_keystrokes("ctrl-a");
+            vcx.dispatch_action(Copy);
+            vcx.dispatch_action(Cut);
+            assert_eq!(
+                vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("sentinel")
+            );
+            // End the selection, then Tab: no completion of the secret.
+            vcx.simulate_keystrokes("end tab");
+            vcx.run_until_parked();
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(cl.answer_value(cx).as_deref(), Some("hunter2"), "not cut");
+                assert!(cl.completion_candidates().is_empty(), "no completion");
+                assert!(cl.is_running());
+            });
+        });
+    }
+
+    /// Security review: a command that ends while its answer is being
+    /// typed (sudo or ssh timing out) keeps the masked answer as "not
+    /// sent"; the rest of the keystrokes and Enter discard it, nothing
+    /// runs and nothing is saved. Output printed meanwhile keeps the mask.
+    #[gpui::test]
+    fn command_line_keystrokes_after_a_timeout_exit_are_not_run(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let line = "printf 'Password: '; sleep 0.3; echo noise; sleep 0.3";
+            let cl = start_prompting(&workspace, vcx, line, "Password: ", true);
+            let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
+            vcx.simulate_input("hun");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l.ends_with("noise")))
+            });
+            assert!(
+                cl.read_with(vcx, |cl, _| cl.is_masked()),
+                "a line keeps the mask"
+            );
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                })
+            });
+            cl.read_with(vcx, |cl, cx| {
+                assert!(cl.answer_ended(), "kept as not sent");
+                assert!(cl.is_masked(), "still masked");
+                assert_eq!(cl.answer_value(cx).as_deref(), Some("hun"));
+            });
+            vcx.simulate_input("ter2");
+            vcx.simulate_keystrokes("enter");
+            cl.read_with(vcx, |cl, cx| {
+                assert_eq!(cl.answer_value(cx), None, "Enter discarded it");
+                assert_eq!(cl.value(cx), "", "nothing reached the command field");
+                assert_eq!(cl.run_info().unwrap().line, line, "nothing else ran");
+                assert_eq!(cl.history().len(), history_before);
+                assert!(!cl.output_lines().any(|l| l.contains("hun")));
+            });
+            assert!(!history_file_text().contains("hunter2"));
+            assert!(!history_file_text().contains("ter2"));
+        });
+    }
+
+    /// G3 UAT regression: a running command never blocks the command
+    /// line. With text selected Ctrl+C copies it, clears the selection
+    /// and says the next press stops the command; without, Ctrl+C
+    /// interrupts. A command killed by a signal, by Ctrl+C or on its own,
+    /// ends the run (no terminal hint after a ^C), the next Enter runs a
+    /// new command, Ctrl+D ends input, and Enter re-shows a pane Esc hid.
+    #[gpui::test]
+    fn command_line_ctrl_c_interrupts_and_a_signal_exit_clears_the_run(cx: &mut TestAppContext) {
+        use crate::command_line::ExitStatus;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let cl = type_into_command_line(&workspace, vcx, "echo started; sleep 30");
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l == "started"))
+            });
+            assert_eq!(
+                cl.read_with(vcx, |cl, _| cl.footer_text().map(str::to_string)),
+                Some("Enter: send input · Ctrl+D: end input · Ctrl+C: stop (twice: kill)".into())
+            );
+
+            // Selected text (unmasked answer): Ctrl+C copies, the command
+            // keeps running, the footer says what the next press does.
+            vcx.simulate_input("copy me");
+            vcx.simulate_keystrokes("ctrl-a ctrl-c");
+            assert_eq!(
+                vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("copy me")
+            );
+            cl.read_with(vcx, |cl, _| {
+                assert!(cl.is_running());
+                assert_eq!(
+                    cl.footer_text(),
+                    Some("Copied. Ctrl+C again stops the command.")
+                );
+            });
+            // The selection is gone: the same key now stops the command.
+            vcx.simulate_keystrokes("ctrl-c");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                })
+            });
+            cl.read_with(vcx, |cl, _| {
+                let status = cl.run_info().unwrap().status.unwrap().0;
+                assert!(
+                    matches!(status, ExitStatus::Signal(2) | ExitStatus::Code(130)),
+                    "{status:?}"
+                );
+                assert!(!cl.is_running());
+                assert!(cl.output_lines().any(|l| l == "^C"));
+            });
+            // The answer held "copy me": kept as not sent; Esc discards it.
+            if cl.read_with(vcx, |cl, _| cl.answer_ended()) {
+                vcx.dispatch_action(duet_widgets::input::Escape);
+            }
+            assert_eq!(cl.read_with(vcx, |cl, cx| cl.answer_value(cx)), None);
+            assert_eq!(
+                cl.read_with(vcx, |cl, _| cl.footer_text().map(str::to_string)),
+                None,
+                "no terminal hint after ^C"
+            );
+
+            // Killed by a signal of its own: the run ends all the same.
+            type_into_command_line(&workspace, vcx, "kill -TERM $$");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info()
+                        .is_some_and(|r| r.line == "kill -TERM $$" && r.status.is_some())
+                })
+            });
+            cl.read_with(vcx, |cl, _| {
+                assert_eq!(
+                    cl.run_info().unwrap().status.unwrap().0,
+                    ExitStatus::Signal(15)
+                );
+                assert!(!cl.is_running());
+            });
+
+            // A plain failure: the softened terminal hint.
+            type_into_command_line(&workspace, vcx, "exit 2");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info()
+                        .is_some_and(|r| r.line == "exit 2" && r.status.is_some())
+                })
+            });
+            assert_eq!(
+                cl.read_with(vcx, |cl, _| cl.footer_text().map(str::to_string)),
+                Some("Exit 2. Needs a terminal? Up, then Shift+Enter runs it in a window.".into())
+            );
+
+            // Ctrl+D ends the input of a command reading it; Esc hides
+            // the pane, Enter (input to the command) shows it again.
+            type_into_command_line(&workspace, vcx, "cat; echo eof");
+            vcx.simulate_keystrokes("enter");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.line == "cat; echo eof")
+                })
+            });
+            vcx.dispatch_action(duet_widgets::input::Escape);
+            assert!(!cl.read_with(vcx, |cl, _| cl.output_visible()));
+            vcx.simulate_input("typed");
+            vcx.simulate_keystrokes("enter");
+            assert!(cl.read_with(vcx, |cl, _| cl.output_visible()), "re-shown");
+            // `cat` echoes the line back before Ctrl+D ends its input.
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.output_lines().filter(|l| *l == "typed").count() == 2
+                })
+            });
+            vcx.simulate_keystrokes("ctrl-d");
+            wait_until_no_draw(vcx, |vcx| {
+                cl.read_with(vcx, |cl, _| {
+                    cl.run_info().is_some_and(|r| r.status.is_some())
+                        && cl.output_lines().any(|l| l == "eof")
+                })
+            });
+            cl.read_with(vcx, |cl, _| {
+                assert_eq!(
+                    cl.run_info().unwrap().status.unwrap().0,
+                    ExitStatus::Code(0)
+                );
+                let lines: Vec<&str> = cl.output_lines().collect();
+                assert_eq!(lines, ["typed", "typed", "^D", "eof"], "echo, cat, ^D, eof");
+            });
         });
     }
 
@@ -8615,6 +10984,82 @@ mod tests {
             unsorted: false,
             view: "full".to_string(),
         }
+    }
+
+    /// Startup reads every config document before the window opens:
+    /// `Workspace::new`, run with both UI-thread guards armed (the
+    /// harness arms them), still picks up an existing `settings.toml`,
+    /// `session.json`, `hotlist.toml` and mask history.
+    #[gpui::test]
+    fn startup_config_reaches_the_workspace_with_the_ui_thread_guard_armed(
+        cx: &mut TestAppContext,
+    ) {
+        let restored = tempfile::tempdir().unwrap();
+        let restored_dir = restored.path().to_path_buf();
+        let settings = "schema_version = 1\n\
+                        [panels]\norientation = \"stacked\"\nsplitter_ratio = 0.3\n\
+                        [operations]\nconfirm_delete = \"never\"\n\
+                        default_conflict_policy = \"skip\"\n";
+        with_configured_workspace_inner(
+            cx,
+            Some(settings),
+            |state_dir| {
+                let tab = session_tab(restored_dir.clone(), false);
+                let session = duet_config::Session {
+                    schema_version: duet_config::session::SESSION_SCHEMA_VERSION,
+                    left: duet_config::SessionPanel {
+                        tabs: vec![tab.clone()],
+                        active_tab: 0,
+                    },
+                    right: duet_config::SessionPanel {
+                        tabs: vec![tab],
+                        active_tab: 0,
+                    },
+                };
+                duet_config::session::save(&state_dir.join("session.json"), &session).unwrap();
+                let hotlist = duet_config::paths::hotlist_path().unwrap();
+                std::fs::write(
+                    &hotlist,
+                    "schema_version = 1\n[[entries]]\npath = \"/srv/bookmark\"\n",
+                )
+                .unwrap();
+                let history = duet_config::MaskHistory::from_newest_first(["*.rs"]);
+                duet_config::mask_history::save(&state_dir.join("mask_history.toml"), &history)
+                    .unwrap();
+            },
+            |workspace, vcx, _| {
+                workspace.read_with(vcx, |ws, cx| {
+                    assert_eq!(ws.orientation, PanelOrientation::Stacked);
+                    assert_eq!(ws.splitter_ratio, 0.3);
+                    assert_eq!(ws.confirm_delete, "never");
+                    assert_eq!(
+                        ws.default_conflict_choice,
+                        ConflictChoice::Policy(ConflictPolicy::Skip)
+                    );
+                    assert_eq!(ws.hotlist_entries.len(), 1);
+                    assert_eq!(ws.hotlist_entries[0].path, "/srv/bookmark");
+                    let left = ws.left_panel.read(cx).snapshot(cx);
+                    assert_eq!(left.tabs[0].dir, restored_dir);
+                });
+                // The mask history still loads on the core runtime.
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| !ws.mask_history.is_empty())
+                });
+            },
+        );
+    }
+
+    /// The guard the harness arms does catch a config read: what
+    /// `Workspace::new` used to do on the UI thread now panics there.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "config file I/O on the UI thread")]
+    fn a_settings_read_with_the_guard_armed_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+        let _armed = UiThreadGuards::arm();
+        let _ = read_settings(&path);
     }
 
     /// T-4.3.7: a missing `session.json` (first launch) is silent -- no
@@ -13683,7 +16128,11 @@ mod tests {
         vcx: &mut VisualTestContext,
     ) -> Entity<TrashDialogState> {
         wait_until(vcx, |vcx| {
-            workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_some())
+            workspace.read_with(vcx, |ws, cx| {
+                ws.trash_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| !dialog.read(cx).is_loading())
+            })
         });
         workspace
             .read_with(vcx, |ws, _| ws.trash_dialog.clone())
@@ -13989,6 +16438,59 @@ mod tests {
         });
     }
 
+    /// G3 UAT round 2: "Open trash browser command does nothing". The
+    /// real key, typed into a focused panel, opens the browser.
+    #[gpui::test]
+    fn alt_t_typed_in_a_panel_opens_the_trash_browser(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("alt-t");
+            let state = trash_dialog_state(&workspace, vcx);
+            let focused = vcx.update(|window, cx| state.focus_handle(cx).is_focused(window));
+            assert!(focused, "the browser takes the keyboard");
+        });
+    }
+
+    /// G3 UAT round 2: the palette's "Open Trash Browser" entry opens the
+    /// browser instead of saying it isn't wired up.
+    #[gpui::test]
+    fn the_palette_opens_the_trash_browser(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            run_palette_entry(&workspace, vcx, "trash.open_browser");
+            let state = trash_dialog_state(&workspace, vcx);
+            let focused = vcx.update(|window, cx| state.focus_handle(cx).is_focused(window));
+            assert!(
+                focused,
+                "the browser takes the keyboard after the palette closes"
+            );
+            state.read_with(vcx, |s, _| assert!(s.entries().is_empty()));
+
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_none()));
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            let back = vcx.update(|window, _| left_handle.is_focused(window));
+            assert!(back, "Esc returns to the panel the palette was opened from");
+        });
+    }
+
+    /// The browser shows up on the keypress itself, before the scan has
+    /// answered, so a slow scan never looks like a dead key.
+    #[gpui::test]
+    fn the_trash_browser_opens_before_the_scan_answers(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            workspace.update_in(vcx, |ws, window, cx| ws.open_trash_dialog(window, cx));
+            let dialog = workspace
+                .read_with(vcx, |ws, _| ws.trash_dialog.clone())
+                .expect("open synchronously, in the loading state");
+            assert!(dialog.read_with(vcx, |d, _| d.is_loading()));
+            let state = trash_dialog_state(&workspace, vcx);
+            assert_eq!(state, dialog, "the scan fills the same dialog in");
+        });
+    }
+
     /// A genuine `duet_ops::TrashError` from the scan (the trash `info`
     /// directory exists but can't be read at all, per `duet_platform::
     /// trash::list_trash_entries`'s own documented error case -- distinct
@@ -13997,7 +16499,7 @@ mod tests {
     /// test re-proves) surfaces a notice rather than crashing, and the
     /// dialog does not open with whatever partial/garbage data.
     #[gpui::test]
-    fn a_trash_scan_failure_surfaces_a_notice_and_does_not_open_the_dialog(
+    fn a_trash_scan_failure_closes_the_browser_with_a_notice_and_returns_focus(
         cx: &mut TestAppContext,
     ) {
         with_workspace(cx, |workspace, vcx| {
@@ -14016,7 +16518,7 @@ mod tests {
                 // untested results" convention `duet_platform::trash`'s own
                 // permission-dependent tests already follow.
                 eprintln!(
-                    "a_trash_scan_failure_surfaces_a_notice_and_does_not_open_the_dialog: \
+                    "a_trash_scan_failure_closes_the_browser_with_a_notice_and_returns_focus: \
                      running as a user that can read a mode-000 directory -- not verified here"
                 );
                 std::fs::set_permissions(&info_dir, std::fs::Permissions::from_mode(0o700))
@@ -14035,9 +16537,127 @@ mod tests {
             workspace.read_with(vcx, |ws, _| {
                 assert!(
                     ws.trash_dialog.is_none(),
-                    "a scan that fails outright must not open the dialog"
+                    "a scan that fails outright closes the browser"
                 );
             });
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            let back = vcx.update(|window, _| left_handle.is_focused(window));
+            assert!(back, "the keyboard is back on the panel");
+        });
+    }
+
+    /// Waits until `n` trash scan results in all have reached the
+    /// workspace (used or dropped), so a check that a late result was
+    /// dropped is made after it arrived, not merely after some time.
+    #[track_caller]
+    fn wait_for_trash_answers(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        n: usize,
+    ) {
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| ws.trash_scan_answers) >= n
+        });
+    }
+
+    /// Opens the browser with its scan held at the gate.
+    fn open_trash_browser_gated(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> (Arc<tokio::sync::Semaphore>, Entity<TrashDialogState>) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        workspace.update(vcx, |ws, _| ws.trash_scan_gate = Some(gate.clone()));
+        focus_left_panel(workspace, vcx);
+        vcx.simulate_keystrokes("alt-t");
+        let dialog = workspace
+            .read_with(vcx, |ws, _| ws.trash_dialog.clone())
+            .expect("the browser opens on the keypress");
+        assert!(dialog.read_with(vcx, |d, _| d.is_loading()));
+        (gate, dialog)
+    }
+
+    /// Review: `E` pressed before the list is on screen must not arm the
+    /// purge, or the next `E` would empty a trash the user never saw.
+    #[gpui::test]
+    fn e_pressed_while_the_trash_loads_purges_nothing(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("trash", "always", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                seed_trashed_file(&workspace, vcx, dir.path(), "keep.txt");
+                let (gate, dialog) = open_trash_browser_gated(&workspace, vcx);
+
+                vcx.simulate_keystrokes("e d enter");
+                assert!(!dialog.read_with(vcx, |d, _| d.confirm_armed()));
+
+                gate.add_permits(1);
+                let state = trash_dialog_state(&workspace, vcx);
+                assert_eq!(state, dialog);
+                let content = state.read_with(vcx, |d, _| {
+                    assert!(!d.confirm_armed(), "nothing armed when the list arrives");
+                    assert_eq!(d.entries().len(), 1);
+                    d.entries()[0].content_path.clone()
+                });
+
+                vcx.simulate_keystrokes("e");
+                vcx.run_until_parked();
+                // Long enough for a purge job, had one been started.
+                std::thread::sleep(Duration::from_millis(300));
+                vcx.run_until_parked();
+                state.read_with(vcx, |d, _| {
+                    assert!(d.confirm_armed(), "the first E after loading only arms");
+                    assert_eq!(d.entries().len(), 1);
+                });
+                assert!(content.exists(), "nothing was purged");
+            },
+        );
+    }
+
+    /// Esc while the scan runs closes the browser; the late result is
+    /// dropped instead of reopening it, and the panel has the keyboard.
+    #[gpui::test]
+    fn esc_while_the_trash_loads_drops_the_late_result(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (gate, _dialog) = open_trash_browser_gated(&workspace, vcx);
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_none()));
+
+            gate.add_permits(1);
+            wait_for_trash_answers(&workspace, vcx, 1);
+            assert!(workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_none()));
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            let back = vcx.update(|window, _| left_handle.is_focused(window));
+            assert!(back, "Esc returns the keyboard to the panel");
+        });
+    }
+
+    /// Closed and reopened while the first scan still runs: the first
+    /// scan's result does not fill the second browser.
+    #[gpui::test]
+    fn a_stale_trash_scan_does_not_fill_a_reopened_browser(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (gate, first) = open_trash_browser_gated(&workspace, vcx);
+            vcx.simulate_keystrokes("escape");
+            vcx.simulate_keystrokes("alt-t");
+            let second = workspace
+                .read_with(vcx, |ws, _| ws.trash_dialog.clone())
+                .expect("reopened");
+            assert_ne!(first, second);
+
+            gate.add_permits(1); // the first scan (FIFO) finishes
+            wait_for_trash_answers(&workspace, vcx, 1);
+            assert_eq!(gate.available_permits(), 0);
+            assert!(
+                second.read_with(vcx, |d, _| d.is_loading()),
+                "the first scan's result was dropped"
+            );
+
+            gate.add_permits(1);
+            let state = trash_dialog_state(&workspace, vcx);
+            assert_eq!(state, second);
         });
     }
 
@@ -14787,6 +17407,9 @@ mod tests {
                     ws.request_panel_refresh_after_job();
                     cx.notify();
                 });
+                // A live refresh of the fixture's changes keeps the
+                // selection and may land first; wait for the post-job one.
+                wait_until(vcx, |vcx| selected_names_of(vcx, &table).is_empty());
                 wait_for_reread(vcx, &table);
                 assert!(selected_names_of(vcx, &table).is_empty());
                 let cursor = table.read_with(vcx, |t, cx| t.cursor_entry_name(cx));
@@ -14808,6 +17431,466 @@ mod tests {
                 workspace.update(vcx, |ws, cx| ws.request_panel_refresh(cx));
                 wait_for_reread(vcx, &table);
                 assert_eq!(selected_names_of(vcx, &table), ["keep.txt"]);
+            },
+        );
+    }
+
+    // -- T-3.2.5 live refresh ----------------------------------------------
+
+    /// [`wait_until`] for live refresh: each check also moves GPUI's fake
+    /// clock on by 100 ms, so the refresh throttle's timers (500 ms) come
+    /// due while the real watcher thread delivers its events. No draw
+    /// between checks: nothing here waits on `render`.
+    #[track_caller]
+    fn wait_until_live(
+        vcx: &mut VisualTestContext,
+        mut condition: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        wait_until_inner(vcx, false, std::panic::Location::caller(), |vcx| {
+            vcx.background_executor
+                .advance_clock(std::time::Duration::from_millis(100));
+            condition(vcx)
+        });
+    }
+
+    fn left_active_table(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+    ) -> Entity<FileTable> {
+        workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone())
+    }
+
+    /// Waits until `table` watches `dir` with the watch in place, so a
+    /// change made after this is reported.
+    #[track_caller]
+    fn wait_for_watch(vcx: &mut VisualTestContext, table: &Entity<FileTable>, dir: &Path) {
+        wait_until_live(vcx, |vcx| {
+            table.read_with(vcx, |t, _| t.watching() == Some((dir, true)))
+        });
+    }
+
+    fn cursor_of(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> Option<String> {
+        table.read_with(vcx, |t, cx| t.cursor_entry_name(cx))
+    }
+
+    /// T-3.2.5: a file another program creates in the shown directory
+    /// appears, and one it deletes disappears, without the user doing
+    /// anything -- and the selection of the others and the cursor stay.
+    #[gpui::test]
+    fn changes_made_outside_duet_show_up_keeping_selection_and_cursor(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                std::fs::write(dir.path().join(name), name).unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, dir.path());
+            table.update(vcx, |table, cx| {
+                table.state().update(cx, |state, _| {
+                    let delegate = state.delegate_mut();
+                    delegate.select_row_by_name_row("c.txt");
+                    let model = delegate.model_mut();
+                    let ids: Vec<EntryId> = model
+                        .ordered_names()
+                        .filter(|(_, name)| ["a.txt", "c.txt"].contains(name))
+                        .map(|(id, _)| id)
+                        .collect();
+                    model.select_many(ids);
+                });
+            });
+
+            std::fs::write(dir.path().join("new.txt"), b"new").unwrap();
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &table) == ["a.txt", "b.txt", "c.txt", "new.txt"]
+            });
+            assert_eq!(selected_names_of(vcx, &table), ["a.txt", "c.txt"]);
+            assert_eq!(cursor_of(vcx, &table).as_deref(), Some("c.txt"));
+
+            std::fs::remove_file(dir.path().join("b.txt")).unwrap();
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &table) == ["a.txt", "c.txt", "new.txt"]
+            });
+            assert_eq!(selected_names_of(vcx, &table), ["a.txt", "c.txt"]);
+            assert_eq!(cursor_of(vcx, &table).as_deref(), Some("c.txt"));
+            table.read_with(vcx, |t, cx| {
+                assert!(
+                    !t.state().read(cx).delegate().loading(cx),
+                    "no loading flash"
+                );
+                assert!(t.live_rereads() >= 2);
+            });
+        });
+    }
+
+    /// T-3.2.5: a reread reads the directory, and reading it is not a
+    /// change -- otherwise every live reread would set off the next one
+    /// (found in the smoke run: a refresh every 500 ms on an idle
+    /// directory).
+    #[gpui::test]
+    fn a_reread_does_not_set_off_a_live_refresh(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, dir.path());
+
+            table.update(vcx, |t, cx| t.reread_current_dir(true, cx));
+            // A second of real time (the watcher's debounce is 50 ms)
+            // and ten seconds of the throttle's clock.
+            let start = std::time::Instant::now();
+            wait_until_live(vcx, |_| {
+                start.elapsed() >= std::time::Duration::from_secs(1)
+            });
+            table.read_with(vcx, |t, cx| {
+                assert!(!t.state().read(cx).delegate().loading(cx));
+                assert_eq!(
+                    t.live_rereads(),
+                    0,
+                    "the reread's own reads were taken as a change"
+                );
+            });
+        });
+    }
+
+    /// T-3.2.5: a burst of a thousand creates is throttled -- live rereads
+    /// at least 500 ms apart on the throttle's clock -- and the panel ends
+    /// up showing every file (the trailing reread).
+    #[gpui::test]
+    fn a_burst_of_creates_is_throttled(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, dir.path());
+            let before = table.read_with(vcx, |t, _| t.live_rereads());
+
+            for i in 0..1000 {
+                std::fs::write(dir.path().join(format!("f{i:04}")), b"x").unwrap();
+            }
+            wait_until_live(vcx, |vcx| table_names(vcx, &table).len() == 1000);
+            table.read_with(vcx, |t, _| {
+                assert!(t.live_rereads() > before);
+                let times = t.live_reread_times();
+                for pair in times.windows(2) {
+                    assert!(
+                        pair[1] - pair[0] >= crate::live_refresh::MIN_REFRESH_INTERVAL,
+                        "two live rereads {:?} apart",
+                        pair[1] - pair[0]
+                    );
+                }
+            });
+        });
+    }
+
+    /// T-3.2.5: navigating points the watch at the new directory.
+    #[gpui::test]
+    fn navigation_points_the_watch_at_the_new_directory(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let one = tempfile::tempdir().unwrap();
+            let two = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, one.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, one.path());
+
+            navigate_panel_to(vcx, &table, two.path().to_path_buf());
+            wait_for_watch(vcx, &table, two.path());
+            std::fs::write(two.path().join("new.txt"), b"new").unwrap();
+            wait_until_live(vcx, |vcx| table_names(vcx, &table) == ["new.txt"]);
+        });
+    }
+
+    /// T-3.2.5: only the shown tab watches; a hidden tab misses changes
+    /// while hidden and rereads its directory when shown again.
+    #[gpui::test]
+    fn a_hidden_tab_does_not_watch_and_catches_up_when_shown(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let first = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &first, dir.path());
+
+            let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+            panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
+            let second = left_active_table(&workspace, vcx);
+            assert_ne!(first, second);
+            wait_for_watch(vcx, &second, dir.path());
+            wait_until_live(vcx, |vcx| {
+                first.read_with(vcx, |t, _| t.watching().is_none())
+            });
+
+            std::fs::write(dir.path().join("while-hidden.txt"), b"x").unwrap();
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &second) == ["a.txt", "while-hidden.txt"]
+            });
+            assert_eq!(
+                table_names(vcx, &first),
+                ["a.txt"],
+                "the hidden tab did not reread"
+            );
+
+            panel.update_in(vcx, |panel, window, cx| panel.switch_to(0, window, cx));
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &first) == ["a.txt", "while-hidden.txt"]
+            });
+            wait_for_watch(vcx, &first, dir.path());
+            second.read_with(vcx, |t, _| assert!(t.watching().is_none()));
+        });
+    }
+
+    /// T-3.2.5: a change made just before its tab is hidden -- before the
+    /// tab had a chance to reread -- is not lost: the tab's listing is
+    /// checked against the disk when it is shown again.
+    #[gpui::test]
+    fn a_change_just_before_hiding_shows_when_the_tab_returns(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let first = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &first, dir.path());
+
+            // No tick between the change and the switch.
+            std::fs::write(dir.path().join("late.txt"), b"x").unwrap();
+            let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+            panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
+            let second = left_active_table(&workspace, vcx);
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &second) == ["a.txt", "late.txt"]
+            });
+            assert_eq!(table_names(vcx, &first), ["a.txt"]);
+
+            panel.update_in(vcx, |panel, window, cx| panel.switch_to(0, window, cx));
+            wait_until_live(vcx, |vcx| table_names(vcx, &first) == ["a.txt", "late.txt"]);
+        });
+    }
+
+    /// T-3.2.5, TC's behaviour: when the shown directory is deleted, the
+    /// panel moves up to the nearest directory that exists and says so.
+    #[gpui::test]
+    fn a_deleted_directory_moves_the_panel_up(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let gone = root.path().join("gone/deeper");
+            std::fs::create_dir_all(&gone).unwrap();
+            std::fs::write(root.path().join("keep.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, &gone);
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, &gone);
+
+            std::fs::remove_dir_all(root.path().join("gone")).unwrap();
+            wait_until_live(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.current_dir() == root.path())
+                    && table_names(vcx, &table) == ["keep.txt"]
+            });
+            table.read_with(vcx, |t, _| {
+                let notice = t.last_live_notice().unwrap_or_default();
+                assert!(notice.contains("no longer exists"), "{notice}");
+            });
+            wait_for_watch(vcx, &table, root.path());
+        });
+    }
+
+    /// T-3.2.5: `rm -rf d && mkdir d` on the shown directory -- the
+    /// reread succeeds (there is a `d` again), and the watch, which was on
+    /// the deleted directory, is pointed at the new one: changes in it
+    /// keep showing up. The old directory is held open meanwhile (as a
+    /// shell whose working directory it is would), so inotify never
+    /// reports it deleted: the new directory is told apart by its inode.
+    #[gpui::test]
+    fn a_replaced_directory_keeps_being_followed(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("d");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("old.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, &dir);
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, &dir);
+
+            let hold = std::fs::File::open(&dir).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &table).is_empty()
+                    && table.read_with(vcx, |t, _| {
+                        t.live_rereads() >= 1 && t.watching() == Some((dir.as_path(), true))
+                    })
+            });
+            table.read_with(vcx, |t, _| assert_eq!(t.current_dir(), dir.as_path()));
+
+            std::fs::write(dir.join("new.txt"), b"x").unwrap();
+            wait_until_live(vcx, |vcx| table_names(vcx, &table) == ["new.txt"]);
+            drop(hold);
+        });
+    }
+
+    /// T-3.2.5: a walk up out of a vanished directory that lands after the
+    /// tab has moved on decides nothing, and does not stop the walk for
+    /// the directory the tab shows now.
+    #[gpui::test]
+    fn a_stale_walk_up_does_not_block_a_newer_one(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let a = root.path().join("a");
+            let x = root.path().join("x");
+            let b = x.join("b");
+            std::fs::create_dir(&a).unwrap();
+            std::fs::create_dir_all(&b).unwrap();
+            focus_left_panel_at(&workspace, vcx, &a);
+            let table = left_active_table(&workspace, vcx);
+
+            // A walk for `a` starts; before it lands the tab goes to `b`,
+            // which then vanishes too.
+            table.update(vcx, |t, cx| t.relocate_for_test(cx));
+            table.update_in(vcx, |t, window, cx| {
+                t.navigate_to_path(b.clone(), window, cx)
+            });
+            std::fs::remove_dir(&b).unwrap();
+            table.update(vcx, |t, cx| t.relocate_for_test(cx));
+
+            wait_until_live(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.current_dir() == x.as_path())
+            });
+            // `a`'s walk (which would have led to `root`) changed nothing.
+            wait_for_watch(vcx, &table, &x);
+            table.read_with(vcx, |t, _| assert_eq!(t.current_dir(), x.as_path()));
+        });
+    }
+
+    /// T-3.2.5: a directory replaced by a file of the same name
+    /// (`ENOTDIR`): the panel moves up with the cursor on that name.
+    #[gpui::test]
+    fn a_directory_replaced_by_a_file_puts_the_cursor_on_it(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let child = root.path().join("child");
+            std::fs::create_dir(&child).unwrap();
+            for name in ["a.txt", "z.txt"] {
+                std::fs::write(root.path().join(name), b"x").unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, &child);
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, &child);
+
+            std::fs::remove_dir(&child).unwrap();
+            std::fs::write(&child, b"now a file").unwrap();
+            wait_until_live(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.current_dir() == root.path())
+                    && cursor_of(vcx, &table).as_deref() == Some("child")
+            });
+        });
+    }
+
+    /// T-3.2.5: a hidden tab whose directory was deleted meanwhile moves
+    /// up when it is shown.
+    #[gpui::test]
+    fn a_hidden_tab_whose_directory_went_moves_up_when_shown(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let child = root.path().join("child");
+            std::fs::create_dir(&child).unwrap();
+            focus_left_panel_at(&workspace, vcx, &child);
+            let first = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &first, &child);
+            let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+            panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
+            let second = left_active_table(&workspace, vcx);
+            navigate_panel_to(vcx, &second, root.path().to_path_buf());
+            wait_for_watch(vcx, &second, root.path());
+
+            std::fs::remove_dir(&child).unwrap();
+            wait_until_live(vcx, |vcx| table_names(vcx, &second).is_empty());
+            first.read_with(vcx, |t, _| assert_eq!(t.current_dir(), child.as_path()));
+
+            panel.update_in(vcx, |panel, window, cx| panel.switch_to(0, window, cx));
+            wait_until_live(vcx, |vcx| {
+                first.read_with(vcx, |t, _| t.current_dir() == root.path())
+            });
+        });
+    }
+
+    /// T-3.2.5: a directory that can no longer be read keeps its listing;
+    /// the panel says so once and stops watching it.
+    #[gpui::test]
+    fn an_unreadable_directory_keeps_its_listing_and_stops_watching(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("dir");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("a.txt"), b"x").unwrap();
+            focus_left_panel_at(&workspace, vcx, &dir);
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, &dir);
+
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let readable_anyway = std::fs::read_dir(&dir).is_ok();
+            if !readable_anyway {
+                wait_until_live(vcx, |vcx| {
+                    table.read_with(vcx, |t, _| t.last_live_notice().is_some())
+                });
+                table.read_with(vcx, |t, _| {
+                    let notice = t.last_live_notice().unwrap_or_default();
+                    assert!(notice.contains("can no longer be read"), "{notice}");
+                    assert_eq!(t.watching(), None);
+                    assert_eq!(t.current_dir(), dir.as_path());
+                });
+                assert_eq!(table_names(vcx, &table), ["a.txt"]);
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if readable_anyway {
+                eprintln!("skipped: running with permission to read a mode-000 directory");
+            }
+        });
+    }
+
+    /// T-3.2.5: a change does not reread the listing under a quick filter
+    /// (it would drop the filter); the reread follows once it ends.
+    #[gpui::test]
+    fn a_live_refresh_waits_for_the_quick_filter_to_end(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["alpha.txt", "beta.txt"] {
+                std::fs::write(dir.path().join(name), name).unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            wait_for_watch(vcx, &table, dir.path());
+
+            vcx.simulate_keystrokes("ctrl-p");
+            vcx.simulate_input("al");
+            assert_eq!(table_names(vcx, &table), ["alpha.txt"]);
+            std::fs::write(dir.path().join("alpha2.txt"), b"x").unwrap();
+            wait_until_live(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.live_refresh_pending())
+            });
+            assert_eq!(table_names(vcx, &table), ["alpha.txt"]);
+            assert!(left_quick_search_text(&workspace, vcx).contains("filter: al"));
+
+            vcx.simulate_keystrokes("escape");
+            wait_until_live(vcx, |vcx| {
+                table_names(vcx, &table) == ["alpha.txt", "alpha2.txt", "beta.txt"]
+            });
+        });
+    }
+
+    /// T-3.2.5: `panels.auto_refresh = false` -- no tab watches.
+    #[gpui::test]
+    fn auto_refresh_off_watches_nothing(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some("schema_version = 1\n\n[panels]\nauto_refresh = false\n"),
+            |workspace, vcx, _| {
+                let dir = tempfile::tempdir().unwrap();
+                focus_left_panel_at(&workspace, vcx, dir.path());
+                let table = left_active_table(&workspace, vcx);
+                table.read_with(vcx, |t, _| {
+                    assert_eq!(t.watching(), None);
+                    assert_eq!(t.live_refresh_marker(), Some("auto-refresh off"));
+                });
             },
         );
     }
@@ -15347,6 +18430,51 @@ mod tests {
             let table = ws.left_panel.read(cx).active_table().read(cx);
             table.quick_search_indicator_text(cx).unwrap_or_default()
         })
+    }
+
+    /// Review of #105: quick search is gated on the table's own focus
+    /// handle being focused (so typing into a row menu does not search).
+    /// A real click on a row must leave the focus there, or typing after
+    /// a click would silently do nothing.
+    #[gpui::test]
+    fn typing_after_clicking_a_row_starts_quick_search(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            // Give the focus to the other panel, so the click is what
+            // brings it back.
+            let right_handle = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| window.focus(&right_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            let (_, row) = left_table
+                .read_with(vcx, |table, cx| table.cursor_row_bounds(cx))
+                .expect("the cursor row was drawn");
+            // The row below the cursor's.
+            let point = gpui::point(
+                row.origin.x + row.size.width / 4.,
+                row.origin.y + row.size.height * 1.5,
+            );
+            vcx.simulate_click(point, gpui::Modifiers::default());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            assert!(
+                vcx.update(|window, _| left_handle.is_focused(window)),
+                "the click gives the table's own handle the focus"
+            );
+
+            vcx.simulate_keystrokes("c");
+            assert!(
+                !left_quick_search_text(&workspace, vcx).is_empty(),
+                "a letter typed after the click opens quick search"
+            );
+        });
     }
 
     /// Shift+Num + opens Select group with directories included (TC 11

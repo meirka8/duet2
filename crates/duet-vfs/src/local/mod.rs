@@ -22,6 +22,7 @@
 //! nothing in `duet-vfs` calls it itself). See `guard`'s module doc comment
 //! for the full mechanism and the zero-release-overhead argument.
 
+mod cachestat;
 mod fs;
 mod guard;
 mod meta;
@@ -34,4 +35,4 @@ mod traverse;
 
 pub use fs::{LocalFs, raise_open_file_limit};
 pub use guard::{assert_not_ui_thread, is_ui_thread, mark_ui_thread, unmark_ui_thread};
-pub use probe::{FsKind, FsProps};
+pub use probe::{FsKind, FsProps, changes_may_bypass_inotify};

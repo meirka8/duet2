@@ -155,12 +155,22 @@ pub struct Panels {
     pub default_sort_order: String,
     /// Whether view/sort changes persist per tab or reset each launch.
     pub remember_view_per_tab: bool,
+    /// T-3.2.5: a panel follows changes made to the directory it shows
+    /// by other programs (TC's "Automatically refresh file lists").
+    pub auto_refresh: bool,
     /// The dual-pane splitter's left-panel fraction of the workspace width,
     /// `0.1..=0.9` (FR-NAV-01: "ratio persists per session"). T-4.1.4 wires
     /// this as the simple, single global default; per-tab/per-session
     /// splitter state (distinct ratios across restored tabs) is T-4.3.7's
     /// job ("Session persistence: panes, tabs, cwds, ..., splitter").
     pub splitter_ratio: f32,
+    /// `side_by_side` \| `stacked` (FR-NAV-01): the two panels left and
+    /// right of a vertical splitter, or one above the other (Total
+    /// Commander's "Horizontal panels"). `splitter_ratio` is the first
+    /// (left or top) panel's share in either arrangement. Written by the
+    /// UI when `panel.toggle_horizontal_split` runs; an unknown value
+    /// reads as `side_by_side`.
+    pub orientation: String,
     /// `[panels.layouts.<view>]` (FR-NAV-05, T-4.2.4): the column set,
     /// order and widths of each view mode, keyed by the view's name
     /// (`"full"` today; `brief`/`thumbnails`/`tree` once T-4.2.5 gives
@@ -201,7 +211,9 @@ impl Default for Panels {
             default_sort_column: "name".into(),
             default_sort_order: "ascending".into(),
             remember_view_per_tab: true,
+            auto_refresh: true,
             splitter_ratio: 0.5,
+            orientation: "side_by_side".into(),
             layouts: BTreeMap::new(),
         }
     }
@@ -346,6 +358,10 @@ pub struct Appearance {
     pub icon_theme: String,
     /// Disable to render text-only rows.
     pub show_icons: bool,
+    /// Keep indicators still (the operation manager's indeterminate bar):
+    /// the text beside them already says what is happening. On by
+    /// default; GPUI exposes no desktop reduced-motion preference to follow.
+    pub reduce_motion: bool,
 }
 
 impl Default for Appearance {
@@ -360,6 +376,7 @@ impl Default for Appearance {
             row_height: "compact".into(),
             icon_theme: "system".into(),
             show_icons: true,
+            reduce_motion: true,
         }
     }
 }
@@ -444,6 +461,16 @@ impl Default for Plugins {
 /// one inline table (`{ key = "size", width = 110.0 }`; `width` omitted
 /// when `None`), which is what [`ColumnLayout`] deserializes back from.
 pub fn set_column_layout(file: &mut SettingsFile, view: &str, layout: &ColumnLayout) {
+    file.set(
+        &["panels", "layouts", view, "columns"],
+        column_layout_value(layout),
+    );
+}
+
+/// `layout` as the TOML value of `[panels.layouts.<view>].columns` -- what
+/// [`set_column_layout`] writes, and what a
+/// [`crate::writer::SettingsPatch`] for it carries.
+pub fn column_layout_value(layout: &ColumnLayout) -> toml_edit::Value {
     let mut array = toml_edit::Array::new();
     for spec in &layout.columns {
         let mut table = toml_edit::InlineTable::new();
@@ -453,10 +480,7 @@ pub fn set_column_layout(file: &mut SettingsFile, view: &str, layout: &ColumnLay
         }
         array.push(toml_edit::Value::InlineTable(table));
     }
-    file.set(
-        &["panels", "layouts", view, "columns"],
-        toml_edit::Value::Array(array),
-    );
+    toml_edit::Value::Array(array)
 }
 
 #[cfg(test)]
@@ -484,6 +508,7 @@ default_view             = "full"
 default_sort_column      = "name"
 default_sort_order       = "ascending"
 remember_view_per_tab    = true
+auto_refresh             = true
 "#;
 
     #[test]
@@ -498,6 +523,7 @@ remember_view_per_tab    = true
         let settings = file.typed().unwrap();
         assert_eq!(settings.general.locale, "system");
         assert_eq!(settings.panels.default_sort_column, "name");
+        assert!(settings.panels.auto_refresh);
         // Sections absent from EXAMPLE (selection, navigation, ...) still
         // deserialize via #[serde(default)].
         assert_eq!(settings.selection, Selection::default());

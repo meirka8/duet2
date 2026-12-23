@@ -33,6 +33,7 @@ pub mod icons;
 mod job_report_dialog;
 mod launcher;
 mod link_dialog;
+mod live_refresh;
 mod mask_dialog;
 mod mkdir_dialog;
 mod open_with;

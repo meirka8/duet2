@@ -21,6 +21,7 @@ pub mod desktop;
 pub mod icons;
 pub mod launch;
 pub mod mime;
+pub mod run;
 pub mod sniff;
 
 pub use associations::{AssociationDb, Candidate, MimeAppsList};

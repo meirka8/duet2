@@ -511,12 +511,17 @@ impl Render for OperationManagerState {
             self.cursor.min(jobs.len() - 1)
         };
 
+        let motion = Motion::from_reduce(
+            self.workspace
+                .upgrade()
+                .is_none_or(|workspace| workspace.read(cx).reduce_motion()),
+        );
         let rows: Vec<_> = jobs
             .iter()
             .enumerate()
             .map(|(ix, job)| {
                 let progress = self.progress_for(job.id, cx);
-                render_job_row(job, progress, ix == self.cursor, tokens)
+                render_job_row(job, progress, ix == self.cursor, motion, tokens)
             })
             .collect();
 
@@ -702,6 +707,8 @@ pub(crate) fn sorted_jobs(mut jobs: Vec<Job>) -> Vec<Job> {
 /// framing: the count alone already tells the user "more than one," so
 /// the one ETA worth showing is the one that keeps a promise it can
 /// actually keep, not an average that overpromises on the slower job.
+/// " — finishing" is added while any running job is in its finishing stage
+/// (`ProgressSnapshot::finishing_ms`), which has no ETA of its own.
 pub(crate) fn tray_summary(
     jobs: &[Job],
     progress: &std::collections::HashMap<JobId, ProgressSnapshot>,
@@ -713,6 +720,7 @@ pub(crate) fn tray_summary(
 
     let mut throughput_total: u64 = 0;
     let mut max_eta: Option<u64> = None;
+    let mut finishing = false;
     for job in jobs {
         if !matches!(job.state, JobState::Running { .. }) {
             continue;
@@ -722,6 +730,7 @@ pub(crate) fn tray_summary(
             if let Some(eta) = snapshot.eta_secs {
                 max_eta = Some(max_eta.map_or(eta, |current| current.max(eta)));
             }
+            finishing |= snapshot.finishing_ms.is_some();
         }
     }
 
@@ -733,6 +742,11 @@ pub(crate) fn tray_summary(
     }
     if let Some(eta) = max_eta {
         text.push_str(&format!(" \u{2014} ETA {}", format_eta_secs(eta)));
+    }
+    // A job writing its last data to disk has no ETA; without this the
+    // tray would look idle (or show only the other jobs' ETA) through it.
+    if finishing {
+        text.push_str(" \u{2014} finishing");
     }
     Some(text)
 }
@@ -815,24 +829,7 @@ fn controls_hint(state: &JobState) -> &'static str {
 fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
     match &job.state {
         JobState::Running { .. } | JobState::Paused { .. } => match progress {
-            Some(sample) => {
-                let totals = &job.plan.totals;
-                let mut bytes_done = String::new();
-                write_byte_count(&mut bytes_done, sample.bytes_done);
-                let mut bytes_total = String::new();
-                write_byte_count(&mut bytes_total, totals.bytes);
-                let mut throughput = String::new();
-                write_byte_count(&mut throughput, sample.throughput_bytes_per_sec);
-                let eta = sample
-                    .eta_secs
-                    .map(format_eta_secs)
-                    .unwrap_or_else(|| "--".to_string());
-                format!(
-                    "{}/{} files \u{2022} {bytes_done} of {bytes_total} \u{2022} \
-                     {throughput}/s \u{2022} ETA {eta}",
-                    sample.files_done, totals.files
-                )
-            }
+            Some(sample) => live_progress_line(LineTotals::of(job), &sample),
             // The real window between `JobEvent::Started` and this job's
             // first 100 ms `Progress` sample -- see the module doc
             // comment. Nothing to synthesize for a sample that hasn't
@@ -858,6 +855,160 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
     }
 }
 
+/// A live job's summary line, from its latest sample:
+///
+/// - copying: "3/17 files • 1.2 GB of 2.1 GB • 98.0 MB/s • ETA 0:21";
+///   before anything has been reported, "… • waiting…";
+/// - no progress (a copy in flight, nothing reported for a while after
+///   something was): the speed is "—" and the ETA is hidden, "… • — • no
+///   progress for 12 s";
+/// - finishing (every copy handed over, the job still running): "17/17
+///   copied • Saving to disk… • 0:12 elapsed" while copies wait for the
+///   disk, "… • Finishing… • …" when only metadata steps are left -- no
+///   ETA, since the flush reports no progress to estimate from, and
+///   "0:00" would be a promise it does not keep.
+///
+/// - finishing with an on-disk figure (option B, `bytes_on_disk`): "17/17
+///   copied • 1.4 GB of 2.1 GB written • 98.0 MB/s • 0:07 left", the speed
+///   and time left those of the flush; "17/17 copied • 5 files on disk •
+///   …" once some files are confirmed ([`copied_and_on_disk`]); "… •
+///   Confirming… • 0:12 elapsed" once everything is written back and only
+///   the `fdatasync`s that vouch for it are left.
+///
+/// Files are counted once, as completed, while copying: "2 on disk"
+/// beside "5 copied" read as data at risk (UX review).
+fn live_progress_line(totals: LineTotals, sample: &ProgressSnapshot) -> String {
+    let (head, tail) = live_progress_parts(totals, sample);
+    format!("{head} \u{2022} {tail}")
+}
+
+/// What [`live_progress_line`] needs of the job besides the sample.
+#[derive(Debug, Clone, Copy)]
+struct LineTotals {
+    files: u64,
+    bytes: u64,
+}
+
+impl LineTotals {
+    fn of(job: &Job) -> Self {
+        LineTotals {
+            files: job.plan.totals.files,
+            bytes: job.plan.totals.bytes,
+        }
+    }
+}
+
+/// Seconds as "12 s" below a minute, "1:05" from one, for "no progress
+/// for …".
+fn format_quiet_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        format_eta_secs(secs)
+    }
+}
+
+/// "5/17 files", "1/1 file": the count of completed files, each count a
+/// whole message with its own plural.
+fn files_done_text(done: u64, total: u64) -> String {
+    match total {
+        1 => format!("{done}/1 file"),
+        _ => format!("{done}/{total} files"),
+    }
+}
+
+/// The two-count form, "17/17 copied • 5 files on disk", shown while
+/// finishing once some files are confirmed durable; each count a whole
+/// message with its own plural.
+fn copied_and_on_disk(copied: u64, on_disk: u64, total: u64) -> String {
+    match on_disk {
+        1 => format!("{copied}/{total} copied \u{2022} 1 file on disk"),
+        _ => format!("{copied}/{total} copied \u{2022} {on_disk} files on disk"),
+    }
+}
+
+/// [`live_progress_line`] in two parts, the counts ("3/17 files • 1.2 GB
+/// of 2.1 GB") and the stage ("98.0 MB/s • ETA 0:21", "Saving to disk… •
+/// 0:12 elapsed"), so a narrow manager can shorten the counts and never
+/// the stage, nor wrap the row onto a second line. Each part is one whole
+/// format string per case, not pieces pasted together, so each maps onto
+/// one Fluent message later (T-9.1.14).
+fn live_progress_parts(totals: LineTotals, sample: &ProgressSnapshot) -> (String, String) {
+    let copied = sample.files_copied.max(sample.files_done);
+    let files_total = totals.files;
+    if let Some(ms) = sample.finishing_ms {
+        let waiting_for_disk = copied > sample.files_done || sample.files_awaiting_sync > 0;
+        // Once some files are confirmed, both counts (option B); before
+        // that "0 on disk" would read as data at risk (UX review of A).
+        let head = if waiting_for_disk && sample.files_done > 0 {
+            copied_and_on_disk(copied, sample.files_done, files_total)
+        } else {
+            format!("{copied}/{files_total} copied")
+        };
+        let elapsed = format_eta_secs(ms / 1000);
+        let tail = match sample.bytes_on_disk.filter(|_| waiting_for_disk) {
+            // Everything written back, the `fdatasync`s not yet answered.
+            Some(on_disk) if on_disk >= sample.bytes_done => {
+                format!("Confirming\u{2026} \u{2022} {elapsed} elapsed")
+            }
+            Some(on_disk) => {
+                let mut written = String::new();
+                write_byte_count(&mut written, on_disk);
+                let mut handed = String::new();
+                write_byte_count(&mut handed, sample.bytes_done);
+                let mut speed = String::new();
+                write_byte_count(&mut speed, sample.throughput_bytes_per_sec);
+                match (sample.throughput_bytes_per_sec > 0, sample.eta_secs) {
+                    (true, Some(eta)) => format!(
+                        "{written} of {handed} written \u{2022} {speed}/s \u{2022} {} left",
+                        format_eta_secs(eta)
+                    ),
+                    (true, None) => format!("{written} of {handed} written \u{2022} {speed}/s"),
+                    (false, _) => {
+                        format!("{written} of {handed} written \u{2022} {elapsed} elapsed")
+                    }
+                }
+            }
+            None if waiting_for_disk => {
+                format!("Saving to disk\u{2026} \u{2022} {elapsed} elapsed")
+            }
+            None => format!("Finishing\u{2026} \u{2022} {elapsed} elapsed"),
+        };
+        return (head, tail);
+    }
+
+    let mut done_bytes = String::new();
+    write_byte_count(&mut done_bytes, sample.bytes_done);
+    let mut total_bytes = String::new();
+    write_byte_count(&mut total_bytes, totals.bytes);
+    let head = format!(
+        "{} \u{2022} {done_bytes} of {total_bytes}",
+        files_done_text(sample.files_done, files_total)
+    );
+
+    let mut speed = String::new();
+    write_byte_count(&mut speed, sample.throughput_bytes_per_sec);
+    let nothing_reported = sample.bytes_done == 0 && copied == 0;
+    let tail = match (sample.stalled_ms, sample.eta_secs) {
+        (Some(ms), _) => format!(
+            "\u{2014} \u{2022} no progress for {}",
+            format_quiet_secs(ms / 1000)
+        ),
+        (None, None) if nothing_reported && sample.throughput_bytes_per_sec == 0 => {
+            "waiting\u{2026}".to_string()
+        }
+        (None, Some(eta)) if sample.throughput_bytes_per_sec > 0 => {
+            format!("{speed}/s \u{2022} ETA {}", format_eta_secs(eta))
+        }
+        (None, Some(eta)) => format!("\u{2014} \u{2022} ETA {}", format_eta_secs(eta)),
+        (None, None) if sample.throughput_bytes_per_sec > 0 => {
+            format!("{speed}/s \u{2022} ETA --")
+        }
+        (None, None) => "\u{2014} \u{2022} ETA --".to_string(),
+    };
+    (head, tail)
+}
+
 /// What a live job's current-file line says (FR-OPS-03's "current file"
 /// half), split in two so the name can shrink and the figures cannot:
 /// `label` is "Copying report.pdf" (the name bidi-isolated, see
@@ -867,7 +1018,11 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
 /// when copies wait for a batched durability flush. With no current file,
 /// `label` is empty and `figures` is either "Writing N files to disk…" or
 /// empty: the line is still drawn (see [`render_job_row`]), so a row never
-/// changes height at the sampler's 10 Hz.
+/// changes height at the sampler's 10 Hz. While the job finishes, the
+/// summary line already says "Saving to disk…", so `figures` stays empty
+/// (the stage is said in one place) and the bar is striped rather than
+/// empty (`stripes`): the G3 test day's empty bar under "Writing 17 files
+/// to disk…" for half a minute read as nothing happening.
 ///
 /// The executor reports the *oldest-started* copy in flight as current, so
 /// the name holds steady while small files come and go next to a large one
@@ -884,6 +1039,50 @@ struct CurrentFileLine {
     /// The current file's bar fill, `0.0..=1.0`; `0.0` with no current
     /// file.
     fraction: f32,
+    /// With no current file while the job finishes, the bar is
+    /// indeterminate instead of empty: striped, the stripes shifted by
+    /// this many pixels. Still (`0`) under [`Motion::Still`], the default
+    /// (`appearance.reduce_motion`); otherwise the shift follows the
+    /// sample's `finishing_ms`, so the stripes move only as `Progress`
+    /// events arrive (no timer of their own, nothing after the job stops).
+    /// Not drawn while other files still copy: an ordinary bar is then
+    /// what is moving.
+    stripes: Option<f32>,
+}
+
+/// Whether indicators may move: `appearance.reduce_motion` (default on)
+/// keeps them still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Motion {
+    Still,
+    Moving,
+}
+
+impl Motion {
+    fn from_reduce(reduce_motion: bool) -> Self {
+        if reduce_motion {
+            Motion::Still
+        } else {
+            Motion::Moving
+        }
+    }
+}
+
+/// Width of one stripe of the indeterminate bar; a light and a dark one
+/// make a period.
+const STRIPE_WIDTH: f32 = 8.;
+/// How far the stripes move per 100 ms of `finishing_ms` -- one sampler
+/// tick, so 40 px/s -- wrapping after one period.
+const STRIPE_STEP: f32 = 4.;
+
+/// The stripes' shift for a sample `finishing_ms` into the finishing
+/// stage; always `0` when still.
+fn stripe_offset(finishing_ms: u64, motion: Motion) -> f32 {
+    if motion == Motion::Still {
+        return 0.;
+    }
+    let steps_per_period = (2. * STRIPE_WIDTH / STRIPE_STEP) as u64;
+    ((finishing_ms / 100) % steps_per_period) as f32 * STRIPE_STEP
 }
 
 /// Characters of a file name shown before the middle is elided -- rough,
@@ -895,7 +1094,11 @@ const CURRENT_FILE_NAME_BUDGET: usize = 40;
 /// `Running`/`Paused` (no line at all). A live job always gets `Some`, if
 /// only an empty one -- see [`CurrentFileLine`]. Two `String`s per live
 /// row per frame, written in place.
-fn current_file_line(job: &Job, progress: Option<ProgressSnapshot>) -> Option<CurrentFileLine> {
+fn current_file_line(
+    job: &Job,
+    progress: Option<ProgressSnapshot>,
+    motion: Motion,
+) -> Option<CurrentFileLine> {
     if !matches!(
         job.state,
         JobState::Running { .. } | JobState::Paused { .. }
@@ -907,13 +1110,28 @@ fn current_file_line(job: &Job, progress: Option<ProgressSnapshot>) -> Option<Cu
     };
     let syncing = sample.files_awaiting_sync;
     let Some(step) = sample.current_file_step else {
-        return Some(CurrentFileLine {
-            figures: if syncing > 0 {
-                writing_files_to_disk(syncing)
-            } else {
-                String::new()
+        return Some(match sample.finishing_ms {
+            // With an on-disk figure the job's bar shows real progress;
+            // stripes only while there is none, or while confirming.
+            Some(ms)
+                if sample
+                    .bytes_on_disk
+                    .is_none_or(|on_disk| on_disk >= sample.bytes_done) =>
+            {
+                CurrentFileLine {
+                    stripes: Some(stripe_offset(ms, motion)),
+                    ..CurrentFileLine::default()
+                }
+            }
+            Some(_) => CurrentFileLine::default(),
+            None => CurrentFileLine {
+                figures: if syncing > 0 {
+                    writing_files_to_disk(syncing)
+                } else {
+                    String::new()
+                },
+                ..CurrentFileLine::default()
             },
-            ..CurrentFileLine::default()
         });
     };
 
@@ -958,6 +1176,7 @@ fn current_file_line(job: &Job, progress: Option<ProgressSnapshot>) -> Option<Cu
         label,
         figures,
         fraction: fraction(done, total),
+        stripes: None,
     })
 }
 
@@ -1047,8 +1266,85 @@ fn overall_fraction(job: &Job, sample: Option<&ProgressSnapshot>) -> f32 {
     }
 }
 
+/// The job's percentage beside its bar, "57%"; empty before the first
+/// sample (the fraction is not known yet).
+fn overall_percent_text(job: &Job, sample: Option<&ProgressSnapshot>) -> String {
+    let Some(sample) = sample else {
+        return String::new();
+    };
+    let totals = &job.plan.totals;
+    let value = if totals.bytes > 0 {
+        // While finishing with an on-disk figure the bar's solid part is
+        // what counts: the share written, not the 100% handed over.
+        let done = match (sample.finishing_ms, sample.bytes_on_disk) {
+            (Some(_), Some(on_disk)) => on_disk,
+            _ => sample.bytes_done,
+        };
+        percent(done, totals.bytes)
+    } else {
+        percent(sample.files_done, totals.files)
+    };
+    format!("{value}%")
+}
+
+/// Room for "100%" at 11 px.
+const PERCENT_LABEL_WIDTH: f32 = 32.;
+
 /// Height of a progress bar, its 1 px frame included.
 const PROGRESS_BAR_HEIGHT: f32 = 6.;
+
+/// Of the job's planned bytes, the share the kernel has written to disk
+/// (`ProgressSnapshot::bytes_on_disk`, option B); `None` without that
+/// figure or without bytes to measure against.
+fn on_disk_fraction(job: &Job, sample: Option<&ProgressSnapshot>) -> Option<f32> {
+    let on_disk = sample?.bytes_on_disk?;
+    let total = job.plan.totals.bytes;
+    (total > 0).then(|| fraction(on_disk, total))
+}
+
+/// The job's bar in two tones: handed over but still in memory (the fill
+/// colour, faded) up to `in_memory`, written to disk (the fill colour)
+/// up to `on_disk`. Same frame as [`progress_bar`]; three `div`s.
+fn two_tone_bar(
+    row_id: u64,
+    in_memory: f32,
+    on_disk: f32,
+    tokens: &TokenPalette,
+) -> impl IntoElement {
+    let on_disk = on_disk.min(in_memory);
+    div()
+        .debug_selector(move || format!("operation-manager-on-disk-bar-{row_id}"))
+        .relative()
+        .flex_none()
+        .w_full()
+        .h(px(PROGRESS_BAR_HEIGHT))
+        .border_1()
+        .border_color(tokens.color.statusbar_fg)
+        .bg(tokens.color.progress_track)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .h_full()
+                .w(gpui::relative(in_memory))
+                .bg(tokens.color.progress_bar.opacity(IN_MEMORY_OPACITY)),
+        )
+        .child(
+            div()
+                .debug_selector(move || format!("operation-manager-on-disk-fill-{row_id}"))
+                .absolute()
+                .top_0()
+                .left_0()
+                .h_full()
+                .w(gpui::relative(on_disk))
+                .bg(tokens.color.progress_bar),
+        )
+}
+
+/// How strongly the in-memory part of [`two_tone_bar`] is drawn against
+/// the on-disk part: distinct, still clearly "filled" against the track.
+const IN_MEMORY_OPACITY: f32 = 0.45;
 
 /// A thin horizontal bar filled to `fraction`, in the theme's progress
 /// colours, inside a 1 px frame in the row's text colour. The frame is
@@ -1071,6 +1367,48 @@ fn progress_bar(fraction: f32, tokens: &TokenPalette) -> impl IntoElement {
                 .h_full()
                 .w(gpui::relative(fraction))
                 .bg(tokens.color.progress_bar),
+        )
+}
+
+/// An indeterminate bar in the same frame as [`progress_bar`]: alternating
+/// stripes of the fill and track colours, shifted left by `offset` px.
+/// One frame `div` and one `canvas` that paints the fill-coloured stripes
+/// as quads clipped to its bounds -- no element per stripe. Drawn only for
+/// a row that is finishing with no current file.
+fn striped_bar(row_id: u64, offset: f32, tokens: &TokenPalette) -> impl IntoElement {
+    let stripe = tokens.color.progress_bar;
+    div()
+        .debug_selector(move || format!("operation-manager-stripes-{row_id}"))
+        .flex_none()
+        .w_full()
+        .h(px(PROGRESS_BAR_HEIGHT))
+        .border_1()
+        .border_color(tokens.color.statusbar_fg)
+        .bg(tokens.color.progress_track)
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let width = px(STRIPE_WIDTH);
+                    let right = bounds.origin.x + bounds.size.width;
+                    let mut x = bounds.origin.x - px(offset);
+                    while x < right {
+                        let left = x.max(bounds.origin.x);
+                        let end = (x + width).min(right);
+                        if end > left {
+                            window.paint_quad(gpui::fill(
+                                gpui::Bounds::new(
+                                    gpui::point(left, bounds.origin.y),
+                                    gpui::size(end - left, bounds.size.height),
+                                ),
+                                stripe,
+                            ));
+                        }
+                        x += width * 2.;
+                    }
+                },
+            )
+            .size_full(),
         )
 }
 
@@ -1100,18 +1438,24 @@ fn format_eta_secs(total_secs: u64) -> String {
 /// the whole job under the summary line, then the current file's line and
 /// its own bar ([`CurrentFileLine`]). Both are drawn whether or not there
 /// is a sample or a current file, at a fixed height, so the row keeps its
-/// height while samples come and go.
+/// height while samples come and go. The job's bar has its percentage
+/// beside it once a sample gives one, as TC's does.
 fn render_job_row(
     job: &Job,
     progress: Option<ProgressSnapshot>,
     selected: bool,
+    motion: Motion,
     tokens: &TokenPalette,
 ) -> impl IntoElement {
     let id = job.id.0;
-    let current_line = current_file_line(job, progress);
-    let overall = current_line
-        .is_some()
-        .then(|| overall_fraction(job, progress.as_ref()));
+    let current_line = current_file_line(job, progress, motion);
+    let overall = current_line.is_some().then(|| {
+        (
+            overall_fraction(job, progress.as_ref()),
+            overall_percent_text(job, progress.as_ref()),
+        )
+    });
+    let on_disk_fraction = on_disk_fraction(job, progress.as_ref());
     div()
         .id(("operation-manager-row", id as usize))
         .debug_selector(move || format!("operation-manager-row-{id}"))
@@ -1138,16 +1482,35 @@ fn render_job_row(
                         .child(controls_hint(&job.state)),
                 ),
         )
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(tokens.color.statusbar_fg)
-                .child(progress_line(job, progress)),
-        )
-        .when_some(overall, |this, overall| {
-            this.child(progress_bar(overall, tokens))
+        .child(summary_line(job, progress, tokens))
+        .when_some(overall, |this, (overall, percent)| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w_full()
+                    .h(px(CURRENT_FILE_LINE_HEIGHT))
+                    .items_center()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().map(|this| match on_disk_fraction {
+                        Some(disk) => this.child(two_tone_bar(id, overall, disk, tokens)),
+                        None => this.child(progress_bar(overall, tokens)),
+                    }))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("operation-manager-percent-{id}"))
+                            .flex_none()
+                            .w(px(PERCENT_LABEL_WIDTH))
+                            .text_right()
+                            .text_size(px(11.))
+                            .text_color(tokens.color.statusbar_fg)
+                            .child(percent),
+                    ),
+            )
         })
         .when_some(current_line, |this, line| {
+            let stripes = line.stripes;
+            let fill = line.fraction;
             this.child(
                 div()
                     .flex()
@@ -1173,8 +1536,48 @@ fn render_job_row(
                             .child(line.figures),
                     ),
             )
-            .child(progress_bar(line.fraction, tokens))
+            .map(|this| match stripes {
+                Some(offset) => this.child(striped_bar(id, offset, tokens)),
+                None => this.child(progress_bar(fill, tokens)),
+            })
         })
+}
+
+/// The row's summary line ([`progress_line`]). A live job's is one line
+/// (never wrapped) in two parts, like the current-file line: the counts
+/// shrink (elided at the end), the stage after them never does.
+fn summary_line(
+    job: &Job,
+    progress: Option<ProgressSnapshot>,
+    tokens: &TokenPalette,
+) -> impl IntoElement {
+    let id = job.id.0;
+    let line = div()
+        .text_size(px(11.))
+        .text_color(tokens.color.statusbar_fg);
+    let live = matches!(
+        job.state,
+        JobState::Running { .. } | JobState::Paused { .. }
+    );
+    match progress.filter(|_| live) {
+        Some(sample) => {
+            let (head, tail) = live_progress_parts(LineTotals::of(job), &sample);
+            line.flex()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(div().min_w_0().truncate().child(head))
+                .child(
+                    div()
+                        .debug_selector(move || format!("operation-manager-stage-{id}"))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(format!("\u{2022} {tail}")),
+                )
+        }
+        None => line.child(progress_line(job, progress)),
+    }
 }
 
 /// The current-file line's fixed height: one 11 px line of text.
@@ -1373,6 +1776,211 @@ mod tests {
         assert!(line.contains("ETA 0:05"), "line was: {line}");
     }
 
+    /// The four shapes of the live line, on the G3 test-day job (17
+    /// files, 2.1 GB).
+    #[test]
+    fn progress_line_copying_waiting_stalled_and_finishing() {
+        // `write_byte_count` counts in 1024s.
+        const TOTAL: u64 = 2_254_857_830; // 2.1 "GB"
+        const HALF: u64 = 1_288_490_189; // 1.2 "GB"
+        let sample = |files_done, files_copied, bytes_done| ProgressSnapshot {
+            files_done,
+            files_copied,
+            bytes_done,
+            throughput_bytes_per_sec: 98 * 1024 * 1024,
+            eta_secs: Some(21),
+            ..ProgressSnapshot::default()
+        };
+        let totals = LineTotals {
+            files: 17,
+            bytes: TOTAL,
+        };
+        let copying = live_progress_line(totals, &sample(3, 3, HALF));
+        assert_eq!(
+            copying,
+            "3/17 files \u{2022} 1.2 GB of 2.1 GB \u{2022} 98.0 MB/s \u{2022} ETA 0:21"
+        );
+
+        // Batched copies waiting for the disk while others copy: still
+        // counted once, as completed -- no "2 on disk" (UX review).
+        assert_eq!(
+            live_progress_line(
+                totals,
+                &ProgressSnapshot {
+                    files_awaiting_sync: 3,
+                    ..sample(2, 5, HALF)
+                }
+            ),
+            "2/17 files \u{2022} 1.2 GB of 2.1 GB \u{2022} 98.0 MB/s \u{2022} ETA 0:21"
+        );
+
+        let quiet = live_progress_line(
+            totals,
+            &ProgressSnapshot {
+                stalled_ms: Some(12_300),
+                throughput_bytes_per_sec: 0,
+                ..sample(3, 3, HALF)
+            },
+        );
+        assert_eq!(
+            quiet,
+            "3/17 files \u{2022} 1.2 GB of 2.1 GB \u{2022} \u{2014} \u{2022} no progress for 12 s"
+        );
+        assert!(!quiet.contains("ETA"), "the ETA is hidden: {quiet}");
+
+        let finishing = live_progress_line(
+            totals,
+            &ProgressSnapshot {
+                finishing_ms: Some(12_400),
+                eta_secs: None,
+                throughput_bytes_per_sec: 0,
+                files_awaiting_sync: 17,
+                ..sample(0, 17, TOTAL)
+            },
+        );
+        assert_eq!(
+            finishing,
+            "17/17 copied \u{2022} Saving to disk\u{2026} \u{2022} 0:12 elapsed"
+        );
+        // Only metadata steps left (nothing waits for the disk).
+        assert_eq!(
+            live_progress_line(
+                totals,
+                &ProgressSnapshot {
+                    finishing_ms: Some(3_000),
+                    eta_secs: None,
+                    ..sample(17, 17, TOTAL)
+                }
+            ),
+            "17/17 copied \u{2022} Finishing\u{2026} \u{2022} 0:03 elapsed"
+        );
+    }
+
+    /// No speed to show is "—", never "0 B/s"; nothing reported yet is
+    /// "waiting…"; a sample from a sender without the new fields reads as
+    /// the plain copying line; a one-file job says "file".
+    #[test]
+    fn progress_line_without_a_speed_waiting_and_plurals() {
+        let totals = LineTotals {
+            files: 10,
+            bytes: 1024,
+        };
+        assert_eq!(
+            live_progress_line(totals, &snapshot(3, 512, 0, None)),
+            "3/10 files \u{2022} 512 B of 1.0 KB \u{2022} \u{2014} \u{2022} ETA --"
+        );
+        assert_eq!(
+            live_progress_line(totals, &snapshot(0, 0, 0, None)),
+            "0/10 files \u{2022} 0 B of 1.0 KB \u{2022} waiting\u{2026}"
+        );
+        let one = LineTotals {
+            files: 1,
+            bytes: 1024,
+        };
+        assert_eq!(
+            live_progress_line(one, &snapshot(0, 512, 2048, Some(3))),
+            "0/1 file \u{2022} 512 B of 1.0 KB \u{2022} 2.0 KB/s \u{2022} ETA 0:03"
+        );
+        assert_eq!(
+            live_progress_line(
+                one,
+                &ProgressSnapshot {
+                    stalled_ms: Some(65_000),
+                    ..snapshot(0, 512, 0, Some(3))
+                }
+            ),
+            "0/1 file \u{2022} 512 B of 1.0 KB \u{2022} \u{2014} \u{2022} no progress for 1:05"
+        );
+    }
+
+    /// The two-count form kept for option B.
+    #[test]
+    fn the_two_count_form_is_kept_for_option_b() {
+        assert_eq!(
+            copied_and_on_disk(5, 2, 17),
+            "5/17 copied \u{2022} 2 files on disk"
+        );
+        assert_eq!(
+            copied_and_on_disk(5, 1, 17),
+            "5/17 copied \u{2022} 1 file on disk"
+        );
+    }
+
+    /// Option B's finishing line: on-disk bytes with the flush's speed and
+    /// time left; both counts once some files are confirmed; "confirming…"
+    /// once everything is written back; option A's line without a figure.
+    #[test]
+    fn progress_line_while_finishing_with_bytes_on_disk() {
+        const TOTAL: u64 = 2_254_857_830; // 2.1 "GB"
+        const WRITTEN: u64 = 1_503_238_554; // 1.4 "GB"
+        let totals = LineTotals {
+            files: 17,
+            bytes: TOTAL,
+        };
+        let finishing = ProgressSnapshot {
+            files_copied: 17,
+            bytes_done: TOTAL,
+            files_awaiting_sync: 17,
+            finishing_ms: Some(12_000),
+            throughput_bytes_per_sec: 98 * 1024 * 1024,
+            eta_secs: Some(7),
+            bytes_on_disk: Some(WRITTEN),
+            ..ProgressSnapshot::default()
+        };
+        assert_eq!(
+            live_progress_line(totals, &finishing),
+            "17/17 copied \u{2022} 1.4 GB of 2.1 GB written \u{2022} 98.0 MB/s \u{2022} 0:07 left"
+        );
+        assert_eq!(
+            live_progress_line(
+                totals,
+                &ProgressSnapshot {
+                    files_done: 5,
+                    ..finishing
+                }
+            ),
+            "17/17 copied \u{2022} 5 files on disk \u{2022} 1.4 GB of 2.1 GB written \u{2022} \
+             98.0 MB/s \u{2022} 0:07 left"
+        );
+        assert_eq!(
+            live_progress_line(
+                totals,
+                &ProgressSnapshot {
+                    bytes_on_disk: Some(TOTAL),
+                    eta_secs: None,
+                    throughput_bytes_per_sec: 0,
+                    ..finishing
+                }
+            ),
+            "17/17 copied \u{2022} Confirming\u{2026} \u{2022} 0:12 elapsed"
+        );
+        assert_eq!(
+            live_progress_line(
+                totals,
+                &ProgressSnapshot {
+                    bytes_on_disk: None,
+                    ..finishing
+                }
+            ),
+            "17/17 copied \u{2022} Saving to disk\u{2026} \u{2022} 0:12 elapsed"
+        );
+    }
+
+    #[test]
+    fn tray_summary_says_a_job_is_finishing() {
+        let jobs = vec![job(1, JobKind::Copy, running(0))];
+        let mut progress = std::collections::HashMap::new();
+        progress.insert(
+            JobId(1),
+            ProgressSnapshot {
+                finishing_ms: Some(3_000),
+                ..snapshot(0, 1024, 0, None)
+            },
+        );
+        let text = tray_summary(&jobs, &progress).unwrap();
+        assert_eq!(text, "1 operation \u{2014} finishing");
+    }
+
     // -- current_file_line -----------------------------------------------------
 
     fn local(path: &str) -> VPath {
@@ -1423,7 +2031,11 @@ mod tests {
     }
 
     fn line(job: &Job, sample: Option<ProgressSnapshot>) -> CurrentFileLine {
-        current_file_line(job, sample).expect("a live job always has a line")
+        line_with(job, sample, Motion::Still)
+    }
+
+    fn line_with(job: &Job, sample: Option<ProgressSnapshot>, motion: Motion) -> CurrentFileLine {
+        current_file_line(job, sample, motion).expect("a live job always has a line")
     }
 
     #[test]
@@ -1475,22 +2087,72 @@ mod tests {
         assert!(l.figures.ends_with(" \u{2022} writing 1 to disk"), "{l:?}");
     }
 
+    /// No current file while the job finishes: an indeterminate bar, its
+    /// stripes still by default (`appearance.reduce_motion`) and, with
+    /// motion allowed, moving with `finishing_ms` (one step per 100 ms
+    /// sample, wrapping each period). The stage is said once, in the
+    /// summary: no "Writing N files to disk…" figures beside it. Copies
+    /// waiting for the disk while the job is not finishing: no stripes. A
+    /// current file: its own bar.
+    #[test]
+    fn the_bar_is_striped_while_finishing_and_still_by_default() {
+        let j = copy_job(running(1));
+        let finishing = |ms| ProgressSnapshot {
+            finishing_ms: Some(ms),
+            files_awaiting_sync: 2,
+            ..snapshot(0, 0, 0, None)
+        };
+        let offsets = |motion| -> Vec<Option<f32>> {
+            [0, 100, 200, 300, 400, 450]
+                .into_iter()
+                .map(|ms| line_with(&j, Some(finishing(ms)), motion).stripes)
+                .collect()
+        };
+        assert_eq!(offsets(Motion::Still), vec![Some(0.); 6]);
+        assert_eq!(
+            offsets(Motion::Moving),
+            vec![Some(0.), Some(4.), Some(8.), Some(12.), Some(0.), Some(0.)]
+        );
+        assert_eq!(line(&j, Some(finishing(1_000))).figures, "");
+        let waiting = ProgressSnapshot {
+            files_awaiting_sync: 2,
+            ..snapshot(0, 0, 0, None)
+        };
+        assert_eq!(line(&j, Some(waiting)).stripes, None);
+        assert_eq!(line(&j, Some(snapshot(0, 0, 0, None))).stripes, None);
+        assert_eq!(
+            line(
+                &j,
+                Some(ProgressSnapshot {
+                    finishing_ms: Some(300),
+                    ..current(1, 10, 100, 1)
+                })
+            )
+            .stripes,
+            None,
+            "a current file keeps its own bar"
+        );
+    }
+
     #[test]
     fn a_live_job_always_has_a_line_and_a_finished_one_never() {
         // Paused, between steps, nothing syncing: an empty line, still drawn.
         let j = copy_job(JobState::Paused { current_step: 1 });
         assert_eq!(
-            current_file_line(&j, Some(snapshot(0, 0, 0, None))),
+            current_file_line(&j, Some(snapshot(0, 0, 0, None)), Motion::Still),
             Some(CurrentFileLine::default())
         );
         // No sample yet.
         assert_eq!(
-            current_file_line(&j, None),
+            current_file_line(&j, None, Motion::Still),
             Some(CurrentFileLine::default())
         );
         // A finished job never shows one, whatever the last sample said.
         let done = copy_job(completed());
-        assert_eq!(current_file_line(&done, Some(current(1, 1, 2, 1))), None);
+        assert_eq!(
+            current_file_line(&done, Some(current(1, 1, 2, 1)), Motion::Still),
+            None
+        );
     }
 
     #[test]
@@ -1581,11 +2243,13 @@ mod tests {
     impl Render for Rows {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let tokens = TokenPalette::built_in(duet_widgets::theme::ThemeMode::Dark);
-            div().w(px(self.width)).flex().flex_col().children(
-                self.rows.iter().map(|(job, sample, selected)| {
-                    render_job_row(job, *sample, *selected, &tokens)
-                }),
-            )
+            div()
+                .w(px(self.width))
+                .flex()
+                .flex_col()
+                .children(self.rows.iter().map(|(job, sample, selected)| {
+                    render_job_row(job, *sample, *selected, Motion::Still, &tokens)
+                }))
         }
     }
 
@@ -1640,6 +2304,12 @@ mod tests {
                 files_awaiting_sync: 3,
                 ..snapshot(1, 10, 0, None)
             }),
+            Some(ProgressSnapshot {
+                files_awaiting_sync: 3,
+                files_copied: 3,
+                finishing_ms: Some(1_700),
+                ..snapshot(0, 10, 0, None)
+            }),
         ];
         // Each case in its own window, so every row starts at the same y
         // and pixel snapping cannot tell them apart.
@@ -1658,6 +2328,104 @@ mod tests {
         assert!(
             heights.windows(2).all(|pair| pair[0] == pair[1]),
             "row heights differ: {heights:?}"
+        );
+    }
+
+    /// The finishing row as drawn: the indeterminate bar takes the current
+    /// file's bar's place, inside the row and as wide as the job's bar,
+    /// and the summary says it is finishing, not "ETA 0:00".
+    #[gpui::test]
+    fn a_finishing_row_draws_an_indeterminate_bar(cx: &mut gpui::TestAppContext) {
+        let job = copy_job_named(1, "f.bin", running(1));
+        let sample = ProgressSnapshot {
+            files_awaiting_sync: 1,
+            files_copied: 1,
+            finishing_ms: Some(12_000),
+            ..snapshot(0, 1024, 0, None)
+        };
+        let text = progress_line(&job, Some(sample));
+        assert!(
+            text.ends_with("Saving to disk\u{2026} \u{2022} 0:12 elapsed"),
+            "{text}"
+        );
+        assert!(!text.contains("ETA"), "{text}");
+        assert!(!text.contains("on disk"), "{text}");
+        let vcx = draw_rows(cx, 480., vec![(job, Some(sample), false)]);
+        let row = vcx.debug_bounds("operation-manager-row-1").unwrap();
+        let stripes = vcx
+            .debug_bounds("operation-manager-stripes-1")
+            .expect("no indeterminate bar drawn");
+        assert!(
+            stripes.left() >= row.left() && stripes.right() <= row.right(),
+            "stripes {stripes:?} outside the row {row:?}"
+        );
+        assert!(stripes.size.width > px(400.), "{stripes:?}");
+        assert_eq!(stripes.size.height, px(PROGRESS_BAR_HEIGHT));
+        // "Saving to disk… • 0:12 elapsed" is drawn whole.
+        let stage = vcx.debug_bounds("operation-manager-stage-1").unwrap();
+        assert!(
+            stage.right() <= row.right() && stage.left() > row.left(),
+            "stage {stage:?} outside the row {row:?}"
+        );
+        // The job's percentage beside its bar, inside the row.
+        let percent = vcx.debug_bounds("operation-manager-percent-1").unwrap();
+        assert!(percent.right() <= row.right(), "{percent:?}");
+    }
+
+    /// Option B as drawn: while finishing with an on-disk figure the job's
+    /// bar is two-toned -- its on-disk part as wide as that share of the
+    /// bar -- no stripes are drawn, and the stage "on disk … • … left" is
+    /// drawn whole inside the row.
+    #[gpui::test]
+    fn a_finishing_row_with_bytes_on_disk_draws_a_two_tone_bar(cx: &mut gpui::TestAppContext) {
+        let job = job(1, JobKind::Copy, running(0)); // 10 files, 1 KB
+        let sample = ProgressSnapshot {
+            files_awaiting_sync: 10,
+            files_copied: 10,
+            finishing_ms: Some(3_000),
+            throughput_bytes_per_sec: 256,
+            eta_secs: Some(3),
+            bytes_on_disk: Some(256),
+            ..snapshot(0, 1024, 0, None)
+        };
+        let text = progress_line(&job, Some(sample));
+        assert_eq!(
+            text,
+            "10/10 copied \u{2022} 256 B of 1.0 KB written \u{2022} 256 B/s \u{2022} 0:03 left"
+        );
+        // The percentage is the share written, not the 100% handed over.
+        assert_eq!(overall_percent_text(&job, Some(&sample)), "25%");
+        let vcx = draw_rows(cx, 480., vec![(job, Some(sample), false)]);
+        let row = vcx.debug_bounds("operation-manager-row-1").unwrap();
+        assert!(
+            vcx.debug_bounds("operation-manager-stripes-1").is_none(),
+            "the bar shows real progress: no stripes"
+        );
+        let bar = vcx
+            .debug_bounds("operation-manager-on-disk-bar-1")
+            .expect("a two-tone bar");
+        let fill = vcx
+            .debug_bounds("operation-manager-on-disk-fill-1")
+            .expect("its on-disk part");
+        let share = fill.size.width / bar.size.width;
+        assert!(
+            (0.2..0.3).contains(&share),
+            "on-disk part {share} of the bar"
+        );
+        let stage = vcx.debug_bounds("operation-manager-stage-1").unwrap();
+        assert!(
+            stage.right() <= row.right(),
+            "stage {stage:?} outside {row:?}"
+        );
+    }
+
+    #[test]
+    fn the_percentage_is_known_only_with_a_sample() {
+        let j = job(1, JobKind::Copy, running(0)); // 10 files, 1 KB
+        assert_eq!(overall_percent_text(&j, None), "");
+        assert_eq!(
+            overall_percent_text(&j, Some(&snapshot(1, 512, 0, None))),
+            "50%"
         );
     }
 

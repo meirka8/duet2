@@ -34,7 +34,7 @@ pub use list_opts::{ListFields, ListOpts};
 pub use local::LocalFs;
 pub use null::NullFs;
 pub use ops::{RemoveKind, RenameFlags};
-pub use sync_outcome::{SyncFsOutcome, SyncHandle};
+pub use sync_outcome::{PendingBytes, SyncFsOutcome, SyncHandle};
 pub use volume_stats::VolumeStats;
 pub use watch::ChangeEvent;
 pub use write_opts::{Mode, WriteOpts};

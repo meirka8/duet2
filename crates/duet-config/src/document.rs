@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
-use toml_edit::{DocumentMut, Item, Table, Value};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::error::{ConfigError, Result};
 use crate::io;
@@ -139,6 +139,78 @@ impl<T: DeserializeOwned> ConfigFile<T> {
                 });
         }
         table[*leaf] = toml_edit::value(value);
+    }
+
+    /// As [`Self::set`], but for a long-lived writer (see
+    /// [`crate::writer::SettingsWriter`]) that must survive any
+    /// hand-edited file:
+    ///
+    /// - parent keys may be standard tables or inline tables
+    ///   (`panels = { show_hidden = true }`); a missing parent is created
+    ///   in the same style as its own parent;
+    /// - a parent that exists and is not a table gives
+    ///   [`ConfigError::NotATable`];
+    /// - a leaf that already holds a table gives
+    ///   [`ConfigError::KeyIsATable`] instead of being replaced;
+    /// - an existing leaf value keeps its key's formatting.
+    ///
+    /// On error nothing is written to the leaf; empty parent tables
+    /// created on the way may remain in the in-memory document (they
+    /// serialize to nothing for an inline parent, and to a bare header
+    /// otherwise).
+    pub fn try_set(&mut self, key_path: &[&str], value: impl Into<Value>) -> Result<()> {
+        let (leaf, ancestors) = key_path.split_last().expect("key_path must be non-empty");
+        let path = self.path.clone();
+        let mut table: &mut dyn TableLike = self.doc.as_table_mut();
+        let mut inline = false;
+        for segment in ancestors {
+            if table.get(segment).is_none() {
+                let fresh = if inline {
+                    Item::Value(Value::InlineTable(InlineTable::new()))
+                } else {
+                    let mut fresh = Table::new();
+                    fresh.set_implicit(true);
+                    Item::Table(fresh)
+                };
+                table.insert(segment, fresh);
+            }
+            let item = table
+                .get_mut(segment)
+                .expect("the segment exists: it was there or was just inserted");
+            let next_inline = item.is_inline_table();
+            match item.as_table_like_mut() {
+                Some(next) => {
+                    table = next;
+                    inline = next_inline;
+                }
+                None => {
+                    return Err(ConfigError::NotATable {
+                        path,
+                        key: key_path.join("."),
+                        segment: (*segment).to_string(),
+                    });
+                }
+            }
+        }
+        match table.get_mut(leaf) {
+            Some(existing) if existing.is_table_like() => Err(ConfigError::KeyIsATable {
+                path,
+                key: key_path.join("."),
+            }),
+            Some(existing) => {
+                let decor = existing.as_value().map(|v| v.decor().clone());
+                let mut value = value.into();
+                if let Some(decor) = decor {
+                    *value.decor_mut() = decor;
+                }
+                *existing = Item::Value(value);
+                Ok(())
+            }
+            None => {
+                table.insert(leaf, Item::Value(value.into()));
+                Ok(())
+            }
+        }
     }
 
     /// Serializes the current document and atomically overwrites `path`

@@ -60,8 +60,8 @@ Shift+PgDn,sel.extend_page_down,selection,panel,Extend range selection down one 
 Shift+Home,sel.extend_top,selection,panel,Extend range selection to the first entry,known,
 Shift+End,sel.extend_bottom,selection,panel,Extend range selection to the last entry,known,
 Ctrl+U,panel.swap,panel_mgmt,panel,Swap the contents (paths) of the left and right panel,known,Matches design.md section 9.4 seed table
-Ctrl+Right,panel.push_to_other,panel_mgmt,panel,Copy the active panel's current directory path to the OTHER (inactive) panel,known,Matches design.md section 9.4 seed table's 'Ctrl+<-/->'; directionality needs verification
-Ctrl+Left,panel.pull_from_other,panel_mgmt,panel,Copy the OTHER (inactive) panel's current directory path into the active panel,known,Mirror of Ctrl+Right; see note above
+Ctrl+Right,panel.transfer_right,panel_mgmt,panel,"cm_TransferRight: open the directory under the cursor (the current directory when the cursor is on a file or ..) in the right panel; with text in the command line it moves the command-line cursor one word instead",uncertain,"Corrected G3 item 6 (2026-12-17) from a 'copy path to the other panel' reading; direction is absolute (right panel), not 'the other one'; from TC 11 documentation, not hand-verified against a running TC 11"
+Ctrl+Left,panel.transfer_left,panel_mgmt,panel,"cm_TransferLeft: open the directory under the cursor (the current directory when the cursor is on a file or ..) in the left panel; with text in the command line it moves the command-line cursor one word instead",uncertain,Mirror of Ctrl+Right; see note above
 Ctrl+B,panel.branch_view,panel_mgmt,panel,Toggle Branch View: flatten the current directory and all subdirectories into one listing,known,Matches design.md section 9.4 seed table
 Ctrl+Q,panel.quick_view,panel_mgmt,panel,Toggle Quick View mode: the inactive panel becomes a live preview of the cursor position in the active panel,known,Matches design.md section 9.4 seed table
 Ctrl+F10,panel.toggle_tree,panel_mgmt,panel,Toggle a directory-tree view in place of the file list,uncertain,Recalled but exact modifier not confidently verified -- may be Alt+F10 instead
@@ -97,7 +97,7 @@ F10,menu.activate,menu_equiv,global,Activate/focus the main menu bar (standard W
 F9,menu.source_panel,menu_equiv,panel,Activate the menu above the source panel (left or right),known,TC help 'Keyboard layout': 'Activate menu above source window (left or right)'; Duet has no menu bar and gives F9 to tool.search instead -- design.md Appendix A.4
 Alt+F4,app.quit,menu_equiv,global,Quit Total Commander,known,
 Alt,menu.activate,menu_equiv,global,Activate/focus the main menu bar (alternate to F10),known,
-Shift+F10,menu.context,menu_equiv,global,"Open the context menu for the item under cursor (Windows-standard 'Application key' equivalent, not TC-specific)",known,
+Shift+F10,menu.context,menu_equiv,global,"Open the context menu for the item under cursor (Windows-standard 'Application key' equivalent, not TC-specific)",known,"Duet: the file panel's row menu on the cursor row, below that row; the keyboard Menu key does the same (design.md Appendix A.4)"
 Esc,dlg.cancel,menu_equiv,global,Cancel the current dialog / clear the command line / close an overlay,known,
 Enter,dlg.confirm,menu_equiv,global,Confirm the dialog's default action,known,
 Alt+F,menu.open_files_menu,menu_equiv,global,Open the 'Files' top-level menu (standard Win32 mnemonic underline),known,Not TC-specific; other top-level menu mnemonics follow the same convention but individual letters were not all verified
