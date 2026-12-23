@@ -45,6 +45,10 @@ rayon = "1.10"
 # `mio` crates) is a target-specific dependency of `notify` itself, not
 # feature-gated, so it's present either way.
 notify = { version = "8.2", default-features = false }
+# T-3.2.5: `Errno` names for telling inotify's limits apart, and
+# `getrlimit` for the open-file limit (`watch::watch_limit`). Already a
+# workspace dependency (duet-vfs, duet-ops, ...).
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 # Test-only: T-3.2.5/T-3.2.6's watch/poll tests exercise real filesystem

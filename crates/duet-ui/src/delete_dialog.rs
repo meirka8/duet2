@@ -167,7 +167,7 @@ pub(crate) struct DeleteDialogState {
     /// `$XDG_DATA_HOME`'s own filesystem, this lands at the same
     /// `duet_config::paths::trash_files_dir()` path as always). Defaults
     /// from `operations.delete_default` (and `trash.enabled`, see
-    /// `workspace::load_delete_default_permanent`) unless
+    /// `workspace::delete_default_permanent`) unless
     /// `permanent_forced` is set.
     permanent: bool,
     /// `true` when opened via `Shift+F8`/`Shift+Delete` -- this task's own

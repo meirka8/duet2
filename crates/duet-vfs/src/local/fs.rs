@@ -256,20 +256,32 @@ impl FileSystem for LocalFs {
 
     fn pending_writeback_bytes(&self) -> Option<u64> {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let kib = |key: &str| {
-            meminfo
-                .lines()
-                .find_map(|line| line.strip_prefix(key))
-                .and_then(|rest| {
-                    rest.trim()
-                        .trim_end_matches("kB")
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                })
-        };
-        Some((kib("Dirty:")? + kib("Writeback:")?) * 1024)
+        Some((meminfo_kib(&meminfo, "Dirty:")? + meminfo_kib(&meminfo, "Writeback:")?) * 1024)
     }
+
+    fn pending_writeback_upper_bound(&self) -> Option<u64> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        // `WritebackTmp` (FUSE writeback-cache pages) is reported on its
+        // own; absent on a kernel without it, which then counts as 0.
+        let tmp = meminfo_kib(&meminfo, "WritebackTmp:").unwrap_or(0);
+        Some((meminfo_kib(&meminfo, "Dirty:")? + meminfo_kib(&meminfo, "Writeback:")? + tmp) * 1024)
+    }
+}
+
+/// The value of `key` (e.g. `"Dirty:"`) in `/proc/meminfo`, in KiB. The
+/// key includes its colon, so `"Writeback:"` never matches the
+/// `WritebackTmp:` line.
+fn meminfo_kib(meminfo: &str, key: &str) -> Option<u64> {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix(key))
+        .and_then(|rest| {
+            rest.trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
 }
 
 /// Raises this process's soft `RLIMIT_NOFILE` to its hard limit, as long
@@ -319,6 +331,11 @@ impl SyncHandle for LocalSyncHandle {
     fn sync_data(&self) -> Result<()> {
         rustix::fs::fdatasync(&self.fd)
             .map_err(|e| super::pathutil::rustix_err("fdatasync", &self.path, e))
+    }
+
+    fn pending_bytes(&self) -> crate::PendingBytes {
+        use std::os::fd::AsFd;
+        super::cachestat::pending_bytes(self.fd.as_fd())
     }
 }
 
@@ -436,6 +453,18 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// `Writeback:` and `WritebackTmp:` are told apart, and the display's
+    /// upper bound adds the latter.
+    #[test]
+    fn meminfo_keys_are_matched_whole() {
+        let meminfo = "Dirty:              10 kB\nWriteback:           2 kB\n\
+                       WritebackTmp:        5 kB\n";
+        assert_eq!(meminfo_kib(meminfo, "Dirty:"), Some(10));
+        assert_eq!(meminfo_kib(meminfo, "Writeback:"), Some(2));
+        assert_eq!(meminfo_kib(meminfo, "WritebackTmp:"), Some(5));
+        assert_eq!(meminfo_kib(meminfo, "Missing:"), None);
+    }
 
     fn vp(dir: &TempDir, name: &str) -> VPath {
         VPath::local(UnixPathBuf::new(&format!("{}/{}", dir.path().display(), name)).unwrap())
@@ -718,6 +747,7 @@ mod tests {
         handle.sync_data().unwrap();
         assert!(fs.sync_handle(&vp(&dir, "missing")).await.is_err());
         assert!(fs.pending_writeback_bytes().is_some());
+        assert!(fs.pending_writeback_upper_bound().is_some());
         let err = fs.sync_fs(&vp(&dir, "missing")).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }

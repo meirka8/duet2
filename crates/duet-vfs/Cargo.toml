@@ -24,7 +24,10 @@ futures-util.workspace = true
 # `local` module only (T-3.1.x) -- see workspace Cargo.toml for the
 # rationale on pinning/scope; every other module in this crate stays
 # syscall-free.
-rustix = { workspace = true, features = ["system"] }
+rustix = { workspace = true, features = ["system", "param"] }
+# `local::cachestat` only: `cachestat(2)` has no `rustix` wrapper yet, so it
+# goes through `libc::syscall` (the workspace pin `duet-meta` also uses).
+libc.workspace = true
 rayon.workspace = true
 # Archive passwords (`mount::Secret`): wiped on drop, including the typed
 # buffer's spare capacity. Already in the tree (Apache-2.0 OR MIT).

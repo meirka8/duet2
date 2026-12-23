@@ -15,6 +15,13 @@ workspace = true
 # T-5.3.4 launching: `setsid` for the detached child (same workspace pin
 # duet-vfs uses; the `process` feature is already on).
 rustix.workspace = true
+# Resetting signal dispositions and the mask in a child before exec
+# (`run::reset_child_signals`): rustix has no safe sigaction. Same
+# version the lock already carries through std-adjacent crates.
+libc.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# The hold-open wrapper's pty test (`launch.rs`): a real terminal for
+# `stty` and typed-ahead input.
+rustix = { workspace = true, features = ["pty", "termios"] }

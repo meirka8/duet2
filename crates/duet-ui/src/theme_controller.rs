@@ -20,14 +20,16 @@
 //!   polls fine under any executor, GPUI's included -- it only needs a
 //!   `Waker`, not a live Tokio runtime underfoot).
 //!
-//! The one-time initial resolution (mode from the real `Window`, plus a
-//! synchronous small-file read of the active theme file if one exists) is
-//! the same "initial synchronous startup path before the UI is running"
-//! carve-out `duet-config`'s own docs describe; the *live* paths above are
-//! what actually differ from a one-shot sync.
+//! The UI thread reads no theme file ("the UI thread does no I/O"): both
+//! modes' files are read once before the window opens ([`ThemeFiles::load`],
+//! part of `workspace::StartupConfig`), and a desktop light/dark switch
+//! applies the copy read then at once and re-reads the new mode's file on
+//! the core runtime, applying it when it arrives (an edit made while the
+//! other mode was active, and so unwatched, is not missed).
 
 use std::path::PathBuf;
 
+use duet_config::ThemeTokensDocument;
 use duet_widgets::theme::{Theme, ThemeMode, TokenPalette};
 use gpui::{App, Entity, Subscription, Window};
 
@@ -39,21 +41,33 @@ use crate::workspace::Workspace;
 pub struct ThemeController {
     mode: ThemeMode,
     active_file: Option<PathBuf>,
+    /// Each mode's theme file as read at startup or at the last switch to
+    /// that mode (a hot reload applies without updating it; the re-read on
+    /// the next switch does).
+    files: ThemeFiles,
     _appearance_sub: Option<Subscription>,
     _file_watch: Option<duet_config::ConfigWatcher>,
 }
 
 impl ThemeController {
-    /// Builds and installs the initial palette (T-4.1.1's existing
-    /// pre-window + post-window appearance sync has already run by the
-    /// time this is called, so `window.appearance()` is reliable), then
-    /// registers the live follow-system observer and the active theme
-    /// file's hot-reload watch. `workspace` is used only by the two live
-    /// callbacks (to `.update()` and `cx.notify()` after a live change);
-    /// this function itself does not touch it.
-    pub fn install(window: &mut Window, cx: &mut App, workspace: Entity<Workspace>) -> Self {
+    /// Builds and installs the initial palette from `files` (read before
+    /// the window opened; T-4.1.1's pre-window + post-window appearance
+    /// sync has already run by the time this is called, so
+    /// `window.appearance()` is reliable), then registers the live
+    /// follow-system observer and the active theme file's hot-reload
+    /// watch. `workspace` is used only by the live callbacks (to
+    /// `.update()` and `cx.notify()` after a live change); this function
+    /// itself does not touch it. `tokio_handle` runs the re-read a
+    /// light/dark switch starts.
+    pub fn install(
+        window: &mut Window,
+        cx: &mut App,
+        workspace: Entity<Workspace>,
+        files: ThemeFiles,
+        tokio_handle: tokio::runtime::Handle,
+    ) -> Self {
         let mode = Theme::global(cx).mode;
-        let active_file = build_and_install(mode, cx);
+        let active_file = build_and_install(mode, files.get(mode), cx);
 
         let appearance_sub = {
             let workspace = workspace.clone();
@@ -65,7 +79,8 @@ impl ThemeController {
                     if new_mode == ThemeMode::Dark { "dark" } else { "light" }
                 );
                 duet_widgets::compat::sync_theme_with_window(window, cx);
-                let new_active_file = build_and_install(new_mode, cx);
+                let cached = workspace.read(cx).theme_files(new_mode).cloned();
+                let new_active_file = build_and_install(new_mode, cached.as_ref(), cx);
                 let new_watch = spawn_file_watch(new_mode, workspace.clone(), cx);
                 workspace.update(cx, |ws, cx| {
                     ws.theme_mut().mode = new_mode;
@@ -73,6 +88,7 @@ impl ThemeController {
                     ws.theme_mut()._file_watch = new_watch;
                     cx.notify();
                 });
+                spawn_reread(new_mode, cached, workspace.clone(), &tokio_handle, cx);
                 window.refresh();
             })
         };
@@ -87,6 +103,7 @@ impl ThemeController {
         Self {
             mode,
             active_file,
+            files,
             _appearance_sub: Some(appearance_sub),
             _file_watch: file_watch,
         }
@@ -120,48 +137,120 @@ fn resolve_theme_path(mode: ThemeMode) -> Option<PathBuf> {
     duet_config::paths::theme_path(theme_file_name(mode)).ok()
 }
 
-/// Builds the built-in palette for `mode`, merges a `themes/<name>.toml`
-/// override on top if one exists and parses cleanly, installs the result
-/// as the process-wide [`TokenPalette`] (and onto `gpui-component`'s own
-/// `Theme`), and returns the file path that was actually applied (`None`
-/// if no override file exists or it failed to load/parse -- the built-in
-/// default is always a safe fallback, matching `duet-config::watch`'s "a
-/// malformed reload does not tear down the running config" posture).
-fn build_and_install(mode: ThemeMode, cx: &mut App) -> Option<PathBuf> {
-    let mut palette = TokenPalette::built_in(mode);
-    let mut applied_path = None;
+/// One mode's theme override file as read: its path and its tokens.
+pub(crate) type ThemeFile = (PathBuf, ThemeTokensDocument);
 
-    if let Some(path) = resolve_theme_path(mode) {
-        match duet_config::theme::load_tokens(&path) {
-            Ok(file) => match file.typed() {
-                Ok(doc) => {
-                    palette.apply_overrides(&doc.color, &doc.syntax, &doc.spacing);
-                    tracing::info!(
-                        target: "duet_ui::theme_controller",
-                        path = %path.display(),
-                        name = %doc.name,
-                        "loaded custom theme file override"
-                    );
-                    applied_path = Some(path);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "duet_ui::theme_controller",
-                        path = %path.display(),
-                        "theme file did not match the expected schema, using built-in default: {err}"
-                    );
-                }
-            },
-            Err(_) => {
-                // No file at this path (the common case -- Duet ships no
-                // built-in themes/*.toml) or it failed to read/parse; the
-                // built-in default already installed below covers both.
-            }
+/// Both modes' theme override files (`None` where there is no usable
+/// file), read before the window opens -- see this module's doc comment.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ThemeFiles {
+    dark: Option<ThemeFile>,
+    light: Option<ThemeFile>,
+}
+
+impl ThemeFiles {
+    /// Reads both files. Blocking I/O: never on the UI thread.
+    pub(crate) fn load() -> Self {
+        Self {
+            dark: read_theme_file(ThemeMode::Dark),
+            light: read_theme_file(ThemeMode::Light),
         }
     }
 
+    pub(crate) fn get(&self, mode: ThemeMode) -> Option<&ThemeFile> {
+        if mode.is_dark() {
+            self.dark.as_ref()
+        } else {
+            self.light.as_ref()
+        }
+    }
+
+    fn set(&mut self, mode: ThemeMode, file: Option<ThemeFile>) {
+        if mode.is_dark() {
+            self.dark = file;
+        } else {
+            self.light = file;
+        }
+    }
+}
+
+impl ThemeController {
+    pub(crate) fn files(&self) -> &ThemeFiles {
+        &self.files
+    }
+}
+
+/// Reads `mode`'s theme override file: `None` if there is none (the
+/// common case -- Duet ships no built-in themes/*.toml) or it failed to
+/// read, parse or match the schema; the built-in default covers all of
+/// those, matching `duet-config::watch`'s "a malformed reload does not
+/// tear down the running config" posture. Blocking I/O: never on the UI
+/// thread.
+fn read_theme_file(mode: ThemeMode) -> Option<ThemeFile> {
+    let path = resolve_theme_path(mode)?;
+    let file = duet_config::theme::load_tokens(&path).ok()?;
+    match file.typed() {
+        Ok(doc) => Some((path, doc)),
+        Err(err) => {
+            tracing::warn!(
+                target: "duet_ui::theme_controller",
+                path = %path.display(),
+                "theme file did not match the expected schema, using built-in default: {err}"
+            );
+            None
+        }
+    }
+}
+
+/// Builds the built-in palette for `mode`, merges `file`'s overrides on
+/// top if there is one, installs the result as the process-wide
+/// [`TokenPalette`] (and onto `gpui-component`'s own `Theme`), and returns
+/// the path of the file that was applied. No I/O.
+fn build_and_install(mode: ThemeMode, file: Option<&ThemeFile>, cx: &mut App) -> Option<PathBuf> {
+    let mut palette = TokenPalette::built_in(mode);
+    let applied_path = file.map(|(path, doc)| {
+        palette.apply_overrides(&doc.color, &doc.syntax, &doc.spacing);
+        tracing::info!(
+            target: "duet_ui::theme_controller",
+            path = %path.display(),
+            name = %doc.name,
+            "loaded custom theme file override"
+        );
+        path.clone()
+    });
     palette.install(cx);
     applied_path
+}
+
+/// After a light/dark switch: re-reads `mode`'s file on the core runtime
+/// and, when it differs from `cached` (the copy just applied) and `mode`
+/// is still the active one, applies it.
+fn spawn_reread(
+    mode: ThemeMode,
+    cached: Option<ThemeFile>,
+    workspace: Entity<Workspace>,
+    tokio_handle: &tokio::runtime::Handle,
+    cx: &mut App,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio_handle.spawn_blocking(move || {
+        let _ = tx.send(read_theme_file(mode));
+    });
+    cx.spawn(async move |cx| {
+        let Ok(fresh) = rx.await else {
+            return;
+        };
+        let _ = workspace.update(cx, |ws, cx| {
+            ws.theme_mut().files.set(mode, fresh.clone());
+            if fresh == cached || ws.theme_mut().mode != mode {
+                return;
+            }
+            let applied = build_and_install(mode, fresh.as_ref(), cx);
+            ws.theme_mut().active_file = applied;
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// Starts a hot-reload watch on `mode`'s theme file path, bridging

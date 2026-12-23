@@ -124,6 +124,7 @@ impl MaskHistory {
 
 /// Reads `path`. A missing file is an empty history, not an error.
 pub fn load(path: &Path) -> Result<MaskHistory> {
+    crate::guard::assert_not_ui_thread(path);
     match std::fs::read_to_string(path) {
         Ok(text) => MaskHistory::from_toml(&text, path),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(MaskHistory::default()),

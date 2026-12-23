@@ -23,7 +23,7 @@ Preconditions are boolean predicates over UI-state context terms, evaluated by t
 
 ## Summary
 
-Total entries: **309**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.push_to_other`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
+Total entries: **313**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
 
 ---
 
@@ -91,8 +91,9 @@ Total entries: **309**, across 23 categories. Every id named in `design.md` §9.
 | tab.next | Switch to the next tab | Tabs | `panel && tab.count > 1` | |
 | tab.prev | Switch to the previous tab | Tabs | `panel && tab.count > 1` | |
 | tab.duplicate | Duplicate the current tab | Tabs | `panel` | |
-| tab.lock | Toggle tab lock (navigation opens a new tab instead) | Tabs | `panel` | FR-NAV-03 |
-| tab.lock_dir_change | Toggle lock-with-directory-change-allowed | Tabs | `panel` | FR-NAV-03, TC semantics |
+| tab.lock | Toggle tab lock (navigation opens a new tab instead) | Tabs | `panel` | FR-NAV-03; the three lock states are exclusive, so on a tab locked with directory changes allowed this locks it where it stands |
+| tab.lock_dir_change | Toggle lock-with-directory-change-allowed | Tabs | `panel` | FR-NAV-03, TC semantics: the tab navigates in place and returns to its locked directory when left, when its header is clicked, on `nav.root`, and after a restart |
+| tab.goto_locked_dir | Go to the tab's locked directory | Tabs | `panel` | FR-NAV-03, TC `cm_GoToLockedDir`; a tab locked with directory changes allowed only |
 | tab.close_others | Close all tabs but the current one | Tabs | `panel && tab.count > 1` | |
 | tab.reopen_closed | Reopen the most recently closed tab | Tabs | `panel` | |
 | tab.rename | Rename the current tab's label | Tabs | `panel` | |
@@ -108,7 +109,8 @@ Total entries: **309**, across 23 categories. Every id named in `design.md` §9.
 | focus.other_panel | Move keyboard focus to the other panel | Panel & view | `app` | Tab |
 | panel.reread | Refresh/reread the panel listing | Panel & view | `panel` | F2 |
 | panel.swap | Swap left and right panel contents | Panel & view | `app` | Ctrl+U |
-| panel.push_to_other | Copy the active panel's path to the other panel | Panel & view | `panel` | Ctrl+←/→ |
+| panel.transfer_left | Open the directory under the cursor (or the current directory, on a file or `..`) in the left panel (top when stacked) | Panel & view | `panel` | Ctrl+←; TC `cm_TransferLeft` |
+| panel.transfer_right | Open the directory under the cursor (or the current directory, on a file or `..`) in the right panel (bottom when stacked) | Panel & view | `panel` | Ctrl+→; TC `cm_TransferRight` |
 | panel.branch_view | Toggle branch view (flat recursive listing) | Panel & view | `panel` | Ctrl+B; FR-NAV-10 |
 | panel.quick_view | Toggle quick-view preview in the inactive panel | Panel & view | `panel` | Ctrl+Q; FR-TOOL-02 |
 | panel.sync_to_other | Change the other panel's directory to match active | Panel & view | `panel` | |
@@ -121,8 +123,8 @@ Total entries: **309**, across 23 categories. Every id named in `design.md` §9.
 | panel.view_tree | Switch to Tree view mode | Panel & view | `panel` | FR-NAV-04 |
 | panel.toggle_hidden | Toggle display of hidden files | Panel & view | `panel` | |
 | panel.toggle_horizontal_split | Toggle side-by-side vs. stacked panel layout | Panel & view | `app` | FR-NAV-01 |
-| panel.resize_splitter_left | Move the splitter left (keyboard resize) | Panel & view | `app` | FR-NAV-01 |
-| panel.resize_splitter_right | Move the splitter right (keyboard resize) | Panel & view | `app` | FR-NAV-01 |
+| panel.resize_splitter_left | Move the splitter left, or up when stacked (keyboard resize) | Panel & view | `app` | Ctrl+Shift+← (Ctrl+Shift+↑ when stacked); FR-NAV-01 |
+| panel.resize_splitter_right | Move the splitter right, or down when stacked (keyboard resize) | Panel & view | `app` | Ctrl+Shift+→ (Ctrl+Shift+↓ when stacked); FR-NAV-01 |
 | panel.toggle_tree_sidebar | Toggle the synchronised directory-tree sidebar | Panel & view | `panel` | FR-NAV-12 |
 | panel.calculate_all_sizes | Calculate directory sizes for all entries | Panel & view | `panel` | FR-SEL-02 |
 | panel.cancel_size_calc | Cancel an in-progress directory-size calculation | Panel & view | `panel && sizejob.running` | |
@@ -337,6 +339,8 @@ Total entries: **309**, across 23 categories. Every id named in `design.md` §9.
 | cmdline.history_next | Recall the next command-line history entry | Command line & terminal | `cmdline` | FR-TOOL-06 |
 | cmdline.complete | Autocomplete the current command-line token | Command line & terminal | `cmdline` | FR-TOOL-06 |
 | cmdline.clear | Clear the command line | Command line & terminal | `cmdline` | |
+| cmdline.interrupt | Interrupt the running command (a second time kills it) | Command line & terminal | `cmdline` | FR-TOOL-06, Ctrl+C in the command line while a command runs and no text is selected; SIGINT, then SIGKILL, to its process group |
+| cmdline.end_input | Close the running command's input (end of file) | Command line & terminal | `cmdline` | FR-TOOL-06, Ctrl+D in the command line while a command runs |
 | terminal.toggle | Toggle the embedded terminal panel | Command line & terminal | `app` | FR-TOOL-07 |
 | terminal.focus | Focus the embedded terminal | Command line & terminal | `terminal.visible` | FR-TOOL-07 |
 | terminal.sync_cwd | Sync the terminal's cwd to the active panel | Command line & terminal | `terminal.visible` | FR-TOOL-07 |
@@ -359,8 +363,8 @@ Total entries: **309**, across 23 categories. Every id named in `design.md` §9.
 | clipboard.cut | Cut selection to the clipboard | Clipboard & drag-drop | `panel && selection.nonempty` | FR-CFG-05, GNOME/KDE cut-marker conventions |
 | clipboard.paste | Paste files from the clipboard into the panel | Clipboard & drag-drop | `panel && clipboard.has_files` | FR-CFG-05 |
 | clipboard.paste_link | Paste as a symlink | Clipboard & drag-drop | `panel && clipboard.has_files` | |
-| clipboard.copy_path | Copy selection's path(s) to the clipboard as text | Clipboard & drag-drop | `panel && selection.nonempty` | |
-| clipboard.copy_name | Copy selection's filename(s) to the clipboard as text | Clipboard & drag-drop | `panel && selection.nonempty` | |
+| clipboard.copy_path | Copy selection's path(s) to the clipboard as text | Clipboard & drag-drop | `panel && selection.nonempty` | One path per line, newline-separated, no trailing newline; also set as PRIMARY (design.md A.4) |
+| clipboard.copy_name | Copy selection's filename(s) to the clipboard as text | Clipboard & drag-drop | `panel && selection.nonempty` | One name per line, newline-separated, no trailing newline; also set as PRIMARY (design.md A.4) |
 | dnd.drag_start | Begin a drag operation with the selection | Clipboard & drag-drop | `panel && selection.nonempty` | FR-CFG-06; outbound cross-app deferred to P1 per R-G3 |
 | dnd.drop | Handle a drop of external files onto a panel | Clipboard & drag-drop | `panel` | FR-CFG-06; inbound implemented natively per R-G3 |
 
@@ -468,7 +472,7 @@ Every binding in `design.md` §9.4's default-keymap extract table resolves to an
 | Ins | `sel.toggle_and_advance` | Space | `sel.toggle_and_size` |
 | Num + | `sel.by_mask` | Num − | `unsel.by_mask` |
 | Num * | `sel.invert` | Ctrl+U | `panel.swap` |
-| Ctrl+←/→ | `panel.push_to_other` | Ctrl+PgUp | `nav.parent` |
+| Ctrl+←/→ | `panel.transfer_left` / `panel.transfer_right` | Ctrl+PgUp | `nav.parent` |
 | Ctrl+\\ | `nav.root` | Ctrl+D | `hotlist.open` |
 | Ctrl+T | `tab.new` | Ctrl+W | `tab.close` |
 | Ctrl+B | `panel.branch_view` | Ctrl+M | `tool.multi_rename` |

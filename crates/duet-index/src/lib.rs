@@ -47,7 +47,10 @@ pub use size_service::{
     DirSize, DirSizeKey, DirSizeQueue, DirSizeService, SizeCancel, SizeHandle, SizeOutcome,
 };
 pub use sort::{SortColumn, SortOptions, Sorter, extension_of};
-pub use watch::{DirWatcher, RecursiveMode, WatchUpdate};
+pub use watch::{
+    DirWatcher, RecursiveMode, WatchError, WatchLimit, WatchUpdate, is_watch_limit_error,
+    watch_error_kind, watch_limit,
+};
 
 /// Installed only for the crate's own unit-test binary (`cargo test -p
 /// duet-index`), never for normal builds -- see `alloc_track`'s doc

@@ -378,6 +378,14 @@ impl DirectoryModel {
         self.dir_sizes.get(&id.index()).copied()
     }
 
+    /// Every computed directory size, in no particular order -- what a
+    /// live refresh (T-3.2.5) carries over to the fresh listing.
+    pub fn dir_sizes(&self) -> impl Iterator<Item = (EntryId, u64)> + '_ {
+        self.dir_sizes
+            .iter()
+            .map(|(&ix, &size)| (EntryId::new(ix), size))
+    }
+
     /// Records directory `id`'s computed recursive size (FR-SEL-02), and
     /// keeps the selection's byte total right if `id` is selected. A no-op
     /// for an entry that is not a live directory. Like the selection

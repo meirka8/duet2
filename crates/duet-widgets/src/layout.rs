@@ -28,12 +28,15 @@
 //! render` already wraps its content in `gpui_component::window_border()`
 //! (resize-edge hit-testing and the drop shadow on a client-decorated
 //! window), but draws no titlebar of its own -- that's left entirely to
-//! the consuming app. On Linux, GPUI defaults every window to *client*
-//! decorations unless the compositor explicitly negotiates server-side
-//! ones (most Wayland compositors don't), which without `TitleBar` means
-//! no drag-to-move, no minimize/maximize, and no visible window controls
-//! at all -- `Root`'s own resize handling still works (it's decoration-
-//! aware), but there is nothing to grab. `duet-ui::workspace::run` pairs
+//! the consuming app. On Linux, GPUI asks for *server* decorations, and a
+//! window the compositor declines to decorate (GNOME's Mutter offers no
+//! xdg-decoration) stays *client*-decorated: without `TitleBar` it then
+//! has no drag-to-move, no minimize/maximize, and no visible window
+//! controls at all -- `Root`'s own resize handling still works (it's
+//! decoration-aware), but there is nothing to grab. Where the compositor
+//! does decorate (COSMIC, KDE), drawing `TitleBar` as well gives two
+//! title bars, so `duet-ui` draws it only while
+//! `compat::is_client_decorated` holds. `duet-ui::workspace::run` pairs
 //! this with `TitleBar::title_bar_options()` for the window's own
 //! `WindowOptions::titlebar` field.
 
