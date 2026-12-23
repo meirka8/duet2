@@ -11,6 +11,16 @@ use crate::{
     ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
 };
 
+/// What [`FileSystem::device_of`] reports: the filesystem a path is on
+/// (`st_dev`) and, where the backend can tell, which *mount* of it (Linux's
+/// mount id). Two bind mounts of one filesystem share `dev` and differ in
+/// `mount_id`. `None` in either field: the backend cannot say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeviceIdentity {
+    pub dev: Option<u64>,
+    pub mount_id: Option<u64>,
+}
+
 /// A mounted filesystem backend: local disk, an archive opened as a
 /// directory, or a remote protocol (SFTP/FTP/WebDAV/S3/SMB).
 ///
@@ -477,5 +487,22 @@ pub trait FileSystem: Send + Sync {
     /// implementation returns `pending_writeback_bytes`.
     fn pending_writeback_upper_bound(&self) -> Option<u64> {
         self.pending_writeback_bytes()
+    }
+
+    /// Which filesystem, and which mount of it, `p` (followed if it is a
+    /// symlink) is on -- for a caller that only needs to know whether a
+    /// folder is still where it was (`duet_ops`'s device guard checks this
+    /// before every step of a copy or move). Meant to be much cheaper than
+    /// [`Self::stat`]: `LocalFs` answers it with one bare `statx`, no
+    /// extended attributes. The provided implementation takes `dev` from
+    /// `stat` and reports no mount id.
+    ///
+    /// # Errors
+    /// As for [`Self::stat`]; `NotFound` when `p` does not exist.
+    async fn device_of(&self, p: &VPath) -> Result<DeviceIdentity> {
+        Ok(DeviceIdentity {
+            dev: self.stat(p, true).await?.dev,
+            mount_id: None,
+        })
     }
 }

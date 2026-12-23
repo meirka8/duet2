@@ -311,6 +311,12 @@ impl FileSystem for Vfs {
     fn pending_writeback_upper_bound(&self) -> Option<u64> {
         self.local_root()?.fs().pending_writeback_upper_bound()
     }
+
+    async fn device_of(&self, p: &VPath) -> Result<crate::DeviceIdentity> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        lease.fs().device_of(p).await
+    }
 }
 
 #[cfg(test)]
