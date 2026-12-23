@@ -1620,6 +1620,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "duet-archive"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "duet-types",
+ "duet-vfs",
+ "futures-core",
+ "futures-util",
+ "proptest",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "duet-bench"
 version = "0.1.0"
 dependencies = [

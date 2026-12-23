@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/duet-types",
     "crates/duet-vfs",
+    "crates/duet-archive",
     "crates/duet-ops",
     "crates/duet-index",
     "crates/duet-search",
