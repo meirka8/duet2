@@ -215,6 +215,27 @@ pub fn stat_one(
     Ok(md)
 }
 
+/// `STATX_MNT_ID_UNIQUE` (Linux 6.8): a mount id never reused while the
+/// system is up. Not named by `rustix` yet.
+const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+
+/// The device (`st_dev`) and mount id of `name` (symlinks followed), from a
+/// `statx` that asks for nothing else. The mount id is the unique one where
+/// the kernel has it (6.8+), the classic one (5.8+) otherwise, and `None`
+/// before that.
+pub fn device_of(
+    dir_fd: impl AsFd,
+    name: impl rustix::path::Arg,
+) -> Result<(u64, Option<u64>), Errno> {
+    guard::assert_not_ui_thread();
+    let mask = fs::StatxFlags::MNT_ID | fs::StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE);
+    let st = fs::statx(dir_fd.as_fd(), name, AtFlags::STATX_DONT_SYNC, mask)?;
+    let got = st.stx_mask;
+    let mount_id =
+        (got & (STATX_MNT_ID_UNIQUE | fs::StatxFlags::MNT_ID.bits()) != 0).then_some(st.stx_mnt_id);
+    Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), mount_id))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;

@@ -61,6 +61,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use duet_types::VPath;
 
+use crate::anchor::DeviceAnchor;
 use crate::job::JobReport;
 use crate::plan::Plan;
 use crate::step::Step;
@@ -212,7 +213,16 @@ pub(crate) fn rebuild_subset(original: &Plan, redo: BTreeSet<u32>) -> Plan {
         }
     }
 
-    Plan::new(steps, original.options)
+    // Same folders to guard, each to be re-recorded by the job that runs
+    // this plan: a drive re-plugged or remounted since may carry another
+    // device number (`crate::anchor`, "Re-run and resume").
+    Plan::new(steps, original.options).with_anchors(
+        original
+            .anchors
+            .iter()
+            .map(DeviceAnchor::forget_device)
+            .collect(),
+    )
 }
 
 /// Mutable access to whichever variants carry a `depends_on` field, or

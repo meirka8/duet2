@@ -191,6 +191,9 @@ pub enum Backend {
     /// the executor's own buffered `open_read`/`open_write` fallback -- the
     /// path every non-accelerating backend (archives, remotes) will take.
     Buffered,
+    /// `LocalFs` with a drive mounted at every `duet-mnt` folder, doing
+    /// what [`crate::unmount::Device`] says.
+    Device(crate::unmount::Device),
 }
 
 impl Backend {
@@ -198,6 +201,7 @@ impl Backend {
         match self {
             Backend::Local => Arc::new(LocalFs),
             Backend::Buffered => Arc::new(BufferedOnly),
+            Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
         }
     }
 }
@@ -230,6 +234,12 @@ fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+/// A fresh runtime of the shape `execute` needs, for a test that drives
+/// it itself.
+pub fn build_runtime() -> tokio::runtime::Runtime {
+    runtime()
 }
 
 /// Runs a future on a fresh multi-thread runtime -- the shape `execute`

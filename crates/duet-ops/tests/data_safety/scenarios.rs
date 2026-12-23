@@ -515,6 +515,37 @@ pub fn copy_tree(world: &World, verify: bool) -> Scenario {
     scenario
 }
 
+/// F6 of the source tree onto a drive (`unmount::DeviceFs`, mounted at
+/// `<far>/duet-mnt`), planned through the drive so its folder is anchored
+/// as a mount root.
+pub fn move_tree_onto_a_drive(world: &World) -> Scenario {
+    let src = world.root.join("src");
+    build_source_tree(&src);
+    let dst = world.far().join(crate::unmount::MOUNT_MARKER);
+    std::fs::create_dir_all(&dst).unwrap();
+    let fs = crate::unmount::DeviceFs::new(crate::unmount::Device::Mounted);
+    let plan = block_on(plan_move(
+        &fs,
+        &[vp(&src)],
+        &vp(&dst),
+        options(false),
+        &CancelToken::new(),
+    ))
+    .expect("plan_move");
+    assert!(
+        plan.anchors
+            .iter()
+            .any(|anchor| anchor.path == vp(&dst) && anchor.mount_root),
+        "the drive's folder must be anchored as a mount root: {:?}",
+        plan.anchors
+    );
+    let mut scenario = Scenario::planned(JobKind::Move, plan);
+    scenario
+        .carried
+        .push(Carried::moved(&src, &dst.join("src")));
+    scenario
+}
+
 /// F5 on a directory holding a sparse file (FR-OPS-05): `sparse.img` is
 /// 16 MiB long with 8 KiB of data -- a leading 4 KiB run, one at 8 MiB,
 /// and a trailing hole -- beside an ordinary dense file. The copy must keep

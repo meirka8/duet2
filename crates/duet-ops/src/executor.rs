@@ -232,6 +232,7 @@ use duet_vfs::{FileSystem, Mode, RemoveKind, RenameFlags, WriteOpts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
+use crate::anchor::{DeviceGuard, Freshness};
 use crate::conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
@@ -388,6 +389,13 @@ struct ExecutorContext {
     /// its directory entry after -- see `crate::durability` and
     /// [`copy_file_step`].
     sync_window: Option<SyncWindow>,
+    /// The plan being run: what a gated step's prerequisite is looked up
+    /// in, for [`DeviceGuard::check_step`].
+    plan: Arc<Plan>,
+    /// The plan's device anchors (`crate::anchor`): checked before every
+    /// step acts, before a copy is published and after a conflict prompt is
+    /// answered. Once it has stopped the job, no further step acts.
+    guard: Arc<DeviceGuard>,
 }
 
 /// Whether `plan` contains a step that removes something *because* another
@@ -1319,6 +1327,8 @@ pub async fn execute(
         disk: sync_window.as_ref().map(SyncWindow::disk_progress),
         ..ProgressCounters::default()
     };
+    let guard = Arc::new(DeviceGuard::new(&plan.anchors));
+    let plan = Arc::new(plan);
     let ctx = ExecutorContext {
         fs,
         job_id,
@@ -1332,6 +1342,8 @@ pub async fn execute(
         sticky_conflict: Arc::new(Mutex::new(None)),
         durable_publish,
         sync_window,
+        plan: Arc::clone(&plan),
+        guard,
     };
 
     let totals = regime_totals(&plan.steps);
@@ -1359,6 +1371,42 @@ pub async fn execute(
     'steps: while index < plan.steps.len() {
         if wait_out_pause(&ctx).await == ControlState::Cancelled {
             cancelled = true;
+            break;
+        }
+        // A folder of the job is no longer on its drive: nothing more acts.
+        // Every remaining step is reported, not dropped, so the report says
+        // what was left undone and "re-run failed" brings it back.
+        if let Some(reason) = ctx.guard.halted() {
+            for (i, step) in plan.steps.iter().enumerate().skip(index) {
+                let step_index = i as u32;
+                ctx.counters.abandon(step);
+                // A step held back by a *skipped* prerequisite is that
+                // skip's consequence, not news (`StepRun::FollowsSkip`):
+                // recorded so its own dependents follow it, not reported.
+                let follows_skip =
+                    dependency_block_reason(&ctx, step).is_some_and(|blocked| blocked.follows_skip);
+                let outcome = if follows_skip {
+                    StepOutcome::Skipped {
+                        reason: format!("not attempted: {reason}"),
+                    }
+                } else {
+                    not_attempted(step_index, step, &reason)
+                };
+                ctx.outcomes
+                    .lock()
+                    .unwrap()
+                    .insert(step_index, outcome.clone());
+                if follows_skip {
+                    continue;
+                }
+                if let StepOutcome::Failed(failure) = &outcome {
+                    let _ = ctx.events.send(JobEvent::StepFailed {
+                        job_id: ctx.job_id,
+                        failure: failure.clone(),
+                    });
+                }
+                apply_outcome(&mut report, step_index, step, outcome);
+            }
             break;
         }
 
@@ -1517,6 +1565,9 @@ async fn wait_out_pause(ctx: &ExecutorContext) -> ControlState {
         match ctx.control.state() {
             ControlState::Running => {
                 if announced {
+                    // Anything may have happened to the drives while the
+                    // job was paused: no check made before counts.
+                    ctx.guard.forget_checks();
                     let _ = ctx.events.send(JobEvent::Resumed { job_id: ctx.job_id });
                 }
                 return ControlState::Running;
@@ -1731,6 +1782,11 @@ async fn run_step_with_retry(
     // data-safety suite, T-10.2.1). So they are remembered here and
     // removed again before each new attempt and once the step is decided.
     let mut abandoned_partials: Vec<String> = Vec::new();
+    // Whether an `Intent` for this step is durable (journaled by the
+    // caller's window or by an earlier attempt): a step the device guard
+    // stops then gets its `Completion`, so the journal does not show it
+    // dangling.
+    let mut intent_durable = journaled_intent.is_some();
     loop {
         // Every attempt runs in a staging slot; one that waited for the
         // sync window gave its slot back.
@@ -1742,6 +1798,53 @@ async fn run_step_with_retry(
             return StepRun::Cancelled;
         }
         remove_abandoned_partials(ctx, step, &mut abandoned_partials).await;
+        // The job was stopped by the device guard (`crate::anchor`) while
+        // this step waited for its turn, a slot, a pause or a retry: it
+        // does not act.
+        if let Some(reason) = ctx.guard.halted() {
+            ctx.counters.abandon(step);
+            // As in `execute`'s own stop handling: a step that only
+            // follows a skipped prerequisite is recorded, not reported.
+            let follows_skip =
+                dependency_block_reason(ctx, step).is_some_and(|blocked| blocked.follows_skip);
+            let outcome = if follows_skip {
+                StepOutcome::Skipped {
+                    reason: format!("not attempted: {reason}"),
+                }
+            } else {
+                not_attempted(step_index, step, &reason)
+            };
+            ctx.outcomes
+                .lock()
+                .unwrap()
+                .insert(step_index, outcome.clone());
+            if intent_durable {
+                let completion = JournalRecord::Completion {
+                    step_index,
+                    outcome: outcome.clone(),
+                };
+                if redo_safe(step) {
+                    ctx.journal.append_nowait(completion);
+                } else if let Err(e) = ctx.journal.append(completion).await {
+                    return StepRun::Done(StepOutcome::Failed(StepFailure {
+                        step_index,
+                        path: step_primary_path(step),
+                        kind: e.kind(),
+                        message: format!("failed to journal Completion: {e}"),
+                    }));
+                }
+            }
+            if follows_skip {
+                return StepRun::FollowsSkip;
+            }
+            if let StepOutcome::Failed(failure) = &outcome {
+                let _ = ctx.events.send(JobEvent::StepFailed {
+                    job_id: ctx.job_id,
+                    failure: failure.clone(),
+                });
+            }
+            return StepRun::Done(outcome);
+        }
 
         let partial_name = match journaled_intent.take() {
             Some(partial_name) => partial_name,
@@ -1764,6 +1867,7 @@ async fn run_step_with_retry(
                         message: format!("failed to journal Intent: {e}"),
                     }));
                 }
+                intent_durable = true;
                 partial_name
             }
         };
@@ -1786,7 +1890,16 @@ async fn run_step_with_retry(
             // T-10.2.1 crash point: this step's `Intent` is durable and
             // nothing of the step itself has happened yet.
             duet_vfs::failpoint::hit("step.before_effect", u64::from(step_index));
-            let attempt = dispatch(ctx, step_index, step, partial_name.as_deref(), lane).await;
+            // Every folder the step works in is still on the drive it was
+            // on when the job was planned -- checked here, after any wait
+            // (a pause, a retry's backoff, an out-of-space pause) and
+            // immediately before the step acts (`crate::anchor`; how fresh
+            // the check is depends on the step's kind, `Freshness`). A
+            // mismatch is a `Fatal` error and stops the job.
+            let attempt = match ctx.guard.check_step(&*ctx.fs, step, &ctx.plan.steps).await {
+                Ok(()) => dispatch(ctx, step_index, step, partial_name.as_deref(), lane).await,
+                Err(e) => Err(e),
+            };
             match attempt {
                 // Several `StepFailure`s built deep inside `dispatch` (e.g.
                 // a `RenameTarget` conflict with no alternate name, or a
@@ -1942,6 +2055,17 @@ async fn remove_abandoned_partials(ctx: &ExecutorContext, step: &Step, names: &m
         }
     }
     *names = still_there;
+}
+
+/// The outcome of a step the device guard kept from running: failed, with
+/// the reason the job was stopped.
+fn not_attempted(step_index: u32, step: &Step, reason: &str) -> StepOutcome {
+    StepOutcome::Failed(StepFailure {
+        step_index,
+        path: step_primary_path(step),
+        kind: ErrorKind::Fatal,
+        message: format!("not attempted: {reason}"),
+    })
 }
 
 fn apply_outcome(report: &mut JobReport, step_index: u32, step: &Step, outcome: StepOutcome) {
@@ -2529,6 +2653,11 @@ async fn resolve_conflict(
         let _waiting = ActiveGuard::new(&ctx.counters.awaiting_answer);
         resolver.resolve(&prompt)
     };
+    // The prompt may have been open for a long time: the folders must
+    // still be on their drives before the answer is acted on.
+    ctx.guard
+        .check_paths(&*ctx.fs, &[source, dest], Freshness::Now)
+        .await?;
     if resolution.scope == ConflictScope::AllRemaining {
         *ctx.sticky_conflict.lock().unwrap() = Some(resolution.clone());
     }
@@ -3169,7 +3298,9 @@ async fn copy_file_step(
                 duet_vfs::failpoint::hit("copy.mid_write", u64::from(step_index));
             }
         }
-        ctx.control.state() != ControlState::Running
+        // Paused, cancelled, or stopped by the device guard: a copy
+        // streaming onto a drive that has gone away stops here.
+        ctx.control.state() != ControlState::Running || ctx.guard.is_stopped()
     };
     // `LocalFs::server_side_copy` (the only production `FileSystem` impl
     // that does real work here) hands straight off to `accelerated_copy`/
@@ -3484,24 +3615,36 @@ async fn copy_file_step(
         );
     }
 
-    let (attempt, published_at) =
-        match rename_with_conflict_resolution(ctx, step_index, conflict, source, &partial, dest)
-            .await
-        {
-            Ok(attempt) => attempt,
-            Err(e) => {
-                // The publish itself failed (an I/O error on the rename, or on
-                // the `stat`s conflict resolution needs). The staged copy is
-                // complete but will never be published by this attempt -- a
-                // retry stages afresh, a failure is final -- so it must not
-                // stay behind as a full-size scratch file nothing names
-                // (found by the data-safety suite, T-10.2.1). Same cleanup
-                // and progress rollback as a failed transfer.
-                take_back_credit();
-                let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
-                return Err(e);
-            }
-        };
+    // The destination folder must still be on its drive now, after the
+    // copy and any wait for the window or a publish slot -- and so must the
+    // source's, or what was read may not be the file the job was planned
+    // for -- or the staged file is removed instead of published
+    // (`crate::anchor`).
+    let publish = match ctx
+        .guard
+        .check_paths(&*ctx.fs, &[source, dest], Freshness::Now)
+        .await
+    {
+        Ok(()) => {
+            rename_with_conflict_resolution(ctx, step_index, conflict, source, &partial, dest).await
+        }
+        Err(e) => Err(e),
+    };
+    let (attempt, published_at) = match publish {
+        Ok(attempt) => attempt,
+        Err(e) => {
+            // The publish itself failed (an I/O error on the rename, or on
+            // the `stat`s conflict resolution needs). The staged copy is
+            // complete but will never be published by this attempt -- a
+            // retry stages afresh, a failure is final -- so it must not
+            // stay behind as a full-size scratch file nothing names
+            // (found by the data-safety suite, T-10.2.1). Same cleanup
+            // and progress rollback as a failed transfer.
+            take_back_credit();
+            let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
+            return Err(e);
+        }
+    };
     drop(publish_slot);
     // The directory the published name is in: `dest`'s, unless a conflict
     // answer chose an alternate name somewhere else.
@@ -3674,7 +3817,7 @@ async fn naive_copy(
     let mut buf = vec![0u8; COPY_BUFFER_BYTES];
     let mut copied = 0u64;
     loop {
-        if ctx.control.state() != ControlState::Running {
+        if ctx.control.state() != ControlState::Running || ctx.guard.is_stopped() {
             let _ = writer.abort().await;
             // Roll back the partial progress this attempt already
             // counted -- the retry loop restarts the whole step from
@@ -7150,6 +7293,8 @@ mod tests {
             sticky_conflict: Arc::new(Mutex::new(None)),
             durable_publish: false,
             sync_window: None,
+            plan: Arc::new(Plan::new(Vec::new(), PlanOptions::default())),
+            guard: Arc::new(DeviceGuard::new(&[])),
         };
 
         let step = Step::CopyFile {
@@ -7695,6 +7840,8 @@ mod tests {
             sticky_conflict: Arc::new(Mutex::new(None)),
             durable_publish: false,
             sync_window: None,
+            plan: Arc::new(Plan::new(Vec::new(), PlanOptions::default())),
+            guard: Arc::new(DeviceGuard::new(&[])),
         };
 
         let step1 = Step::CopyFile {
@@ -7928,6 +8075,8 @@ mod tests {
             sticky_conflict: Arc::new(Mutex::new(None)),
             durable_publish: false,
             sync_window: None,
+            plan: Arc::new(Plan::new(Vec::new(), PlanOptions::default())),
+            guard: Arc::new(DeviceGuard::new(&[])),
         };
         let mut report = JobReport::default();
         for (i, step) in steps.iter().enumerate() {
@@ -9481,6 +9630,8 @@ mod tests {
             sticky_conflict: Arc::new(Mutex::new(None)),
             durable_publish,
             sync_window: None,
+            plan: Arc::new(Plan::new(Vec::new(), PlanOptions::default())),
+            guard: Arc::new(DeviceGuard::new(&[])),
         };
         (ctx, counters)
     }

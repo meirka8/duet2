@@ -466,6 +466,145 @@ fn bind_mount_move_of_a_file_onto_itself_is_refused_and_loses_nothing() {
     );
 }
 
+/// A drive unmounted under a paused job, for real: a directory on another
+/// filesystem bind-mounted at a mount point the user owns, so that once it
+/// is unmounted the mount point is an empty, writable directory on the
+/// filesystem underneath -- an `fstab` disk at `~/backup`. The job is
+/// paused mid-way, the mount taken away while it holds nothing on it, and
+/// resumed. The device guard (`duet_ops`'s `anchor` module) must stop it:
+/// nothing may land in the directory underneath, no source may be
+/// removed, and once the drive is back "re-run failed" finishes the job.
+/// `unmount::` covers the same ground unprivileged, with a simulated drive.
+#[test]
+#[ignore = "needs root (bind mount): run by CI's data-safety (privileged) job"]
+fn bind_mount_unmounted_under_a_paused_copy_or_move_lands_nothing_underneath() {
+    use std::sync::Arc;
+
+    use duet_ops::{ExecutionControl, JobEvent, plan_from_report};
+
+    use crate::harness::{RESUME_JOB, run_job, tempdir_on_another_device};
+    use crate::unmount::{Device, DeviceFs, run_controlled};
+
+    for kind in [JobKind::Copy, JobKind::Move] {
+        let world = World::new();
+        let drive = tempdir_on_another_device(&world.root);
+        let drive_dir = drive.path().canonicalize().unwrap();
+        let mnt = world.root.join("mnt");
+        let mut mounted = Some(BindMount::new(&drive_dir, &mnt));
+        let src = world.root.join("src");
+        let file = |i: u64| PathBuf::from(format!("d{}/f{i:02}.bin", i % 3));
+        for i in 0..24u64 {
+            write_file(&src.join(file(i)), &pattern(900 + i, 64 * 1024));
+        }
+        let cancel = CancelToken::new();
+        let plan = match kind {
+            JobKind::Move => block_on(plan_move(
+                &LocalFs,
+                &[vp(&src)],
+                &vp(&mnt),
+                PlanOptions::default(),
+                &cancel,
+            )),
+            _ => block_on(plan_copy(
+                &LocalFs,
+                &[vp(&src)],
+                &vp(&mnt),
+                PlanOptions::default(),
+                &cancel,
+            )),
+        }
+        .unwrap();
+        assert!(
+            plan.anchors
+                .iter()
+                .any(|anchor| anchor.path == vp(&mnt) && anchor.mount_root),
+            "{kind:?}: the mount point must be anchored as a mount root: {:?}",
+            plan.anchors
+        );
+        let before = Tree::capture(std::slice::from_ref(&src));
+
+        // `LocalFs` underneath (no path here is a simulated drive), only so
+        // the bind mount can be taken away at the job's next probe.
+        let fs = Arc::new(DeviceFs::new(Device::Mounted));
+        let control = ExecutionControl::new();
+        let mut completed = 0;
+        let mut unmounted = false;
+        let report = run_controlled(
+            fs.clone(),
+            &world,
+            kind,
+            plan.clone(),
+            control.clone(),
+            |event| match event {
+                JobEvent::StepCompleted { .. } if !unmounted => {
+                    completed += 1;
+                    if completed == 8 {
+                        control.pause();
+                    }
+                }
+                JobEvent::Paused { .. } if !unmounted => {
+                    unmounted = true;
+                    // The drive goes away (`bind-down`) at the job's next
+                    // look at it, whenever that is: no sleeping on the hope
+                    // that the job has gone quiet.
+                    let bind = mounted.take();
+                    fs.at_next_probe(move || drop(bind));
+                    control.resume();
+                }
+                _ => {}
+            },
+        );
+        assert!(
+            unmounted,
+            "{kind:?}: the job ended before it was paused: {report:?}"
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|failure| failure.message.contains("is no longer on the drive")),
+            "{kind:?}: the job must stop on the unmounted destination: {:#?}",
+            report.errors
+        );
+        let underneath: Vec<_> = std::fs::read_dir(&mnt).unwrap().collect();
+        assert!(
+            underneath.is_empty(),
+            "{kind:?}: the job wrote into the directory underneath the mount point: \
+             {underneath:?}"
+        );
+        let after = Tree::capture(&[src.clone(), drive_dir.clone()]);
+        assert!(after.partials().is_empty(), "{:?}", after.partials());
+        check_no_content_lost(&before, &after, &[]).unwrap_or_else(|why| panic!("{why}"));
+        if kind == JobKind::Move {
+            for i in 0..24u64 {
+                assert!(
+                    src.join(file(i)).exists(),
+                    "a source was removed after the destination went away"
+                );
+            }
+        }
+
+        // The drive is back: re-running what failed finishes the job.
+        let _mounted = BindMount::new(&drive_dir, &mnt);
+        let finished = run_job(
+            Arc::new(LocalFs),
+            &world.state,
+            RESUME_JOB,
+            kind,
+            plan_from_report(&plan, &report),
+            1,
+        );
+        assert!(finished.errors.is_empty(), "{kind:?}: {finished:?}");
+        for i in 0..24u64 {
+            assert_eq!(
+                std::fs::read(mnt.join("src").join(file(i))).unwrap(),
+                pattern(900 + i, 64 * 1024)
+            );
+            assert_eq!(src.join(file(i)).exists(), kind == JobKind::Copy);
+        }
+    }
+}
+
 // ------------------------------------------------------------- dm-flakey
 
 /// Forty 256 KiB files in a few directories, to be moved onto the device.

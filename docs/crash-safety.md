@@ -168,6 +168,20 @@ Added with FR-OPS-01's fix. The planner's statement that it will not carry `path
 
 Row 3 is about a job that still has work to do, and its fixture is a `Skip` followed by a `Symlink` for that reason. When the `Skip` is the job's last step its `Completion` is not awaited and `JobFinished` is queued right behind it, so the journal writer may commit both with one `write`+`fsync`; when it does, the crash point "after the `Completion` is fsync'd" is also after `JobFinished` is fsync'd, and a kill there leaves a finished job (`CompletedWithSkips` in the journal, nothing offered for recovery), not an interrupted one; its report is then not shown again (`documentation/known_issues.md`). Which of the two happens depends on when the writer thread wakes. The row originally ran the `Skip` alone and asserted "interrupted", which failed whenever the two records shared a batch: once in CI on 2026-12-17, and about 8% of runs locally under CPU load.
 
+
+## Device guard (not a step kind)
+
+Added 2026-12-23, after the safety audit of the drive menu (unmount/eject). A job that is paused, waiting at a prompt, or between steps holds no descriptor on its destination, so the destination's drive can be unmounted under it; when the mount point is a directory the user can write to, the rest of the job would land on the parent filesystem and report success, and a cross-device move would unlink the sources of those copies. `plan_copy`/`plan_move` record the device of the destination folder and of the folders the sources are in (`Plan::anchors`, `crates/duet-ops/src/anchor.rs`); the executor probes the relevant anchor (`FileSystem::device_of`: device and mount id) before every step acts, before every copy is published (source and destination folders) and after every conflict prompt; it checks a gated step against the step it is gated on too, and every `Remove` against every destination anchor -- a rebuilt plan's removals carry no `depends_on`, and must still not run while the copies' destination is away (`unmount::a_rerun_of_a_stopped_move_removes_no_source_while_the_drive_is_still_away`, `unmount::a_resume_of_a_stopped_move_removes_no_source_while_the_drive_is_still_away`). On a mismatch the job stops: that step fails, every later step fails as "not attempted" without starting, copies in flight stop at their next chunk, and the job finishes `Failed`. No new step kind and no new journal record: the stopped step and any later step whose `Intent` was already durable (an intent window) get an ordinary `Completion { Failed }`, so a stopped job that reaches `JobFinished` leaves nothing for the startup recovery pass; "re-run failed" (`plan_from_report`) redoes the rest. A rebuilt plan (re-run, resume) records its anchors' devices afresh when it first checks them -- device numbers change across a re-plug or a reboot -- and refuses an anchor that was a mount root and no longer is one. What it does not cover (a 100 ms grace for steps that only stage a small copy, read or set metadata, the instant between a check and its system call, nested mounts, same-filesystem bind mounts without mount ids) is listed in `anchor.rs`'s module documentation and `documentation/known_issues.md`.
+
+The fixture for both rows is a cross-device move of the source tree onto a simulated drive (`unmount::DeviceFs`) that is unmounted right after the second copy is published, run one copy at a time; recovery runs with the drive mounted again under another device number.
+
+| # | Interruption point | Journal state observed on recovery | Invariant | Verifying test (T-10.2.1) |
+|---|---|---|---|---|
+| 1 | The guard has just stopped the job: a step's check found its folder on another device | `Intent` for the stopping step (and its intent window), no `Completion`, no `JobFinished` | Exactly the two copies published before the unmount exist on the drive; nothing was published after it; every source is where it was. Resume re-records the anchors on the remounted drive and finishes the move; discard leaves a legal state with no scratch file. | `deviceguard_sigkill_when_the_guard_stops_the_job_nothing_after_the_unmount_is_written` |
+| 2 | The stopped job has failed its remaining steps, before `JobFinished` is written | `Completion { Failed }` for the stopping step and the intent-window steps after it, as far as the writer got; no `JobFinished` | Same as #1. The job is interrupted, so resume redoes every unsuccessful and unstarted step, and the gated `Remove`s run only once their copies are redone or found done. | `deviceguard_sigkill_after_the_stopped_job_is_reported_before_job_finished_resume_finishes` |
+
+Beyond the rows, `tests/data_safety/unmount.rs` drives the guard in-process (unmount mid-copy, mid-move on either side, between a move's last copy and its first removal, during a pause, during a conflict prompt; re-run while still unmounted and after a remount), and `privileged::bind_mount_unmounted_under_a_paused_copy_or_move_lands_nothing_underneath` takes a real bind mount away from under a paused job.
+
 ---
 
 ## Table coverage summary
@@ -185,9 +199,10 @@ Row 3 is about a job that still has work to do, and its fixture is a `Skip` foll
 | `Symlink` | 4 |
 | `WriteTrashInfo` | 5 |
 | `Skip` | 3 |
-| **Total rows** | **61** |
+| Device guard (not a step kind) | 2 |
+| **Total rows** | **63** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
@@ -282,6 +297,8 @@ what the parent inspects is what the kernel kept.
 | Mid-hash (`Verify`) | `verify.mid_hash` |
 | After the effect, before `Completion` | `step.after_effect@<step>` |
 | After `Completion` fsync'd | `journal.completion.after_fsync@<step>` |
+| The device guard stops the job | `guard.stopped` |
+| Before `JobFinished` is written | `journal.job_finished.before_write` |
 
 **The "mid-`<syscall>`" rows** describe a state user space cannot reach.
 Their tests kill a child at an arbitrary instant while it runs 3000

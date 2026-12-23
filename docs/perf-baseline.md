@@ -147,3 +147,14 @@ A plain copy is now made durable before it is reported done (`PlanOptions::durab
 `batched` saw more unflushed data than max(8 x its window, 256 MiB) and skipped `syncfs`, flushing only its own files; a single `syncfs` would have cost 17-26 s for that window alone, every window. Before the review fixes the same situation, on a disk other build jobs kept 5-7.5 GB dirty, held a 100-file copy in its first `syncfs` for 43 minutes. A `syncfs` that is started and overruns its budget (max(2 s, the window's bytes at 50 MB/s)) is now left running and the window falls back the same way. This mitigates a busy disk; it does not bound the wait -- on `ext4` the fallback's `fdatasync`s still wait for journal commits that carry other programs' data, which is why `batched` is slower than `none` in the table above.
 
 **Minimum kernel.** `LocalFs` uses `syncfs` only on Linux 5.8 or newer, where `syncfs` reports a writeback error; on older kernels, and on filesystems other than ext2/3/4, btrfs, XFS, F2FS and tmpfs, it answers "unsupported" for that filesystem and its windows use the window-scoped flush.
+
+## Measured 2026-12-23: the device guard (drive-menu safety audit)
+
+A copy or move probes the folders it works in before its steps act (`crates/duet-ops/src/anchor.rs`): about two `Now` probes per small file (each one `FileSystem::device_of`, one bare `statx` on `LocalFs`). The guard was switched off by a throwaway environment check for the "without" runs. Harness `copy_bench copy`, release build, 10 000 files of 4 KiB from `tmpfs`, concurrency 4, modes interleaved run by run (seconds):
+
+| Destination | durability | without the guard | with it |
+|---|---|---|---|
+| `tmpfs` (worst case: nothing else costs anything) | `none` | 0.356-0.369 | 0.378-0.416 |
+| btrfs on NVMe (LUKS), `/home` | `batched` | 1.81-2.56 | 1.73-1.91 |
+
+About 3 us per file on `tmpfs`; below the noise on a real disk. The first version probed with a full `stat` (`statx` plus extended attributes, ACL and SELinux label) and doubled the `tmpfs` time; a probe that waits on the network (NFS, a FUSE remote) costs a round trip per `Now` check, which a backend can avoid by overriding `device_of`.

@@ -37,7 +37,7 @@ pub mod remote;
 
 pub use copy::CopyOutcome;
 pub use dir_entry::DirEntry;
-pub use fs::FileSystem;
+pub use fs::{DeviceIdentity, FileSystem};
 pub use io::{AsyncReadSeek, AsyncWriteCommit, CommitOutcome};
 pub use list_opts::{ListFields, ListOpts};
 pub use local::LocalFs;
