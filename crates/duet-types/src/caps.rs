@@ -43,6 +43,15 @@ bitflags! {
         const CHEAP_STAT     = 1 << 12;
         /// An interrupted write can be resumed rather than restarted.
         const APPEND_RESUME  = 1 << 13;
+        /// Seeking an open reader costs about as much as a local `lseek`:
+        /// no re-decompression from the start of a stream, no extra round
+        /// trip. `RANDOM_READ` alone only promises that seeking works; a
+        /// gzip member or a solid 7z block can honour it by decompressing
+        /// again from a checkpoint, which a viewer jumping around a large
+        /// file or a reader working out of order must not assume is free.
+        /// A mount provider whose parser seeks a lot spills a parent
+        /// without `RANDOM_READ` to a local cache file (T-6.1.1).
+        const CHEAP_SEEK     = 1 << 14;
     }
 }
 

@@ -49,6 +49,7 @@ impl FileSystem for LocalFs {
         // today it's the conservative set every T-3.1.1/T-3.1.2-supported
         // operation actually backs.
         Caps::RANDOM_READ
+            | Caps::CHEAP_SEEK
             | Caps::RENAME
             | Caps::ATOMIC_REPLACE
             | Caps::HARDLINK

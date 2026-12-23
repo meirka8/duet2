@@ -26,4 +26,4 @@ pub use entry::EntryId;
 pub use error::{ErrorKind, Result, VfsError, errno};
 pub use meta::{EntryKind, MetaPatch, Metadata, Timestamp};
 pub use mount::{Authority, MountId, Scheme};
-pub use path::{PathParseError, UnixPathBuf, VPath};
+pub use path::{MAX_PARSE_NESTING, PathParseError, UnixPathBuf, VPath};

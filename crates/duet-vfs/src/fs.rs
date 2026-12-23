@@ -34,7 +34,7 @@ use crate::{
 /// # Error semantics, generally
 ///
 /// Every fallible method returns `duet_types::Result<T>` = `Result<T,
-/// VfsError>`, where `VfsError::kind()` is one of the six
+/// VfsError>`, where `VfsError::kind()` is one of the
 /// [`duet_types::ErrorKind`] buckets. Each method's doc comment below lists
 /// which buckets it can legitimately return and why; a `VfsError` should
 /// always carry `.with_path(...)` set to the operand path so callers (in
@@ -54,6 +54,27 @@ pub trait FileSystem: Send + Sync {
     /// rather than erroring (design.md §9.1: "capability-driven strategy,
     /// not capability-driven refusal").
     fn caps(&self) -> Caps;
+
+    /// The capabilities that apply to `p`. A backend whose answer does not
+    /// depend on the path keeps the provided body ([`Self::caps`]); the
+    /// router ([`crate::mount::Vfs`]) overrides it to ask the backend
+    /// serving `p`, since it spans backends that differ. Callers that may
+    /// be handed the router ask this rather than `caps()`.
+    fn caps_for(&self, p: &VPath) -> Caps {
+        let _ = p;
+        self.caps()
+    }
+
+    /// Where `p`'s content sits relative to other files in this backend, as
+    /// an ordering key: reading files in increasing key order avoids
+    /// re-reading shared data. A solid 7z block or a tar stream returns the
+    /// offset of the data `p` must be decompressed from, so a job copying
+    /// many members out reads each block once. `None` (the provided body)
+    /// means order does not matter.
+    fn read_locality(&self, p: &VPath) -> Option<u64> {
+        let _ = p;
+        None
+    }
 
     /// Streams a directory's contents in chunks, so the panel can render
     /// the first chunk before the last arrives (design.md §9.1).

@@ -1788,13 +1788,16 @@ dependencies = [
  "async-trait",
  "bitflags 2.13.2",
  "duet-types",
+ "duet-vfs",
  "futures-core",
  "futures-util",
  "libc",
+ "proptest",
  "rayon",
  "rustix 1.1.6",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
