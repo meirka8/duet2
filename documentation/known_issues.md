@@ -1223,3 +1223,55 @@ No installable `.desktop` file ships yet (only the S-8 packaging spike's
 `org.duet.HelloGpui.desktop`), so there is no `StartupWMClass=duet`
 for docks to group the window by; the window's Wayland `app_id` is
 `duet`. Left for phase 11 packaging.
+
+## T-6.1.2: what the archive framework does not do yet
+
+**Found during:** T-6.1.2 (branch `feature/phase-6-archive-framework`,
+2026-12-23, Phase 6 plan B4). Nothing opens archives in the app until the
+panels switch to the router (B5); until then none of this is visible.
+
+- **The archive limits are not in `settings.toml` yet.** They are
+  configurable through `duet_archive::ArchiveLimits` (defaults: 1 000 000
+  members, 256 MiB of names, 1 TiB declared total, 1000:1 compression
+  ratio past 64 MiB, 4096-byte paths, 255-byte components, 256 levels);
+  B5 wires them with `vfs.max_nesting`.
+- **Hostile members are hidden, not shown as hidden.** A member with a
+  traversal, absolute, drive-prefixed, NUL-containing or overlong name is
+  left out of the listing and recorded by the index (`rejected()`); the
+  panel does not yet tell the user that some members were left out (B5).
+- **Case collisions are kept.** `README` and `readme` in one directory
+  are distinct names on Linux and both are listed; the index can report
+  them (`case_collisions()`), but nothing warns yet when extracting to a
+  case-insensitive filesystem (T-6.1.9). Names that differ only in
+  Unicode normalisation (NFC vs NFD) are not detected at all.
+- **Duplicate member names: the later one wins.** This matches what
+  `tar x`/`ar x` leave on disk; the earlier member is not reachable.
+- **`ar` names cannot end in a space.** The header pads short names with
+  spaces, so trailing spaces in a short name are indistinguishable from
+  padding and are dropped (as `ar t` does).
+- **Thin `ar` archives are refused**: they name files outside the archive
+  by path.
+- **A non-UTF-8 name is decoded as CP437** for Unix formats (`ar`, later
+  tar): a name written in another 8-bit code page (KOI8-R, Windows-1251)
+  shows up mis-decoded rather than not at all.
+- **Accepted names are not necessarily printable.** The sanitiser makes
+  every component a plain name, but a name may still contain newlines and
+  other control characters, bidirectional overrides (U+202E) or a leading
+  `-`. Anything that shows a member name or passes it to a command must
+  escape it.
+- **Extraction is not built (T-6.1.9), and must add what browsing does
+  not need.** Rules written in `crates/duet-archive/src/index.rs`
+  ("Rules extraction must follow") and listed as data-safety cases on the
+  T-6.1.9 row: refuse extraction to a case-insensitive destination when
+  the archive has case collisions (`D -> /home/u/.ssh` beside
+  `d/authorized_keys`); open destination parents without following
+  symlinks; recreate a link only if it resolves inside the extraction
+  root; for archive sources apply the umask and do not copy uid/gid
+  unless asked (the copy engine's `metadata_to_patch` copies them today).
+- **The index can take 700–830 MB at the default limits.** Measured by
+  the safety audit with hostile `ar` archives built to hit the member,
+  node and name-byte caps together (peak process RSS 0.84–0.96 GB,
+  including the archive held twice by the test harness). Lower
+  `ArchiveLimits` to lower that.
+- **`MemFs` (the test backend) follows symlinked parents on the read side
+  only.** Its write-side methods still treat them as missing.
