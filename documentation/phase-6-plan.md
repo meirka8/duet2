@@ -65,3 +65,22 @@ needs owner UAT (CI uses `udisksctl loop-setup`); 24 h fuzzing local; single-fra
 tests); `block_on` around `server_side_copy` (executor.rs ~2509) vs blocking-pool
 archive reads; mount lease leaks (debug leak report); large mechanical diff
 swapping LocalFs for the router in workspace.rs.
+
+## Follow-up backlog from G3 reviews (main session)
+
+- perf: 1M name sort 0.62–0.76 s on the UI thread (T-3.2.2 budget 400 ms):
+  precompute collation byte keys in parallel on the core runtime, sort off the
+  UI thread, apply with a generation check. Mark T-3.2.2 partial in task.md
+  (G3-close docs branch).
+- refactor: load `Settings` once before the window opens and pass it into
+  `Workspace::new` (≈17 UI-thread reads of settings.toml at startup).
+- sort indicator in Brief/Thumbnails; `default_sort_column/order` unread; sort
+  toggle commands unwired; sort bench not in CI workflow.
+- paste/drag-and-drop ignore `default_conflict_policy`; `[operations]` hot
+  reload; F5 destination accepting a file name (in-place duplicate); guard
+  against copying a directory into its own subtree.
+- write-protected files inside a selected directory (RemoveKind::Recursive keep-set).
+- `operations.copy_durability` not read by the F5 dialog.
+- Ctrl+Up (TC: open dir in new tab) not in keymap-tc.csv.
+- flaky-ish timing test: duet-ops planner::tests::plans_100k_files_within_two_seconds_with_accurate_totals (2 s wall-clock budget fails under load); move to a bench or make the bound load-tolerant.
+- after #99: theme_controller spawn_reread generation counter (stale theme on fast toggles / hot-reload race); spawn_file_watch mkdir + watch off the UI thread; SortPrefs seeded from StartupConfig (drop the second settings.toml read); warn notice when settings.toml exists but fails to load; tests for light/dark re-read and malformed settings with the guard armed.

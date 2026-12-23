@@ -205,18 +205,25 @@ impl DiskProgress {
     /// under a new key, from what is really pending then. The window's
     /// clone of the handle goes with the waiter; the tracker's goes here
     /// (a scan holds one only for the call it is making).
-    pub(crate) fn settle(&self, key: u64, ok: bool) {
+    ///
+    /// Returns how many bytes it counted as confirmed (0 when `ok` is false
+    /// or the file was not tracked), for [`Self::retract`] if the answer
+    /// then reaches no one.
+    pub(crate) fn settle(&self, key: u64, ok: bool) -> u64 {
         let mut track = self.lock();
+        let mut confirmed = 0;
         if let Some(file) = track.files.remove(&key) {
             track.waiting -= file.bytes;
             track.written -= file.written;
             if ok {
                 track.confirmed = track.confirmed.saturating_add(file.bytes);
+                confirmed = file.bytes;
             } else {
                 track.system_floor = track.system_floor.saturating_sub(file.bytes);
             }
         }
         self.publish(&mut track, None);
+        confirmed
     }
 
     /// A file the window confirmed (`settle(key, true)`, `bytes` of it)
@@ -230,6 +237,12 @@ impl DiskProgress {
         track.confirmed = track.confirmed.saturating_sub(bytes);
         track.system_floor = track.system_floor.saturating_sub(bytes);
         self.publish(&mut track, None);
+    }
+
+    /// Bytes counted as confirmed, for tests of the window's bookkeeping.
+    #[cfg(test)]
+    pub(crate) fn confirmed(&self) -> u64 {
+        self.lock().confirmed
     }
 
     /// The window is gone: the sampler ends at once.

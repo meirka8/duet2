@@ -995,6 +995,10 @@ pub struct Workspace {
     /// it reads anything, so a test can act while a scan is running.
     #[cfg(test)]
     trash_scan_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Tests only: trash scan results that reached the workspace, whether
+    /// used or dropped as stale, so a test can wait for a late one.
+    #[cfg(test)]
+    trash_scan_answers: usize,
     /// T-4.3.4: the path bar in its editing face, when open -- at most one
     /// across both panels (`PathBarState::side` says which); `None` means
     /// both headers show their breadcrumb. See `crate::path_bar`.
@@ -1961,6 +1965,8 @@ impl Workspace {
             trash_mount_scan: MountScan::System,
             #[cfg(test)]
             trash_scan_gate: None,
+            #[cfg(test)]
+            trash_scan_answers: 0,
             path_bar: None,
             path_bar_previous_focus: None,
             orientation,
@@ -4333,6 +4339,10 @@ impl Workspace {
             .spawn(cx, async move |cx| {
                 let outcome = rx.await;
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
+                    #[cfg(test)]
+                    {
+                        this.trash_scan_answers += 1;
+                    }
                     if this.trash_dialog.as_ref() != Some(&dialog) {
                         return; // closed (or reopened) while scanning
                     }
@@ -16537,13 +16547,18 @@ mod tests {
         });
     }
 
-    /// Runs the GPUI side a few times while the test's Tokio worker
-    /// finishes what it was released to do (a gated trash scan).
-    fn settle(vcx: &mut VisualTestContext) {
-        for _ in 0..6 {
-            std::thread::sleep(Duration::from_millis(50));
-            vcx.run_until_parked();
-        }
+    /// Waits until `n` trash scan results in all have reached the
+    /// workspace (used or dropped), so a check that a late result was
+    /// dropped is made after it arrived, not merely after some time.
+    #[track_caller]
+    fn wait_for_trash_answers(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        n: usize,
+    ) {
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| ws.trash_scan_answers) >= n
+        });
     }
 
     /// Opens the browser with its scan held at the gate.
@@ -16587,7 +16602,10 @@ mod tests {
                 });
 
                 vcx.simulate_keystrokes("e");
-                settle(vcx);
+                vcx.run_until_parked();
+                // Long enough for a purge job, had one been started.
+                std::thread::sleep(Duration::from_millis(300));
+                vcx.run_until_parked();
                 state.read_with(vcx, |d, _| {
                     assert!(d.confirm_armed(), "the first E after loading only arms");
                     assert_eq!(d.entries().len(), 1);
@@ -16607,7 +16625,7 @@ mod tests {
             assert!(workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_none()));
 
             gate.add_permits(1);
-            settle(vcx);
+            wait_for_trash_answers(&workspace, vcx, 1);
             assert!(workspace.read_with(vcx, |ws, _| ws.trash_dialog.is_none()));
             let left_handle =
                 workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
@@ -16630,7 +16648,7 @@ mod tests {
             assert_ne!(first, second);
 
             gate.add_permits(1); // the first scan (FIFO) finishes
-            settle(vcx);
+            wait_for_trash_answers(&workspace, vcx, 1);
             assert_eq!(gate.available_permits(), 0);
             assert!(
                 second.read_with(vcx, |d, _| d.is_loading()),
@@ -18412,6 +18430,51 @@ mod tests {
             let table = ws.left_panel.read(cx).active_table().read(cx);
             table.quick_search_indicator_text(cx).unwrap_or_default()
         })
+    }
+
+    /// Review of #105: quick search is gated on the table's own focus
+    /// handle being focused (so typing into a row menu does not search).
+    /// A real click on a row must leave the focus there, or typing after
+    /// a click would silently do nothing.
+    #[gpui::test]
+    fn typing_after_clicking_a_row_starts_quick_search(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            mask_fixture(dir.path());
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            // Give the focus to the other panel, so the click is what
+            // brings it back.
+            let right_handle = workspace.read_with(vcx, |ws, cx| {
+                ws.right_panel.read(cx).active_focus_handle(cx)
+            });
+            vcx.update(|window, _| window.focus(&right_handle));
+            let _ = vcx.update(|window, cx| window.draw(cx));
+
+            let left_table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            let (_, row) = left_table
+                .read_with(vcx, |table, cx| table.cursor_row_bounds(cx))
+                .expect("the cursor row was drawn");
+            // The row below the cursor's.
+            let point = gpui::point(
+                row.origin.x + row.size.width / 4.,
+                row.origin.y + row.size.height * 1.5,
+            );
+            vcx.simulate_click(point, gpui::Modifiers::default());
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let left_handle =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            assert!(
+                vcx.update(|window, _| left_handle.is_focused(window)),
+                "the click gives the table's own handle the focus"
+            );
+
+            vcx.simulate_keystrokes("c");
+            assert!(
+                !left_quick_search_text(&workspace, vcx).is_empty(),
+                "a letter typed after the click opens quick search"
+            );
+        });
     }
 
     /// Shift+Num + opens Select group with directories included (TC 11
