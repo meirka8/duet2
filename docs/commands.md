@@ -114,9 +114,9 @@ Total entries: **313**, across 23 categories. Every id named in `design.md` §9.
 | panel.branch_view | Toggle branch view (flat recursive listing) | Panel & view | `panel` | Ctrl+B; FR-NAV-10 |
 | panel.quick_view | Toggle quick-view preview in the inactive panel | Panel & view | `panel` | Ctrl+Q; FR-TOOL-02 |
 | panel.sync_to_other | Change the other panel's directory to match active | Panel & view | `panel` | |
-| panel.change_drive | Open the drive/mount picker for the active panel | Panel & view | `panel` | |
-| drive.change_left | Change the left panel's drive/mount | Panel & view | `panel` | Alt+F1 |
-| drive.change_right | Change the right panel's drive/mount | Panel & view | `panel` | Alt+F2 |
+| panel.change_drive | Open the drive/mount picker for the active panel | Panel & view | `panel` | The drive menu (T-6.1.14) |
+| drive.change_left | Change the left panel's drive/mount | Panel & view | `panel` | Alt+F1; Alt+Shift+F1 (Duet, design.md A.4) |
+| drive.change_right | Change the right panel's drive/mount | Panel & view | `panel` | Alt+F2; Alt+Shift+F2 (Duet, design.md A.4) |
 | panel.view_full | Switch to Full view mode | Panel & view | `panel` | FR-NAV-04 |
 | panel.view_brief | Switch to Brief view mode | Panel & view | `panel` | FR-NAV-04 |
 | panel.view_thumbnails | Switch to Thumbnails view mode | Panel & view | `panel` | FR-NAV-04 |
@@ -217,10 +217,10 @@ Total entries: **313**, across 23 categories. Every id named in `design.md` §9.
 
 | id | title | category | precondition | notes |
 |---|---|---|---|---|
-| drive.open_bar | Open the drive/mount bar | VFS & drives | `panel` | FR-NAV-11 |
-| drive.mount | Mount the selected block device | VFS & drives | `drive_bar && device.unmounted` | FR-NAV-11 |
-| drive.unmount | Unmount the selected device | VFS & drives | `drive_bar && device.mounted` | FR-NAV-11 |
-| drive.eject | Eject removable media | VFS & drives | `drive_bar && device.removable` | FR-NAV-11 |
+| drive.open_bar | Open the drive menu for the active panel | VFS & drives | `panel` | FR-NAV-11 |
+| drive.mount | Mount a drive (opens the drive menu) | VFS & drives | `drive_bar && device.unmounted` | FR-NAV-11 |
+| drive.unmount | Unmount the drive the panel shows | VFS & drives | `drive_bar && device.mounted` | FR-NAV-11; asks first, naming the drive |
+| drive.eject | Eject the drive the panel shows | VFS & drives | `drive_bar && device.removable` | FR-NAV-11; asks first, naming the drive |
 | vfs.connect_remote | Open a new remote connection | VFS & drives | `panel` | FR-VFS-04 |
 | vfs.connection_manager_open | Open the connection manager | VFS & drives | `app` | FR-VFS-04 |
 | vfs.connection_new | Create a new saved connection profile | VFS & drives | `connection_manager` | FR-VFS-04 |
@@ -478,6 +478,6 @@ Every binding in `design.md` §9.4's default-keymap extract table resolves to an
 | Ctrl+B | `panel.branch_view` | Ctrl+M | `tool.multi_rename` |
 | Ctrl+Q | `panel.quick_view` | Alt+F7 | `tool.search` |
 | Alt+F5 | `archive.pack` | Alt+F9 | `archive.unpack` |
-| Alt+F1 | `drive.change_left` | Alt+F2 | `drive.change_right` |
+| Alt+F1 (Alt+Shift+F1) | `drive.change_left` | Alt+F2 (Alt+Shift+F2) | `drive.change_right` |
 | Alt+Enter | `file.properties` | Ctrl+Enter | `cmdline.insert_name` |
 | Ctrl+Shift+Enter | `cmdline.insert_path` | Shift+F6 (§9.4 worked example) | `ops.rename_in_place` |

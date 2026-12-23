@@ -1127,8 +1127,8 @@ does not do:
 ## FR-NAV-11 / T-6.1.14: what the drives backend does not do yet
 
 **Found during:** T-6.1.14 backend (branch `feature/phase-6-drives-platform`,
-2026-12-17, Phase 6 plan B3). The drive bar that shows this list is B18;
-until it lands, none of this is visible in the app.
+2026-12-17, Phase 6 plan B3). Visible in the app through the drive menu
+(Alt+F1 / Alt+F2, B18), whose own limits are at the end of this section.
 
 - **Locked encrypted volumes are not listed, and there is no unlock.** A
   LUKS partition that is not open has no filesystem for udisks to report;
@@ -1184,6 +1184,52 @@ until it lands, none of this is visible in the app.
   `cargo run -p duet-platform --example drives_watch`.
   `udisksctl loop-setup` would automate it but needs polkit
   authorisation, which an unattended run does not have.
+
+
+### The drive menu (B18, 2026-12-23)
+
+- **TC's `Alt+F1` / `Alt+F2` do not reach Duet on stock GNOME or KDE**: the
+  desktop takes them (overview / run dialog; launcher / KRunner). Use
+  `Alt+Shift+F1` / `Alt+Shift+F2`, the command palette, or free the keys in
+  the desktop's shortcut settings (design.md Appendix A.4).
+- **A letter only moves the cursor; Enter opens** (TC switches at once).
+  Deliberate, design.md Appendix A.4.
+- **A mount cannot be cancelled.** Esc while a row says "Mounting…" closes
+  the menu and the panel does not move, but udisks finishes the mount (and
+  polkit's prompt stays up) regardless; a failure is still reported.
+- **The operation-queue check is Duet's own queued jobs only, and by
+  path.** An unfinished copy, move or delete in the queue with a step under
+  the drive's mount points blocks unmount and eject. Not seen: a job still
+  being planned in its dialog (it is not in the queue until planning ends),
+  a job started while polkit's prompt for the unmount is up, a job that
+  reaches the drive through a symlink, and steps on a nested mount (inside
+  an archive) -- to revisit when pack/unpack lands. The executor's own
+  device guard (a separate ops change: a destination whose filesystem
+  changed under a job stops it) is the backstop for these. Other programs
+  are what the backend's busy report covers. If the check itself fails,
+  the unmount is refused.
+- **The palette's `drive.unmount` / `drive.eject` match a folder to a
+  volume by `st_dev`.** A btrfs subvolume inside a mount reports a
+  different device, so a folder there gets "not on a volume Duet can
+  unmount" (to fix with the mount IDs of `/proc/self/mountinfo`). The volume
+  mounted at `/`, and volumes udisks flags as system, are never offered.
+- **A hung network mount** makes the palette's lookup give up after 3 s
+  ("Duet can't tell which drive this folder is on"), but the blocked
+  `stat` keeps one thread of the core runtime's blocking pool until the
+  mount answers, one per attempt. If the folder or the focus changed by the
+  time the lookup finishes, nothing is asked: a notice says to run the
+  command again.
+- **Locked LUKS volumes, unmanaged mounts and GVFS mounts** behave as listed
+  above: not shown / no unmount / no unmount. The menu says "cannot be
+  unmounted from Duet" for them.
+- **A panel showing a folder on a volume that is unmounted** is moved by
+  live refresh's walk-up when the folder disappears (`/run/media/...`
+  mount points are removed by udisks). For a mount point that stays (an
+  `/etc/fstab` entry under `/mnt`), the panel shows the now-empty directory.
+  Not exercised against a real unmount in tests.
+- **No drive buttons or drive bar** (TC's button row above the panels): the
+  menu is the only surface. Labels and sizes are not translated yet
+  (T-9.1.14).
 
 ## UI-thread I/O left after the startup-config change
 
