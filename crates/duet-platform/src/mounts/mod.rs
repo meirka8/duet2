@@ -85,6 +85,15 @@ pub fn display_text(s: &str) -> String {
 pub struct VolumeId(String);
 
 impl VolumeId {
+    /// An id from a string: for test doubles of [`Drives`] (the drive
+    /// menu's tests), or one read back from a persisted [`Self::as_str`].
+    /// An id that names no volume in the current list is answered with
+    /// [`DriveError::UnknownVolume`].
+    #[doc(hidden)]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
     /// The id as a string (for logs and persisted UI state).
     pub fn as_str(&self) -> &str {
         &self.0
@@ -104,6 +113,13 @@ const UDISKS_ID_PREFIX: &str = "udisks2:";
 pub struct DriveId(String);
 
 impl DriveId {
+    /// An id from a string, for test doubles of [`Drives`]; names no real
+    /// drive.
+    #[doc(hidden)]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
     /// The id as a string.
     pub fn as_str(&self) -> &str {
         &self.0

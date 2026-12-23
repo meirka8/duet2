@@ -79,6 +79,18 @@ impl PaletteIndex {
         Self { entries }
     }
 
+    /// Adds a binding to `id`'s entry for display: one the app binds
+    /// besides the resolved keymap (a desktop-safe second key, such as
+    /// the drive menus' `Alt+Shift+F1`). A no-op for an unknown id or a
+    /// binding the entry already shows.
+    pub fn add_binding(&mut self, id: &CommandId, key: KeyChord) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| &e.id == id)
+            && !entry.bindings.contains(&key)
+        {
+            entry.bindings.push(key);
+        }
+    }
+
     /// The number of indexed commands.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -183,6 +195,18 @@ mod tests {
             unbinds: vec![],
         };
         resolve([(KeymapSource::Base(BaseKeymap::Tc), base)])
+    }
+
+    #[test]
+    fn an_added_binding_is_shown_once_next_to_the_resolved_ones() {
+        let mut index = PaletteIndex::build(&sample_registry(), &sample_keymap());
+        let id = CommandId::new("ops.copy").unwrap();
+        let key = KeyChord::parse("alt-shift-f5").unwrap();
+        index.add_binding(&id, key.clone());
+        index.add_binding(&id, key.clone());
+        index.add_binding(&CommandId::new("no.such").unwrap(), key.clone());
+        let entry = index.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(entry.bindings, [KeyChord::parse("f5").unwrap(), key]);
     }
 
     #[test]
