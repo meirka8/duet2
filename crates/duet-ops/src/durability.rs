@@ -370,6 +370,17 @@ impl Drop for Participant {
 /// The answer to one [`Participant::park`].
 pub(crate) struct Durable(oneshot::Receiver<Result<()>>);
 
+impl Durable {
+    /// Stops listening: the answer, if the window had already sent it, or
+    /// `None`. After this the window's send fails, so exactly one side --
+    /// the caller when this returns `Some(Ok(()))`, the window otherwise --
+    /// takes back a confirmation the on-disk figure already counted.
+    pub(crate) fn cancel(&mut self) -> Option<Result<()>> {
+        self.0.close();
+        self.0.try_recv().ok()
+    }
+}
+
 impl Future for Durable {
     type Output = Result<()>;
 
@@ -612,12 +623,16 @@ impl Coordinator {
             }
             // Display only, and before the answer goes out: the file is
             // confirmed on disk (or forgotten) by the time its copy moves on.
-            if let Some(key) = waiter.track {
-                self.disk.settle(key, result.is_ok());
-            }
+            let confirmed = waiter
+                .track
+                .map_or(0, |key| self.disk.settle(key, result.is_ok()));
             // A waiter that stopped listening (its job was cancelled) has
-            // already removed its staged file.
-            let _ = waiter.reply.send(result);
+            // already removed its staged file -- and, having closed its end
+            // before this answer arrived, will not take the confirmation
+            // back itself (`Durable::cancel`), so it goes here.
+            if waiter.reply.send(result).is_err() && confirmed > 0 {
+                self.disk.retract(confirmed);
+            }
         }
     }
 
@@ -1248,6 +1263,81 @@ mod tests {
         // The first window: one flush. The eight that queued meanwhile:
         // one more, not four.
         assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 2);
+    }
+
+    /// A copy cancelled while its window is being flushed stops listening
+    /// before the answer: the window, not the copy, takes back the
+    /// confirmation it counted, so the on-disk figure never keeps a file
+    /// that is removed. Each confirmation is taken back exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmation_nobody_hears_is_taken_back_by_the_window() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        fs.hold.store(true, Ordering::SeqCst);
+        let window = SyncWindow::spawn_with(
+            fs.clone(),
+            Limits {
+                max_files: 1,
+                ..LONG
+            },
+        )
+        .unwrap();
+        let disk = window.disk_progress();
+        let members = window.join(2);
+        let mut cancelled = members[0].park(data(0), 100, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs.sync_fs_calls.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the window never flushed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Cancelled mid-flush: no answer yet, so the copy retracts nothing.
+        assert!(cancelled.cancel().is_none());
+        fs.hold.store(false, Ordering::SeqCst);
+        // The coordinator answers in order: once the next file is answered,
+        // the first window's answer has been sent to no one.
+        tokio::time::timeout(Duration::from_secs(10), members[1].park(data(1), 100, None))
+            .await
+            .expect("the second file is answered")
+            .unwrap();
+        assert_eq!(
+            disk.confirmed(),
+            100,
+            "only the file still listening counts"
+        );
+    }
+
+    /// Cancelled after the answer arrived: the copy hears "durable" from
+    /// `cancel` and takes the confirmation back itself; the window sees a
+    /// delivered answer and does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmation_already_delivered_is_left_to_the_copy() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(
+            fs.clone(),
+            Limits {
+                max_files: 1,
+                ..LONG
+            },
+        )
+        .unwrap();
+        let disk = window.disk_progress();
+        let members = window.join(1);
+        let mut heard = members[0].park(data(0), 100, None);
+        // Wait for the answer itself (sent just after `settle`), then cancel.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while heard.0.is_empty() {
+            assert!(Instant::now() < deadline, "the answer never arrived");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(matches!(heard.cancel(), Some(Ok(()))));
+        // Its window is done; were the window to retract too, it would
+        // have done so before this point.
+        assert_eq!(disk.confirmed(), 100, "the window retracted nothing");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

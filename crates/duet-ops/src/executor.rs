@@ -3454,8 +3454,8 @@ async fn copy_file_step(
             duet_vfs::failpoint::hit("copy.awaiting_data_sync", u64::from(step_index));
             match wait_unless_cancelled(ctx, durable).await {
                 // The window settled the file "confirmed" before answering.
-                Some(Ok(())) => data_confirmed.store(true, Ordering::Relaxed),
-                Some(Err(e)) => {
+                SyncWait::Answered(Ok(())) => data_confirmed.store(true, Ordering::Relaxed),
+                SyncWait::Answered(Err(e)) => {
                     // Not durable, and never will be by this attempt: a
                     // retry (`ENOSPC` pauses the job first) stages afresh,
                     // a failure is final. Either way no scratch file stays.
@@ -3463,7 +3463,10 @@ async fn copy_file_step(
                     let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
                     return Err(e);
                 }
-                None => {
+                SyncWait::Cancelled { confirmed } => {
+                    // Confirmed in the instant before the cancel: that
+                    // share of the on-disk figure goes with the credit.
+                    data_confirmed.store(confirmed, Ordering::Relaxed);
                     take_back_credit();
                     let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
                     return Ok(StepAttempt::Interrupted);
@@ -3513,8 +3516,10 @@ async fn copy_file_step(
         // yet known durable.
         duet_vfs::failpoint::hit("copy.awaiting_entry_sync", u64::from(step_index));
         let answer = match wait_unless_cancelled(ctx, durable).await {
-            Some(answer) => answer,
-            None => {
+            SyncWait::Answered(answer) => answer,
+            // An entry flush is never tracked on disk: nothing to take
+            // back beyond the data confirmation `take_back_credit` knows.
+            SyncWait::Cancelled { .. } => {
                 // Cancelled while a flush that may take long (`syncfs`
                 // also writes back every other program's dirty data on
                 // that filesystem) is under way. The copy is complete and
@@ -3596,18 +3601,29 @@ async fn copy_file_step(
     Ok(attempt)
 }
 
-/// Waits for a sync window's answer, unless the job is cancelled first
-/// (`None`), checking every 20 ms like [`wait_out_pause`]. A pause does not
+/// How [`wait_unless_cancelled`] ended.
+enum SyncWait {
+    /// The window answered.
+    Answered(Result<()>),
+    /// The job was cancelled first. `confirmed`: the window had answered
+    /// "durable" just before, so the on-disk figure counts the file and the
+    /// caller must take that back (see [`Durable::cancel`]).
+    Cancelled { confirmed: bool },
+}
+
+/// Waits for a sync window's answer, unless the job is cancelled first,
+/// checking every 20 ms like [`wait_out_pause`]. A pause does not
 /// interrupt the wait: the window flushes on its own deadline, so the wait
 /// is short, and the copy then stops at its next step boundary.
-async fn wait_unless_cancelled(ctx: &ExecutorContext, durable: Durable) -> Option<Result<()>> {
+async fn wait_unless_cancelled(ctx: &ExecutorContext, durable: Durable) -> SyncWait {
     let mut durable = durable;
     loop {
         tokio::select! {
-            answer = &mut durable => return Some(answer),
+            answer = &mut durable => return SyncWait::Answered(answer),
             () = tokio::time::sleep(Duration::from_millis(20)) => {
                 if ctx.control.state() == ControlState::Cancelled {
-                    return None;
+                    let confirmed = matches!(durable.cancel(), Some(Ok(())));
+                    return SyncWait::Cancelled { confirmed };
                 }
             }
         }
