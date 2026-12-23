@@ -9,9 +9,13 @@
 | Updated | 2026-12-18, against `main` at `7169cf9` (PRs #89 to #99 merged), then merged with `main` at `5f062ac` (PR #100, live refresh) and `c3f78d7` (PR #101, locked tabs); see "Update, 18 December" |
 | Covers | Phase 5 (T-5.1.1 … T-5.3.8), T-10.2.1 (brought forward), and the Phase 3/4 rows that trace to FR-NAV / FR-SEL P0 |
 | Date | 2026-12-02 |
-| Status | Ready for owner UAT |
+| Status | **Passed** — owner, 2026-12-23 |
 
-## Decision: **Ready for owner UAT** (the owner passes the gate)
+## Decision: **Passed** (owner, 2026-12-23)
+
+After the UAT rounds of 18–22 December and the fixes they produced (PRs #102–#109), the owner wrote on 2026-12-23: "fix the GNOME title bar too, other than that everything works great, copying looks fine", and asked to continue with the roadmap. Phase 6 starts from here. The GNOME title-bar item is addressed in the PR that records this; the owner's check on GNOME is pending. Record fields the owner did not report are left blank. Decisions D1–D11 were not individually confirmed; none was reversed.
+
+### As audited before UAT
 
 Gate G3's exit criteria (`task.md`, Phase 5): *"all FR-OPS P0 and FR-NAV/SEL P0 complete; the data-safety suite (T-10.2.1, brought forward and run continuously from T-5.1.2 onward) passes 100%; a full day of dogfooding as the author's only file manager produces no data loss and no crash."*
 
@@ -289,14 +293,15 @@ Start Duet with `RUST_LOG=info` so a failure leaves a log. The operation manager
 
 | Field | Value |
 |---|---|
-| Commit tested | |
-| Date | |
+| Commit tested | not reported; builds after PRs #108 and #109, inferred from the merge order |
+| Date | 2026-12-18 to 2026-12-23 |
 | Hours of use | |
 | B2 time (10 000 × 4 KiB to the rotating disk) | |
 | Keys the desktop swallowed (B7) | |
-| Data loss | |
+| Data loss | none reported |
 | `~/.local/state/duet/crashes` (`$XDG_STATE_HOME/duet/crashes`) at the end of the day | must be empty |
-| Decisions D1–D11 confirmed or reversed | |
+| Decisions D1–D11 confirmed or reversed | not individually confirmed; none reversed |
+| Owner verdict | "fix the GNOME title bar too, other than that everything works great, copying looks fine" — gate passed, 2026-12-23 |
 
 Known before starting, so they are not mistaken for new defects: a fifo, socket or device node is reported as a skip, not copied; write-protected files *inside* a selected directory are not asked about; paste and drag-and-drop always ask on a conflict; Brief and Thumbnails do not show the sort; a 1M-entry directory pauses the UI for under a second when re-sorted; an `[L+]` tab whose locked folder is missing at start-up is dropped from the session, like any other tab (owner-confirmed rule).
 
