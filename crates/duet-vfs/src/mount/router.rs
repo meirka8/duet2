@@ -38,9 +38,10 @@ const CALL: &str = "call";
 /// [`FileSystem::caps`] has no path, and a router spans backends with
 /// different capabilities, so it reports `Caps::empty()` (the trait's
 /// pessimistic answer). Callers ask [`FileSystem::caps_for`], which the
-/// router answers from the backend serving that path. `sync_handles_supported`
-/// and `pending_writeback_bytes` are answered by the `file:` root, the only
-/// backend for which they mean anything today.
+/// router answers from the backend serving that path.
+/// `sync_handles_supported`, `pending_writeback_bytes` and
+/// `pending_writeback_upper_bound` are answered by the `file:` root, the
+/// only backend for which they mean anything today.
 #[derive(Clone, Debug)]
 pub struct Vfs {
     table: MountTable,
@@ -302,5 +303,55 @@ impl FileSystem for Vfs {
 
     fn pending_writeback_bytes(&self) -> Option<u64> {
         self.local_root()?.fs().pending_writeback_bytes()
+    }
+
+    // Forwarded, not left to the provided implementation: that falls back
+    // to `pending_writeback_bytes`, which leaves out FUSE writeback-cache
+    // pages, and the on-disk progress figure would then read high.
+    fn pending_writeback_upper_bound(&self) -> Option<u64> {
+        self.local_root()?.fs().pending_writeback_upper_bound()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The names of the `fn`s declared at the top level of the block that
+    /// follows `header` in `source` (4-space indent, as rustfmt writes).
+    fn methods_after(source: &str, header: &str) -> Vec<String> {
+        let start = source.find(header).expect("header present");
+        let body = &source[start..];
+        let end = body.find("\n}\n").expect("block closes");
+        body[..end]
+            .lines()
+            .filter_map(|line| {
+                let rest = line
+                    .strip_prefix("    async fn ")
+                    .or_else(|| line.strip_prefix("    fn "))?;
+                Some(rest.split(['(', '<']).next()?.trim().to_string())
+            })
+            .collect()
+    }
+
+    /// Every `FileSystem` method is forwarded by the router. A provided
+    /// method left to its default answers for the router, not for the
+    /// backend serving the path: `pending_writeback_upper_bound` once fell
+    /// back that way to a figure that leaves out FUSE writeback pages, and
+    /// the on-disk progress figure could then read high.
+    #[test]
+    fn the_router_forwards_every_file_system_method() {
+        let trait_methods = methods_after(include_str!("../fs.rs"), "pub trait FileSystem");
+        let forwarded = methods_after(include_str!("router.rs"), "impl FileSystem for Vfs {");
+        assert!(
+            trait_methods.len() > 10,
+            "parsed the trait: {trait_methods:?}"
+        );
+        let missing: Vec<_> = trait_methods
+            .iter()
+            .filter(|name| !forwarded.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "not forwarded by the router: {missing:?}"
+        );
     }
 }
