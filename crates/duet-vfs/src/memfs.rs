@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -275,10 +276,18 @@ impl Tree {
     }
 }
 
+/// See [`MemFs::with_ctime`].
+#[derive(Clone)]
+struct Ctime {
+    stats: Arc<AtomicU64>,
+    at: Arc<dyn Fn(u64) -> Timestamp + Send + Sync>,
+}
+
 /// An in-memory filesystem. Cloning shares the tree.
 #[derive(Clone)]
 pub struct MemFs {
     caps: Caps,
+    ctime: Option<Ctime>,
     tree: Arc<Mutex<Tree>>,
 }
 
@@ -310,8 +319,28 @@ impl MemFs {
     pub fn new() -> Self {
         MemFs {
             caps: Self::DEFAULT_CAPS,
+            ctime: None,
             tree: Arc::new(Mutex::new(Tree::new())),
         }
+    }
+
+    /// The same tree, with every `stat` reporting `ctime(n)` as
+    /// `Metadata::changed`, `n` counting the calls from 0: a backend whose
+    /// ctime does not only move when the file does. Without this there is
+    /// no ctime at all.
+    pub fn with_ctime(mut self, ctime: impl Fn(u64) -> Timestamp + Send + Sync + 'static) -> Self {
+        self.ctime = Some(Ctime {
+            stats: Arc::default(),
+            at: Arc::new(ctime),
+        });
+        self
+    }
+
+    /// How many `stat`s [`Self::with_ctime`] has counted.
+    pub fn stats(&self) -> u64 {
+        self.ctime
+            .as_ref()
+            .map_or(0, |c| c.stats.load(Ordering::Relaxed))
     }
 
     /// The same tree, claiming only `caps & DEFAULT_CAPS`. Without
@@ -336,6 +365,16 @@ impl MemFs {
     /// missing parent directories.
     pub fn put(&self, inner: &str, data: &[u8]) {
         self.put_node(inner, NodeKind::File(Arc::new(data.to_vec())), 0o644);
+    }
+
+    /// Test setup: gives the existing file `inner` other content and keeps
+    /// all else about it, as a rewrite in place that puts the modification
+    /// time back.
+    pub fn rewrite_quietly(&self, inner: &str, data: &[u8]) {
+        let mut tree = self.tree();
+        let node = tree.nodes.get_mut(inner).expect("the file exists");
+        assert!(matches!(node.kind, NodeKind::File(_)), "{inner}: no file");
+        node.kind = NodeKind::File(Arc::new(data.to_vec()));
     }
 
     /// Test setup: creates directory `inner` and any missing parents.
@@ -427,7 +466,11 @@ impl FileSystem for MemFs {
         let key = tree.resolve_parents(&key, p)?;
         let key = if follow { tree.follow(&key, p)? } else { key };
         let node = tree.get(&key, p)?;
-        Ok(tree.metadata(&key, node))
+        let mut m = tree.metadata(&key, node);
+        if let Some(c) = &self.ctime {
+            m.changed = Some((c.at)(c.stats.fetch_add(1, Ordering::Relaxed)));
+        }
+        Ok(m)
     }
 
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {

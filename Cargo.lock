@@ -1659,6 +1659,7 @@ dependencies = [
  "lzma-rust2",
  "pbkdf2",
  "proptest",
+ "rustix 1.1.6",
  "sha1",
  "sha2 0.11.0",
  "tar",

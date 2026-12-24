@@ -16,7 +16,9 @@
 //! table.
 
 mod blocking;
+mod busy;
 mod canon;
+mod drift;
 mod leased;
 mod provider;
 mod router;
@@ -27,10 +29,12 @@ mod table;
 mod verify;
 
 pub use blocking::{BlockingSource, Cancelled};
+pub use busy::{BusyGuard, BusyMount};
 pub use canon::{canonical_mount, canonical_path};
+pub use drift::ctime_drifts;
 pub use provider::{
-    CancelToken, MountOptions, MountProvider, MountSource, ParsedIndex, Secret, SecretSource,
-    TypedProvider,
+    CancelToken, MountOptions, MountProvider, MountSource, OpenPhase, OpenProgress,
+    OpenProgressSnapshot, ParsedIndex, Secret, SecretSource, TypedProvider,
 };
 pub use router::Vfs;
 pub use scratch::{ScratchFile, ScratchSpace};
@@ -39,5 +43,6 @@ pub use spill::{
     default_spill_root, host_tag as spill_host_tag, sweep_stale as sweep_stale_spills,
 };
 pub use table::{
-    DEFAULT_INDEX_CACHE, DEFAULT_MAX_NESTING, LiveMount, MountLease, MountTable, MountTableConfig,
+    DEFAULT_INDEX_CACHE, DEFAULT_INDEX_CACHE_BYTES, DEFAULT_MAX_NESTING, LiveMount, MountLease,
+    MountTable, MountTableConfig,
 };

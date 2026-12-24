@@ -50,6 +50,8 @@ bitflags! {
         const XATTRS          = 1 << 9;
         const ACL             = 1 << 10;
         const SELINUX         = 1 << 11;
+        /// `Metadata::changed` (ctime).
+        const CHANGED         = 1 << 12;
     }
 }
 

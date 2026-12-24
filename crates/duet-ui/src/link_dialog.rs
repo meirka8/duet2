@@ -43,8 +43,8 @@
 //! `plan_symlink` stores its `target` string in the link *verbatim*, never
 //! resolving it -- so the choice of what string to store is this dialog's,
 //! and it is simply the source entry's own absolute path
-//! (`VPath::inner().as_str()`, this codebase's established plain-path
-//! rendering of a `VPath`; `VPath`'s `Display` impl produces the URI form
+//! (`duet_vfs::local::local_path`, which refuses a source that is not on the
+//! local disk; `VPath`'s `Display` impl produces the URI form
 //! `file:///...`, which is right for error messages and wrong for a
 //! symlink target). No relative-path computation and no
 //! absolute/relative toggle: the simplest thing that is unambiguously
@@ -284,9 +284,7 @@ impl LinkDialogState {
                 match kind {
                     // See the module doc comment: a plain absolute path,
                     // not the `file://` URI `VPath`'s `Display` renders.
-                    LinkKind::Symlink => {
-                        Ok(plan_symlink(source.inner().as_str().to_string(), link_path))
-                    }
+                    LinkKind::Symlink => Ok(plan_symlink(symlink_target(&source)?, link_path)),
                     LinkKind::Hardlink => plan_hardlink(fs.as_ref(), &source, &link_path).await,
                 }
             },
@@ -307,6 +305,16 @@ impl LinkDialogState {
         })
         .detach();
     }
+}
+
+/// What a symlink to `source` holds: its plain absolute path. A source in
+/// another mount (inside an archive) has none and is refused: a link holding
+/// its inner path would point at an unrelated local file.
+fn symlink_target(source: &VPath) -> Result<String, duet_ops::PlannerError> {
+    duet_vfs::local::local_path(source)
+        // Lossless: the text of a `VPath` is UTF-8.
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(duet_ops::PlannerError::Vfs)
 }
 
 impl Render for LinkDialogState {
@@ -349,5 +357,21 @@ impl Render for LinkDialogState {
                     .child("Enter to confirm, Esc to cancel"),
             )
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_symlink_to_something_inside_an_archive_is_refused() {
+        let local: VPath = "file:///home/u/a%20b".parse().unwrap();
+        assert_eq!(symlink_target(&local).ok().as_deref(), Some("/home/u/a b"));
+        let nested: VPath = "zip:file:///a.zip!/etc/hosts".parse().unwrap();
+        assert!(matches!(
+            symlink_target(&nested),
+            Err(duet_ops::PlannerError::Vfs(e)) if e.kind() == duet_types::ErrorKind::Fatal
+        ));
     }
 }
