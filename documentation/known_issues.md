@@ -901,7 +901,12 @@ interrupted job had begun or finished
   times, and the root folder of a FAT drive give nothing to recognise it
   by: the resume is refused, nothing is changed, and the job stays in the
   list until the drive has its old number again or the job is discarded
-  (the files are then copied or moved anew).
+  (the files are then copied or moved anew). If the job left a partial file
+  there, discarding it is refused as well, and it is offered at every start.
+- **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs
+  rollback or a block-level clone at the same path can look like the same
+  folder. A move compares every source with its copy before removing it, so
+  none is lost; a copy job does not look again at files it had finished.
 - **A hard link or symlink can still replace a file**, when the job
   overwrites and somebody puts the file there between the resume's check
   and the moment the link is made. Copies and renames cannot.
