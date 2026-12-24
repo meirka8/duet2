@@ -7,10 +7,11 @@
 //! rewritten after indexing -- even in place, at the same size -- those
 //! offsets would point into different bytes and the read would return
 //! them without error. [`ContainerIdentity`] (size, modification and
-//! change times, device, inode, taken when the index is built) is checked every time a
-//! format opens the container for a member: [`VerifyingFs`] wraps the
-//! source filesystem the framework hands to every format, so `ar`, zip and
-//! the tar family all get the check without doing anything. A mismatch is
+//! change times, device, inode, taken when the index is built) is checked
+//! every time a format opens the container for a member: [`VerifyingFs`]
+//! wraps the source filesystem the framework hands to every format, so
+//! `ar`, zip and the tar family all get the check without doing anything.
+//! A mismatch is
 //! `Retryable` ("the archive changed since it was opened"): re-opening the
 //! archive indexes the new file.
 //!
@@ -34,8 +35,9 @@ use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
 use duet_vfs::mount::{MountSource, ctime_drifts};
 use duet_vfs::{
-    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
+    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, ConfineRoot, CopyOutcome, DeviceIdentity,
+    DirEntry, FileSystem, ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle,
+    VolumeStats, WriteOpts,
 };
 use futures_core::stream::BoxStream;
 
@@ -122,8 +124,23 @@ impl FileSystem for VerifyingFs {
         self.inner.caps_for(p)
     }
 
+    fn content_traits(&self, p: &VPath) -> duet_vfs::ContentTraits {
+        self.inner.content_traits(p)
+    }
+
     fn read_locality(&self, p: &VPath) -> Option<u64> {
         self.inner.read_locality(p)
+    }
+
+    /// The confined view checks the container as well.
+    fn confined(&self, roots: &[ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
+        let inner = self.inner.confined(roots)?;
+        Some(Arc::new(VerifyingFs {
+            inner,
+            path: self.path.clone(),
+            identity: self.identity,
+            shown: self.shown.clone(),
+        }))
     }
 
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
@@ -193,7 +210,98 @@ impl FileSystem for VerifyingFs {
         self.inner.server_side_copy(from, to, on_progress).await
     }
 
+    async fn sync(&self, p: &VPath) -> Result<()> {
+        self.inner.sync(p).await
+    }
+
+    async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
+        self.inner.sync_fs(p).await
+    }
+
+    async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
+        self.inner.sync_handle(p).await
+    }
+
+    fn sync_handles_supported(&self) -> bool {
+        self.inner.sync_handles_supported()
+    }
+
+    fn pending_writeback_bytes(&self) -> Option<u64> {
+        self.inner.pending_writeback_bytes()
+    }
+
+    fn pending_writeback_upper_bound(&self) -> Option<u64> {
+        self.inner.pending_writeback_upper_bound()
+    }
+
+    async fn device_of(&self, p: &VPath) -> Result<DeviceIdentity> {
+        self.inner.device_of(p).await
+    }
+
     async fn entry_identity(&self, p: &VPath) -> Result<duet_vfs::EntryIdentity> {
         self.inner.entry_identity(p).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `fn`s of the block after `header` (as in the router's test).
+    fn methods_after(source: &str, header: &str) -> Vec<String> {
+        let body = &source[source.find(header).expect("header present")..];
+        let end = body.find("\n}\n").expect("block closes");
+        body[..end]
+            .lines()
+            .filter_map(|line| {
+                let rest = line
+                    .strip_prefix("    async fn ")
+                    .or_else(|| line.strip_prefix("    fn "))?;
+                Some(rest.split(['(', '<']).next()?.trim().to_string())
+            })
+            .collect()
+    }
+
+    /// A provided method left out here would answer for the wrapper, not
+    /// for the backend that holds the archive.
+    #[test]
+    fn the_wrapper_overrides_every_file_system_method() {
+        let mut wanted = methods_after(
+            include_str!("../../duet-vfs/src/fs.rs"),
+            "pub trait FileSystem",
+        );
+        let mut have = methods_after(
+            include_str!("container.rs"),
+            "impl FileSystem for VerifyingFs {",
+        );
+        assert!(wanted.len() > 10, "parsed the trait: {wanted:?}");
+        wanted.sort();
+        have.sort();
+        assert_eq!(have, wanted);
+    }
+
+    #[tokio::test]
+    async fn a_confined_view_still_checks_the_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.zip");
+        std::fs::write(&file, b"one").unwrap();
+        let vpath = |p: &std::path::Path| {
+            VPath::local(duet_types::UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+        };
+        let inner: Arc<dyn FileSystem> = Arc::new(duet_vfs::LocalFs);
+        let path = vpath(&file);
+        let identity = ContainerIdentity::of(&inner.stat(&path, true).await.unwrap());
+        let fs = VerifyingFs {
+            inner,
+            path: path.clone(),
+            identity,
+            shown: path.clone(),
+        };
+        let root = duet_vfs::ConfineRoot::from(vpath(dir.path()));
+        let view = fs.confined(&[root]).expect("LocalFs has such a view");
+        assert!(view.open_read(&path).await.is_ok());
+        std::fs::write(&file, b"another").unwrap();
+        let e = view.open_read(&path).await.err().expect("changed");
+        assert_eq!(e.kind(), ErrorKind::Retryable);
     }
 }

@@ -127,6 +127,95 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
     e.finish().unwrap()
 }
 
+/// The password every encrypting helper here uses.
+pub const PASSWORD: &str = "password";
+
+impl M {
+    /// Encrypts the member with WinZip AES-256, AE-`version`.
+    pub fn aes(mut self, version: u16) -> M {
+        use ctr::cipher::{KeyIvInit, StreamCipher};
+        use hmac::Mac;
+        let mut ct = self.compressed();
+        let salt = [7u8; 16];
+        let mut keys = [0u8; 66];
+        pbkdf2::pbkdf2_hmac::<sha1::Sha1>(PASSWORD.as_bytes(), &salt, 1000, &mut keys);
+        ctr::Ctr128LE::<aes::Aes256>::new_from_slices(&keys[..32], &1u128.to_le_bytes())
+            .unwrap()
+            .apply_keystream(&mut ct);
+        let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(&keys[32..64]).unwrap();
+        mac.update(&ct);
+        let mut payload = salt.to_vec();
+        payload.extend_from_slice(&keys[64..]);
+        payload.extend_from_slice(&ct);
+        payload.extend_from_slice(&mac.finalize().into_bytes()[..10]);
+        self.payload = Some(payload);
+        let field = aes_field(version, 3, self.method);
+        self.cd_extra.extend_from_slice(&field);
+        self.local_extra.extend_from_slice(&field);
+        self.method = 99;
+        self.flags |= 1;
+        if version == 2 {
+            self.crc = Some(0);
+            self.local_crc = Some(0);
+        }
+        self
+    }
+
+    /// Encrypts the member with ZipCrypto.
+    pub fn zipcrypto(mut self) -> M {
+        fn crc1(c: u32, b: u8) -> u32 {
+            let mut c = c ^ u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xedb8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            c
+        }
+        let mut k = [0x1234_5678u32, 0x2345_6789, 0x3456_7890];
+        let update = |k: &mut [u32; 3], b: u8| {
+            k[0] = crc1(k[0], b);
+            k[1] = k[1]
+                .wrapping_add(k[0] & 0xff)
+                .wrapping_mul(134_775_813)
+                .wrapping_add(1);
+            k[2] = crc1(k[2], (k[1] >> 24) as u8);
+        };
+        for b in PASSWORD.bytes() {
+            update(&mut k, b);
+        }
+        let check = if self.descriptor {
+            (self.dos_time >> 8) as u8
+        } else {
+            (crc32fast::hash(&self.data) >> 24) as u8
+        };
+        let mut plain = vec![9u8; 11];
+        plain.push(check);
+        plain.extend(self.compressed());
+        for b in &mut plain {
+            let p = *b;
+            let t = (k[2] | 2) & 0xffff;
+            *b ^= (t.wrapping_mul(t ^ 1) >> 8) as u8;
+            update(&mut k, p);
+        }
+        self.payload = Some(plain);
+        self.flags |= 1;
+        self
+    }
+}
+
+/// A WinZip AES extra field.
+pub fn aes_field(version: u16, strength: u8, method: u16) -> Vec<u8> {
+    let mut p = Vec::new();
+    u16le(&mut p, version);
+    p.extend_from_slice(b"AE");
+    p.push(strength);
+    u16le(&mut p, method);
+    extra(0x9901, &p)
+}
+
 /// Archive-wide options.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
@@ -307,6 +396,11 @@ pub fn zip_with(members: &[M], o: &Opts) -> Vec<u8> {
 /// A conformance tree as zip members: explicit directories, links as
 /// absolute in-archive targets, files stored or deflated by `method`.
 pub fn tree_zip(tree: &Tree, method: impl Fn(&str) -> u16) -> Vec<u8> {
+    tree_zip_with(tree, method, |m| m)
+}
+
+/// [`tree_zip`], with every file passed through `file` (encryption).
+pub fn tree_zip_with(tree: &Tree, method: impl Fn(&str) -> u16, file: impl Fn(M) -> M) -> Vec<u8> {
     let members: Vec<M> = tree
         .entries
         .iter()
@@ -314,7 +408,7 @@ pub fn tree_zip(tree: &Tree, method: impl Fn(&str) -> u16) -> Vec<u8> {
             TreeEntry::File { path, contents } => {
                 let mut m = M::file(path, contents);
                 m.method = method(path);
-                m
+                file(m)
             }
             TreeEntry::Dir { path } => M::dir(path),
             TreeEntry::Symlink { path, target } => M::symlink(path, &format!("/{target}")),
@@ -340,6 +434,10 @@ pub enum ZipBackend {
     /// Deflated, inside a stored member of another zip (served straight
     /// from the outer archive's byte range).
     NestedInStored,
+    /// Stored, every file AES-256, the password in the table's cache.
+    Aes,
+    /// Mixed methods, every file ZipCrypto, likewise.
+    ZipCrypto,
 }
 
 fn mixed(path: &str) -> u16 {
@@ -359,7 +457,7 @@ impl ReadOnlyBackend for ZipBackend {
             symlinks: true,
             explicit_dirs: true,
             expected_caps: match self {
-                ZipBackend::Mem | ZipBackend::NestedInDeflated => stored,
+                ZipBackend::Mem | ZipBackend::NestedInDeflated | ZipBackend::Aes => stored,
                 _ => deflated,
             },
         }
@@ -385,6 +483,26 @@ impl ReadOnlyBackend for ZipBackend {
                 let world = World::new(mem, ArchiveLimits::DEFAULT);
                 world.remote.put("/a/t.zip", &tree_zip(tree, mixed));
                 (world, nested("zip", vp("sftp://host/a/t.zip")))
+            }
+            ZipBackend::Aes | ZipBackend::ZipCrypto => {
+                let world = World::plain();
+                let bytes = match self {
+                    ZipBackend::Aes => tree_zip_with(tree, |_| STORED, |m| m.aes(2)),
+                    _ => tree_zip_with(tree, mixed, M::zipcrypto),
+                };
+                world.remote.put("/a/t.zip", &bytes);
+                let root = nested("zip", vp("sftp://host/a/t.zip"));
+                let cache = duet_vfs::mount::PasswordCache::new();
+                cache
+                    .set(
+                        root.mount(),
+                        duet_vfs::mount::Secret::from_slice(PASSWORD.as_bytes()),
+                    )
+                    .unwrap();
+                world
+                    .table
+                    .set_secret_source(Some(std::sync::Arc::new(cache)));
+                (world, root)
             }
             ZipBackend::NestedInDeflated | ZipBackend::NestedInStored => {
                 let world = World::plain();

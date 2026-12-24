@@ -298,6 +298,10 @@ impl ArchiveFormat for ArFormat {
         "ar"
     }
 
+    fn is_encrypted(&self, _data: &Self::Locator) -> bool {
+        false
+    }
+
     fn describe(&self) -> &'static str {
         "ar archive"
     }

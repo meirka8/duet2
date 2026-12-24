@@ -608,6 +608,10 @@ fn mounting_never_waits_for_a_fifo_swapped_in() {
     plain.file("a", &[b'x'; 3000]);
     let plain = plain.finish();
     let archives = [
+        (
+            "zip",
+            zip_with(&[M::file("a", [b'x'; 3000])], &Opts::default()),
+        ),
         ("ar", ar_gnu(&[(b"a", &[b'x'; 3000])])),
         ("tar", compress(Comp::Gz, &plain)),
         ("tar", plain),

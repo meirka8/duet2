@@ -845,7 +845,13 @@ mod tests {
             crate::overrides::assert_all_but(
                 include_str!("fs.rs"),
                 header,
-                &[("read_locality", "None: a local file has no better order")],
+                &[
+                    (
+                        "content_traits",
+                        "a plain file: neither encrypted nor checked at its end",
+                    ),
+                    ("read_locality", "None: a local file has no better order"),
+                ],
             );
         }
     }

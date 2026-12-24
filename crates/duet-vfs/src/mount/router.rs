@@ -144,6 +144,17 @@ impl FileSystem for Vfs {
             .unwrap_or_else(Caps::empty)
     }
 
+    /// For a mount that is not open, the cautious answer: nothing is known
+    /// of its content.
+    fn content_traits(&self, p: &VPath) -> crate::ContentTraits {
+        self.open_lease(p)
+            .map(|(p, lease)| lease.fs().content_traits(&p))
+            .unwrap_or(crate::ContentTraits {
+                checked_at_end: true,
+                confidential: true,
+            })
+    }
+
     fn read_locality(&self, p: &VPath) -> Option<u64> {
         let (p, lease) = self.open_lease(p)?;
         lease.fs().read_locality(&p)

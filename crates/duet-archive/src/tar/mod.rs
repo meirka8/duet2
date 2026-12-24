@@ -416,6 +416,10 @@ impl ArchiveFormat for TarFormat {
         "tar"
     }
 
+    fn is_encrypted(&self, _data: &Self::Locator) -> bool {
+        false
+    }
+
     fn describe(&self) -> &'static str {
         "tar archive"
     }

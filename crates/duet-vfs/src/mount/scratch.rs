@@ -3,30 +3,27 @@
 //!
 //! They live in the mount table's spill area (see `spill.rs`): the same
 //! per-instance `0700` directory under `$XDG_CACHE_HOME/duet/mounts/`,
-//! created `O_EXCL | O_NOFOLLOW`, mode `0600`, handled fd-relative, swept
-//! at startup if Duet crashed, and counted against the same byte budget
+//! created `O_EXCL | O_NOFOLLOW`, mode `0600`, unlinked before anything is
+//! written (nothing is left if Duet crashes), and counted against the same byte budget
 //! (`MountTableConfig::spill_budget`) and free-space floor as spill copies.
 //! A scratch file reserves its bytes before they are written
-//! ([`ScratchFile::grow_blocking`]) and gives them back, and is removed,
-//! when the last reference is dropped.
+//! ([`ScratchFile::grow_blocking`]) and gives them back when the last
+//! reference is dropped.
 //!
 //! Every call here blocks: use them from the blocking pool.
 
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use duet_types::{ErrorKind, Result, VfsError};
-use rustix::fs::{AtFlags, Mode as RMode, OFlags};
+use duet_types::Result;
 use tokio::runtime::Handle;
 
-use super::spill::{PendingRemovals, SpillArea};
-use crate::local::is_ui_thread;
+use super::spill::SpillArea;
 
 /// Where a provider may create scratch files: a handle on a mount table's
 /// spill area (handed to providers in `MountOptions::scratch`), or a
@@ -67,7 +64,6 @@ impl ScratchSpace {
         let area = Arc::new(SpillArea::new(
             Some(root),
             budget,
-            PendingRemovals::default(),
             Handle::try_current().ok(),
         ));
         ScratchSpace {
@@ -83,13 +79,11 @@ impl ScratchSpace {
 
     /// A new, empty scratch file with no bytes reserved yet. Blocking.
     pub fn create_blocking(&self) -> Result<ScratchFile> {
-        let (dir, name, display, fd) = self.area.create_private_file()?;
+        let (file, display) = self.area.create_unnamed("scratch")?;
         Ok(ScratchFile {
             area: self.area.clone(),
-            dir,
-            name,
             display,
-            file: File::from(fd),
+            file,
             reserved: AtomicU64::new(0),
             written: AtomicU64::new(0),
         })
@@ -101,8 +95,6 @@ impl ScratchSpace {
 /// refused.
 pub struct ScratchFile {
     area: Arc<SpillArea>,
-    dir: Arc<OwnedFd>,
-    name: String,
     display: PathBuf,
     file: File,
     reserved: AtomicU64,
@@ -173,44 +165,6 @@ impl Drop for ScratchFile {
         let cap = self.capacity();
         let unwritten = cap.saturating_sub(self.written.load(Ordering::SeqCst));
         self.area.release_bytes(cap, unwritten);
-        let dir = self.dir.clone();
-        let name = std::mem::take(&mut self.name);
-        // As a spill file's drop: on the area's runtime, else inline, but
-        // never as I/O on the UI thread.
-        match self.area.handle() {
-            Some(h) => {
-                h.spawn_blocking(move || {
-                    let _ = rustix::fs::unlinkat(&*dir, name.as_str(), AtFlags::empty());
-                });
-            }
-            None if is_ui_thread() => self.area.defer_removal(dir, name),
-            None => {
-                let _ = rustix::fs::unlinkat(&*dir, name.as_str(), AtFlags::empty());
-            }
-        }
-    }
-}
-
-impl SpillArea {
-    /// Creates `scratch-<k>.bin` (`0600`, `O_EXCL | O_NOFOLLOW`) in this
-    /// instance's directory. Blocking.
-    pub(crate) fn create_private_file(&self) -> Result<(Arc<OwnedFd>, String, PathBuf, OwnedFd)> {
-        let (dir, dir_path, k) = self.instance_for_scratch()?;
-        let name = format!("scratch-{k}.bin");
-        let fd = rustix::fs::openat(
-            &*dir,
-            name.as_str(),
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            RMode::from_raw_mode(0o600),
-        )
-        .map_err(|e| {
-            Box::new(VfsError::new(
-                ErrorKind::from_io_error(&io::Error::from(e)),
-                format!("cannot create {}: {e}", dir_path.join(&name).display()),
-            ))
-        })?;
-        let display = dir_path.join(&name);
-        Ok((dir, name, display, fd))
     }
 }
 
@@ -225,8 +179,9 @@ mod tests {
         let f = space.create_blocking().unwrap();
         let path = f.display.clone();
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        let st = f.file.metadata().unwrap();
+        assert_eq!(st.permissions().mode() & 0o777, 0o600);
+        assert!(!path.exists(), "unlinked at once");
         // Nothing reserved: writes are refused.
         assert!(f.write_at(b"x", 0).is_err());
         assert!(f.grow_blocking(4096).unwrap());
@@ -241,7 +196,6 @@ mod tests {
         assert_eq!(f.capacity(), 4096);
         drop(f);
         assert_eq!(space.bytes_in_use(), 0);
-        assert!(!path.exists(), "removed on drop");
     }
 
     /// Reserved but unwritten bytes still count against the free-space

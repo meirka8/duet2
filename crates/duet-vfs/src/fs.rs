@@ -53,6 +53,19 @@ impl From<VPath> for ConfineRoot {
     }
 }
 
+/// How the bytes of one file may be treated ([`FileSystem::content_traits`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentTraits {
+    /// Whether the content is genuine is only known once a stream of it
+    /// was read to its end (an encrypted archive member: wrong password,
+    /// tampering). The mount table reads such a file through before it
+    /// opens it as a container in place.
+    pub checked_at_end: bool,
+    /// The content is stored encrypted, or is inside something that is: a
+    /// decrypted copy must not be kept longer than it is in use.
+    pub confidential: bool,
+}
+
 /// A mounted filesystem backend: local disk, an archive opened as a
 /// directory, or a remote protocol (SFTP/FTP/WebDAV/S3/SMB).
 ///
@@ -105,6 +118,15 @@ pub trait FileSystem: Send + Sync {
     fn caps_for(&self, p: &VPath) -> Caps {
         let _ = p;
         self.caps()
+    }
+
+    /// What a caller must know before it opens `p` as a container and
+    /// reads it piecemeal, or keeps a copy of it. The provided body
+    /// ([`ContentTraits::default`]) is right for a backend that serves
+    /// plain files. A wrapper must forward it.
+    fn content_traits(&self, p: &VPath) -> ContentTraits {
+        let _ = p;
+        ContentTraits::default()
     }
 
     /// Where `p`'s content sits relative to other files in this backend, as

@@ -220,7 +220,11 @@ async fn encrypted_members_are_listed_and_need_a_password() {
         let _tab = w.table.mount(root.mount(), "tab").await.unwrap();
         assert_eq!(list(&*w.vfs, &root).await, vec!["dir", "hello.txt"]);
         let p = at(&root, "dir/big.txt");
-        assert_eq!(w.vfs.caps_for(&p), Caps::CHEAP_STAT, "no stream caps");
+        assert_eq!(
+            w.vfs.caps_for(&p),
+            Caps::CHEAP_STAT | Caps::RANDOM_READ,
+            "what its stream can do once opened"
+        );
         let err = w.vfs.open_read(&p).await.err().expect("needs a password");
         assert_eq!(err.kind(), ErrorKind::NeedsPassword, "{err}");
         assert_eq!(err.path(), Some(&p), "the error names the member");

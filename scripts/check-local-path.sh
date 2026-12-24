@@ -34,6 +34,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ALLOWED='
 crates/duet-archive/src/fs.rs | lookup | 1 | looked up in the archive index
 crates/duet-archive/src/fs.rs | caps_for | 1 | looked up in the archive index
+crates/duet-archive/src/fs.rs | content_traits | 1 | looked up in the archive index
 crates/duet-archive/src/fs.rs | read_locality | 1 | looked up in the archive index
 crates/duet-ops/src/anchor.rs | new | 1 | map key; anchor_of compares the mount too
 crates/duet-ops/src/anchor.rs | anchor_of | 1 | map key, looked up together with the mount

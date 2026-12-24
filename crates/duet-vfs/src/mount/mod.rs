@@ -23,8 +23,10 @@ mod leased;
 mod provider;
 mod router;
 mod scratch;
+mod secrets;
 mod spill;
 mod table;
+mod verify;
 
 pub use blocking::{BlockingSource, Cancelled};
 pub use busy::{BusyGuard, BusyMount};
@@ -36,6 +38,7 @@ pub use provider::{
 };
 pub use router::Vfs;
 pub use scratch::{ScratchFile, ScratchSpace};
+pub use secrets::PasswordCache;
 pub use spill::{
     default_spill_root, host_tag as spill_host_tag, sweep_stale as sweep_stale_spills,
 };
