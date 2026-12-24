@@ -929,7 +929,10 @@ enum Turn<'a> {
     Entry(EntryTurn<'a>),
 }
 
-/// The turn of one entry ([`OwnOutputs::entry_turns`]), held.
+/// The turn of one entry ([`OwnOutputs::entry_turns`]), held. Dropping
+/// it takes the entry's turn out of the map when no one else holds or
+/// waits for it; a waiter whose wait was cancelled may leave it there,
+/// for the next holder to take out.
 struct EntryTurn<'a> {
     turns: &'a Mutex<HashMap<(u64, u64), ReplaceTurn>>,
     /// The entry's `(dev, ino)`.
@@ -3593,10 +3596,11 @@ async fn replace_rename(
 /// put there, an inode renumbered since the check -- is swapped back too,
 /// and `None` asks the caller to look again from the start.
 ///
-/// A swap that is refused without having happened (a kernel older than
-/// the filesystem's support for it) is replaced by a rename over `dest`,
-/// on this device for the rest of the run: under the entry's turn that is
-/// as safe.
+/// A swap that is refused without having happened with a `Fatal` error
+/// (above all a kernel older than the filesystem's support for it) is
+/// replaced by a rename over `dest`, on this device for the rest of the
+/// run: under the entry's turn that is as safe. One refused because `dest`
+/// went away answers `None`, as above.
 ///
 /// The copy's inode is recorded as the job's before the swap, as
 /// [`publishing`] does for every rename. Whenever this returns an error,
@@ -3619,9 +3623,18 @@ async fn exchange_in(
             Ok(id) if inode_of(&id) == Some(mine) => {
                 // Nothing was swapped.
                 ctx.own.forget_inode(mine);
+                // `dest` went away since it was looked at: look again.
+                if e.kind() == ErrorKind::NotFound {
+                    return Ok(None);
+                }
                 if e.kind() != ErrorKind::Fatal {
                     return Err(e);
                 }
+                // Refused as unsupported (a kernel older than the
+                // filesystem's support for it, `EINVAL`) -- or any other
+                // error that does not say more (`Fatal`): this device
+                // renames over instead for the rest of the run, which costs
+                // only speed.
                 ctx.own.no_exchange.lock().unwrap().insert(mine.0);
                 return rename_over(ctx, step_index, from, dest).await.map(Some);
             }
