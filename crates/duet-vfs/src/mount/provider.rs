@@ -118,6 +118,11 @@ pub struct MountOptions {
     pub secrets: Option<Arc<dyn SecretSource>>,
     /// Cancels the open (parse and spill).
     pub cancel: CancelToken,
+    /// Where the provider may keep private scratch files (decompressed
+    /// data it caches). Filled in by the mount table from its spill area;
+    /// `None` when the table has none (no cache directory), and whatever
+    /// the caller put here is replaced.
+    pub scratch: Option<super::scratch::ScratchSpace>,
 }
 
 impl fmt::Debug for MountOptions {
@@ -125,6 +130,7 @@ impl fmt::Debug for MountOptions {
         f.debug_struct("MountOptions")
             .field("secrets", &self.secrets.is_some())
             .field("cancel", &self.cancel.is_cancelled())
+            .field("scratch", &self.scratch.is_some())
             .finish()
     }
 }
