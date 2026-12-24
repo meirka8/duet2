@@ -2382,6 +2382,11 @@ impl Workspace {
     /// (every built-in handler is an intentional stub). Anything not
     /// covered here is a real registered command with no implementation
     /// yet, reported via a toast rather than silently doing nothing.
+    ///
+    /// The workspace is being updated while this runs, so a view that may
+    /// update or read the workspace back (the command line, the viewer)
+    /// is reached through [`update_after`], never `Entity::update`: GPUI
+    /// panics on the second borrow.
     pub(crate) fn dispatch_palette_command(
         &mut self,
         id: &CommandId,
@@ -2399,8 +2404,9 @@ impl Workspace {
                 true
             }
             "cmdline.execute" => {
-                self.command_line
-                    .update(cx, |cl, cx| cl.execute(false, window, cx));
+                update_after(&self.command_line, window, cx, |cl, window, cx| {
+                    cl.execute(false, window, cx);
+                });
                 true
             }
             "cmdline.insert_name" => {
@@ -2431,8 +2437,9 @@ impl Workspace {
                 true
             }
             "cmdline.complete" => {
-                self.command_line
-                    .update(cx, |cl, cx| cl.complete(false, window, cx));
+                update_after(&self.command_line, window, cx, |cl, window, cx| {
+                    cl.complete(false, window, cx);
+                });
                 true
             }
             "cmdline.clear" => {
@@ -2517,8 +2524,16 @@ impl Workspace {
                 true
             }
             other if other.starts_with("view.") => match self.viewer.clone() {
+                // `view.close` and `view.next_file`/`prev_file` update the
+                // workspace, and `view.search` keeps the focus it takes.
                 Some(viewer) => {
-                    viewer.update(cx, |viewer, cx| viewer.run_command(other, window, cx))
+                    let (id, title) = (other.to_string(), title.to_string());
+                    update_after(&viewer, window, cx, move |viewer, window, cx| {
+                        if !viewer.run_command(&id, window, cx) {
+                            notify_unwired(&title, window, cx);
+                        }
+                    });
+                    true
                 }
                 None => {
                     window.push_notification(
@@ -2676,10 +2691,7 @@ impl Workspace {
             _ => false,
         };
         if !handled {
-            window.push_notification(
-                Notification::info(format!("\u{201c}{title}\u{201d} isn't wired up yet.")),
-                cx,
-            );
+            notify_unwired(title, window, cx);
         }
         self.close_command_palette(window, cx);
     }
@@ -4204,13 +4216,7 @@ impl Workspace {
         if self.viewer.take().is_none() {
             return;
         }
-        let previous = self.viewer_previous_focus.take();
-        if self.command_palette.is_some() {
-            // `view.close` from the palette: the palette closes right
-            // after this and would otherwise refocus the gone viewer.
-            self.palette_previous_focus = previous.clone();
-        }
-        match previous {
+        match self.viewer_previous_focus.take() {
             Some(handle) => window.focus(&handle),
             None => self.focus_active_panel(window, cx),
         }
@@ -6860,6 +6866,29 @@ fn operation_manager_overlay(
         )
 }
 
+/// Updates `entity` once every update now in progress has ended (and, for
+/// a palette command, the palette has closed and given its focus back), so
+/// that `f` may update the workspace.
+fn update_after<T: 'static>(
+    entity: &Entity<T>,
+    window: &Window,
+    cx: &mut App,
+    f: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+) {
+    let entity = entity.clone();
+    window.defer(cx, move |window, cx| {
+        entity.update(cx, |this, cx| f(this, window, cx));
+    });
+}
+
+/// Says that the palette's `title` has no implementation yet.
+fn notify_unwired(title: &str, window: &mut Window, cx: &mut App) {
+    window.push_notification(
+        Notification::info(format!("\u{201c}{title}\u{201d} isn't wired up yet.")),
+        cx,
+    );
+}
+
 /// T-5.2.4's error/skip report overlay -- same `.occlude()`-backdrop/card
 /// shape and same `.on_mouse_down_out` close as `operation_manager_overlay`
 /// (see `command_palette_overlay`'s own doc comment for the full
@@ -8694,6 +8723,224 @@ mod tests {
                     "confirming the top \"tab.new\" search result must dispatch it for real"
                 );
                 assert!(ws.command_palette.is_none());
+            });
+        });
+    }
+
+    // -- palette commands that come back to the workspace ----------------
+
+    /// Runs `id` as a click or Enter in the open palette does: from inside
+    /// an update of the palette's list.
+    #[track_caller]
+    fn run_from_palette(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, id: &str) {
+        workspace.update_in(vcx, |ws, window, cx| ws.open_command_palette(window, cx));
+        confirm_in_palette(workspace, vcx, id);
+    }
+
+    /// The second half of [`run_from_palette`], with the palette open.
+    #[track_caller]
+    fn confirm_in_palette(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, id: &str) {
+        let state = workspace
+            .read_with(vcx, |ws, _| ws.command_palette.clone())
+            .expect("just opened");
+        state.update_in(vcx, |state, window, cx| {
+            let delegate = state.delegate_mut();
+            let row = delegate.match_index_of(id).expect("listed unfiltered");
+            delegate.set_selected_index(Some(duet_widgets::list::IndexPath::new(row)), window, cx);
+            delegate.confirm(false, window, cx);
+        });
+        workspace.read_with(vcx, |ws, _| assert!(ws.command_palette.is_none(), "{id}"));
+    }
+
+    /// No application is installed, so nothing is ever launched.
+    fn install_no_applications(vcx: &mut VisualTestContext) {
+        let tables = launcher::LaunchTables::from_parts(
+            duet_meta::MimeDb::default(),
+            duet_meta::AssociationDb::load(&[], vec![], &[]),
+        );
+        vcx.update(|_, cx| cx.set_global(launcher::TestLaunchTables(Arc::new(tables))));
+    }
+
+    /// What is open when the palette is.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Behind {
+        Panels,
+        Viewer,
+        QuickViewAndOperationManager,
+    }
+
+    /// Every command of the catalogue runs from the palette without a
+    /// panic, with `line` in the command line and `behind` open.
+    fn every_command_runs_from_the_palette(cx: &mut TestAppContext, line: &str, behind: Behind) {
+        with_workspace(cx, |workspace, vcx| {
+            install_fake_drives(&workspace, vcx, vec![]);
+            install_no_applications(vcx);
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                std::fs::write(dir.path().join(name), name).unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let ids: Vec<CommandId> = workspace.read_with(vcx, |ws, _| {
+                ws.palette_index.iter().map(|e| e.id.clone()).collect()
+            });
+            assert!(ids.len() > 50);
+            for id in &ids {
+                // Back to the starting point, whatever the last one did. One
+                // update up to the open palette: each costs a frame.
+                let ready = workspace.update_in(vcx, |ws, window, cx| {
+                    window.clear_notifications(cx);
+                    ws.trash_dialog = None;
+                    ws.drive_menu = None;
+                    ws.hotlist = None;
+                    ws.search_dialog = None;
+                    ws.open_with = None;
+                    ws.last_active_side = PanelSide::Left;
+                    // Nothing runs in a folder that is not the test's own.
+                    let table = ws.left_panel.read(cx).active_table().clone();
+                    if table.read(cx).local_dir() != Some(dir.path()) {
+                        ws.navigate_panel_to_path(
+                            PanelSide::Left,
+                            dir.path().to_path_buf(),
+                            window,
+                            cx,
+                        );
+                    }
+                    ws.command_line.update(cx, |cl, cx| {
+                        cl.replace_text(line.to_string(), window, cx);
+                    });
+                    let ready = match behind {
+                        Behind::Panels => {
+                            ws.viewer = None;
+                            ws.quick_view = None;
+                            true
+                        }
+                        Behind::Viewer => {
+                            ws.quick_view = None;
+                            ws.viewer.is_some()
+                        }
+                        Behind::QuickViewAndOperationManager => {
+                            ws.viewer = None;
+                            ws.quick_view.is_some() && ws.operation_manager.is_some()
+                        }
+                    };
+                    if ready {
+                        ws.open_command_palette(window, cx);
+                    }
+                    ready
+                });
+                if !ready {
+                    focus_left_panel_at(&workspace, vcx, dir.path());
+                    let table = active_table_on(&workspace, vcx, PanelSide::Left);
+                    wait_until(vcx, |vcx| {
+                        table.update(vcx, |table, cx| {
+                            table.select_file_by_name("b.txt", cx);
+                            table.cursor_file_name(cx).as_deref() == Some("b.txt")
+                        })
+                    });
+                    workspace.update_in(vcx, |ws, window, cx| {
+                        if behind == Behind::Viewer {
+                            ws.open_viewer(window, cx);
+                            assert!(ws.viewer.is_some(), "before {id}");
+                        } else {
+                            if ws.quick_view.is_none() {
+                                ws.toggle_quick_view(window, cx);
+                            }
+                            ws.open_operation_manager(window, cx);
+                            assert!(ws.quick_view.is_some(), "before {id}");
+                        }
+                        ws.open_command_palette(window, cx);
+                    });
+                }
+                workspace.read_with(vcx, |ws, cx| {
+                    let cl = ws.command_line.read(cx);
+                    assert_eq!(cl.value(cx), line, "before {id}");
+                    assert!(cl.answer_entity().is_none(), "before {id}");
+                });
+                confirm_in_palette(&workspace, vcx, id.as_str());
+                vcx.run_until_parked();
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn every_command_runs_from_the_palette_with_an_empty_command_line(cx: &mut TestAppContext) {
+        every_command_runs_from_the_palette(cx, "", Behind::Panels);
+    }
+
+    /// `cd .` goes back to the workspace as every command line does, and
+    /// starts no process.
+    #[gpui::test]
+    fn every_command_runs_from_the_palette_with_text_in_the_command_line(cx: &mut TestAppContext) {
+        every_command_runs_from_the_palette(cx, "cd .", Behind::QuickViewAndOperationManager);
+    }
+
+    #[gpui::test]
+    fn every_command_runs_from_the_palette_over_the_viewer(cx: &mut TestAppContext) {
+        every_command_runs_from_the_palette(cx, "cd .", Behind::Viewer);
+    }
+
+    #[gpui::test]
+    fn the_palette_completes_and_executes_the_command_line(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (dir, dir_str) = canonical_tempdir();
+            std::fs::create_dir(dir.path().join("photos")).unwrap();
+            focus_left_panel_at(&workspace, vcx, Path::new(&dir_str));
+            let cl = workspace.read_with(vcx, |ws, _| ws.command_line.clone());
+            cl.update_in(vcx, |cl, window, cx| {
+                cl.replace_text("cd pho".into(), window, cx);
+            });
+            run_from_palette(&workspace, vcx, "cmdline.complete");
+            wait_until(vcx, |vcx| {
+                cl.read_with(vcx, |cl, cx| cl.value(cx) == "cd photos/")
+            });
+            run_from_palette(&workspace, vcx, "cmdline.execute");
+            let table = active_table_on(&workspace, vcx, PanelSide::Left);
+            table.read_with(vcx, |t, _| {
+                assert_eq!(
+                    t.local_dir(),
+                    Some(Path::new(&dir_str).join("photos").as_path())
+                );
+            });
+            cl.read_with(vcx, |cl, cx| assert_eq!(cl.value(cx), ""));
+        });
+    }
+
+    #[gpui::test]
+    fn the_palette_moves_searches_and_closes_the_viewer(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["a.txt", "b.txt"] {
+                std::fs::write(dir.path().join(name), name).unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = active_table_on(&workspace, vcx, PanelSide::Left);
+            table.update(vcx, |t, cx| t.select_file_by_name("a.txt", cx));
+            workspace.update_in(vcx, |ws, window, cx| ws.open_viewer(window, cx));
+            let viewer = workspace
+                .read_with(vcx, |ws, _| ws.viewer.clone())
+                .expect("the viewer is open");
+            draw(vcx);
+
+            for (id, name) in [("view.next_file", "b.txt"), ("view.prev_file", "a.txt")] {
+                run_from_palette(&workspace, vcx, id);
+                table.read_with(vcx, |t, cx| {
+                    assert_eq!(t.cursor_file_name(cx).as_deref(), Some(name), "{id}");
+                });
+            }
+
+            run_from_palette(&workspace, vcx, "view.search");
+            draw(vcx);
+            let handle = viewer.read_with(vcx, |v, cx| v.focus_handle(cx));
+            vcx.update(|window, _| {
+                assert!(!handle.is_focused(window), "the find field has the focus");
+            });
+
+            run_from_palette(&workspace, vcx, "view.close");
+            workspace.read_with(vcx, |ws, _| assert!(ws.viewer.is_none()));
+            let panel =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+            vcx.update(|window, _| {
+                assert!(panel.is_focused(window), "back in the panel");
             });
         });
     }
@@ -20689,10 +20936,8 @@ mod tests {
                 if !ready {
                     decoy.enter(&workspace, vcx, PanelSide::Left);
                 }
-                // One update per command, so one frame at most. The other
-                // command-line commands read the workspace back, which the
-                // palette's dispatch is updating; the command line's own
-                // test covers them.
+                take_refusal(vcx);
+                // One update per command, so one frame at most.
                 workspace.update_in(vcx, |ws, window, cx| {
                     window.clear_notifications(cx);
                     ws.palette_target_panel = PanelSide::Left;
@@ -20700,8 +20945,23 @@ mod tests {
                     ws.trash_dialog = None;
                     ws.drive_menu = None;
                     ws.hotlist = None;
-                    if !id.as_str().starts_with("cmdline.") || id.as_str().contains("insert") {
-                        ws.dispatch_palette_command(id, id.as_str(), window, cx);
+                    // Run in the real folder, it would delete the decoy.
+                    ws.command_line.update(cx, |cl, cx| {
+                        cl.replace_text("rm a.txt".into(), window, cx);
+                    });
+                    ws.dispatch_palette_command(id, id.as_str(), window, cx);
+                });
+                if id.as_str() == "cmdline.execute" {
+                    assert_eq!(take_refusal(vcx), Some(LocalAction::RunCommand));
+                }
+                // Whatever ran would be in the history, and have an answer
+                // field, before its process did anything.
+                workspace.read_with(vcx, |ws, cx| {
+                    let cl = ws.command_line.read(cx);
+                    assert_eq!(cl.history().len(), 0, "{id}");
+                    assert!(cl.answer_entity().is_none(), "{id}");
+                    if id.as_str() != "cmdline.clear" {
+                        assert_eq!(cl.value(cx), "rm a.txt", "{id}");
                     }
                 });
                 assert_nothing_started(&workspace, vcx, id.as_str());
