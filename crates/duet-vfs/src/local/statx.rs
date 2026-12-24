@@ -242,23 +242,50 @@ pub fn device_of(
     Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), mount_id))
 }
 
-/// The device and inode of `name` itself (a symlink is not followed), and
-/// whether it is a directory, from a `statx` that asks for nothing else.
+/// The device and inode of `name` itself (a symlink is not followed),
+/// whether it is a directory, and when it was made, from a `statx` that asks
+/// for nothing else.
 pub fn entry_identity(
     dir_fd: impl AsFd,
     name: impl rustix::path::Arg,
-) -> Result<(u64, Option<u64>, Option<bool>), Errno> {
+) -> Result<crate::EntryIdentity, Errno> {
     guard::assert_not_ui_thread();
     let st = fs::statx(
         dir_fd.as_fd(),
         name,
         AtFlags::STATX_DONT_SYNC | AtFlags::SYMLINK_NOFOLLOW,
-        fs::StatxFlags::INO | fs::StatxFlags::TYPE,
+        fs::StatxFlags::INO | fs::StatxFlags::TYPE | fs::StatxFlags::BTIME,
     )?;
-    let ino = (st.stx_mask & fs::StatxFlags::INO.bits() != 0).then_some(st.stx_ino);
-    let is_dir = (st.stx_mask & fs::StatxFlags::TYPE.bits() != 0)
-        .then(|| fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory);
-    Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), ino, is_dir))
+    Ok(identity_of(&st))
+}
+
+/// What the open file or folder `fd` is, asked of the descriptor itself:
+/// no path is looked up.
+pub fn opened_identity(fd: impl AsFd) -> Result<crate::EntryIdentity, Errno> {
+    guard::assert_not_ui_thread();
+    let st = fs::statx(
+        fd.as_fd(),
+        "",
+        AtFlags::STATX_DONT_SYNC | AtFlags::EMPTY_PATH,
+        fs::StatxFlags::INO | fs::StatxFlags::TYPE | fs::StatxFlags::BTIME,
+    )?;
+    Ok(identity_of(&st))
+}
+
+/// The answer to a `statx` that asked for `INO | TYPE | BTIME`.
+fn identity_of(st: &rustix::fs::Statx) -> crate::EntryIdentity {
+    let got = |flag: fs::StatxFlags| st.stx_mask & flag.bits() != 0;
+    crate::EntryIdentity {
+        dev: Some(fs::makedev(st.stx_dev_major, st.stx_dev_minor)),
+        ino: got(fs::StatxFlags::INO).then_some(st.stx_ino),
+        is_dir: got(fs::StatxFlags::TYPE).then(|| {
+            fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory
+        }),
+        // The root folder of a FAT drive answers 0.
+        born: got(fs::StatxFlags::BTIME)
+            .then(|| statx_ts(st.stx_btime))
+            .filter(|born| born.secs > 0),
+    }
 }
 
 #[cfg(test)]

@@ -62,6 +62,15 @@ pub(super) fn entry_is_only_a_name(f_type: i64) -> bool {
 
 /// `MSDOS_SUPER_MAGIC`: FAT12, FAT16 and FAT32.
 const FAT: i64 = 0x4d44;
+/// `EXFAT_SUPER_MAGIC`.
+const EXFAT: i64 = 0x2011_bab0;
+
+/// Whether, on this filesystem, an entry has no number of its own: the
+/// kernel gives it one when it loads it, and another one when it loads it
+/// again after dropping it from its cache.
+pub(super) fn numbers_change(f_type: i64) -> bool {
+    matches!(f_type, FAT | EXFAT)
+}
 
 /// Flushes the open file or folder `fd`: `fsync`, and for a folder on FAT
 /// `syncfs` first.

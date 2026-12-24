@@ -52,10 +52,10 @@ use std::ffi::OsStr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use duet_types::{ErrorKind, Result, UnixPathBuf, VPath, VfsError};
+use duet_types::{ErrorKind, Result, Timestamp, UnixPathBuf, VPath, VfsError};
 use rustix::fs::{self, CWD, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 
@@ -143,12 +143,32 @@ impl Loc {
 #[derive(Debug, Clone, Default)]
 pub struct Roots(Vec<Root>);
 
-/// One root: its path and, when known, the folder it must still be
-/// (`st_dev`, `st_ino` of what the path resolves to).
+/// One root: its path and, when known, the folder it must still be (what
+/// the path resolves to).
 #[derive(Debug, Clone)]
 struct Root {
     path: UnixPathBuf,
-    identity: Option<(u64, u64)>,
+    identity: Option<Recorded>,
+    /// Set by the first call below this root that was let through; shared
+    /// by the clones of the view.
+    held: Arc<OnceLock<Option<Held>>>,
+}
+
+/// The folder a root was when the job was planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Recorded {
+    dev: u64,
+    ino: u64,
+    born: Option<Timestamp>,
+}
+
+/// A folder whose number the kernel cannot change while this lives, on a
+/// filesystem that otherwise would ([`hold`]).
+#[derive(Debug)]
+struct Held {
+    dev: u64,
+    ino: u64,
+    _watch: OwnedFd,
 }
 
 impl Roots {
@@ -162,7 +182,14 @@ impl Roots {
             .filter(|r| r.path.mount().is_local())
             .map(|r| Root {
                 path: r.path.inner().clone(),
-                identity: r.identity.and_then(|id| id.dev.zip(id.ino)),
+                identity: r.identity.and_then(|id| {
+                    Some(Recorded {
+                        dev: id.dev?,
+                        ino: id.ino?,
+                        born: id.born,
+                    })
+                }),
+                held: Arc::default(),
             })
             .collect();
         out.sort_by(|a, b| (a.path.as_str(), a.identity).cmp(&(b.path.as_str(), b.identity)));
@@ -226,15 +253,8 @@ fn resolve_beneath(root: &Root, folders: &[&str], name: &str, p: &VPath) -> Resu
         Mode::empty(),
     )
     .map_err(|e| rustix_err("openat(root)", p, e))?;
-    if let Some((dev, ino)) = root.identity {
-        let st = fs::fstat(&root_fd).map_err(|e| rustix_err("fstat(root)", p, e))?;
-        if (st.st_dev, st.st_ino) != (dev, ino) {
-            return Err(refused(
-                p,
-                "the folder the job works in has been replaced since the job \
-                 was planned",
-            ));
-        }
+    if let Some(recorded) = root.identity {
+        check_root(&root_fd, recorded, &root.held, numbers_change, p)?;
     }
     let dir = if folders.is_empty() {
         root_fd
@@ -245,6 +265,114 @@ fn resolve_beneath(root: &Root, folders: &[&str], name: &str, p: &VPath) -> Resu
         dir: Some(Arc::new(dir)),
         name: PathBuf::from(OsStr::from_bytes(name.as_bytes())),
     })
+}
+
+/// The number of the root folder of a FAT or exFAT drive, the one folder
+/// there that has a number of its own. Its time of birth is none (FAT) or
+/// the time it was mounted (exFAT).
+const FAT_ROOT: u64 = 1;
+
+/// Whether folders on the filesystem of `fd` get another number while they
+/// exist (FAT, exFAT).
+fn numbers_change(fd: &OwnedFd) -> bool {
+    fs::fstatfs(fd).is_ok_and(|statfs| super::settle::numbers_change(statfs.f_type))
+}
+
+const REPLACED: &str = "the folder the job works in has been replaced since the job was planned";
+
+/// `Err` unless the opened `root` is the folder the job was planned for.
+/// Everything is asked of the descriptor the call then works in; the path
+/// is not looked up again.
+///
+/// Where `numbers_change` the first call decides by [`still_the_folder`] and
+/// then keeps the folder's number ([`hold`]), which from there on is the
+/// only thing that counts. Without that a job on a FAT or exFAT drive stops
+/// half way, every remaining item refused, as soon as the kernel drops the
+/// folder from its cache and loads it again.
+fn check_root(
+    root: &OwnedFd,
+    recorded: Recorded,
+    held: &OnceLock<Option<Held>>,
+    numbers_change: impl Fn(&OwnedFd) -> bool,
+    p: &VPath,
+) -> Result<()> {
+    if let Some(Some(held)) = held.get() {
+        let st = fs::fstat(root).map_err(|e| rustix_err("fstat(root)", p, e))?;
+        if (st.st_dev, st.st_ino) == (held.dev, held.ino) {
+            return Ok(());
+        }
+        return Err(refused(p, REPLACED));
+    }
+    still_the_folder(root, recorded, &numbers_change, p)?;
+    if held.get().is_none() {
+        // Of two calls at once the second's is dropped: both had the folder
+        // open, so both saw one number.
+        let _ = held.set(if numbers_change(root) {
+            hold(root)
+        } else {
+            None
+        });
+    }
+    Ok(())
+}
+
+/// Keeps the number of the open folder `dir`: an inotify watch holds what it
+/// watches in the kernel's cache. Unlike an open descriptor it does not keep
+/// the drive from being unmounted, say while the job is paused. `None` when
+/// there is no watch to be had (the user's limit, no `/proc`): the folder is
+/// then compared as at first, every time.
+fn hold(dir: &OwnedFd) -> Option<Held> {
+    use rustix::fs::inotify;
+    let st = fs::fstat(dir).ok()?;
+    if st.st_ino == FAT_ROOT {
+        return None;
+    }
+    let watch =
+        inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK).ok()?;
+    // An event that comes at most once: nobody reads them.
+    let flags = inotify::WatchFlags::DELETE_SELF | inotify::WatchFlags::ONLYDIR;
+    let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+    inotify::add_watch(&watch, path, flags).ok()?;
+    Some(Held {
+        dev: st.st_dev,
+        ino: st.st_ino,
+        _watch: watch,
+    })
+}
+
+/// `Err` unless the opened `root` is the folder `recorded`: the same device
+/// and number, or, where `numbers_change`, the same device and time of
+/// birth.
+///
+/// FAT keeps the time of birth to 10 ms, so folders made in one go can share
+/// it. exFAT sets it anew whenever an entry is renamed in the folder (Linux
+/// 6.6 to 6.18): there another one does not say that the folder is another.
+fn still_the_folder(
+    root: &OwnedFd,
+    recorded: Recorded,
+    numbers_change: impl Fn(&OwnedFd) -> bool,
+    p: &VPath,
+) -> Result<()> {
+    let st = fs::fstat(root).map_err(|e| rustix_err("fstat(root)", p, e))?;
+    if (st.st_dev, st.st_ino) == (recorded.dev, recorded.ino) {
+        return Ok(());
+    }
+    if st.st_dev != recorded.dev
+        || recorded.ino == FAT_ROOT
+        || st.st_ino == FAT_ROOT
+        || !numbers_change(root)
+    {
+        return Err(refused(p, REPLACED));
+    }
+    let now = super::statx::opened_identity(root).map_err(|e| rustix_err("statx(root)", p, e))?;
+    match (recorded.born, now.born) {
+        (Some(then), Some(now)) if then == now => Ok(()),
+        _ => Err(refused(
+            p,
+            "the drive does not say whether the folder the job works in is \
+             still the one it was planned for",
+        )),
+    }
 }
 
 /// Opens `folders` (relative to `root`, no `..`) as an `O_PATH` folder
@@ -461,6 +589,7 @@ mod tests {
             dev: Some(meta.dev()),
             ino: Some(meta.ino()),
             is_dir: Some(true),
+            born: None,
         };
         let recorded = Roots::new(&[crate::ConfineRoot {
             path: vp(&root),
@@ -474,6 +603,129 @@ mod tests {
         assert!(err.to_string().contains("replaced"), "{err}");
         let trusted = Roots::new(&[vp(&root).into()]);
         assert!(trusted.resolve(&vp(&root.join("x"))).unwrap().is_beneath());
+    }
+
+    /// On FAT and exFAT a folder gets another number whenever the kernel
+    /// loads it again: there, and only there, its time of birth says that it
+    /// is the same one. A folder that took its place, through a symlink or
+    /// not, is refused, and so is anything whose birth is not known.
+    #[test]
+    fn a_folder_that_only_got_another_number_is_known_by_its_birth() {
+        let base = TempDir::new().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let open = || {
+            fs::openat(
+                CWD,
+                &root,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap()
+        };
+        let is = super::super::statx::opened_identity(open()).unwrap();
+        let recorded = Recorded {
+            dev: is.dev.unwrap(),
+            ino: is.ino.unwrap(),
+            born: Some(is.born.expect("a time of birth (tmpfs, ext4, btrfs, xfs)")),
+        };
+        // As if the folder had another number when the job was planned.
+        let renumbered = Recorded {
+            ino: recorded.ino + 1000,
+            ..recorded
+        };
+        let p = vp(&root.join("x"));
+        let check = |recorded, fat: bool| still_the_folder(&open(), recorded, |_| fat, &p);
+        assert!(check(recorded, false).is_ok());
+        assert!(check(recorded, true).is_ok());
+        assert!(check(renumbered, true).is_ok());
+        let refused = |recorded, fat, why: &str| {
+            let err = check(recorded, fat).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Fatal);
+            assert!(err.to_string().contains(why), "{err}");
+        };
+        refused(renumbered, false, "replaced");
+        let elsewhere = Recorded {
+            dev: recorded.dev + 1,
+            ..renumbered
+        };
+        refused(elsewhere, true, "replaced");
+        let drive_root = Recorded {
+            ino: FAT_ROOT,
+            ..recorded
+        };
+        refused(drive_root, true, "replaced");
+        let unborn = Recorded {
+            born: None,
+            ..renumbered
+        };
+        refused(unborn, true, "does not say");
+
+        std::fs::rename(&root, base.path().join("root.old")).unwrap();
+        // Another time of birth, whatever the clock's step.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), &root).unwrap();
+        refused(recorded, false, "replaced");
+        refused(recorded, true, "does not say");
+        std::fs::remove_file(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        refused(recorded, true, "does not say");
+        assert!(super::super::settle::numbers_change(0x4d44));
+        assert!(super::super::settle::numbers_change(0x2011_bab0));
+        assert!(!numbers_change(&open()));
+    }
+
+    /// Birth is asked once. From then on the folder keeps its number, and
+    /// one made in the same instant that takes its place is not it.
+    #[test]
+    fn a_folder_let_through_once_is_known_by_its_number_alone() {
+        let base = TempDir::new().unwrap();
+        let open = |name: &str| {
+            fs::openat(
+                CWD,
+                base.path().join(name),
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap()
+        };
+        let make = |name: String| {
+            std::fs::create_dir(base.path().join(&name)).unwrap();
+            super::super::statx::opened_identity(open(&name)).unwrap()
+        };
+        let twins = (0..2000).find_map(|i| {
+            let (a, b) = (make(format!("a{i}")), make(format!("b{i}")));
+            (a.born.is_some() && a.born == b.born).then_some((i, a))
+        });
+        let Some((i, a)) = twins else {
+            eprintln!("skipped: no two folders with one time of birth");
+            return;
+        };
+        let (mine, twin) = (open(&format!("a{i}")), open(&format!("b{i}")));
+        let recorded = Recorded {
+            dev: a.dev.unwrap(),
+            ino: a.ino.unwrap() + 1_000_000,
+            born: a.born,
+        };
+        let p = vp(&base.path().join("x"));
+        let held = OnceLock::new();
+        let check = |fd| check_root(fd, recorded, &held, |_| true, &p);
+        assert!(check(&mine).is_ok());
+        assert!(matches!(held.get(), Some(Some(_))), "a watch (inotify)");
+        assert!(check(&mine).is_ok());
+        let err = check(&twin).unwrap_err();
+        assert!(err.to_string().contains("replaced"), "{err}");
+        // Nothing is kept where numbers stay, or for a folder refused.
+        let held = OnceLock::new();
+        assert!(check_root(&mine, recorded, &held, |_| false, &p).is_err());
+        assert!(held.get().is_none());
+        let as_is = Recorded {
+            ino: a.ino.unwrap(),
+            ..recorded
+        };
+        assert!(check_root(&mine, as_is, &held, |_| false, &p).is_ok());
+        assert!(matches!(held.get(), Some(None)));
     }
 
     #[test]

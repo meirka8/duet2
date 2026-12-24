@@ -505,8 +505,9 @@ pub(crate) fn needs_durable_publish(plan: &Plan) -> bool {
 }
 
 /// A path as [`OwnOutputs`] files it: a hash of its mount and its path
-/// with case folded, so that `README.md` and `readme.md` -- one entry on a
-/// filesystem that ignores case -- share a key. A key only answers "may
+/// with case folded and the dots at the end of each name dropped, so that
+/// `README.md` and `readme.md` (one entry on a filesystem that ignores
+/// case), or `notes.` and `notes` (one on FAT and exFAT), share a key. A key only answers "may
 /// these two names be one entry?"; an exact check (path or inode) follows,
 /// and the inode set catches what no key can (Unicode normalisation,
 /// `ς`/`σ`). Eight bytes, however long the path.
@@ -514,8 +515,15 @@ fn own_key(path: &VPath) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.mount().hash(&mut hasher);
-    for c in path.inner().as_str().chars().flat_map(char::to_lowercase) {
-        c.hash(&mut hasher);
+    for name in path.inner().components() {
+        '/'.hash(&mut hasher);
+        for c in name
+            .trim_end_matches('.')
+            .chars()
+            .flat_map(char::to_lowercase)
+        {
+            c.hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -536,6 +544,19 @@ struct ClaimedIndex {
 
 /// One destination folder's replace turn ([`OwnOutputs::replace_turns`]).
 type ReplaceTurn = Arc<tokio::sync::Mutex<()>>;
+
+/// What a destination folder's turn is known by
+/// ([`OwnOutputs::replace_turns`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FolderKey {
+    /// Its `(dev, ino)`.
+    Number(u64, u64),
+    /// Its path, as [`own_key`] has it.
+    Path(u64),
+    /// It cannot be told apart: one turn for the whole mount
+    /// ([`folder_fallback_key`]).
+    Mount(u64),
+}
 
 /// What one `execute()` run has written where -- the memory behind "a job
 /// never overwrites its own output" (module doc comment). Constructed
@@ -562,13 +583,13 @@ struct OwnOutputs {
     /// it, two items that a filesystem folds onto one name, meeting a file
     /// that was already there, both found "not the job's" and both
     /// replaced it: the second replaced the first item's copy. Keyed by
-    /// the identity of the destination folder alone (so `Docs/` and
+    /// the identity of the destination folder alone ([`FolderKey`]; so `Docs/` and
     /// `docs/` on a filesystem that makes them one folder share it). Not
     /// by name: which names a filesystem makes one entry cannot be listed
     /// (case, Unicode normalisation, vfat's trailing dots and 8.3
     /// aliases...), so every replace in one folder takes its turn, and
     /// different folders replace in parallel.
-    replace_turns: Mutex<HashMap<(u64, u64), ReplaceTurn>>,
+    replace_turns: Mutex<HashMap<FolderKey, ReplaceTurn>>,
     /// The same turn, on a filesystem whose entries keep their numbers and
     /// can be swapped atomically ([`FileSystem::exchange_replace_supported`]),
     /// keyed by the identity of the entry being replaced instead of its
@@ -924,9 +945,7 @@ enum Turn<'a> {
     /// follow (a no-replace rename, a `mkdir`, a `link`).
     Vacant,
     /// The turn of `dest`'s folder.
-    Folder {
-        _held: tokio::sync::OwnedMutexGuard<()>,
-    },
+    Folder { _held: FolderTurn },
     /// The turn of the entry at `dest`, which was still there once it was
     /// held.
     Entry(EntryTurn<'a>),
@@ -1067,41 +1086,45 @@ async fn owned_under(
 /// trailing dots, 8.3 aliases), and a probe error on one twin but not the
 /// other must not split them; serialising only the overwrite path on such
 /// a mount is the safe answer.
-fn folder_fallback_key(dir: &VPath) -> (u64, u64) {
+fn folder_fallback_key(dir: &VPath) -> FolderKey {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     dir.mount().hash(&mut hasher);
-    (u64::MAX, hasher.finish())
+    FolderKey::Mount(hasher.finish())
 }
 
 /// The identity key of `dest`'s folder, probed now (one bare
-/// `entry_identity`): never cached, so a folder whose inode was renumbered
-/// during the job (vfat after an eviction) cannot leave two twins with two
-/// keys from two different moments.
-async fn folder_key(ctx: &ExecutorContext, dest: &VPath) -> (u64, u64) {
+/// `entry_identity`) and never cached.
+async fn folder_key(ctx: &ExecutorContext, dest: &VPath) -> FolderKey {
     let Some(dir) = dest.parent() else {
-        return (u64::MAX, 0);
+        return FolderKey::Mount(0);
     };
-    match ctx
-        .fs
-        .entry_identity(&dir)
-        .await
-        .ok()
-        .as_ref()
-        .and_then(inode_of)
-    {
-        Some(id) => id,
-        None => folder_fallback_key(&dir),
+    match ctx.fs.entry_identity(&dir).await {
+        Ok(id) => match inode_of(&id) {
+            Some((dev, ino)) => FolderKey::Number(dev, ino),
+            None => folder_fallback_key(&dir),
+        },
+        Err(_) => folder_fallback_key(&dir),
     }
 }
 
+/// The turn of a destination folder, held.
+struct FolderTurn {
+    _folder: tokio::sync::OwnedMutexGuard<()>,
+    _path: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
 /// Holds the replace turn of `dest`'s folder: keyed by the folder's
-/// identity alone. The identity is probed again once the turn is held, and
-/// a turn taken under a key that is no longer the folder's is let go and
-/// taken again under the current one.
-async fn folder_turn(ctx: &ExecutorContext, dest: &VPath) -> tokio::sync::OwnedMutexGuard<()> {
-    let mut key = folder_key(ctx, dest).await;
-    loop {
+/// identity. The identity is probed again once the turn is held, and a turn
+/// taken under a key that is no longer the folder's is let go and taken
+/// again under the current one.
+///
+/// The folder's path is a second turn, taken after the first: FAT and exFAT
+/// can give the folder another number while the turn is held, and a twin that
+/// then asks for the new number still waits here. (No deadlock: whoever
+/// holds a path's turn waits for no other.)
+async fn folder_turn(ctx: &ExecutorContext, dest: &VPath) -> FolderTurn {
+    let take = |key: FolderKey| {
         let turn = Arc::clone(
             ctx.own
                 .replace_turns
@@ -1110,7 +1133,19 @@ async fn folder_turn(ctx: &ExecutorContext, dest: &VPath) -> tokio::sync::OwnedM
                 .entry(key)
                 .or_default(),
         );
-        let held = turn.lock_owned().await;
+        turn.lock_owned()
+    };
+    let path = dest.parent().map(|dir| FolderKey::Path(own_key(&dir)));
+    let mut key = folder_key(ctx, dest).await;
+    loop {
+        let folder = take(key).await;
+        let held = FolderTurn {
+            _folder: folder,
+            _path: match path {
+                Some(path) => Some(take(path).await),
+                None => None,
+            },
+        };
         let now = folder_key(ctx, dest).await;
         if now == key {
             return held;
@@ -1196,9 +1231,17 @@ async fn land(ctx: &ExecutorContext, step_index: u32, alt: &VPath) -> Result<()>
         .await
 }
 
-/// Whether the entry at `candidate` is the entry `dest_id` names: by path,
-/// or by inode at this moment. A backend without inode numbers cannot say
-/// it is not, so a candidate under the same key counts.
+/// Whether the entry at `candidate` is the one at `dest`, whose inode the
+/// caller has just probed (`dest_inode`): by path, or by inode at this
+/// moment. A backend without inode numbers cannot say it is not, so a
+/// candidate under the same key counts.
+///
+/// "Not the same" lets an overwrite replace what may be the only copy of an
+/// item already moved. FAT and exFAT give an entry another number when it is
+/// loaded again, which can happen between the two probes, so that answer
+/// stands only if `dest` has the same number after `candidate` was asked:
+/// it was then loaded all along, and under either name would have answered
+/// the same.
 async fn same_entry(
     ctx: &ExecutorContext,
     dest: &VPath,
@@ -1208,15 +1251,34 @@ async fn same_entry(
     if candidate == dest {
         return Ok(true);
     }
-    let Some(dest_inode) = dest_inode else {
-        return Ok(true);
-    };
-    match ctx.fs.entry_identity(candidate).await {
-        Ok(id) => Ok(inode_of(&id) == Some(dest_inode)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+    let mut dest_inode = dest_inode;
+    for _ in 0..IDENTITY_TRIES {
+        if dest_inode.is_none() {
+            return Ok(true);
+        }
+        match ctx.fs.entry_identity(candidate).await {
+            Ok(id) if inode_of(&id) == dest_inode => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let now = match ctx.fs.entry_identity(dest).await {
+            Ok(id) => inode_of(&id),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if now == dest_inode {
+            return Ok(false);
+        }
+        dest_inode = now;
     }
+    // It never answered the same number twice: not known to be another.
+    Ok(true)
 }
+
+/// How often [`same_entry`] asks again because the number of an entry
+/// changed while it compared two.
+const IDENTITY_TRIES: usize = 16;
 
 /// `Some(path)` when the entry occupying `dest` is this job's own output,
 /// with the path it was written under. Called only on a conflict, before

@@ -549,17 +549,12 @@ impl FileSystem for Confined {
         )
     }
 
-    /// One `statx` of the path itself asking for the inode only: no
+    /// One `statx` of the path itself asking for its identity only: no
     /// extended attributes, ACL or label, unlike `stat`.
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
         let at = self.roots.resolve(p)?;
-        let (dev, ino, is_dir) = statx::entry_identity(at.dirfd(), at.name())
-            .map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
-        Ok(crate::EntryIdentity {
-            dev: Some(dev),
-            ino,
-            is_dir,
-        })
+        statx::entry_identity(at.dirfd(), at.name())
+            .map_err(|e| super::pathutil::rustix_err("statx", p, e))
     }
 }
 

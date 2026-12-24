@@ -69,6 +69,18 @@ pub struct FoldCaseFs {
     /// inode that was evicted from the cache and loaded again (`iunique`).
     pub renumber_after_renames: Option<usize>,
     renames: std::sync::atomic::AtomicUsize,
+    /// After each of this many first `stat`s below a [`NOCASE`] folder
+    /// everything there gets another number: the kernel dropping its cache
+    /// between any two looks at an entry.
+    pub evictions: usize,
+    /// Everything below a [`NOCASE`] folder gets another number when a
+    /// replacing rename starts ([`Self::replace_delay`]).
+    pub evict_in_replace: bool,
+    looks: std::sync::atomic::AtomicUsize,
+    evicted: std::sync::atomic::AtomicU64,
+    /// A rename to a path ending in this that replaces nothing waits until
+    /// [`Self::evict_in_replace`] has happened.
+    pub late: Option<&'static str>,
     /// A rename that replaces what is at its destination (no `NO_REPLACE`)
     /// waits this long first: widens the window in which two replacing
     /// twins could both decide.
@@ -150,6 +162,14 @@ impl FoldCaseFs {
             && p.inner().as_str().contains(&format!("/{NOCASE}/"))
         {
             meta.ino = meta.ino.map(|ino| ino + 1_000_000_000);
+        }
+        if p.inner().as_str().contains(&format!("/{NOCASE}/")) {
+            use std::sync::atomic::Ordering::SeqCst;
+            let evicted = self.evicted.load(SeqCst);
+            meta.ino = meta.ino.map(|ino| ino + evicted * 10_000_000_000);
+            if self.looks.fetch_add(1, SeqCst) < self.evictions {
+                self.evicted.fetch_add(1, SeqCst);
+            }
         }
         meta
     }
@@ -285,9 +305,25 @@ impl FileSystem for FoldCaseFs {
                 _ => {}
             }
         }
+        if self
+            .late
+            .is_some_and(|name| to.inner().as_str().ends_with(name))
+            && flags.contains(RenameFlags::NO_REPLACE)
+        {
+            for _ in 0..500 {
+                if self.evicted.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         if let Some(delay) = self.replace_delay
             && !flags.contains(RenameFlags::NO_REPLACE)
         {
+            if self.evict_in_replace {
+                self.evicted
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             tokio::time::sleep(delay).await;
         }
         LocalFs.rename(&fold(from), &fold(to), flags).await?;
@@ -373,6 +409,7 @@ impl FileSystem for FoldCaseFs {
             dev: meta.dev,
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
+            born: meta.created,
         })
     }
     /// What the folder underneath answers -- unless this one renumbers
@@ -1655,6 +1692,81 @@ fn a_case_twin_is_refused_even_after_the_first_ones_inode_was_renumbered() {
     assert_holds(&after, &dst.join("readme.md"), &before, &a);
     assert_eq!(after.get(&b), before.get(&b), "b keeps its source");
     check_no_content_lost(&before, &after, &[]).unwrap();
+}
+
+/// The kernel drops its cache between any two looks at an entry: no number
+/// the job compares was read from the same load. One twin still never
+/// replaces the other's copy, whose source a move has removed.
+#[test]
+fn twins_are_known_while_every_look_gives_another_number() {
+    for (a, b) in [("README.md", "readme.md"), ("notes.", "notes")] {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            // The numbers settle at a different look each time.
+            for evictions in 0..40 {
+                twins_named_onto_a_file_that_was_there(
+                    kind,
+                    Durability::None,
+                    Arc::new(FoldCaseFs {
+                        no_exchange: true,
+                        evictions,
+                        ..FoldCaseFs::default()
+                    }),
+                    50_000 + evictions as u64 * 3,
+                    (a, b),
+                    b,
+                );
+            }
+        }
+    }
+}
+
+/// The destination folder gets another number while one twin holds its
+/// turn: the other, which only then asks for the folder, waits all the same.
+#[test]
+fn a_folder_renumbered_while_its_turn_is_held_keeps_the_other_twin_out() {
+    // Several times: the two do not always overlap.
+    for kind in [JobKind::Copy, JobKind::Move].repeat(4) {
+        twins_named_onto_a_file_that_was_there(
+            kind,
+            Durability::None,
+            Arc::new(FoldCaseFs {
+                no_exchange: true,
+                evict_in_replace: true,
+                replace_delay: Some(std::time::Duration::from_millis(150)),
+                late: Some("/readme.md"),
+                ..FoldCaseFs::default()
+            }),
+            60_000,
+            ("README.md", "readme.md"),
+            "readme.md",
+        );
+    }
+}
+
+/// A file moved onto itself through two names of its folder is refused
+/// though its number changes between the looks at the two.
+#[test]
+fn an_item_onto_itself_is_refused_while_every_look_gives_another_number() {
+    let world = World::new();
+    let file = world.root.join(NOCASE).join("dir/a.txt");
+    write_file(&file, &pattern(75, 900));
+    for evictions in 0..12 {
+        let fs = FoldCaseFs {
+            evictions,
+            ..FoldCaseFs::default()
+        };
+        let planned = block_on(plan_move(
+            &fs,
+            &[vp(&file)],
+            &vp(&world.root.join(NOCASE).join("DIR")),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        ));
+        assert!(
+            matches!(planned, Err(duet_ops::PlannerError::SameFile { .. })),
+            "{evictions}: {planned:?}"
+        );
+    }
 }
 
 /// A re-run of a big copy into a folder full of the user's files, with

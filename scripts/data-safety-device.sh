@@ -18,6 +18,10 @@
 #   fat-up      <image> <mountpoint> <size-mb> <vfat|exfat>
 #       The same with the kernel's FAT or exFAT driver.
 #
+#   drop-caches
+#       Makes the kernel forget what it knows of files and folders nobody
+#       has open: FAT and exFAT then give them other inode numbers.
+#
 #   flakey-up   <name> <image> <mountpoint> <size-mb>
 #       The same, but through a device-mapper `flakey` target, so the
 #       device can be made to fail.
@@ -108,6 +112,9 @@ fat-up)
     "mkfs.$kind" "$image" >/dev/null || die "mkfs.$kind failed"
     mkdir -p "$mnt"
     mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid" "$image" "$mnt"
+    ;;
+drop-caches)
+    echo 2 > /proc/sys/vm/drop_caches
     ;;
 loop-down)
     mnt=$1
@@ -228,6 +235,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|fat-up|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|fat-up|drop-caches|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
     ;;
 esac

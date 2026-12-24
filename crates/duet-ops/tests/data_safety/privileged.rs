@@ -128,6 +128,24 @@ impl LoopFs {
         LoopFs::with_scratch(scratch, size_mb, true)
     }
 
+    /// A FAT32 (`vfat`) or `exfat` stick.
+    fn fat(kind: &str) -> LoopFs {
+        let scratch = scratch();
+        let image = scratch.path().join("fs.img");
+        let mnt = scratch.path().join("mnt");
+        device(&[
+            "fat-up",
+            image.to_str().unwrap(),
+            mnt.to_str().unwrap(),
+            "64",
+            kind,
+        ]);
+        LoopFs {
+            _scratch: scratch,
+            mnt,
+        }
+    }
+
     fn with_scratch(scratch: TempDir, size_mb: u32, eager_init: bool) -> LoopFs {
         let image = scratch.path().join("fs.img");
         let mnt = scratch.path().join("mnt");
@@ -382,22 +400,281 @@ fn fat_trash_works_more_than_once() {
             eprintln!("skipped: mkfs.{kind} is not installed");
             continue;
         }
-        let scratch = scratch();
-        let image = scratch.path().join("fs.img");
-        let mnt = scratch.path().join("mnt");
-        device(&[
-            "fat-up",
-            image.to_str().unwrap(),
-            mnt.to_str().unwrap(),
-            "64",
-            kind,
-        ]);
-        let fs = LoopFs {
-            _scratch: scratch,
-            mnt,
-        };
+        let fs = LoopFs::fat(kind);
         eprintln!("case {kind}");
         crate::drive_trash::run_trash_twice(&fs.mnt);
+    }
+}
+
+/// Writes everything on `drive` out: the kernel keeps what it still has to
+/// write, and every folder above it.
+fn write_out(drive: &Path) {
+    let synced = Command::new("sync").arg("-f").arg(drive).status().unwrap();
+    assert!(synced.success());
+}
+
+/// Drops the kernel's cache of files and folders again and again until it
+/// is dropped itself.
+struct MemoryPressure {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MemoryPressure {
+    fn start() -> MemoryPressure {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = std::sync::Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                device(&["drop-caches"]);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        MemoryPressure {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for MemoryPressure {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// FAT and exFAT give a folder another inode number whenever the kernel
+/// drops it from its cache and loads it again. A copy or move to, from or
+/// on such a drive carries everything over all the same, and a move removes
+/// nothing that did not arrive.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_jobs_finish_while_the_drive_renumbers_its_folders() {
+    const FILES: u64 = 240;
+    let file = |i: u64| PathBuf::from(format!("tree/d{}/f{i:03}.bin", i % 8));
+    for fat in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        for (kind, from_drive, to_drive) in [
+            (JobKind::Copy, false, true),
+            (JobKind::Move, false, true),
+            (JobKind::Move, true, false),
+            (JobKind::Move, true, true),
+        ] {
+            let context = format!("{fat} {kind:?} from the drive {from_drive}, to it {to_drive}");
+            let drive = LoopFs::fat(fat);
+            let world = World::new();
+            let side = |on_drive: bool, name: &str| {
+                let base = if on_drive { &drive.mnt } else { &world.root };
+                base.join("deep").join(name)
+            };
+            let (src, dst) = (side(from_drive, "src"), side(to_drive, "dst"));
+            std::fs::create_dir_all(&dst).unwrap();
+            for i in 0..FILES {
+                write_file(&src.join(file(i)), &pattern(2000 + i, 3000));
+            }
+            // A move on one drive renames what it was given: each file by
+            // itself, so that it does not end with the first.
+            let sources: Vec<_> = if from_drive && to_drive {
+                (0..FILES).map(|i| vp(&src.join(file(i)))).collect()
+            } else {
+                vec![vp(&src.join("tree"))]
+            };
+            let cancel = CancelToken::new();
+            let options = PlanOptions::default();
+            let plan = if kind == JobKind::Move {
+                block_on(plan_move(&LocalFs, &sources, &vp(&dst), options, &cancel))
+            } else {
+                block_on(plan_copy(&LocalFs, &sources, &vp(&dst), options, &cancel))
+            }
+            .unwrap();
+            let on_drive = if to_drive { &dst } else { &src };
+            let number = || std::os::unix::fs::MetadataExt::ino(&on_drive.metadata().unwrap());
+            let first = number();
+            write_out(&drive.mnt);
+            let pressure = MemoryPressure::start();
+            // The folder has another number before the job's first step.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while number() == first {
+                assert!(Instant::now() < deadline, "{context}: never renumbered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let report = crate::harness::run_job(
+                std::sync::Arc::new(LocalFs),
+                &world.state,
+                JOB,
+                kind,
+                plan,
+                4,
+            );
+            drop(pressure);
+            assert!(
+                report.errors.is_empty() && report.skipped.is_empty(),
+                "{context}: {} errors, first {:?}, skipped {:?}",
+                report.errors.len(),
+                report.errors.first(),
+                report.skipped.first()
+            );
+            for i in 0..FILES {
+                let at = if from_drive && to_drive {
+                    dst.join(file(i).file_name().unwrap())
+                } else {
+                    dst.join(file(i))
+                };
+                assert_eq!(
+                    std::fs::read(&at).unwrap(),
+                    pattern(2000 + i, 3000),
+                    "{context}: {}",
+                    at.display()
+                );
+                assert_eq!(
+                    src.join(file(i)).exists(),
+                    kind == JobKind::Copy,
+                    "{context}: the source of file {i}"
+                );
+            }
+        }
+    }
+}
+
+/// A move killed half way is resumed, or discarded with its partial file,
+/// after its folder on the drive got another number.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_a_killed_move_is_known_again_under_another_number() {
+    for fat in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        for resumed in [true, false] {
+            let context = format!("{fat}, resumed: {resumed}");
+            let drive = LoopFs::fat(fat);
+            let world = World::new();
+            let (scenario, dst) = move_onto(&world, &drive.mnt.join("deep"));
+            let plan = &scenario.plan;
+            let copy = plan
+                .steps
+                .iter()
+                .rposition(|step| matches!(step, Step::CopyFile { .. }))
+                .unwrap();
+            crate::harness::crash_at(
+                &world,
+                &scenario.spec(&world, Backend::Local),
+                &format!("copy.before_publish@{copy}"),
+            );
+            write_out(&drive.mnt);
+            device(&["drop-caches"]);
+            let number = std::os::unix::fs::MetadataExt::ino(&dst.metadata().unwrap());
+            assert!(
+                !plan
+                    .roots
+                    .iter()
+                    .any(|root| root.identity.is_some_and(|(_, ino)| ino == number)),
+                "{context}: not renumbered"
+            );
+            let left = || Tree::capture(std::slice::from_ref(&dst)).partials();
+            assert!(!left().is_empty(), "{context}: no partial to remove");
+            let report = world.scan(JOB).expect("an interrupted job");
+            if resumed {
+                resume_in(&world.state, Backend::Local, &report);
+                for i in 0..40u64 {
+                    let name = format!("d{}/f{i:02}.bin", i % 4);
+                    assert_eq!(
+                        std::fs::read(dst.join("src").join(&name)).unwrap(),
+                        pattern(700 + i, 256 * 1024),
+                        "{context}"
+                    );
+                    assert!(!world.root.join("src").join(&name).exists(), "{context}");
+                }
+            } else {
+                crate::harness::discard(&world, Backend::Local, &report);
+            }
+            assert!(left().is_empty(), "{context}: {:?}", left());
+        }
+    }
+}
+
+/// The other side of it: what is another folder is refused on FAT and
+/// exFAT as everywhere, whether it is one on the same drive under the same
+/// name, or a symlink on the way leads to one or to another filesystem.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_another_folder_in_a_jobs_place_is_refused() {
+    use duet_types::ErrorKind;
+    for fat in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        let drive = LoopFs::fat(fat);
+        let world = World::new();
+        // The job's folder is reached through a symlink, which FAT itself
+        // cannot hold.
+        let way = world.root.join("way");
+        let point_at = |target: &Path| {
+            let _ = std::fs::remove_file(&way);
+            std::os::unix::fs::symlink(target, &way).unwrap();
+        };
+        for name in ["one", "two"] {
+            std::fs::create_dir_all(drive.mnt.join(name).join("job")).unwrap();
+            // Both record the time they were made in steps of 10 ms (FAT)
+            // or less; two seconds is the coarsest step there is.
+            std::thread::sleep(Duration::from_millis(2100));
+        }
+        write_file(&world.root.join("elsewhere/job/x"), b"x");
+        point_at(&drive.mnt.join("one"));
+        write_file(&world.root.join("src/a.bin"), &pattern(5, 100));
+        let plan = block_on(plan_copy(
+            &LocalFs,
+            &[vp(&world.root.join("src/a.bin"))],
+            &vp(&way.join("job")),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        let fs = plan.confined(&LocalFs).expect("a guarded view");
+        let make = |name: &str| {
+            block_on(fs.create_dir(&vp(&way.join("job").join(name)), None)).map_err(|e| e.kind())
+        };
+        assert_eq!(make("before"), Ok(()), "{fat}");
+        let number = || std::os::unix::fs::MetadataExt::ino(&way.join("job").metadata().unwrap());
+        let first = number();
+        write_out(&drive.mnt);
+        device(&["drop-caches"]);
+        assert_eq!(number(), first, "{fat}: a job's folder keeps its number");
+        assert_eq!(make("after"), Ok(()), "{fat}");
+        for target in [
+            drive.mnt.join("two"),
+            world.root.join("elsewhere"),
+            // `job` is then a folder of the disk with the same name.
+        ] {
+            point_at(&target);
+            device(&["drop-caches"]);
+            assert_eq!(make("no"), Err(ErrorKind::Fatal), "{fat} {target:?}");
+            assert!(!target.join("job/no").exists(), "{fat} {target:?}");
+        }
+        // Another folder of the same name, on the drive itself.
+        point_at(&drive.mnt.join("one"));
+        assert_eq!(make("again"), Ok(()), "{fat}");
+        std::fs::rename(drive.mnt.join("one/job"), drive.mnt.join("one/old")).unwrap();
+        std::fs::create_dir(drive.mnt.join("one/job")).unwrap();
+        device(&["drop-caches"]);
+        assert_eq!(make("no"), Err(ErrorKind::Fatal), "{fat}: made anew");
+        assert!(!drive.mnt.join("one/job/no").exists());
+        // What keeps the number does not keep the drive (`-l` would hide it).
+        write_out(&drive.mnt);
+        let unmounted = Command::new("sudo")
+            .args(["-n", "umount", drive.mnt.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(unmounted.status.success(), "{fat}: {unmounted:?}");
+        drop(fs);
     }
 }
 

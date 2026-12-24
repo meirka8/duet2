@@ -445,7 +445,7 @@ async fn roots_are_there(
         });
     }
     // The guard refuses every call below a root that is another folder.
-    let guarded = plan.confined(fs).is_some();
+    let guard = plan.confined(fs);
     let mut sources = Vec::new();
     for root in &plan.roots {
         if out_of_reach(fs, &root.path) {
@@ -453,12 +453,16 @@ async fn roots_are_there(
         }
         let problem = match fs.stat(&root.path, true).await {
             Err(e) => Some(e),
-            Ok(now) => match (root.identity, now.dev.zip(now.ino)) {
-                (Some(then), Some(now)) if guarded && then != now => Some(wrong(
-                    &root.path,
-                    ErrorKind::Fatal,
-                    "it is not the folder it was when the job was planned",
-                )),
+            Ok(now) => match (&guard, root.identity, now.dev.zip(now.ino)) {
+                (Some(guard), Some(then), Some(now))
+                    if then != now && !still_known(&**guard, &root.path).await =>
+                {
+                    Some(wrong(
+                        &root.path,
+                        ErrorKind::Fatal,
+                        "it may not be the folder it was when the job was planned",
+                    ))
+                }
                 _ => None,
             },
         };
@@ -479,6 +483,20 @@ async fn roots_are_there(
         return Err(away);
     }
     Ok(())
+}
+
+/// Whether the job's `guard` still acts below its root `root`, though the
+/// folder has another number now (FAT and exFAT give it one whenever it is
+/// loaded again): asked about an entry there, it answers, if only that there
+/// is none.
+async fn still_known(guard: &dyn FileSystem, root: &VPath) -> bool {
+    let Ok(entry) = root.join(".duet-still-there") else {
+        return false;
+    };
+    match guard.entry_identity(&entry).await {
+        Ok(_) => true,
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    }
 }
 
 /// A copy or link a resumed job leaves alone, with whatever it was made

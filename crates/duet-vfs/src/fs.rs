@@ -3,7 +3,7 @@
 //! anything above `duet-vfs` addresses files through.
 
 use async_trait::async_trait;
-use duet_types::{Caps, MetaPatch, Metadata, Result, VPath};
+use duet_types::{Caps, MetaPatch, Metadata, Result, Timestamp, VPath};
 use futures_core::stream::BoxStream;
 
 use crate::{AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry};
@@ -26,6 +26,12 @@ pub struct DeviceIdentity {
 /// `st_ino`. Two paths with the same identity are one entry (two hard
 /// links, or two names a filesystem folds together). `None` in either
 /// field: the backend cannot say.
+///
+/// On FAT and exFAT an entry has no number of its own: the kernel gives it
+/// one when it loads it, so a number seen again names the same entry, but
+/// an entry evicted from the cache comes back with another number. To find
+/// that two paths are *not* one entry there, the first has to answer the
+/// same number before and after the second is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EntryIdentity {
     pub dev: Option<u64>,
@@ -33,13 +39,19 @@ pub struct EntryIdentity {
     /// Whether the entry is a directory (a symlink to one is not); `None`:
     /// the backend did not say.
     pub is_dir: Option<bool>,
+    /// When the entry was made, where the backend says. Two entries can
+    /// share it, and exFAT sets a folder's anew when an entry is renamed in
+    /// it.
+    pub born: Option<Timestamp>,
 }
 
 /// One of the roots of [`FileSystem::confined`]: a folder a job's paths
 /// were listed from or write into, and, when known, the folder its path
 /// must still resolve to ([`EntryIdentity`] of the path with symlinks
 /// followed, recorded when the job was planned). A root whose path now
-/// resolves to another folder fails every call below it.
+/// resolves to another folder fails every call below it. With
+/// [`EntryIdentity::born`] a folder on FAT or exFAT is known again after
+/// the kernel gave it another number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfineRoot {
     pub path: VPath,
@@ -685,6 +697,7 @@ pub trait FileSystem: Send + Sync {
             dev: meta.dev,
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
+            born: meta.created.filter(|t| t.secs > 0),
         })
     }
 

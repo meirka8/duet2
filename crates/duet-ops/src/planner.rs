@@ -195,26 +195,46 @@ pub(crate) async fn refuse_same_file(
     source_meta: &Metadata,
     dest: &VPath,
 ) -> Result<(), PlannerError> {
-    let Ok(dest_meta) = fs.stat(dest, false).await else {
-        return Ok(());
-    };
-    if same_inode(source_meta, &dest_meta) {
-        return Err(PlannerError::SameFile {
-            source: Box::new(source.clone()),
-            dest: Box::new(dest.clone()),
-        });
+    let mut source_ino = source_meta.ino;
+    for _ in 0..SAME_FILE_TRIES {
+        let Ok(dest_meta) = fs.stat(dest, false).await else {
+            return Ok(());
+        };
+        let known = source_ino.is_some() && source_meta.dev.is_some();
+        if known && (source_meta.dev, source_ino) == (dest_meta.dev, dest_meta.ino) {
+            return Err(PlannerError::SameFile {
+                source: Box::new(source.clone()),
+                dest: Box::new(dest.clone()),
+            });
+        }
+        if !known || source_meta.dev != dest_meta.dev {
+            return Ok(());
+        }
+        // FAT and exFAT give an entry another number when it is loaded
+        // again, which can happen between the two answers. Two numbers are
+        // two entries only if the first is still what it was.
+        let now = fs
+            .entry_identity(source)
+            .await
+            .map_err(PlannerError::Vfs)?
+            .ino;
+        if now == source_ino {
+            return Ok(());
+        }
+        source_ino = now;
     }
-    Ok(())
+    Err(PlannerError::Vfs(Box::new(
+        duet_types::VfsError::new(
+            duet_types::ErrorKind::Retryable,
+            "the drive did not say whether this is the same file as the one it would replace",
+        )
+        .with_path(source.clone()),
+    )))
 }
 
-/// Whether `a` and `b` describe the same inode. Unknown `dev`/`ino` (a
-/// backend that does not report them) never matches.
-pub(crate) fn same_inode(a: &Metadata, b: &Metadata) -> bool {
-    matches!(
-        (a.dev, a.ino, b.dev, b.ino),
-        (Some(ad), Some(ai), Some(bd), Some(bi)) if ad == bd && ai == bi
-    )
-}
+/// How often [`refuse_same_file`] asks again because the source's number
+/// changed while it compared.
+const SAME_FILE_TRIES: usize = 16;
 
 /// A top-level source of a copy or move, with the destination the job gives
 /// it and its own (`lstat`) metadata -- see [`top_level_destinations`].

@@ -649,9 +649,12 @@ keeps its source. What is left:
   again): entries the job created under a name that differs only in case
   are compared again at the moment of the conflict, and on a backend
   without inode numbers a name that differs only in case is refused
-  outright. An evicted-and-renumbered entry whose name differs in
-  something a case fold does not see (NFC/NFD on vfat, which does not
-  normalise anyway) is the one gap.
+  outright. Dots at the end of a name, which vfat and exFAT drop, count
+  as no difference either. One gap is left: two names that differ in
+  something else (a file really called `LONGFI~1.TXT` next to the
+  `Longfilename.txt` vfat gives that short name), with "overwrite" and the
+  first copy dropped from the kernel's cache in between. The second then
+  replaces the first, whose source a move has removed.
 
   Covered as well: both twins meeting a file of the user's that was
   already there under one of the names, with "overwrite". Before
@@ -708,13 +711,32 @@ keeps its source. What is left:
   an inode renumbered inside the swap window defeats every check by
   inode number (forced in a test, a move then lost a twin in 9 of 40
   runs), so those filesystems keep the folder turn.
-- **A folder renumbered while a twin holds its replace turn.** The turn
-  is keyed by the destination folder's identity and re-probed once held,
-  but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)
-  inside one twin's check-and-rename, a second twin probing the new number
-  takes a different turn. The folder was just looked up, so it is pinned
-  in the cache for that window; not reproduced. Where the identity cannot
-  be probed at all, the turn is one per mount.
+- **A folder renumbered while a twin holds its replace turn** (fixed). vfat
+  and exFAT can give the destination folder another number inside one
+  twin's check-and-rename. The turn is now also the folder's path, so the
+  second twin waits all the same. Where the identity cannot be probed at
+  all, the turn is one per mount.
+- **Which folder a job works in, on FAT and exFAT.** The kernel gives a
+  folder there another number each time it loads it. When a job starts, a
+  folder with another number counts as the one planned for if it was made
+  at the same time; from then on its number is kept (an inotify watch, which
+  does not keep the drive from being unmounted). What remains:
+  - FAT and exFAT keep that time to 10 ms. Two folders made by one program
+    can share it, and one put in the other's place on the same drive between
+    planning and the start of the job is taken for it.
+  - exFAT sets the time anew when something is renamed in the folder, which
+    every copy into it does (measured on Linux 6.6, 6.12 and 6.18). If the
+    folder also got another number since the job was planned, the job is
+    refused ("the drive does not say whether ..."). That can happen to a job
+    that waited in the queue, to "Re-run failed" and to a resume. Nothing is
+    changed; the files have to be copied or moved anew.
+  - A drive that keeps no such times (`mount -t msdos`), and a job that gets
+    no watch (the user's inotify limit), stop as before when the folder is
+    loaded again. Without a watch on FAT32 the time is compared each time.
+- **An archive on a FAT or exFAT drive can be called changed.** The mount
+  table compares the container's inode number, so reading from an archive
+  whose file was loaded anew can fail with "the archive changed since it was
+  opened". Nothing is lost; opening it again helps. Not reproduced.
 - **Replacing a link, symlink or folder removes first.** Overwriting with a
   hard link, a symlink or a folder removes what is there and then creates
   the new entry -- two calls, so another program can create something in

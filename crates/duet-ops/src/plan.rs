@@ -207,7 +207,8 @@ pub struct JobRoot {
     /// re-run of a job the guard refused is refused again (a filesystem
     /// whose device number changed across a remount then refuses the
     /// re-run too: plan the operation again; a resume knows the folder by
-    /// `born`). `None` when not recorded --
+    /// `born`, and on FAT and exFAT, where a folder's number changes while
+    /// a job runs, so does the guard). `None` when not recorded --
     /// a root added after planning, or one that could not be looked at --
     /// and then recorded when the job starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,6 +467,7 @@ impl Plan {
                     dev: Some(dev),
                     ino: Some(ino),
                     is_dir: None,
+                    born: r.born,
                 }),
             })
             .collect()
@@ -553,6 +555,21 @@ mod tests {
         assert_eq!(back.roots, plan.roots);
         let old: super::Plan = serde_json::from_str(&bare).unwrap();
         assert!(old.roots.is_empty());
+    }
+
+    /// What the guard compares a root with is everything recorded of it.
+    #[tokio::test]
+    async fn the_guard_is_told_when_a_root_was_made() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path =
+            VPath::local(duet_types::UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap());
+        let mut plan = super::Plan::new(Vec::new(), super::PlanOptions::default());
+        plan.roots = super::roots_of(&[], Some(&path));
+        plan.record_root_identities(&duet_vfs::LocalFs).await;
+        let told = plan.confine_roots()[0].identity.unwrap();
+        assert_eq!(told.dev.zip(told.ino), plan.roots[0].identity);
+        assert!(told.born.is_some(), "a filesystem with times of birth");
+        assert_eq!(told.born, plan.roots[0].born);
     }
 
     /// A flat listing's folder replaces the source roots inside it (whole
