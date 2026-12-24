@@ -207,7 +207,12 @@ pub(crate) fn in_archive(describe: &str, path: &VPath, e: Box<VfsError>) -> Box<
         e.kind(),
         ErrorKind::NeedsPassword | ErrorKind::BadPassword | ErrorKind::Retryable
     ) {
-        return e;
+        // Kept as they are (the UI reacts to the kind), with the path the
+        // user opened added when the format did not name one.
+        if e.path().is_some() {
+            return e;
+        }
+        return Box::new((*e).with_path(path.clone()));
     }
     let path = path.clone();
     let kind = e.kind();
