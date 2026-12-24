@@ -35,9 +35,9 @@ const ARGUMENT: &str = "--svg-helper=";
 
 /// The most address space the child may use. It starts with up to 300 MiB in
 /// a debug build (the program itself, the stack, the allocator's reserve). On
-/// a canvas of [`MAX_SIDE`] a shadow or a blurred mask takes that to 750; none
-/// of the 90,000 SVGs of a desktop went over 430.
-const MEMORY: u64 = 768 << 20;
+/// a canvas of [`MAX_SIDE`] an ordinary drop shadow takes that to about 920;
+/// none of the 90,000 SVGs of a desktop went over 430.
+const MEMORY: u64 = 1 << 30;
 
 /// The most processor time, in seconds, a child may use in its life.
 const CPU_SECONDS: u64 = 10;
@@ -176,9 +176,9 @@ fn confine(parent: Option<i32>) -> io::Result<UnixStream> {
     }
     rustix::thread::set_no_new_privs(true)?;
 
-    // If the system runs out of memory, this is to go first, not Duet. It
-    // may fail: it helps, but nothing relies on it.
-    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    // `oom_score_adj` is left alone on purpose. Raised, it would make the
+    // kernel end this small process instead of the one that uses up the
+    // memory, and systemd then stops all of Duet (`OOMPolicy=stop`).
 
     // Whatever some library of the parent left open without CLOEXEC.
     let listed = std::fs::read_dir("/proc/self/fd")?
@@ -315,8 +315,15 @@ impl Helper {
     pub(crate) fn start() -> io::Result<Self> {
         // The tests have their own way, see `command`.
         #[cfg(not(test))]
-        ready()?;
-        Self::start_as(command())
+        let ready = ready();
+        #[cfg(test)]
+        let ready = Ok(());
+        Self::start_if(ready, command())
+    }
+
+    fn start_if(ready: io::Result<()>, command: Command) -> io::Result<Self> {
+        ready?;
+        Self::start_as(command)
     }
 
     fn start_as(mut command: Command) -> io::Result<Self> {
@@ -446,11 +453,10 @@ impl Helper {
                 Ok(Some(status)) => {
                     let refusal = match status.signal().and_then(Signal::from_named_raw) {
                         Some(Signal::XCPU) => Refusal::TookTooLong,
-                        // Out of stack or memory, by its own limit or the
-                        // system's.
-                        Some(Signal::ABORT | Signal::SEGV | Signal::BUS | Signal::KILL) => {
-                            Refusal::TooComplex
-                        }
+                        // Out of stack or memory, by its own limit. (By the
+                        // system's it is `KILL`, which may be no fault of
+                        // the drawing.)
+                        Some(Signal::ABORT | Signal::SEGV | Signal::BUS) => Refusal::TooComplex,
                         _ => Refusal::Failed,
                     };
                     tracing::warn!(target: "duet_ui::svg", %status, "the SVG helper ended");
@@ -655,7 +661,8 @@ pub(crate) mod tests {
     /// over.
     #[test]
     fn nothing_is_started_before_main_has_asked() {
-        assert!(ready().is_err());
+        // Without the check this would be a child, and `Ok`.
+        assert!(Helper::start_if(ready(), Command::new("true")).is_err());
         run_if_requested();
         assert!(ready().is_ok());
     }
@@ -825,6 +832,20 @@ pub(crate) mod tests {
         assert_eq!(draw_within(&layers, 10).unwrap_err(), Refusal::TooComplex);
     }
 
+    /// As design tools export it, on the largest canvas there is.
+    #[test]
+    fn a_large_drawing_with_a_drop_shadow_is_drawn() {
+        let shadow = svg(
+            MAX_SIDE,
+            "<filter id='s' x='0' y='0' width='100%' height='100%'>\
+             <feGaussianBlur in='SourceAlpha' stdDeviation='4'/><feOffset dy='4' result='o'/>\
+             <feFlood flood-opacity='.5'/><feComposite in2='o' operator='in'/>\
+             <feMerge><feMergeNode/><feMergeNode in='SourceGraphic'/></feMerge></filter>\
+             <g filter='url(#s)'><rect width='4000' height='4000' fill='#f00'/></g>",
+        );
+        draw_within(&shadow, 60).unwrap();
+    }
+
     #[test]
     fn an_ordinary_drawing_has_the_same_pixels_as_ever() {
         let mut helper = Helper::start().unwrap();
@@ -943,10 +964,9 @@ pub(crate) mod tests {
         let proc = |file: &str| {
             std::fs::read_to_string(format!("/proc/{}/{file}", helper.child.id())).unwrap()
         };
-        assert_eq!(proc("oom_score_adj").trim(), "1000");
         let limits = proc("limits");
         for (name, value) in [
-            ("Max address space", "805306368"),
+            ("Max address space", "1073741824"),
             ("Max cpu time", "10"),
             ("Max open files", "0"),
             ("Max processes", "0"),
