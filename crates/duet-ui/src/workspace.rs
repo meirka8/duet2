@@ -3858,7 +3858,14 @@ impl Workspace {
         }
 
         let permanent = permanent_forced || self.delete_default_permanent;
-        let policy = self.confirm_delete.clone();
+        // T-6.1.13: while a branch view is still listing, the row under the
+        // cursor can change from one batch to the next -- always confirm,
+        // naming what goes, whatever `confirm_delete` says.
+        let policy = if flat.as_ref().is_some_and(|f| f.still_listing) {
+            "always".to_string()
+        } else {
+            self.confirm_delete.clone()
+        };
 
         if policy == "never" {
             self.start_delete_job(targets, permanent, permanent_forced, flat, window, cx);
@@ -18076,6 +18083,14 @@ mod tests {
                 let dir = wide_tree(3, 4);
                 let table = open_branch_view(&workspace, vcx, dir.path());
                 assert_eq!(table_names(vcx, &table).len(), 5);
+                // Exactly at the cap is not past it: a tree of five lists
+                // in full, with no "stopped" message.
+                let five = wide_tree(1, 5);
+                let table = open_branch_view(&workspace, vcx, five.path());
+                assert_eq!(table_names(vcx, &table).len(), 5);
+                table.read_with(vcx, |t, _| assert_eq!(t.branch_status_text(), None));
+                let dir = wide_tree(3, 4);
+                let table = open_branch_view(&workspace, vcx, dir.path());
                 table.read_with(vcx, |t, _| {
                     assert_eq!(
                         t.branch_status_text().as_deref(),
@@ -18191,7 +18206,7 @@ mod tests {
                 assert_eq!(
                     d.scope_lines(),
                     [
-                        format!("From 3 folders below \u{201c}{base}\u{201d}:"),
+                        format!("From 3 folders in \u{201c}{base}\u{201d}:"),
                         "sub/b.txt".to_string(),
                         "sub/deep/c.rs".to_string(),
                         "top.txt".to_string(),
@@ -18329,6 +18344,98 @@ mod tests {
         });
     }
 
+    /// Two rereads close together (two jobs finishing): the second one
+    /// carries over what the first had not restored yet.
+    #[gpui::test]
+    fn a_second_reread_during_a_refill_keeps_the_whole_restore(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            let old = ["a/1", "a/2", "b/3", "b/4"];
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(files(&old), true, cx);
+                t.select_file_by_name("b/3", cx);
+                t.with_selection(cx, crate::file_table::FileTableDelegate::select_all);
+                t.reread_current_dir(true, cx);
+                t.feed_branch_entries_for_test(files(&old[..2]), false, cx);
+                // The second reread, half-way through the refill.
+                t.reread_current_dir(true, cx);
+            });
+            table.read_with(vcx, |t, _| {
+                assert_eq!(t.branch_restore_pending(), (4, Some("b/3".to_string())));
+            });
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(files(&old), true, cx)
+            });
+            table.read_with(vcx, |t, cx| {
+                let delegate = t.state().read(cx).delegate();
+                assert_eq!(delegate.selected_names().len(), 4);
+                assert_eq!(delegate.cursor_entry_name().as_deref(), Some("b/3"));
+            });
+        });
+    }
+
+    /// The user's commands count even when they leave nothing different
+    /// to see: Num- on a still-empty refill, Up onto `..`.
+    #[gpui::test]
+    fn user_commands_before_anything_arrives_stop_the_restore(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            let old = ["a/1", "b/3"];
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(files(&old), true, cx);
+                t.select_file_by_name("b/3", cx);
+                t.with_selection(cx, crate::file_table::FileTableDelegate::select_all);
+                t.reread_current_dir(true, cx);
+                // Nothing has come back yet: deselecting changes nothing
+                // visible, Up lands on `..`.
+                t.with_selection(cx, crate::file_table::FileTableDelegate::deselect_all);
+                t.with_selection(cx, |d| {
+                    d.move_cursor_to(0);
+                });
+                t.feed_branch_entries_for_test(files(&old), true, cx);
+            });
+            table.read_with(vcx, |t, cx| {
+                let delegate = t.state().read(cx).delegate();
+                assert!(delegate.selected_names().is_empty());
+                assert_eq!(delegate.cursor_entry_name(), None, "still on ..");
+            });
+        });
+    }
+
+    /// While listing, F8 always asks -- even with `confirm_delete =
+    /// "never"` -- and the dialog names the file.
+    #[gpui::test]
+    fn f8_while_listing_always_confirms_and_names_the_file(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("permanent", "never", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = wide_tree(40, 500);
+                let (table, _slot) = start_a_stalled_branch_view(&workspace, vcx, dir.path());
+                table.update(vcx, |t, cx| {
+                    t.feed_branch_entries_for_test(files(&["d000/f0000"]), false, cx)
+                });
+                focus_left_panel(&workspace, vcx);
+                vcx.dispatch_action(DeleteDialog);
+                let state = open_delete_dialog_state(&workspace, vcx);
+                state.read_with(vcx, |d, _| {
+                    assert_eq!(
+                        d.title_text(),
+                        "Delete \u{201c}d000/f0000\u{201d} permanently?"
+                    );
+                    assert_eq!(
+                        d.scope_lines(),
+                        [crate::flat_source::STILL_LISTING.to_string()]
+                    );
+                });
+                assert!(dir.path().join("d000/f0000").exists());
+                press_escape(vcx);
+            },
+        );
+    }
+
     #[gpui::test]
     fn quick_search_finds_a_nested_file_in_a_branch_view(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
@@ -18411,7 +18518,10 @@ mod tests {
             table.read_with(vcx, |t, _| {
                 assert!(t.is_branch_view());
                 assert!(t.branch_done());
-                assert_eq!(t.branch_status_text().as_deref(), Some("Listing stopped"));
+                assert_eq!(
+                    t.branch_status_text().as_deref(),
+                    Some("Listing stopped. F2 lists again.")
+                );
             });
             wait_until_no_draw(vcx, |_| slot.lock().unwrap().is_some());
             assert!(slot.lock().unwrap().unwrap().cancelled);

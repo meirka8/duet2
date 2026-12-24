@@ -911,10 +911,16 @@ impl Render for DeleteDialogState {
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
             .children(scope.into_iter().map(|line| {
+                // "Still listing" is a warning, as in the F5/F6 dialog.
+                let color = if line == STILL_LISTING {
+                    tokens.color.warning_fg
+                } else {
+                    tokens.color.statusbar_fg
+                };
                 div()
                     .text_size(px(11.))
                     .min_w(px(0.))
-                    .text_color(tokens.color.statusbar_fg)
+                    .text_color(color)
                     .child(line)
             }))
             .child(

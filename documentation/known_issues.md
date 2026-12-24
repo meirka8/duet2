@@ -1407,10 +1407,12 @@ the same day.
   walked into), not the panel's own hidden-file setting -- the panel shows
   dot-files whatever `panels.show_hidden` says today. The header says
   "Branch view (hidden files not listed)" when they are skipped.
-- **One filesystem.** Mount points below the folder (other drives,
-  network and FUSE mounts, `/proc`) are not entered unless
+- **One filesystem, one mount.** Mount points below the folder (other
+  drives, network and FUSE mounts, `/proc`, and bind mounts of the same
+  filesystem, told apart by mount id) are not entered unless
   `navigation.branch_view_cross_filesystems = true`; the footer counts
-  them ("N mounted folders not entered").
+  them ("N mounted folders not entered"). A backend that reports no mount
+  id (anything but `LocalFs` today) is checked by device only.
 - **Folders seen twice are not entered again.** A folder whose
   `(dev, ino)` was already listed -- a bind mount of an ancestor, but
   also overlayfs or NFS reporting colliding inode numbers -- is skipped
@@ -1418,14 +1420,22 @@ the same day.
   name"). On such filesystems this can leave real files unlisted.
 - **Folders with non-UTF-8 names are not listed.** `VPath` carries text,
   so no path can be built to them yet; they are counted in the footer
-  ("N folders with names that are not UTF-8 not listed"). A *file* with
+  ("N folders not listed: their names are not valid UTF-8"). The check is
+  for U+FFFD in the decoded name, so a folder whose real name contains
+  U+FFFD (valid UTF-8) is skipped the same way. A *file* with
   such a name is listed under its lossily decoded name, as in any panel,
   and operations on it fail (or, should a file with the decoded name exist
   beside it, act on that one). Fixing this needs
   `VPath` to carry raw bytes.
 - **The entry cap.** A branch view stops at
   `navigation.branch_view_max_entries` (default 2,000,000, roughly
-  600 MB) and says so in the footer.
+  600 MB) and says so in the footer -- once a batch would go past it; a
+  tree of exactly that many files lists in full without the message.
+- **While listing, the cursor of an untouched view stays on the first
+  row while the file under it changes with each batch.** F8 therefore
+  always asks while listing (whatever `operations.confirm_delete` says)
+  and the confirmation names the file; Enter, F3 and F4 act on whatever
+  is on that row when pressed.
 - **No live refresh.** The tree is not watched (one inotify watch per
   subdirectory of a 200k-file tree costs more than it gives); F2/Ctrl+R
   walks it again. So does the refresh after a job in either panel: the
@@ -1455,7 +1465,10 @@ the same day.
   or no longer a folder (`crates/duet-ui/src/flat_source.rs`). The window
   between that check and the job's own path-based syscalls remains: a
   folder swapped for a symlink in that window still redirects the job
-  outside the tree. Closing it needs the executor to resolve paths with
+  outside the tree. For a job that waits in the queue (F5/F6 "Queued",
+  or behind another job) the window is the whole wait, not milliseconds.
+  The F4 editor's save of a nested file is not checked either. Closing it
+  needs the executor to resolve paths with
   `openat2(RESOLVE_BENEATH)` (or an `*at` walk from an open directory
   descriptor) in `duet-vfs` -- a separate change. Paste (Ctrl+V) and drag
   and drop of items cut or copied from a flat listing are not checked:

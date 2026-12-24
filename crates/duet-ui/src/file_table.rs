@@ -562,6 +562,13 @@ pub struct FileTableDelegate {
     /// can only ever match the one request that started it, whatever
     /// listing is showing by the time it lands.
     next_dir_size_request: u64,
+    /// T-6.1.13: the user moved the cursor / changed the selection (keys,
+    /// mouse, quick search, mask dialog) since [`Self::take_user_touch`]
+    /// last looked -- what tells a branch view's streaming not to undo
+    /// it. Set by the user-facing commands themselves, not inferred from
+    /// state, so a change that leaves the state as it was still counts.
+    user_moved_cursor: bool,
+    user_changed_selection: bool,
 }
 
 /// One size walk Space started (FR-SEL-02).
@@ -645,6 +652,8 @@ impl FileTableDelegate {
             dir_size_pending: HashMap::new(),
             dir_size_partial: HashSet::new(),
             next_dir_size_request: 0,
+            user_moved_cursor: false,
+            user_changed_selection: false,
         };
         delegate.rebuild_row_text();
         delegate.set_cursor_row(Some(0));
@@ -1031,6 +1040,21 @@ impl FileTableDelegate {
         (start, track_row)
     }
 
+    /// T-6.1.13: whether the user moved the cursor and changed the
+    /// selection since the last call, clearing both.
+    pub(crate) fn take_user_touch(&mut self) -> (bool, bool) {
+        let touch = (self.user_moved_cursor, self.user_changed_selection);
+        self.user_moved_cursor = false;
+        self.user_changed_selection = false;
+        touch
+    }
+
+    /// See [`Self::take_user_touch`]: for selection changes made outside
+    /// the delegate's own commands (the mask dialog's off-thread match).
+    pub(crate) fn note_user_selection(&mut self) {
+        self.user_changed_selection = true;
+    }
+
     /// The row in `model.order()` of the entry named `name`.
     fn model_row_of(&self, name: &str) -> Option<usize> {
         let entries = self.model.entries();
@@ -1382,6 +1406,7 @@ impl FileTableDelegate {
     /// display row so `FileTable::apply_quick_search` can scroll it into
     /// view, same as `apply_quick_search_jump`.
     fn apply_quick_search_filter(&mut self, query: &str) -> Option<usize> {
+        self.user_moved_cursor = true;
         self.model.set_filter(Some(FilterSpec {
             show_hidden: true,
             quick_filter: Some(query.into()),
@@ -1505,6 +1530,7 @@ impl FileTableDelegate {
     /// parent row) returns `None`. Ends any in-progress range-select
     /// session -- see the `range_anchor` field's doc comment.
     fn move_cursor_by(&mut self, delta: i64) -> Option<usize> {
+        self.user_moved_cursor = true;
         let len = self.display_rows_count();
         if len == 0 {
             return None;
@@ -1526,6 +1552,7 @@ impl FileTableDelegate {
     /// as "nothing usable," same reasoning as `local_vpath`'s own
     /// visibility bump.
     pub(crate) fn move_cursor_to(&mut self, row: usize) -> Option<usize> {
+        self.user_moved_cursor = true;
         let len = self.display_rows_count();
         if len == 0 {
             return None;
@@ -1568,6 +1595,7 @@ impl FileTableDelegate {
     /// [`Self::select_row_by_name`] plus the display row it landed on,
     /// for a caller that then scrolls to it.
     pub(crate) fn select_row_by_name_row(&mut self, name: &str) -> Option<usize> {
+        self.user_moved_cursor = true;
         if self.select_row_by_name(name) {
             self.display_row()
         } else {
@@ -1723,6 +1751,7 @@ impl FileTableDelegate {
     /// untouched. See the `range_anchor` field's doc comment for the full
     /// algorithm walkthrough. A no-op on an empty listing.
     fn extend_selection_to(&mut self, row: usize) {
+        self.user_changed_selection = true;
         let len = self.model.order().len();
         if len == 0 {
             return;
@@ -1757,6 +1786,7 @@ impl FileTableDelegate {
     /// computes a directory's size (FR-SEL-02,
     /// `FileTable::toggle_selection_and_size`).
     fn toggle_cursor_selection(&mut self) {
+        self.user_changed_selection = true;
         if let Some(row) = self.cursor_row
             && let Some(&ix) = self.model.order().get(row)
         {
@@ -1769,6 +1799,7 @@ impl FileTableDelegate {
     /// `sync_cursor_row_from_model`'s scan is: this runs once per
     /// keypress, not per frame.
     fn invert_selection(&mut self) {
+        self.user_changed_selection = true;
         let ids: Vec<EntryId> = self
             .model
             .order()
@@ -1783,6 +1814,7 @@ impl FileTableDelegate {
 
     /// Ctrl+Num+ (T-4.2.3): selects every currently-visible entry.
     pub(crate) fn select_all(&mut self) {
+        self.user_changed_selection = true;
         let ids: Vec<EntryId> = self
             .model
             .order()
@@ -1795,6 +1827,7 @@ impl FileTableDelegate {
 
     /// Ctrl+Num- (T-4.2.3): unconditionally clears the selection.
     pub(crate) fn deselect_all(&mut self) {
+        self.user_changed_selection = true;
         self.model.clear_selection();
     }
 
@@ -1813,6 +1846,7 @@ impl FileTableDelegate {
     }
 
     fn set_selected_same_extension(&mut self, select: bool) {
+        self.user_changed_selection = true;
         let Some(cursor_name) = self
             .cursor_row
             .and_then(|row| self.model.order().get(row))
@@ -1862,6 +1896,7 @@ impl FileTableDelegate {
     /// without a runtime.
     #[cfg(test)]
     fn set_selected_by_mask(&mut self, mask: &NameMask, include_dirs: bool, select: bool) -> u64 {
+        self.user_changed_selection = true;
         let ids = mask_matches(&self.model.visible_names(), mask, include_dirs);
         self.model.set_selected_ids(select, &ids)
     }
@@ -1877,6 +1912,7 @@ impl FileTableDelegate {
     /// directories, so a `photo/` folder is not swept up by `photo.jpg`.
     /// A no-op on the ".." row or an empty listing.
     pub(crate) fn select_same_name(&mut self) {
+        self.user_changed_selection = true;
         let Some(cursor_id) = self
             .cursor_row
             .and_then(|row| self.model.order().get(row))
@@ -5268,6 +5304,7 @@ impl FileTable {
                             if state.delegate().nav_generation() != listing {
                                 return None;
                             }
+                            state.delegate_mut().note_user_selection();
                             let model = state.delegate_mut().model_mut();
                             if model.generation() != generation {
                                 return None;

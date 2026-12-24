@@ -53,11 +53,15 @@ pub struct WalkOptions {
     pub include_dirs: bool,
     /// Skip dot-files and do not descend into dot-directories.
     pub skip_hidden: bool,
-    /// Do not descend into a directory on another filesystem than the
-    /// root's (`find -xdev`): a mount point -- `/proc`, a network or FUSE
-    /// mount, another drive -- is reported ([`SkipReason::OtherFilesystem`])
-    /// and not entered. Where the backend reports no device, every
-    /// directory counts as the root's filesystem. On by default.
+    /// Do not descend into a directory on another filesystem or mount
+    /// than the root's (`find -xdev`, and more): a mount point -- `/proc`,
+    /// a network or FUSE mount, another drive, or a bind mount of the
+    /// same filesystem (same device, another mount id, from
+    /// [`FileSystem::device_of`]) -- is reported
+    /// ([`SkipReason::OtherFilesystem`]) and not entered. Costs one
+    /// `device_of` per directory. Where the root's device is unknown, the
+    /// first directory below it stands in; where a backend reports
+    /// neither, every directory counts as the root's. On by default.
     pub one_filesystem: bool,
 }
 
@@ -160,13 +164,17 @@ pub async fn walk(
     let keep_inode = options.fields.contains(ListFields::INODE);
     let mut summary = WalkSummary::default();
     let mut visited: HashSet<(u64, u64)> = HashSet::new();
-    let mut root_dev = None;
+    // The root's filesystem and mount: `device_of` reports the mount id
+    // where the backend can (a bind mount of the same filesystem has the
+    // same `st_dev` but its own mount id), `stat` the device otherwise.
+    let mut root_ident = fs.device_of(root).await.unwrap_or_default();
     if let Ok(meta) = fs.stat(root, true).await {
-        root_dev = meta.dev;
+        root_ident.dev = root_ident.dev.or(meta.dev);
         if let (Some(dev), Some(ino)) = (meta.dev, meta.ino) {
             visited.insert((dev, ino));
         }
     }
+    let root_dev = root_ident.dev;
     // (relative path, absolute path) of the directories still to list.
     let mut stack: Vec<(String, VPath)> = vec![(String::new(), root.clone())];
     let mut batch: Vec<WalkEntry> = Vec::with_capacity(batch_size);
@@ -175,6 +183,31 @@ pub async fn walk(
     let mut is_root = true;
 
     while let Some((rel, dir)) = stack.pop() {
+        // One filesystem, one mount: a directory below the root whose
+        // device or mount id differs is a mount point, not entered.
+        if options.one_filesystem && !is_root {
+            // Gone or unreadable (`Err`): `read_dir` reports it below.
+            if let Ok(ident) = fs.device_of(&dir).await {
+                if root_ident.dev.is_none() {
+                    // The root's device is unknown: the first
+                    // directory below it stands in for it.
+                    root_ident = ident;
+                } else if differs(root_ident.dev, ident.dev)
+                    || differs(root_ident.mount_id, ident.mount_id)
+                {
+                    summary.count(SkipReason::OtherFilesystem);
+                    let event = WalkEvent::Skipped {
+                        path: rel,
+                        reason: SkipReason::OtherFilesystem,
+                    };
+                    if tx.send(event).await.is_err() {
+                        summary.cancelled = true;
+                        return Ok(summary);
+                    }
+                    continue;
+                }
+            }
+        }
         summary.dirs += 1;
         let mut stream = fs.read_dir(&dir, opts);
         let mut listed_any = false;
@@ -218,8 +251,7 @@ pub async fn walk(
                 };
                 let mut metadata = entry.metadata;
                 if metadata.kind == EntryKind::Directory {
-                    let other_fs = options.one_filesystem
-                        && matches!((root_dev, metadata.dev), (Some(r), Some(d)) if r != d);
+                    let other_fs = options.one_filesystem && differs(root_dev, metadata.dev);
                     let fresh = match (metadata.dev, metadata.ino) {
                         (Some(dev), Some(ino)) => visited.insert((dev, ino)),
                         _ => true,
@@ -274,6 +306,11 @@ pub async fn walk(
         summary.cancelled = true;
     }
     Ok(summary)
+}
+
+/// Both known, and not equal.
+fn differs<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a != b)
 }
 
 #[cfg(test)]
@@ -530,6 +567,9 @@ mod tests {
         mounts: Vec<&'static str>,
         /// Directories reported with one shared inode number.
         twins: Vec<&'static str>,
+        /// Directories on the same device but another mount (a bind
+        /// mount), as `device_of` reports them.
+        binds: Vec<&'static str>,
         hang: Option<&'static str>,
     }
 
@@ -572,6 +612,13 @@ mod tests {
         }
         async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
             self.inner.stat(p, follow).await
+        }
+        async fn device_of(&self, p: &VPath) -> Result<crate::DeviceIdentity> {
+            let bound = self.binds.contains(&p.inner().as_str());
+            Ok(crate::DeviceIdentity {
+                dev: self.inner.stat(p, true).await?.dev,
+                mount_id: Some(if bound { 2 } else { 1 }),
+            })
         }
         async fn volume_stats(&self, p: &VPath) -> Result<crate::VolumeStats> {
             self.inner.volume_stats(p).await
@@ -630,6 +677,7 @@ mod tests {
             inner: fs,
             mounts,
             twins: Vec::new(),
+            binds: Vec::new(),
             hang,
         }
     }
@@ -660,6 +708,17 @@ mod tests {
             ["mnt/deeper/z.txt", "mnt/far.txt", "s/y.txt", "x.txt"]
         );
         assert_eq!(summary.unwrap().other_filesystem, 0);
+    }
+
+    /// A bind mount of the same filesystem below the root: same device,
+    /// another mount id -- not entered either.
+    #[tokio::test]
+    async fn a_bind_mount_below_the_root_is_not_entered() {
+        let mut fs = scripted_tree(Vec::new(), None);
+        fs.binds = vec!["/r/mnt"];
+        let (summary, events) = collect(&fs, &mem_root(), WalkOptions::default()).await;
+        assert_eq!(paths(&events), ["s/y.txt", "x.txt"]);
+        assert_eq!(summary.unwrap().other_filesystem, 1);
     }
 
     #[tokio::test]

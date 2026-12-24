@@ -47,8 +47,8 @@ impl FlatSource {
 
 /// Refuses an operation on `targets` when a folder between `root` and a
 /// target is now a symlink or no longer a folder (see the module
-/// documentation). Blocking (`lstat` per folder, each checked once): call
-/// it off the UI thread. Targets not below `root` are not checked.
+/// documentation), or when a target is not below `root` at all. Blocking
+/// (`lstat` per folder, each checked once): call it off the UI thread.
 ///
 /// # Errors
 /// The message to show, naming the target and the folder.
@@ -56,13 +56,22 @@ pub(crate) fn check_beneath(root: &Path, targets: &[VPath]) -> Result<(), String
     let mut checked: HashSet<PathBuf> = HashSet::new();
     for target in targets {
         let path = Path::new(target.inner().as_str());
+        let outside = || {
+            format!(
+                "\u{201c}{}\u{201d} is not inside the listed folder. Nothing was changed.",
+                path.display()
+            )
+        };
         let Ok(rel) = path.strip_prefix(root) else {
-            continue;
+            return Err(outside());
         };
         let mut dir = root.to_path_buf();
         let parts: Vec<Component<'_>> = rel.components().collect();
+        if parts.iter().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err(outside());
+        }
         let Some((_, folders)) = parts.split_last() else {
-            continue;
+            return Err(outside());
         };
         for part in folders {
             dir.push(part.as_os_str());
@@ -77,9 +86,9 @@ pub(crate) fn check_beneath(root: &Path, targets: &[VPath]) -> Result<(), String
                 let folder = dir.strip_prefix(root).unwrap_or(&dir).display().to_string();
                 let item = rel.display().to_string();
                 return Err(format!(
-                    "the folder \u{201c}{folder}\u{201d} is no longer a folder below this one \
-                     (it was replaced or removed), so \u{201c}{item}\u{201d} may not be the \
-                     file that was listed. Nothing was changed; press F2 to list again."
+                    "\u{201c}{folder}\u{201d} was replaced or removed after listing, so \
+                     \u{201c}{item}\u{201d} may not be the file you saw. Nothing was changed. \
+                     Close this dialog and press F2 to list again."
                 ));
             }
         }
@@ -132,9 +141,11 @@ pub(crate) fn scope_lines(root: &Path, targets: &[VPath]) -> Vec<String> {
         || root.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    let mut lines = vec![match folders.len() {
-        1 => format!("From 1 folder below \u{201c}{base}\u{201d}:"),
-        n => format!("From {n} folders below \u{201c}{base}\u{201d}:"),
+    // The panel's own folder ("") is not a folder *below* it.
+    let mut lines = vec![match (folders.len(), folders.contains("")) {
+        (1, true) => format!("In \u{201c}{base}\u{201d}:"),
+        (1, false) => format!("From 1 folder below \u{201c}{base}\u{201d}:"),
+        (n, _) => format!("From {n} folders in \u{201c}{base}\u{201d}:"),
     }];
     lines.extend(rels.iter().take(NAMED).cloned());
     match rels.len().saturating_sub(NAMED) {
@@ -188,6 +199,15 @@ mod tests {
     }
 
     #[test]
+    fn a_target_outside_the_root_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = vec![vpath(&elsewhere.path().join("x"))];
+        assert!(check_beneath(root.path(), &target).is_err());
+        assert!(check_beneath(root.path(), &[vpath(root.path())]).is_err());
+    }
+
+    #[test]
     fn a_symlinked_root_and_top_level_entries_are_fine() {
         // The panel's own folder may well be reached through a link.
         let real = tempfile::tempdir().unwrap();
@@ -210,7 +230,7 @@ mod tests {
         assert_eq!(
             scope_lines(root, &targets),
             [
-                "From 4 folders below \u{201c}src\u{201d}:",
+                "From 4 folders in \u{201c}src\u{201d}:",
                 "a/1",
                 "a/2",
                 "b/3",
@@ -220,6 +240,12 @@ mod tests {
             ]
         );
         assert!(scope_lines(root, &targets[..1]).is_empty());
+        let top: Vec<VPath> = ["x", "y"].iter().map(|n| vpath(&root.join(n))).collect();
+        assert_eq!(scope_lines(root, &top)[0], "In \u{201c}src\u{201d}:");
+        assert_eq!(
+            scope_lines(root, &targets[..2])[0],
+            "From 1 folder below \u{201c}src\u{201d}:"
+        );
         assert_eq!(single_name(root, &targets[4..5]).as_deref(), Some("c/d/5"));
         assert_eq!(single_name(root, &targets), None);
     }

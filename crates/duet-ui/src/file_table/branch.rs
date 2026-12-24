@@ -231,11 +231,61 @@ impl FileTable {
         true
     }
 
+    /// What did the user do since the last batch? Their own cursor and
+    /// selection commands (flags the delegate sets), and anything that
+    /// left the cursor entry or the selection different from what the
+    /// last batch left, or scrolled away from the top: a reread then stops
+    /// restoring that part, and an untouched view stops holding the top.
+    fn absorb_user_actions(&mut self, cx: &mut Context<Self>) {
+        let (now, top, (moved, selected)) = self.state.update(cx, |state, _| {
+            let visible = state.visible_range().rows().clone();
+            let delegate = state.delegate_mut();
+            let now = Left {
+                cursor: delegate.model().cursor().map(EntryId::index),
+                on_parent: delegate.cursor_on_parent(),
+                selection: delegate.model().selection_revision(),
+            };
+            (now, visible.start, delegate.take_user_touch())
+        });
+        let Some(branch) = self.branch.as_mut() else {
+            return;
+        };
+        let (mut moved, mut selected) = (moved, selected);
+        if let Some(left) = branch.left {
+            moved |= left.cursor != now.cursor || left.on_parent != now.on_parent;
+            selected |= left.selection != now.selection;
+        }
+        if moved {
+            branch.restore_cursor = None;
+            branch.cursor_fallback.clear();
+            branch.pristine = false;
+        }
+        if selected {
+            branch.restore_selected.clear();
+        }
+        if top != 0 {
+            branch.pristine = false;
+        }
+        branch.left = Some(now);
+    }
+
     /// F2 in a branch view: the walk again, keeping what was selected and
     /// the cursor entry by name, with the entry's neighbours to fall back
-    /// on (see the module documentation).
+    /// on (see the module documentation). A reread while an earlier one
+    /// is still refilling (two jobs finishing close together) carries the
+    /// earlier one's pending restore over -- the part of the selection and
+    /// the cursor entry that had not come back yet -- unless the user has
+    /// acted since.
     pub(super) fn reread_branch_view(&mut self, keep_selection: bool, cx: &mut Context<Self>) {
-        let (selected, cursor, fallback) = {
+        self.absorb_user_actions(cx);
+        let pending = self.branch.as_mut().filter(|b| b.end.is_none()).map(|b| {
+            (
+                std::mem::take(&mut b.restore_selected),
+                b.restore_cursor.take(),
+                std::mem::take(&mut b.cursor_fallback),
+            )
+        });
+        let (mut selected, mut cursor, mut fallback) = {
             let delegate = self.state.read(cx).delegate();
             let selected = if keep_selection {
                 delegate.selected_names()
@@ -263,6 +313,15 @@ impl FileTable {
             }
             (selected, delegate.cursor_entry_name(), fallback)
         };
+        if let Some((pending_selected, pending_cursor, pending_fallback)) = pending {
+            if keep_selection {
+                selected.extend(pending_selected);
+            }
+            if pending_cursor.is_some() {
+                cursor = pending_cursor;
+                fallback = pending_fallback;
+            }
+        }
         self.start_branch_view(selected, cursor, fallback, cx);
     }
 
@@ -305,14 +364,15 @@ impl FileTable {
         });
 
         // What the user changes from here on is theirs to keep.
-        let left = {
-            let delegate = self.state.read(cx).delegate();
+        let left = self.state.update(cx, |state, _| {
+            let delegate = state.delegate_mut();
+            delegate.take_user_touch();
             Left {
                 cursor: delegate.model().cursor().map(EntryId::index),
                 on_parent: delegate.cursor_on_parent(),
                 selection: delegate.model().selection_revision(),
             }
-        };
+        });
         let (stop_tx, stop_rx) = oneshot::channel();
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<BranchChunk>(1);
         let summary = Arc::new(Mutex::new(None));
@@ -388,35 +448,15 @@ impl FileTable {
         if branch.end.is_some() {
             return false;
         }
-        // What did the user do since the last batch?
-        let (now, top) = {
-            let state = self.state.read(cx);
-            let delegate = state.delegate();
-            let visible = state.visible_range().rows().clone();
-            let now = Left {
-                cursor: delegate.model().cursor().map(EntryId::index),
-                on_parent: delegate.cursor_on_parent(),
-                selection: delegate.model().selection_revision(),
-            };
-            (now, visible.start)
+        self.absorb_user_actions(cx);
+        let Some(branch) = self.branch.as_mut() else {
+            return false;
         };
-        if let Some(left) = branch.left {
-            if left.cursor != now.cursor || left.on_parent != now.on_parent {
-                branch.restore_cursor = None;
-                branch.cursor_fallback.clear();
-                branch.pristine = false;
-            }
-            if left.selection != now.selection {
-                branch.restore_selected.clear();
-            }
-            if top != 0 {
-                branch.pristine = false;
-            }
-        }
-        // The cap: what would go past it is not listed, and the walk stops.
+        // The cap: what would go past it is not listed, and the walk
+        // stops. Reaching it exactly is not yet past it: the walk may be
+        // over with this batch, which the next (empty, final) one says.
         let room = branch.max_entries.saturating_sub(branch.files) as usize;
-        let capped =
-            chunk.entries.len() >= room && chunk.done.is_none() || chunk.entries.len() > room;
+        let capped = chunk.entries.len() > room;
         chunk.entries.truncate(room);
 
         let restore_selected = std::mem::take(&mut branch.restore_selected);
@@ -560,7 +600,7 @@ impl FileTable {
             Some(BranchEnd::Failed) => {
                 return Some("Cannot read this folder. Press Ctrl+B to go back.".to_string());
             }
-            Some(BranchEnd::Stopped) => parts.push("Listing stopped".to_string()),
+            Some(BranchEnd::Stopped) => parts.push("Listing stopped. F2 lists again.".to_string()),
             Some(BranchEnd::Capped) => parts.push(format!(
                 "Listing stopped at {} files (navigation.branch_view_max_entries)",
                 branch.files
@@ -589,12 +629,12 @@ impl FileTable {
         }
         match skips.undecodable {
             0 => {}
-            1 => parts.push("1 folder with a name that is not UTF-8 not listed".to_string()),
+            1 => parts.push("1 folder not listed: its name is not valid UTF-8".to_string()),
             n => parts.push(format!(
-                "{n} folders with names that are not UTF-8 not listed"
+                "{n} folders not listed: their names are not valid UTF-8"
             )),
         }
-        (!parts.is_empty()).then(|| parts.join("; "))
+        (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
     }
 
     /// Feeds `entries` to the branch view as if the walk had found them
