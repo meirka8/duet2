@@ -64,6 +64,7 @@ impl Formats {
         Self::empty()
             .with(crate::ar::ArFormat)
             .with(crate::zip::ZipFormat)
+            .with(crate::tar::TarFormat::default())
     }
 
     /// Adds `format` (later additions win ties in [`Self::detect`]).

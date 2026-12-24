@@ -64,7 +64,12 @@ allow = [
     "MPL-2.0",
 ]
 confidence-threshold = 0.8
-exceptions = []
+exceptions = [
+    # libbzip2's own permissive (BSD-style) licence, carried by its Rust
+    # port; the tar family's bzip2 codec (T-6.1.4). Accepted in the Phase 6
+    # plan (decision D10).
+    { allow = ["bzip2-1.0.6"], crate = "libbz2-rs-sys" },
+]
 
 [bans]
 multiple-versions = "warn"
