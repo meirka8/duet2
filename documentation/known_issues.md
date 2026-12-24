@@ -634,7 +634,7 @@ keeps its source. What is left:
   for the previous one; copies still stage in parallel, and a copy onto
   an empty destination (no conflicts) is not affected. Measured on
   10 000 × 4 KiB on tmpfs at concurrency 8 (`docs/perf-baseline.md`):
-  +43% (none), +17% (batched), +51% (per_file) against `main`, and about
+  about +20–65% against `main` (measured +43–62% none, +17–31% batched, +51% per_file in two sessions), and about
   the same with the files spread over 100 folders, because the plan
   copies one folder's files before the next one's, so the copies in
   flight share a folder. On a remote backend (later) each overwriting
@@ -643,6 +643,13 @@ keeps its source. What is left:
   copy in, check what came out, swap back if it is the job's own; it
   needs a fallback for backends without it (exFAT, remote ones) and its
   own crash-safety rows. Not built.
+- **A folder renumbered while a twin holds its replace turn.** The turn
+  is keyed by the destination folder's identity and re-probed once held,
+  but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)
+  inside one twin's check-and-rename, a second twin probing the new number
+  takes a different turn. The folder was just looked up, so it is pinned
+  in the cache for that window; not reproduced. Where the identity cannot
+  be probed at all, the turn is one per mount.
 - **Replacing a link, symlink or folder removes first.** Overwriting with a
   hard link, a symlink or a folder removes what is there and then creates
   the new entry -- two calls, so another program can create something in

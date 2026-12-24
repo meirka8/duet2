@@ -879,27 +879,17 @@ where
     replace.await
 }
 
-/// The key of a destination folder whose identity a backend cannot give:
-/// its path, case folded and with trailing dots stripped from every
-/// component (vfat and exFAT drop them), so that the spellings a folding
-/// filesystem makes one folder share a key. A fallback only: identity is
-/// what keys a folder wherever the backend reports one.
+/// The key of a destination folder whose identity could not be probed (a
+/// backend without inode numbers, or a transient probe error): one turn
+/// for the whole mount. A key derived from the path text cannot be made to
+/// agree with every folding a server may apply (Unicode normalisation,
+/// trailing dots, 8.3 aliases), and a probe error on one twin but not the
+/// other must not split them; serialising only the overwrite path on such
+/// a mount is the safe answer.
 fn folder_fallback_key(dir: &VPath) -> (u64, u64) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     dir.mount().hash(&mut hasher);
-    for component in dir.inner().components() {
-        let trimmed = component.trim_end_matches('.');
-        let component = if trimmed.is_empty() {
-            component
-        } else {
-            trimmed
-        };
-        for c in component.chars().flat_map(char::to_lowercase) {
-            c.hash(&mut hasher);
-        }
-        '/'.hash(&mut hasher);
-    }
     (u64::MAX, hasher.finish())
 }
 
