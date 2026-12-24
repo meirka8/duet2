@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, Result, VPath, VfsError};
-use duet_vfs::mount::{BlockingSource, MountSource};
+use duet_vfs::mount::{BlockingSource, MountSource, ctime_drifts};
 use duet_vfs::{AsyncReadSeek, FileSystem, TypedProvider};
 
 use crate::container::{ContainerIdentity, VerifyingFs};
@@ -253,12 +253,13 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
         // What member reads will check the container against. Taken before
         // parsing: a change during the parse is a change after it too. A
         // spill copy is private and never rewritten.
-        let identity = if src.spilled {
-            None
-        } else {
+        let mut drifts = false;
+        let mut identity = None;
+        if !src.spilled {
             let meta = src.fs.stat(&src.path, true).await?;
-            Some(ContainerIdentity::of(&meta))
-        };
+            drifts = ctime_drifts(src.fs.as_ref(), &src.path, &meta).await?;
+            identity = Some(ContainerIdentity::of(&meta));
+        }
         let mut builder = IndexBuilder::new(self.limits, self.format.name_options(), src.size);
         match self.format.parse_mode() {
             ParseMode::Async => self
@@ -280,6 +281,13 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
         let mut index = builder
             .finish()
             .map_err(|e| in_archive(describe, &shown, e))?;
+        if drifts && let Some(identity) = &mut identity {
+            // Still? (See `ctime_drifts`.)
+            let now = src.fs.stat(&src.path, true).await?;
+            if ctime_drifts(src.fs.as_ref(), &src.path, &now).await? {
+                identity.changed = None;
+            }
+        }
         index.set_container(identity);
         Ok(Arc::new(index))
     }

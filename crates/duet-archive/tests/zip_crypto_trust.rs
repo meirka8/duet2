@@ -557,6 +557,46 @@ async fn decrypted_copies_have_no_name_and_do_not_outlive_the_mount() {
     assert_eq!(left_on_disk(&o), Vec::<std::path::PathBuf>::new());
 }
 
+/// The copies have no name, so what is left of one is an open descriptor:
+/// none after the last lease, retired mounts and open readers included.
+#[tokio::test]
+async fn no_descriptor_of_a_decrypted_copy_outlives_the_last_lease() {
+    let deepest = zip(&[M::file("note", GOOD)]);
+    let o = Opened::unlocked(&zip(&[M::file("c", &deepest).deflated().aes(2)]));
+    let spill = o.w.table.spill_root().unwrap().canonicalize().ok();
+    let spill = spill.unwrap_or_else(|| o.w.dir.path().canonicalize().unwrap());
+    // Files only: the table keeps a lock and folders of its own open.
+    let copies = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|fd| {
+                let to = std::fs::read_link(fd.path()).ok()?;
+                let m = std::fs::metadata(fd.path()).ok()?;
+                (to.starts_with(&spill) && m.is_file() && m.len() > 0).then_some(to)
+            })
+            .collect()
+    };
+    let note = nested("zip", o.at("c")).join("note").unwrap();
+    for retired in [false, true] {
+        let tab = o.w.table.mount(note.mount(), "tab").await.unwrap();
+        let other = tab.clone();
+        let mut r = o.w.vfs.open_read(&note).await.unwrap();
+        let mut v = Vec::new();
+        r.read_to_end(&mut v).await.unwrap();
+        assert_eq!(v, GOOD);
+        if retired {
+            assert!(o.w.table.retire(note.mount()));
+        }
+        assert!(!copies().is_empty(), "a copy is in use");
+        drop((r, tab));
+        assert!(!copies().is_empty(), "still leased");
+        drop(other);
+        assert_eq!(copies(), Vec::<std::path::PathBuf>::new(), "{retired}");
+        assert_eq!(o.w.table.spill_bytes(), 0);
+    }
+}
+
 /// An index holds member names, and for a compressed tar pieces of the
 /// decrypted data itself.
 #[tokio::test]

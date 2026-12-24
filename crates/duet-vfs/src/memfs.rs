@@ -367,6 +367,16 @@ impl MemFs {
         self.put_node(inner, NodeKind::File(Arc::new(data.to_vec())), 0o644);
     }
 
+    /// Test setup: gives the existing file `inner` other content and keeps
+    /// all else about it, as a rewrite in place that puts the modification
+    /// time back.
+    pub fn rewrite_quietly(&self, inner: &str, data: &[u8]) {
+        let mut tree = self.tree();
+        let node = tree.nodes.get_mut(inner).expect("the file exists");
+        assert!(matches!(node.kind, NodeKind::File(_)), "{inner}: no file");
+        node.kind = NodeKind::File(Arc::new(data.to_vec()));
+    }
+
     /// Test setup: creates directory `inner` and any missing parents.
     pub fn put_dir(&self, inner: &str) {
         if inner.split('/').all(str::is_empty) {

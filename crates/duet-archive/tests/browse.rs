@@ -11,7 +11,7 @@ mod zip_support;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::*;
@@ -596,6 +596,132 @@ async fn a_ctime_that_moves_a_little_longer_is_still_a_change() {
     let next = w.remote.stats();
     moves.store(next - 1, Ordering::SeqCst);
     assert!(!w.table.is_current(&tab).await.unwrap());
+}
+
+/// A ctime on the move only while the archive is being opened -- `cp -a`
+/// setting attributes, two files changing places -- is no drift either: it
+/// is at rest when it is looked at again after the parse. The archive is
+/// opened once more, and from then on a moved ctime counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ctime_that_settles_during_the_open_is_not_called_drift() {
+    let (bytes, _) = two_versions("tar");
+    // The table and the archive each look four times before the parse.
+    let mem = MemFs::new().with_ctime(|n| Timestamp::new(1_700_000_000 + n.min(9) as i64, 1));
+    let w = World::new(mem, duet_archive::ArchiveLimits::DEFAULT);
+    w.remote.put("/c", &bytes);
+    let a = nested("tar", vp("sftp://host/c")).join("a").unwrap();
+    let tab = w.table.mount(a.mount(), "tab").await.unwrap();
+    let read = read_all(&**tab.fs(), &a).await.map(|v| v.len());
+    let e = read.expect_err("the archive called it drift");
+    assert_eq!(e.kind(), ErrorKind::Retryable);
+    assert!(!w.table.refresh(&tab).await.unwrap(), "the table did");
+    let tab = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert!(read_all(&**tab.fs(), &a).await.unwrap() == [b'x'; 3000]);
+    assert!(w.table.refresh(&tab).await.unwrap());
+}
+
+/// Somebody changing the file's mode in a tight loop looks like a backend
+/// whose ctime means nothing; but this one's meant something when the
+/// archive was opened, so a rewrite with the time put back is seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ctime_kept_moving_after_the_open_does_not_hide_a_rewrite() {
+    for scheme in ["ar", "tar"] {
+        let (one, two) = two_versions(scheme);
+        let moving = Arc::new(AtomicBool::new(false));
+        let on = moving.clone();
+        let mem = MemFs::new().with_ctime(move |n| {
+            let n = if on.load(Ordering::SeqCst) { n } else { 0 };
+            Timestamp::new(1_700_000_000 + n as i64, 1)
+        });
+        let w = World::new(mem, duet_archive::ArchiveLimits::DEFAULT);
+        w.remote.put("/c", &one);
+        let a = nested(scheme, vp("sftp://host/c")).join("a").unwrap();
+        let tab = w.table.mount(a.mount(), "tab").await.unwrap();
+        assert!(w.table.is_current(&tab).await.unwrap());
+
+        moving.store(true, Ordering::SeqCst);
+        w.remote.rewrite_quietly("/c", &two);
+        let read = read_all(&**tab.fs(), &a).await.map(|v| v.len());
+        let e = read.expect_err(scheme);
+        assert_eq!(e.kind(), ErrorKind::Retryable, "{scheme}");
+        assert!(!w.table.is_current(&tab).await.unwrap(), "{scheme}");
+        assert!(!w.table.refresh(&tab).await.unwrap(), "{scheme}");
+    }
+}
+
+// ------------------------------------------ two holders, two changes
+
+/// Two tabs on one archive. The second reopens it after a first change;
+/// the first, which only looks after another change, must not end up on
+/// the second's mount: it refreshes, and mounts once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_holder_gets_the_present_version_not_the_one_in_between() {
+    for spilled in [false, true] {
+        for levels in [0, 1, 2] {
+            let what = format!("spilled {spilled}, {levels} level(s) deep");
+            let mut mem = MemFs::new();
+            if spilled {
+                mem = mem.with_caps(MemFs::DEFAULT_CAPS - Caps::RANDOM_READ - Caps::CHEAP_SEEK);
+            }
+            let w = World::new(mem, duet_archive::ArchiveLimits::DEFAULT);
+            let version = |fill: u8| {
+                let mut t = TarW::new();
+                t.file("a", &[fill; 3000]);
+                (0..levels).fold(t.finish(), |bytes, _| {
+                    let mut outer = TarW::new();
+                    outer.file("inner.tar", &bytes);
+                    outer.finish()
+                })
+            };
+            w.remote.put("/c", &version(b'1'));
+            let mut root = nested("tar", vp("sftp://host/c"));
+            for _ in 0..levels {
+                root = nested("tar", root.join("inner.tar").unwrap());
+            }
+            let a = root.join("a").unwrap();
+            let first = w.table.mount(a.mount(), "first").await.unwrap();
+            let second = w.table.mount(a.mount(), "second").await.unwrap();
+
+            w.remote.put("/c", &version(b'2'));
+            assert!(!w.table.refresh(&second).await.unwrap(), "{what}");
+            let second = w.table.mount(a.mount(), "second").await.unwrap();
+            assert!(read_all(&**second.fs(), &a).await.unwrap() == [b'2'; 3000]);
+
+            w.remote.put("/c", &version(b'3'));
+            assert!(!w.table.refresh(&first).await.unwrap(), "{what}");
+            let first = w.table.mount(a.mount(), "first").await.unwrap();
+            assert!(
+                read_all(&**first.fs(), &a).await.expect(&what) == [b'3'; 3000],
+                "{what}: not the present version"
+            );
+            assert!(w.table.refresh(&first).await.unwrap(), "{what}");
+            // And the second joins the first instead of reopening again.
+            assert!(!w.table.refresh(&second).await.unwrap(), "{what}");
+            let second = w.table.mount(a.mount(), "second").await.unwrap();
+            assert!(Arc::ptr_eq(first.fs(), second.fs()), "{what}");
+        }
+    }
+}
+
+/// Retiring an inner archive leaves the outer one alone, and an old lease
+/// on the inner one keeps that open. If the outer one is what changed, the
+/// inner one can be opened again all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_inner_archive_opens_again_after_the_outer_one_changed() {
+    for levels in [1, 2] {
+        let w = World::plain();
+        let file = w.dir.path().join("o.tar");
+        std::fs::write(&file, onion(["a", "b"], levels)).unwrap();
+        let a = core(&file, levels);
+        let old = w.table.mount(a.mount(), "tab").await.unwrap();
+        change(&file, Change::InPlace, &onion(["b", "a"], levels));
+        assert!(w.table.retire(a.mount()));
+        let new = w.table.mount(a.mount(), "tab").await.unwrap();
+        assert!(read_all(&**new.fs(), &a).await.unwrap() == [b'y'; 3000]);
+        assert!(w.table.is_current(&new).await.unwrap());
+        let e = read_all(&**old.fs(), &a).await.expect_err("the old one");
+        assert_eq!(e.kind(), ErrorKind::Retryable);
+    }
 }
 
 // ------------------------------------------------- mounting, and a FIFO
