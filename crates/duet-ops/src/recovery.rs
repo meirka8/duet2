@@ -71,7 +71,7 @@
 use std::collections::BTreeSet;
 
 use duet_types::{ErrorKind, Result, VPath};
-use duet_vfs::{FileSystem, ListOpts, RemoveKind};
+use duet_vfs::{FileSystem, ListOpts, RemoveKind, RenameFlags};
 use futures_util::StreamExt;
 use tokio::io::AsyncReadExt;
 
@@ -140,7 +140,6 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
     // refused inspection means "redo it", and the executor refuses again.
     let confined = report.plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
-    crate::half_rename::finish_all(fs, report).await;
 
     let mut redo: BTreeSet<u32> = BTreeSet::new();
     let mut already_applied: Vec<u32> = Vec::new();
@@ -289,6 +288,47 @@ pub async fn discard_orphaned_partials(fs: &dyn FileSystem, report: &RecoveryRep
         {
             remove_staging_siblings(fs, &parent, name).await?;
         }
+        if let Some(Step::Rename { source, dest, .. }) = report.plan.steps.get(step_index as usize)
+            && !out_of_reach(fs, source)
+        {
+            let landed = report.plan.landed.iter();
+            let dest = landed
+                .rev()
+                .find(|landing| landing.step_index == step_index)
+                .map_or(dest, |landing| &landing.dest);
+            settle_set_aside(fs, source, dest).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Clears up after a rename killed while its old name was set aside, as
+/// `LocalFs` does where the filesystem takes no rename flags
+/// ([`duet_vfs::local::set_aside_for`]): the file has its new name already,
+/// so the set-aside one is removed. If it is another file, a program had
+/// saved over the old name in that moment: it gets the old name back.
+async fn settle_set_aside(fs: &dyn FileSystem, source: &VPath, dest: &VPath) -> Result<()> {
+    let (Some(dir), Some(name)) = (source.parent(), source.inner().file_name()) else {
+        return Ok(());
+    };
+    for aside in siblings(fs, &dir, |n| duet_vfs::local::set_aside_for(n, name)).await? {
+        let moved = fs.entry_identity(&aside).await?;
+        let same = match fs.entry_identity(dest).await {
+            Ok(at_dest) => {
+                moved.ino.is_some() && (moved.dev, moved.ino) == (at_dest.dev, at_dest.ino)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if same {
+            remove_if_present(fs, &aside).await?;
+        } else {
+            // Taken: a newer file is there; both are left.
+            match fs.rename(&aside, source, RenameFlags::NO_REPLACE).await {
+                Err(e) if e.kind() != ErrorKind::Conflict => return Err(e),
+                _ => {}
+            }
+        }
     }
     Ok(())
 }
@@ -318,30 +358,41 @@ pub(crate) async fn remove_staging_siblings(
     final_name: &str,
 ) -> Result<()> {
     let suffix = format!("-{final_name}");
-    let mut stale: Vec<VPath> = Vec::new();
-    {
-        let mut chunks = fs.read_dir(dir, ListOpts::names_only());
-        while let Some(chunk) = chunks.next().await {
-            let entries = match chunk {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            for entry in entries {
-                if entry.name.starts_with(".duet-partial-")
-                    && entry.name.ends_with(&suffix)
-                    && entry.name.len() > ".duet-partial-".len() + suffix.len()
-                    && let Ok(path) = dir.join(&entry.name)
-                {
-                    stale.push(path);
-                }
-            }
-        }
-    }
+    let stale = siblings(fs, dir, |name| {
+        name.starts_with(".duet-partial-")
+            && name.ends_with(&suffix)
+            && name.len() > ".duet-partial-".len() + suffix.len()
+    })
+    .await?;
     for path in stale {
         remove_if_present(fs, &path).await?;
     }
     Ok(())
+}
+
+/// The entries of `dir` whose name is `wanted`; none if it is not there.
+async fn siblings(
+    fs: &dyn FileSystem,
+    dir: &VPath,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<VPath>> {
+    let mut found: Vec<VPath> = Vec::new();
+    let mut chunks = fs.read_dir(dir, ListOpts::names_only());
+    while let Some(chunk) = chunks.next().await {
+        let entries = match chunk {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            if wanted(&entry.name)
+                && let Ok(path) = dir.join(&entry.name)
+            {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Whether `step`'s effect is already fully on disk -- the "recovery

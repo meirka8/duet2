@@ -804,10 +804,13 @@ without the call, NFS and 9p refuse that flag (`EINVAL`). Until 2026-12-24
 every copy, move, rename and move to the trash onto such a drive failed at
 its last step; the sources stayed. Now:
 
-- **Files and symlinks** get a second hard link under the new name, then the
-  old name is removed. That never replaces anything either. The old name is
-  checked again right before it is removed; a file that another program
-  saves over it in the instant between the two is removed with it.
+- **Files and symlinks** get a second hard link under the new name; then the
+  old name is renamed to a hidden one (`.duet-partial-…renamed`), looked at,
+  and removed. That never replaces anything either, and a file that another
+  program saves over the old name meanwhile gets the name back. Only for a
+  name too long to be extended (above some 215 bytes) is the old name looked
+  at and removed directly; a file saved over it between those two calls is
+  lost.
 - **Folders, and files on a drive without hard links** (or a file that may
   not be linked), are looked up and then renamed plainly. A folder still
   cannot replace anything but an empty folder. For a **file** there is a gap
@@ -817,12 +820,18 @@ its last step; the sources stayed. Now:
   replaced. No safer way exists on such a drive, so Duet does not refuse.
 - **Overwriting** goes the way it always did without `RENAME_EXCHANGE`: one
   atomic rename over the old file, one at a time per folder.
-- **If the old name cannot be removed** after the link was made (an I/O
-  error, a drive pulled out), the step fails and says that the entry is now
-  under both names. Nothing is lost.
-- **Killed between the two steps**, a file being moved has both names. A
-  resumed job finishes it; "discard" leaves both, and one of them can be
-  deleted by hand.
+- **If the old name cannot be removed** because it is not allowed (another
+  user's file in a sticky folder), the new name is taken back and nothing has
+  changed. After another error (I/O, a drive pulled out) the step fails and
+  says which two names the file has now. Nothing is lost.
+- **Killed right after the link**, a file being moved has both names, whole
+  under each. Two hard links that were there before the job look exactly the
+  same, so neither a resumed job nor "discard" removes one: the resumed job
+  reports the item as a conflict, on sshfs and NFS as well, instead of
+  finishing it. Delete the old name by hand. Killed any later, a resume
+  finishes the item.
+- **Once one drive is known to refuse**, each such rename on any drive costs
+  one more look at the file (about a microsecond on a local one).
 - **Before Linux 6.8** Duet does not remember that a drive refuses the flag
   (there is no mount number that is never reused) and asks for every file: a
   few microseconds each on a local driver, up to one more round trip on a
@@ -836,7 +845,27 @@ drive's trash (`.Trash-<uid>`) cannot be made private and is as readable as
 the rest of the drive. Duet used to refuse its own trash folder for that from
 the second time on, and did not list it. It is accepted there now if it is
 yours and no more open than the drive's top folder; on other filesystems an
-open trash folder is refused as before.
+open trash folder is refused as before. That includes SMB shares: where the
+server keeps no permissions the trash may still be refused from the second
+time on. Suspected, not tested: on sshfs, where files show the server's user
+numbers, the trash of another person who has your number on the server may be
+listed as yours.
+
+**A drive's trash can be anybody's work**, so it is not trusted:
+
+- `files` and `info` must be real folders of yours on that drive; with a
+  symlink there the trash is not used, and the trash browser is told that it
+  could not be read.
+- An entry whose recorded path leads off the drive (absolute, or with `..`)
+  is not listed.
+- Restoring, deleting and trashing follow no symlink between the drive's top
+  folder and the entry. An entry that came from below a symlinked folder of
+  the drive therefore cannot be restored there; copy it out of
+  `.Trash-<uid>/files` instead.
+- Not covered: another filesystem mounted inside a trashed folder is emptied
+  with it, as by any deletion.
+
+The home trash is yours and may be, or contain, symlinks.
 
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 

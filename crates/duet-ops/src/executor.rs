@@ -1253,8 +1253,9 @@ async fn claimed_index(ctx: &ExecutorContext) -> &ClaimedIndex {
 fn own_output_conflict(dest: &VPath, owned: &VPath) -> Box<VfsError> {
     let message = if owned == dest {
         format!(
-            "{dest} was already written by this job, from another item with the same name; it \
-             was not overwritten. Rename one of the two and carry this one over again"
+            "{dest} was already written by this job, from another item with the same name (or \
+             from this one, just before the job was interrupted); it was not overwritten. \
+             Compare the two, then rename one and carry this one over again, or delete one"
         )
     } else {
         format!(
@@ -3575,6 +3576,14 @@ async fn replace_rename(
             }
             Turn::Entry(_) | Turn::Folder { .. } => RenameFlags::empty(),
         };
+        // Renaming a file over another name of the same file does nothing,
+        // and says it went well (`rename(2)`).
+        if !staged && flags.is_empty() && two_links_of_one_file(ctx, from, dest).await {
+            return Ok(skip_attempt(
+                dest,
+                "it is the same file as the source, a second hard link; delete one of the two",
+            ));
+        }
         match publishing(
             ctx,
             step_index,
@@ -3854,6 +3863,22 @@ async fn rename_to_alternate(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Whether `a` and `b` are one file with more than one link. With one link
+/// the two are one name (`a.txt` and `A.txt` where case does not count),
+/// and renaming changes how it is written. Either may say so: behind FUSE
+/// the kernel remembers the count for each name, and one of them from before
+/// the second link was made.
+async fn two_links_of_one_file(ctx: &ExecutorContext, a: &VPath, b: &VPath) -> bool {
+    let (Ok(a), Ok(b)) = (ctx.fs.stat(a, false).await, ctx.fs.stat(b, false).await) else {
+        return false;
+    };
+    !a.is_dir()
+        && (a.nlink > Some(1) || b.nlink > Some(1))
+        && a.dev.is_some()
+        && a.ino.is_some()
+        && (a.dev, a.ino) == (b.dev, b.ino)
 }
 
 fn skip_attempt(dest: &VPath, reason: &str) -> StepAttempt {

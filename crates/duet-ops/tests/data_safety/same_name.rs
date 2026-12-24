@@ -2618,35 +2618,63 @@ fn a_destination_removed_before_the_swap_gets_the_copy_all_the_same() {
     assert!(partials_in(&dst).is_empty());
 }
 
-/// A resume finishes a rename that was cut off with the file under both
-/// names (`half_rename`) by removing the old one. `Notes.txt` to
-/// `notes.txt` where case does not count looks the same by inode, but is
-/// one name: removing it would remove the file, although it has a second
-/// link elsewhere.
+/// Two hard links to one file from before the job (snapshot folders, or F2
+/// from one to the other) and a `Rename` between them, killed with its
+/// conflict still open: on disk that is what a rename by link cut in half
+/// looks like. Nothing tells the two apart, so a resume removes neither
+/// name, whatever the policy, and says so.
 #[test]
-fn a_resumed_rename_to_another_case_does_not_take_one_name_for_two() {
-    use duet_ops::{Plan, PlanOptions, RecoveryReport, Step, prepare_resume};
+fn a_resumed_rename_removes_neither_of_two_names_of_one_file() {
+    use duet_ops::{Plan, PlanOptions, RecoveryReport, Step};
 
-    let world = World::new();
-    let dir = world.root.join(NOCASE);
-    write_file(&dir.join("notes.txt"), b"mine");
-    std::fs::hard_link(dir.join("notes.txt"), world.root.join("elsewhere")).unwrap();
-    let step = Step::Rename {
-        source: vp(&dir.join("Notes.txt")),
-        dest: vp(&dir.join("notes.txt")),
-        conflict: None,
-        depends_on: None,
-    };
-    let report = RecoveryReport {
-        job_id: duet_ops::JobId(1),
-        kind: JobKind::Move,
-        plan: Plan::new(vec![step], PlanOptions::default()),
-        incomplete_steps: vec![0],
-        orphaned_partials: Vec::new(),
-        unsuccessful_steps: Vec::new(),
-        not_started_steps: Vec::new(),
-        last_outcome: None,
-    };
-    block_on(prepare_resume(&FoldCaseFs::default(), &report)).unwrap();
-    assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), b"mine");
+    for policy in [
+        ConflictPolicy::Skip,
+        ConflictPolicy::Overwrite,
+        ConflictPolicy::OverwriteIfOlder,
+    ] {
+        for folder in ["", duet_vfs::failpoint::NO_RENAME_FLAGS] {
+            for (from, to) in [("mon/a", "tue/a"), ("mon/a", "mon/b")] {
+                let world = World::new();
+                let dir = world.root.join(folder);
+                let (source, dest) = (dir.join(from), dir.join(to));
+                write_file(&source, b"mine");
+                std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                std::fs::hard_link(&source, &dest).unwrap();
+                let step = Step::Rename {
+                    source: vp(&source),
+                    dest: vp(&dest),
+                    conflict: Some(policy),
+                    depends_on: None,
+                };
+                let options = PlanOptions {
+                    default_conflict: policy,
+                    ..PlanOptions::default()
+                };
+                let report = RecoveryReport {
+                    job_id: duet_ops::JobId(1),
+                    kind: JobKind::Move,
+                    plan: Plan::new(vec![step], options),
+                    incomplete_steps: vec![0],
+                    orphaned_partials: Vec::new(),
+                    unsuccessful_steps: Vec::new(),
+                    not_started_steps: Vec::new(),
+                    last_outcome: None,
+                };
+                let what = format!("{policy:?} {folder:?} {from} to {to}");
+                let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+                assert_eq!(resumed.redo, [0], "{what}: the step is not done");
+                let job = crate::harness::run_job(
+                    crate::harness::Backend::Local.fs(),
+                    &world.state,
+                    2,
+                    JobKind::Move,
+                    resumed.plan,
+                    1,
+                );
+                assert_eq!(std::fs::read(&source).unwrap(), b"mine", "{what}");
+                assert_eq!(std::fs::read(&dest).unwrap(), b"mine", "{what}");
+                assert_eq!(job.errors.len() + job.skipped.len(), 1, "{what}: {job:?}");
+            }
+        }
+    }
 }

@@ -75,14 +75,16 @@ Between the write and the `Completion` sits the step's durability (FR-OPS-07 und
 
 ## `Rename`
 
-Same-filesystem move via `renameat2(RENAME_NOREPLACE)`; where the filesystem refuses the flag, via a second link and the removal of the old name, or a check and a plain rename (`duet_vfs`' `local::norepl`).
+Same-filesystem move via `renameat2(RENAME_NOREPLACE)`; where the filesystem refuses the flag, via a second link, the old name set aside and removed, or a check and a plain rename (`duet_vfs`' `local::norepl`).
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
 | 1 | Before `Intent` fsync'd | No record | `source` still exists at its original path; `dest` unaffected. | `rename_sigkill_before_intent_leaves_no_trace` |
 | 2 | After `Intent` fsync'd, before `renameat2` is issued | `Intent`, no `Completion` | `source` still present at the original path. | `rename_sigkill_after_intent_before_renameat2_source_untouched` |
 | 3 | Mid-`renameat2` (kernel-atomic) | `Intent`, no `Completion` | The entry exists at **exactly one** of `source` or `dest` — never both, never neither, never a partially-visible link at either name. This is the single most safety-critical atomicity claim in the whole engine, since unlike `CopyFile` there is no staged temp file cushioning the transition — `renameat2` *is* the whole operation. | `rename_sigkill_mid_renameat2_entry_at_exactly_one_of_source_or_dest` |
-| 3a | On a filesystem that refuses `renameat2`'s flags (ntfs-3g and most FUSE drivers, NFS), where a file is renamed by `linkat` and `unlinkat`: between the two | `Intent`, no `Completion` | The one exception to #3: the entry has **both** names, whole under each, one inode. Never neither. A resume removes the old name (`half_rename`: two links, both names listed in their folders, so not one name in two spellings) and finds the step done; a discard leaves both names. Folders, and files where there are no hard links, are renamed by one plain `renameat` and are covered by #3. | `rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names` |
+| 3a | On a filesystem that refuses `renameat2`'s flags (ntfs-3g and most FUSE drivers, NFS), where a file is renamed by linking it to the new name, renaming the old one to a private name (`.duet-partial-<rand>-<name>.renamed`) and removing that: after the link | `Intent`, no `Completion` | The one exception to #3: the entry has **both** names, whole under each, one inode. Never neither. A resume and a discard both leave the two names, and the resumed job reports the item (`Conflict`): two hard links from before the job look exactly the same, so removing one would be a guess. Folders, and files where there are no hard links, are renamed by one plain `renameat` and are covered by #3. | `rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names` |
+| 3b | The same, after the old name was renamed to the private one | `Intent`, no `Completion` | The entry is at `dest`, and the private name is a second link to it. Resume and discard remove the private name (same inode as `dest`); a resume finds the step done. | `rename_sigkill_with_old_name_set_aside_resume_finds_it_done_and_cleans_up` |
+| 3c | The same, where another program had saved over the old name between the link and the renaming | `Intent`, no `Completion` | The private name holds what that program saved. Resume and discard give it the old name back, or leave it if that is taken again. | `rename_sigkill_with_another_programs_file_set_aside_it_gets_its_name_back` |
 | 4 | After `renameat2` returns, before `Completion` fsync'd | `Intent`, no `Completion`, but the entry is already at `dest` | Recovery `stat()`s `source` (absent) and `dest` (present) and infers success rather than re-attempting a rename that would now fail `ENOENT` on `source`. | `rename_sigkill_after_renameat2_before_completion_record_recovery_infers_success` |
 | 5 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable. | `rename_sigkill_after_completion_record_step_is_stable` |
 
@@ -230,7 +232,7 @@ The fixture for the three rows: `src/a.bin` (mode 0600) copied with "auto-rename
 | `CopyFile` | 14 (7 + the batched-durability states 4a, 4b, 6a + the publish-by-link state 5a + the overwrite-by-exchange states 5b, 5c, 5d) |
 | `Reflink` | 7 |
 | `CreateDir` | 5 |
-| `Rename` | 6 (5 + the rename-by-link state 3a) |
+| `Rename` | 8 (5 + the rename-by-link states 3a, 3b, 3c) |
 | `Link` | 5 |
 | `SetMeta` | 6 (5 + the read-only-with-xattr mid-apply split 3b) |
 | `Remove` | 6 (5 + the `Recursive`-only mid-removal split into 3a/3b) |
@@ -241,9 +243,9 @@ The fixture for the three rows: `src/a.bin` (mode 0600) copied with "auto-rename
 | Device guard (not a step kind) | 2 |
 | Items with the same name (not a step kind) | 3 |
 | Alternate names (`Landed` record) | 3 |
-| **Total rows** | **74** |
+| **Total rows** | **76** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). `CopyFile` 5a and `Rename` 3a came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). `CopyFile` 5a and `Rename` 3a to 3c came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 

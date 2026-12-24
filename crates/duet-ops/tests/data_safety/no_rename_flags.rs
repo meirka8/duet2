@@ -18,7 +18,7 @@ type Case = fn(&Path);
 
 /// Runs every case in a fresh folder of `drive`.
 pub fn run_all(drive: &Path) {
-    let cases: [(&str, Case); 8] = [
+    let cases: [(&str, Case); 10] = [
         ("copy", cases::copy_into_a_fresh_folder),
         ("overwrite", cases::copy_over_what_is_there),
         ("conflicts", cases::conflicts_are_still_noticed),
@@ -27,6 +27,8 @@ pub fn run_all(drive: &Path) {
         ("mkdir", cases::new_folders),
         ("trash", cases::trash_and_restore),
         ("into-itself", cases::a_folder_into_itself_says_so),
+        ("hard-links", cases::one_hard_link_over_the_other),
+        ("saved-over", cases::a_file_saved_over_while_it_is_moved),
     ];
     for (name, case) in cases {
         eprintln!("case {name}");
@@ -44,6 +46,17 @@ pub fn run_trash_twice(drive: &Path) {
         std::fs::create_dir(&dir).unwrap();
         cases::trash_and_restore(&dir);
     }
+}
+
+/// A drive prepared by somebody else.
+pub fn run_hostile_trash(drive: &Path) {
+    cases::a_prepared_trash_reaches_nothing_off_the_drive(drive);
+}
+
+#[test]
+fn a_prepared_trash_reaches_nothing_off_the_drive() {
+    let world = World::new();
+    run_hostile_trash(&world.root);
 }
 
 #[test]
@@ -70,7 +83,7 @@ mod cases {
     use duet_ops::{
         CancelToken, ConflictPolicy, DeleteMode, Durability, JobKind, JobReport, MountScan, Plan,
         PlanOptions, Step, TrashEntry, list_trash_entries_with_mounts, plan_copy, plan_delete,
-        plan_mkdir, plan_move, plan_rename_in_place, plan_trash_restore,
+        plan_mkdir, plan_move, plan_rename_in_place, plan_trash_purge, plan_trash_restore,
     };
     use duet_types::ErrorKind;
     use duet_vfs::{FileSystem, LocalFs};
@@ -362,5 +375,155 @@ mod cases {
         assert_eq!(report.errors.len(), 1, "{report:?}");
         assert_eq!(report.errors[0].kind, ErrorKind::Fatal);
         assert_eq!(std::fs::read(dir.join("d/x")).unwrap(), b"x");
+    }
+
+    /// `rename(2)` of one over the other does nothing and calls it done.
+    pub fn one_hard_link_over_the_other(dir: &Path) {
+        write_file(&dir.join("a"), b"x");
+        std::fs::create_dir(dir.join("to")).unwrap();
+        std::fs::hard_link(dir.join("a"), dir.join("to/a")).unwrap();
+        let step = Step::Rename {
+            source: vp(&dir.join("a")),
+            dest: vp(&dir.join("to/a")),
+            conflict: Some(ConflictPolicy::Overwrite),
+            depends_on: None,
+        };
+        let plan = Plan::new(vec![step], with(ConflictPolicy::Overwrite));
+        let report = run(Backend::Local, JobKind::Move, plan);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert!(report.skipped[0].reason.contains("hard link"), "{report:?}");
+        assert!(dir.join("a").exists() && dir.join("to/a").exists());
+    }
+
+    /// Another program saves over the file the way editors do (a new file
+    /// renamed over the old) while it is moved away: what it saved is there
+    /// afterwards, under one of the two names, and the moved file does not
+    /// have both.
+    pub fn a_file_saved_over_while_it_is_moved(dir: &Path) {
+        let fs = LocalFs;
+        let (from, to) = (dir.join("doc"), dir.join("moved"));
+        let tmp = dir.join("doc.tmp");
+        for round in 0..400u32 {
+            std::fs::write(&from, b"old").unwrap();
+            let new = round.to_string();
+            std::fs::write(&tmp, &new).unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    std::fs::rename(&tmp, &from).unwrap();
+                });
+                start.wait();
+                let flags = duet_vfs::RenameFlags::NO_REPLACE;
+                block_on(fs.rename(&vp(&from), &vp(&to), flags)).unwrap();
+            });
+            let read = |p: &Path| std::fs::read_to_string(p).ok();
+            let (a, b) = (read(&from), read(&to));
+            assert!(
+                a.as_ref() == Some(&new) || b.as_ref() == Some(&new),
+                "round {round}: the saved version is gone: {a:?} {b:?}"
+            );
+            assert_ne!(a, b, "round {round}: one file under both names");
+            no_partials(dir);
+            let _ = std::fs::remove_file(&from);
+            std::fs::remove_file(&to).unwrap();
+        }
+    }
+
+    /// Entries of a trash whose `files`, or `info`, or folder to restore to
+    /// is a symlink to a folder of the user's, handed to restore and purge
+    /// as if the listing had not refused them (swapped in since): nothing
+    /// off the drive changes.
+    pub fn a_prepared_trash_reaches_nothing_off_the_drive(drive: &Path) {
+        let fs = LocalFs;
+        let cancel = CancelToken::new();
+        let options = PlanOptions::default();
+        let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+        for (i, linked) in ["files", "info", "restore", "restore-deep", "root"]
+            .into_iter()
+            .enumerate()
+        {
+            for shared in [false, true] {
+                let world = World::new();
+                let mine = world.root.join("mine");
+                write_file(&mine.join("x"), b"mine");
+                write_file(&mine.join("x.trashinfo"), b"mine");
+                write_file(&mine.join("files/x"), b"mine");
+                write_file(&mine.join("info/x.trashinfo"), b"mine");
+                let top = drive.join(format!("prepared-{i}-{shared}"));
+                std::fs::create_dir(&top).unwrap();
+                let root = top.join(if shared { ".Trash/1000" } else { ".Trash-1000" });
+                std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+                if linked == "root" {
+                    link(&mine, &root);
+                } else {
+                    std::fs::create_dir(&root).unwrap();
+                    for name in ["files", "info"] {
+                        if name == linked {
+                            link(&mine, &root.join(name));
+                        } else {
+                            std::fs::create_dir(root.join(name)).unwrap();
+                        }
+                    }
+                }
+                if linked != "files" && linked != "root" {
+                    write_file(&root.join("files/x"), b"theirs");
+                }
+                if linked != "info" && linked != "root" {
+                    write_file(&root.join("info/x.trashinfo"), b"theirs");
+                }
+                link(&mine, &top.join("way"));
+                let original = match linked {
+                    "restore" => "way/new",
+                    "restore-deep" => "way/files/new",
+                    _ => "back",
+                };
+                let entry = TrashEntry {
+                    content_path: root.join("files/x"),
+                    info_path: root.join("info/x.trashinfo"),
+                    original_path: top.join(original),
+                    deleted_at: std::time::SystemTime::now(),
+                };
+                let before = files(&mine);
+                let entries = [entry];
+                let what = format!("{linked}, shared {shared}");
+                let restore = block_on(plan_trash_restore(&fs, &entries, options, &cancel));
+                let report = run(Backend::Local, JobKind::RestoreFromTrash, restore.unwrap());
+                assert!(!report.errors.is_empty(), "{what}: {report:?}");
+                assert_eq!(files(&mine), before, "{what}: restore");
+                let purge = block_on(plan_trash_purge(&fs, &entries, options, &cancel));
+                let kind = JobKind::Delete { permanent: true };
+                let report = run(Backend::Local, kind, purge.unwrap());
+                let reachable = linked.starts_with("restore");
+                assert_eq!(report.errors.is_empty(), reachable, "{what}");
+                assert_eq!(files(&mine), before, "{what}: purge");
+                for f in &before {
+                    assert_eq!(std::fs::read(f).unwrap(), b"mine", "{what}");
+                }
+            }
+        }
+        // A trashed symlink: the link goes, not what it points to.
+        let world = World::new();
+        write_file(&world.root.join("mine/x"), b"mine");
+        let top = drive.join("prepared-link");
+        let root = top.join(".Trash-1000");
+        std::fs::create_dir_all(root.join("files")).unwrap();
+        link(&world.root.join("mine"), &root.join("files/x"));
+        write_file(&root.join("info/x.trashinfo"), b"theirs");
+        let entry = TrashEntry {
+            content_path: root.join("files/x"),
+            info_path: root.join("info/x.trashinfo"),
+            original_path: top.join("x"),
+            deleted_at: std::time::SystemTime::now(),
+        };
+        let purge = block_on(plan_trash_purge(&fs, &[entry], options, &cancel)).unwrap();
+        clean(&run(
+            Backend::Local,
+            JobKind::Delete { permanent: true },
+            purge,
+        ));
+        assert!(files(&root).is_empty());
+        assert_eq!(std::fs::read(world.root.join("mine/x")).unwrap(), b"mine");
     }
 }

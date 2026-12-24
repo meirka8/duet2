@@ -302,10 +302,19 @@ fn loop_device_a_journal_that_fills_up_mid_job_stops_the_job_cleanly_and_resumes
     );
 }
 
+/// Whether `tool` is there; if not, the case is skipped, unless
+/// `DUET_REQUIRE_DRIVE_TOOLS=1` (set in CI) says that it must run.
+#[track_caller]
 fn installed(tool: &str) -> bool {
-    ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+    let found = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
         .iter()
-        .any(|dir| Path::new(dir).join(tool).exists())
+        .any(|dir| Path::new(dir).join(tool).exists());
+    let required = std::env::var_os("DUET_REQUIRE_DRIVE_TOOLS").is_some_and(|v| v == "1");
+    assert!(
+        found || !required,
+        "DUET_REQUIRE_DRIVE_TOOLS=1 but {tool} is not installed"
+    );
+    found
 }
 
 /// Every kind of job on a real NTFS filesystem mounted with ntfs-3g, which
@@ -343,6 +352,42 @@ fn ntfs_3g_every_kind_of_job_works() {
     assert_eq!(refused, Err(rustix::io::Errno::INVAL));
     std::fs::remove_file(&a).unwrap();
     crate::no_rename_flags::run_all(&fs.mnt);
+    crate::no_rename_flags::run_hostile_trash(&fs.mnt);
+}
+
+/// The trash of an ext4 drive: made, used again, listed; and one that
+/// somebody prepared.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ext4_trash_works_and_a_prepared_one_reaches_nothing() {
+    let fs = LoopFs::new(64);
+    crate::no_rename_flags::run_trash_twice(&fs.mnt);
+    crate::no_rename_flags::run_hostile_trash(&fs.mnt);
+    // Swapped in where Duet's own trash was: refused, and nothing outside
+    // gets another mode.
+    let world = World::new();
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    let before = mode(&world.root);
+    let trash = fs
+        .mnt
+        .join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
+    std::fs::remove_dir(trash.join("files")).unwrap();
+    std::os::unix::fs::symlink(&world.root, trash.join("files")).unwrap();
+    std::fs::write(fs.mnt.join("f"), b"f").unwrap();
+    let mode_home = duet_ops::DeleteMode::Trash {
+        data_home: vp(&world.state),
+    };
+    let planned = block_on(duet_ops::plan_delete(
+        &LocalFs,
+        &[vp(&fs.mnt.join("f"))],
+        mode_home,
+        PlanOptions::default(),
+        &duet_ops::CancelToken::new(),
+    ));
+    assert!(planned.is_err(), "{planned:?}");
+    assert_eq!(mode(&world.root), before);
+    assert!(fs.mnt.join("f").exists());
 }
 
 /// The trash of a drive that keeps no permissions and ignores `chmod`:

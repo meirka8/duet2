@@ -979,25 +979,88 @@ fn world_without_rename_flags() -> World {
     world
 }
 
+/// Two hard links from before the job look the same on disk
+/// (`same_name::a_resumed_rename_removes_neither_of_two_names_of_one_file`),
+/// so the resume leaves both names and reports the item.
 #[test]
 fn rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names() {
+    for resume_it in [true, false] {
+        let world = world_without_rename_flags();
+        let scenario = scenarios::rename(&world);
+        let before = world.capture();
+        crash_at(
+            &world,
+            &scenario.spec(&world, Backend::Local),
+            "vfs.rename.linked",
+        );
+        let crashed = inspect(&world, &scenario, before);
+        let both_names = || {
+            let now = world.capture();
+            let (a, b) = (crashed.path("src/a.bin"), crashed.path("dst/a.bin"));
+            assert!(now.inodes.contains_key(&a));
+            assert_eq!(now.inodes.get(&a), now.inodes.get(&b));
+            assert_eq!(now.get(&a), crashed.before.get(&a));
+        };
+        crashed.assert_status(0, "in-flight");
+        both_names();
+        if resume_it {
+            let resumed = resume(&world, Backend::Local, crashed.report());
+            assert!(resumed.decision.already_applied.is_empty());
+            let report = resumed.report.expect("the step is not done");
+            assert_eq!(report.errors.len(), 1, "{report:?}");
+            assert_eq!(report.errors[0].kind, duet_types::ErrorKind::Conflict);
+            assert!(report.errors[0].message.contains("interrupted"));
+            assert_nothing_left_to_recover(&world);
+        } else {
+            finish_by_discard(&crashed, Backend::Local);
+        }
+        both_names();
+    }
+}
+
+#[test]
+fn rename_sigkill_with_old_name_set_aside_resume_finds_it_done_and_cleans_up() {
     row_in(
         world_without_rename_flags,
         scenarios::rename,
         Backend::Local,
-        "vfs.rename.linked",
+        "vfs.rename.set_aside",
         |c| {
             c.assert_status(0, "in-flight");
-            c.assert_unchanged("src/a.bin");
+            c.assert_absent("src/a.bin");
             c.assert_content_of("dst/a.bin", "src/a.bin");
-            assert_eq!(
-                c.after.inodes.get(&c.path("src/a.bin")),
-                c.after.inodes.get(&c.path("dst/a.bin")),
-            );
+            assert_eq!(c.partials().len(), 1);
         },
-        // The resume removes the old name, and that was all.
         inferred_done,
     );
+}
+
+/// The same, where what was set aside is a file another program had just
+/// saved over the old name: it gets the name back.
+#[test]
+fn rename_sigkill_with_another_programs_file_set_aside_it_gets_its_name_back() {
+    for resume_it in [true, false] {
+        let world = world_without_rename_flags();
+        let scenario = scenarios::rename(&world);
+        crash_at(
+            &world,
+            &scenario.spec(&world, Backend::Local),
+            "vfs.rename.set_aside",
+        );
+        let aside = world.capture().partials().remove(0);
+        std::fs::remove_file(&aside).unwrap();
+        std::fs::write(&aside, b"saved").unwrap();
+        let report = world.scan(JOB).unwrap();
+        if resume_it {
+            resume(&world, Backend::Local, &report);
+        } else {
+            discard(&world, Backend::Local, &report);
+        }
+        assert!(world.capture().partials().is_empty());
+        let old = world.root.join("src/a.bin");
+        assert_eq!(std::fs::read(old).unwrap(), b"saved");
+        assert!(world.root.join("dst/a.bin").exists());
+    }
 }
 
 #[test]

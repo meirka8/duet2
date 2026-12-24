@@ -858,6 +858,23 @@ fn check_partial(
                     ))
                 };
             }
+            // The old name, set aside: a second link to the moved file.
+            Step::Rename { source, dest, .. } => {
+                let source = real(source);
+                let source_name = source.file_name().unwrap().to_str().unwrap();
+                if source.parent() != Some(parent)
+                    || !duet_vfs::local::set_aside_for(name, source_name)
+                {
+                    continue;
+                }
+                use std::os::unix::fs::MetadataExt;
+                let ino = |p: &Path| p.symlink_metadata().map(|m| m.ino()).ok();
+                return if ino(path) == ino(&real(dest)) {
+                    Ok(())
+                } else {
+                    Err(format!("{}: not the file that was moved", path.display()))
+                };
+            }
             Step::WriteTrashInfo { info_path, content } => {
                 let info = real(info_path);
                 let info_name = info.file_name().unwrap().to_str().unwrap();
