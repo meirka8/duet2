@@ -18,17 +18,18 @@ type Case = fn(&Path);
 
 /// Runs every case in a fresh folder of `drive`.
 pub fn run_all(drive: &Path) {
-    let cases: [(&str, Case); 10] = [
+    let cases: [(&str, Case); 11] = [
         ("copy", cases::copy_into_a_fresh_folder),
         ("overwrite", cases::copy_over_what_is_there),
         ("conflicts", cases::conflicts_are_still_noticed),
         ("move", cases::move_to_within_and_from),
         ("rename", cases::rename_in_place),
         ("mkdir", cases::new_folders),
-        ("trash", cases::trash_and_restore),
         ("into-itself", cases::a_folder_into_itself_says_so),
         ("hard-links", cases::one_hard_link_over_the_other),
         ("saved-over", cases::a_file_saved_over_while_it_is_moved),
+        ("long-names", cases::names_too_long_to_set_aside),
+        ("many", cases::nothing_is_left_after_many_renames),
     ];
     for (name, case) in cases {
         eprintln!("case {name}");
@@ -36,27 +37,26 @@ pub fn run_all(drive: &Path) {
         std::fs::create_dir(&dir).unwrap();
         case(&dir);
     }
+    eprintln!("case trash");
+    crate::drive_trash::run_trash_twice(drive);
 }
 
-/// Trash and restore in `drive`, twice: the second time the drive's trash is
-/// there already.
-pub fn run_trash_twice(drive: &Path) {
-    for name in ["trash-1", "trash-2"] {
-        let dir = drive.join(name);
-        std::fs::create_dir(&dir).unwrap();
-        cases::trash_and_restore(&dir);
-    }
-}
-
-/// A drive prepared by somebody else.
-pub fn run_hostile_trash(drive: &Path) {
-    cases::a_prepared_trash_reaches_nothing_off_the_drive(drive);
-}
-
+/// The same on whatever is mounted at `DUET_TEST_DRIVE`: sshfs, NFS, a
+/// driver of one's own.
 #[test]
-fn a_prepared_trash_reaches_nothing_off_the_drive() {
+#[ignore = "needs a drive: DUET_TEST_DRIVE=<a writable folder on it>"]
+fn every_job_works_on_the_given_drive() {
+    let drive = std::env::var_os("DUET_TEST_DRIVE").expect("DUET_TEST_DRIVE is set");
+    run_all(Path::new(&drive));
+}
+
+/// Every name has an inode number of its own there, as with sshfs.
+#[test]
+fn every_job_works_where_every_name_has_its_own_number() {
     let world = World::new();
-    run_hostile_trash(&world.root);
+    let drive = world.root.join(duet_vfs::failpoint::NO_FLAGS_OWN_NUMBERS);
+    std::fs::create_dir(&drive).unwrap();
+    run_all(&drive);
 }
 
 #[test]
@@ -78,18 +78,16 @@ fn every_job_works_where_there_are_no_hard_links_either() {
 mod cases {
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     use duet_ops::{
-        CancelToken, ConflictPolicy, DeleteMode, Durability, JobKind, JobReport, MountScan, Plan,
-        PlanOptions, Step, TrashEntry, list_trash_entries_with_mounts, plan_copy, plan_delete,
-        plan_mkdir, plan_move, plan_rename_in_place, plan_trash_purge, plan_trash_restore,
+        CancelToken, ConflictPolicy, Durability, JobKind, JobReport, Plan, PlanOptions, Step,
+        plan_copy, plan_mkdir, plan_move, plan_rename_in_place,
     };
     use duet_types::ErrorKind;
     use duet_vfs::{FileSystem, LocalFs};
 
     use crate::harness::{Backend, JOB, World, block_on, pattern, run_job, vp, write_file};
-    use crate::model::{is_partial, real};
+    use crate::model::is_partial;
 
     fn run(backend: Backend, kind: JobKind, plan: Plan) -> JobReport {
         let state = World::new();
@@ -302,65 +300,6 @@ mod cases {
         assert!(new.is_dir());
     }
 
-    /// Trash, and putting back: all there is of undo so far.
-    pub fn trash_and_restore(dir: &Path) {
-        let world = World::new();
-        let data_home = dir.parent().unwrap().join("data-home");
-        // On the drive too where that is a folder of the test's own; the
-        // trash of a mounted drive is on the drive anyway.
-        let data_home = if dir.metadata().unwrap().dev() == world.root.metadata().unwrap().dev() {
-            data_home
-        } else {
-            world.root.join("data-home")
-        };
-        std::fs::create_dir_all(&data_home).unwrap();
-        write_file(&dir.join("file"), b"file");
-        write_file(&dir.join("folder/x"), b"x");
-        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let cancel = CancelToken::new();
-        let mode = DeleteMode::Trash {
-            data_home: vp(&data_home),
-        };
-        let targets = [vp(&dir.join("file")), vp(&dir.join("folder"))];
-        let options = PlanOptions::default();
-        let plan = block_on(plan_delete(&*fs, &targets, mode, options, &cancel)).unwrap();
-        let mut entries = Vec::new();
-        let mut info = None;
-        for step in &plan.steps {
-            match step {
-                Step::WriteTrashInfo { info_path, .. } => info = Some(real(info_path)),
-                Step::Rename { source, dest, .. } => entries.push(TrashEntry {
-                    content_path: real(dest),
-                    info_path: info.take().unwrap(),
-                    original_path: real(source),
-                    deleted_at: std::time::SystemTime::now(),
-                }),
-                _ => {}
-            }
-        }
-        assert_eq!(entries.len(), 2, "{plan:?}");
-        let kind = JobKind::Delete { permanent: false };
-        clean(&run(Backend::Local, kind, plan));
-        assert!(files(dir).is_empty(), "{:?}", files(dir));
-        assert!(entries.iter().all(|e| e.content_path.exists()));
-        // The trash browser finds them.
-        let mounts = MountScan::Explicit(vec![dir.parent().unwrap().to_path_buf()]);
-        let mut listed = list_trash_entries_with_mounts(&data_home, &mounts).unwrap();
-        listed.sort_by(|a, b| a.content_path.cmp(&b.content_path));
-        let paths = |of: &[TrashEntry]| -> Vec<(PathBuf, PathBuf)> {
-            of.iter()
-                .map(|e| (e.content_path.clone(), e.original_path.clone()))
-                .collect()
-        };
-        assert_eq!(paths(&listed), paths(&entries));
-
-        let plan = block_on(plan_trash_restore(&*fs, &entries, options, &cancel)).unwrap();
-        clean(&run(Backend::Local, JobKind::RestoreFromTrash, plan));
-        assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"file");
-        assert_eq!(std::fs::read(dir.join("folder/x")).unwrap(), b"x");
-        assert!(entries.iter().all(|e| !e.info_path.exists()));
-    }
-
     /// `EINVAL` for a reason of its own is reported, not retried away.
     pub fn a_folder_into_itself_says_so(dir: &Path) {
         write_file(&dir.join("d/x"), b"x");
@@ -431,99 +370,30 @@ mod cases {
         }
     }
 
-    /// Entries of a trash whose `files`, or `info`, or folder to restore to
-    /// is a symlink to a folder of the user's, handed to restore and purge
-    /// as if the listing had not refused them (swapped in since): nothing
-    /// off the drive changes.
-    pub fn a_prepared_trash_reaches_nothing_off_the_drive(drive: &Path) {
-        let fs = LocalFs;
-        let cancel = CancelToken::new();
-        let options = PlanOptions::default();
-        let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
-        for (i, linked) in ["files", "info", "restore", "restore-deep", "root"]
-            .into_iter()
-            .enumerate()
-        {
-            for shared in [false, true] {
-                let world = World::new();
-                let mine = world.root.join("mine");
-                write_file(&mine.join("x"), b"mine");
-                write_file(&mine.join("x.trashinfo"), b"mine");
-                write_file(&mine.join("files/x"), b"mine");
-                write_file(&mine.join("info/x.trashinfo"), b"mine");
-                let top = drive.join(format!("prepared-{i}-{shared}"));
-                std::fs::create_dir(&top).unwrap();
-                let root = top.join(if shared { ".Trash/1000" } else { ".Trash-1000" });
-                std::fs::create_dir_all(root.parent().unwrap()).unwrap();
-                if linked == "root" {
-                    link(&mine, &root);
-                } else {
-                    std::fs::create_dir(&root).unwrap();
-                    for name in ["files", "info"] {
-                        if name == linked {
-                            link(&mine, &root.join(name));
-                        } else {
-                            std::fs::create_dir(root.join(name)).unwrap();
-                        }
-                    }
-                }
-                if linked != "files" && linked != "root" {
-                    write_file(&root.join("files/x"), b"theirs");
-                }
-                if linked != "info" && linked != "root" {
-                    write_file(&root.join("info/x.trashinfo"), b"theirs");
-                }
-                link(&mine, &top.join("way"));
-                let original = match linked {
-                    "restore" => "way/new",
-                    "restore-deep" => "way/files/new",
-                    _ => "back",
-                };
-                let entry = TrashEntry {
-                    content_path: root.join("files/x"),
-                    info_path: root.join("info/x.trashinfo"),
-                    original_path: top.join(original),
-                    deleted_at: std::time::SystemTime::now(),
-                };
-                let before = files(&mine);
-                let entries = [entry];
-                let what = format!("{linked}, shared {shared}");
-                let restore = block_on(plan_trash_restore(&fs, &entries, options, &cancel));
-                let report = run(Backend::Local, JobKind::RestoreFromTrash, restore.unwrap());
-                assert!(!report.errors.is_empty(), "{what}: {report:?}");
-                assert_eq!(files(&mine), before, "{what}: restore");
-                let purge = block_on(plan_trash_purge(&fs, &entries, options, &cancel));
-                let kind = JobKind::Delete { permanent: true };
-                let report = run(Backend::Local, kind, purge.unwrap());
-                let reachable = linked.starts_with("restore");
-                assert_eq!(report.errors.is_empty(), reachable, "{what}");
-                assert_eq!(files(&mine), before, "{what}: purge");
-                for f in &before {
-                    assert_eq!(std::fs::read(f).unwrap(), b"mine", "{what}");
-                }
-            }
+    /// The private name does not fit: up to the longest name there is.
+    pub fn names_too_long_to_set_aside(dir: &Path) {
+        for len in [200, 215, 220, 230, 255] {
+            let from = dir.join("a".repeat(len));
+            let to = dir.join("b".repeat(len));
+            write_file(&from, b"x");
+            let flags = duet_vfs::RenameFlags::NO_REPLACE;
+            block_on(LocalFs.rename(&vp(&from), &vp(&to), flags)).unwrap();
+            assert!(from.symlink_metadata().is_err(), "{len}: both names");
+            assert_eq!(std::fs::read(&to).unwrap(), b"x", "{len}");
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "{len}");
+            std::fs::remove_file(&to).unwrap();
         }
-        // A trashed symlink: the link goes, not what it points to.
-        let world = World::new();
-        write_file(&world.root.join("mine/x"), b"mine");
-        let top = drive.join("prepared-link");
-        let root = top.join(".Trash-1000");
-        std::fs::create_dir_all(root.join("files")).unwrap();
-        link(&world.root.join("mine"), &root.join("files/x"));
-        write_file(&root.join("info/x.trashinfo"), b"theirs");
-        let entry = TrashEntry {
-            content_path: root.join("files/x"),
-            info_path: root.join("info/x.trashinfo"),
-            original_path: top.join("x"),
-            deleted_at: std::time::SystemTime::now(),
-        };
-        let purge = block_on(plan_trash_purge(&fs, &[entry], options, &cancel)).unwrap();
-        clean(&run(
-            Backend::Local,
-            JobKind::Delete { permanent: true },
-            purge,
-        ));
-        assert!(files(&root).is_empty());
-        assert_eq!(std::fs::read(world.root.join("mine/x")).unwrap(), b"mine");
+    }
+
+    /// Neither the private name nor what was made to look at the numbers.
+    pub fn nothing_is_left_after_many_renames(dir: &Path) {
+        write_file(&dir.join("0"), b"x");
+        for i in 0..20 {
+            let (from, to) = (dir.join(i.to_string()), dir.join((i + 1).to_string()));
+            let flags = duet_vfs::RenameFlags::NO_REPLACE;
+            block_on(LocalFs.rename(&vp(&from), &vp(&to), flags)).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dir.join("20")).unwrap(), b"x");
     }
 }

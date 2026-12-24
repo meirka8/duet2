@@ -235,13 +235,19 @@ async fn plan_trash_delete(
             }
             _ => None,
         };
-        if let Some(folder) = drive.or(written)
-            && !roots.iter().any(|r| r.path == folder)
-        {
+        let Some(folder) = drive.or(written) else {
+            continue;
+        };
+        // Also the folder the files are deleted from, if it is the drive's
+        // top folder: a resume waits for a destination, not for a source.
+        if let Some(root) = roots.iter_mut().find(|r| r.path == folder) {
+            root.role = crate::AnchorRole::Destination;
+        } else {
             roots.push(crate::JobRoot {
                 path: folder,
                 role: crate::AnchorRole::Destination,
                 identity: None,
+                born: None,
             });
         }
     }

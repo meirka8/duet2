@@ -706,6 +706,14 @@ impl Allowed {
     }
 }
 
+/// The `.trashinfo` of a move into the trash.
+fn sidecar_of(plan: &Plan, step: &Step) -> Option<PathBuf> {
+    match plan.steps.get(step.depends_on()? as usize)? {
+        Step::WriteTrashInfo { info_path, .. } => Some(real(info_path)),
+        _ => None,
+    }
+}
+
 /// Checks the §14.4 invariant for a job that did not run to completion.
 ///
 /// `before` is the tree captured before the job; `statuses` is what the
@@ -741,6 +749,11 @@ pub fn check_interrupted(
     for (step, status) in plan.steps.iter().zip(statuses) {
         if status.may_have_acted().is_some() {
             allowed.allow_step(step);
+            // Taken away again when the move it was for comes to nothing.
+            if let Some(info) = sidecar_of(plan, step) {
+                allowed.allow(&info, None);
+                allowed.allow_parent_touched(&info);
+            }
         }
     }
 
@@ -798,6 +811,12 @@ pub fn check_interrupted(
                     source.display(),
                     dest.display()
                 ));
+            }
+            if let Some(info) = sidecar_of(plan, step)
+                && at_dest
+                && after.get(&info).is_none()
+            {
+                problems.push(format!("{}: trashed without a sidecar", dest.display()));
             }
         }
     }

@@ -75,6 +75,11 @@ impl Fixture {
         Self::local_in(duet_vfs::failpoint::NO_FLAGS_NO_LINKS)
     }
 
+    /// And one where every name has an inode number of its own, as on sshfs.
+    fn own_numbers() -> Self {
+        Self::local_in(duet_vfs::failpoint::NO_FLAGS_OWN_NUMBERS)
+    }
+
     fn local_in(folder: &str) -> Self {
         let tmp = tempfile::tempdir().expect("create temp dir");
         let dir = tmp.path().join(folder);
@@ -856,6 +861,9 @@ macro_rules! for_each_backend {
         }
         mod no_links {
             $(#[tokio::test] async fn $name() { super::$name(super::Fixture::no_links()).await })*
+        }
+        mod own_numbers {
+            $(#[tokio::test] async fn $name() { super::$name(super::Fixture::own_numbers()).await })*
         }
         mod memfs {
             $(#[tokio::test] async fn $name() { super::$name(super::Fixture::memfs()).await })*

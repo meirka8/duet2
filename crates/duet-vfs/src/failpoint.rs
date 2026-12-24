@@ -55,6 +55,10 @@ pub struct Refused {
     /// `linkat` made in place of a flagged rename (`ENOSYS`): below
     /// [`NO_FLAGS_NO_LINKS`].
     pub links: bool,
+    /// Nothing, but every name has an inode number of its own as far as
+    /// such a rename can tell, as libfuse does it unless the driver opts
+    /// out (sshfs): below [`NO_FLAGS_OWN_NUMBERS`].
+    pub numbers: bool,
 }
 
 /// See [`Refused::flags`].
@@ -64,6 +68,10 @@ pub const NO_RENAME_FLAGS: &str = "duet-no-rename-flags";
 /// See [`Refused::links`].
 #[cfg(any(test, feature = "failpoints"))]
 pub const NO_FLAGS_NO_LINKS: &str = "duet-no-flags-no-links";
+
+/// See [`Refused::numbers`].
+#[cfg(any(test, feature = "failpoints"))]
+pub const NO_FLAGS_OWN_NUMBERS: &str = "duet-no-flags-own-numbers";
 
 /// What is refused at `p`: decided by its folders' names, so tests that
 /// share a process do not meet.
@@ -75,9 +83,11 @@ pub fn refused_calls(p: &duet_types::VPath) -> Refused {
             .is_some_and(|p| p.iter().any(|name| name == folder))
     };
     let links = below(NO_FLAGS_NO_LINKS);
+    let numbers = below(NO_FLAGS_OWN_NUMBERS);
     Refused {
-        flags: links || below(NO_RENAME_FLAGS),
+        flags: links || numbers || below(NO_RENAME_FLAGS),
         links,
+        numbers,
     }
 }
 

@@ -189,17 +189,18 @@ pub enum TrashError {
     /// at all, e.g. This is a genuine, surfaced failure per this
     /// codebase's "no silent failure" convention (never silently falls
     /// back to copying into the home trash instead).
-    NoUsableTrash { topdir: PathBuf },
+    /// `reason` is why method 2, the one that can be created, was not.
+    NoUsableTrash { topdir: PathBuf, reason: String },
 }
 
 impl std::fmt::Display for TrashError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TrashError::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            TrashError::NoUsableTrash { topdir } => write!(
+            TrashError::NoUsableTrash { topdir, reason } => write!(
                 f,
                 "{}: no usable trash directory (neither .Trash/$uid with the sticky bit set \
-                 nor .Trash-$uid could be used)",
+                 nor .Trash-$uid could be used): {reason}",
                 topdir.display()
             ),
         }
@@ -372,7 +373,8 @@ fn resolve_trash_location(
             topdir: Some(topdir),
         });
     }
-    Err(TrashError::NoUsableTrash { topdir })
+    let reason = why_method_two_failed(&topdir, uid);
+    Err(TrashError::NoUsableTrash { topdir, reason })
 }
 
 /// Walks up from `path`'s parent directory, comparing `st_dev` to `path`'s
@@ -441,7 +443,13 @@ fn others_mode_at_top(topdir: &Path) -> Option<u32> {
     if !may_keep_no_modes(topdir) {
         return None;
     }
-    let st = fs::statat(CWD, topdir, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    others_mode(topdir)
+}
+
+/// Follows a symlink: a drive may be reached through one, whose own mode is
+/// always 0777.
+fn others_mode(topdir: &Path) -> Option<u32> {
+    let st = fs::statat(CWD, topdir, AtFlags::empty()).ok()?;
     Some(st.st_mode & 0o077)
 }
 
@@ -623,6 +631,27 @@ fn try_method_two(topdir: &Path, uid: u32) -> Option<PathBuf> {
     }
     create_drive_trash(&user_dir, uid).ok()?;
     Some(user_dir)
+}
+
+/// Why [`try_method_two`] did not work, in words for the user: the same
+/// looks once more.
+fn why_method_two_failed(topdir: &Path, uid: u32) -> String {
+    let user_dir = topdir.join(format!(".Trash-{uid}"));
+    if let Ok(st) = fs::statat(CWD, &user_dir, AtFlags::SYMLINK_NOFOLLOW)
+        && !is_safe_trash_root_dir(&st, uid, others_mode_at_top(topdir))
+    {
+        return format!("{} is not a private folder of your own", user_dir.display());
+    }
+    // Before trying to make it: this names a symlink for what it is.
+    if let Ok(root) = open_folder(CWD, &user_dir)
+        && let Err(e) = check_inside(&root, &user_dir, uid)
+    {
+        return e.to_string();
+    }
+    match create_drive_trash(&user_dir, uid) {
+        Err(e) => e.to_string(),
+        Ok(()) => "it could not be used a moment ago; try again".to_string(),
+    }
 }
 
 /// The read-only counterpart to [`try_method_one`]: `Some(root)` only if
@@ -1389,6 +1418,11 @@ fn parse_trash_info_file(info_dir: &OwnedFd, name: &str) -> Option<ParsedTrashIn
     let content = read_trash_info(info_dir, name)?;
     let (path_field, date_field) = parse_trashinfo_fields(&content)?;
     let decoded_path = percent_decode_path(&path_field)?;
+    // No file has such a name, and no plan takes it: one such entry would
+    // fail the restore of all.
+    if decoded_path.contains('\0') {
+        return None;
+    }
     let (y, mo, d, hh, mm, ss) = parse_deletion_date(&date_field)?;
     let secs = local_civil_time_to_unix(y, mo, d, hh, mm, ss)?;
     Some(ParsedTrashInfo {
@@ -1767,6 +1801,7 @@ mod tests {
         info("inside", "docs/../../x");
         info("up-encoded", "docs/%2E%2E/%2E%2E/x");
         info("empty", "");
+        info("nul", "docs/a%00b");
         // Sidecars whose content would be `files/..` and `files/.`.
         info("..", "docs/b");
         info(".", "docs/c");
@@ -1840,6 +1875,13 @@ mod tests {
                     try_method_two(drive.path(), uid)
                 };
                 assert_eq!(used, None, "{what}");
+                if !shared {
+                    let why = why_method_two_failed(drive.path(), uid);
+                    assert!(
+                        why.contains(linked) && why.contains("symbolic link"),
+                        "{why}"
+                    );
+                }
                 // Even swapped in after that check.
                 assert!(create_drive_trash(&root, uid).is_err(), "{what}");
                 let now = std::fs::metadata(mine.path()).unwrap().permissions();
@@ -1879,6 +1921,17 @@ mod tests {
         assert!(!safe(0o777, uid, Some(0o055)));
         assert!(!safe(0o755, uid, Some(0)));
         assert!(!safe(0o700, uid + 1, Some(0o077)));
+        // Through a symlink it is the drive's mode that counts.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let link = elsewhere.path().join("stick");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert_eq!(others_mode(&link), Some(0o050));
+        let trash = dir.path().join(format!(".Trash-{uid}"));
+        std::fs::create_dir(&trash).unwrap();
+        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let why = why_method_two_failed(dir.path(), uid);
+        assert!(why.contains("not a private folder"), "{why}");
         // The filesystem tests run on keeps modes.
         assert_eq!(others_mode_at_top(dir.path()), None);
     }

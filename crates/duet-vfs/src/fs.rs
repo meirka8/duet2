@@ -524,6 +524,58 @@ pub trait FileSystem: Send + Sync {
         Ok(())
     }
 
+    /// Makes an entry that was just given its final name -- a staged copy
+    /// renamed into place, a hard link, a symlink, a new folder -- durable
+    /// under that name, and says so only if the flushes can be believed.
+    /// This, not [`Self::sync`] of the folder alone, is what a caller asks
+    /// before it destroys the other copy.
+    ///
+    /// The provided implementation flushes the entry itself (not a
+    /// symlink, which has nothing of its own to flush), then the folder it
+    /// is in, then asks [`Self::confirm_flushed`]. The entry comes first
+    /// because some filesystems (FAT) keep a file's size and first block in
+    /// its directory entry and write them there only when the *file* is
+    /// flushed: after a rename the folder's own flush stores an empty one.
+    /// A backend whose filesystem does not need all of that may do less.
+    ///
+    /// The folders above are not covered: a caller that created those
+    /// asks for each of them as well.
+    ///
+    /// # Errors
+    /// As for [`Self::sync`] and [`Self::confirm_flushed`]: the entry is
+    /// not known to be durable.
+    async fn sync_published(&self, p: &VPath) -> Result<()> {
+        if !self.stat(p, false).await?.kind.is_symlink() {
+            self.sync(p).await?;
+        }
+        if let Some(parent) = p.parent() {
+            self.sync(&parent).await?;
+        }
+        self.confirm_flushed(p).await
+    }
+
+    /// Whether flushes that just reported success on the filesystem `p` is
+    /// on (a folder, or a file in it) can be believed. Called *after* them.
+    ///
+    /// It is a separate question because a kernel may answer it
+    /// differently: an `fsync` whose transaction was already committed --
+    /// or given up -- on behalf of another thread's `fsync` has nothing
+    /// left to wait for, and on `ext4` (Linux 6.6 to 6.18 at least) returns
+    /// success for a rename that was thrown away with that transaction.
+    /// Only the first `fsync` gets the error. What does stay visible is
+    /// that the filesystem accepts no more changes.
+    ///
+    /// The provided implementation reports success, which is right for a
+    /// backend whose `sync` never misreports.
+    ///
+    /// # Errors
+    /// Any: nothing flushed since the last successful call is known to be
+    /// durable, whatever the flushes said.
+    async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+        let _ = p;
+        Ok(())
+    }
+
     /// Makes everything written so far to the filesystem containing `p`
     /// durable at once -- every file's content and every directory entry --
     /// the way `syncfs(2)` does. One call stands in for a `sync` per file
