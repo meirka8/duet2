@@ -34,6 +34,7 @@ pub mod local;
 pub mod memfs;
 pub mod mount;
 pub mod remote;
+pub mod walk;
 
 pub use copy::CopyOutcome;
 pub use dir_entry::DirEntry;

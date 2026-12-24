@@ -338,13 +338,29 @@ impl Sorter {
     }
 
     pub fn build_keys(&self, entries: &EntryStore, column: SortColumn) -> SortKeys {
-        let n = entries.len();
-        let dir_ranks: Vec<u8> = (0..n as u32)
+        self.keys_for(entries, column, 0)
+    }
+
+    /// T-6.1.13: extends `keys` (built by [`Self::build_keys`] for the same
+    /// `column`) to cover entries pushed to `entries` since, without
+    /// rebuilding the keys it already has -- what lets a streamed listing
+    /// merge each batch into its order instead of re-sorting all of it.
+    pub fn extend_keys(&self, keys: &mut SortKeys, entries: &EntryStore, column: SortColumn) {
+        let start = keys.columns.len() as u32;
+        let more = self.keys_for(entries, column, start);
+        keys.dir_ranks.extend(more.dir_ranks);
+        keys.columns.extend(more.columns);
+    }
+
+    /// The keys of entries `start..entries.len()`.
+    fn keys_for(&self, entries: &EntryStore, column: SortColumn, start: u32) -> SortKeys {
+        let n = entries.len() as u32;
+        let dir_ranks: Vec<u8> = (start..n)
             .map(|ix| dir_rank(entries.kind(EntryId::new(ix))))
             .collect();
 
         let columns: Vec<ColumnKey> = match column {
-            SortColumn::Name => (0..n as u32)
+            SortColumn::Name => (start..n)
                 .into_par_iter()
                 .map(|ix| {
                     let name = entries.name(EntryId::new(ix));
@@ -358,25 +374,25 @@ impl Sorter {
                     ColumnKey::Name(buf)
                 })
                 .collect(),
-            SortColumn::Size => (0..n as u32)
+            SortColumn::Size => (start..n)
                 .map(|ix| {
                     let id = EntryId::new(ix);
                     ColumnKey::Size(entries.size(id), name_prefix(entries.name(id)))
                 })
                 .collect(),
-            SortColumn::Modified => (0..n as u32)
+            SortColumn::Modified => (start..n)
                 .map(|ix| {
                     let id = EntryId::new(ix);
                     ColumnKey::Modified(entries.mtime_secs(id), name_prefix(entries.name(id)))
                 })
                 .collect(),
-            SortColumn::Kind => (0..n as u32)
+            SortColumn::Kind => (start..n)
                 .map(|ix| {
                     let id = EntryId::new(ix);
                     ColumnKey::Kind(kind_rank(entries.kind(id)), name_prefix(entries.name(id)))
                 })
                 .collect(),
-            SortColumn::Extension => (0..n as u32)
+            SortColumn::Extension => (start..n)
                 .into_par_iter()
                 .map(|ix| {
                     let name = entries.name(EntryId::new(ix));
@@ -386,7 +402,7 @@ impl Sorter {
                     }
                 })
                 .collect(),
-            SortColumn::Attributes => (0..n as u32)
+            SortColumn::Attributes => (start..n)
                 .into_par_iter()
                 .map(|ix| {
                     let id = EntryId::new(ix);
@@ -396,7 +412,7 @@ impl Sorter {
                     }
                 })
                 .collect(),
-            SortColumn::Unsorted => (0..n as u32).map(ColumnKey::Index).collect(),
+            SortColumn::Unsorted => (start..n).map(ColumnKey::Index).collect(),
         };
 
         SortKeys { dir_ranks, columns }
@@ -424,31 +440,40 @@ impl Default for Sorter {
 /// already unique. T-3.2.2's "stable" AC holds a fortiori: re-sorting an
 /// unchanged directory reproduces the same order.
 pub fn sort_order(ids: &mut [u32], keys: &SortKeys, entries: &EntryStore, options: SortOptions) {
-    ids.sort_by(|&a, &b| {
-        let (ai, bi) = (a as usize, b as usize);
-        if options.dirs_first {
-            let by_dir = keys.dir_ranks[ai].cmp(&keys.dir_ranks[bi]);
-            if by_dir != Ordering::Equal {
-                return by_dir;
-            }
+    ids.sort_by(|&a, &b| compare(a, b, keys, entries, options));
+}
+
+/// The order [`sort_order`] sorts by, for two raw entry indices.
+pub fn compare(
+    a: u32,
+    b: u32,
+    keys: &SortKeys,
+    entries: &EntryStore,
+    options: SortOptions,
+) -> Ordering {
+    let (ai, bi) = (a as usize, b as usize);
+    if options.dirs_first {
+        let by_dir = keys.dir_ranks[ai].cmp(&keys.dir_ranks[bi]);
+        if by_dir != Ordering::Equal {
+            return by_dir;
         }
-        let by_column = keys.columns[ai].cmp(&keys.columns[bi]);
-        let by_column = if options.ascending {
-            by_column
-        } else {
-            by_column.reverse()
-        };
+    }
+    let by_column = keys.columns[ai].cmp(&keys.columns[bi]);
+    let by_column = if options.ascending {
         by_column
-            .then_with(|| {
-                keys.columns[ai]
-                    .tie_prefix()
-                    .cmp(&keys.columns[bi].tie_prefix())
-            })
-            .then_with(|| {
-                let name = |ix: u32| entries.name(EntryId::new(ix)).as_bytes();
-                name(a).cmp(name(b))
-            })
-    });
+    } else {
+        by_column.reverse()
+    };
+    by_column
+        .then_with(|| {
+            keys.columns[ai]
+                .tie_prefix()
+                .cmp(&keys.columns[bi].tie_prefix())
+        })
+        .then_with(|| {
+            let name = |ix: u32| entries.name(EntryId::new(ix)).as_bytes();
+            name(a).cmp(name(b))
+        })
 }
 
 #[cfg(test)]

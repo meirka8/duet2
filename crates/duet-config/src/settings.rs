@@ -277,6 +277,13 @@ pub struct Navigation {
     pub history_size: u32,
     /// Hidden-file visibility specifically inside branch view (FR-NAV-10).
     pub branch_view_show_hidden: bool,
+    /// Whether branch view walks into folders on other filesystems (mount
+    /// points: other drives, network and FUSE mounts, `/proc`). Off: like
+    /// `find -xdev`, mount points are counted, not entered.
+    pub branch_view_cross_filesystems: bool,
+    /// The most files one branch view lists; it stops there and says so.
+    /// Bounds the memory a huge tree can take (roughly 300 bytes a file).
+    pub branch_view_max_entries: u64,
 }
 
 impl Default for Navigation {
@@ -286,6 +293,8 @@ impl Default for Navigation {
             quick_search_idle_timeout_ms: 1200,
             history_size: 100,
             branch_view_show_hidden: false,
+            branch_view_cross_filesystems: false,
+            branch_view_max_entries: 2_000_000,
         }
     }
 }
