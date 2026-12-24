@@ -172,6 +172,9 @@ directory = "~/.config/duet/plugins"
 
 [vfs]
 max_nesting = 5                    # 1-16; archives inside archives deeper than this are refused (FR-VFS-05)
+archive_max_members    = 1000000   # 1000-10000000; files, folders and links in one archive
+archive_max_total_size = 1099511627776 # bytes, at least 1048576; what one archive may unpack to (1 TiB)
+archive_max_ratio      = 1000      # 10-1000000; unpacked size against packed size
 
 [associations.overrides]           # FR-TOOL-08 internal overrides (T-5.3.4); empty by default
 # "text/markdown" = "zed %f"        # MIME type, media class ("image/*") or extension glob ("*.tar.gz")
@@ -241,7 +244,10 @@ Validated with Python's `tomllib` — parses cleanly.
 | `logging.log_to_file` | bool | `true` | — | Persist the ring buffer / session log under `~/.local/state/duet/`. |
 | `plugins.enabled` | bool | `true` | — | Master switch for the plugin host (FR-PLUG-\*). |
 | `plugins.directory` | string | `"~/.config/duet/plugins"` | any path | Override for where installed plugin bundles are read from. |
-| `vfs.max_nesting` | int | `5` | 1–16 (outside values are clamped) | FR-VFS-05 / T-6.1.1: how many mounts deep a path may go — `zip:file:///a.zip!/` is 1, a zip inside it 2. Opening a deeper one fails with a clear error naming this key, before any of it is read. Not read yet: the mount table uses the default until the panels switch to it (Phase 6). |
+| `vfs.max_nesting` | int | `5` | 1–16 (outside values are clamped) | FR-VFS-05 / T-6.1.1: how many mounts deep a path may go — `zip:file:///a.zip!/` is 1, a zip inside it 2. Opening a deeper one fails with a clear error naming this key, before any of it is read. Read once at startup. |
+| `vfs.archive_max_members` | int | `1000000` | 1000–10000000 (outside values are clamped) | T-6.1.2: how many files, folders and links one archive may hold. The list stays in memory while the archive is open, so a higher limit costs memory (about 300 bytes each: some 3 GB at the maximum). An archive over it is not opened, with an error naming the limit. Read once at startup. |
+| `vfs.archive_max_total_size` | int | `1099511627776` | bytes, at least 1048576 (smaller values are raised) | T-6.1.2: the unpacked size one archive may declare in all (1 TiB). An archive over it is not opened. Read once at startup. |
+| `vfs.archive_max_ratio` | int | `1000` | 10–1000000 (outside values are clamped) | T-6.1.2: how many times its packed size a file, or a whole archive, may unpack to; past it the archive is taken for a decompression bomb and not opened. The first 64 MiB are exempt. Read once at startup. |
 | `associations.overrides.<key>` | string | *(none)* | key: a MIME type (`"text/markdown"`), a media class (`"image/*"`) or an extension glob (`"*.tar.gz"`); value: a command in desktop-entry `Exec` syntax | FR-TOOL-08 / T-5.3.4: what Enter runs for matching files *before* the desktop's `mimeapps.list` is consulted. Exact type wins over glob over media class. `%f`/`%F` expand to the path, `%u`/`%U` to a `file://` URI; a command with no field code gets the path appended. |
 
 ---

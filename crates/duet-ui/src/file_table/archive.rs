@@ -257,6 +257,10 @@ impl FileTable {
         cx: &mut Context<Self>,
     ) {
         let Opened { lease, at, entries } = opened;
+        // Within the archive it was said on the way in.
+        if !self.holds(&at) {
+            self.tell_hidden(&lease, cx);
+        }
         let old = self.mount.replace(lease);
         let (generation, sort) = self.begin_navigation(PanelLocation::Virtual(at), history, cx);
         // Not before the new one is in: for the same archive the two may
@@ -273,6 +277,14 @@ impl FileTable {
             generation,
             cx,
         );
+    }
+
+    /// Says that the archive has entries the panel does not show.
+    fn tell_hidden(&mut self, lease: &MountLease, cx: &mut Context<Self>) {
+        let hidden = lease.hidden_members();
+        if hidden > 0 {
+            self.live_notice(hidden_text(hidden), true, cx);
+        }
     }
 
     /// Lists `location`, a folder of the archive this tab has open.
@@ -637,6 +649,9 @@ impl FileTable {
         };
         let Opened { lease, at, entries } = opened;
         let moved = at != was;
+        if self.mount.as_ref().map(MountLease::hidden_members) != Some(lease.hidden_members()) {
+            self.tell_hidden(&lease, cx);
+        }
         self.mount = Some(lease);
         self.archive_stale = false;
         let cursor = self.moved_up(&was, at, cx);
@@ -692,5 +707,14 @@ impl FileTable {
             Arrival::Archive(opened) => self.show_opened(opened, History::Keep, None, cx),
         }
         self.live_notice(message, false, cx);
+    }
+}
+
+/// Entries an archive has and the panel leaves out.
+fn hidden_text(hidden: u64) -> String {
+    if hidden == 1 {
+        "1 entry not shown (unsafe or duplicate name).".to_string()
+    } else {
+        format!("{hidden} entries not shown (unsafe or duplicate names).")
     }
 }

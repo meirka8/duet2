@@ -77,18 +77,35 @@ pub struct Settings {
     pub vfs: Vfs,
 }
 
-/// `[vfs]` -- the virtual filesystem's mount table (T-6.1.1, FR-VFS-05).
+/// `[vfs]` -- the virtual filesystem's mount table (T-6.1.1, FR-VFS-05)
+/// and what it accepts as an archive (T-6.1.2). The `archive_max_*` limits
+/// stop an archive made to exhaust memory or disk; one over a limit is not
+/// opened, and says which.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Vfs {
     /// How many archives deep a path may nest (`zip:` in `file:` is 1);
     /// opening a deeper one fails with a clear error. 1-16.
     pub max_nesting: u32,
+    /// Files, folders and links one archive may hold. 1000-10 000 000: the
+    /// list is kept in memory while the archive is open.
+    pub archive_max_members: u64,
+    /// The unpacked size, in bytes, one archive may declare in all. At
+    /// least 1 MiB.
+    pub archive_max_total_size: u64,
+    /// How many times larger than its packed size a file, or the whole
+    /// archive, may be. 10-1 000 000. The first 64 MiB are exempt.
+    pub archive_max_ratio: u64,
 }
 
 impl Default for Vfs {
     fn default() -> Self {
-        Self { max_nesting: 5 }
+        Self {
+            max_nesting: 5,
+            archive_max_members: 1_000_000,
+            archive_max_total_size: 1 << 40,
+            archive_max_ratio: 1000,
+        }
     }
 }
 
@@ -98,6 +115,21 @@ impl Vfs {
     /// crafted archive-in-archive chain run the table that deep.
     pub fn effective_max_nesting(&self) -> usize {
         self.max_nesting.clamp(1, 16) as usize
+    }
+
+    /// `archive_max_members` clamped to its documented range.
+    pub fn effective_archive_max_members(&self) -> u64 {
+        self.archive_max_members.clamp(1000, 10_000_000)
+    }
+
+    /// `archive_max_total_size`, at least the documented 1 MiB.
+    pub fn effective_archive_max_total_size(&self) -> u64 {
+        self.archive_max_total_size.max(1 << 20)
+    }
+
+    /// `archive_max_ratio` clamped to its documented range.
+    pub fn effective_archive_max_ratio(&self) -> u64 {
+        self.archive_max_ratio.clamp(10, 1_000_000)
     }
 }
 
@@ -666,19 +698,43 @@ columns = [
         assert_eq!(s.operations.copy_durability, "batched");
         assert_eq!(s.appearance.font_size, 13);
         assert_eq!(s.vfs.max_nesting, 5);
+        assert_eq!(s.vfs.archive_max_members, 1_000_000);
+        assert_eq!(s.vfs.archive_max_total_size, 1_099_511_627_776);
+        assert_eq!(s.vfs.archive_max_ratio, 1000);
     }
 
     #[test]
-    fn vfs_max_nesting_reads_from_its_section() {
+    fn the_vfs_section_is_read_and_clamped() {
         let file = SettingsFile::from_str(
             Path::new("settings.toml"),
-            "schema_version = 1\n\n[vfs]\nmax_nesting = 3\n",
+            "schema_version = 1\n\n[vfs]\nmax_nesting = 3\narchive_max_ratio = 50\n",
             &MigrationRegistry::settings(),
             SETTINGS_SCHEMA_VERSION,
         )
         .unwrap();
-        assert_eq!(file.typed().unwrap().vfs.max_nesting, 3);
-        assert_eq!(Vfs { max_nesting: 0 }.effective_max_nesting(), 1);
-        assert_eq!(Vfs { max_nesting: 99 }.effective_max_nesting(), 16);
+        let vfs = file.typed().unwrap().vfs;
+        assert_eq!(vfs.effective_max_nesting(), 3);
+        assert_eq!(vfs.effective_archive_max_ratio(), 50);
+        assert_eq!(vfs.archive_max_members, Vfs::default().archive_max_members);
+        let none = Vfs {
+            max_nesting: 0,
+            archive_max_members: 0,
+            archive_max_total_size: 0,
+            archive_max_ratio: 0,
+        };
+        assert_eq!(none.effective_max_nesting(), 1);
+        assert_eq!(none.effective_archive_max_members(), 1000);
+        assert_eq!(none.effective_archive_max_total_size(), 1 << 20);
+        assert_eq!(none.effective_archive_max_ratio(), 10);
+        let all = Vfs {
+            max_nesting: u32::MAX,
+            archive_max_members: u64::MAX,
+            archive_max_total_size: u64::MAX,
+            archive_max_ratio: u64::MAX,
+        };
+        assert_eq!(all.effective_max_nesting(), 16);
+        assert_eq!(all.effective_archive_max_members(), 10_000_000);
+        assert_eq!(all.effective_archive_max_total_size(), u64::MAX);
+        assert_eq!(all.effective_archive_max_ratio(), 1_000_000);
     }
 }

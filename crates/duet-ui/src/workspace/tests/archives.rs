@@ -883,6 +883,42 @@ fn an_archive_that_cannot_be_opened_says_why_and_nothing_moves(cx: &mut TestAppC
     });
 }
 
+/// Names that would leave the archive, and a name used twice, are left out
+/// of the listing: said once, on the way in.
+#[gpui::test]
+fn entries_left_out_of_an_archive_are_counted(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let members: &[(&str, &[u8])] = &[
+            ("d/ok", b"1"),
+            ("../evil", b"2"),
+            ("twice", b"old"),
+            ("twice", b"new"),
+        ];
+        let (_dir, dir) = folder(&[
+            ("a.zip", zip(members)),
+            ("one.zip", zip(&members[..2])),
+            ("fine.zip", zip(&members[..1])),
+        ]);
+        let table = left_at(&workspace, vcx, &dir);
+        for (archive, notice) in [
+            ("a.zip", "2 entries not shown (unsafe or duplicate names)."),
+            ("one.zip", "1 entry not shown (unsafe or duplicate name)."),
+            ("fine.zip", ""),
+        ] {
+            press_on(vcx, &table, archive, "enter");
+            wait_at(vcx, &table, &dir.join(archive));
+            assert_eq!(last_notice(vcx, &table), notice);
+            assert!(!names(vcx, &table).contains(&"evil".to_string()));
+            table.update(vcx, |t, _| t.forget_live_notice());
+            press_on(vcx, &table, "d", "enter");
+            wait_at(vcx, &table, &dir.join(archive).join("d"));
+            vcx.simulate_keystrokes("backspace backspace");
+            wait_at(vcx, &table, &dir);
+            assert_eq!(last_notice(vcx, &table), "");
+        }
+    });
+}
+
 /// Tabs share one open archive, each keeping it open for itself; a locked
 /// tab opens it in a new one.
 #[gpui::test]

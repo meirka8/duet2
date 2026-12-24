@@ -593,11 +593,12 @@ pub fn run() {
     // T-6.1.1: the mount table archives are opened through. What a crashed
     // instance left of its temporary copies is removed now, this one's when
     // the window is gone.
-    let archives = Archives::new(
-        duet_vfs::MountTableConfig::default(),
-        duet_archive::ArchiveLimits::DEFAULT,
-        tokio_handle.clone(),
-    );
+    let (max_nesting, limits) = crate::archives::limits_from(&startup.settings.vfs);
+    let config = duet_vfs::MountTableConfig {
+        max_nesting,
+        ..duet_vfs::MountTableConfig::default()
+    };
+    let archives = Archives::new(config, limits, tokio_handle.clone());
     archives.sweep(&tokio_handle);
     let at_exit = archives.clone();
 

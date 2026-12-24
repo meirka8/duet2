@@ -44,6 +44,21 @@ pub(crate) fn enter_opens(name: &str) -> bool {
         || has_extension(Some(name), duet_archive::tar::EXTENSIONS)
 }
 
+/// What `[vfs]` in `settings.toml` allows.
+pub(crate) fn limits_from(settings: &duet_config::VfsSettings) -> (usize, ArchiveLimits) {
+    let default = ArchiveLimits::DEFAULT;
+    let max_members = settings.effective_archive_max_members();
+    let limits = ArchiveLimits {
+        max_members,
+        // Room for the folders the members' paths imply.
+        max_nodes: default.max_nodes.max(max_members.saturating_mul(2)),
+        max_total_size: settings.effective_archive_max_total_size(),
+        max_ratio: settings.effective_archive_max_ratio(),
+        ..default
+    };
+    (settings.effective_max_nesting(), limits)
+}
+
 /// The app's mount table. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Archives {
@@ -590,6 +605,24 @@ mod tests {
             Arrival::Archive(opened) => opened,
             Arrival::Folder(dir) => panic!("at {}", dir.display()),
         }
+    }
+
+    #[test]
+    fn the_settings_reach_the_mount_table() {
+        let default = limits_from(&duet_config::VfsSettings::default());
+        assert_eq!(default.0, duet_vfs::mount::DEFAULT_MAX_NESTING);
+        assert_eq!(default.1, ArchiveLimits::DEFAULT);
+        let (nesting, limits) = limits_from(&duet_config::VfsSettings {
+            max_nesting: 2,
+            archive_max_members: 5_000_000,
+            archive_max_total_size: 7 << 20,
+            archive_max_ratio: 20,
+        });
+        assert_eq!(nesting, 2);
+        assert_eq!(limits.max_members, 5_000_000);
+        assert_eq!(limits.max_nodes, 10_000_000);
+        assert_eq!(limits.max_total_size, 7 << 20);
+        assert_eq!(limits.max_ratio, 20);
     }
 
     /// Cancelled before it starts, nothing is opened; cancelled once it is
