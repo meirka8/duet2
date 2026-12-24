@@ -1344,6 +1344,62 @@ async fn a_refresh_during_an_open_lets_nobody_join_a_stale_one() {
     }
 }
 
+/// An inner archive is being opened, and the outer one, opened on the way,
+/// turns out stale before it is shared: what is opened from it is no more
+/// shared than itself.
+#[tokio::test]
+async fn an_open_inside_one_found_stale_is_not_handed_to_anyone_else() {
+    for depth in [1, 2] {
+        for spilled in [false, true] {
+            let what = format!("{depth} deep, spilled {spilled}");
+            let mem = if spilled {
+                MemFs::new().with_caps(Caps::empty())
+            } else {
+                MemFs::new()
+            };
+            let w = world_with(|_| {}, mem);
+            let gated = Gated::new();
+            gated.go.add_permits(1);
+            w.table.register_provider(gated.clone()).unwrap();
+            let version = |text: &[u8]| {
+                (0..depth).fold(toy(&[("f", text)]), |b, _| toy(&[("inner.zip", &b)]))
+            };
+            let f = vp(&format!(
+                "{}zip:sftp://host/o.zip!{}/f",
+                "zip:".repeat(depth),
+                "/inner.zip!".repeat(depth)
+            ));
+            let outer = vp("zip:sftp://host/o.zip!/f").mount().clone();
+            w.remote.put("/o.zip", &version(b"1"));
+            let old = w.table.mount(&outer, "old").await.unwrap();
+            gated.started.acquire().await.unwrap().forget();
+
+            w.remote.put("/o.zip", &version(b"2"));
+            assert!(!w.table.refresh(&old).await.unwrap(), "{what}");
+            let opener = {
+                let (table, id) = (w.table.clone(), f.mount().clone());
+                tokio::spawn(async move { table.mount(&id, "opener").await.unwrap() })
+            };
+            // The outer one is being read.
+            gated.started.acquire().await.unwrap().forget();
+            w.remote.put("/o.zip", &version(b"3"));
+            assert!(!w.table.refresh(&old).await.unwrap(), "{what}");
+            gated.go.add_permits(20);
+            let opener = opener.await.unwrap();
+            assert_eq!(read(opener.fs().as_ref(), &f).await, b"2", "{what}");
+
+            let next = w.table.mount(f.mount(), "next").await.unwrap();
+            assert_eq!(read(next.fs().as_ref(), &f).await, b"3", "{what}");
+            assert!(!w.table.refresh(&opener).await.unwrap(), "{what}");
+            let new = w.table.mount(f.mount(), "new").await.unwrap();
+            assert_eq!(read(new.fs().as_ref(), &f).await, b"3", "{what}");
+            assert!(w.table.refresh(&new).await.unwrap(), "{what}");
+            drop((old, opener, next, new));
+            assert!(w.table.live().is_empty(), "{what}");
+        }
+    }
+}
+
 /// An outer archive that was copied still reads although it changed, so
 /// entering an archive inside it neither looks at it nor retires it: the
 /// tab that lists it finds in the inner one what it lists.

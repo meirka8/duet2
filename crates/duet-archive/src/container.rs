@@ -22,8 +22,8 @@
 //! rename or a new hard link of the container, which leave the bytes
 //! alone: those too end the mount's reads until the archive is opened
 //! again. Where the backend has no ctime, or had one that moved with every
-//! `stat` when the archive was opened ([`duet_vfs::mount::ctime_drifts`]),
-//! the other fields decide.
+//! `stat` both before and after the archive was parsed
+//! ([`duet_vfs::mount::ctime_drifts`]), the other fields decide.
 //!
 //! Limits: the check runs when the container is opened, so a rewrite while
 //! a member stream is already reading is caught only by the codec's own
@@ -32,9 +32,11 @@
 //! inode, is not detected. Both checks look at the path, not at the opened
 //! file (a handle has no way to say what it is of), so a *folder* on the way
 //! to the container that is swapped for another and back between the two
-//! goes unnoticed: that leaves the container's own ctime alone. So does the
-//! container itself swapped there and back where there is no ctime. A spill
-//! copy (private, never rewritten) is not checked.
+//! goes unnoticed: that leaves the container's own ctime alone. The same
+//! goes for a symlink the container was opened through that is pointed
+//! elsewhere and back, and, where there is no ctime, for the container
+//! itself swapped there and back. A spill copy (private, never rewritten)
+//! is not checked.
 
 use std::sync::Arc;
 

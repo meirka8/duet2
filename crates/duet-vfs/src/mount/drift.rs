@@ -18,9 +18,11 @@ const RESTATS: usize = 3;
 /// else about the file different; on an ordinary backend that is one more
 /// `stat`, and none where there is no ctime.
 ///
-/// To be asked once, when a container is opened, and kept with what
-/// identifies it. Asked only when a changed ctime turns up, somebody
-/// running `chmod` in a loop could pass a rewrite off as drift.
+/// To be asked when a container is opened, before and, if the answer was
+/// yes, again after it is parsed, and kept with what identifies it: drift is
+/// what both say, not something like `cp -a` setting attributes meanwhile.
+/// Asked only when a changed ctime turns up, somebody running `chmod` in a
+/// loop could pass a rewrite off as drift.
 ///
 /// # Errors
 /// As for `stat`.

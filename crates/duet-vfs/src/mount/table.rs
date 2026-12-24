@@ -165,7 +165,8 @@ enum Freshness {
     Current,
     /// The lease is on a mount that has been retired already.
     Retired,
-    /// The outermost container that changed.
+    /// The outermost container that changed (or that is live inside a
+    /// retired one).
     Changed {
         id: MountId,
         serial: u64,
@@ -255,6 +256,18 @@ impl State {
             Some(e) if e.serial == serial => Some(e),
             _ => self.retired.get_mut(&serial).map(|(_, e)| e),
         }
+    }
+
+    /// What the opens in progress of `id` and inside it yield is not to be
+    /// shared; whoever comes next opens anew.
+    fn retire_opens(&mut self, id: &MountId) {
+        self.opening.retain(|m, gate| {
+            let stale = is_within(m, id);
+            if stale {
+                gate.retired.store(true, Ordering::SeqCst);
+            }
+            !stale
+        });
     }
 
     fn cached_bytes(&self) -> u64 {
@@ -785,7 +798,7 @@ impl MountTable {
             .filter(|_| parent_lease.counted)
             .map(|outer| outer.parse);
         let drifts = ctime_drifts(parent_fs.as_ref(), parent, &meta).await?;
-        let fingerprint = Fingerprint::of(&meta, drifts, within);
+        let mut fingerprint = Fingerprint::of(&meta, drifts, within);
 
         let needs = provider.required_parent_caps();
         let have = parent_fs.caps_for(parent);
@@ -852,6 +865,11 @@ impl MountTable {
                 (index, None, spill, src)
             }
         };
+        if fingerprint.drifts {
+            // Still? (See `ctime_drifts`.)
+            let now = parent_fs.stat(parent, true).await?;
+            fingerprint.drifts = ctime_drifts(parent_fs.as_ref(), parent, &now).await?;
+        }
         // The open is over: the mount does not report to its opener, nor
         // can that one cancel what others may share by now.
         src.options.progress = None;
@@ -911,8 +929,10 @@ impl MountTable {
         })
     }
 
-    /// For an open about to be shared ([`Gate::recheck`]): retires its gate
-    /// if what it read is not the present container any more.
+    /// For an open about to be shared ([`Gate::recheck`]): if what it read
+    /// is not the present container any more, retires its gate and those of
+    /// the opens inside it, one of which is waiting for this one and would
+    /// else become live on top of it.
     async fn recheck(
         &self,
         id: &MountId,
@@ -937,8 +957,9 @@ impl MountTable {
             let mut st = self.inner.lock();
             gate.retired.store(true, Ordering::SeqCst);
             let ours = |g: &Arc<Gate>| std::ptr::eq(g.as_ref(), gate);
+            // Otherwise whoever took it out has done the rest as well.
             if st.opening.get(id).is_some_and(ours) {
-                st.opening.remove(id);
+                st.retire_opens(id);
             }
         }
     }
@@ -1012,13 +1033,7 @@ impl MountTable {
                     st.retired.insert(e.serial, (m, e));
                 }
             }
-            st.opening.retain(|m, gate| {
-                let stale = is_within(m, id);
-                if stale {
-                    gate.retired.store(true, Ordering::SeqCst);
-                }
-                !stale
-            });
+            st.retire_opens(id);
             let cached = std::mem::take(&mut st.cache);
             for (m, c) in cached {
                 if is_within(&m, id) {
@@ -1094,7 +1109,7 @@ impl MountTable {
             .then(|| self.inner.busy.begin(&lease.id, Work::Check));
         // The levels from `lease` outwards. `lease` holds its entry, which
         // holds its parent's, so all of them stay while it is borrowed.
-        let mut levels = Vec::new();
+        let mut levels: Vec<(MountId, u64, _, _, _)> = Vec::new();
         {
             let st = self.inner.lock();
             let mut at = lease;
@@ -1103,7 +1118,13 @@ impl MountTable {
                     return Ok(Freshness::Retired);
                 };
                 if st.retired.contains_key(&at.serial) {
-                    return Ok(Freshness::Retired);
+                    // A live mount on a retired one, which retiring rules
+                    // out: should it happen all the same, that one has to
+                    // go, or its id would show the old version for good.
+                    return Ok(match levels.pop() {
+                        Some((id, serial, ..)) => Freshness::Changed { id, serial },
+                        None => Freshness::Retired,
+                    });
                 }
                 if only_read && entry.spill.is_some() {
                     break;
@@ -1500,5 +1521,73 @@ impl std::fmt::Debug for MountLease {
             .field("id", &self.id)
             .field("holder", &self.holder)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TypedProvider;
+    use crate::memfs::MemFs;
+
+    /// Every container holds the same tree.
+    struct Same(MemFs);
+
+    #[async_trait::async_trait]
+    impl TypedProvider for Same {
+        type Index = ();
+
+        fn scheme(&self) -> &'static str {
+            "zip"
+        }
+
+        async fn open_index(&self, _: &MountSource) -> Result<Arc<()>> {
+            Ok(Arc::new(()))
+        }
+
+        fn hidden_members(&self, _: &()) -> u64 {
+            0
+        }
+
+        fn index_bytes(&self, _: &()) -> u64 {
+            0
+        }
+
+        fn instantiate(&self, _: MountSource, _: Arc<()>) -> Result<Arc<dyn FileSystem>> {
+            Ok(Arc::new(self.0.clone()))
+        }
+    }
+
+    /// Retiring never leaves a live mount on a retired one. Should it, the
+    /// next refresh puts it right instead of saying "old" for ever.
+    #[tokio::test]
+    async fn a_live_mount_on_a_retired_one_goes_with_the_next_refresh() {
+        let mem = MemFs::new();
+        mem.put("/a.zip", b"zip");
+        let table = MountTable::new(MountTableConfig {
+            spill_root: None,
+            ..MountTableConfig::default()
+        });
+        table.register_root(MountId::local(), Arc::new(mem.clone()));
+        table.register_provider(Arc::new(Same(mem))).unwrap();
+        let nested = |parent: VPath| MountId::Nested {
+            scheme: Scheme::new("zip").unwrap(),
+            parent: Arc::new(parent),
+        };
+        let file = duet_types::UnixPathBuf::new("/a.zip").unwrap();
+        let outer = nested(VPath::local(file.clone()));
+        let inner = nested(VPath::new(outer.clone(), file));
+        let old = table.mount(&inner, "tab").await.unwrap();
+        assert!(table.refresh(&old).await.unwrap());
+        {
+            let mut st = table.inner.lock();
+            let e = st.live.remove(&outer).unwrap();
+            st.retired.insert(e.serial, (outer.clone(), e));
+        }
+        assert!(!table.is_current(&old).await.unwrap());
+        assert!(!table.refresh(&old).await.unwrap());
+        let new = table.mount(&inner, "tab").await.unwrap();
+        assert_ne!(new.serial, old.serial);
+        assert!(table.refresh(&new).await.unwrap());
     }
 }

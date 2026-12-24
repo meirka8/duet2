@@ -52,7 +52,8 @@
 //! - after a rewrite in place at the same size within one tick of the
 //!   filesystem's clock (one between the comparison and the open is seen:
 //!   the file is compared again once it is open), or when a folder above
-//!   the file is swapped away and back in that moment;
+//!   the file, or a symlink the file was opened through, is swapped away
+//!   and back in that moment;
 //! - where there is no ctime to trust: a remote server that swaps the
 //!   content, or a rewrite there with the modification time put back. A
 //!   remote backend must spill the container or verify again before nested

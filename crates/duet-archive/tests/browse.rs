@@ -598,6 +598,28 @@ async fn a_ctime_that_moves_a_little_longer_is_still_a_change() {
     assert!(!w.table.is_current(&tab).await.unwrap());
 }
 
+/// A ctime on the move only while the archive is being opened -- `cp -a`
+/// setting attributes, two files changing places -- is no drift either: it
+/// is at rest when it is looked at again after the parse. The archive is
+/// opened once more, and from then on a moved ctime counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ctime_that_settles_during_the_open_is_not_called_drift() {
+    let (bytes, _) = two_versions("tar");
+    // The table and the archive each look four times before the parse.
+    let mem = MemFs::new().with_ctime(|n| Timestamp::new(1_700_000_000 + n.min(9) as i64, 1));
+    let w = World::new(mem, duet_archive::ArchiveLimits::DEFAULT);
+    w.remote.put("/c", &bytes);
+    let a = nested("tar", vp("sftp://host/c")).join("a").unwrap();
+    let tab = w.table.mount(a.mount(), "tab").await.unwrap();
+    let read = read_all(&**tab.fs(), &a).await.map(|v| v.len());
+    let e = read.expect_err("the archive called it drift");
+    assert_eq!(e.kind(), ErrorKind::Retryable);
+    assert!(!w.table.refresh(&tab).await.unwrap(), "the table did");
+    let tab = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert!(read_all(&**tab.fs(), &a).await.unwrap() == [b'x'; 3000]);
+    assert!(w.table.refresh(&tab).await.unwrap());
+}
+
 /// Somebody changing the file's mode in a tight loop looks like a backend
 /// whose ctime means nothing; but this one's meant something when the
 /// archive was opened, so a rewrite with the time put back is seen.
