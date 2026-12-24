@@ -539,10 +539,12 @@ pub trait FileSystem: Send + Sync {
         })
     }
 
-    /// Whether an entry at `p` may be replaced by swapping another entry
-    /// in with [`RenameFlags::EXCHANGE`] and then deciding what to do with
-    /// the one that came out -- `duet_ops`'s parallel overwrite. Both must
-    /// hold on the filesystem `p` is on:
+    /// Whether entries in the folder `p` may be replaced by swapping
+    /// another entry in with [`RenameFlags::EXCHANGE`] and then deciding
+    /// what to do with the one that came out -- `duet_ops`'s parallel
+    /// overwrite. `duet_ops` asks it of the destination's folder, never of
+    /// the destination (a symlink there would answer for the filesystem
+    /// it points into). Both must hold on the filesystem `p` is on:
     ///
     /// - `rename` with `RenameFlags::EXCHANGE` swaps two existing entries
     ///   atomically;

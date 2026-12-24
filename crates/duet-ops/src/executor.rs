@@ -1016,11 +1016,22 @@ async fn replace_turn<'a>(ctx: &'a ExecutorContext, dest: &VPath) -> Result<Turn
 }
 
 /// Whether replaces on device `dev` take entry turns ([`replace_turn`]).
+///
+/// Asked of `dest`'s folder, never of `dest` (a symlink there would answer
+/// for the filesystem it points into), and only when the folder is on
+/// `dev` itself: an entry on another device than its folder (a mount
+/// point, or a folder that is a symlink) gets the folder turn.
 async fn entry_turns_on(ctx: &ExecutorContext, dest: &VPath, dev: u64) -> bool {
     if let Some(&on) = ctx.own.entry_turn_devices.lock().unwrap().get(&dev) {
         return on;
     }
-    let on = ctx.fs.exchange_replace_supported(dest).await;
+    let on = match dest.parent() {
+        Some(dir) => {
+            matches!(ctx.fs.entry_identity(&dir).await, Ok(id) if id.dev == Some(dev))
+                && ctx.fs.exchange_replace_supported(&dir).await
+        }
+        None => false,
+    };
     *ctx.own
         .entry_turn_devices
         .lock()
@@ -3538,7 +3549,12 @@ async fn replace_rename(
                     && entry.is_dir == Some(false)
                     && !ctx.own.no_exchange.lock().unwrap().contains(&entry.key.0) =>
             {
-                return exchange_in(ctx, step_index, from, dest).await;
+                match exchange_in(ctx, step_index, from, dest, entry.key).await? {
+                    Some(attempt) => return Ok(attempt),
+                    // What came out was not what the turn was taken for:
+                    // it is back, look again.
+                    None => continue,
+                }
             }
             Turn::Entry(_) | Turn::Folder { .. } => RenameFlags::empty(),
         };
@@ -3564,15 +3580,18 @@ async fn replace_rename(
     ))
 }
 
-/// Replaces the entry at `dest` (a file, checked not to be the job's
-/// own, its entry turn held by the caller) with the staged copy at `from`
-/// by swapping the two (`RENAME_EXCHANGE`): `dest` names the copy at once,
-/// and what came out is at `from`. That is identified before anything
-/// else happens to it: one of the job's own outputs (which the turn
-/// should make impossible, but a program outside the job can still move
-/// one there) is swapped back and the step refused, exactly as if it had
-/// been there at the check; anything else -- the file the overwrite was
-/// for -- is removed.
+/// Replaces the entry at `dest` (`occupant`: a file, checked not to be
+/// the job's own, its entry turn held by the caller) with the staged copy
+/// at `from` by swapping the two (`RENAME_EXCHANGE`): `dest` names the
+/// copy at once, and what came out is at `from`. That is identified before
+/// anything else happens to it, and removed only if it is exactly
+/// `occupant`, still a file and not the job's: the file the overwrite was
+/// for. One of the job's own outputs (which the turn should make
+/// impossible, but a program outside the job can still move one there) is
+/// swapped back and the step refused, exactly as if it had been there at
+/// the check. Anything else -- another entry, a directory another program
+/// put there, an inode renumbered since the check -- is swapped back too,
+/// and `None` asks the caller to look again from the start.
 ///
 /// A swap that is refused without having happened (a kernel older than
 /// the filesystem's support for it) is replaced by a rename over `dest`,
@@ -3581,17 +3600,18 @@ async fn replace_rename(
 ///
 /// The copy's inode is recorded as the job's before the swap, as
 /// [`publishing`] does for every rename. Whenever this returns an error,
-/// `from` holds the copy (or nothing), which the caller removes; when
-/// something else is left there, it returns a failed attempt instead,
-/// which leaves `from` alone.
+/// `from` holds the copy, which the caller removes; whenever `from` may
+/// hold anything else, it returns a failed attempt instead, which leaves
+/// `from` alone.
 async fn exchange_in(
     ctx: &ExecutorContext,
     step_index: u32,
     from: &VPath,
     dest: &VPath,
-) -> Result<StepAttempt> {
+    occupant: (u64, u64),
+) -> Result<Option<StepAttempt>> {
     let Some(mine) = inode_of(&ctx.fs.entry_identity(from).await?) else {
-        return rename_over(ctx, step_index, from, dest).await;
+        return rename_over(ctx, step_index, from, dest).await.map(Some);
     };
     ctx.own.record_inode(mine);
     if let Err(e) = ctx.fs.rename(from, dest, RenameFlags::EXCHANGE).await {
@@ -3603,32 +3623,41 @@ async fn exchange_in(
                     return Err(e);
                 }
                 ctx.own.no_exchange.lock().unwrap().insert(mine.0);
-                return rename_over(ctx, step_index, from, dest).await;
+                return rename_over(ctx, step_index, from, dest).await.map(Some);
             }
             // Something else is at `from` now: the swap happened, and its
             // answer was lost.
             Ok(_) => {}
-            // The copy may be at `dest`: it stays the job's.
-            Err(_) => return Err(e),
+            // Whether it swapped is unknown: the copy may be at `dest` (it
+            // stays the job's) and what was there at `from`, which must
+            // not be removed.
+            Err(probe) => {
+                return Ok(Some(left_at(
+                    step_index,
+                    dest,
+                    from,
+                    &format!("the swap failed ({e}) and its outcome could not be read: {probe}"),
+                )));
+            }
         }
     }
     // T-10.2.1 crash point: the copy is at `dest`, what was there is at
     // `from` and has not been looked at.
     duet_vfs::failpoint::hit("copy.replace.exchanged", u64::from(step_index));
     let out = match ctx.fs.entry_identity(from).await {
-        Ok(id) => inode_of(&id),
+        Ok(id) => id,
         Err(e) => {
             ctx.own
                 .record_path(step_index, dest, planned_at(ctx, step_index, dest));
-            return Ok(left_at(
+            return Ok(Some(left_at(
                 step_index,
                 dest,
                 from,
                 &format!("what it held could not be identified: {e}"),
-            ));
+            )));
         }
     };
-    let own = match out {
+    let own = match inode_of(&out) {
         Some(inode) => {
             ctx.own.owns_inode(inode)
                 || (!ctx.plan.claimed.is_empty()
@@ -3637,32 +3666,45 @@ async fn exchange_in(
         None => true,
     };
     if own {
-        return swap_back(ctx, step_index, from, dest, mine).await;
+        return swap_back(ctx, step_index, from, dest, mine, true)
+            .await
+            .map(Some);
+    }
+    if inode_of(&out) != Some(occupant) || out.is_dir != Some(false) {
+        return match swap_back(ctx, step_index, from, dest, mine, false).await? {
+            // Swapped back: look again.
+            StepAttempt::Done(StepOutcome::Succeeded) => Ok(None),
+            attempt => Ok(Some(attempt)),
+        };
     }
     ctx.own
         .record_path(step_index, dest, planned_at(ctx, step_index, dest));
     match ctx.fs.remove(from, RemoveKind::File).await {
-        Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
-        Err(e) => Ok(left_at(
+        Ok(()) => Ok(Some(StepAttempt::Done(StepOutcome::Succeeded))),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Ok(Some(StepAttempt::Done(StepOutcome::Succeeded)))
+        }
+        Err(e) => Ok(Some(left_at(
             step_index,
             dest,
             from,
             &format!("it could not be removed: {e}"),
-        )),
+        ))),
     }
 }
 
-/// [`exchange_in`] swapped one of the job's own outputs out of `dest`:
-/// puts it back and refuses the step. If the swap back fails, the copy
-/// stays at `dest` and the job's entry at `from`, which the failed attempt
-/// leaves alone and names.
+/// [`exchange_in`] swapped out of `dest` something it must not remove:
+/// puts it back. One of the job's own outputs (`own`) refuses the step;
+/// anything else answers `Succeeded`, meaning "swapped back" (the caller
+/// looks again). If the swap back fails, the copy stays at `dest` and what
+/// came out at `from`, which the failed attempt leaves alone and names.
 async fn swap_back(
     ctx: &ExecutorContext,
     step_index: u32,
     from: &VPath,
     dest: &VPath,
     mine: (u64, u64),
+    own: bool,
 ) -> Result<StepAttempt> {
     let swapped = match ctx.fs.rename(from, dest, RenameFlags::EXCHANGE).await {
         Ok(()) => Ok(()),
@@ -3677,7 +3719,11 @@ async fn swap_back(
             // T-10.2.1 crash point: swapped back, the copy at `from` again.
             duet_vfs::failpoint::hit("copy.replace.swapped_back", u64::from(step_index));
             ctx.own.forget_inode(mine);
-            Err(own_output_conflict(dest, dest))
+            if own {
+                Err(own_output_conflict(dest, dest))
+            } else {
+                Ok(StepAttempt::Done(StepOutcome::Succeeded))
+            }
         }
         Err(e) => {
             ctx.own
@@ -3686,9 +3732,14 @@ async fn swap_back(
                 step_index,
                 dest,
                 from,
-                &format!(
-                    "it is the job's own output from another item with the same name, and                      putting it back failed: {e}"
-                ),
+                &if own {
+                    format!(
+                        "it is the job's own output from another item with the same name, and \
+                         putting it back failed: {e}"
+                    )
+                } else {
+                    format!("it changed after it was checked, and putting it back failed: {e}")
+                },
             ))
         }
     }

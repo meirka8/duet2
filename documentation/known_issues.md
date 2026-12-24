@@ -632,7 +632,10 @@ keeps its source. What is left:
   is swapped back and the step refused if it is the job's own, removed
   otherwise. Elsewhere -- vfat and exFAT (they renumber an evicted inode;
   exFAT has no exchange), NTFS, FUSE, overlayfs, network filesystems,
-  backends without inode numbers -- the turn is the destination folder's,
+  backends without inode numbers, and any destination on another device
+  than its folder -- the turn is the destination folder's (the filesystem
+  is asked about the folder, so a symlink at the destination that points
+  into tmpfs does not change it),
   keyed by its identity alone, since which names a filesystem folds into
   one entry cannot be listed (case, Unicode normalisation, vfat and exFAT
   dropping trailing dots, 8.3 aliases). Prompts are never held under a
@@ -657,7 +660,9 @@ keeps its source. What is left:
   identified. The job's own replaces cannot put one of its outputs there
   (they wait for each other's turn), but another program that moves a
   file the job wrote onto the destination in the instant before the swap
-  can; the job then swaps it back and refuses the step. If the job is
+  can; the job then swaps it back and refuses the step (anything else
+  that is not exactly the file checked under the turn -- another file, a
+  directory -- is swapped back too and the replace starts again). If the job is
   also killed in the instant between the swap and the swap back,
   recovery removes the partial and with it that file
   (`docs/crash-safety.md`, `CopyFile` row 5c). Not reproduced outside the

@@ -86,6 +86,22 @@ pub struct FoldCaseFs {
     /// filesystem without `RENAME_EXCHANGE` does: replaces take the
     /// destination folder's turn.
     pub no_exchange: bool,
+    /// Just before the first copy is swapped into a [`NOCASE`] folder,
+    /// another program replaces what is at the destination with this.
+    pub before_exchange: Option<Outsider>,
+    /// Answers "yes" to [`FileSystem::exchange_replace_supported`] even
+    /// while renumbering inodes: what the allowlist keeps out, forced in.
+    pub claim_exchange: bool,
+    exchanged: std::sync::atomic::AtomicBool,
+}
+
+/// What another program puts at a destination ([`FoldCaseFs::before_exchange`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outsider {
+    /// A file of its own.
+    File,
+    /// A directory holding `precious.txt`.
+    Dir,
 }
 
 impl FoldCaseFs {
@@ -169,6 +185,20 @@ impl FileSystem for FoldCaseFs {
         LocalFs.remove(&fold(p), kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
+        if let Some(outsider) = self.before_exchange
+            && flags.contains(RenameFlags::EXCHANGE)
+            && to.inner().as_str().contains(&format!("/{NOCASE}/"))
+            && !self
+                .exchanged
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let at = real(&fold(to));
+            std::fs::remove_file(&at).expect("outsider: remove");
+            match outsider {
+                Outsider::File => write_file(&at, b"the outsider's own file"),
+                Outsider::Dir => write_file(&at.join("precious.txt"), b"precious"),
+            }
+        }
         if let Some(delay) = self.replace_delay
             && !flags.contains(RenameFlags::NO_REPLACE)
         {
@@ -254,7 +284,7 @@ impl FileSystem for FoldCaseFs {
     /// inodes (vfat, exFAT) or is told to say no.
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         !self.no_exchange
-            && self.renumber_after_renames.is_none()
+            && (self.claim_exchange || self.renumber_after_renames.is_none())
             && LocalFs.exchange_replace_supported(&fold(p)).await
     }
 }
@@ -2213,6 +2243,94 @@ fn every_kind_of_twin_meeting_a_file_that_was_there_replaces_it_once_by_either_t
                     );
                 }
             }
+        }
+    }
+}
+
+/// Another program replaces the destination between the check under the
+/// replaced entry's turn and the swap. What the swap takes out is then not
+/// the file that was checked: it is swapped back and the replace starts
+/// again. A file of the outsider's is then overwritten like any other; a
+/// directory refuses the copy and stays where it is, whole -- never moved
+/// under a scratch name.
+#[test]
+fn an_entry_changed_before_the_swap_is_swapped_back_and_looked_at_again() {
+    for outsider in [Outsider::File, Outsider::Dir] {
+        let world = World::new();
+        let source = world.root.join("src/a.txt");
+        write_file(&source, &pattern(11, 2000));
+        let dst = world.root.join(NOCASE).join("dst");
+        let dest = dst.join("a.txt");
+        write_file(&dest, &pattern(12, 700));
+        let fs = Arc::new(FoldCaseFs {
+            before_exchange: Some(outsider),
+            ..FoldCaseFs::default()
+        });
+        if !block_on(fs.exchange_replace_supported(&vp(&dst))) {
+            eprintln!("skipped: the test filesystem has no RENAME_EXCHANGE replace");
+            return;
+        }
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let plan = block_on(plan_copy(
+            &*fs,
+            &[vp(&source)],
+            &vp(&dst),
+            options,
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        let report = run(fs, &world, 1, JobKind::Copy, plan, 4, None);
+        let partials: Vec<_> = std::fs::read_dir(&dst)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".duet-partial-"))
+            .collect();
+        assert!(
+            partials.is_empty(),
+            "{outsider:?}: left behind {partials:?}"
+        );
+        match outsider {
+            Outsider::File => {
+                assert!(report.errors.is_empty(), "{report:?}");
+                assert_eq!(std::fs::read(&dest).unwrap(), pattern(11, 2000));
+            }
+            Outsider::Dir => {
+                assert_eq!(report.errors.len(), 1, "{report:?}");
+                assert_eq!(
+                    std::fs::read(dest.join("precious.txt")).unwrap(),
+                    b"precious",
+                    "the outsider's folder stays where it was, whole"
+                );
+            }
+        }
+    }
+}
+
+/// Twins meeting a file of the user's on a filesystem that renumbers
+/// inodes from the first publish on, forced onto entry turns (the
+/// allowlist keeps vfat and exFAT out; this is the case it guards
+/// against): the turn two twins take may then differ, but what a swap
+/// takes out is removed only if it is exactly the entry checked under the
+/// turn, so the copy of the other twin is swapped back and the twin
+/// refused on the next look.
+#[test]
+fn renumbering_inside_an_entry_turn_never_loses_a_twin() {
+    for kind in [JobKind::Copy, JobKind::Move] {
+        for seed in 0..12 {
+            twins_onto_a_file_that_was_there(
+                kind,
+                Durability::None,
+                Arc::new(FoldCaseFs {
+                    claim_exchange: true,
+                    renumber_after_renames: Some(1),
+                    replace_delay: Some(std::time::Duration::from_millis(100)),
+                    ..FoldCaseFs::default()
+                }),
+                40_000 + seed * 3,
+            );
         }
     }
 }
