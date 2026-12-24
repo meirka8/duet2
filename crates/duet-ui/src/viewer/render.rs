@@ -86,6 +86,8 @@ impl ViewerState {
             }
             Some(Mode::Image) => match self.image {
                 Some((_, w, h)) => format!("{w} × {h}"),
+                // It failed; the status says why.
+                None if self.status.is_some() => String::new(),
                 None => "decoding…".to_string(),
             },
             None => "…".to_string(),

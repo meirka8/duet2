@@ -11,6 +11,10 @@
 mod diagnostics;
 
 fn main() {
+    // Before anything else: a process started to draw an SVG is no Duet. It
+    // reads no configuration, writes no log and never returns from here.
+    duet_ui::svg_helper::run_if_requested();
+
     let ring = diagnostics::init_tracing();
     diagnostics::install_panic_hook(ring, diagnostics::crash_dir());
 

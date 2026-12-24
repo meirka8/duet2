@@ -1633,6 +1633,7 @@ dependencies = [
  "duet-types",
  "duet-ui",
  "duet-vfs",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1831,6 +1832,7 @@ dependencies = [
  "memchr",
  "nucleo-matcher",
  "resvg",
+ "rustix 1.1.6",
  "tempfile",
  "tokio",
  "tracing",

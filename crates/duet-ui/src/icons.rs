@@ -14,9 +14,9 @@
 //!   ([`FileTableDelegate::resolve_pending_icons`]).
 //! - [`rasterise`] -- one icon file to one square of straight-alpha BGRA
 //!   pixels at the wanted physical size: SVG through `resvg` (crisp at any
-//!   scale factor), PNG through `image` (resampled when the theme has no
-//!   exact size). Pure and off-thread; only the resulting bytes cross to
-//!   the UI thread.
+//!   scale factor), in the process of `svg_helper`, PNG through `image`
+//!   (resampled when the theme has no exact size). Off-thread; only the
+//!   resulting bytes cross to the UI thread.
 //! - [`IconCache`] -- a GPUI `Global` mapping `(icon identity, physical
 //!   px)` to the `Arc<RenderImage>` the `img` element draws from GPUI's
 //!   sprite atlas. **Bounded**: a byte budget ([`DEFAULT_BUDGET_BYTES`],
@@ -141,30 +141,12 @@ pub(crate) fn rasterise(path: &Path, px: u32) -> Option<Rasterised> {
         .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
     if is_svg {
         let bytes = std::fs::read(path).ok()?;
-        let tree =
-            usvg::Tree::from_data(&bytes, &crate::viewer::image::self_contained_svg_options())
-                .ok()?;
-        let size = tree.size();
-        let (w, h) = (size.width(), size.height());
-        if w <= 0.0 || h <= 0.0 {
-            return None;
-        }
-        // Fit the (usually square) drawing inside the square, centred.
-        let scale = px as f32 / w.max(h);
-        let dx = (px as f32 - w * scale) / 2.0;
-        let dy = (px as f32 - h * scale) / 2.0;
-        let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
-        resvg::render(
-            &tree,
-            resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy),
-            &mut pixmap.as_mut(),
-        );
-        // tiny-skia hands back premultiplied RGBA.
-        let mut bgra = pixmap.take();
-        for pixel in bgra.chunks_exact_mut(4) {
-            premultiplied_rgba_to_straight_bgra(pixel);
-        }
-        Some(Rasterised { size: px, bgra })
+        // In a process of its own: a theme is not vouched for either.
+        let picture = crate::svg_helper::draw_icon(bytes, px)?;
+        Some(Rasterised {
+            size: px,
+            bgra: picture.bgra,
+        })
     } else {
         let decoded = image::ImageReader::open(path).ok()?.decode().ok()?;
         let mut rgba = decoded.into_rgba8();
@@ -176,20 +158,6 @@ pub(crate) fn rasterise(path: &Path, px: u32) -> Option<Rasterised> {
             pixel.swap(0, 2);
         }
         Some(Rasterised { size: px, bgra })
-    }
-}
-
-/// The same conversion `gpui` applies to its own SVG rasterisations
-/// (`gpui::color::swap_rgba_pa_to_bgra`): un-premultiply, then swap to
-/// BGRA byte order.
-fn premultiplied_rgba_to_straight_bgra(pixel: &mut [u8]) {
-    pixel.swap(0, 2);
-    let alpha = pixel[3];
-    if alpha > 0 && alpha < 255 {
-        let a = f32::from(alpha) / 255.0;
-        for channel in &mut pixel[..3] {
-            *channel = (f32::from(*channel) / a).min(255.0) as u8;
-        }
     }
 }
 
@@ -367,7 +335,8 @@ impl IconCache {
         let tables = self.tables.clone();
         let names = names.clone();
         let (tx, rx) = tokio::sync::oneshot::channel::<Option<Rasterised>>();
-        self.tokio_handle.spawn(async move {
+        // Waits for the SVG helper, so not on one of the runtime's workers.
+        self.tokio_handle.spawn_blocking(move || {
             let result = tables.get().and_then(|tables| {
                 let path = tables.resolver().locate_first(&names, logical_px, scale)?;
                 rasterise(&path, px)

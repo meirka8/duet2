@@ -119,10 +119,20 @@ pub(crate) struct WorkerHandle {
     stop: Arc<AtomicBool>,
     /// Set to abandon the search in flight (Esc).
     pub(crate) search_cancel: Arc<AtomicBool>,
+    /// Whether the picture is wanted: from the last request for it until
+    /// one for a page of text or bytes.
+    image_wanted: Arc<AtomicBool>,
 }
 
 impl WorkerHandle {
     pub(crate) fn send(&self, request: Request) {
+        match request {
+            Request::Image => self.image_wanted.store(true, Ordering::Relaxed),
+            Request::TextPage { .. } | Request::HexPage { .. } => {
+                self.image_wanted.store(false, Ordering::Relaxed);
+            }
+            Request::Search { .. } => {}
+        }
         let _ = self.requests.send(request);
     }
 }
@@ -144,16 +154,25 @@ pub(crate) fn spawn(path: PathBuf, replies: ReplySender, build_index: bool) -> W
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let search_cancel = Arc::new(AtomicBool::new(false));
+    let image_wanted = Arc::new(AtomicBool::new(false));
     let handle = WorkerHandle {
         requests: tx,
         stop: stop.clone(),
         search_cancel: search_cancel.clone(),
+        image_wanted: image_wanted.clone(),
     };
     let spawned = std::thread::Builder::new()
         .name("duet-viewer".to_string())
-        .stack_size(super::image::DECODE_STACK)
         .spawn(move || {
-            serve(&path, rx, replies, stop, search_cancel, build_index);
+            serve(
+                &path,
+                rx,
+                replies,
+                stop,
+                search_cancel,
+                image_wanted,
+                build_index,
+            );
         });
     if let Err(e) = spawned {
         tracing::error!(target: "duet_ui::viewer", error = %e, "viewer thread failed to start");
@@ -161,13 +180,21 @@ pub(crate) fn spawn(path: PathBuf, replies: ReplySender, build_index: bool) -> W
     handle
 }
 
+/// The largest image file that is opened.
+const MAX_IMAGE_BYTES: u64 = 256 << 20;
+
 struct Worker {
-    path: PathBuf,
+    svg_by_name: bool,
     src: FileSource,
     detected: Detected,
     index: Option<Arc<Mutex<LineIndex>>>,
     replies: ReplySender,
     search_cancel: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    image_wanted: Arc<AtomicBool>,
+    /// The picture has been sent, or why there is none: the view asks again
+    /// whenever its size changes.
+    image_answer: Option<Result<(), String>>,
 }
 
 fn serve(
@@ -176,6 +203,7 @@ fn serve(
     replies: ReplySender,
     stop: Arc<AtomicBool>,
     search_cancel: Arc<AtomicBool>,
+    image_wanted: Arc<AtomicBool>,
     build_index: bool,
 ) {
     let src = match FileSource::open(path) {
@@ -250,12 +278,17 @@ fn serve(
     });
 
     let mut worker = Worker {
-        path: path.to_path_buf(),
+        svg_by_name: path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")),
         src,
         detected,
         index,
         replies,
         search_cancel,
+        stop: stop.clone(),
+        image_wanted,
+        image_answer: None,
     };
     while let Ok(first) = rx.recv() {
         if stop.load(Ordering::Relaxed) {
@@ -279,8 +312,9 @@ fn serve(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let reply = worker.handle(request);
-            if worker.replies.send(reply).is_err() {
+            if let Some(reply) = worker.handle(request)
+                && worker.replies.send(reply).is_err()
+            {
                 return;
             }
         }
@@ -301,7 +335,8 @@ impl Worker {
         pager
     }
 
-    fn handle(&mut self, request: Request) -> Reply {
+    /// `None`: nobody waits for an answer.
+    fn handle(&mut self, request: Request) -> Option<Reply> {
         let result = match request {
             Request::TextPage {
                 anchor,
@@ -316,7 +351,7 @@ impl Worker {
                 layout,
                 highlight,
             } => self.hex_page(first_row, rows, layout, highlight),
-            Request::Image => self.image(),
+            Request::Image => return self.image(),
             Request::Search {
                 query,
                 from,
@@ -325,7 +360,7 @@ impl Worker {
                 encoding,
             } => self.search(&query, from, backward, fold_case, encoding),
         };
-        result.unwrap_or_else(|e| Reply::Error(e.to_string()))
+        Some(result.unwrap_or_else(|e| Reply::Error(e.to_string())))
     }
 
     fn text_page(
@@ -482,34 +517,51 @@ impl Worker {
         })
     }
 
-    fn image(&mut self) -> std::io::Result<Reply> {
-        const MAX_BYTES: u64 = 256 << 20;
-        if self.src.len() > MAX_BYTES {
-            return Ok(Reply::Error("Image is larger than 256 MiB".to_string()));
+    fn image(&mut self) -> Option<Reply> {
+        let unwanted =
+            || self.stop.load(Ordering::Relaxed) || !self.image_wanted.load(Ordering::Relaxed);
+        if unwanted() {
+            return None;
         }
-        // Through the file already open, not by its path once more: another
-        // file may have taken its place.
-        let bytes = self.src.read(0, self.src.len() as usize)?;
-        let is_svg = self
-            .path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
-        let super::image::Decoded {
-            bgra,
-            width,
-            height,
-        } = match super::image::decode(bytes, is_svg) {
-            Ok(decoded) => decoded,
-            Err(message) => return Ok(Reply::Error(message)),
+        match &self.image_answer {
+            Some(Ok(())) => return None,
+            Some(Err(message)) => return Some(Reply::Error(message.clone())),
+            None => {}
+        }
+        let decoded = match self.src.len() {
+            0..=MAX_IMAGE_BYTES => self
+                // Through the file already open, not by its path once more:
+                // another file may have taken its place.
+                .src
+                .read(0, self.src.len() as usize)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    if !super::image::is_svg(&bytes, self.svg_by_name) {
+                        return super::image::decode_bitmap(bytes);
+                    }
+                    crate::svg_helper::draw(&bytes, &unwanted).map_err(|e| e.message().to_string())
+                }),
+            _ => Err("Image is larger than 256 MiB".to_string()),
         };
-        let Some(buffer) = image::ImageBuffer::from_raw(width, height, bgra) else {
-            return Ok(Reply::Error("Image buffer mismatch".to_string()));
-        };
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-        Ok(Reply::Image {
-            image,
-            width,
-            height,
+        if unwanted() {
+            // Perhaps only broken off.
+            return None;
+        }
+        let image = decoded.and_then(|picture| {
+            let (width, height) = (picture.width, picture.height);
+            let buffer = image::ImageBuffer::from_raw(width, height, picture.bgra)
+                .ok_or_else(|| "Image buffer mismatch".to_string())?;
+            let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+            Ok((image, width, height))
+        });
+        self.image_answer = Some(image.as_ref().map(|_| ()).map_err(String::clone));
+        Some(match image {
+            Ok((image, width, height)) => Reply::Image {
+                image,
+                width,
+                height,
+            },
+            Err(message) => Reply::Error(message),
         })
     }
 }
@@ -760,6 +812,72 @@ mod tests {
         assert!(matches!(recv(&rt, &mut rx, 10), Reply::Opened { .. }));
         handle.send(Request::Image);
         assert!(matches!(recv(&rt, &mut rx, 60), Reply::Image { .. }));
+    }
+
+    /// A viewer drawing something that never finishes, and its file.
+    fn drawing_without_end(
+        rt: &tokio::runtime::Runtime,
+    ) -> (tempfile::TempDir, WorkerHandle, UnboundedReceiver<Reply>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.svg");
+        std::fs::write(&path, crate::svg_helper::tests::endless()).unwrap();
+        let (handle, mut rx) = open(rt, &path);
+        assert!(matches!(recv(rt, &mut rx, 10), Reply::Opened { .. }));
+        handle.send(Request::Image);
+        // As the view does when its size changes.
+        handle.send(Request::Image);
+        wait_for_children(1);
+        (dir, handle, rx)
+    }
+
+    fn wait_for_children(count: usize) {
+        let started = Instant::now();
+        while crate::svg_helper::tests::children().len() != count {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "not {count} helper processes"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Closing the viewer, and moving on to another file, drop the handle.
+    #[test]
+    fn closing_the_viewer_ends_a_drawing_and_leaves_no_zombie() {
+        let rt = runtime();
+        let (_dir, handle, _rx) = drawing_without_end(&rt);
+        drop(handle);
+        wait_for_children(0);
+    }
+
+    #[test]
+    fn leaving_image_mode_ends_a_drawing_that_can_be_asked_for_again() {
+        let rt = runtime();
+        let (_dir, handle, mut rx) = drawing_without_end(&rt);
+        let started = Instant::now();
+        handle.send(page(Anchor::Start, 40, None));
+        text_rows(recv(&rt, &mut rx, 10));
+        assert!(started.elapsed() < Duration::from_secs(5), "text waited");
+        wait_for_children(0);
+        handle.send(Request::Image);
+        wait_for_children(1);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_drawn_is_tried_once_and_says_why() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.svg");
+        std::fs::write(&path, "<svg").unwrap();
+        let (handle, mut rx) = open(&rt, &path);
+        assert!(matches!(recv(&rt, &mut rx, 10), Reply::Opened { .. }));
+        for _ in 0..2 {
+            handle.send(Request::Image);
+            let Reply::Error(message) = recv(&rt, &mut rx, 10) else {
+                panic!("expected a message");
+            };
+            assert_eq!(message, "This image can't be shown. It is not a valid SVG.");
+        }
     }
 
     /// T-5.3.6 AC: "A 5 GB log opens in <= 300 ms and scrolls to the end

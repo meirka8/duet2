@@ -1903,16 +1903,19 @@ switch to the router (B5).
   single strip are refused below that. A 134-megapixel progressive JPEG can
   take about 1.1 GB while it opens.
 - Pictures an SVG links to as separate files are not shown.
-- **A hostile SVG shown as an image can still end the program**, or take
-  all memory, or keep the viewer busy without end. F3 and quick view show
-  an SVG as text; only choosing Image mode (Ctrl+4) on it draws it. Three
-  masks that refer to one another in a circle, a few hundred bytes, exhaust
-  the stack of the SVG library. Only the size of an SVG's text (64 MiB
-  unpacked) and of the picture drawn (4096 pixels a side) are limited.
-  Until SVGs are drawn in a separate process, do not view SVGs from sources
-  you do not trust as images.
-- The icon-theme loader reads no files named in an SVG, but has no size
-  limits, and the same holds for a hostile SVG in an icon theme.
+- SVGs are drawn by a second Duet process (`duet-svg-helper` in a process
+  list) that ends with the drawing. A drawing that needs more than 1 GiB of
+  memory or 10 seconds, or has more than 64 MiB of text unpacked, is not
+  shown; the message says so. F3 and quick view still show an SVG as text;
+  Image mode (Ctrl+4) draws it.
+- SVG icons of the icon theme are drawn the same way, all by one process that
+  ends when none was needed for 5 seconds. An icon that fails or takes longer
+  than 2 seconds is left blank; icons waiting behind it appear later.
+- The process starts from `/proc/self/exe`. Without `/proc`, or if Duet is
+  started through the dynamic loader (`ld-linux-x86-64.so.2 duet`), no SVG is
+  drawn.
+- Bitmaps (PNG, JPEG and others) are still decoded in Duet itself, and
+  opening one cannot be broken off.
 - Opening a FIFO itself with F3 blocks the viewer thread.
 
 ## Panel that moves up by itself (fix/stale-rows-after-navigation)

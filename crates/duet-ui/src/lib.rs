@@ -46,6 +46,7 @@ mod recovery_dialog;
 mod rename_dialog;
 mod search_dialog;
 mod space_pause;
+pub mod svg_helper;
 mod theme_controller;
 mod trash_dialog;
 mod tree_view;
