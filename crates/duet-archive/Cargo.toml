@@ -57,9 +57,9 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-u
 tempfile = "3.12"
 proptest.workspace = true
 criterion.workspace = true
-# Test fixtures: compressors for the tar family's codecs, and the `tar`
-# crate as an independent writer to cross-check the parser against.
-flate2 = "1.1"
+# Test fixtures: compressors for the tar family's codecs (gzip through
+# the `flate2` dependency above), and the `tar` crate as an independent
+# writer to cross-check the parser against.
 bzip2 = "0.6"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 zstd = { version = "0.14", default-features = false }

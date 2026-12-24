@@ -681,16 +681,31 @@ impl SpillArea {
         size: u64,
     ) -> Result<std::result::Result<(), Shortfall>> {
         Ok(self.reserve_blocking(size)?.map(|mut r| {
-            // The budget share stays taken; the in-flight share is
-            // released with the reservation (the bytes are written as the
-            // scratch file fills, not in one copy).
+            // Both shares stay taken: the budget share until
+            // `release_bytes`, the in-flight share (bytes promised but not
+            // on disk yet, which free space does not show) until
+            // `written_bytes` says they were written.
             r.used = 0;
+            r.in_flight = 0;
         }))
     }
 
-    /// Gives back `size` bytes taken by [`Self::reserve_bytes_blocking`].
-    pub(crate) fn release_bytes(&self, size: u64) {
-        self.acct.release(size, 0);
+    /// Gives back `size` bytes of budget and `unwritten` in-flight bytes
+    /// taken by [`Self::reserve_bytes_blocking`].
+    pub(crate) fn release_bytes(&self, size: u64, unwritten: u64) {
+        self.acct.release(size, unwritten);
+    }
+
+    /// `size` reserved scratch bytes are now on disk (free space shows
+    /// them): no longer in flight.
+    pub(crate) fn written_bytes(&self, size: u64) {
+        self.acct.release(0, size);
+    }
+
+    /// Test hook: `(total, available)` bytes of the cache volume.
+    #[cfg(test)]
+    pub(crate) fn set_disk(&self, total: u64, available: u64) {
+        *self.disk.lock().unwrap() = Some((total, available));
     }
 
     /// Queues a removal for the table's next reap (a drop on the UI

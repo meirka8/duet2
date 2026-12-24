@@ -168,6 +168,17 @@ impl TarState {
     pub fn spilled_bytes(&self) -> u64 {
         self.spills.used()
     }
+
+    /// Member spill files held.
+    pub fn spill_files(&self) -> usize {
+        self.spills.files()
+    }
+
+    /// Test hook: makes member spill writes fail (as a full disk).
+    #[doc(hidden)]
+    pub fn fail_spill_writes(&self, on: bool) {
+        self.spills.fail_writes(on);
+    }
 }
 
 /// The tar family.

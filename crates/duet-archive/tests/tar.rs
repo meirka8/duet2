@@ -1442,6 +1442,7 @@ async fn the_spill_cache_serves_solid_streams() {
             tail: 12 << 20,
             per_mount: 8 << 20,
             per_member: 4 << 20,
+            ..SpillConfig::DEFAULT
         },
         ..TarFormat::default()
     };
@@ -1456,12 +1457,20 @@ async fn the_spill_cache_serves_solid_streams() {
             assert!(&raw.read(name).await == data, "{c:?} {name}");
         }
         assert_eq!(seek.decoded_bytes(), 0, "{c:?}: the ring served them");
-        // A member in the middle: decoded once (from the start) ...
+        // A member in the middle: a first, forward read spills nothing ...
         let (name, data) = &members[10];
         assert!(&raw.read(name).await == data);
-        let after_first = seek.decoded_bytes();
-        assert!(after_first > 20 << 20, "{c:?}");
-        // ... then re-read and seeked in backwards from its spill.
+        assert!(seek.decoded_bytes() > 20 << 20, "{c:?}");
+        assert_eq!(
+            raw.state.spill_files(),
+            0,
+            "{c:?}: a forward read spills nothing"
+        );
+        // ... the second read spills it as it decodes ...
+        assert!(&raw.read(name).await == data);
+        assert_eq!(raw.state.spill_files(), 1, "{c:?}");
+        let after_spill = seek.decoded_bytes();
+        // ... and later reads and backward seeks come from the spill.
         assert!(&raw.read(name).await == data);
         let mut r = raw.open(name).await;
         r.seek(std::io::SeekFrom::End(-100)).await.unwrap();
@@ -1473,9 +1482,19 @@ async fn the_spill_cache_serves_solid_streams() {
         assert_eq!(&a, &data[5..15]);
         assert_eq!(
             seek.decoded_bytes(),
-            after_first,
+            after_spill,
             "{c:?}: spill served them"
         );
+        // A backward seek within a first read spills the member too.
+        let (name, data) = &members[12];
+        let mut r = raw.open(name).await;
+        let mut head = vec![0u8; 1 << 20];
+        r.read_exact(&mut head).await.unwrap();
+        r.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).await.unwrap();
+        assert!(&all == data, "{c:?}");
+        assert_eq!(raw.state.spill_files(), 2, "{c:?}");
         assert!(raw.state.spilled_bytes() <= 8 << 20);
     }
 }
@@ -1510,4 +1529,85 @@ async fn sha256_xz_checks_are_verified() {
     x[index_at - 1] ^= 1;
     let err = parse(&x).await.expect_err("refused");
     assert!(err.to_string().contains("check"), "{err}");
+}
+
+/// Code review: a member spill whose write fails is dropped from the
+/// stream; the read goes on from its decoder instead of decompressing
+/// from the start of the stream for every chunk.
+#[tokio::test]
+async fn a_failing_member_spill_falls_back_to_the_decoder() {
+    let (tar, members) = many(6, 4 << 20);
+    let fmt = TarFormat {
+        spill: SpillConfig {
+            tail: 0,
+            ..SpillConfig::DEFAULT
+        },
+        ..TarFormat::default()
+    };
+    let raw = Raw::new(&zst(&tar), fmt, true, ArchiveLimits::DEFAULT).await;
+    let seek = raw.seek();
+    let (name, data) = &members[3];
+    assert!(&raw.read(name).await == data);
+    // The second read would spill it; every spill write fails.
+    raw.state.fail_spill_writes(true);
+    let (opened, decoded) = (seek.decoders_opened(), seek.decoded_bytes());
+    assert!(&raw.read(name).await == data);
+    assert_eq!(
+        seek.decoders_opened() - opened,
+        1,
+        "one decoder, not one per chunk"
+    );
+    let again = seek.decoded_bytes() - decoded;
+    // From the start of the stream to the end of the member, once.
+    assert!(again <= (4 * (4 << 20)) + (1 << 20), "decoded {again}");
+}
+
+/// Safety re-audit: copying out every member of a solid stream with many
+/// small members creates no scratch files (or descriptors).
+#[tokio::test]
+async fn many_small_members_are_not_spilled() {
+    fn fds() -> usize {
+        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+    let mut w = TarW::new();
+    for i in 0..20_000 {
+        w.file(&format!("f{i:05}"), &pattern(100, i));
+    }
+    let raw = Raw::new(
+        &zst(&w.finish()),
+        TarFormat::default(),
+        true,
+        ArchiveLimits::DEFAULT,
+    )
+    .await;
+    let before = fds();
+    for round in 0..2 {
+        for i in (0..20_000).step_by(7) {
+            let v = raw.read(&format!("f{i:05}")).await;
+            assert_eq!(v.len(), 100, "{round}");
+        }
+    }
+    assert_eq!(raw.state.spill_files(), 0);
+    assert!(
+        fds() <= before + 16,
+        "{} descriptors open, {before} before",
+        fds()
+    );
+    // Members large enough to spill: at most `max_members` files.
+    let (tar, members) = many(10, 2 << 20);
+    let fmt = TarFormat {
+        spill: SpillConfig {
+            tail: 0,
+            max_members: 3,
+            ..SpillConfig::DEFAULT
+        },
+        ..TarFormat::default()
+    };
+    let raw = Raw::new(&zst(&tar), fmt, true, ArchiveLimits::DEFAULT).await;
+    for _ in 0..2 {
+        for (name, data) in &members {
+            assert!(&raw.read(name).await == data);
+        }
+    }
+    assert_eq!(raw.state.spill_files(), 3);
 }

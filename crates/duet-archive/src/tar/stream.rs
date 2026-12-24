@@ -374,6 +374,8 @@ pub struct MemberStream {
     slot: Slot,
     task: Option<JoinHandle<io::Result<Fetched>>>,
     cancel: Arc<AtomicBool>,
+    /// A seek went back: the member is being read again (spill it).
+    backward: bool,
 }
 
 impl MemberStream {
@@ -390,6 +392,7 @@ impl MemberStream {
             slot: Slot::Unknown,
             task: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            backward: false,
         }
     }
 
@@ -436,6 +439,7 @@ impl MemberStream {
                     n: len.min(want) as usize,
                     data: std::mem::take(&mut self.buf),
                     cancel: self.cancel.clone(),
+                    backward: self.backward,
                 };
                 self.task = Some(self.ctx.handle.spawn_blocking(move || job.run()));
             }
@@ -476,6 +480,7 @@ struct Job {
     n: usize,
     data: Vec<u8>,
     cancel: Arc<AtomicBool>,
+    backward: bool,
 }
 
 impl Job {
@@ -511,6 +516,13 @@ impl Job {
         if matches!(self.slot, Slot::Unknown) {
             self.slot = self.lookup_spill();
         }
+        // A spill that broke (a failed write) is not used again: the read
+        // goes on from the decoder, not from the start of the stream.
+        if let Slot::Some(sp) = &self.slot
+            && !sp.usable()
+        {
+            self.slot = Slot::None;
+        }
         if let Slot::Some(sp) = self.slot.clone() {
             return self.serve_from_spill(&sp, data);
         }
@@ -544,6 +556,12 @@ impl Job {
             .ring()
             .is_some_and(|r| r.covers(self.base, self.size));
         if !solid || !self.contiguous || in_ring || !self.ctx.spills.eligible(self.size) {
+            return Slot::None;
+        }
+        // Only a member read again -- after a backward seek, or by a later
+        // stream -- is spilled: a forward read of everything spills nothing.
+        let again = self.ctx.spills.note_read(self.base);
+        if !(again || self.backward) {
             return Slot::None;
         }
         match self.ctx.spills.get_or_create(self.base, self.size) {
@@ -636,6 +654,13 @@ impl AsyncSeek for MemberStream {
         // Nothing moves until the next read: it fetches from wherever
         // `pos` is then (the buffer and any read in flight are tagged
         // with the offset they hold).
+        if target < this.pos && !this.backward {
+            this.backward = true;
+            // Look for (or make) a spill again on the next fetch.
+            if matches!(this.slot, Slot::None) {
+                this.slot = Slot::Unknown;
+            }
+        }
         this.pos = target;
         Ok(())
     }

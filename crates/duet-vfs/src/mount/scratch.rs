@@ -91,6 +91,7 @@ impl ScratchSpace {
             display,
             file: File::from(fd),
             reserved: AtomicU64::new(0),
+            written: AtomicU64::new(0),
         })
     }
 }
@@ -105,6 +106,9 @@ pub struct ScratchFile {
     display: PathBuf,
     file: File,
     reserved: AtomicU64,
+    /// High-water mark of what was written: reserved bytes below it are on
+    /// disk, those above it still count as in flight against free space.
+    written: AtomicU64,
 }
 
 impl fmt::Debug for ScratchFile {
@@ -150,7 +154,12 @@ impl ScratchFile {
                 "scratch file write past its reserved size",
             ));
         }
-        self.file.write_all_at(buf, offset)
+        self.file.write_all_at(buf, offset)?;
+        let before = self.written.fetch_max(end, Ordering::SeqCst);
+        if end > before {
+            self.area.written_bytes(end - before);
+        }
+        Ok(())
     }
 
     /// Reads exactly `buf.len()` bytes at `offset`.
@@ -161,7 +170,9 @@ impl ScratchFile {
 
 impl Drop for ScratchFile {
     fn drop(&mut self) {
-        self.area.release_bytes(self.capacity());
+        let cap = self.capacity();
+        let unwritten = cap.saturating_sub(self.written.load(Ordering::SeqCst));
+        self.area.release_bytes(cap, unwritten);
         let dir = self.dir.clone();
         let name = std::mem::take(&mut self.name);
         // As a spill file's drop: on the area's runtime, else inline, but
@@ -231,5 +242,29 @@ mod tests {
         drop(f);
         assert_eq!(space.bytes_in_use(), 0);
         assert!(!path.exists(), "removed on drop");
+    }
+
+    /// Reserved but unwritten bytes still count against the free-space
+    /// floor, so two reservations cannot both use the same free space.
+    #[test]
+    fn unwritten_reservations_count_against_free_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let space = ScratchSpace::standalone(tmp.path().join("mounts"), Some(1 << 40));
+        // 1000 MiB volume, 100 MiB free; the floor keeps 50 MiB free.
+        space.area.set_disk(1000 << 20, 100 << 20);
+        let a = space.create_blocking().unwrap();
+        let b = space.create_blocking().unwrap();
+        assert!(a.grow_blocking(30 << 20).unwrap());
+        assert!(
+            !b.grow_blocking(30 << 20).unwrap(),
+            "30 + 30 MiB promised on 50 MiB above the floor"
+        );
+        assert!(b.grow_blocking(20 << 20).unwrap());
+        // Once `a` is written, the (mocked) free space would show it; its
+        // bytes are no longer in flight.
+        a.write_at(&vec![0u8; 30 << 20], 0).unwrap();
+        space.area.set_disk(1000 << 20, 70 << 20);
+        assert!(!b.grow_blocking(21 << 20).unwrap());
+        drop((a, b));
     }
 }
