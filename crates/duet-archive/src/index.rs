@@ -655,6 +655,17 @@ impl<L> IndexBuilder<L> {
         Ok(id)
     }
 
+    /// Every file member's locator, mutably: for formats that learn a
+    /// member's bounds only once the whole directory is read (zip: where
+    /// the next member's local header starts).
+    pub fn for_each_locator_mut(&mut self, mut f: impl FnMut(&mut L)) {
+        for node in &mut self.index.nodes {
+            if let NodeKind::File { data, .. } = &mut node.kind {
+                f(data);
+            }
+        }
+    }
+
     /// Counts one member against `max_members`. [`Self::add`] and
     /// [`Self::reject`] call it; a format calls it directly for members
     /// it skips (an `ar` symbol table), so a flood of those is bounded too.

@@ -1634,6 +1634,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bzip2",
+ "crc32fast",
+ "criterion",
+ "deflate64",
  "duet-types",
  "duet-vfs",
  "flate2",

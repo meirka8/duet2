@@ -1384,6 +1384,57 @@ panels switch to the router (B5); until then none of this is visible.
 - **`MemFs` (the test backend) follows symlinked parents on the read side
   only.** Its write-side methods still treat them as missing.
 
+## T-6.1.3 (read): what the zip backend does not do yet
+
+**Found during:** T-6.1.3 read half (branch `feature/phase-6-zip-read`,
+2026-12-24, Phase 6 plan B6). Not visible until the panels use the router
+(B5). Writing into zip archives is B12.
+
+- **Encrypted members cannot be opened yet.** Traditional PKWARE
+  ("ZipCrypto"), WinZip AES and PKWARE strong-encryption members are listed
+  with their sizes; opening one fails with `NeedsPassword` ("this zip
+  member is protected by AES-256 encryption") and nothing of it is read.
+  Decryption and the password prompt come with B5 (see T-6.1.3's Status
+  cell for the plan). An archive whose *central directory* is encrypted is
+  refused.
+- **Only stored, deflate and deflate64 members are readable.** bzip2,
+  LZMA, zstd, xz, PPMd and the legacy methods (shrink, reduce, implode)
+  are listed and refuse to open with "compression method … is not
+  supported"; bzip2/zstd/xz follow once the tar family's decoders (B7) are
+  in the workspace.
+- **Seeking backwards in a compressed member decompresses it again from
+  its start** (compressed members claim `RANDOM_READ`, not `CHEAP_SEEK`).
+  Copies read sequentially and are not affected; a viewer jumping around a
+  large deflated member is slower than in a stored one.
+- **The CRC-32 verdict comes when a read reaches a member's end.** Bytes
+  a seek skipped are read (stored) or decompressed (deflate) and hashed
+  then, so any read that reaches the end is checked; a read that seeks
+  and stops before the end returns its bytes without a verdict. For a
+  stored member the read returning the last byte carries the verdict; for
+  a compressed one it is the read after it (the 0-byte read the copy
+  engine always makes). After a mismatch every read fails.
+- **DOS timestamps are read as UTC.** The DOS date/time field carries no
+  zone (the writer's local time); members with an extended timestamp
+  (0x5455, Info-ZIP and most Unix tools) or NTFS times (0x000A, 7-Zip,
+  Windows) show the exact time, the rest can be off by the writer's UTC
+  offset.
+- **`\` is always a path separator.** Zip names are spelled with `/`, but
+  archives made on Windows often use `\`; it is treated as a separator for
+  every member, so a Unix-made member whose name contains a literal
+  backslash shows up split into directories (what 7-Zip and Windows
+  Explorer do).
+- **Names in a code page other than CP437 or UTF-8** (a Russian or
+  Japanese Windows zip without the UTF-8 flag or a Unicode Path field)
+  show up mis-decoded as CP437; there is no per-archive encoding override.
+- **Whole-archive refusals.** A corrupt central directory (an extra field
+  running past its header, a missing zip64 value, a count that disagrees
+  with the end record, members whose data overlap, a member pointing
+  outside the data area) refuses the whole archive rather than showing
+  the members that parsed; split/spanned archives are refused.
+- **A member whose local header disagrees with the central directory**
+  (name, method, encryption flag, CRC, compressed size) is listed but
+  fails to open.
+
 ## T-6.1.4: what the tar family does not do yet
 
 **Found during:** T-6.1.4 (branch `feature/phase-6-tar-family`,

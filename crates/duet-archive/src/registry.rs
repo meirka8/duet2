@@ -63,6 +63,7 @@ impl Formats {
     pub fn builtin() -> Self {
         Self::empty()
             .with(crate::ar::ArFormat)
+            .with(crate::zip::ZipFormat)
             .with(crate::tar::TarFormat::default())
     }
 
