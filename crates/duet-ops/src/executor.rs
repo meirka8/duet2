@@ -140,6 +140,12 @@
 //! ([`Plan::claimed`], filled in by `rerun::rebuild_subset`), identified
 //! once, on the first conflict, and then compared by inode and by key.
 //!
+//! The overwrite path is the one place that needs a lock ([`replacing`]):
+//! two twins that both meet a file that was already there each see "not
+//! the job's" and would both replace it, the second replacing the first's
+//! copy. Every replacing call therefore runs under a per-job turn, after
+//! checking ownership again under it.
+//!
 //! Alternate names chosen at execution time (`AutoRename`, `RenameTarget`)
 //! never take a name the plan gives another step, a claimed one or one
 //! already chosen ([`OwnOutputs::reserved`]), and are journaled before the
@@ -523,8 +529,16 @@ struct OwnOutputs {
     /// that call causes for any later step always finds it, under any name
     /// folding the destination applies. Kept for an
     /// attempt that published and then failed (its flush, say): what it
-    /// published is still the job's.
-    inodes: Mutex<HashSet<(u64, u64)>>,
+    /// published is still the job's. Counted: two steps of one move can
+    /// carry the same inode (hard-linked sources), and one of them failing
+    /// must not take back what the other published.
+    inodes: Mutex<HashMap<(u64, u64), u32>>,
+    /// Held across "check that what is in the way is not the job's own,
+    /// then replace it" ([`replacing`]) -- the overwrite path only. Without
+    /// it, two items that a filesystem folds onto one name, meeting a file
+    /// that was already there, both found "not the job's" and both
+    /// replaced it: the second replaced the first item's copy.
+    replace_turn: tokio::sync::Mutex<()>,
     /// Every entry this run created, by [`own_key`]: the step that
     /// created it at its planned destination. Inode numbers are not always
     /// stable (vfat and exFAT number an inode when it is loaded, so one
@@ -596,13 +610,19 @@ impl OwnOutputs {
         landings
     }
 
-    /// Whether `inode` was new to the set.
-    fn record_inode(&self, inode: (u64, u64)) -> bool {
-        self.inodes.lock().unwrap().insert(inode)
+    fn record_inode(&self, inode: (u64, u64)) {
+        *self.inodes.lock().unwrap().entry(inode).or_default() += 1;
     }
 
+    /// Takes back one [`Self::record_inode`] of `inode`.
     fn forget_inode(&self, inode: (u64, u64)) {
-        self.inodes.lock().unwrap().remove(&inode);
+        let mut inodes = self.inodes.lock().unwrap();
+        if let Some(count) = inodes.get_mut(&inode) {
+            *count -= 1;
+            if *count == 0 {
+                inodes.remove(&inode);
+            }
+        }
     }
 
     /// Records, by key, the entry `step_index` just created at `at`
@@ -645,7 +665,7 @@ impl OwnOutputs {
     }
 
     fn owns_inode(&self, inode: (u64, u64)) -> bool {
-        self.inodes.lock().unwrap().contains(&inode)
+        self.inodes.lock().unwrap().contains_key(&inode)
     }
 
     /// `path`, or where the output it names really is: when `path` is the
@@ -760,11 +780,17 @@ where
     match identity {
         Identity::Before { from, .. } => {
             let inode = inode_of(&ctx.fs.entry_identity(from).await?);
-            // Already the run's own (a hard link to one of its copies)
-            // stays so whatever this call does.
-            let new = inode.filter(|&inode| ctx.own.record_inode(inode));
+            if let Some(inode) = inode {
+                ctx.own.record_inode(inode);
+            }
             if let Err(e) = create.await {
-                if let Some(inode) = new {
+                // Taken back only when the error proves the call did
+                // nothing. A remote rename can succeed and still report an
+                // I/O error or a timeout (the reply was lost): its entry
+                // may be at `at` now, and stays the job's.
+                if let Some(inode) = inode
+                    && did_nothing(&e)
+                {
                     ctx.own.forget_inode(inode);
                 }
                 return Err(e);
@@ -780,12 +806,42 @@ where
                 .as_ref()
                 .and_then(inode_of)
             {
-                let _ = ctx.own.record_inode(inode);
+                ctx.own.record_inode(inode);
             }
         }
     }
     ctx.own.record_path(step_index, at, planned);
     Ok(())
+}
+
+/// Whether a failed create call is known to have changed nothing: it was
+/// refused (the name is taken, the source is gone, no permission, another
+/// filesystem). Anything else -- an I/O error, a retryable or fatal one,
+/// a timeout -- may have happened after the change took effect.
+fn did_nothing(e: &VfsError) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::Conflict | ErrorKind::NotFound | ErrorKind::Permission | ErrorKind::CrossMount
+    )
+}
+
+/// Runs `replace` -- a call that replaces whatever is at `dest` (the
+/// overwrite path) -- holding the run's replace turn, after checking again
+/// under it that what is at `dest` is not the job's own. Two items that a
+/// filesystem folds onto one name and that both meet a file that was
+/// already there are serialised here: the first replaces it (its
+/// `publishing` records the new entry), the second's re-check then finds
+/// the first's entry and is refused. Never held across a prompt; the
+/// no-replace path, every first publish, takes no lock.
+async fn replacing<F>(ctx: &ExecutorContext, dest: &VPath, replace: F) -> Result<StepAttempt>
+where
+    F: std::future::Future<Output = Result<StepAttempt>>,
+{
+    let _turn = ctx.own.replace_turn.lock().await;
+    if let Some(own) = owned_by_job(ctx, dest).await? {
+        return Err(own_output_conflict(dest, &own));
+    }
+    replace.await
 }
 
 /// Records, in memory and durably in the journal
@@ -3021,15 +3077,18 @@ async fn apply_create_dir_conflict_resolution(
             ))
         }
         ConflictPolicy::Overwrite => {
-            ctx.fs.remove(dest, RemoveKind::File).await?;
-            publishing(
-                ctx,
-                step_index,
-                Identity::After(dest),
-                ctx.fs.create_dir(dest, mode.map(Mode::new)),
-            )
-            .await?;
-            Ok(StepAttempt::Done(StepOutcome::Succeeded))
+            replacing(ctx, dest, async {
+                ctx.fs.remove(dest, RemoveKind::File).await?;
+                publishing(
+                    ctx,
+                    step_index,
+                    Identity::After(dest),
+                    ctx.fs.create_dir(dest, mode.map(Mode::new)),
+                )
+                .await?;
+                Ok(StepAttempt::Done(StepOutcome::Succeeded))
+            })
+            .await
         }
         ConflictPolicy::RenameTarget => match resolution.alternate {
             Some(alt) => {
@@ -3165,14 +3224,17 @@ async fn replace_rename(
     from: &VPath,
     dest: &VPath,
 ) -> Result<StepAttempt> {
-    publishing(
-        ctx,
-        step_index,
-        Identity::Before { from, at: dest },
-        ctx.fs.rename(from, dest, RenameFlags::empty()),
-    )
-    .await?;
-    Ok(StepAttempt::Done(StepOutcome::Succeeded))
+    replacing(ctx, dest, async {
+        publishing(
+            ctx,
+            step_index,
+            Identity::Before { from, at: dest },
+            ctx.fs.rename(from, dest, RenameFlags::empty()),
+        )
+        .await?;
+        Ok(StepAttempt::Done(StepOutcome::Succeeded))
+    })
+    .await
 }
 
 /// Renames `from` onto `alt` (an alternate, expected-to-be-free
@@ -3486,18 +3548,21 @@ async fn replace_link(
     source: &VPath,
     dest: &VPath,
 ) -> Result<StepAttempt> {
-    ctx.fs.remove(dest, RemoveKind::File).await?;
-    publishing(
-        ctx,
-        step_index,
-        Identity::Before {
-            from: source,
-            at: dest,
-        },
-        ctx.fs.link(source, dest),
-    )
-    .await?;
-    Ok(StepAttempt::Done(StepOutcome::Succeeded))
+    replacing(ctx, dest, async {
+        ctx.fs.remove(dest, RemoveKind::File).await?;
+        publishing(
+            ctx,
+            step_index,
+            Identity::Before {
+                from: source,
+                at: dest,
+            },
+            ctx.fs.link(source, dest),
+        )
+        .await?;
+        Ok(StepAttempt::Done(StepOutcome::Succeeded))
+    })
+    .await
 }
 
 /// Links `source` to `alt` (an alternate, expected-to-be-free destination
@@ -3690,15 +3755,18 @@ async fn replace_symlink(
     target: &str,
     link_path: &VPath,
 ) -> Result<StepAttempt> {
-    ctx.fs.remove(link_path, RemoveKind::File).await?;
-    publishing(
-        ctx,
-        step_index,
-        Identity::After(link_path),
-        ctx.fs.symlink(target, link_path),
-    )
-    .await?;
-    Ok(StepAttempt::Done(StepOutcome::Succeeded))
+    replacing(ctx, link_path, async {
+        ctx.fs.remove(link_path, RemoveKind::File).await?;
+        publishing(
+            ctx,
+            step_index,
+            Identity::After(link_path),
+            ctx.fs.symlink(target, link_path),
+        )
+        .await?;
+        Ok(StepAttempt::Done(StepOutcome::Succeeded))
+    })
+    .await
 }
 
 /// Creates the symlink at `alt` (an alternate, expected-to-be-free path

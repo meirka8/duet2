@@ -191,12 +191,22 @@ pub struct Landing {
 /// -- each entry is how many leading bytes it shares with the one before
 /// and the rest -- since a re-run of a big copy claims every file it
 /// already wrote, and those share long folder prefixes. A plain list of
-/// paths (what the first journals with the field wrote) loads too.
+/// paths (what the first journals with the field wrote) loads too. The
+/// paths come back sorted, not in the order they were claimed (nothing
+/// depends on that order). Reading is bounded: an entry that shares more
+/// than the previous path has, splits a character, or rebuilds a path
+/// longer than [`MAX_CLAIMED_PATH`] fails the record -- a damaged or
+/// tampered journal cannot make a reader build huge strings.
 mod claimed_paths {
     use std::str::FromStr;
 
     use duet_types::VPath;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// The longest path text a front-coded entry may rebuild: `PATH_MAX`
+    /// (4096) for each of a few levels of nesting (an archive in an
+    /// archive), plus its URL scheme.
+    pub(super) const MAX_CLAIMED_PATH: usize = 8 * 4096;
 
     #[derive(Serialize, Deserialize)]
     struct FrontCoded {
@@ -242,9 +252,17 @@ mod claimed_paths {
                 let mut previous = String::new();
                 let mut paths = Vec::with_capacity(front_coded.len());
                 for (shared, rest) in front_coded {
-                    let head = previous
-                        .get(..shared)
-                        .ok_or_else(|| serde::de::Error::custom("bad front-coded path"))?;
+                    let head = previous.get(..shared).ok_or_else(|| {
+                        serde::de::Error::custom(
+                            "front-coded path shares more than the previous one has, or \
+                             splits a character",
+                        )
+                    })?;
+                    if shared + rest.len() > MAX_CLAIMED_PATH {
+                        return Err(serde::de::Error::custom(format!(
+                            "front-coded path longer than {MAX_CLAIMED_PATH} bytes"
+                        )));
+                    }
                     let text = format!("{head}{rest}");
                     paths.push(VPath::from_str(&text).map_err(serde::de::Error::custom)?);
                     previous = text;
@@ -467,6 +485,40 @@ mod tests {
         let plain = r#"{"steps":[],"totals":{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0},"options":{"default_conflict":"Skip","verify":false},"claimed":["file:///dst/a.bin"]}"#;
         let plan: Plan = serde_json::from_str(plain).unwrap();
         assert_eq!(plan.claimed, vec![vpath("/dst/a.bin")]);
+    }
+
+    /// A damaged or tampered `claimed` fails to load instead of building
+    /// something unbounded or nonsensical.
+    #[test]
+    fn malformed_front_coded_claims_are_refused() {
+        let with = |claimed: &str| {
+            format!(
+                r#"{{"steps":[],"totals":{{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0}},"options":{{"default_conflict":"Skip","verify":false}},"claimed":{claimed}}}"#
+            )
+        };
+        // Shares more than the previous path has.
+        assert!(
+            serde_json::from_str::<Plan>(&with(r#"{"front_coded":[[0,"file:///a"],[99,"b"]]}"#))
+                .is_err()
+        );
+        // Splits a character of the previous path ("é" is two bytes).
+        assert!(
+            serde_json::from_str::<Plan>(&with(r#"{"front_coded":[[0,"file:///café"],[12,"x"]]}"#))
+                .is_err()
+        );
+        // Grows a path past the cap: a long one, then one more byte on it.
+        let long = "a".repeat(claimed_paths::MAX_CLAIMED_PATH - "file:///".len());
+        let entries = [
+            format!("[0,\"file:///{long}\"]"),
+            format!("[{},\"a\"]", claimed_paths::MAX_CLAIMED_PATH),
+        ];
+        let json = with(&format!(r#"{{"front_coded":[{}]}}"#, entries.join(",")));
+        assert!(serde_json::from_str::<Plan>(&json).is_err());
+        // A well-formed one still loads.
+        let plan: Plan =
+            serde_json::from_str(&with(r#"{"front_coded":[[0,"file:///dst/a"],[12,"b"]]}"#))
+                .unwrap();
+        assert_eq!(plan.claimed, vec![vpath("/dst/a"), vpath("/dst/b")]);
     }
 
     #[test]

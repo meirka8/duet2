@@ -614,6 +614,25 @@ keeps its source. What is left:
   outright. An evicted-and-renumbered entry whose name differs in
   something a case fold does not see (NFC/NFD on vfat, which does not
   normalise anyway) is the one gap.
+
+  Covered as well: both twins meeting a file of the user's that was
+  already there under one of the names, with "overwrite". Before
+  2026-12-24 (and on `main` before this fix) both found "not the job's"
+  and both replaced it, so the second replaced the first item's copy and
+  a move removed both sources. Every replacing call of a job (overwrite,
+  overwrite-if-older/-size, the remove-and-create of a link, symlink or
+  folder) now runs one at a time under a per-job lock, after checking
+  again that what is in the way is not the job's own: one twin replaces
+  the user's file, the other is refused. Prompts are never held under it,
+  and the ordinary no-replace publish takes no lock. Not covered: another
+  program creating entries in the destination while the job runs.
+- **A failed rename whose effect is unknown keeps its entry protected.** A
+  rename (or hard link) that fails with an error that does not prove
+  nothing happened -- an I/O error, a timeout, a retryable error, as from
+  a remote backend whose reply was lost -- leaves the entry it may have
+  created recorded as the job's own: a later twin is refused rather than
+  allowed to replace it. Only a refusal (the name is taken, the source is
+  gone, no permission, another filesystem) takes it back.
 - **A merge into a directory the job created is still a merge.** A
   `CreateDir` that finds a directory already there merges into it, the
   job's own included (case-insensitive twins); every file that would then

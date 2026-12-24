@@ -159,4 +159,8 @@ impl FileSystem for VerifyingFs {
     ) -> Result<CopyOutcome> {
         self.inner.server_side_copy(from, to, on_progress).await
     }
+
+    async fn entry_identity(&self, p: &VPath) -> Result<duet_vfs::EntryIdentity> {
+        self.inner.entry_identity(p).await
+    }
 }
