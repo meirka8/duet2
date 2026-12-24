@@ -22,6 +22,9 @@
 //!   boundary of every step, and at arbitrary instants.
 //! - [`faults`] -- I/O errors and mid-transfer disconnects, injected at
 //!   every backend call of a job.
+//! - [`foreign`] -- steps naming entries inside an archive: the local file
+//!   the inner path spells is never touched, and the journal can always be
+//!   retired.
 //! - [`permissions`] -- real `EACCES` from real permission bits.
 //! - [`enospc`] -- real `ENOSPC` from a real, full filesystem.
 //! - [`privileged`] -- the cases that need root: a loop-device filesystem
@@ -46,6 +49,7 @@ mod checklist;
 mod conflicts;
 mod enospc;
 mod faults;
+mod foreign;
 mod harness;
 mod model;
 mod permissions;

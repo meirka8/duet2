@@ -66,6 +66,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.caps()
     }
 
+    fn caps_for(&self, p: &VPath) -> Caps {
+        UNCONFINED.caps_for(p)
+    }
+
     fn confined(&self, roots: &[crate::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
         UNCONFINED.confined(roots)
     }
@@ -84,6 +88,10 @@ impl FileSystem for LocalFs {
 
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         UNCONFINED.open_read(p).await
+    }
+
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        UNCONFINED.open_regular(p).await
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
@@ -193,6 +201,14 @@ impl FileSystem for Confined {
         }))
     }
 
+    /// Nothing for a path in another mount: every call on one is refused.
+    fn caps_for(&self, p: &VPath) -> Caps {
+        match super::pathutil::check_local(p) {
+            Ok(()) => self.caps(),
+            Err(_) => Caps::empty(),
+        }
+    }
+
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
         match self
             .roots
@@ -241,6 +257,12 @@ impl FileSystem for Confined {
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         let at = self.roots.resolve(p)?;
         super::rw::open_read(&at, p).map(|f| Box::new(f) as Box<dyn AsyncReadSeek>)
+    }
+
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        let at = self.roots.resolve(p)?;
+        let file = super::rw::open_regular(&at, p)?;
+        Ok(file.map(|f| Box::new(f) as Box<dyn AsyncReadSeek>))
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
@@ -329,6 +351,7 @@ impl FileSystem for Confined {
     }
 
     fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
+        super::pathutil::check_local(p)?;
         Err(Box::new(
             VfsError::new(
                 ErrorKind::Fatal,
@@ -357,6 +380,7 @@ impl FileSystem for Confined {
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         super::guard::assert_not_ui_thread();
+        super::pathutil::check_local(p)?;
         if !kernel_reports_syncfs_errors() {
             return Ok(SyncFsOutcome::Unsupported);
         }
@@ -375,6 +399,7 @@ impl FileSystem for Confined {
 
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
         super::guard::assert_not_ui_thread();
+        super::pathutil::check_local(p)?;
         // No descriptor to spare: the caller syncs by path, without this
         // call resolving anything.
         let Some(slot) = HandleSlot::take() else {
@@ -842,6 +867,169 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Fatal, "{err}");
     }
 
+    #[test]
+    fn local_fs_and_its_confined_view_override_every_method() {
+        for header in [
+            "impl FileSystem for LocalFs {",
+            "impl FileSystem for Confined {",
+        ] {
+            crate::overrides::assert_all_but(
+                include_str!("fs.rs"),
+                header,
+                &[
+                    (
+                        "content_traits",
+                        "a plain file: neither encrypted nor checked at its end",
+                    ),
+                    ("read_locality", "None: a local file has no better order"),
+                ],
+            );
+        }
+    }
+
+    /// A file somebody holds a write lease on (Samba, for an oplock) is
+    /// opened once the holder has let go, like by any other `open`: it is
+    /// not refused because the open would have to wait.
+    #[test]
+    fn open_regular_waits_for_a_write_lease_to_be_given_up() {
+        use std::os::fd::AsRawFd;
+        // Not in every libc release; the kernel's number.
+        const F_SETSIG: libc::c_int = 10;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("x");
+        std::fs::write(&path, b"data").unwrap();
+        let held = std::fs::File::options().write(true).open(&path).unwrap();
+        let lease = |cmd: libc::c_int, arg: libc::c_int| {
+            // SAFETY: plain integer fcntls on a descriptor we own.
+            let r = unsafe { libc::fcntl(held.as_raw_fd(), cmd, arg) };
+            assert!(r >= 0, "fcntl {cmd}: {}", std::io::Error::last_os_error());
+            r
+        };
+        // The break is announced by a signal; one that is ignored, or
+        // SIGIO would end the process.
+        lease(F_SETSIG, libc::SIGURG);
+        lease(libc::F_SETLEASE, libc::F_WRLCK);
+        let p = root_of(&dir).join("x").unwrap();
+        let opened = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut r = LocalFs.open_regular(&p).await?.expect("a regular file");
+                let mut text = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut r, &mut text)
+                    .await
+                    .unwrap();
+                Ok::<_, Box<VfsError>>(text)
+            })
+        });
+        // The lease reads as what it is to become once an open waits.
+        while lease(libc::F_GETLEASE, 0) == libc::F_WRLCK && !opened.is_finished() {
+            std::thread::yield_now();
+        }
+        lease(libc::F_SETLEASE, libc::F_UNLCK);
+        assert_eq!(opened.join().unwrap().unwrap(), b"data");
+    }
+
+    /// `open_regular` while the path keeps changing between a file and a
+    /// FIFO nobody writes to: it never waits (`open_read` would), and never
+    /// hands out the FIFO.
+    #[test]
+    fn open_regular_never_waits_for_a_fifo_swapped_in() {
+        open_regular_against_swaps("/proc/self/fd");
+    }
+
+    /// The same where there is no `/proc`.
+    #[test]
+    fn open_regular_without_proc_never_waits_for_a_fifo_swapped_in() {
+        open_regular_against_swaps("/nonexistent");
+    }
+
+    fn open_regular_against_swaps(fds: &'static str) {
+        let dir = TempDir::new().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::write(at("file"), b"data").unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            at("fifo"),
+            RustixMode::from_raw_mode(0o644),
+        )
+        .unwrap();
+        std::fs::hard_link(at("file"), at("x")).unwrap();
+        let p = root_of(&dir).join("x").unwrap();
+        let reader = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let (mut files, mut others) = (0, 0);
+            // Until both were seen often, so the swaps did happen.
+            while files < 2_000 || others < 2_000 {
+                rt.block_on(async {
+                    let at = Loc::by_path(&p).unwrap();
+                    match crate::local::rw::open_regular_via(&at, &p, fds).unwrap() {
+                        Some(mut r) => {
+                            let mut text = Vec::new();
+                            tokio::io::AsyncReadExt::read_to_end(&mut r, &mut text)
+                                .await
+                                .unwrap();
+                            assert_eq!(text, b"data");
+                            files += 1;
+                        }
+                        None => others += 1,
+                    }
+                });
+            }
+        });
+        let start = std::time::Instant::now();
+        while !reader.is_finished() {
+            for n in ["fifo", "file"] {
+                std::fs::hard_link(at(n), at("next")).unwrap();
+                std::fs::rename(at("next"), at("x")).unwrap();
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "open_regular waits for the FIFO"
+            );
+        }
+        reader.join().unwrap();
+    }
+
+    /// What `open_regular` says to each kind of entry, with and without
+    /// `/proc`, and beneath a root.
+    #[test]
+    fn open_regular_by_kind_with_and_without_proc() {
+        let dir = TempDir::new().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::write(at("file"), b"data").unwrap();
+        std::fs::create_dir(at("dir")).unwrap();
+        std::os::unix::fs::symlink("file", at("to-file")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", at("to-zero")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
+        let roots = Roots::new(&[root_of(&dir).into()]);
+        for fds in ["/proc/self/fd", "/nonexistent"] {
+            let open = |name: &str, beneath: bool| {
+                let p = root_of(&dir).join(name).unwrap();
+                let loc = if beneath {
+                    roots.resolve(&p)
+                } else {
+                    Loc::by_path(&p)
+                };
+                crate::local::rw::open_regular_via(&loc.unwrap(), &p, fds)
+                    .map(|f| f.is_some())
+                    .map_err(|e| e.kind())
+            };
+            for beneath in [false, true] {
+                assert_eq!(open("file", beneath), Ok(true), "{fds}");
+                assert_eq!(open("dir", beneath), Ok(false), "{fds}");
+                assert_eq!(open("socket", beneath), Ok(false), "{fds}");
+                assert_eq!(open("none", beneath), Err(ErrorKind::NotFound), "{fds}");
+            }
+            assert_eq!(open("to-file", false), Ok(true), "{fds}");
+            assert_eq!(open("to-zero", false), Ok(false), "{fds}");
+            assert_eq!(open("to-file", true), Err(ErrorKind::Fatal), "{fds}");
+        }
+    }
+
     /// The guard changes nothing for an ordinary tree: the same calls
     /// succeed below the root, on the root itself, and outside every root.
     #[tokio::test]
@@ -933,6 +1121,135 @@ mod tests {
             std::fs::remove_file(root.path().join("sub.old/f")).unwrap();
             std::fs::rename(root.path().join("sub.old"), root.path().join("sub")).unwrap();
         }
+    }
+
+    /// Every entry below `dir`: path, type and mode, times, content.
+    fn snapshot(dir: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let content = m.is_file().then(|| std::fs::read(&p).unwrap());
+            out.push(format!(
+                "{p:?} {:o} {} {}.{} {content:?}",
+                m.mode(),
+                m.nlink(),
+                m.mtime(),
+                m.mtime_nsec()
+            ));
+            if m.is_dir() {
+                out.extend(snapshot(&p));
+            }
+        }
+        out
+    }
+
+    /// Every method of the trait that takes a path, on paths of other
+    /// mounts whose inner path is a real local file or folder: refused as
+    /// "not a local path" (never `NotFound`, never done), the real tree
+    /// untouched. A method added to the trait belongs in here.
+    #[tokio::test]
+    async fn every_method_refuses_a_path_in_another_mount() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("file"), b"real").unwrap();
+        std::fs::create_dir_all(dir.path().join("folder/sub")).unwrap();
+        std::fs::write(dir.path().join("folder/sub/x"), b"deep").unwrap();
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        let before = snapshot(dir.path());
+
+        let confined = LocalFs
+            .confined(&[
+                VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap()).into(),
+            ])
+            .unwrap();
+        let backends: [(&str, &dyn FileSystem); 2] =
+            [("LocalFs", &LocalFs), ("confined", confined.as_ref())];
+        fn refused<T>(what: &str, r: Result<T>) {
+            match r {
+                Ok(_) => panic!("{what}: accepted"),
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::Fatal, "{what}: {e}");
+                    assert!(e.message().contains("not a local path"), "{what}: {e}");
+                }
+            }
+        }
+        let patch = MetaPatch {
+            mode: Some(0o600),
+            ..MetaPatch::default()
+        };
+        for (name, fs) in backends {
+            for mount in ["zip:file:///a.zip!", "sftp://host"] {
+                let foreign = |rel: &str| -> VPath {
+                    format!("{mount}{}/{rel}", dir.path().display())
+                        .parse()
+                        .unwrap()
+                };
+                let (file, folder) = (foreign("file"), foreign("folder"));
+                let (empty, new) = (foreign("empty"), foreign("new"));
+                let real = vp(&dir, "file");
+                let real_new = vp(&dir, "new");
+                let w = |m: &str| format!("{name} {mount} {m}");
+
+                assert_eq!(fs.caps_for(&file), Caps::empty(), "{}", w("caps_for"));
+                assert_ne!(fs.caps_for(&real), Caps::empty());
+                assert_eq!(fs.read_locality(&file), None);
+                let first = fs.read_dir(&folder, ListOpts::names_only()).next().await;
+                refused(&w("read_dir"), first.expect("an error, not an end"));
+                refused(&w("stat"), fs.stat(&file, false).await);
+                refused(&w("stat follow"), fs.stat(&file, true).await);
+                refused(&w("volume_stats"), fs.volume_stats(&folder).await);
+                refused(&w("open_read"), fs.open_read(&file).await);
+                for o in [WriteOpts::overwrite(), WriteOpts::create_new()] {
+                    let r = fs.open_write(&file, o).await;
+                    if let Ok(mut h) = r {
+                        // What an unguarded backend would do.
+                        h.write_all(b"clobbered").await.unwrap();
+                        h.commit().await.unwrap();
+                        panic!("{}: accepted", w("open_write"));
+                    }
+                    refused(&w("open_write"), r);
+                }
+                refused(&w("create_dir"), fs.create_dir(&new, None).await);
+                refused(&w("remove"), fs.remove(&file, RemoveKind::File).await);
+                refused(
+                    &w("remove empty"),
+                    fs.remove(&empty, RemoveKind::EmptyDir).await,
+                );
+                refused(
+                    &w("remove tree"),
+                    fs.remove(&folder, RemoveKind::Recursive).await,
+                );
+                let plain = RenameFlags::empty();
+                refused(&w("rename from"), fs.rename(&file, &real_new, plain).await);
+                refused(&w("rename to"), fs.rename(&real, &new, plain).await);
+                refused(&w("link from"), fs.link(&file, &real_new).await);
+                refused(&w("link to"), fs.link(&real, &new).await);
+                refused(&w("symlink"), fs.symlink("target", &new).await);
+                refused(&w("set_meta"), fs.set_meta(&file, &patch).await);
+                refused(&w("watch"), fs.watch(&folder));
+                refused(
+                    &w("copy from"),
+                    fs.server_side_copy(&file, &real_new, &|_| true).await,
+                );
+                refused(
+                    &w("copy to"),
+                    fs.server_side_copy(&real, &new, &|_| true).await,
+                );
+                refused(&w("sync"), fs.sync(&file).await);
+                refused(&w("sync_fs"), fs.sync_fs(&folder).await);
+                refused(&w("sync_handle"), fs.sync_handle(&file).await);
+                refused(&w("device_of"), fs.device_of(&file).await);
+                refused(&w("entry_identity"), fs.entry_identity(&file).await);
+                refused(&w("probe"), LocalFs.probe_fs_properties(&folder));
+            }
+        }
+        assert_eq!(snapshot(dir.path()), before);
     }
 
     #[test]

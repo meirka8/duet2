@@ -38,13 +38,27 @@
 //! `ContentTraits::checked_at_end`), on every open of the nested mount: for
 //! a large member that is a full read before anything is shown.
 //!
-//! That check holds for the moment it is made. Bytes changed afterwards,
-//! while the nested archive is open, are served as genuine if the container
-//! still looks the same: same size with the modification time put back, or
-//! a remote server that swaps the content. The ctime check that comes with
-//! the path guard change will cover local files. A remote backend must
-//! spill the container or verify again before nested archives open from it
-//! (a requirement of T-7.1.1).
+//! That check holds for the moment it is made. While the nested archive is
+//! open, the outermost container is compared with what was indexed (size,
+//! modification time, ctime, device, inode) each time a member of the
+//! nested one is opened, and each time a compressed tar takes up a decoder.
+//! For a local file the ctime also gives away a rewrite that put the
+//! modification time back; the open then fails with `Retryable`. Bytes that
+//! were changed are still served as genuine
+//!
+//! - to a stream that was open already: it reads on without looking (a file
+//!   renamed over the old one does not reach it, a rewrite in place does,
+//!   unless a checksum of the nested format's own catches it);
+//! - after a rewrite in place at the same size within one tick of the
+//!   filesystem's clock, or between that comparison and the open after it;
+//! - where there is no ctime to trust: a remote server that swaps the
+//!   content, or a rewrite there with the modification time put back. A
+//!   remote backend must spill the container or verify again before nested
+//!   archives open from it (a requirement of T-7.1.1).
+//!
+//! Listings and `stat` answer from the index and never look. A nested
+//! archive that was copied (below) reads its copy, which was checked, and
+//! needs to notice nothing.
 //!
 //! # What reaches the disk
 //!

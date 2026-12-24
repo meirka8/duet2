@@ -6,13 +6,21 @@
 //! A member read opens the container again by path, so if the file was
 //! rewritten after indexing -- even in place, at the same size -- those
 //! offsets would point into different bytes and the read would return
-//! them without error. [`ContainerIdentity`] (size, modification time,
-//! device, inode, taken when the index is built) is checked every time a
-//! format opens the container for a member: [`VerifyingFs`] wraps the
-//! source filesystem the framework hands to every format, so `ar`, zip and
-//! the tar family all get the check without doing anything. A mismatch is
+//! them without error. [`ContainerIdentity`] (size, modification and
+//! change times, device, inode, taken when the index is built) is checked
+//! every time a format opens the container for a member: [`VerifyingFs`]
+//! wraps the source filesystem the framework hands to every format, so
+//! `ar`, zip and the tar family all get the check without doing anything.
+//! A mismatch is
 //! `Retryable` ("the archive changed since it was opened"): re-opening the
 //! archive indexes the new file.
+//!
+//! The change time (ctime) is what tells a rewrite that put the old
+//! modification time back. The kernel also moves it for a `chmod`, a
+//! rename or a new hard link of the container, which leave the bytes
+//! alone: those too end the mount's reads until the archive is opened
+//! again. Where the backend has no ctime, or one that moves with every
+//! `stat` ([`ctime_drifts`]), the other fields decide.
 //!
 //! Limits: the check runs when the container is opened, so a rewrite while
 //! a member stream is already reading is caught only by the codec's own
@@ -25,6 +33,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
+use duet_vfs::mount::{MountSource, ctime_drifts};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, ConfineRoot, CopyOutcome, DeviceIdentity,
     DirEntry, FileSystem, ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle,
@@ -37,6 +46,8 @@ use futures_core::stream::BoxStream;
 pub struct ContainerIdentity {
     pub size: u64,
     pub modified: Option<Timestamp>,
+    /// Where the backend has one ([`Metadata::changed`]).
+    pub changed: Option<Timestamp>,
     pub dev: Option<u64>,
     pub ino: Option<u64>,
 }
@@ -46,6 +57,7 @@ impl ContainerIdentity {
         ContainerIdentity {
             size: m.size,
             modified: m.modified,
+            changed: m.changed,
             dev: m.dev,
             ino: m.ino,
         }
@@ -62,6 +74,14 @@ pub(crate) fn changed(path: &VPath) -> Box<VfsError> {
     )
 }
 
+/// Opens `src`'s container for a parse or a member. It was a regular file
+/// when it was mounted; if it is anything else by now it changed, and in
+/// particular a FIFO is not waited for.
+pub(crate) async fn open_container(src: &MountSource) -> Result<Box<dyn AsyncReadSeek>> {
+    let r = src.fs.open_regular(&src.path).await?;
+    r.ok_or_else(|| changed(&crate::format::user_path(src)))
+}
+
 /// The container's filesystem, checking [`ContainerIdentity`] before every
 /// open of the container. Everything else is passed through.
 pub(crate) struct VerifyingFs {
@@ -75,7 +95,14 @@ pub(crate) struct VerifyingFs {
 impl VerifyingFs {
     async fn verify(&self) -> Result<()> {
         let now = self.inner.stat(&self.path, true).await?;
-        if ContainerIdentity::of(&now) != self.identity {
+        let seen = ContainerIdentity::of(&now);
+        let but_for_ctime = ContainerIdentity {
+            changed: self.identity.changed,
+            ..seen
+        } == self.identity;
+        if seen != self.identity
+            && !(but_for_ctime && ctime_drifts(self.inner.as_ref(), &self.path, &now).await?)
+        {
             tracing::warn!(container = %self.shown, "archive changed under a live mount");
             return Err(changed(&self.shown));
         }
@@ -133,6 +160,13 @@ impl FileSystem for VerifyingFs {
             self.verify().await?;
         }
         self.inner.open_read(p).await
+    }
+
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        if p == &self.path {
+            self.verify().await?;
+        }
+        self.inner.open_regular(p).await
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {

@@ -1486,6 +1486,30 @@ No installable `.desktop` file ships yet (only the S-8 packaging spike's
 for docks to group the window by; the window's Wayland `app_id` is
 `duet`. Left for phase 11 packaging.
 
+## T-6.1.1: when an open archive counts as changed
+
+**Found during:** the safety audit and review of the B5 path guard
+(2026-12-24). An archive is taken for the file that was opened while its
+size, modification time, ctime, device and inode are the same.
+
+- **A chmod, a rename or a new hard link of an open archive makes its
+  member reads fail until it is reopened**, although the bytes are the
+  same: the kernel moves the ctime for these as it does for a write, and
+  without looking at it a rewrite that puts the old modification time back
+  would go unnoticed and members would return the wrong bytes. The error
+  is `Retryable` ("the archive changed since it was opened"); opening the
+  archive again reads its index anew. A job reading from the archive at
+  that moment fails for the members it has not opened yet.
+- **A rewrite in place at the same size within one tick of the
+  filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
+  second or two on filesystems with coarse timestamps). So does one that
+  restores the modification time where the backend has no ctime, or one
+  that moves with every `stat`.
+- **The table of contents of a very large archive is not kept once it is
+  closed**, so entering it again reads it again. Closed archives' indexes
+  share 256 MiB (`MountTableConfig::index_cache_bytes`, by estimate), which
+  an archive of about half a million members takes on its own.
+
 ## T-6.1.2: what the archive framework does not do yet
 
 **Found during:** T-6.1.2 (branch `feature/phase-6-archive-framework`,
@@ -1745,13 +1769,22 @@ listings add at planning; forward `confined` through the test wrappers.
   time it is opened, the whole member is read and checked before anything
   is shown, which takes time for a large one.
 - **Changes to an open archive inside an encrypted member can go
-  unnoticed.** The check above is made when the inner archive is opened. If
-  the outer file is changed after that, while the inner one is still open,
-  and its size stays the same and its modification time is put back (or a
-  remote server swaps the content), the changed bytes are shown and copied
-  as if they were genuine. For local files, a check of the inode change
-  time (ctime) that comes with the path guard change will catch this.
-  Remote files need a local copy or a second check first (T-7.1.1).
+  unnoticed, in fewer cases for local files.** The full check above is made
+  when the inner archive is opened. After that, the outer file's size,
+  times (ctime included), device and inode are compared each time a member
+  of the inner archive is opened. For a local file that catches a rewrite
+  that put the modification time back: opening the member fails until the
+  archive is reopened. Changed bytes are still shown and copied as if they
+  were genuine if a member was already being read when the file was
+  rewritten in place (a zip member's checksum usually catches that, `ar`
+  and plain tar have none), or if the rewrite kept the size and fell within one
+  tick of the filesystem's clock or between the comparison and the open.
+  Remote files have no ctime, so a rewrite there with the size and
+  modification time unchanged, or a server swapping the content, goes
+  unnoticed: they need a local copy or a second check first (T-7.1.1). The
+  listing itself never looks. An inner archive that was copied to the cache
+  folder (inside a deflated or ZipCrypto member) keeps showing the copy,
+  which was checked.
 - **Decrypted data can stay on the disk.** An archive inside a deflated or
   ZipCrypto member is copied, decrypted, to `$XDG_CACHE_HOME/duet/mounts`
   while it is open; a compressed tar keeps parts of its data there too. The
@@ -1836,7 +1869,7 @@ switch to the router (B5).
   under a budget shortfall.
 - **The archive changing under a live mount.** Every member read checks
   that the container is still the file that was indexed (size, mtime,
-  device, inode) and fails `Retryable` ("the archive changed since it was
+  ctime, device, inode) and fails `Retryable` ("the archive changed since it was
   opened") otherwise, for every format. Not detected: a rewrite at the
   same size and inode within one tick of the kernel's coarse timestamp
   clock (a few milliseconds) after the archive was indexed; a rewrite

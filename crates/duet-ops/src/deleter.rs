@@ -88,6 +88,7 @@ use std::path::Path;
 
 use duet_types::{ErrorKind, MountId, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
+use duet_vfs::local::local_path;
 
 use crate::conflict::ConflictPolicy;
 use crate::plan::{Plan, PlanOptions};
@@ -154,7 +155,7 @@ async fn plan_trash_delete(
     options: PlanOptions,
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
-    let data_home_path = Path::new(data_home.inner().as_str());
+    let data_home_path = local_path(data_home).map_err(PlannerError::Vfs)?;
     let mut steps = Vec::new();
     let mut reservations = duet_platform::trash::TrashReservations::new();
 
@@ -162,6 +163,10 @@ async fn plan_trash_delete(
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
+        // Before anything looks at it: the trash is on the local disk, and
+        // moving a file from inside an archive "to the trash" by its inner
+        // path would take the real file of that name.
+        let target_path = local_path(target).map_err(PlannerError::Vfs)?;
         // A target that's already gone (a concurrent delete elsewhere) is
         // silently skipped, matching `plan_permanent_delete`'s own
         // "already gone is success" convention one function up.
@@ -171,10 +176,9 @@ async fn plan_trash_delete(
             Err(e) => return Err(PlannerError::Vfs(e)),
         }
 
-        let target_path = Path::new(target.inner().as_str());
         let resolved = duet_platform::trash::resolve_trash_destination(
-            target_path,
-            data_home_path,
+            &target_path,
+            &data_home_path,
             &mut reservations,
         )
         .map_err(|e| PlannerError::Trash {
@@ -334,8 +338,8 @@ pub fn write_protected_targets(
         if i % CANCEL_CHECK_EVERY == 0 && cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
-        if duet_platform::access::is_write_protected(Path::new(target.inner().as_str()))
-            .unwrap_or(false)
+        if local_path(target)
+            .is_ok_and(|p| duet_platform::access::is_write_protected(&p).unwrap_or(false))
         {
             found.push(target.clone());
         }
@@ -752,6 +756,42 @@ mod tests {
         .unwrap();
 
         assert!(plan.steps.is_empty());
+    }
+
+    /// A file inside an archive whose path there is also a real file's: the
+    /// real one must not go to the trash. The backend here finds the
+    /// target (as one that can read archives would), so only the planner's
+    /// own refusal stands between them.
+    #[tokio::test]
+    async fn trashing_something_inside_an_archive_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("a.txt");
+        std::fs::write(&real, b"mine").unwrap();
+        let data_home = TempDir::new().unwrap();
+        let archive = duet_vfs::memfs::MemFs::new();
+        archive.put(real.to_str().unwrap(), b"the member");
+        let target: VPath = format!("zip:file:///a.zip!{}", real.display())
+            .parse()
+            .unwrap();
+
+        let err = plan_delete(
+            &archive,
+            std::slice::from_ref(&target),
+            DeleteMode::Trash {
+                data_home: data_home_vpath(&data_home),
+            },
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, PlannerError::Vfs(e)
+                if e.kind() == ErrorKind::Fatal && e.path() == Some(&target)),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(data_home.path()).unwrap().count(), 0);
     }
 
     fn data_home_vpath(dir: &TempDir) -> VPath {
