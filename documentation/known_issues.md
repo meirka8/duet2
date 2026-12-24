@@ -1946,6 +1946,25 @@ switch to the router (B5).
   other member (copying it out would write that many zeros). An archive
   may hold at most 1 000 000 sparse-map entries in all.
 
+## Images in the viewer: size limits (fix/viewer-image-limits)
+
+- Images over 134 megapixels, or over 512 MiB decoded (for example 16-bit RGB
+  above about 89 megapixels), are not shown. Some large TIFFs stored as a
+  single strip are refused below that. A 134-megapixel progressive JPEG can
+  take about 1.1 GB while it opens.
+- Pictures an SVG links to as separate files are not shown.
+- **A hostile SVG shown as an image can still end the program**, or take
+  all memory, or keep the viewer busy without end. F3 and quick view show
+  an SVG as text; only choosing Image mode (Ctrl+4) on it draws it. Three
+  masks that refer to one another in a circle, a few hundred bytes, exhaust
+  the stack of the SVG library. Only the size of an SVG's text (64 MiB
+  unpacked) and of the picture drawn (4096 pixels a side) are limited.
+  Until SVGs are drawn in a separate process, do not view SVGs from sources
+  you do not trust as images.
+- The icon-theme loader reads no files named in an SVG, but has no size
+  limits, and the same holds for a hostile SVG in an icon theme.
+- Opening a FIFO itself with F3 blocks the viewer thread.
+
 ## Panel that moves up by itself (fix/stale-rows-after-navigation)
 
 When the shown folder is deleted, the panel moves to the nearest folder that
