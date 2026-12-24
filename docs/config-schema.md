@@ -122,6 +122,8 @@ quick_search_mode            = "jump"   # jump | filter
 quick_search_idle_timeout_ms = 1200     # 200-5000; resets the typed buffer after this much idle time (FR-NAV-13 default)
 history_size                  = 100      # per-tab back/forward history depth, 10-1000
 branch_view_show_hidden       = false
+branch_view_cross_filesystems = false
+branch_view_max_entries       = 2000000
 
 [operations]
 verify_after_copy               = false
@@ -206,6 +208,8 @@ Validated with Python's `tomllib` — parses cleanly.
 | `navigation.quick_search_idle_timeout_ms` | int | `1200` | 200–5000 | Idle time after the last keystroke before the typed quick-search buffer resets, per FR-NAV-13's default. Jump mode also uses fuzzy subsequence matching (not plain prefix) per FR-NAV-13 — this key only controls the reset timing, not the match algorithm. |
 | `navigation.history_size` | int | `100` | 10–1000 | Per-tab back/forward history depth (FR-NAV-08). |
 | `navigation.branch_view_show_hidden` | bool | `false` | — | Hidden-file visibility specifically inside branch view (FR-NAV-10), independent of `panels.show_hidden`. |
+| `navigation.branch_view_cross_filesystems` | bool | `false` | — | Whether branch view (Ctrl+B) walks into folders on other filesystems -- mount points such as other drives, network and FUSE mounts, `/proc`. Off: like `find -xdev`, they are counted in the footer ("N mounted folders not entered") and not entered (T-6.1.13). |
+| `navigation.branch_view_max_entries` | integer | `2000000` | ≥ 1 | The most files one branch view lists; it stops there and the footer says so. Bounds the memory a very large tree can take (roughly 300 bytes per file) (T-6.1.13). |
 | `operations.verify_after_copy` | bool | `false` | — | Global default for FR-OPS-08 post-copy checksum verification; overridable per job. |
 | `operations.preserve_xattrs` | bool | `true` | — | FR-OPS-05. |
 | `operations.preserve_acls` | bool | `true` | — | FR-OPS-05. |

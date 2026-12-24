@@ -1383,3 +1383,92 @@ panels switch to the router (B5); until then none of this is visible.
   `ArchiveLimits` to lower that.
 - **`MemFs` (the test backend) follows symlinked parents on the read side
   only.** Its write-side methods still treat them as missing.
+
+## FR-NAV-10 / T-6.1.13: what the branch view does not do yet
+
+**Found during:** T-6.1.13 (branch view, Ctrl+B), 2026-12-24; review round
+the same day.
+
+**Behavior:**
+
+- **Files only, the whole subtree.** Like TC's Ctrl+B, the view lists
+  every file (and link, device, socket) below the folder and no
+  directories. TC's variants are not offered: Ctrl+Shift+B (branch view
+  of the selected folders only; design.md Appendix A) and a branch view
+  with directories listed too. `duet_vfs::walk::WalkOptions::include_dirs`
+  exists for the latter.
+- **Names are relative paths, and sorting by name sorts by them.** An
+  entry is named `sub/dir/file.txt` in the Name column, so the Name sort
+  groups files by folder (Size, Date and Ext sort across the whole list);
+  there is no separate Path column. Quick search matches the relative
+  path too.
+- **Hidden files** follow `navigation.branch_view_show_hidden` (default
+  off: dot-files are not listed and dot-folders such as `.git` are not
+  walked into), not the panel's own hidden-file setting -- the panel shows
+  dot-files whatever `panels.show_hidden` says today. The header says
+  "Branch view (hidden files not listed)" when they are skipped.
+- **One filesystem.** Mount points below the folder (other drives,
+  network and FUSE mounts, `/proc`) are not entered unless
+  `navigation.branch_view_cross_filesystems = true`; the footer counts
+  them ("N mounted folders not entered").
+- **Folders seen twice are not entered again.** A folder whose
+  `(dev, ino)` was already listed -- a bind mount of an ancestor, but
+  also overlayfs or NFS reporting colliding inode numbers -- is skipped
+  and counted ("N folders not entered: already listed under another
+  name"). On such filesystems this can leave real files unlisted.
+- **Folders with non-UTF-8 names are not listed.** `VPath` carries text,
+  so no path can be built to them yet; they are counted in the footer
+  ("N folders with names that are not UTF-8 not listed"). A *file* with
+  such a name is listed under its lossily decoded name, as in any panel,
+  and operations on it fail (or, should a file with the decoded name exist
+  beside it, act on that one). Fixing this needs
+  `VPath` to carry raw bytes.
+- **The entry cap.** A branch view stops at
+  `navigation.branch_view_max_entries` (default 2,000,000, roughly
+  600 MB) and says so in the footer.
+- **No live refresh.** The tree is not watched (one inotify watch per
+  subdirectory of a 200k-file tree costs more than it gives); F2/Ctrl+R
+  walks it again. So does the refresh after a job in either panel: the
+  list empties and streams in again, the selection and the cursor coming
+  back by name as their entries arrive (unless the user changed them in
+  the meantime), and a cursor entry that is gone moves to its nearest
+  surviving neighbour. On a very large tree this is a visible refill
+  after every F5/F8, where TC rereads in place.
+- **Not persisted.** A tab that showed a branch view comes back after a
+  restart as the folder's own listing; entering and leaving it does not
+  touch the tab's history (it is the same folder).
+- **Local filesystem only.** The walker works on any `FileSystem`
+  backend, but the panel lists through `LocalFs` until browsing archives
+  and remotes lands (B5, phase 7).
+- **Rows move while it streams in when sorted** -- once the user has
+  moved the cursor or scrolled. Until then the view stays at the top with
+  the cursor on the first file; afterwards new entries are merged into
+  the sort order around the cursor, which keeps its place on screen.
+  Ctrl+F7 (unsorted) keeps the walk's order and nothing moves.
+- **Directory symlinks are listed, never followed**, so a symlinked
+  subtree is not shown.
+- **The folders between the panel's folder and an entry are checked, not
+  locked.** Right before F5/F6/F8/Shift+F8, Shift+F6, the attributes and
+  link dialogs plan anything on a flat listing's entries (branch view or
+  fed search results), every folder between the panel's folder and each
+  entry is `lstat`ed, and the operation is refused if one is now a symlink
+  or no longer a folder (`crates/duet-ui/src/flat_source.rs`). The window
+  between that check and the job's own path-based syscalls remains: a
+  folder swapped for a symlink in that window still redirects the job
+  outside the tree. Closing it needs the executor to resolve paths with
+  `openat2(RESOLVE_BENEATH)` (or an `*at` walk from an open directory
+  descriptor) in `duet-vfs` -- a separate change. Paste (Ctrl+V) and drag
+  and drop of items cut or copied from a flat listing are not checked:
+  the clipboard does not remember which listing they came from.
+
+**Why deferred:** the AC (a 200k-file tree streams in and stays
+operable) is met and measured (`task.md` T-6.1.13); the rest are TC
+variants and refinements past it, and the `RESOLVE_BENEATH` fix belongs
+in the VFS layer.
+
+**To close this out:** Ctrl+Shift+B over the selection (walk each
+selected folder, names relative to the panel's folder); a reread that
+walks into a shadow model and swaps it in once complete; a `branch`
+flag in `session.json`; route the walk through the mount table with B5;
+raw-byte `VPath`s; `RESOLVE_BENEATH` resolution in the executor, and the
+flat root carried through the clipboard.
