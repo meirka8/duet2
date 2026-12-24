@@ -4554,7 +4554,9 @@ async fn write_trash_info_step(
     let fs = &*ctx.fs;
     // The move this is for: whether its name in the trash was taken before.
     let gate = Some(step_index);
-    let step = ctx.plan.steps.iter().find(|step| step.depends_on() == gate);
+    // Steps only ever depend on earlier ones, and this one comes right after.
+    let mut later = ctx.plan.steps.iter().skip(step_index as usize + 1);
+    let step = later.find(|step| step.depends_on() == gate);
     let taken = match step.and_then(Step::written_path) {
         Some(dest) => !crate::recovery::is_absent(fs, dest).await,
         None => false,

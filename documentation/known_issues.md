@@ -943,8 +943,8 @@ yours.
 
 **A move into the trash that fails** (a file you may not move, a name taken
 meanwhile) removes the `.trashinfo` written for it. One can stay behind if the
-drive goes away at that moment, if Duet is killed and the job then discarded,
-or if another job wrote it; it describes a file that is not in the trash, and is harmless.
+drive goes away at that moment, if Duet is killed and the job then discarded
+or resumed, or if another job wrote it; it describes a file that is not in the trash, and is harmless.
 
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 
