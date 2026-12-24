@@ -874,6 +874,8 @@ its last step; the sources stayed. Now:
 - **Killed while another program's save was set aside**, that save stays under
   the hidden name. Duet does not rename it back, because a file of that name
   may be anybody's: the resumed job, or the notice after "discard", names it.
+  If the folder cannot be looked at (its drive is away), the job is
+  discarded all the same, and the notice names the folder instead.
 - **Case-only renames where case does not count** (lowntfs-3g with
   `ignore_case`): the driver treats both spellings as one file and may do
   nothing. The job then reports the item as skipped and asks to rename it to a

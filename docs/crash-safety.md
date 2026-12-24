@@ -338,7 +338,7 @@ what the parent inspects is what the kernel kept.
 | Staged, waiting in the sync window | `copy.awaiting_data_sync@<step>` |
 | Staged content durable, before the rename | `copy.data_synced@<step>` |
 | Renamed, waiting for the entry to be durable | `copy.awaiting_entry_sync@<step>` |
-| Renamed by link: linked; old name set aside; scratch files made | `vfs.rename.linked`, `vfs.rename.set_aside`, `vfs.rename.numbers` |
+| Renamed by link: linked; old name set aside; old name given back; scratch files made | `vfs.rename.linked`, `vfs.rename.set_aside`, `vfs.rename.given_back`, `vfs.rename.numbers` |
 | Mid-apply (`SetMeta`) | `vfs.set_meta.phase_done@<phase>` |
 | Mid-recursive-removal | `vfs.remove_recursive.unlinked#<n>` |
 | Mid-hash (`Verify`) | `verify.mid_hash` |

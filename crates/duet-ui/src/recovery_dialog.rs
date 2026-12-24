@@ -136,8 +136,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{
-    AnchorRole, ConflictResolver, JobId, Journal, QueueManager, RecoveryReport, ResumeError, Step,
-    discard_orphaned_partials, prepare_resume,
+    AnchorRole, ConflictResolver, Discarded, JobId, Journal, QueueManager, RecoveryReport,
+    ResumeError, Step, discard_orphaned_partials, prepare_resume,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -412,8 +412,8 @@ impl RecoveryDialogState {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-            let left = match discard_orphaned_partials(&*fs, &report).await {
-                Ok(left) => left,
+            let discarded = match discard_orphaned_partials(&*fs, &report).await {
+                Ok(discarded) => discarded,
                 Err(e) => {
                     let _ = tx.send(Err(not_resolved(&e)));
                     return;
@@ -421,7 +421,7 @@ impl RecoveryDialogState {
             };
             let resolved = Journal::open(job_id, &state_dir)
                 .and_then(|journal| journal.resolve(&report, "discarded at startup recovery"))
-                .map(|()| left_behind(&left))
+                .map(|()| left_behind(&discarded))
                 .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
         });
@@ -737,17 +737,30 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
 }
 
 /// What the user is told about files a discard did not remove.
-fn left_behind(left: &[VPath]) -> Option<String> {
-    let first = left.first()?;
-    let more = match left.len() - 1 {
-        0 => String::new(),
-        n => format!(" and {n} more"),
+fn left_behind(discarded: &Discarded) -> Option<String> {
+    let named = |paths: &[VPath]| {
+        let first = path_str(paths.first()?);
+        Some(match paths.len() - 1 {
+            0 => first.to_owned(),
+            n => format!("{first} and {n} more"),
+        })
     };
-    Some(format!(
-        "The interrupted job left {}{more}. It can be what another program saved while a \
-         file was being renamed, so it wasn't removed. Look at it, then rename or delete it.",
-        path_str(first)
-    ))
+    let left = named(&discarded.left).map(|files| {
+        format!(
+            "The interrupted job left {files}. It can be what another program saved while a \
+             file was being renamed, so it wasn't removed. Look at it, then rename or delete it."
+        )
+    });
+    let unseen = named(&discarded.unseen).map(|folders| {
+        format!(
+            "The job was discarded, but Duet couldn't look into {folders}. Files whose names \
+             start with “.duet-partial-” may be left there."
+        )
+    });
+    match (left, unseen) {
+        (Some(left), Some(unseen)) => Some(format!("{left} {unseen}")),
+        (left, unseen) => left.or(unseen),
+    }
 }
 
 /// What the user is told when a resume was refused and nothing was run.

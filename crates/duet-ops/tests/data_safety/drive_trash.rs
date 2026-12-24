@@ -174,6 +174,15 @@ fn restore_and_purge_wait_for_a_drive_that_is_away() {
         assert_waits_for_the_drive(&report);
         std::fs::create_dir(&drive).unwrap();
         assert_waits_for_the_drive(&report);
+        // It can be given up all the same, also with its steps failed.
+        let unseen = [vp(&trash.join("files"))];
+        let mut failed = report.clone();
+        failed.unsuccessful_steps = std::mem::take(&mut failed.incomplete_steps);
+        for report in [&report, &failed] {
+            let discarded = block_on(duet_ops::discard_orphaned_partials(&LocalFs, report));
+            let expected = if purge { &[][..] } else { &unseen };
+            assert_eq!(discarded.unwrap().unseen, expected);
+        }
         std::fs::remove_dir(&drive).unwrap();
         std::fs::rename(&elsewhere, &drive).unwrap();
         let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();

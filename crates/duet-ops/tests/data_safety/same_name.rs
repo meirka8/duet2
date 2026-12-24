@@ -2731,7 +2731,7 @@ fn a_planted_private_file_is_neither_moved_nor_removed() {
             };
             if discard {
                 let left = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report));
-                assert_eq!(left.unwrap(), [vp(&planted)]);
+                assert_eq!(left.unwrap().left, [vp(&planted)]);
             } else {
                 let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
                 let fs = crate::harness::Backend::Local.fs();

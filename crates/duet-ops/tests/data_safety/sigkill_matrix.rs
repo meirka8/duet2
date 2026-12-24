@@ -1094,7 +1094,8 @@ fn rename_killed_with_old_name_set_aside(
     } else {
         let left = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
         discard(world, Backend::Local, &report);
-        left.iter().map(real).collect()
+        assert_eq!(left.unseen, []);
+        left.left.iter().map(real).collect()
     };
     assert_nothing_left_to_recover(world);
     left

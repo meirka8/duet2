@@ -172,7 +172,11 @@ pub async fn prepare_resume(
         ..report.clone()
     };
     roots_are_there(fs, report).await?;
-    let cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
+    let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
+    // What a rename left there decides whether it is run again.
+    if let Some((_, e)) = cleared.unseen.pop() {
+        return Err(ResumeError::Partial(e));
+    }
     // Inspected under the job's own symlink-swap guard too, so a step is
     // never found done by looking through a folder swapped since: a
     // refused inspection means "redo it", and the executor refuses again.
@@ -723,11 +727,15 @@ async fn same_entry(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Same {
 /// A file that is already gone is success (a previous, interrupted discard
 /// got that far).
 ///
-/// Returns the files it left although Duet named them: what was at the old
+/// Returns, as [`Discarded::left`], the files it left although Duet named
+/// them: what was at the old
 /// name of a rename cut short, where that takes several steps (`LocalFs` on a
 /// drive without rename flags), and is not certainly a second name of the
 /// moved file. It can be something another program saved in that moment, so
-/// it is neither removed nor renamed; the user has to be told.
+/// it is neither removed nor renamed; the user has to be told. A folder where
+/// such a file may be but that cannot be looked at (its drive is away, or no
+/// longer recognised) does not stop the discard: the job would come back at
+/// every start. It is named in [`Discarded::unseen`].
 ///
 /// # Errors
 /// The first removal that fails for any reason other than `NotFound`. The
@@ -736,14 +744,29 @@ async fn same_entry(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Same {
 pub async fn discard_orphaned_partials(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
-) -> Result<Vec<VPath>> {
-    Ok(clear_up(fs, report).await?.left)
+) -> Result<Discarded> {
+    let cleared = clear_up(fs, report).await?;
+    Ok(Discarded {
+        left: cleared.left,
+        unseen: cleared.unseen.into_iter().map(|(dir, _)| dir).collect(),
+    })
+}
+
+/// What a discard left behind, for the user to look at.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Discarded {
+    /// Private files that stay.
+    pub left: Vec<VPath>,
+    /// Folders that could not be searched for private files.
+    pub unseen: Vec<VPath>,
 }
 
 /// What [`clear_up`] found.
 struct Cleared {
     /// Private files that stay ([`settle_set_aside`]), each once.
     left: Vec<VPath>,
+    /// Folders that could not be searched for them, and why.
+    unseen: Vec<(VPath, Box<VfsError>)>,
     /// Renames found finished by the private file they had left.
     finished: BTreeSet<u32>,
 }
@@ -794,9 +817,10 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
 /// The names of the failed steps are looked for as well: what a rename that
 /// ended half done said about them was lost with the process.
 async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
-    use duet_vfs::local::{LINK_NUMBERS_SCRATCH, set_aside_for};
+    use duet_vfs::local::set_aside_for;
     let mut cleared = Cleared {
         left: Vec::new(),
+        unseen: Vec::new(),
         finished: BTreeSet::new(),
     };
     let mut listed: HashMap<VPath, Vec<VPath>> = HashMap::new();
@@ -812,17 +836,14 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
             continue;
         }
         if !listed.contains_key(&dir) {
-            match remove_staging_siblings(fs, &dir, LINK_NUMBERS_SCRATCH).await {
-                Err(e) if e.kind() != ErrorKind::Permission => return Err(e),
-                _ => {}
-            }
-            let private = siblings(fs, &dir, |n| {
-                n.starts_with(".duet-partial-") && n.ends_with(".renamed")
-            });
-            let private = match private.await {
+            let private = match private_files(fs, &dir).await {
+                Ok(private) => private,
                 // Nothing can be renamed there without its name either.
                 Err(e) if e.kind() == ErrorKind::Permission => Vec::new(),
-                other => other?,
+                Err(e) => {
+                    cleared.unseen.push((dir.clone(), e));
+                    Vec::new()
+                }
             };
             listed.insert(dir.clone(), private);
         }
@@ -841,6 +862,15 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
         }
     }
     Ok(cleared)
+}
+
+/// The files set aside in `dir`; the scratch files beside them are removed.
+async fn private_files(fs: &dyn FileSystem, dir: &VPath) -> Result<Vec<VPath>> {
+    remove_staging_siblings(fs, dir, duet_vfs::local::LINK_NUMBERS_SCRATCH).await?;
+    siblings(fs, dir, |n| {
+        n.starts_with(".duet-partial-") && n.ends_with(".renamed")
+    })
+    .await
 }
 
 /// Whether `a` and `b` are certainly two names of one file. Equal inode
