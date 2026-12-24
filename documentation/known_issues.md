@@ -572,6 +572,67 @@ Total Commander does. What this changes and what is left:
 **To close this out:** accept a file name in the F5/F6 destination for an
 in-place duplicate; add the into-its-own-subtree guard.
 
+## FR-OPS-04: items of the same name from a flat list are renamed, and the dialog does not say so yet
+
+**Found during:** UX review of the branch view (2026-12-24); it already
+affected `main` through Find Files' "feed to panel". F5/F6 from a list
+whose items come from different folders put every item into the one
+destination under its own name, so `a/mod.rs`, `b/mod.rs` and `c/mod.rs`
+all targeted `dst/mod.rs`. With "overwrite all" (Ctrl+2, or the setting)
+each replaced the one before, and a move removed each source after its
+copy: **one file survived out of three**. Under "ask", the prompt compared
+a file with one the same job had copied a moment earlier.
+
+**Now:** the planner gives the second and later items that want a taken
+name the next free `name (N).ext` -- `mod.rs`, `mod (2).rs`, `mod (3).rs`,
+the numbering Auto-rename uses -- skipping names another item of the job
+has and names already in the destination. Directories are renamed whole
+(`src`, `src (2)`), never merged; a file and a directory of the same name
+likewise. The job's report lists each renamed item ("…/b/mod.rs was copied
+as "mod (2).rs": another item in this job is also named "mod.rs"").
+Behind that, the executor never overwrites what the job itself wrote,
+whatever the policy: such a conflict fails that item and, in a move,
+keeps its source. What is left:
+
+- **The F5/F6 dialog does not warn before the job runs.** The plan carries
+  the renames (`Plan::renamed`, its length is the count) but the dialog
+  plans only when OK is pressed and shows nothing of it; the report's
+  `renamed` list is not shown by the job-report dialog yet either. UI work.
+- **Names a filesystem folds together are not renamed at plan time.**
+  `README.md` and `readme.md`, or NFC and NFD `café.txt`, are two names to
+  the planner. Onto a filesystem that makes them one entry (vfat, exFAT,
+  NTFS, an ext4/f2fs casefolding folder) the second item is refused --
+  compared by inode, so any folding is caught -- with "… was already
+  written by this job …" and stays in its source (a move) or is not
+  copied; nothing is lost. Rename one and carry it over again. The same
+  happens to two entries of one source folder that differ only in case.
+  A backend that reports no inode numbers is protected only against a
+  later step planned onto exactly the same path.
+- **A merge into a directory the job created is still a merge.** A
+  `CreateDir` that finds a directory already there merges into it, the
+  job's own included (case-insensitive twins); every file that would then
+  collide inside it is refused as above.
+- **An item listed twice is copied once.** The same path selected twice
+  is one item.
+- **A name the planner chose that something else takes meanwhile.** The
+  item goes to the next free name instead (its copy or rename is
+  pre-resolved Auto-rename, whatever the job's policy). For a renamed
+  folder the auto-renamed folder is created, but its contents were
+  planned under the planner's name and fail there; in a move their
+  sources stay.
+- **An alternate journaled but never published is skipped.** After a
+  crash between the `Landed` record and the publish, the resumed copy
+  goes to the next number (`a (3).bin`), not to the alternate the first
+  attempt chose.
+- **Entries of one job are created one at a time.** Each `mkdir`,
+  rename, link and symlink of a job, with the `lstat` that records it,
+  holds the job's publishing turn; copies still stage in parallel. A
+  backend with slow renames (a remote one, later) publishes serially.
+
+**To close this out:** show the count in the F5/F6 dialog (plan before
+confirming, or after with a confirm step) and the renamed list in the job
+report.
+
 ## FR-OPS-07 / T-10.2.1: a plain copy's durability against power loss -- what remains
 
 **Closed 2026-12-17** (G3 audit item 7, the owner's option (c), branch
