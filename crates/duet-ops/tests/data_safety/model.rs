@@ -784,7 +784,14 @@ pub fn check_interrupted(
             let pre_existing_dest = allowed.base.get(&dest).is_some();
             let at_source = after.get(&source).is_some();
             let at_dest = after.get(&dest).is_some();
-            if !pre_existing_dest && at_source == at_dest {
+            // Where the filesystem takes no rename flags a rename is a link
+            // and an unlink, and one entry may be caught with both names.
+            let one_entry_twice = source
+                .iter()
+                .any(|c| c == duet_vfs::failpoint::NO_RENAME_FLAGS)
+                && after.inodes.contains_key(&source)
+                && after.inodes.get(&source) == after.inodes.get(&dest);
+            if !pre_existing_dest && at_source == at_dest && !one_entry_twice {
                 problems.push(format!(
                     "rename {} -> {}: entry present at source={at_source}, dest={at_dest}; \
                      must be at exactly one",

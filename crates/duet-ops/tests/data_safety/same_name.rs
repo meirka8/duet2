@@ -2617,3 +2617,36 @@ fn a_destination_removed_before_the_swap_gets_the_copy_all_the_same() {
     assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), pattern(32, 2000));
     assert!(partials_in(&dst).is_empty());
 }
+
+/// A resume finishes a rename that was cut off with the file under both
+/// names (`half_rename`) by removing the old one. `Notes.txt` to
+/// `notes.txt` where case does not count looks the same by inode, but is
+/// one name: removing it would remove the file, although it has a second
+/// link elsewhere.
+#[test]
+fn a_resumed_rename_to_another_case_does_not_take_one_name_for_two() {
+    use duet_ops::{Plan, PlanOptions, RecoveryReport, Step, prepare_resume};
+
+    let world = World::new();
+    let dir = world.root.join(NOCASE);
+    write_file(&dir.join("notes.txt"), b"mine");
+    std::fs::hard_link(dir.join("notes.txt"), world.root.join("elsewhere")).unwrap();
+    let step = Step::Rename {
+        source: vp(&dir.join("Notes.txt")),
+        dest: vp(&dir.join("notes.txt")),
+        conflict: None,
+        depends_on: None,
+    };
+    let report = RecoveryReport {
+        job_id: duet_ops::JobId(1),
+        kind: JobKind::Move,
+        plan: Plan::new(vec![step], PlanOptions::default()),
+        incomplete_steps: vec![0],
+        orphaned_partials: Vec::new(),
+        unsuccessful_steps: Vec::new(),
+        not_started_steps: Vec::new(),
+        last_outcome: None,
+    };
+    block_on(prepare_resume(&FoldCaseFs::default(), &report)).unwrap();
+    assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), b"mine");
+}

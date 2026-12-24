@@ -105,6 +105,13 @@ jobs:
           }
           sudo dmsetup targets
           sudo dmsetup targets | grep -q '^flakey'
+      # Real NTFS and exFAT images; without the tools those cases skip.
+      - name: Install the NTFS and exFAT tools
+        run: |
+          command -v ntfs-3g && command -v mkfs.ntfs && command -v mkfs.exfat || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ntfs-3g exfatprogs
+          }
       # One at a time: each case owns a loop device and a device-mapper
       # target.
       - run: cargo nextest run -p duet-ops --test data_safety --run-ignored ignored-only --test-threads 1 --no-fail-fast

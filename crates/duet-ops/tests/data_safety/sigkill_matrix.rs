@@ -971,6 +971,52 @@ fn rename_sigkill_mid_renameat2_entry_at_exactly_one_of_source_or_dest() {
     storm_rounds(|| StormKind::Rename, Backend::Local, |_| {});
 }
 
+/// A world on a filesystem whose `renameat2` takes no flags.
+fn world_without_rename_flags() -> World {
+    let mut world = World::new();
+    world.root = world.root.join(duet_vfs::failpoint::NO_RENAME_FLAGS);
+    std::fs::create_dir(&world.root).unwrap();
+    world
+}
+
+#[test]
+fn rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names() {
+    row_in(
+        world_without_rename_flags,
+        scenarios::rename,
+        Backend::Local,
+        "vfs.rename.linked",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_unchanged("src/a.bin");
+            c.assert_content_of("dst/a.bin", "src/a.bin");
+            assert_eq!(
+                c.after.inodes.get(&c.path("src/a.bin")),
+                c.after.inodes.get(&c.path("dst/a.bin")),
+            );
+        },
+        // The resume removes the old name, and that was all.
+        inferred_done,
+    );
+}
+
+#[test]
+fn copyfile_sigkill_between_link_and_unlink_dest_is_whole_and_partial_is_cleaned_up() {
+    row_in(
+        world_without_rename_flags,
+        |w| scenarios::copy_file(w, CopyOpts::small()),
+        Backend::Local,
+        "vfs.rename.linked",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_unchanged("src/a.bin");
+            c.assert_content_of("dst/a.bin", "src/a.bin");
+            assert_eq!(c.partials().len(), 1);
+        },
+        |_| {},
+    );
+}
+
 #[test]
 fn rename_sigkill_after_renameat2_before_completion_record_recovery_infers_success() {
     row_then(

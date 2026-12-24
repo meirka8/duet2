@@ -422,19 +422,57 @@ fn dev_of(path: &Path) -> io::Result<u64> {
 /// [`find_existing_safe_trash_root`] (the read side's "must already exist"
 /// variant) so the sticky-bit/symlink/ownership safety logic itself lives
 /// in exactly one place.
-fn is_safe_trash_root_dir(st: &fs::Stat, uid: u32) -> bool {
+///
+/// Where the filesystem keeps no modes, `chmod` cannot make a folder
+/// private: every folder of an NTFS or FAT drive looks like the drive's top
+/// folder, `.Trash-$uid` included, right after Duet itself made it. There
+/// (`others_at_top`, from [`others_mode_at_top`]) a trash no more open than
+/// the drive is as private as anything on it.
+fn is_safe_trash_root_dir(st: &fs::Stat, uid: u32, others_at_top: Option<u32>) -> bool {
     FileType::from_raw_mode(st.st_mode) == FileType::Directory
         && st.st_uid == uid
-        && st.st_mode & 0o077 == 0
+        && st.st_mode & 0o077 & !others_at_top.unwrap_or(0) == 0
+}
+
+/// The group's and others' permissions on `topdir`, if its filesystem may be
+/// one that keeps no modes; `None` where a mode means what it says.
+fn others_mode_at_top(topdir: &Path) -> Option<u32> {
+    if !may_keep_no_modes(topdir) {
+        return None;
+    }
+    let st = fs::statat(CWD, topdir, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    Some(st.st_mode & 0o077)
+}
+
+/// FAT, exFAT, NTFS (the kernel's drivers), and FUSE, behind which ntfs-3g
+/// is one of many: some keep modes, and there `chmod` still makes the trash
+/// private.
+fn may_keep_no_modes(path: &Path) -> bool {
+    const MSDOS: u64 = 0x4d44;
+    const EXFAT: u64 = 0x2011_bab0;
+    const NTFS: u64 = 0x5346_544e;
+    const NTFS3: u64 = 0x7366_746e;
+    const FUSE: u64 = 0x6573_5546;
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::cast_sign_loss,
+        reason = "the field's type differs between architectures; magics are 32 bits"
+    )]
+    fs::statfs(path).is_ok_and(|st| {
+        matches!(
+            st.f_type as u64 & 0xffff_ffff,
+            MSDOS | EXFAT | NTFS | NTFS3 | FUSE
+        )
+    })
 }
 
 /// Bytes that make an existing directory entry unsafe to reuse as a
 /// per-user trash root -- see [`is_safe_trash_root_dir`]. Shared by
 /// [`try_method_one`]/[`try_method_two`]'s "does an existing entry still
 /// qualify" check.
-fn existing_dir_is_safe_trash_root(path: &Path, uid: u32) -> bool {
+fn existing_dir_is_safe_trash_root(path: &Path, uid: u32, topdir: &Path) -> bool {
     match fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => is_safe_trash_root_dir(&st, uid),
+        Ok(st) => is_safe_trash_root_dir(&st, uid, others_mode_at_top(topdir)),
         // Doesn't exist (or can't be stat'd) -- not "unsafe", just "not
         // there yet", which the caller creates fresh.
         Err(_) => true,
@@ -447,9 +485,9 @@ fn existing_dir_is_safe_trash_root(path: &Path, uid: u32) -> bool {
 /// per-mount trash *browser*, which must never create anything -- see
 /// those functions' own doc comments), where "doesn't exist" means "no
 /// trash here to read", not "safe to go ahead and create".
-fn find_existing_safe_trash_root(path: &Path, uid: u32) -> bool {
+fn find_existing_safe_trash_root(path: &Path, uid: u32, topdir: &Path) -> bool {
     match fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => is_safe_trash_root_dir(&st, uid),
+        Ok(st) => is_safe_trash_root_dir(&st, uid, others_mode_at_top(topdir)),
         Err(_) => false,
     }
 }
@@ -483,7 +521,7 @@ fn method_one_dot_trash_dir(topdir: &Path) -> Option<PathBuf> {
 fn try_method_one(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let dot_trash = method_one_dot_trash_dir(topdir)?;
     let user_dir = dot_trash.join(uid.to_string());
-    if !existing_dir_is_safe_trash_root(&user_dir, uid) {
+    if !existing_dir_is_safe_trash_root(&user_dir, uid, topdir) {
         return None;
     }
     create_trash_root(&user_dir).ok()?;
@@ -494,7 +532,7 @@ fn try_method_one(topdir: &Path, uid: u32) -> Option<PathBuf> {
 /// `$topdir/.Trash-$uid`, created at mode `0700` if missing.
 fn try_method_two(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let user_dir = topdir.join(format!(".Trash-{uid}"));
-    if !existing_dir_is_safe_trash_root(&user_dir, uid) {
+    if !existing_dir_is_safe_trash_root(&user_dir, uid, topdir) {
         return None;
     }
     create_trash_root(&user_dir).ok()?;
@@ -511,7 +549,7 @@ fn try_method_two(topdir: &Path, uid: u32) -> Option<PathBuf> {
 fn find_method_one_root(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let dot_trash = method_one_dot_trash_dir(topdir)?;
     let user_dir = dot_trash.join(uid.to_string());
-    if !find_existing_safe_trash_root(&user_dir, uid) {
+    if !find_existing_safe_trash_root(&user_dir, uid, topdir) {
         return None;
     }
     Some(user_dir)
@@ -522,7 +560,7 @@ fn find_method_one_root(topdir: &Path, uid: u32) -> Option<PathBuf> {
 /// `$topdir/.Trash-$uid`.
 fn find_method_two_root(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let user_dir = topdir.join(format!(".Trash-{uid}"));
-    if !find_existing_safe_trash_root(&user_dir, uid) {
+    if !find_existing_safe_trash_root(&user_dir, uid, topdir) {
         return None;
     }
     Some(user_dir)
@@ -1564,6 +1602,32 @@ mod tests {
             try_method_one(topdir.path(), uid).is_none(),
             "a symlinked .Trash is a known spec attack vector and must never be trusted"
         );
+    }
+
+    /// On NTFS and FAT every folder has the drive's own mode, whatever
+    /// `chmod` said (tested on the real thing by `duet-ops`'
+    /// `data_safety::privileged`); elsewhere a trash open to others is
+    /// refused as ever.
+    #[test]
+    fn a_trash_as_open_as_its_drive_is_safe_only_where_modes_are_not_kept() {
+        let dir = TempDir::new().unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let safe = |mode: u32, uid: u32, others_at_top: Option<u32>| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            let st = fs::statat(CWD, dir.path(), AtFlags::empty()).unwrap();
+            is_safe_trash_root_dir(&st, uid, others_at_top)
+        };
+        assert!(safe(0o700, uid, None));
+        assert!(!safe(0o777, uid, None));
+        assert!(!safe(0o750, uid, None));
+        assert!(safe(0o777, uid, Some(0o077)));
+        assert!(safe(0o755, uid, Some(0o055)));
+        // More open than the drive: somebody opened it.
+        assert!(!safe(0o777, uid, Some(0o055)));
+        assert!(!safe(0o755, uid, Some(0)));
+        assert!(!safe(0o700, uid + 1, Some(0o077)));
+        // The filesystem tests run on keeps modes.
+        assert_eq!(others_mode_at_top(dir.path()), None);
     }
 
     #[test]

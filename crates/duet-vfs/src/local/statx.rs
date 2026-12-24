@@ -242,6 +242,30 @@ pub fn device_of(
     Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), mount_id))
 }
 
+/// What `local::norepl` needs to know of `name` itself (a symlink is not
+/// followed): the never reused id of its mount (`None` before Linux 6.8),
+/// device, inode and whether it is a directory. One `statx`.
+pub fn rename_source(
+    dir_fd: impl AsFd,
+    name: impl rustix::path::Arg,
+) -> Result<(Option<u64>, u64, Option<u64>, bool), Errno> {
+    let st = fs::statx(
+        dir_fd.as_fd(),
+        name,
+        AtFlags::STATX_DONT_SYNC | AtFlags::SYMLINK_NOFOLLOW,
+        fs::StatxFlags::INO
+            | fs::StatxFlags::TYPE
+            | fs::StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE),
+    )?;
+    let got = |mask: u32| st.stx_mask & mask != 0;
+    Ok((
+        got(STATX_MNT_ID_UNIQUE).then_some(st.stx_mnt_id),
+        fs::makedev(st.stx_dev_major, st.stx_dev_minor),
+        got(fs::StatxFlags::INO.bits()).then_some(st.stx_ino),
+        fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory,
+    ))
+}
+
 /// The device and inode of `name` itself (a symlink is not followed), and
 /// whether it is a directory, from a `statx` that asks for nothing else.
 pub fn entry_identity(

@@ -302,6 +302,78 @@ fn loop_device_a_journal_that_fills_up_mid_job_stops_the_job_cleanly_and_resumes
     );
 }
 
+fn installed(tool: &str) -> bool {
+    ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+        .iter()
+        .any(|dir| Path::new(dir).join(tool).exists())
+}
+
+/// Every kind of job on a real NTFS filesystem mounted with ntfs-3g, which
+/// refuses `renameat2`'s flags: before the fallback every copy there failed
+/// at its last step. Skipped where ntfs-3g is not installed; the same cases
+/// run everywhere against `LocalFs` told to act like it
+/// (`no_rename_flags`).
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ntfs_3g_every_kind_of_job_works() {
+    if !installed("ntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: ntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let scratch = scratch();
+    let image = scratch.path().join("fs.img");
+    let mnt = scratch.path().join("mnt");
+    device(&[
+        "ntfs-up",
+        image.to_str().unwrap(),
+        mnt.to_str().unwrap(),
+        "128",
+    ]);
+    // Unmounted on drop, like any other.
+    let fs = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+    // The premise: a flag is refused, a plain rename is not.
+    let (a, b) = (fs.mnt.join("a"), fs.mnt.join("b"));
+    std::fs::write(&a, b"a").unwrap();
+    let cwd = rustix::fs::CWD;
+    let flag = rustix::fs::RenameFlags::NOREPLACE;
+    let refused = rustix::fs::renameat_with(cwd, &a, cwd, &b, flag);
+    assert_eq!(refused, Err(rustix::io::Errno::INVAL));
+    std::fs::remove_file(&a).unwrap();
+    crate::no_rename_flags::run_all(&fs.mnt);
+}
+
+/// The trash of a drive that keeps no permissions and ignores `chmod`:
+/// used a second time and listed, though it cannot be made private.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_trash_works_more_than_once() {
+    for kind in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{kind}")) {
+            eprintln!("skipped: mkfs.{kind} is not installed");
+            continue;
+        }
+        let scratch = scratch();
+        let image = scratch.path().join("fs.img");
+        let mnt = scratch.path().join("mnt");
+        device(&[
+            "fat-up",
+            image.to_str().unwrap(),
+            mnt.to_str().unwrap(),
+            "64",
+            kind,
+        ]);
+        let fs = LoopFs {
+            _scratch: scratch,
+            mnt,
+        };
+        eprintln!("case {kind}");
+        crate::no_rename_flags::run_trash_twice(&fs.mnt);
+    }
+}
+
 /// Reads `path` as the device has it, not as the page cache does: a page
 /// whose writeback failed stays in the cache, clean and readable, so only
 /// a read after dropping it shows what was really written. `None` if the

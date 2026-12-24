@@ -27,6 +27,7 @@ mod cachestat;
 mod fs;
 mod guard;
 mod meta;
+mod norepl;
 mod pathutil;
 mod probe;
 mod readdir;

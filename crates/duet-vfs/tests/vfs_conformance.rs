@@ -44,7 +44,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// What backs a fixture, for setting it up beside the trait.
 enum Setup {
-    Local(TempDir),
+    /// The temp directory, and the fixture's folder in it.
+    Local(
+        #[allow(dead_code, reason = "held to be removed at the end")] TempDir,
+        std::path::PathBuf,
+    ),
     Mem(MemFs),
 }
 
@@ -58,13 +62,28 @@ struct Fixture {
 
 impl Fixture {
     fn local() -> Self {
+        Self::local_in("")
+    }
+
+    /// `LocalFs` where `renameat2` takes no flags, as on ntfs-3g.
+    fn no_flags() -> Self {
+        Self::local_in(duet_vfs::failpoint::NO_RENAME_FLAGS)
+    }
+
+    /// The same without hard links either.
+    fn no_links() -> Self {
+        Self::local_in(duet_vfs::failpoint::NO_FLAGS_NO_LINKS)
+    }
+
+    fn local_in(folder: &str) -> Self {
         let tmp = tempfile::tempdir().expect("create temp dir");
-        let root = VPath::local(
-            UnixPathBuf::from_os_lossy(tmp.path().as_os_str()).expect("valid utf8 temp path"),
-        );
+        let dir = tmp.path().join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root =
+            VPath::local(UnixPathBuf::from_os_lossy(dir.as_os_str()).expect("valid utf8 path"));
         Fixture {
             fs: Arc::new(duet_vfs::local::LocalFs),
-            setup: Setup::Local(tmp),
+            setup: Setup::Local(tmp, dir),
             root,
         }
     }
@@ -110,13 +129,15 @@ impl Fixture {
     }
 
     fn path(&self, name: &str) -> VPath {
-        self.root.join(name).expect("valid path component")
+        name.split('/').fold(self.root.clone(), |dir, n| {
+            dir.join(n).expect("valid path component")
+        })
     }
 
     /// The real path of `name` in a `LocalFs` fixture.
     fn host(&self, name: &str) -> std::path::PathBuf {
         match &self.setup {
-            Setup::Local(tmp) => tmp.path().join(name),
+            Setup::Local(_, dir) => dir.join(name),
             Setup::Mem(_) => panic!("host paths exist only for LocalFs fixtures"),
         }
     }
@@ -130,7 +151,7 @@ impl Fixture {
     /// Writes `contents` at `name` beside the trait, creating parents.
     async fn write(&self, name: &str, contents: &[u8]) {
         match &self.setup {
-            Setup::Local(_) => {
+            Setup::Local(..) => {
                 let p = self.host(name);
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent).unwrap();
@@ -144,7 +165,7 @@ impl Fixture {
     /// Creates directory `name` and any missing parents beside the trait.
     async fn mkdir(&self, name: &str) {
         match &self.setup {
-            Setup::Local(_) => std::fs::create_dir_all(self.host(name)).unwrap(),
+            Setup::Local(..) => std::fs::create_dir_all(self.host(name)).unwrap(),
             Setup::Mem(mem) => mem.put_dir(&self.inner(name)),
         }
     }
@@ -152,7 +173,7 @@ impl Fixture {
     /// Creates symlink `link` pointing at the absolute path of `target`.
     async fn symlink(&self, target: &str, link: &str) {
         match &self.setup {
-            Setup::Local(_) => {
+            Setup::Local(..) => {
                 std::os::unix::fs::symlink(self.host(target), self.host(link)).unwrap()
             }
             Setup::Mem(mem) => mem.put_symlink(&self.inner(link), &self.inner(target)),
@@ -300,6 +321,84 @@ async fn rename_no_replace_fails_if_destination_exists(f: Fixture) {
     // and the destination is untouched:
     let contents = read_file_to_end(&f.fs, &f.path("b.txt")).await;
     assert_eq!(contents, b"old");
+}
+
+async fn rename_no_replace_moves_every_kind_of_entry(f: Fixture) {
+    let renamed = async |from: &str, to: &str| {
+        let (from, to) = (f.path(from), f.path(to));
+        f.fs.rename(&from, &to, RenameFlags::NO_REPLACE)
+            .await
+            .unwrap();
+        let gone = expect_err(f.fs.stat(&from, false).await);
+        assert_eq!(gone.kind(), ErrorKind::NotFound);
+        f.fs.stat(&to, false).await.unwrap()
+    };
+    f.write("a.txt", b"data").await;
+    f.mkdir("other").await;
+    // Within a folder, and into another one.
+    assert!(renamed("a.txt", "b.txt").await.kind.is_file());
+    assert!(renamed("b.txt", "other/c.txt").await.kind.is_file());
+    assert_eq!(
+        read_file_to_end(&f.fs, &f.path("other/c.txt")).await,
+        b"data"
+    );
+    f.write("dir/inner.txt", b"x").await;
+    assert!(renamed("dir", "other/dir").await.is_dir());
+    assert_eq!(
+        read_file_to_end(&f.fs, &f.path("other/dir/inner.txt")).await,
+        b"x"
+    );
+    f.symlink("nowhere", "link").await;
+    assert!(renamed("link", "other/link").await.kind.is_symlink());
+}
+
+async fn rename_no_replace_leaves_every_kind_of_entry_that_is_there(f: Fixture) {
+    f.write("file", b"new").await;
+    f.write("folder/x", b"new").await;
+    f.write("at/file", b"old").await;
+    f.mkdir("at/empty").await;
+    f.symlink("nowhere", "at/dangling").await;
+    for from in ["file", "folder"] {
+        for to in ["at/file", "at/empty", "at/dangling"] {
+            let (a, b) = (f.path(from), f.path(to));
+            let before = f.fs.stat(&b, false).await.unwrap();
+            let e = expect_err(f.fs.rename(&a, &b, RenameFlags::NO_REPLACE).await);
+            assert_eq!(e.kind(), ErrorKind::Conflict, "{from} to {to}: {e}");
+            assert_eq!(f.fs.stat(&b, false).await.unwrap().kind, before.kind);
+            assert!(f.fs.stat(&a, false).await.is_ok(), "{from} stays");
+        }
+    }
+    assert_eq!(read_file_to_end(&f.fs, &f.path("at/file")).await, b"old");
+}
+
+async fn rename_no_replace_of_nothing_is_not_found(f: Fixture) {
+    let (from, to) = (f.path("nope"), f.path("dest"));
+    let e = expect_err(f.fs.rename(&from, &to, RenameFlags::NO_REPLACE).await);
+    assert_eq!(e.kind(), ErrorKind::NotFound);
+}
+
+/// Refused, whichever way the backend renames, and nothing changes.
+async fn rename_of_a_folder_into_itself_is_refused(f: Fixture) {
+    f.write("d/x", b"x").await;
+    for flags in [RenameFlags::NO_REPLACE, RenameFlags::empty()] {
+        let r = f.fs.rename(&f.path("d"), &f.path("d/sub"), flags).await;
+        assert_eq!(expect_err(r).kind(), ErrorKind::Fatal, "{flags:?}");
+    }
+    assert_eq!(read_file_to_end(&f.fs, &f.path("d/x")).await, b"x");
+}
+
+/// Another file may be created at the destination while this one is
+/// written: publishing must not replace it.
+async fn open_write_create_new_does_not_replace_what_came_meanwhile(f: Fixture) {
+    let p = f.path("new.txt");
+    let mut w = f.fs.open_write(&p, WriteOpts::create_new()).await.unwrap();
+    w.write_all(b"mine").await.unwrap();
+    f.write("new.txt", b"theirs").await;
+    let e = expect_err(w.commit().await);
+    assert_eq!(e.kind(), ErrorKind::Conflict);
+    assert_eq!(read_file_to_end(&f.fs, &p).await, b"theirs");
+    let left = read_all_chunks(&f.fs, &f.root, ListOpts::names_only()).await;
+    assert_eq!(left.len(), 1, "no staged file is left");
 }
 
 async fn rename_nonexistent_source_is_not_found(f: Fixture) {
@@ -752,6 +851,12 @@ macro_rules! for_each_backend {
             $(#[tokio::test] async fn $name() { super::$name(super::Fixture::confined()).await })*
             duet_vfs::read_only_conformance!(super::Ro::Confined);
         }
+        mod no_flags {
+            $(#[tokio::test] async fn $name() { super::$name(super::Fixture::no_flags()).await })*
+        }
+        mod no_links {
+            $(#[tokio::test] async fn $name() { super::$name(super::Fixture::no_links()).await })*
+        }
         mod memfs {
             $(#[tokio::test] async fn $name() { super::$name(super::Fixture::memfs()).await })*
             duet_vfs::read_only_conformance!(super::Ro::Mem);
@@ -770,6 +875,11 @@ for_each_backend!(
     rename_simple_success,
     rename_default_replaces_existing_destination,
     rename_no_replace_fails_if_destination_exists,
+    rename_no_replace_moves_every_kind_of_entry,
+    rename_no_replace_leaves_every_kind_of_entry_that_is_there,
+    rename_no_replace_of_nothing_is_not_found,
+    rename_of_a_folder_into_itself_is_refused,
+    open_write_create_new_does_not_replace_what_came_meanwhile,
     rename_nonexistent_source_is_not_found,
     rename_directory_moves_its_contents_too,
     remove_file_succeeds,

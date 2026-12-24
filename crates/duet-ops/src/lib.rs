@@ -119,6 +119,7 @@ mod disk_progress;
 mod durability;
 mod event;
 mod executor;
+mod half_rename;
 mod job;
 mod journal;
 mod mover;
