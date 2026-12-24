@@ -109,7 +109,7 @@ impl VerifyingFs {
             now.changed = None;
         }
         if now != self.identity {
-            tracing::warn!(container = %self.shown, "archive changed under a live mount");
+            tracing::warn!(container = ?self.shown, "archive changed under a live mount");
             return Err(changed(&self.shown));
         }
         Ok(())

@@ -777,6 +777,18 @@ mod tests {
         assert_eq!(limits.max_ratio, 20);
     }
 
+    /// The limits' own idea of the settings' maxima, for the error text.
+    #[test]
+    fn the_settings_maxima_are_the_ones_the_errors_know() {
+        let (_, limits) = limits_from(&duet_config::VfsSettings {
+            archive_max_members: u64::MAX,
+            archive_max_ratio: u64::MAX,
+            ..Default::default()
+        });
+        assert_eq!(limits.max_members, ArchiveLimits::MOST_MEMBERS);
+        assert_eq!(limits.max_ratio, ArchiveLimits::MOST_RATIO);
+    }
+
     /// Cancelled before it starts, nothing is opened; cancelled once it is
     /// open, whoever has it can go on reading.
     #[test]

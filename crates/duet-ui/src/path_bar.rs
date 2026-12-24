@@ -75,7 +75,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use duet_widgets::input::{
-    Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position,
+    Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position, SelectAll,
 };
 use duet_widgets::layout::{h_flex, v_flex};
 use duet_widgets::theme::TokenPalette;
@@ -119,7 +119,7 @@ pub(crate) fn scroll_hint_window(window_start: usize, selected: usize, visible: 
 
 use crate::archives::OpenError;
 use crate::location::PanelLocation;
-use crate::workspace::{PanelSide, Workspace, not_a_folder};
+use crate::workspace::{NoticeLevel, PanelSide, Workspace, not_a_folder};
 
 /// Breadcrumb click handler: called with the clicked segment's target.
 pub(crate) type SegmentHandler = Rc<dyn Fn(&PanelLocation, &mut Window, &mut App)>;
@@ -356,6 +356,24 @@ impl PathBarState {
         self.side
     }
 
+    /// Where the panel was when the bar opened.
+    pub(crate) fn opened_at(&self) -> &PanelLocation {
+        &self.current
+    }
+
+    /// The path entered is being looked at, or the panel is on its way.
+    pub(crate) fn is_awaiting(&self) -> bool {
+        self.awaiting.is_some()
+    }
+
+    /// Ctrl+L on an open bar: the keyboard, and the text selected so that
+    /// typing replaces it.
+    pub(crate) fn focus_and_select(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |state, cx| state.focus(window, cx));
+        // The widget selects by its action only.
+        window.dispatch_action(Box::new(SelectAll), cx);
+    }
+
     pub(crate) fn value(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
@@ -363,11 +381,6 @@ impl PathBarState {
     #[cfg(test)]
     pub(crate) fn candidates(&self) -> &[String] {
         &self.candidates
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_awaiting(&self) -> bool {
-        self.awaiting.is_some()
     }
 
     #[cfg(test)]
@@ -386,7 +399,6 @@ impl PathBarState {
     }
 
     /// Whether keyboard focus is currently inside the bar's own input.
-    #[cfg(test)]
     pub(crate) fn is_focused(&self, window: &Window, cx: &App) -> bool {
         use gpui::Focusable as _;
         self.input.read(cx).focus_handle(cx).is_focused(window)
@@ -502,8 +514,20 @@ impl PathBarState {
             let (workspace, target) = (workspace.clone(), target.clone());
             Box::new(
                 move |result: Result<(), OpenError>, window: &mut Window, cx: &mut App| {
-                    // A bar closed or opened anew since is left alone.
-                    let Some(bar) = this.upgrade() else {
+                    let bar = this.upgrade().filter(|bar| {
+                        let shown = workspace.read_with(cx, |ws, _| ws.shows_path_bar(bar));
+                        shown.unwrap_or(false)
+                    });
+                    // A bar closed or opened anew since is left alone; that
+                    // the path led nowhere is said without it.
+                    let Some(bar) = bar else {
+                        if let Err(err) = result
+                            && let Some(message) = not_a_folder(&err, &target)
+                        {
+                            let _ = workspace.update(cx, |ws, cx| {
+                                ws.push_pending_notice(NoticeLevel::Error, message, cx);
+                            });
+                        }
                         return;
                     };
                     match result {

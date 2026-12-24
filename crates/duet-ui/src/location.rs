@@ -340,6 +340,21 @@ pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `text` in at most `budget` characters: the middle gives way, so that
+/// the ending (a file's extension, a number) stays visible.
+pub(crate) fn shorten_middle(text: &str, budget: usize) -> Cow<'_, str> {
+    let len = text.chars().count();
+    if len <= budget {
+        return Cow::Borrowed(text);
+    }
+    let keep = budget.saturating_sub(1);
+    let tail = keep / 2;
+    let mut out: String = text.chars().take(keep - tail).collect();
+    out.push('\u{2026}');
+    out.extend(text.chars().skip(len - tail));
+    Cow::Owned(out)
+}
+
 /// A character that shows as nothing, or changes how others show.
 fn is_hidden(c: char) -> bool {
     c.is_control()

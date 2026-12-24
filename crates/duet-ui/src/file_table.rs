@@ -8034,7 +8034,7 @@ struct LiveErrorNotice;
 struct StillReadingNotice;
 
 /// Presses closer together than this are one key held down.
-const KEY_HELD: Duration = Duration::from_secs(1);
+pub(crate) const KEY_HELD: Duration = Duration::from_secs(1);
 
 /// How a notice of [`FileTable::live_notice`] looks and how long it stays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

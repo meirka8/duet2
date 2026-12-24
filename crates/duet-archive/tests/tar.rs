@@ -979,6 +979,25 @@ async fn traversal_and_absolute_names_are_left_out() {
     assert_eq!(err.kind(), ErrorKind::NotFound);
 }
 
+/// `tar -c .` starts with a member for the folder itself.
+#[tokio::test]
+async fn a_tar_made_from_a_dot_has_nothing_left_out() {
+    let mut w = TarW::new();
+    w.dir("./")
+        .file("./a", b"a")
+        .dir("./d/")
+        .file("./d/b", b"b");
+    let tar = w.finish();
+    for &c in ALL {
+        let d = direct(&compress(c, &tar)).await;
+        assert_eq!(names(&d.index), vec!["a", "d", "d/b"], "{c:?}");
+        assert_eq!(d.index.rejected_total(), 0, "{c:?}");
+    }
+    let mut w = TarW::new();
+    w.file(".", b"x").symlink("./", "a").dir("../").dir("./../");
+    assert_eq!(direct(&w.finish()).await.index.rejected_total(), 4);
+}
+
 #[tokio::test]
 async fn setuid_bits_are_dropped() {
     let mut b = block(b"suid", 1, b'0', b"");

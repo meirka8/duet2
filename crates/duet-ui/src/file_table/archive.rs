@@ -411,6 +411,8 @@ impl FileTable {
     /// and the cursor will be on `..`, not on a file that only has the name
     /// of one in `wanted`.
     fn moved_up(&mut self, wanted: &VPath, found: VPath, cx: &mut Context<Self>) {
+        // A filter was for the rows of `wanted`.
+        self.exit_quick_search(cx);
         self.state.update(cx, |state, _| {
             state.delegate_mut().leave_listing(NextCursor::Parent);
         });

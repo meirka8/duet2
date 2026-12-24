@@ -731,7 +731,8 @@ impl<L> IndexBuilder<L> {
     }
 
     fn record_rejected_display(&mut self, name: String, reason: RejectReason) {
-        tracing::debug!(member = %name, %reason, "archive member rejected");
+        // Quoted: a line break in a name would forge a line of the log.
+        tracing::debug!(member = ?name, %reason, "archive member rejected");
         self.index.rejected_total += 1;
         if self.index.rejected.len() < MAX_REJECTED_KEPT {
             self.index.rejected.push(Rejected { name, reason });
@@ -745,6 +746,8 @@ impl<L> IndexBuilder<L> {
         self.count_member()?;
         let path = match MemberPath::parse(m.name, &self.names, &self.limits) {
             Ok(p) => p,
+            // The root's own entry (`tar -c .`): it is there already.
+            Err(RejectReason::Empty) if is_root_dir(&m) => return Ok(()),
             Err(reason) => {
                 self.record_rejected(m.name, reason);
                 return Ok(());
@@ -765,7 +768,8 @@ impl<L> IndexBuilder<L> {
                 if let Some(c) = compressed
                     && ratio_exceeded(&self.limits, size, c)
                 {
-                    tracing::warn!("member '{path}' would expand from {c} to {size} bytes");
+                    let path = path.to_string();
+                    tracing::warn!("member {path:?} would expand from {c} to {size} bytes");
                     return Err(self.limits.over_ratio());
                 }
                 NodeKind::File { size, data }
@@ -912,6 +916,17 @@ impl<L> IndexBuilder<L> {
     }
 }
 
+/// Whether `m`, whose name has no components, is a directory entry for the
+/// root (`.`, `./`). Very old tars mark a directory by the trailing slash
+/// alone; a member with data, or without a name, is something else.
+fn is_root_dir<L>(m: &RawMember<'_, L>) -> bool {
+    match m.kind {
+        RawKind::Dir => !m.name.is_empty(),
+        RawKind::File { size: 0, .. } => m.name.ends_with(b"/"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,6 +1057,43 @@ mod tests {
         assert_eq!(idx.rejected_total(), 4);
         assert_eq!(idx.children(ROOT).unwrap().count(), 1);
         assert_eq!(idx.member_count(), 5);
+    }
+
+    #[test]
+    fn a_directory_member_for_the_root_is_not_rejected() {
+        let add = |name: &str, kind: RawKind<u32>| {
+            let mut b = builder();
+            b.add(RawMember {
+                name: name.as_bytes(),
+                kind,
+                meta: MemberMeta::default(),
+            })
+            .unwrap();
+            let idx = b.finish().unwrap();
+            assert_eq!(idx.children(ROOT).unwrap().count(), 0, "{name}");
+            assert_eq!(idx.member_count(), 1, "{name}: still a member");
+            idx.rejected_total()
+        };
+        let dir = || RawKind::Dir;
+        let file = |size| RawKind::File {
+            size,
+            compressed: None,
+            data: 0,
+        };
+        for name in [".", "./", "./.", ".//./"] {
+            assert_eq!(add(name, dir()), 0, "{name}");
+            assert_eq!(add(name, file(1)), 1, "{name} as a file");
+            let link = RawKind::Symlink {
+                target: b"x".to_vec(),
+            };
+            assert_eq!(add(name, link), 1, "{name} as a link");
+        }
+        // Very old tars mark a directory by the slash alone.
+        assert_eq!(add("./", file(0)), 0);
+        assert_eq!(add(".", file(0)), 1);
+        for name in ["", "/", "..", "./..", "../", "/.", "a/..", ".\0"] {
+            assert_eq!(add(name, dir()), 1, "{name:?}");
+        }
     }
 
     #[test]

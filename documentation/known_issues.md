@@ -512,8 +512,9 @@ job-level default, so the choice in the dialog and
 Ask (the default) prompts, any other choice applies without a prompt.
 What remains:
 
-- **Paste (Ctrl+V) and drag-and-drop always ask.** They do not read
+- **Paste (Ctrl+V) always asks.** It does not read
   `operations.default_conflict_policy`; every conflict opens the prompt.
+  (Dragging files into or out of Duet does not exist yet, see T-9.1.12.)
 - **`rename` in settings behaves as `ask`.** The new name is typed into
   the prompt, so there is nothing to apply without one.
 - **A policy from settings that has no dialog key cannot be picked again
@@ -1319,6 +1320,28 @@ does not do:
 - **`panels.auto_refresh` is read at startup**, like the other panel
   settings; changing it takes effect at the next start. With it off the
   footer says "auto-refresh off".
+
+## T-3.2.5: the cursor takes the place of a file another program deleted
+
+When the file the cursor is on is deleted by another program, the cursor
+stays on its row, which is then another file, as after a delete in Duet.
+A folder emptied and filled again in two steps leaves the cursor on a file
+nobody pointed at, and F8 with `confirm_delete = "never"` deletes that
+one. Two ignored tests in `workspace/tests/fast_keys.rs`
+(`f8_after_files_were_replaced_...`, `f8_while_files_are_replaced_...`)
+show it. A folder that is itself replaced is not affected: there the cursor
+goes to `..`.
+
+## FR-CFG-04: `theme_follow_system = false` has no effect
+
+Duet follows the desktop's light or dark preference whatever
+`appearance.theme_follow_system` says, and `appearance.theme` is not used.
+
+## A small window with stacked panels loses the command line and the F-key bar
+
+At 640x600 with the panels one above the other, the command line and the
+F-key bar are pushed out of the window. A larger window, or panels side by
+side, shows them.
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 

@@ -423,6 +423,8 @@ fn bind_workspace_keys(cx: &mut App) {
         KeyBinding::new("ctrl-a", AttributesDialog, Some("Workspace && !PopupMenu")),
         KeyBinding::new("alt-t", OpenTrashDialog, Some("Workspace && !PopupMenu")),
         KeyBinding::new("ctrl-l", GotoPath, Some("FileTable && !PopupMenu")),
+        // Again, to replace what is in the open bar.
+        KeyBinding::new("ctrl-l", GotoPath, Some("PathBar")),
         KeyBinding::new("f3", ViewFile, Some("FileTable && !PopupMenu")),
         KeyBinding::new("ctrl-q", QuickViewToggle, Some("Workspace && !PopupMenu")),
         KeyBinding::new("alt-f7", OpenSearchDialog, Some("Workspace && !PopupMenu")),
@@ -1177,6 +1179,9 @@ pub struct Workspace {
     /// [`Self::push_pending_notice`] is the one push site; [`Self::render`]
     /// drains and fires all of them, in order, every render.
     pending_notice: Vec<PendingNotice>,
+    /// What the notices said, for the tests.
+    #[cfg(test)]
+    told: Vec<String>,
     /// A `FocusHandle` to restore via `window.focus` on the next render,
     /// then cleared -- the exact same "no live `Window`" problem
     /// `pending_notice` documents, for the one close path that hits it:
@@ -1624,7 +1629,18 @@ impl ShownThen {
 struct PreparingDialog {
     seq: u64,
     shown: ShownThen,
+    /// What is being read, for the notice: a name, unless there are several.
+    what: Option<String>,
+    since: std::time::Instant,
+    /// When a key was last told to wait for it.
+    told: Option<std::time::Instant>,
 }
+
+/// A read that takes longer than this has a refused key say why.
+const PREPARING_IS_SLOW: Duration = Duration::from_millis(300);
+
+/// Marks the notice of [`Workspace::file_key_refused`].
+struct StillPreparingNotice;
 
 /// The toast after copy names / copy paths. Whole sentences per count
 /// (one message id each once Fluent lands, T-9.1.14), never assembled
@@ -2158,6 +2174,8 @@ impl Workspace {
             copy_move_dialog: None,
             copy_move_dialog_previous_focus: None,
             delete_dialog: None,
+            #[cfg(test)]
+            told: Vec::new(),
             preparing_dialog: None,
             dialogs_prepared: 0,
             delete_dialog_previous_focus: None,
@@ -2981,7 +2999,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_keys_wait(cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
         let Some(dest_dir) = self.require_local(side, LocalAction::Paste, window, cx) else {
@@ -3882,10 +3900,10 @@ impl Workspace {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
-        self.pending_notice.push(PendingNotice {
-            level,
-            message: message.into(),
-        });
+        let message = message.into();
+        #[cfg(test)]
+        self.told.push(message.clone());
+        self.pending_notice.push(PendingNotice { level, message });
         cx.notify();
     }
 
@@ -3906,33 +3924,87 @@ impl Workspace {
     }
 
     /// Whether a file key does nothing now: a dialog is open, or on its way
-    /// for what a panel still shows. Dialogs do not stack.
-    fn file_keys_wait(&self, cx: &App) -> bool {
-        let preparing = self.preparing_dialog.as_ref();
-        self.a_dialog_is_open() || preparing.is_some_and(|p| p.shown.is_shown(self, cx))
+    /// for what the panel in use still shows. Dialogs do not stack. The
+    /// other panel is free, and when the read takes long the key says so.
+    fn file_key_refused(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.a_dialog_is_open() {
+            return true;
+        }
+        let table = self.table_on(self.focused_panel_side(window, cx), cx);
+        let Some(preparing) = &mut self.preparing_dialog else {
+            return false;
+        };
+        if preparing.shown.table != table.downgrade() || !preparing.shown.listing.is_current(cx) {
+            return false;
+        }
+        let now = cx.background_executor().now();
+        let slow = now.saturating_duration_since(preparing.since) >= PREPARING_IS_SLOW;
+        let last = preparing.told;
+        if slow {
+            preparing.told = Some(now);
+        }
+        // Once per key held down.
+        if slow
+            && last.is_none_or(|last| {
+                now.saturating_duration_since(last) > crate::file_table::KEY_HELD
+            })
+        {
+            let message = match &preparing.what {
+                Some(name) => format!(
+                    "Still reading \u{201c}{}\u{201d}; nothing was done. Esc gives up.",
+                    crate::location::escape_for_display(name)
+                ),
+                None => "Still reading the selected folders; nothing was done. Esc gives up."
+                    .to_string(),
+            };
+            #[cfg(test)]
+            self.told.push(message.clone());
+            window.push_notification(toast::info(message).id::<StillPreparingNotice>(), cx);
+        }
+        true
+    }
+
+    /// [`Self::file_key_refused`] for a key that opens a dialog (or the
+    /// viewer). One that may go ahead takes the place of whatever was still
+    /// being prepared, for the other panel or for a listing that is gone:
+    /// that one never opens, so two are never open together.
+    fn dialog_key_refused(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let refused = self.file_key_refused(window, cx);
+        if !refused {
+            self.preparing_dialog = None;
+        }
+        refused
+    }
+
+    /// Esc: the dialog being prepared does not open. Whether there was one.
+    fn give_up_preparing(&mut self) -> bool {
+        self.preparing_dialog.take().is_some()
     }
 
     /// What a dialog for `shown` needs is about to be read off the UI
-    /// thread; [`Self::prepared_dialog_may_open`] takes the number.
-    fn prepare_dialog(&mut self, shown: ShownThen) -> u64 {
+    /// thread, from `what`; [`Self::prepared_dialog_may_open`] takes the
+    /// number.
+    fn prepare_dialog(&mut self, shown: ShownThen, what: Option<String>, cx: &App) -> u64 {
         self.dialogs_prepared += 1;
         let seq = self.dialogs_prepared;
-        self.preparing_dialog = Some(PreparingDialog { seq, shown });
+        self.preparing_dialog = Some(PreparingDialog {
+            seq,
+            shown,
+            what,
+            since: cx.background_executor().now(),
+            told: None,
+        });
         seq
     }
 
-    /// What dialog `seq` needs is there. It opens only over what `shown` it
-    /// was asked for, and over no other dialog.
-    fn prepared_dialog_may_open(
-        &mut self,
-        seq: u64,
-        shown: &ShownThen,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.preparing_dialog.as_ref().is_some_and(|p| p.seq == seq) {
-            self.preparing_dialog = None;
-        }
-        if !shown.is_shown(self, cx) {
+    /// What dialog `seq` needs is there. It opens only if it is still
+    /// wanted, over what it was asked for, and over no other dialog.
+    fn prepared_dialog_may_open(&mut self, seq: u64, cx: &mut Context<Self>) -> bool {
+        // Given up, or another took its place.
+        let Some(preparing) = self.preparing_dialog.take_if(|p| p.seq == seq) else {
+            return false;
+        };
+        if !preparing.shown.is_shown(self, cx) {
             self.push_pending_notice(
                 NoticeLevel::Warning,
                 "The listing changed before the dialog could open; nothing was done.",
@@ -3940,7 +4012,16 @@ impl Workspace {
             );
             return false;
         }
-        !self.a_dialog_is_open()
+        if self.a_dialog_is_open() {
+            // One that no key asked for: a conflict, a job's report.
+            self.push_pending_notice(
+                NoticeLevel::Warning,
+                "Another dialog opened first; nothing was done.",
+                cx,
+            );
+            return false;
+        }
+        true
     }
 
     /// F5 (`CopyDialog`) / F6 (`MoveDialog`), T-5.2.1: resolves what to
@@ -3960,7 +4041,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_keys_wait(cx) {
+        if self.dialog_key_refused(window, cx) {
             return;
         }
 
@@ -4105,7 +4186,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_keys_wait(cx) {
+        if self.dialog_key_refused(window, cx) {
             return;
         }
 
@@ -4203,7 +4284,11 @@ impl Workspace {
             return;
         }
 
-        let seq = self.prepare_dialog(shown.clone());
+        let what = match dir_targets.as_slice() {
+            [(only, _)] => Some(only.clone()),
+            _ => None,
+        };
+        let seq = self.prepare_dialog(shown.clone(), what, cx);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
@@ -4221,7 +4306,7 @@ impl Workspace {
                 // silently swallowed delete request.
                 let non_empty = rx.await.unwrap_or_default();
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
-                    let may_open = this.prepared_dialog_may_open(seq, &shown, cx);
+                    let may_open = this.prepared_dialog_may_open(seq, cx);
                     if !may_open {
                         return;
                     }
@@ -4454,7 +4539,7 @@ impl Workspace {
     /// different feature). The viewer also gets the listing's file names,
     /// so Ctrl+PgDn/PgUp can walk them without coming back here.
     fn open_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewer.is_some() || self.file_keys_wait(cx) {
+        if self.viewer.is_some() || self.dialog_key_refused(window, cx) {
             return;
         }
         let side = self.focused_panel_side(window, cx);
@@ -4668,7 +4753,7 @@ impl Workspace {
     /// "reopening shouldn't stack a second one" convention every sibling
     /// overlay follows).
     fn open_mkdir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_keys_wait(cx) {
+        if self.dialog_key_refused(window, cx) {
             return;
         }
 
@@ -4712,7 +4797,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_keys_wait(cx) {
+        if self.dialog_key_refused(window, cx) {
             return;
         }
         let panel = match self.focused_panel_side(window, cx) {
@@ -4791,7 +4876,7 @@ impl Workspace {
     /// no-op with an explanatory toast if there is no cursor entry to
     /// rename, and silently if the dialog is already open.
     fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_keys_wait(cx) {
+        if self.dialog_key_refused(window, cx) {
             return;
         }
 
@@ -4864,7 +4949,7 @@ impl Workspace {
     /// comment for both the unverified-by-TC keybindings and the disclosed
     /// "one entry, not a selection" scope boundary.
     fn open_link_dialog(&mut self, kind: LinkKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_keys_wait(cx) {
+        if self.dialog_key_refused(window, cx) {
             return;
         }
 
@@ -4968,7 +5053,7 @@ impl Workspace {
     /// `AttributesDialogState::new`), so that path skips the `stat` and
     /// shows the dialog synchronously.
     fn open_attributes_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_keys_wait(cx) {
+        if self.dialog_key_refused(window, cx) {
             return;
         }
 
@@ -5035,7 +5120,7 @@ impl Workspace {
 
         let target = targets[0].clone();
         let shown = ShownThen::of(&source_table, cx);
-        let seq = self.prepare_dialog(shown.clone());
+        let seq = self.prepare_dialog(shown, single_name.clone(), cx);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
@@ -5062,7 +5147,7 @@ impl Workspace {
                 // silently swallowed Ctrl+A.
                 let prefill = rx.await.unwrap_or(None);
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
-                    if !this.prepared_dialog_may_open(seq, &shown, cx) {
+                    if !this.prepared_dialog_may_open(seq, cx) {
                         return;
                     }
                     this.show_attributes_dialog(
@@ -5168,7 +5253,7 @@ impl Workspace {
     /// again on a failed scan); a result that arrives after the user
     /// closed the dialog is dropped.
     fn open_trash_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_keys_wait(cx) {
+        if self.dialog_key_refused(window, cx) {
             return;
         }
         let xdg_data_home = match duet_config::paths::xdg_data_home() {
@@ -5274,7 +5359,7 @@ impl Workspace {
     /// everything else as the last search left it. A no-op if it is
     /// already open. See `crate::search_dialog`.
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_keys_wait(cx) {
+        if self.dialog_key_refused(window, cx) {
             return;
         }
         let side = self.focused_panel_side(window, cx);
@@ -5451,7 +5536,8 @@ impl Workspace {
     /// bar for editing, pre-filled with its current directory. Opening the
     /// other panel's bar while one is open moves the editor there (the
     /// original previous-focus is kept, so `Esc` still lands where the
-    /// user started). A no-op if this side's bar is already open.
+    /// user started). This side's bar, if already open, gets the focus and
+    /// its text selected.
     pub(crate) fn open_path_bar(
         &mut self,
         side: PanelSide,
@@ -5461,6 +5547,7 @@ impl Workspace {
         if let Some(bar) = &self.path_bar
             && bar.read(cx).side() == side
         {
+            bar.update(cx, |bar, cx| bar.focus_and_select(window, cx));
             return;
         }
         // Switching sides keeps the *original* previous focus, so `Esc`
@@ -5489,6 +5576,34 @@ impl Workspace {
             window.focus(&handle);
         }
         cx.notify();
+    }
+
+    /// Whether `bar` is the path bar on the screen.
+    pub(crate) fn shows_path_bar(&self, bar: &Entity<crate::path_bar::PathBarState>) -> bool {
+        self.path_bar.as_ref() == Some(bar)
+    }
+
+    /// The path bar is open for as long as the user is at it. It goes when
+    /// a panel or the command line takes the focus, and when its panel has
+    /// gone elsewhere. (Another window in front, or a menu above it, is not
+    /// leaving it.)
+    fn let_path_bar_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = &self.path_bar else {
+            return;
+        };
+        let bar = bar.read(cx);
+        if self.panel_side_with_focus(window, cx).is_some()
+            || self.command_line.focus_handle(cx).is_focused(window)
+        {
+            // Who has the focus keeps it.
+            self.path_bar = None;
+            self.path_bar_previous_focus = None;
+            return;
+        }
+        let moved = self.panel_location(bar.side(), cx) != bar.opened_at();
+        if moved && !bar.is_awaiting() && bar.is_focused(window, cx) {
+            self.close_path_bar(window, cx);
+        }
     }
 
     /// Navigates `side`'s active tab to `dir` -- the same in-place
@@ -6377,6 +6492,7 @@ impl Render for Workspace {
         if let Some(side) = self.panel_side_with_focus(window, cx) {
             self.last_active_side = side;
         }
+        self.let_path_bar_go(window, cx);
         self.sync_panel_cursors(cx);
         if std::mem::take(&mut self.pending_panel_refresh) {
             let keep_selection = std::mem::take(&mut self.pending_refresh_keeps_selection);
@@ -6541,6 +6657,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &DriveChangeRight, window, cx| {
                 this.toggle_drive_menu(PanelSide::Right, window, cx);
             }))
+            // Before the panel's own Esc: one press gives up one thing.
+            .capture_action(
+                cx.listener(|this, _: &file_table::QuickSearchCancel, _window, cx| {
+                    if this.give_up_preparing() {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &GotoPath, window, cx| {
                 let side = this.focused_panel_side(window, cx);
                 this.open_path_bar(side, window, cx);
@@ -8169,6 +8293,7 @@ mod tests {
     use super::*;
 
     mod fast_keys;
+    mod path_bar_leaves;
     mod stale_rows;
 
     /// Marks the calling thread as the UI thread for both guards
@@ -14869,7 +14994,10 @@ mod tests {
                         !state.permanent(),
                         "delete_default = trash with the trash enabled must start in trash mode"
                     );
-                    assert_eq!(state.title_text(), "Move 1 item to trash?");
+                    assert_eq!(
+                        state.title_text(),
+                        "Move \u{201c}doomed.txt\u{201d} to trash?"
+                    );
                     assert_eq!(
                         state.targets(),
                         &[crate::file_table::local_vpath(&dir.path().join("doomed.txt")).unwrap()],
@@ -14899,7 +15027,10 @@ mod tests {
 
                 state.read_with(vcx, |state, _| {
                     assert!(state.permanent());
-                    assert_eq!(state.title_text(), "Delete 1 item permanently?");
+                    assert_eq!(
+                        state.title_text(),
+                        "Delete \u{201c}doomed.txt\u{201d} permanently?"
+                    );
                 });
             },
         );
@@ -15394,14 +15525,17 @@ mod tests {
                 let _ = vcx.update(|window, cx| window.draw(cx));
                 state.read_with(vcx, |s, _| {
                     assert!(s.permanent());
-                    assert_eq!(s.title_text(), "Delete 1 item permanently?");
+                    assert_eq!(
+                        s.title_text(),
+                        "Delete \u{201c}doomed.txt\u{201d} permanently?"
+                    );
                 });
 
                 vcx.dispatch_action(ToggleTrashPermanent);
                 let _ = vcx.update(|window, cx| window.draw(cx));
                 state.read_with(vcx, |s, _| {
                     assert!(!s.permanent());
-                    assert_eq!(s.title_text(), "Move 1 item to trash?");
+                    assert_eq!(s.title_text(), "Move \u{201c}doomed.txt\u{201d} to trash?");
                 });
             },
         );
