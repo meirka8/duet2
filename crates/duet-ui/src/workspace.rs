@@ -586,6 +586,8 @@ pub fn run() {
         .build()
         .expect("failed to start the core's Tokio runtime");
     let tokio_handle = tokio_rt.handle().clone();
+    // Declared after the runtime, so dropped before it.
+    let _quit_icons = crate::svg_helper::QuitIcons(&crate::svg_helper::ICONS);
 
     Application::new().run(move |cx: &mut App| {
         duet_widgets::init(cx);
@@ -17608,6 +17610,34 @@ mod tests {
                 viewer.update(vcx, |v, cx| v.show(file("b.txt"), cx));
                 assert_ne!(mode(vcx), Some(Mode::Image));
                 wait_until(vcx, |vcx| mode(vcx) == Some(Mode::Text));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn why_there_is_no_picture_is_not_shown_in_text_mode(cx: &mut TestAppContext) {
+        use crate::viewer::Mode;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = two_text_files();
+            std::fs::write(dir.path().join("a.svg"), "<svg").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(QuickViewToggle);
+            let viewer = quick_view_viewer(&workspace, vcx);
+            let file = QuickTarget::File(dir.path().join("a.svg"));
+            viewer.update(vcx, |v, cx| v.show(file, cx));
+            wait_until(vcx, |vcx| {
+                viewer.read_with(vcx, |v, _| v.mode()) == Some(Mode::Text)
+            });
+            let status = |vcx: &mut VisualTestContext| {
+                viewer.read_with(vcx, |v, _| v.status().map(str::to_string))
+            };
+            for _ in 0..2 {
+                viewer.update(vcx, |v, cx| v.set_mode(Mode::Image, cx));
+                wait_until(vcx, |vcx| {
+                    status(vcx).is_some_and(|s| s.starts_with("This image can't be shown."))
+                });
+                viewer.update(vcx, |v, cx| v.set_mode(Mode::Text, cx));
+                assert_eq!(status(vcx), None);
             }
         });
     }

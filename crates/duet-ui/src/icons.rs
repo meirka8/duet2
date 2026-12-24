@@ -14,9 +14,9 @@
 //!   ([`FileTableDelegate::resolve_pending_icons`]).
 //! - [`rasterise`] -- one icon file to one square of straight-alpha BGRA
 //!   pixels at the wanted physical size: SVG through `resvg` (crisp at any
-//!   scale factor), PNG through `image` (resampled when the theme has no
-//!   exact size). Pure and off-thread; only the resulting bytes cross to
-//!   the UI thread.
+//!   scale factor), in the process of `svg_helper`, PNG through `image`
+//!   (resampled when the theme has no exact size). Off-thread; only the
+//!   resulting bytes cross to the UI thread.
 //! - [`IconCache`] -- a GPUI `Global` mapping `(icon identity, physical
 //!   px)` to the `Arc<RenderImage>` the `img` element draws from GPUI's
 //!   sprite atlas. **Bounded**: a byte budget ([`DEFAULT_BUDGET_BYTES`],
@@ -129,44 +129,52 @@ impl Rasterised {
     }
 }
 
+/// Why there is no icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Miss {
+    /// The theme has none, or a file this can't decode.
+    Lasting,
+    /// It did not work out this time, perhaps because the machine is busy.
+    Passing,
+}
+
+impl From<crate::svg_helper::Refusal> for Miss {
+    fn from(refusal: crate::svg_helper::Refusal) -> Self {
+        use crate::svg_helper::Refusal;
+        match refusal {
+            Refusal::TookTooLong | Refusal::Failed | Refusal::Cancelled => Self::Passing,
+            Refusal::Invalid | Refusal::Empty | Refusal::TooMuchText | Refusal::TooComplex => {
+                Self::Lasting
+            }
+        }
+    }
+}
+
+/// How long after a [`Miss::Passing`] the icon is tried once more.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Renders the icon file at `path` to a `px` x `px` square -- see the
-/// module doc comment. `None` for a format this can't decode or a file
-/// that fails to parse; the caller caches that as a miss.
-pub(crate) fn rasterise(path: &Path, px: u32) -> Option<Rasterised> {
+/// module doc comment.
+pub(crate) fn rasterise(path: &Path, px: u32) -> Result<Rasterised, Miss> {
     if px == 0 {
-        return None;
+        return Err(Miss::Lasting);
     }
     let is_svg = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
     if is_svg {
-        let bytes = std::fs::read(path).ok()?;
-        let tree =
-            usvg::Tree::from_data(&bytes, &crate::viewer::image::self_contained_svg_options())
-                .ok()?;
-        let size = tree.size();
-        let (w, h) = (size.width(), size.height());
-        if w <= 0.0 || h <= 0.0 {
-            return None;
-        }
-        // Fit the (usually square) drawing inside the square, centred.
-        let scale = px as f32 / w.max(h);
-        let dx = (px as f32 - w * scale) / 2.0;
-        let dy = (px as f32 - h * scale) / 2.0;
-        let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
-        resvg::render(
-            &tree,
-            resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy),
-            &mut pixmap.as_mut(),
-        );
-        // tiny-skia hands back premultiplied RGBA.
-        let mut bgra = pixmap.take();
-        for pixel in bgra.chunks_exact_mut(4) {
-            premultiplied_rgba_to_straight_bgra(pixel);
-        }
-        Some(Rasterised { size: px, bgra })
+        let bytes = std::fs::read(path).map_err(|_| Miss::Lasting)?;
+        // In a process of its own: a theme is not vouched for either.
+        let picture = crate::svg_helper::ICONS.draw(bytes, px)?;
+        Ok(Rasterised {
+            size: px,
+            bgra: picture.bgra,
+        })
     } else {
-        let decoded = image::ImageReader::open(path).ok()?.decode().ok()?;
+        let decoded = image::ImageReader::open(path)
+            .ok()
+            .and_then(|reader| reader.decode().ok())
+            .ok_or(Miss::Lasting)?;
         let mut rgba = decoded.into_rgba8();
         if rgba.width() != px || rgba.height() != px {
             rgba = image::imageops::resize(&rgba, px, px, image::imageops::FilterType::Lanczos3);
@@ -175,21 +183,7 @@ pub(crate) fn rasterise(path: &Path, px: u32) -> Option<Rasterised> {
         for pixel in bgra.chunks_exact_mut(4) {
             pixel.swap(0, 2);
         }
-        Some(Rasterised { size: px, bgra })
-    }
-}
-
-/// The same conversion `gpui` applies to its own SVG rasterisations
-/// (`gpui::color::swap_rgba_pa_to_bgra`): un-premultiply, then swap to
-/// BGRA byte order.
-fn premultiplied_rgba_to_straight_bgra(pixel: &mut [u8]) {
-    pixel.swap(0, 2);
-    let alpha = pixel[3];
-    if alpha > 0 && alpha < 255 {
-        let a = f32::from(alpha) / 255.0;
-        for channel in &mut pixel[..3] {
-            *channel = (f32::from(*channel) / a).min(255.0) as u8;
-        }
+        Ok(Rasterised { size: px, bgra })
     }
 }
 
@@ -223,7 +217,11 @@ pub struct IconCache {
     /// Images evicted by [`Self::insert`], waiting for `App::drop_image`
     /// (the cache has no `App` of its own; see [`Self::take_evicted`]).
     evicted: Vec<Arc<RenderImage>>,
+    /// [`rasterise`], except in a test.
+    rasterise: Rasterise,
 }
+
+type Rasterise = fn(&Path, u32) -> Result<Rasterised, Miss>;
 
 impl Global for IconCache {}
 
@@ -246,6 +244,7 @@ impl IconCache {
             pending: std::collections::HashSet::new(),
             tick: 0,
             evicted: Vec::new(),
+            rasterise,
         }
     }
 
@@ -366,18 +365,32 @@ impl IconCache {
         self.pending.insert(key.clone());
         let tables = self.tables.clone();
         let names = names.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Option<Rasterised>>();
-        self.tokio_handle.spawn(async move {
-            let result = tables.get().and_then(|tables| {
-                let path = tables.resolver().locate_first(&names, logical_px, scale)?;
-                rasterise(&path, px)
-            });
-            let _ = tx.send(result);
-        });
+        let handle = self.tokio_handle.clone();
+        let rasterise = self.rasterise;
         cx.spawn(async move |cx| {
-            let result = rx.await.unwrap_or(None);
+            let mut tried = false;
+            let image = loop {
+                let (tables, names) = (tables.clone(), names.clone());
+                // Waits for the SVG helper, so not on one of the runtime's
+                // workers.
+                let load = handle.spawn_blocking(move || {
+                    let path = tables
+                        .get()
+                        .and_then(|t| t.resolver().locate_first(&names, logical_px, scale))
+                        .ok_or(Miss::Lasting)?;
+                    rasterise(&path, px)
+                });
+                match load.await.unwrap_or(Err(Miss::Lasting)) {
+                    Ok(icon) => break icon.into_render_image().map(Arc::new),
+                    // `key` stays pending meanwhile: no frame asks again.
+                    Err(Miss::Passing) if !tried => {
+                        tried = true;
+                        cx.background_executor().timer(RETRY_AFTER).await;
+                    }
+                    Err(_) => break None,
+                }
+            };
             let _ = cx.update(|cx| {
-                let image = result.and_then(Rasterised::into_render_image).map(Arc::new);
                 cx.update_global::<IconCache, ()>(|cache, cx| {
                     cache.insert(key, image);
                     // Evicted images must leave the sprite atlas too.
@@ -532,14 +545,100 @@ mod tests {
         assert_eq!(out.size, 16);
         assert_eq!(&out.bgra[..4], &[255, 0, 0, 255], "opaque blue as BGRA");
 
-        assert!(rasterise(&dir.path().join("missing.svg"), 16).is_none());
+        assert!(rasterise(&dir.path().join("missing.svg"), 16).is_err());
         let xpm = dir.path().join("old.xpm");
         std::fs::write(&xpm, b"/* XPM */").unwrap();
-        assert!(
-            rasterise(&xpm, 16).is_none(),
-            "no XPM decoder, a clean miss"
-        );
-        assert!(rasterise(&svg, 0).is_none());
+        assert!(rasterise(&xpm, 16).is_err(), "no XPM decoder, a clean miss");
+        assert!(rasterise(&svg, 0).is_err());
+    }
+
+    /// An icon that fails in passing, on a busy machine say, comes later;
+    /// one that can't be drawn is asked for once.
+    #[gpui::test]
+    fn a_passing_miss_is_tried_once_more(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COMES_LATER: AtomicUsize = AtomicUsize::new(0);
+        static NEVER_WORKS: AtomicUsize = AtomicUsize::new(0);
+        static INVALID: AtomicUsize = AtomicUsize::new(0);
+        fn load(path: &Path, px: u32) -> Result<Rasterised, Miss> {
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            let (count, miss) = match name {
+                "comes-later" => (&COMES_LATER, Miss::Passing),
+                "never-works" => (&NEVER_WORKS, Miss::Passing),
+                _ => (&INVALID, Miss::Lasting),
+            };
+            if count.fetch_add(1, Ordering::Relaxed) == 1 && name == "comes-later" {
+                let bgra = vec![0; (px * px * 4) as usize];
+                return Ok(Rasterised { size: px, bgra });
+            }
+            Err(miss)
+        }
+
+        let theme = tempfile::tempdir().unwrap();
+        let root = theme.path().join("Fixture");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(
+            root.join("index.theme"),
+            "[Icon Theme]\nName=Fixture\nDirectories=a\n\n[a]\nSize=16\nType=Fixed\n",
+        )
+        .unwrap();
+        let icons = ["comes-later", "never-works", "invalid"];
+        for name in icons {
+            std::fs::write(root.join(format!("a/{name}.svg")), "").unwrap();
+        }
+        let rt = runtime();
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let resolver = IconResolver::new("Fixture", vec![theme.path().to_path_buf()]);
+            let tables = IconTables::from_parts(MimeDb::default(), resolver);
+            let mut cache = IconCache::with_tables(rt.handle().clone(), tables, 1 << 20);
+            cache.rasterise = load;
+            cx.set_global(cache);
+        });
+        // A frame: asks for every icon that is not known yet.
+        let frame = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                for name in icons {
+                    let names = Arc::new(vec![name.to_string()]);
+                    cx.update_global::<IconCache, _>(|cache, cx| {
+                        cache.get_or_load(&Arc::from(name), &names, 16, 1, cx);
+                    });
+                }
+            });
+        };
+        let known = |cx: &mut gpui::TestAppContext, count: usize| {
+            let started = std::time::Instant::now();
+            while cx.update(|cx| cx.global::<IconCache>().len()) != count {
+                assert!(started.elapsed().as_secs() < 10, "not {count} known");
+                frame(cx);
+                cx.run_until_parked();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let counts = || [&COMES_LATER, &NEVER_WORKS, &INVALID].map(|c| c.load(Ordering::Relaxed));
+
+        known(cx, 1);
+        while counts() != [1, 1, 1] {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Both must have got to their timer before the clock moves.
+        for _ in 0..10 {
+            frame(cx);
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(counts(), [1, 1, 1], "tried again at once");
+        cx.executor().advance_clock(RETRY_AFTER);
+        known(cx, 3);
+        cx.executor().advance_clock(RETRY_AFTER * 3);
+        frame(cx);
+        cx.run_until_parked();
+        assert_eq!(counts(), [2, 2, 1]);
+        cx.update(|cx| {
+            let cache = cx.global::<IconCache>();
+            assert!(cache.contains("comes-later"));
+            assert_eq!(cache.image_count(), 1);
+        });
     }
 
     #[test]
