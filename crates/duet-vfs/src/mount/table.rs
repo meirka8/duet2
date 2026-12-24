@@ -11,7 +11,7 @@ use duet_types::{Caps, ErrorKind, MountId, Result, Scheme, Timestamp, VPath, Vfs
 use tokio::runtime::Handle;
 
 use super::canon::canonical_mount;
-use super::provider::{MountOptions, MountProvider, MountSource, ParsedIndex};
+use super::provider::{MountOptions, MountProvider, MountSource, ParsedIndex, SecretSource};
 use super::spill::{self, PendingRemovals, SpillArea, SpillFile};
 use crate::FileSystem;
 use crate::local::is_ui_thread;
@@ -148,6 +148,8 @@ struct Inner {
     spill: Arc<SpillArea>,
     pending: PendingRemovals,
     handle: Option<Handle>,
+    /// See [`MountTable::set_secret_source`].
+    secrets: Mutex<Option<Arc<dyn SecretSource>>>,
 }
 
 impl Inner {
@@ -155,6 +157,10 @@ impl Inner {
         // A panic while holding the lock leaves plain bookkeeping behind;
         // keep serving rather than poisoning every caller.
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn secret_source(&self) -> MutexGuard<'_, Option<Arc<dyn SecretSource>>> {
+        self.secrets.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Drops `remains` off the UI thread: on the runtime's blocking pool
@@ -315,12 +321,23 @@ impl MountTable {
                 spill,
                 pending,
                 handle,
+                secrets: Mutex::new(None),
             }),
         }
     }
 
     pub fn config(&self) -> &MountTableConfig {
         &self.inner.config
+    }
+
+    /// Sets where mounts opened without a source of their own
+    /// (`MountOptions::secrets`) get passwords: the router's opens carry
+    /// none. Meant for a source that answers at once, such as
+    /// [`super::PasswordCache`]; one that asks the user would stall every
+    /// call. Set it before opening mounts: a mount keeps the source it was
+    /// opened with. [`Self::shutdown`] clears and removes it.
+    pub fn set_secret_source(&self, source: Option<Arc<dyn SecretSource>>) {
+        *self.inner.secret_source() = source;
     }
 
     /// Registers the filesystem serving a root mount (`MountId::local()`
@@ -409,8 +426,8 @@ impl MountTable {
         })
     }
 
-    /// [`Self::mount_with`] with default options: no secrets (an
-    /// encrypted container fails with `NeedsPassword`), not cancellable.
+    /// [`Self::mount_with`] with default options: secrets from the table's
+    /// source if one is set, not cancellable.
     pub async fn mount(&self, id: &MountId, holder: &'static str) -> Result<MountLease> {
         self.mount_with(id, holder, MountOptions::default()).await
     }
@@ -702,6 +719,9 @@ impl MountTable {
     ) -> Result<MountSource> {
         let mut options = options.clone();
         options.scratch = super::scratch::ScratchSpace::of(self.inner.spill.clone());
+        if options.secrets.is_none() {
+            options.secrets = self.inner.secret_source().clone();
+        }
         let options = &options;
         Ok(match spill {
             Some(file) => {
@@ -830,10 +850,15 @@ impl MountTable {
         self.inner.spill.root()
     }
 
-    /// Drops the index cache and removes this instance's spill directory.
+    /// Forgets the passwords of the table's secret source, drops the index
+    /// cache and removes this instance's spill directory.
     /// For shutdown, from the blocking pool: live mounts that still read
     /// from a spill file lose it.
     pub fn shutdown(&self) {
+        let secrets = self.inner.secret_source().take();
+        if let Some(s) = secrets {
+            s.clear();
+        }
         let cache = std::mem::take(&mut self.inner.lock().cache);
         drop(cache);
         self.reap();

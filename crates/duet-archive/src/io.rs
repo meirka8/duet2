@@ -61,6 +61,11 @@ impl RangeReader {
         self.len
     }
 
+    /// The position the next read starts at.
+    pub(crate) fn position(&self) -> u64 {
+        self.pos
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

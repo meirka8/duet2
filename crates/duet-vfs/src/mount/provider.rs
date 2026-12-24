@@ -9,7 +9,7 @@
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MountId, Result, VPath, VfsError};
@@ -71,12 +71,20 @@ impl CancelToken {
 /// capacity, spare bytes included -- after copying. A provider that
 /// derives a key from the secret (PBKDF2/AES key schedules) must hold the
 /// derived key in `zeroize::Zeroizing` too.
-pub struct Secret(Zeroizing<Box<[u8]>>);
+pub struct Secret {
+    bytes: Zeroizing<Box<[u8]>>,
+    /// See [`Secret::serial`].
+    serial: u64,
+}
 
 impl Secret {
     /// Copies `bytes` into a new secret. The caller wipes its own copy.
     pub fn from_slice(bytes: &[u8]) -> Self {
-        Secret(Zeroizing::new(Box::from(bytes)))
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Secret {
+            bytes: Zeroizing::new(Box::from(bytes)),
+            serial: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
     /// Moves the content of `bytes` into a new secret and wipes `bytes`,
@@ -88,7 +96,23 @@ impl Secret {
     }
 
     pub fn expose(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// Which secret this is: unique per one built, the same for a
+    /// [`Self::duplicate`]. Names it in [`SecretSource::reject`] without
+    /// the bytes; says nothing about them.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Another copy of the same secret (same [`Self::serial`]), for a
+    /// source that hands one out and keeps one.
+    pub fn duplicate(&self) -> Secret {
+        Secret {
+            bytes: Zeroizing::new(Box::from(self.expose())),
+            serial: self.serial,
+        }
     }
 }
 
@@ -103,18 +127,34 @@ impl fmt::Debug for Secret {
 #[async_trait]
 pub trait SecretSource: Send + Sync {
     /// A secret for `mount`. `attempt` counts from 0; it grows after each
-    /// `BadPassword`. `None` means the user declined: the provider then
-    /// fails with `ErrorKind::NeedsPassword`. Build the result with
+    /// `BadPassword`. `None` means there is no (other) one, or the user
+    /// declined: the provider then fails with `ErrorKind::NeedsPassword`,
+    /// or `BadPassword` if an earlier attempt was wrong. Providers give up
+    /// after a few attempts whatever the source says. Build the result with
     /// [`Secret::take`] from the buffer the password was typed into, so
     /// that buffer is wiped too.
     async fn secret(&self, mount: &MountId, attempt: u32) -> Option<Secret>;
+
+    /// The secret with this [`Secret::serial`] passed `mount`'s quick
+    /// check, but the data it decrypted then failed its integrity check:
+    /// it is wrong, or the file is damaged. A source that remembers
+    /// secrets drops it (and only it), so the next open asks again. Called
+    /// from inside a read: must not block.
+    fn reject(&self, mount: &MountId, serial: u64) {
+        let _ = (mount, serial);
+    }
+
+    /// Forgets every remembered secret. Called by the table's shutdown.
+    fn clear(&self) {}
 }
 
 /// Per-open options: how to get a secret and how to cancel.
 #[derive(Clone, Default)]
 pub struct MountOptions {
-    /// Where an encrypted container's provider gets its password. `None`:
-    /// an encrypted container fails with `ErrorKind::NeedsPassword`.
+    /// Where an encrypted container's provider gets its password, for as
+    /// long as the mount lives. `None`: the table's own source
+    /// ([`super::MountTable::set_secret_source`]); without one, encrypted
+    /// data fails with `ErrorKind::NeedsPassword`.
     pub secrets: Option<Arc<dyn SecretSource>>,
     /// Cancels the open (parse and spill).
     pub cancel: CancelToken,

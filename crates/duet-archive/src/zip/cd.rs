@@ -345,8 +345,19 @@ pub(crate) struct Extras<'a> {
     /// Info-ZIP Unix UID/GID (0x7875).
     pub uid: Option<u32>,
     pub gid: Option<u32>,
-    /// WinZip AES (0x9901): key strength and the real compression method.
-    pub aes: Option<(u8, u16)>,
+    /// WinZip AES (0x9901).
+    pub aes: Option<AesExtra>,
+}
+
+/// The WinZip AES extra field (0x9901).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AesExtra {
+    /// 1 (AE-1: the header's CRC-32 is real) or 2 (AE-2: it is not used).
+    pub version: u16,
+    /// 1, 2, 3 for 128, 192, 256-bit keys.
+    pub strength: u8,
+    /// The compression method inside the encryption.
+    pub method: u16,
 }
 
 /// Why a header was refused.
@@ -399,12 +410,17 @@ pub(crate) fn parse_extras<'a>(extra: &'a [u8], raw_name: &[u8]) -> Result<Extra
             }
             0x9901 => {
                 let mut f = Le::new(data);
-                let _vendor_version = f.u16();
+                let version = f.u16();
                 let vendor = f.bytes(2);
                 if vendor == Some(b"AE")
-                    && let (Some(strength), Some(method)) = (f.u8(), f.u16())
+                    && let (Some(version), Some(strength), Some(method)) =
+                        (version, f.u8(), f.u16())
                 {
-                    out.aes = Some((strength, method));
+                    out.aes = Some(AesExtra {
+                        version,
+                        strength,
+                        method,
+                    });
                 }
             }
             _ => {}
@@ -497,6 +513,7 @@ pub(crate) fn resolve_zip64(f: &CdFixed, zip64: Option<&[u8]>) -> Result<Sizes, 
 pub(crate) struct LocalFixed {
     pub flags: u16,
     pub method: u16,
+    pub dos_time: u16,
     pub crc32: u32,
     pub csize: u32,
     pub usize: u32,
@@ -512,11 +529,12 @@ pub(crate) fn parse_local(b: &[u8; LFH_LEN]) -> Option<LocalFixed> {
     let _needed = r.u16()?;
     let flags = r.u16()?;
     let method = r.u16()?;
-    let _time = r.u16()?;
+    let dos_time = r.u16()?;
     let _date = r.u16()?;
     Some(LocalFixed {
         flags,
         method,
+        dos_time,
         crc32: r.u32()?,
         csize: r.u32()?,
         usize: r.u32()?,

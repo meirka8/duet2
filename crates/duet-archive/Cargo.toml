@@ -37,6 +37,16 @@ tracing.workspace = true
 flate2 = "1.1"
 crc32fast = "1.5"
 deflate64 = "0.1.12"
+# zip member decryption (`src/zip/crypto.rs`): WinZip AES is AES-CTR with
+# PBKDF2-HMAC-SHA1 keys and an HMAC-SHA1 code. RustCrypto, on the digest
+# 0.10 / cipher 0.4 generation the graph already holds (gpui's keyring
+# client); only `ctr` and `sha1` are new to it. `zeroize` wipes the keys.
+aes = { version = "0.8.4", features = ["zeroize"] }
+ctr = { version = "0.9.2", features = ["zeroize"] }
+hmac = "0.12.1"
+pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"] }
+sha1 = { version = "0.10", default-features = false }
+zeroize = "1.9"
 # T-6.1.4 codecs. gzip: zlib-rs's C API directly, not `flate2`, because
 # zran-style random access needs `inflatePrime` / `inflateSetDictionary`,
 # which `flate2` does not expose. Pure Rust.
@@ -64,6 +74,8 @@ bzip2 = "0.6"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 zstd = { version = "0.14", default-features = false }
 tar = { version = "0.4", default-features = false }
+# Captures log output: no password in it.
+tracing-subscriber.workspace = true
 duet-vfs = { path = "../duet-vfs", features = ["test-backends", "conformance"] }
 
 
