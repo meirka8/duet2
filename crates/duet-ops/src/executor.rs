@@ -3706,8 +3706,18 @@ async fn swap_back(
     mine: (u64, u64),
     own: bool,
 ) -> Result<StepAttempt> {
+    // Swapped back only if the copy is at `from` again: what is at `dest`
+    // may have changed since (inode numbers that moved inside the window,
+    // or another program), and then it is not this step's to touch.
     let swapped = match ctx.fs.rename(from, dest, RenameFlags::EXCHANGE).await {
-        Ok(()) => Ok(()),
+        Ok(()) => match ctx.fs.entry_identity(from).await {
+            Ok(id) if inode_of(&id) == Some(mine) => Ok(()),
+            Ok(_) => Err(Box::new(VfsError::new(
+                ErrorKind::Conflict,
+                "what came back is not this item's copy",
+            ))),
+            Err(e) => Err(e),
+        },
         // Its answer may have been lost: the copy back at `from` says.
         Err(e) => match ctx.fs.entry_identity(from).await {
             Ok(id) if inode_of(&id) == Some(mine) => Ok(()),

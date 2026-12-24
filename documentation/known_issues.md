@@ -666,7 +666,10 @@ keeps its source. What is left:
   also killed in the instant between the swap and the swap back,
   recovery removes the partial and with it that file
   (`docs/crash-safety.md`, `CopyFile` row 5c). Not reproduced outside the
-  test that forces it.
+  test that forces it. The allowlist is what keeps vfat and exFAT out:
+  an inode renumbered inside the swap window defeats every check by
+  inode number (forced in a test, a move then lost a twin in 9 of 40
+  runs), so those filesystems keep the folder turn.
 - **A folder renumbered while a twin holds its replace turn.** The turn
   is keyed by the destination folder's identity and re-probed once held,
   but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)
