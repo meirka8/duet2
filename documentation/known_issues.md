@@ -1737,6 +1737,8 @@ that does not do yet is the next section.
   archive changed" until it is refreshed (F2). No wrong data is read.
 - **While a tar is open its file is held open,** so another program's
   unmount of that drive can be refused. Duet's own unmount closes it first.
+  A 7z's is held for a minute after a file in it was read, and for as long
+  as the viewer shows one.
 - **Zip times without a time zone are shown as stored,** times on disk as
   UTC, so the same file can differ by the zone's offset.
 - **A command typed while `cd` is still on its way waits for it** and runs
@@ -2023,6 +2025,45 @@ listings add at planning; forward `confined` through the test wrappers.
 - **A member whose local header disagrees with the central directory**
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
+
+## T-6.1.5 (read): what the 7z backend does not do yet
+
+**Found during:** T-6.1.5 read part, 7z half (branch
+`feature/phase-6-7z-rar-read`, 2026-12-25, Phase 6 plan B8). RAR is the
+second half; writing 7z is B13.
+
+- **There is no password prompt yet,** as for zip. An archive whose names
+  are encrypted (`7z -mhe=on`) does not open at all and says it is
+  password-protected; in the others, the encrypted files do.
+- **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
+  They are listed, and opening one names the method. 7-Zip uses these in a
+  7z only when told to (Brotli and LZ4 come from modified versions). The
+  list does not show beforehand which files that concerns. A block that
+  needs more than 1152 MiB of memory to unpack is refused the same way
+  (`-md=1536m`), and so is a zstd one with a window over 128 MiB.
+- **Split archives (`.7z.001`) and self-extracting ones (`.exe`) do not
+  open.** The first part of a split one says what it is.
+- **The first look at a file deep in a large solid block takes a while:**
+  everything before it in the block is unpacked first. Reading files in the
+  archive's order, as a copy does, unpacks each block once. A file read
+  again, or backwards, is kept in the cache folder as it is unpacked
+  (T-6.1.4, up to 256 MiB per file), an encrypted one never: going back in
+  that unpacks its block again.
+- **How soon a wrong password shows.** 7z has no quick check. A new
+  password is tried on the file that takes the least unpacking, up to
+  16 MiB, before the first file is read. If there is none, the verdict
+  comes at the end of the file as "wrong password or damaged file", and the
+  password is asked for again. An archive whose files have different
+  passwords takes one at a time; where a large block and a small one
+  differ, the large one's password can be refused because it does not open
+  the small one.
+- **Symbolic links whose target cannot be read cheaply are not shown** and
+  count as hidden: encrypted ones, those in a block Duet cannot unpack, and
+  those behind more than 256 MiB of other data (or of decoder memory, all
+  in all).
+- **A name that is not valid UTF-16 refuses the whole archive.** Windows
+  allows such names; they are very rare.
+- **Times are exact, owners are not stored** (a limit of the format).
 
 ## T-6.1.4: what the tar family does not do yet
 

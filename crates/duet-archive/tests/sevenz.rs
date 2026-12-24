@@ -1,0 +1,838 @@
+// SPDX-License-Identifier: MIT
+//! 7z reading (T-6.1.5): archives by 7-Zip itself, solid blocks read in one
+//! pass, passwords, hostile headers, decoder memory and lifetime, and the
+//! read-only conformance suite.
+
+mod common;
+mod sevenz_support;
+mod tar_util;
+mod zip_crypto_support;
+mod zip_support;
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use common::*;
+use duet_archive::sevenz::{MIN_CHARGE, SevenZFormat};
+use duet_archive::zip::WrongPasswordOrDamaged;
+use duet_archive::{ArchiveFormat, ArchiveLimits, Formats, RejectReason};
+use duet_types::{Caps, EntryKind, ErrorKind, MountId, Timestamp, UnixPathBuf, VPath, VfsError};
+use duet_vfs::FileSystem;
+use duet_vfs::memfs::MemFs;
+use duet_vfs::mount::{CancelToken, MountOptions, PasswordCache, Secret, SecretSource};
+use sevenz_support::*;
+use tar_util::pattern;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use zip_crypto_support::{Live, LiveFs};
+
+macro_rules! conformance {
+    ($($m:ident => $place:expr, $solid:expr;)*) => {$(
+        mod $m {
+            #[allow(unused_imports)]
+            use super::*;
+            duet_vfs::read_only_conformance!(SevenZBackend { place: $place, solid: $solid });
+        }
+    )*};
+}
+
+conformance! {
+    solid_local => Place::Local, true;
+    solid_mem => Place::Mem, true;
+    solid_spilled => Place::MemSpilled, true;
+    solid_in_7z => Place::Nested, true;
+    blocks_local => Place::Local, false;
+}
+
+// ------------------------------------------------------------ helpers
+
+/// Polls `f` once; whether it is not done.
+async fn pending<F: Future>(mut f: std::pin::Pin<&mut F>) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx).is_pending())).await
+}
+
+fn many(n: usize, size: usize) -> Vec<(String, Vec<u8>)> {
+    (0..n)
+        .map(|i| (format!("d/f{i:03}"), pattern(size, i as u64 + 1)))
+        .collect()
+}
+
+fn solid(members: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let e = members.iter().map(|(n, d)| E::file(n, d.clone())).collect();
+    sevenz(&[B::lzma2(e)])
+}
+
+/// What `tests/fixtures/sevenz` holds.
+fn expected() -> [(&'static str, Vec<u8>); 4] {
+    let mut text = Vec::new();
+    for i in 0..2000 {
+        text.extend(format!("line {i} of the first file\n").bytes());
+    }
+    let mut code = Vec::new();
+    for i in 0..3000u32 {
+        code.extend([0x55, 0x48, 0x89, 0xe5, 0xe8]);
+        // The length after the five bytes above, plus what is left of it.
+        let to = ((i % 7) * 4096).wrapping_sub(code.len() as u32 - 5 + 9);
+        code.extend(to.to_le_bytes());
+        code.extend([(i % 251) as u8, 0xc3]);
+    }
+    [
+        ("a.txt", text),
+        ("dir/code.bin", code),
+        ("empty", Vec::new()),
+        ("dir/żółć.txt", "zażółć gęślą jaźń\n".into()),
+    ]
+}
+
+fn root() -> VPath {
+    nested("sevenz", vp("sftp://host/t.7z"))
+}
+
+fn below(root: &VPath, path: &str) -> VPath {
+    path.split('/')
+        .fold(root.clone(), |p, name| p.join(name).unwrap())
+}
+
+fn put(bytes: &[u8]) -> World {
+    let w = World::plain();
+    w.remote.put("/t.7z", bytes);
+    w
+}
+
+async fn read(fs: &dyn FileSystem, name: &str) -> std::io::Result<Vec<u8>> {
+    let mut r = fs
+        .open_read(&below(&root(), name))
+        .await
+        .map_err(std::io::Error::other)?;
+    let mut v = Vec::new();
+    r.read_to_end(&mut v).await?;
+    Ok(v)
+}
+
+fn cache(password: &str) -> PasswordCache {
+    let c = PasswordCache::new();
+    let mount = root().mount().clone();
+    c.set(&mount, Secret::from_slice(password.as_bytes()))
+        .unwrap();
+    c
+}
+
+// ------------------------------------------------- 7-Zip's archives
+
+#[tokio::test]
+async fn archives_by_7zip_open() {
+    for name in ["solid", "nonsolid", "ppmd", "bcj2", "bzip2", "copy"] {
+        let w = put(&fixture(&format!("{name}.7z")));
+        let tab = w.table.mount(root().mount(), "tab").await.unwrap();
+        assert_eq!(tab.hidden_members(), 0, "{name}");
+        for (path, want) in expected() {
+            assert!(read(&*w.vfs, path).await.unwrap() == want, "{name}: {path}");
+        }
+        let stat = |p: &'static str, follow| {
+            let vfs = w.vfs.clone();
+            async move { vfs.stat(&below(&root(), p), follow).await.unwrap() }
+        };
+        let a = stat("a.txt", false).await;
+        assert_eq!(a.mode, Some(0o640));
+        assert_eq!(a.modified, Some(Timestamp::new(1_700_000_000, 0)));
+        assert_eq!(stat("dir/none", false).await.kind, EntryKind::Directory);
+        assert_eq!(stat("empty", false).await.kind, EntryKind::File);
+        let link = stat("link", false).await;
+        assert_eq!(link.kind, EntryKind::Symlink);
+        assert_eq!(link.symlink_target.as_deref(), Some("dir/code.bin"));
+        assert_eq!(stat("link", true).await.size, 33_000, "{name}");
+        let caps = w.vfs.caps_for(&below(&root(), "a.txt"));
+        assert_eq!(caps.contains(Caps::CHEAP_SEEK), name == "copy", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_method_without_decoder_lists_and_says_its_name() {
+    let raw = Raw::new(&fixture("deflate.7z")).await;
+    let e = raw.try_open("a.txt").await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::Fatal);
+    assert!(e.message().to_lowercase().contains("deflate"), "{e}");
+    // The link's target cannot be known.
+    assert_eq!(raw.index.rejected_total(), 1);
+
+    let mut b = B::copy(vec![E::file("x", "data")]);
+    b.id = vec![4, 1, 9];
+    let e = Raw::new(&sevenz(&[b.clone()])).await.try_open("x").await;
+    assert!(e.err().unwrap().message().contains("Deflate64"));
+    b.id = vec![0x7f, 0x0a];
+    let e = Raw::new(&sevenz(&[b])).await.try_open("x").await;
+    assert!(e.err().unwrap().message().contains("number 7f0a"));
+}
+
+#[tokio::test]
+async fn detection() {
+    let f = Formats::builtin();
+    assert_eq!(f.detect(&fixture("solid.7z"), Some("x")), Some("sevenz"));
+    assert_eq!(f.detect(b"", Some("X.7Z")), Some("sevenz"));
+    assert_eq!(f.detect(b"7z", Some("x")), None);
+}
+
+// ------------------------------------------------- one pass per block
+
+#[tokio::test]
+async fn reading_a_solid_block_in_order_unpacks_it_once() {
+    let members = many(200, 40_000);
+    let total: u64 = members.iter().map(|(_, d)| d.len() as u64).sum();
+    let raw = Raw::new(&solid(&members)).await;
+    assert_eq!(raw.state.decoded_bytes(), 0, "listing unpacks nothing");
+    for (name, data) in &members {
+        assert!(&raw.read(name).await == data, "{name}");
+    }
+    assert_eq!(raw.state.decoded_bytes(), total);
+    assert_eq!(raw.state.decoders_started(), 1);
+
+    // Every tenth, and only the start of each: still one pass.
+    let raw = Raw::new(&solid(&members)).await;
+    for (name, data) in members.iter().step_by(10) {
+        let mut buf = [0u8; 100];
+        raw.open(name).await.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf[..], data[..100], "{name}");
+    }
+    assert!(raw.state.decoded_bytes() <= total);
+    assert_eq!(raw.state.decoders_started(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_reads_of_a_block_get_their_own_bytes() {
+    let members = Arc::new(many(48, 150_000));
+    let total: u64 = members.iter().map(|(_, d)| d.len() as u64).sum();
+    let raw = Arc::new(Raw::new(&solid(&members)).await);
+    let next = Arc::new(AtomicU32::new(0));
+    let tasks: Vec<_> = (0..4)
+        .map(|_| {
+            let (raw, members, next) = (raw.clone(), members.clone(), next.clone());
+            tokio::spawn(async move {
+                while let Some((name, data)) =
+                    members.get(next.fetch_add(1, Ordering::Relaxed) as usize)
+                {
+                    assert!(&raw.read(name).await == data, "{name}");
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    // Each reader's decoder may pass over the whole block, no more.
+    let decoded = raw.state.decoded_bytes();
+    assert!(decoded <= 4 * total, "{decoded} of {total}");
+}
+
+#[tokio::test]
+async fn seeks_read_the_right_bytes_and_going_back_is_kept() {
+    let members = many(6, 3 << 20);
+    let raw = Raw::new(&solid(&members)).await;
+    let (name, data) = &members[4];
+    let mut r = raw.open(name).await;
+    let mut at = |pos: usize| {
+        let want = data[pos..(pos + 1000).min(data.len())].to_vec();
+        (pos as u64, want)
+    };
+    let places = [2 << 20, 100, 3 << 19, (3 << 20) - 500, 0, 1 << 20].map(&mut at);
+    for (pos, want) in &places {
+        r.seek(std::io::SeekFrom::Start(*pos)).await.unwrap();
+        let mut buf = vec![0; want.len()];
+        r.read_exact(&mut buf).await.unwrap();
+        assert!(&buf == want, "at {pos}");
+    }
+    drop(r);
+    assert_eq!(raw.state.spill_files(), 1);
+    // All of it is in the spill file now.
+    let decoded = raw.state.decoded_bytes();
+    assert!(&raw.read(name).await == data);
+    assert_eq!(raw.state.decoded_bytes(), decoded);
+}
+
+#[tokio::test]
+async fn stored_members_are_read_in_place_and_checked() {
+    let data = pattern(500_000, 9);
+    let mut bad = E::file("bad", pattern(5000, 3));
+    bad.crc = Some(1);
+    let raw = Raw::new(&sevenz(&[B::copy(vec![
+        E::file("a", "first"),
+        E::file("b", data.clone()),
+        bad,
+    ])]))
+    .await;
+    assert!(raw.read("b").await == data);
+    let mut r = raw.open("b").await;
+    r.seek(std::io::SeekFrom::Start(499_990)).await.unwrap();
+    let mut tail = Vec::new();
+    r.read_to_end(&mut tail).await.unwrap();
+    assert_eq!(tail, data[499_990..]);
+    assert!(raw.try_read("bad").await.is_err());
+    assert_eq!(raw.state.decoders_started(), 0);
+}
+
+// ------------------------------------------------------------ damage
+
+#[tokio::test]
+async fn one_bad_checksum_does_not_lose_the_files_after_it() {
+    let members = many(5, 300_000);
+    let mut e: Vec<E> = members.iter().map(|(n, d)| E::file(n, d.clone())).collect();
+    e[1].crc = Some(0xdead_beef);
+    let raw = Raw::new(&sevenz(&[B::lzma2(e)])).await;
+    let mut r = raw.open(&members[1].0).await;
+    let mut got = Vec::new();
+    let err = r.read_to_end(&mut got).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    assert!(got.len() < 300_000, "the last bytes are held back");
+    // The same after seeking to the end, where nothing else was asked for.
+    let mut r = raw.open(&members[1].0).await;
+    r.seek(std::io::SeekFrom::End(-1)).await.unwrap();
+    assert!(r.read_u8().await.is_err());
+    let started = raw.state.decoders_started();
+    for (i, (name, data)) in members.iter().enumerate() {
+        let got = raw.try_read(name).await;
+        assert_eq!(got.ok().as_ref() == Some(data), i != 1, "{i}");
+    }
+    assert_eq!(raw.state.decoders_started(), started + 1);
+}
+
+#[tokio::test]
+async fn a_block_with_more_data_than_declared_is_damaged() {
+    let mut b = B::lzma2(vec![E::file("a", "12345"), E::file("b", "6789")]);
+    b.packed = lzma2(b"123456789 and more");
+    let raw = Raw::new(&sevenz(&[b])).await;
+    assert_eq!(raw.read("a").await, b"12345");
+    let e = raw.try_read("b").await.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+}
+
+#[tokio::test]
+async fn a_block_damaged_in_the_middle_is_not_unpacked_again_and_again() {
+    let members = many(60, 100_000);
+    let mut bytes = solid(&members);
+    // Half of the packed stream.
+    let at = bytes.len() / 2;
+    bytes[at..at + 2000].fill(0xff);
+    let raw = Raw::new(&bytes).await;
+    let mut good = 0;
+    for (name, data) in &members {
+        match raw.try_read(name).await {
+            Ok(d) => {
+                assert!(&d == data, "{name}");
+                good += 1;
+            }
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}"),
+        }
+    }
+    assert!((10..50).contains(&good), "{good}");
+    assert!(raw.state.decoded_bytes() <= 6_000_000);
+    // A read that starts after the damage costs nothing either.
+    assert!(raw.state.decoders_started() <= 2);
+}
+
+#[tokio::test]
+async fn damaged_and_truncated_archives_never_yield_wrong_bytes() {
+    let want = expected();
+    for name in ["solid.7z", "ppmd.7z", "bcj2.7z", "bzip2.7z", "copy.7z"] {
+        let whole = fixture(name);
+        let step = (whole.len() / 60).max(1);
+        for at in (0..whole.len()).step_by(step) {
+            let mut flipped = whole.clone();
+            flipped[at] ^= 0x10;
+            for bytes in [flipped, whole[..at].to_vec()] {
+                let src = raw_source(&bytes, None);
+                let Ok(index) = index(&src, ArchiveLimits::DEFAULT).await else {
+                    continue;
+                };
+                let fmt = SevenZFormat::default();
+                let state = fmt.mount_state(&src, &index).unwrap();
+                for (path, data) in &want {
+                    let p = UnixPathBuf::new(&format!("/{path}")).unwrap();
+                    let Some(m) = index.lookup(&p, true).ok().and_then(|id| index.file(id)) else {
+                        continue;
+                    };
+                    let Ok(mut r) = fmt.open_member(&src, &state, m).await else {
+                        continue;
+                    };
+                    let mut v = Vec::new();
+                    if r.read_to_end(&mut v).await.is_ok() {
+                        assert!(&v == data, "{name}, byte {at}: {path}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ hostile
+
+#[tokio::test]
+async fn hostile_names_are_left_out() {
+    let names = ["../up", "/abs", "a/../../b", "C:/x", "a\\..\\..\\b", "ok"];
+    let mut e: Vec<E> = names.iter().map(|n| E::file(n, "x")).collect();
+    e.push(E::file("ok", "later"));
+    e.push(E::link("out", "../../etc/passwd"));
+    e.push(E::new("fifo", 0o010_644, ""));
+    let mut anti = E::file("gone", "");
+    anti.anti = true;
+    e.push(anti);
+    let raw = Raw::new(&sevenz(&[B::lzma2(e)])).await;
+    let reasons: Vec<_> = raw.index.rejected().iter().map(|r| &r.reason).collect();
+    assert_eq!(raw.index.rejected_total(), 7, "{reasons:?}");
+    assert!(reasons.contains(&&RejectReason::Shadowed));
+    assert!(reasons.contains(&&RejectReason::DeleteMarker));
+    assert_eq!(raw.read("ok").await, b"later");
+    let out = UnixPathBuf::new("/out").unwrap();
+    assert!(raw.index.lookup(&out, true).is_err(), "leads nowhere");
+    let fifo = UnixPathBuf::new("/fifo").unwrap();
+    let id = raw.index.lookup(&fifo, false).unwrap();
+    assert_eq!(raw.index.kind(id), EntryKind::Fifo);
+}
+
+#[tokio::test]
+async fn hostile_headers_are_refused() {
+    let ok = B::copy(vec![E::file("a", "12345"), E::file("b", "6789")]);
+
+    // Sizes that do not add up, and data outside the file.
+    let mut b = ok.clone();
+    b.unpacked = Some(3);
+    index_error(&sevenz(&[b])).await;
+    let head = sevenz_support::header(std::slice::from_ref(&ok));
+    let e = index_error(&container(b"12", &head)).await;
+    assert!(e.message().contains("past its end"), "{e}");
+
+    // A block that claims to grow a thousandfold and more.
+    let mut b = B::lzma2(vec![E::file("a", "12345")]);
+    b.unpacked = Some(1 << 38);
+    let e = index_error(&sevenz(&[b])).await;
+    assert!(e.message().contains("archive_max_ratio"), "{e}");
+
+    // The same in the shade of enough other data.
+    let mut b = B::lzma2(vec![E::file("a", "12345")]);
+    b.unpacked = Some(100 << 20);
+    let pad = B::copy(vec![E::file("pad", vec![1u8; 200_000])]);
+    let e = index_error(&sevenz(&[b, pad])).await;
+    assert!(e.message().contains("archive_max_ratio"), "{e}");
+
+    // More members than allowed.
+    let many = B::copy((0..50).map(|i| E::file(&format!("f{i}"), "x")).collect());
+    let limits = ArchiveLimits {
+        max_members: 49,
+        ..ArchiveLimits::DEFAULT
+    };
+    let e = index(&raw_source(&sevenz(&[many]), None), limits).await;
+    let e = e.map(|_| ()).unwrap_err();
+    assert!(e.message().contains("more than 49 entries"), "{e}");
+
+    // Counts nothing backs.
+    for at in 1..head.len() {
+        let mut h = head.clone();
+        h.splice(at..at + 1, [0xff; 9]);
+        let _ = index(
+            &raw_source(&container(b"123456789", &h), None),
+            ArchiveLimits::DEFAULT,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn an_archive_without_its_end_is_not_called_damaged() {
+    let whole = fixture("solid.7z");
+    let e = index_error(&whole[..whole.len() - 1]).await;
+    assert!(e.message().contains("its end is missing"), "{e}");
+
+    let mem = MemFs::new();
+    mem.put("/t.7z.001", &whole[..5000]);
+    let src = source(mem, "/t.7z.001", "sevenz");
+    let e = index(&src, ArchiveLimits::DEFAULT).await;
+    let e = e.map(|_| ()).unwrap_err();
+    assert!(e.message().contains("split archive"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_decoder_budget_bounds_how_many_there_are() {
+    let blocks: Vec<B> = (0..12)
+        .map(|i| {
+            B::lzma2(vec![
+                E::file(&format!("a{i}"), pattern(600_000, i)),
+                E::file(&format!("b{i}"), pattern(1000, i + 100)),
+            ])
+        })
+        .collect();
+    let fmt = SevenZFormat {
+        decoder_memory: 3 * MIN_CHARGE,
+        ..SevenZFormat::default()
+    };
+    let raw = Arc::new(Raw::with(&sevenz(&blocks), fmt, None).await);
+    let live = raw.state.live_decoders();
+    let tasks: Vec<_> = (0..12)
+        .map(|i| {
+            let raw = raw.clone();
+            tokio::spawn(async move {
+                assert!(raw.read(&format!("a{i}")).await == pattern(600_000, i));
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert!(raw.state.decoder_memory().peak() <= 3 * MIN_CHARGE);
+    assert!(live() <= 3, "{}", live());
+    assert!(raw.state.idle_decoders() > 0);
+
+    // They end with the mount.
+    drop(Arc::into_inner(raw).unwrap());
+    assert_eq!(live(), 0);
+}
+
+#[tokio::test]
+async fn links_beyond_the_budget_are_hidden() {
+    // A zstd block counts 130 MiB: two of them are over it.
+    let zstd = |n: &str| {
+        let mut b = B::copy(vec![E::link(n, "x")]);
+        b.packed = zstd::encode_all(&b"x"[..], 1).unwrap();
+        b.id = vec![4, 0xf7, 0x11, 1];
+        b.props = vec![1, 5, 1, 0, 0];
+        b
+    };
+    let long = "y".repeat(5000);
+    let raw = Raw::new(&sevenz(&[
+        zstd("first"),
+        zstd("second"),
+        B::lzma2(vec![E::link("long", &long), E::link("good", "target")]),
+    ]))
+    .await;
+    let rejected: Vec<_> = raw.index.rejected().iter().map(|r| &r.name[..]).collect();
+    assert_eq!(rejected, ["second", "long"]);
+}
+
+#[tokio::test]
+async fn a_cancelled_open_stops() {
+    let mut src = raw_source(&fixture("solid.7z"), None);
+    src.options.cancel = CancelToken::new();
+    src.options.cancel.cancel();
+    let e = index(&src, ArchiveLimits::DEFAULT).await;
+    assert_eq!(e.map(|_| ()).unwrap_err().kind(), ErrorKind::Retryable);
+}
+
+#[tokio::test]
+async fn a_dropped_read_leaves_the_mount_usable() {
+    let members = many(8, 2 << 20);
+    let raw = Raw::new(&solid(&members)).await;
+    for _ in 0..5 {
+        let mut r = raw.open(&members[7].0).await;
+        let mut buf = [0u8; 10];
+        // Polled once, so that the read is under way, then dropped.
+        let read = r.read(&mut buf);
+        tokio::pin!(read);
+        assert!(pending(read.as_mut()).await);
+    }
+    for (name, data) in &members {
+        assert!(&raw.read(name).await == data, "{name}");
+    }
+}
+
+// ------------------------------------------------------------ passwords
+
+#[tokio::test]
+async fn encrypted_members_ask_for_the_password_when_read() {
+    let w = put(&fixture("encrypted.7z"));
+    let _tab = w.table.mount(root().mount(), "tab").await.unwrap();
+    let a = below(&root(), "a.txt");
+    assert_eq!(w.vfs.stat(&a, false).await.unwrap().size, 54_890);
+    let t = w.vfs.content_traits(&a);
+    assert!(t.confidential && t.checked_at_end);
+
+    let e = w.vfs.open_read(&a).await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::NeedsPassword);
+    let mount = e.path().unwrap().mount().clone();
+    assert_eq!(&mount, root().mount(), "what to set the password for");
+
+    let cache = PasswordCache::new();
+    w.table.set_secret_source(Some(Arc::new(cache.clone())));
+    drop(_tab);
+    let _tab = w.table.mount(root().mount(), "tab").await.unwrap();
+    cache.set(&mount, Secret::from_slice(b"wrong")).unwrap();
+    let e = w.vfs.open_read(&a).await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::BadPassword);
+    cache.set(&mount, Secret::from_slice(b"fixture")).unwrap();
+    for (path, want) in expected() {
+        assert!(read(&*w.vfs, path).await.unwrap() == want, "{path}");
+    }
+    cache.forget(&mount);
+    let e = w.vfs.open_read(&a).await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::NeedsPassword, "not kept elsewhere");
+}
+
+#[tokio::test]
+async fn encrypted_names_need_the_password_to_mount() {
+    let w = put(&fixture("names.7z"));
+    let at = root();
+    let mounting = || w.table.mount(at.mount(), "tab");
+    let e = mounting().await.map(|_| ()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NeedsPassword);
+    assert_eq!(e.path().unwrap().mount(), root().mount());
+
+    let bad = cache("wrong");
+    w.table.set_secret_source(Some(Arc::new(bad.clone())));
+    let e = mounting().await.map(|_| ()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::BadPassword);
+    assert_eq!(e.path().unwrap().mount(), root().mount());
+
+    let good = cache("fixture");
+    w.table.set_secret_source(Some(Arc::new(good.clone())));
+    let tab = mounting().await.unwrap();
+    for (path, want) in expected() {
+        assert!(read(&*w.vfs, path).await.unwrap() == want, "{path}");
+    }
+    let empty = below(&root(), "empty");
+    assert!(w.vfs.content_traits(&empty).confidential);
+    drop(tab);
+    assert_eq!(w.table.cached_index_bytes(), 0, "the names are not kept");
+    good.clear();
+    let e = mounting().await.map(|_| ()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NeedsPassword);
+}
+
+/// Counts how often it is asked and what is rejected.
+struct Counting {
+    cache: PasswordCache,
+    asked: AtomicU32,
+    rejected: AtomicU32,
+}
+
+#[async_trait]
+impl SecretSource for Counting {
+    async fn secret(&self, mount: &MountId, attempt: u32) -> Option<Secret> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        self.cache.secret(mount, attempt).await
+    }
+
+    fn reject(&self, mount: &MountId, serial: u64) {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        self.cache.reject(mount, serial);
+    }
+}
+
+fn counting(password: &str) -> Arc<Counting> {
+    Arc::new(Counting {
+        cache: cache(password),
+        asked: AtomicU32::new(0),
+        rejected: AtomicU32::new(0),
+    })
+}
+
+async fn encrypted_raw(bytes: &[u8], secrets: &Arc<Counting>) -> Raw {
+    Raw::with(bytes, SevenZFormat::default(), Some(secrets.clone())).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_password_is_tried_once_and_its_work_is_not_lost() {
+    let members = many(20, 100_000);
+    let bytes = encrypted(&[("p\u{e4}ss", members.clone())], false);
+    let secrets = counting("p\u{e4}ss");
+    let raw = encrypted_raw(&bytes, &secrets).await;
+    assert_eq!(secrets.asked.load(Ordering::Relaxed), 0, "not for listing");
+    assert_eq!(raw.state.decoders_started(), 0);
+    // Opened together: one trial.
+    let (a, b, c) = tokio::join!(raw.open("d/f000"), raw.open("d/f001"), raw.open("d/f002"));
+    assert_eq!(raw.state.decoders_started(), 1);
+    assert_eq!(raw.state.decoded_bytes(), 100_000);
+    drop((a, b, c));
+    for (name, data) in &members {
+        assert!(&raw.read(name).await == data, "{name}");
+    }
+    // The first file twice: for the trial, and to be read.
+    assert!(raw.state.decoded_bytes() <= 2_000_000 + 100_000);
+    assert!(raw.read("d/f003").await == members[3].1);
+    assert!(raw.read("d/f003").await == members[3].1);
+    assert_eq!(raw.state.spill_files(), 0, "nothing decrypted is kept");
+    assert_eq!(secrets.rejected.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_wrong_password_that_cannot_be_tried_is_found_at_the_end() {
+    // The only file is over the trial's limit.
+    let big = vec![("big".to_string(), pattern(17 << 20, 5))];
+    let bytes = encrypted(&[("right", big.clone())], false);
+    let secrets = counting("wrong");
+    let raw = encrypted_raw(&bytes, &secrets).await;
+    let e = raw.try_read("big").await.unwrap_err();
+    assert!(WrongPasswordOrDamaged::is(&e), "{e}");
+    assert_eq!(secrets.rejected.load(Ordering::Relaxed), 1);
+    let e = raw.try_open("big").await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::NeedsPassword, "it was dropped");
+    let mount = root().mount().clone();
+    secrets
+        .cache
+        .set(&mount, Secret::from_slice(b"right"))
+        .unwrap();
+    // A decoder left behind by the right password is not another's.
+    let mut r = raw.open("big").await;
+    r.read_u8().await.unwrap();
+    drop(r);
+    assert_eq!(raw.state.idle_decoders(), 1);
+    secrets
+        .cache
+        .set(&mount, Secret::from_slice(b"wrong"))
+        .unwrap();
+    let mut r = raw.open("big").await;
+    r.seek(std::io::SeekFrom::Start(1 << 20)).await.unwrap();
+    let mut buf = [0u8; 100];
+    let got = r.read_exact(&mut buf).await.map(|_| &buf[..]);
+    assert!(got.ok() != Some(&big[0].1[1 << 20..][..100]));
+    drop(r);
+    secrets
+        .cache
+        .set(&mount, Secret::from_slice(b"right"))
+        .unwrap();
+    assert!(raw.read("big").await == big[0].1);
+}
+
+#[tokio::test]
+async fn damage_under_a_proven_password_keeps_the_password() {
+    let members = many(4, 200_000);
+    let mut bytes = encrypted(&[("pw", members.clone())], false);
+    let at = bytes.len() / 2;
+    bytes[at] ^= 1;
+    let secrets = counting("pw");
+    let raw = encrypted_raw(&bytes, &secrets).await;
+    assert!(raw.read("d/f000").await == members[0].1);
+    let e = raw.try_read("d/f003").await.unwrap_err();
+    assert!(!WrongPasswordOrDamaged::is(&e), "{e}");
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(secrets.rejected.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn blocks_with_different_passwords_each_take_their_own() {
+    let one = vec![("one".to_string(), pattern(5000, 1))];
+    let two = vec![("two".to_string(), pattern(9000, 2))];
+    let bytes = encrypted(&[("first", one.clone()), ("second", two.clone())], false);
+    let mount = root().mount().clone();
+    let secrets = counting("second");
+    let raw = encrypted_raw(&bytes, &secrets).await;
+    assert!(raw.read("two").await == two[0].1);
+    let e = raw.try_read("one").await.unwrap_err();
+    assert!(WrongPasswordOrDamaged::is(&e), "{e}");
+    secrets
+        .cache
+        .set(&mount, Secret::from_slice(b"first"))
+        .unwrap();
+    assert!(raw.read("one").await == one[0].1);
+}
+
+#[tokio::test]
+async fn a_password_trial_ends_with_its_caller() {
+    let members = vec![("f".to_string(), pattern(12 << 20, 5))];
+    let bytes = encrypted(&[("pw", members)], false);
+    let secrets = counting("pw");
+    let raw = encrypted_raw(&bytes, &secrets).await;
+    let live = raw.state.live_decoders();
+    {
+        let open = raw.try_open("f");
+        tokio::pin!(open);
+        // Until the trial's decoder is running.
+        while live() == 0 {
+            assert!(pending(open.as_mut()).await);
+            tokio::task::yield_now().await;
+        }
+    }
+    // Nobody waits any more. The decoder stops where it is and goes to the
+    // pool; at the end of its block it would have ended.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while raw.state.idle_decoders() == 0 && live() != 0 {
+        assert!(std::time::Instant::now() < limit, "still running");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(raw.state.idle_decoders(), 1);
+    assert!(raw.state.decoded_bytes() < 12 << 20);
+}
+
+#[tokio::test]
+async fn a_container_that_goes_away_costs_no_password() {
+    let members = many(3, 400_000);
+    let bytes = encrypted(&[("pw", members.clone())], false);
+    let w = World::plain();
+    let file = w.dir.path().join("t.7z");
+    std::fs::write(&file, &bytes).unwrap();
+    let container = VPath::local(UnixPathBuf::from_os_lossy(file.as_os_str()).unwrap());
+    let root = nested("sevenz", container);
+    let cache = PasswordCache::new();
+    cache.set(root.mount(), Secret::from_slice(b"pw")).unwrap();
+    w.table.set_secret_source(Some(Arc::new(cache.clone())));
+    let _tab = w
+        .table
+        .mount_with(root.mount(), "tab", MountOptions::default())
+        .await
+        .unwrap();
+    let first = below(&root, "d/f000");
+    let mut v = Vec::new();
+    let mut r = w.vfs.open_read(&first).await.unwrap();
+    r.read_to_end(&mut v).await.unwrap();
+    assert!(v == members[0].1);
+    std::fs::write(&file, vec![0u8; bytes.len() + 1]).unwrap();
+    let second = below(&root, "d/f001");
+    let e = match w.vfs.open_read(&second).await {
+        Err(e) => e,
+        Ok(mut r) => {
+            let e = r.read_to_end(&mut Vec::new()).await.unwrap_err();
+            Box::new(VfsError::from_io(e))
+        }
+    };
+    assert_eq!(e.kind(), ErrorKind::Retryable, "{e}");
+    assert!(cache.contains(root.mount()));
+}
+
+#[tokio::test]
+async fn an_error_of_the_drive_is_neither_damage_nor_a_wrong_password() {
+    let members = many(3, 400_000);
+    let bytes = encrypted(&[("pw", members.clone())], false);
+    // Gone (an error), or shorter than it was (an early end).
+    for kind in [Some(std::io::ErrorKind::TimedOut), None] {
+        let w = put(&bytes);
+        let live = Arc::new(Mutex::new(Live {
+            bytes: bytes.clone(),
+            fault: None,
+            stall: None,
+        }));
+        w.table.register_root(
+            sftp_root(),
+            Arc::new(LiveFs {
+                inner: w.remote.clone(),
+                live: live.clone(),
+            }),
+        );
+        let cache = cache("pw");
+        w.table.set_secret_source(Some(Arc::new(cache.clone())));
+        let _tab = w.table.mount(root().mount(), "tab").await.unwrap();
+        live.lock().unwrap().fault = Some((100_000, kind));
+        let e = match w.vfs.open_read(&below(&root(), "d/f001")).await {
+            Err(e) => e,
+            Ok(mut r) => {
+                let e = r.read_to_end(&mut Vec::new()).await.unwrap_err();
+                assert!(!WrongPasswordOrDamaged::is(&e), "{e}");
+                Box::new(VfsError::from_io(e))
+            }
+        };
+        assert_ne!(e.kind(), ErrorKind::BadPassword, "{e}");
+        assert!(cache.contains(root().mount()), "{kind:?}");
+        live.lock().unwrap().fault = None;
+        assert!(read(&*w.vfs, "d/f001").await.unwrap() == members[1].1);
+    }
+}
+
+#[tokio::test]
+async fn no_decoder_outlives_its_mount() {
+    let members = many(2, 300_000);
+    let bytes = solid(&members);
+    for _ in 0..100 {
+        let raw = Raw::new(&bytes).await;
+        let live = raw.state.live_decoders();
+        let mut r = raw.open("d/f000").await;
+        r.read_u8().await.unwrap();
+        assert_eq!(live(), 1);
+        drop(r);
+        drop(raw);
+        assert_eq!(live(), 0);
+    }
+}
