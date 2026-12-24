@@ -1624,8 +1624,12 @@ name = "duet-archive"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "crc32fast",
+ "criterion",
+ "deflate64",
  "duet-types",
  "duet-vfs",
+ "flate2",
  "futures-core",
  "futures-util",
  "proptest",
