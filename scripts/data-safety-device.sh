@@ -15,6 +15,8 @@
 #   ntfs-up     <image> <mountpoint> <size-mb>
 #       A small NTFS filesystem in an image file, mounted with ntfs-3g (a
 #       FUSE driver) for the caller. Taken down with loop-down.
+#   ntfs-ignore-case-up <image> <mountpoint> <size-mb>
+#       The same with lowntfs-3g, where case does not count.
 #   fat-up      <image> <mountpoint> <size-mb> <vfat|exfat>
 #       The same with the kernel's FAT or exFAT driver.
 #
@@ -100,6 +102,13 @@ ntfs-up)
     mkfs.ntfs -q -F "$image" >/dev/null 2>&1 || die "mkfs.ntfs failed"
     mkdir -p "$mnt"
     ntfs-3g "$image" "$mnt" -o "uid=$owner_uid,gid=$owner_gid"
+    ;;
+ntfs-ignore-case-up)
+    image=$1; mnt=$2; size_mb=$3
+    make_image "$image" "$size_mb"
+    mkfs.ntfs -q -F "$image" >/dev/null 2>&1 || die "mkfs.ntfs failed"
+    mkdir -p "$mnt"
+    lowntfs-3g "$image" "$mnt" -o "uid=$owner_uid,gid=$owner_gid,ignore_case"
     ;;
 fat-up)
     image=$1; mnt=$2; size_mb=$3; kind=$4
@@ -228,6 +237,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|fat-up|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
     ;;
 esac

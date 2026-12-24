@@ -69,6 +69,8 @@ pub struct FoldCaseFs {
     /// inode that was evicted from the cache and loaded again (`iunique`).
     pub renumber_after_renames: Option<usize>,
     renames: std::sync::atomic::AtomicUsize,
+    /// `stat` numbers every name apart, two links to one file as well.
+    pub number_apart: bool,
     /// A rename that replaces what is at its destination (no `NO_REPLACE`)
     /// waits this long first: widens the window in which two replacing
     /// twins could both decide.
@@ -145,6 +147,11 @@ impl FoldCaseFs {
     }
 
     fn renumbered(&self, p: &VPath, mut meta: Metadata) -> Metadata {
+        if self.number_apart {
+            let name = blake3::hash(p.inner().as_str().as_bytes());
+            let first = name.as_bytes().first_chunk().unwrap();
+            meta.ino = Some(u64::from_le_bytes(*first));
+        }
         let after = self.renumber_after_renames.unwrap_or(usize::MAX);
         if self.renames.load(std::sync::atomic::Ordering::SeqCst) >= after
             && p.inner().as_str().contains(&format!("/{NOCASE}/"))
@@ -2616,4 +2623,191 @@ fn a_destination_removed_before_the_swap_gets_the_copy_all_the_same() {
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), pattern(32, 2000));
     assert!(partials_in(&dst).is_empty());
+}
+
+/// Two hard links to one file from before the job (snapshot folders, or F2
+/// from one to the other) and a `Rename` between them, killed with its
+/// conflict still open: on disk that is what a rename by link cut in half
+/// looks like. Nothing tells the two apart, so a resume removes neither
+/// name, whatever the policy, and says so.
+#[test]
+fn a_resumed_rename_removes_neither_of_two_names_of_one_file() {
+    use duet_ops::{Plan, PlanOptions, RecoveryReport, Step};
+
+    for policy in [
+        ConflictPolicy::Skip,
+        ConflictPolicy::Overwrite,
+        ConflictPolicy::OverwriteIfOlder,
+    ] {
+        for folder in ["", duet_vfs::failpoint::NO_RENAME_FLAGS] {
+            for (from, to) in [("mon/a", "tue/a"), ("mon/a", "mon/b")] {
+                let world = World::new();
+                let dir = world.root.join(folder);
+                let (source, dest) = (dir.join(from), dir.join(to));
+                write_file(&source, b"mine");
+                std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                std::fs::hard_link(&source, &dest).unwrap();
+                let step = Step::Rename {
+                    source: vp(&source),
+                    dest: vp(&dest),
+                    conflict: Some(policy),
+                    depends_on: None,
+                };
+                let options = PlanOptions {
+                    default_conflict: policy,
+                    ..PlanOptions::default()
+                };
+                let report = RecoveryReport {
+                    job_id: duet_ops::JobId(1),
+                    kind: JobKind::Move,
+                    plan: Plan::new(vec![step], options),
+                    incomplete_steps: vec![0],
+                    orphaned_partials: Vec::new(),
+                    unsuccessful_steps: Vec::new(),
+                    not_started_steps: Vec::new(),
+                    last_outcome: None,
+                };
+                let what = format!("{policy:?} {folder:?} {from} to {to}");
+                let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+                assert_eq!(resumed.redo, [0], "{what}: the step is not done");
+                let job = crate::harness::run_job(
+                    crate::harness::Backend::Local.fs(),
+                    &world.state,
+                    2,
+                    JobKind::Move,
+                    resumed.plan,
+                    1,
+                );
+                assert_eq!(std::fs::read(&source).unwrap(), b"mine", "{what}");
+                assert_eq!(std::fs::read(&dest).unwrap(), b"mine", "{what}");
+                assert_eq!(job.errors.len() + job.skipped.len(), 1, "{what}: {job:?}");
+            }
+        }
+    }
+}
+
+/// A `Rename` that had finished, over a file it was told to overwrite, and a
+/// file with a private name of the right form that is not Duet's: the resume
+/// must not put it anywhere, least of all over the moved file.
+#[test]
+fn a_planted_private_file_is_neither_moved_nor_removed() {
+    use duet_ops::{Plan, PlanOptions, RecoveryReport, Step};
+
+    for old_name_taken in [false, true] {
+        for discard in [false, true] {
+            let world = World::new();
+            let (source, dest) = (world.root.join("src/a"), world.root.join("dst/a"));
+            let planted = world.root.join("src/.duet-partial-1f-a.renamed");
+            write_file(&dest, b"moved");
+            write_file(&planted, b"plant");
+            // As much like the moved file as another file can be.
+            for file in [&dest, &planted] {
+                crate::harness::set_mtime(file, 1_700_000_000);
+                let link = world.state.join(file.file_name().unwrap());
+                std::fs::hard_link(file, link).unwrap();
+            }
+            if old_name_taken {
+                write_file(&source, b"saved");
+            }
+            let step = Step::Rename {
+                source: vp(&source),
+                dest: vp(&dest),
+                conflict: Some(ConflictPolicy::Overwrite),
+                depends_on: None,
+            };
+            let options = PlanOptions {
+                default_conflict: ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            };
+            let report = RecoveryReport {
+                job_id: duet_ops::JobId(1),
+                kind: JobKind::Move,
+                plan: Plan::new(vec![step], options),
+                incomplete_steps: vec![0],
+                orphaned_partials: Vec::new(),
+                unsuccessful_steps: Vec::new(),
+                not_started_steps: Vec::new(),
+                last_outcome: None,
+            };
+            if discard {
+                let left = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report));
+                assert_eq!(left.unwrap().left, [vp(&planted)]);
+            } else {
+                let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+                let fs = crate::harness::Backend::Local.fs();
+                let job =
+                    crate::harness::run_job(fs, &world.state, 2, JobKind::Move, resumed.plan, 1);
+                assert!(job.errors.is_empty(), "{job:?}");
+                let named = job.skipped.iter().any(|s| s.path == vp(&planted));
+                assert!(named, "{job:?}");
+                assert_eq!(job.skipped.len(), 1 + usize::from(old_name_taken));
+            }
+            assert_eq!(std::fs::read(&dest).unwrap(), b"moved");
+            assert_eq!(std::fs::read(&planted).unwrap(), b"plant");
+            let old = std::fs::read(&source).ok();
+            assert_eq!(old, old_name_taken.then(|| b"saved".to_vec()));
+        }
+    }
+}
+
+/// Renaming a file over another name of itself changes nothing, whether the
+/// drive shows one inode number for both, one for each, or takes two
+/// spellings for one entry. It is not called done, and "delete one of the
+/// two" is said only where there are two.
+#[test]
+fn an_overwrite_that_changed_nothing_is_not_called_done() {
+    use duet_ops::{Plan, PlanOptions, Step};
+
+    for (to, numbered_apart) in [("b.txt", false), ("b.txt", true), ("A.txt", false)] {
+        let world = World::new();
+        let dir = world.root.join(NOCASE);
+        let from = dir.join("a.txt");
+        write_file(&from, b"mine");
+        if to == "b.txt" {
+            std::fs::hard_link(&from, dir.join(to)).unwrap();
+        }
+        let step = Step::Rename {
+            source: vp(&from),
+            dest: vp(&dir.join(to)),
+            conflict: Some(ConflictPolicy::Overwrite),
+            depends_on: None,
+        };
+        let plan = Plan::new(vec![step], PlanOptions::default());
+        let fs = Arc::new(FoldCaseFs {
+            number_apart: numbered_apart,
+            ..FoldCaseFs::default()
+        });
+        let job = crate::harness::run_job(fs, &world.state, 1, JobKind::Move, plan, 1);
+        let what = format!("{to} {numbered_apart}: {job:?}");
+        assert!(job.errors.is_empty(), "{what}");
+        assert_eq!(job.skipped.len(), 1, "{what}");
+        let advice = job.skipped[0].reason.contains("delete one of the two");
+        assert_eq!(advice, to == "b.txt" && !numbered_apart, "{what}");
+        assert_eq!(std::fs::read(&from).unwrap(), b"mine");
+    }
+}
+
+/// The move into the trash happened, but its answer was lost: the file is in
+/// the trash, so its `.trashinfo` stays, whatever the job says.
+#[test]
+fn the_sidecar_of_a_file_that_did_get_into_the_trash_stays() {
+    let world = World::new();
+    let file = world.root.join("file");
+    write_file(&file, b"mine");
+    let (plan, entry) = crate::drive_trash::plan_trashing(&file, &world.root.join(NOCASE));
+    // As the folder that ignores case has it.
+    let home = world.root.join(NOCASE);
+    std::fs::rename(home.join("Trash"), home.join("trash")).unwrap();
+    let fs = Arc::new(FoldCaseFs {
+        lose_first_reply: true,
+        ..FoldCaseFs::default()
+    });
+    let kind = JobKind::Delete { permanent: false };
+    let report = crate::harness::run_job(fs.clone(), &world.state, 1, kind, plan, 1);
+    assert!(!report.errors.is_empty(), "{report:?}");
+    assert!(!file.exists());
+    for path in [&entry.content_path, &entry.info_path] {
+        let found = block_on(fs.stat(&vp(path), false)).is_ok();
+        assert!(found, "{}", path.display());
+    }
 }

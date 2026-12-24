@@ -307,6 +307,31 @@ impl FileSystem for Confined {
         super::guard::assert_not_ui_thread();
         let src = self.roots.resolve(from)?;
         let dst = self.roots.resolve(to)?;
+        if flags == RenameFlags::NO_REPLACE {
+            return super::norepl::rename_no_replace(
+                &super::norepl::Names {
+                    from_dir: src.dirfd(),
+                    from: src.name(),
+                    to_dir: dst.dirfd(),
+                    to: dst.name(),
+                    same_folder: from.parent() == to.parent(),
+                },
+                "renameat2",
+                from,
+            );
+        }
+        // Not emulated: two renames would leave neither entry in place in
+        // between. The caller has its own way without.
+        let op = if flags.contains(RenameFlags::EXCHANGE) {
+            "renameat2 (swapping two entries, which not every filesystem can)"
+        } else {
+            "renameat2"
+        };
+        #[cfg(any(test, feature = "failpoints"))]
+        if !flags.is_empty() && crate::failpoint::refused_calls(from).flags {
+            let e = rustix::io::Errno::INVAL;
+            return Err(super::pathutil::rustix_err(op, from, e));
+        }
         let mut rflags = rustix::fs::RenameFlags::empty();
         if flags.contains(RenameFlags::NO_REPLACE) {
             rflags |= rustix::fs::RenameFlags::NOREPLACE;
@@ -315,7 +340,7 @@ impl FileSystem for Confined {
             rflags |= rustix::fs::RenameFlags::EXCHANGE;
         }
         rustix::fs::renameat_with(src.dirfd(), src.name(), dst.dirfd(), dst.name(), rflags)
-            .map_err(|e| super::pathutil::rustix_err("renameat2", from, e))
+            .map_err(|e| super::pathutil::rustix_err(op, from, e))
     }
 
     async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
