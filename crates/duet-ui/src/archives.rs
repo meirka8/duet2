@@ -84,9 +84,48 @@ pub(crate) enum Destination {
 pub(crate) struct Opened {
     pub(crate) lease: MountLease,
     pub(crate) at: VPath,
+    pub(crate) stamp: ArchiveStamp,
+    pub(crate) entries: Vec<DirEntry>,
+}
+
+/// What the archive file on disk was when an archive in it was opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ArchiveStamp {
     /// See [`device_under`].
     pub(crate) device: Option<u64>,
-    pub(crate) entries: Vec<DirEntry>,
+    /// `None` when it could not be told.
+    contents: Option<ContentsId>,
+}
+
+impl ArchiveStamp {
+    /// Whether the archive holds the same files as when `other` was taken:
+    /// it was opened again for a change of its mode or owner, say. `false`
+    /// when unknown.
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
+        self.contents.is_some() && self.contents == other.contents
+    }
+}
+
+/// What tells one content of a file from another, as the mount table has
+/// it but for the ctime, which a `chmod` moves too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentsId {
+    file: (u64, u64),
+    size: u64,
+    modified: (i64, i64),
+}
+
+impl ContentsId {
+    /// Blocking.
+    fn of(file: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(file).ok()?;
+        Some(ContentsId {
+            file: (meta.dev(), meta.ino()),
+            size: meta.size(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        })
+    }
 }
 
 /// Where an opening led. Handed over once, so its size does not matter.
@@ -431,13 +470,28 @@ impl Archives {
 
     async fn listed(&self, lease: MountLease, at: VPath) -> Result<Opened, OpenError> {
         let entries = list(&lease, &at).await?;
-        let device = device_under(&at).await;
+        let stamp = self.stamp(&lease, &at).await;
         Ok(Opened {
             lease,
             at,
-            device,
+            stamp,
             entries,
         })
+    }
+
+    async fn stamp(&self, lease: &MountLease, at: &VPath) -> ArchiveStamp {
+        let contents = async {
+            let file = crate::location::container_on_disk(at)?;
+            let look = tokio::task::spawn_blocking(move || ContentsId::of(&file));
+            let contents = look.await.ok()??;
+            // Afterwards: only then is it of the version `lease` shows.
+            let current = self.table().is_current(lease).await;
+            current.unwrap_or(false).then_some(contents)
+        };
+        ArchiveStamp {
+            contents: contents.await,
+            device: device_under(at).await,
+        }
     }
 
     /// The folder `at`, or the nearest one above it in the same archive.
@@ -445,11 +499,11 @@ impl Archives {
         let lease = self.mount(at.mount(), ticket).await?;
         let at = duet_vfs::mount::canonical_path(at)?;
         let (at, entries) = list_nearest(&lease, at).await?;
-        let device = device_under(&at).await;
+        let stamp = self.stamp(&lease, &at).await;
         Ok(Opened {
             lease,
             at,
-            device,
+            stamp,
             entries,
         })
     }

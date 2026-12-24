@@ -970,8 +970,8 @@ fn tabs_share_an_archive_and_the_last_closes_it(cx: &mut TestAppContext) {
 
 // -- the archive changes --------------------------------------------------
 
-/// Replaced: the new version, cursor and selection kept. Half-written: the
-/// old listing, one notice. Deleted: the folder it was in.
+/// Replaced: the new version, the cursor kept, nothing marked. Half-written:
+/// the old listing, one notice. Deleted: the folder it was in.
 #[gpui::test]
 fn a_panel_follows_changes_to_its_archive(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
@@ -995,11 +995,8 @@ fn a_panel_follows_changes_to_its_archive(cx: &mut TestAppContext) {
         replace(zip(&[("d/f", b"f"), ("aaa", b"a"), ("k", b"k2")]));
         wait_until_live(vcx, |vcx| names(vcx, &table) == ["d", "aaa", "k"]);
         assert_eq!(cursor(vcx, &table).as_deref(), Some("k"));
-        table.read_with(vcx, |t, cx| {
-            let selected = t.state().read(cx).delegate().selected_names();
-            assert_eq!(selected.len(), 1);
-            assert!(selected.contains("k"));
-        });
+        // This `k` is not the one that was marked.
+        assert_eq!(selected_names_of(vcx, &table), Vec::<String>::new());
 
         // Its folder is gone in the new version.
         press_on(vcx, &table, "d", "enter");
@@ -1041,6 +1038,12 @@ fn a_panel_follows_changes_to_its_archive(cx: &mut TestAppContext) {
         let before = table.read_with(vcx, |t, _| t.history_back_len_for_test());
         vcx.simulate_keystrokes("alt-left");
         wait_until_no_draw(vcx, |vcx| settled(vcx, &table));
+        // On no file: the archive is not there, and nobody asked for the
+        // first one.
+        table.read_with(vcx, |t, cx| {
+            assert!(t.state().read(cx).delegate().cursor_on_parent());
+        });
+        assert_eq!(cursor(vcx, &table), None);
         let after = table.read_with(vcx, |t, _| t.history_back_len_for_test());
         assert_eq!(after, before - 1);
         assert_eq!(where_is(vcx, &table), dir.to_string_lossy());
@@ -1797,5 +1800,56 @@ fn a_command_typed_after_cd_in_a_locked_tab_runs_in_the_new_tab(cx: &mut TestApp
         assert_eq!(typed_line(&workspace, vcx), "echo x > made");
         let shown = active_table_on(&workspace, vcx, PanelSide::Left);
         assert_eq!(where_is(vcx, &shown), dir.join("a.zip").to_string_lossy());
+    });
+}
+
+/// Unmounting waits for an opening still in progress on the drive, and for
+/// the archive it opened; not for one on another drive.
+#[test]
+fn closing_waits_for_an_opening_in_progress() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, dir) = folder(&[("a.zip", zip(&[("k", b"k")]))]);
+    let config = duet_vfs::MountTableConfig {
+        spill_root: None,
+        ..Default::default()
+    };
+    let limits = duet_archive::ArchiveLimits::DEFAULT;
+    let archives = Archives::new(config, limits, runtime.handle().clone());
+    archives.table().register_root(
+        duet_types::MountId::local(),
+        Arc::new(SlowLocalFs {
+            inner: LocalFs,
+            delay: Duration::from_millis(400),
+        }),
+    );
+    let id = duet_types::MountId::Nested {
+        scheme: duet_types::Scheme::new("zip").unwrap(),
+        parent: Arc::new(crate::archives::container_path(&dir.join("a.zip")).unwrap()),
+    };
+    runtime.block_on(async {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opening = tokio::spawn({
+            let (archives, closed) = (archives.clone(), closed.clone());
+            async move {
+                let ticket = crate::archives::OpenTicket::default();
+                let lease = archives.mount(&id, &ticket).await.unwrap();
+                // Whoever opened it is a little late in letting go.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(lease);
+            }
+        });
+        while archives.table().busy().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(archives.table().live().is_empty(), "still being opened");
+        let limit = Duration::from_secs(60);
+        archives.wait_closed(&[dir.join("b.zip")], limit).await;
+        assert!(!opening.is_finished(), "another file is not waited for");
+        assert!(!closed.load(std::sync::atomic::Ordering::SeqCst));
+        archives.wait_closed(&[dir.join("a.zip")], limit).await;
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(archives.table().live().is_empty());
+        opening.await.unwrap();
     });
 }

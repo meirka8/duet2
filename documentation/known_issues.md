@@ -1229,8 +1229,9 @@ note). The visible tab of each panel follows changes other programs
 make to its directory (`panels.auto_refresh`, default on). When the
 shown directory is deleted, renamed away or replaced by a file, the
 panel moves up to the nearest directory that still exists, with the
-cursor on the vanished name if an entry of that name is there, and a
-notice says so (TC's behaviour); one that can no longer be read keeps
+cursor on `..` (never on an entry, not even one of the vanished name:
+a file key already on its way must hit nothing), and a notice says so;
+one that can no longer be read keeps
 its listing, says so once and stops being watched. What live refresh
 does not do:
 
@@ -1587,6 +1588,12 @@ that does not do yet is the next section.
 - **When an archive goes away by itself** (deleted, or its drive is
   unmounted) the panel shows the folder it was in with the cursor on `..`,
   not on the archive, so that a key pressed at that moment hits no file.
+  The same when the history leads to an archive that cannot be opened (any
+  more). Leaving with Backspace puts the cursor on the archive.
+- **When an archive is replaced by another version, its marked files are
+  unmarked,** also those that did not change: only the names could be
+  compared. The cursor stays on its name. A new mode or owner of the file
+  alone keeps the marks.
 - **A notification can cover the right edge of a dialog in a narrow
   window.** Clicking it, or Esc once the dialog is closed, takes it down.
 
@@ -1953,10 +1960,3 @@ listings add at planning; forward `confined` through the test wrappers.
   holes to data past 64 MiB is refused as a decompression bomb, like any
   other member (copying it out would write that many zeros). An archive
   may hold at most 1 000 000 sparse-map entries in all.
-
-## Panel that moves up by itself (fix/stale-rows-after-navigation)
-
-When the shown folder is deleted, the panel moves to the nearest folder that
-exists, with the cursor on `..`. If that folder has an entry with the deleted
-folder's name (for example a file replaced it), the cursor goes onto that
-entry, so a file key pressed at that moment acts on it.

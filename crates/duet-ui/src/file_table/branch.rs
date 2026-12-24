@@ -54,7 +54,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::location::PanelLocation;
 
-use super::{FedKind, FedListing, FileTable, ViewMode, local_vpath};
+use super::{FedKind, FedListing, FileTable, NextCursor, ViewMode, local_vpath};
 
 /// The most entries the table takes in one batch (small in tests, so a
 /// walk of a small tree still fills every queue and waits on the table).
@@ -210,7 +210,7 @@ impl FileTable {
                 .cursor_entry_name()
                 .and_then(|name| name.split('/').next().map(str::to_string));
             let dir = self.location.clone();
-            self.navigate_in_place(dir, super::History::Keep, back, cx);
+            self.navigate_in_place(dir, super::History::Keep, NextCursor::named(back), cx);
             return;
         }
         self.start_branch_view(HashSet::new(), None, Vec::new(), cx);
@@ -327,7 +327,7 @@ impl FileTable {
         self.start_branch_view(selected, cursor, fallback, cx);
     }
 
-    fn start_branch_view(
+    pub(super) fn start_branch_view(
         &mut self,
         restore_selected: HashSet<String>,
         restore_cursor: Option<String>,
@@ -350,6 +350,11 @@ impl FileTable {
             let back = self.list_mode;
             self.set_view_mode(back, cx);
         }
+        // A reread with the cursor on ".." leaves it there, not on the
+        // first file to arrive.
+        let on_parent = self.is_branch_view()
+            && restore_cursor.is_none()
+            && self.state.read(cx).delegate().cursor_on_parent();
         // A walk still running for an earlier start stops here.
         self.branch = None;
         self.unlisted = None;
@@ -368,6 +373,9 @@ impl FileTable {
             model.set_sort_options(sort);
             delegate.set_model(model);
             delegate.set_has_parent_row(true);
+            if on_parent {
+                delegate.move_cursor_to(0);
+            }
             delegate.set_loading(false);
             state.scroll_to_row(0, cx);
             state.refresh(cx);
@@ -526,8 +534,11 @@ impl FileTable {
                 }
             } else if pristine {
                 // Untouched: the top of the list, the cursor on the first
-                // file, however the list grew.
-                delegate.set_display_cursor(Some(parent));
+                // file, however the list grew (or on ".." after a reread
+                // from there).
+                if !delegate.cursor_on_parent() {
+                    delegate.set_display_cursor(Some(parent));
+                }
                 state
                     .vertical_scroll_handle
                     .scroll_to_item_strict(0, ScrollStrategy::Top);

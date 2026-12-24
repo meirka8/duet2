@@ -287,27 +287,25 @@ impl FileTable {
             handler(location, window, cx);
             return;
         }
+        let next = NextCursor::named(select);
         match arrival {
-            Arrival::Folder(dir) => self.navigate_in_place(dir.into(), history, select, cx),
-            Arrival::Archive(opened) => self.show_opened(opened, history, select, false, cx),
+            Arrival::Folder(dir) => self.navigate_in_place(dir.into(), history, next, cx),
+            Arrival::Archive(opened) => self.show_opened(opened, history, next, cx),
         }
     }
 
     /// Shows a freshly opened archive.
-    /// `by_itself`: the user did not ask to go there (see
-    /// [`Self::park_next_cursor`]).
     fn show_opened(
         &mut self,
         opened: Opened,
         history: History,
-        select: Option<String>,
-        by_itself: bool,
+        next_cursor: NextCursor,
         cx: &mut Context<Self>,
     ) {
         let Opened {
             lease,
             at,
-            device,
+            stamp,
             entries,
         } = opened;
         // Within the archive it was said on the way in.
@@ -315,21 +313,18 @@ impl FileTable {
             self.tell_hidden(&lease, cx);
         }
         let old = self.mount.replace(lease);
-        let (generation, sort) = self.begin_navigation(PanelLocation::Virtual(at), history, cx);
+        let (generation, sort) =
+            self.begin_navigation(PanelLocation::Virtual(at), history, next_cursor, cx);
         // Not before the new one is in: for the same archive the two may
         // share it.
         drop(old);
         self.archive_stale = false;
-        self.archive_device = device;
-        if by_itself {
-            self.park_next_cursor(cx);
-        }
+        self.archive_stamp = stamp;
         let has_parent = self.location.up().is_some();
         show_listing(
             &self.state.clone(),
             entries,
             has_parent,
-            select.as_deref(),
             sort,
             generation,
             cx,
@@ -347,7 +342,6 @@ impl FileTable {
     /// Lists `location`, a folder of the archive this tab has open.
     pub(super) fn load_from_archive(
         &mut self,
-        select: Option<String>,
         sort: (SortColumn, bool),
         generation: u64,
         cx: &mut Context<Self>,
@@ -362,7 +356,9 @@ impl FileTable {
         let gate = PathBuf::from(self.location.path_text());
         self.tokio_handle.spawn(async move {
             #[cfg(test)]
-            super::listing_gate::pass(&gate).await;
+            if super::listing_gate::pass(&gate).await == super::listing_gate::Pass::Lost {
+                return;
+            }
             let _ = tx.send(list_nearest(&lease, wanted).await);
         });
         cx.spawn(async move |this, cx| {
@@ -376,14 +372,12 @@ impl FileTable {
                         this.unlisted = None;
                         if at != found {
                             this.moved_up(&at, found, cx);
-                            this.park_next_cursor(cx);
                         }
                         let has_parent = this.location.up().is_some();
                         show_listing(
                             &this.state.clone(),
                             entries,
                             has_parent,
-                            select.as_deref(),
                             sort,
                             generation,
                             cx,
@@ -408,9 +402,13 @@ impl FileTable {
     }
 
     /// The folder `wanted` is not in the archive (any more) and `found`,
-    /// above it, is shown instead: says so. The rows of `wanted` must be
-    /// gone by now.
+    /// above it, is shown instead: says so. The rows of `wanted` go at once,
+    /// and the cursor will be on `..`, not on a file that only has the name
+    /// of one in `wanted`.
     fn moved_up(&mut self, wanted: &VPath, found: VPath, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, _| {
+            state.delegate_mut().leave_listing(NextCursor::Parent);
+        });
         let gone = PanelLocation::Virtual(wanted.clone()).label();
         self.location = PanelLocation::Virtual(found);
         let message = format!(
@@ -449,15 +447,14 @@ impl FileTable {
         match on_failure {
             OnFailure::Tell => return,
             OnFailure::Beside(place) => {
-                let (dir, archive) = place.session_place(None);
+                // Not on the archive: nobody asked for its folder, and a
+                // file of its name may be another one by now.
+                let (dir, _) = place.session_place(None);
                 match self.locked_navigation.clone() {
                     // A locked tab stays; the folder opens in a new one, as
                     // for any other step of its history.
                     Some(handler) if !in_place => handler(dir.into(), window, cx),
-                    _ => {
-                        self.navigate_in_place(dir.into(), history, archive, cx);
-                        self.park_next_cursor(cx);
-                    }
+                    _ => self.navigate_in_place(dir.into(), history, NextCursor::Parent, cx),
                 }
             }
             OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
@@ -504,7 +501,7 @@ impl FileTable {
     /// the cursor on it, whatever the tab's lock says.
     fn go_beside(&mut self, cx: &mut Context<Self>) {
         let (dir, archive) = self.location.clone().session_place(None);
-        self.navigate_in_place(dir.into(), History::Keep, archive, cx);
+        self.navigate_in_place(dir.into(), History::Keep, NextCursor::named(archive), cx);
     }
 
     /// Leaves the archive so that its drive can be unmounted. The lease is
@@ -518,8 +515,7 @@ impl FileTable {
         // Not on the archive: a key meant for a file in it must not reach
         // the archive itself.
         let (dir, _) = self.location.clone().session_place(None);
-        self.navigate_in_place(dir.into(), History::Keep, None, cx);
-        self.park_next_cursor(cx);
+        self.navigate_in_place(dir.into(), History::Keep, NextCursor::Parent, cx);
         lease
     }
 
@@ -645,7 +641,8 @@ impl FileTable {
 
     /// Looks at the archive again: `asked` by F2 (or a finished job), or
     /// because its file changed. Unchanged, nothing happens; changed, the
-    /// new version is listed with the cursor and the selection kept.
+    /// new version is listed with the cursor kept -- and the selection, if
+    /// only the file's mode or owner changed.
     pub(super) fn refresh_archive(
         &mut self,
         keep_selection: bool,
@@ -660,7 +657,7 @@ impl FileTable {
         let generation = self.state.read(cx).delegate().nav_generation();
         self.live.in_flight = Some(generation);
         let archives = Archives::current(&self.tokio_handle, cx);
-        let device = self.archive_device;
+        let device = self.archive_stamp.device;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let started = std::time::Instant::now();
@@ -686,7 +683,7 @@ impl FileTable {
                         if asked && this.unlisted.is_some() {
                             let sort = this.state.read(cx).delegate().model().sort_options();
                             let sort = (sort.column, sort.ascending);
-                            this.load_from_archive(None, sort, generation, cx);
+                            this.load_from_archive(sort, generation, cx);
                         }
                         // A branch view stopped early lists again.
                         if asked && this.is_branch_view() {
@@ -694,7 +691,7 @@ impl FileTable {
                         }
                     }
                     Ok(Refreshed::Reopened(opened)) => {
-                        this.show_reopened(opened, keep_selection, generation, cx);
+                        this.show_reopened(opened, keep_selection, cx);
                     }
                     Ok(Refreshed::Gone { to, with_its_drive }) => {
                         this.archive_gone(to, with_its_drive, cx);
@@ -731,23 +728,20 @@ impl FileTable {
     }
 
     /// The archive changed and was opened again.
-    fn show_reopened(
-        &mut self,
-        opened: Opened,
-        keep_selection: bool,
-        generation: u64,
-        cx: &mut Context<Self>,
-    ) {
+    fn show_reopened(&mut self, opened: Opened, keep_selection: bool, cx: &mut Context<Self>) {
         let PanelLocation::Virtual(was) = self.location.clone() else {
             return;
         };
         let Opened {
             lease,
             at,
-            device,
+            stamp,
             entries,
         } = opened;
-        self.archive_device = device;
+        // Files marked in one archive are not the ones of those names in
+        // another.
+        let replaced = !stamp.same_contents(&self.archive_stamp);
+        self.archive_stamp = stamp;
         let moved = at != was;
         if self.mount.as_ref().map(MountLease::hidden_members) != Some(lease.hidden_members()) {
             self.tell_hidden(&lease, cx);
@@ -755,16 +749,20 @@ impl FileTable {
         self.mount = Some(lease);
         self.archive_stale = false;
         self.unlisted = None;
+        // A listing of the old version still on its way is of no use.
+        let generation = self
+            .state
+            .update(cx, |state, _| state.delegate_mut().bump_nav_generation());
         if moved {
-            // The rows and the location change together, and the cursor
-            // does not land on a file that only has the old one's name.
-            self.state
-                .update(cx, |state, _| state.delegate_mut().leave_listing());
             self.moved_up(&was, at, cx);
-            self.park_next_cursor(cx);
         }
         if self.is_branch_view() {
-            self.reread_branch_view(keep_selection && !moved, cx);
+            if moved {
+                // Nothing of the old folder's walk is restored in this one.
+                self.start_branch_view(HashSet::new(), None, Vec::new(), cx);
+            } else {
+                self.reread_branch_view(keep_selection && !replaced, cx);
+            }
             return;
         }
         let state = self.state.clone();
@@ -772,15 +770,20 @@ impl FileTable {
         if moved {
             let sort = state.read(cx).delegate().model().sort_options();
             let sort = (sort.column, sort.ascending);
-            show_listing(&state, entries, has_parent, None, sort, generation, cx);
-            return;
+            show_listing(&state, entries, has_parent, sort, generation, cx);
+        } else {
+            let reread = RereadKind {
+                changed: None,
+                keep_selection,
+                live: false,
+            };
+            swap_listing(
+                &state, entries, &reread, replaced, has_parent, generation, cx,
+            );
         }
-        let reread = RereadKind {
-            changed: None,
-            keep_selection,
-            live: false,
-        };
-        swap_listing(&state, entries, &reread, has_parent, generation, cx);
+        if let Some(seq) = self.live.pending_ready.take() {
+            self.ready_check(seq, cx);
+        }
     }
 
     /// The archive was deleted, renamed or replaced by something else, or
@@ -825,10 +828,11 @@ impl FileTable {
         }
         match arrival {
             Arrival::Folder(dir) => {
-                self.navigate_in_place(dir.into(), History::Keep, None, cx);
-                self.park_next_cursor(cx);
+                self.navigate_in_place(dir.into(), History::Keep, NextCursor::Parent, cx);
             }
-            Arrival::Archive(opened) => self.show_opened(opened, History::Keep, None, true, cx),
+            Arrival::Archive(opened) => {
+                self.show_opened(opened, History::Keep, NextCursor::Parent, cx);
+            }
         }
         self.live_notice(message, false, cx);
     }
