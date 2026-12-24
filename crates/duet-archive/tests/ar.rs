@@ -418,7 +418,12 @@ async fn a_container_that_shrinks_after_parsing_reads_as_an_error() {
     // (T-6.1.4 review: container identity) before anything is read; a
     // container ending inside a member is still an error at read time
     // (`io::RangeReader`'s own tests).
-    let err = w.vfs.open_read(&root.join("f").unwrap()).await.err().unwrap();
+    let err = w
+        .vfs
+        .open_read(&root.join("f").unwrap())
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.kind(), ErrorKind::Retryable, "{err}");
     assert!(err.to_string().contains("changed"), "{err}");
 }

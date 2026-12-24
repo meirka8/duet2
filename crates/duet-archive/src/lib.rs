@@ -31,8 +31,8 @@ pub mod io;
 mod limits;
 pub mod member;
 mod registry;
-pub mod zip;
 pub mod tar;
+pub mod zip;
 
 pub use format::{ArchiveFormat, ArchiveProvider, ParseMode, Probe};
 pub use fs::ArchiveFs;
