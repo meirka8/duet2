@@ -309,7 +309,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use duet_types::{ErrorKind, MetaPatch, Result, Timestamp, VPath, VfsError};
+use duet_types::{ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
 use duet_vfs::{FileSystem, Mode, RemoveKind, RenameFlags, WriteOpts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -318,7 +318,10 @@ use crate::anchor::{DeviceGuard, Freshness};
 use crate::conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
-use crate::durability::{Durable, Folders, Participant, SyncTarget, SyncWindow, settle};
+use crate::durability::{
+    Durable, Folders, Participant, Published, SyncTarget, SyncWindow, folders_above, settle,
+    settle_entries,
+};
 use crate::event::{JobEvent, ProgressSnapshot};
 use crate::job::{JobId, JobKind, JobOutcome, JobReport, StepFailure};
 use crate::journal::{Journal, JournalRecord, StepOutcome};
@@ -708,6 +711,11 @@ impl OwnOutputs {
             paths.extend(elsewhere.iter().cloned());
         }
         paths
+    }
+
+    /// Whether the backend gives its entries inode numbers at all.
+    fn knows_inodes(&self) -> bool {
+        !self.inodes.lock().unwrap().is_empty()
     }
 
     fn owns_inode(&self, inode: (u64, u64)) -> bool {
@@ -1164,6 +1172,79 @@ async fn flush_created(
                 "{at} was created but its directory entry could not be made durable: {e}"
             ),
         })),
+    }
+}
+
+/// The end of a copy or move that ran to its end: what it made and no
+/// file's flush has covered -- links, and folders no file was copied into
+/// -- is flushed, each folder once, before the job says it is done. One
+/// that cannot be is a failure after all, in the report and (a second
+/// `Completion`, which counts instead of the first) in the journal.
+async fn settle_what_no_file_settled(ctx: &ExecutorContext, plan: &Plan, report: &mut JobReport) {
+    let mut covered: HashSet<VPath> = HashSet::new();
+    let mut open: Vec<(u32, VPath)> = Vec::new();
+    {
+        let outcomes = ctx.outcomes.lock().unwrap();
+        for (i, step) in plan.steps.iter().enumerate() {
+            let step_index = i as u32;
+            if !matches!(outcomes.get(&step_index), Some(StepOutcome::Succeeded)) {
+                continue;
+            }
+            let Some(planned) = step.written_path() else {
+                continue;
+            };
+            let at = ctx.own.follow(plan, Some(step_index), planned);
+            match step.kind() {
+                StepKind::CopyFile | StepKind::Reflink => {
+                    covered.extend(folders_above(plan, &at));
+                }
+                StepKind::CreateDir => open.push((step_index, at)),
+                // With a removal gated on it, already flushed on its own.
+                StepKind::Link | StepKind::Symlink if !ctx.durable_publish => {
+                    open.push((step_index, at));
+                }
+                _ => {}
+            }
+        }
+    }
+    open.retain(|(_, at)| !covered.contains(at));
+    if open.is_empty() {
+        return;
+    }
+    let entries: Vec<VPath> = open.iter().map(|(_, at)| at.clone()).collect();
+    let answers = {
+        // Writing, not stalled, for the progress estimate.
+        let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+        settle_entries(&*ctx.fs, plan, &ctx.folders, &entries).await
+    };
+    for ((step_index, at), answer) in open.into_iter().zip(answers) {
+        let Err(e) = answer else {
+            continue;
+        };
+        let failure = StepFailure {
+            step_index,
+            message: format!("{at} was created but could not be confirmed to be on disk: {e}"),
+            path: Some(at),
+            kind: e.kind(),
+        };
+        if plan.steps[step_index as usize].kind() == StepKind::Symlink {
+            report.files_completed = report.files_completed.saturating_sub(1);
+        }
+        let outcome = StepOutcome::Failed(failure.clone());
+        ctx.outcomes
+            .lock()
+            .unwrap()
+            .insert(step_index, outcome.clone());
+        // Made durable, like every other one, by the job's last record.
+        ctx.journal.append_nowait(JournalRecord::Completion {
+            step_index,
+            outcome,
+        });
+        let _ = ctx.events.send(JobEvent::StepFailed {
+            job_id: ctx.job_id,
+            failure: failure.clone(),
+        });
+        report.errors.push(failure);
     }
 }
 
@@ -2451,6 +2532,13 @@ pub async fn execute(
             }
         }
         index += 1;
+    }
+
+    if !cancelled
+        && matches!(kind, JobKind::Copy | JobKind::Move)
+        && plan.options.durability != Durability::None
+    {
+        settle_what_no_file_settled(&ctx, &plan, &mut report).await;
     }
 
     // Abort *and await*: `abort()` alone returns before the sampler has
@@ -5132,15 +5220,18 @@ async fn copy_file_step(
         }
     };
     drop(publish_slot);
-    // The directory the published name is in: `dest`'s, unless a conflict
-    // answer chose an alternate name somewhere else.
-    let published_dir = published_at.parent().unwrap_or_else(|| parent.clone());
+    let written = Written::of(ctx, &attempt, &published_at).await;
     if let Some((_, participant)) = batched
         && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
     {
         // Waiting for the disk again, until the entry's flush answers.
         let _awaiting_sync = ActiveGuard::new(&ctx.counters.awaiting_sync);
-        let durable = participant.park(SyncTarget::Entry(published_dir.clone()), 0, None);
+        let target = SyncTarget::Entry(Published {
+            at: published_at.clone(),
+            size: expected_size,
+            folders: folders_above(&ctx.plan, &published_at),
+        });
+        let durable = participant.park(target, 0, None);
         // T-10.2.1 crash point: renamed into place, the directory entry not
         // yet known durable.
         duet_vfs::failpoint::hit("copy.awaiting_entry_sync", u64::from(step_index));
@@ -5171,10 +5262,7 @@ async fn copy_file_step(
                 step_index,
                 path: Some(published_at.clone()),
                 kind: e.kind(),
-                message: format!(
-                    "{published_at} was written but its directory entry could not be made \
-                     durable: {e}"
-                ),
+                message: withdraw(ctx, step_index, written, &published_at, &partial, &e).await,
             })));
         }
     }
@@ -5194,11 +5282,9 @@ async fn copy_file_step(
         take_back_credit();
         return Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
             step_index,
-            path: Some(dest.clone()),
+            path: Some(published_at.clone()),
             kind: e.kind(),
-            message: format!(
-                "{dest} was written but its directory entry could not be made durable: {e}"
-            ),
+            message: withdraw(ctx, step_index, written, &published_at, &partial, &e).await,
         })));
     }
     match &attempt {
@@ -5228,6 +5314,88 @@ async fn copy_file_step(
         _ => take_back_credit(),
     }
     Ok(attempt)
+}
+
+/// What a copy looked like the moment it had its final name: how
+/// [`withdraw`] tells it from anything else that may be there later.
+struct Written(Metadata);
+
+impl Written {
+    /// `None` when nothing was published, or the backend cannot tell one
+    /// entry from another (then nothing is ever withdrawn).
+    async fn of(ctx: &ExecutorContext, attempt: &StepAttempt, at: &VPath) -> Option<Written> {
+        if !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) || !ctx.own.knows_inodes()
+        {
+            return None;
+        }
+        let meta = ctx.fs.stat(at, false).await.ok()?;
+        (meta.dev.is_some() && meta.ino.is_some()).then_some(Written(meta))
+    }
+
+    async fn is_at(&self, fs: &dyn FileSystem, path: &VPath) -> bool {
+        fs.stat(path, false).await.is_ok_and(|now| {
+            now.kind.is_file()
+                && (now.dev, now.ino, now.size, now.modified)
+                    == (self.0.dev, self.0.ino, self.0.size, self.0.modified)
+        })
+    }
+}
+
+/// A copy that has its final name and is not known to be on disk under it
+/// (`e`): on a filesystem where that can mean a file that is there and
+/// unreadable (FAT and exFAT keep its size and first block with the name)
+/// takes it away again, so that nothing under a real name looks like a good
+/// copy and is not. Returns what the job's report says of it.
+///
+/// Only the file this step wrote goes, and only if nobody changed it since:
+/// it is first renamed back to the step's own scratch name (which recovery
+/// clears up if the process dies here), looked at again there, and only
+/// then removed; anything else gets its name back. The source is untouched
+/// by definition -- its removal waits for this step.
+///
+/// On a drive that is gone this cannot reach the drive either. The message
+/// then says that a damaged file may be there when it comes back.
+async fn withdraw(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    written: Option<Written>,
+    at: &VPath,
+    partial: &VPath,
+    e: &VfsError,
+) -> String {
+    let fs = &*ctx.fs;
+    // Where an entry is only a name, what is there is whole (its content
+    // was flushed first) and at worst the name goes: it stays.
+    if let Some(dir) = at.parent()
+        && fs.entry_is_only_a_name(&dir).await
+    {
+        return format!("{at} was written but its directory entry could not be made durable: {e}");
+    }
+    let removed = async {
+        let written = written?;
+        if !written.is_at(fs, at).await {
+            return None;
+        }
+        fs.rename(at, partial, RenameFlags::NO_REPLACE).await.ok()?;
+        // T-10.2.1 crash point: the copy has its scratch name again.
+        duet_vfs::failpoint::hit("copy.withdrawn", u64::from(step_index));
+        if !written.is_at(fs, partial).await {
+            let _ = fs.rename(partial, at, RenameFlags::NO_REPLACE).await;
+            return None;
+        }
+        fs.remove(partial, RemoveKind::File).await.ok()?;
+        let dir = at.parent()?;
+        fs.sync(&dir).await.ok()?;
+        fs.confirm_flushed(&dir).await.ok()
+    };
+    if removed.await.is_some() {
+        format!("{at} could not be confirmed to be on disk and was removed again: {e}")
+    } else {
+        format!(
+            "{at} was written but could not be confirmed to be on disk; a damaged file may be \
+             left under that name: {e}"
+        )
+    }
 }
 
 /// How [`wait_unless_cancelled`] ended.
@@ -10351,6 +10519,10 @@ mod tests {
         let sources = small_files(src.path(), FILES);
         let dst = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
+        // As `main` does. At the usual soft limit of 1024 fewer files than
+        // this copies get a handle of their own, and the rest are, rightly,
+        // flushed by path.
+        duet_vfs::local::raise_open_file_limit().unwrap();
         let copied_into = dst.path().join(src.path().file_name().unwrap());
         let fs = FlushFs::new(&copied_into);
         let flushes = Arc::clone(&fs.flushes);
@@ -10963,6 +11135,11 @@ mod tests {
         fail_partial_sync: bool,
         fail_dir_sync: bool,
         fail_commit: bool,
+        /// Like FAT: a file that cannot be flushed under its final name
+        /// may be there and unreadable.
+        like_fat: bool,
+        /// Another program writes the file just after it was published.
+        edited: bool,
     }
 
     impl FaultFs {
@@ -10972,6 +11149,8 @@ mod tests {
                 fail_partial_sync: false,
                 fail_dir_sync: false,
                 fail_commit: false,
+                like_fat: false,
+                edited: false,
             }
         }
     }
@@ -11099,7 +11278,20 @@ mod tests {
             if (is_dir && self.fail_dir_sync) || (is_partial && self.fail_partial_sync) {
                 return Err(injected(p));
             }
+            if is_dir && self.edited {
+                std::fs::write(self.dest_dir.join("big.bin"), b"theirs").unwrap();
+            }
             LocalFs.sync(p).await
+        }
+        async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
+            !self.like_fat
+        }
+        async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+            // The file is not on the drive; the drive is still there.
+            if self.like_fat && p == &vpath_for(&self.dest_dir.join("big.bin")) {
+                return Err(injected(p));
+            }
+            LocalFs.confirm_flushed(p).await
         }
     }
 
@@ -11281,6 +11473,114 @@ mod tests {
             std::fs::read(dst.path().join("big.bin")).unwrap(),
             std::fs::read(src.path().join("big.bin")).unwrap()
         );
+    }
+
+    /// On a drive like FAT, a copy that has its final name and could not be
+    /// flushed under it is taken away again, batched or not, and the report
+    /// says so. Not when somebody has written to it since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_may_be_unreadable_is_withdrawn_unless_somebody_changed_it() {
+        for (batched, edited) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            let step = large_copy_step(src.path(), dst.path());
+            let mut fs = FaultFs::new(dst.path());
+            fs.like_fat = true;
+            fs.edited = edited;
+            let fs: Arc<dyn FileSystem> = Arc::new(fs);
+            let run = if batched {
+                let (ctx, _, lane) = batched_step_context(fs, state.path(), ConflictPolicy::Skip);
+                run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await
+            } else {
+                let (ctx, _) = step_context(fs, state.path(), ConflictPolicy::Skip, true);
+                run_step_with_retry(&ctx, 0, &step, None, None).await
+            };
+            let StepRun::Done(StepOutcome::Failed(failure)) = run else {
+                panic!("batched {batched}, edited {edited}: {run:?}");
+            };
+            assert!(failure.message.contains("big.bin"), "{}", failure.message);
+            if edited {
+                assert_eq!(names_in(dst.path()), vec!["big.bin".to_string()]);
+                assert_eq!(
+                    std::fs::read(dst.path().join("big.bin")).unwrap(),
+                    b"theirs"
+                );
+                assert!(
+                    failure.message.contains("may be left"),
+                    "{}",
+                    failure.message
+                );
+            } else {
+                assert!(
+                    names_in(dst.path()).is_empty(),
+                    "{:?}",
+                    names_in(dst.path())
+                );
+                assert!(
+                    failure.message.contains("removed again"),
+                    "{}",
+                    failure.message
+                );
+            }
+            assert!(src.path().join("big.bin").exists());
+        }
+    }
+
+    /// A finished copy job answers for its links and empty folders too: one
+    /// whose folder cannot be flushed is a failure in the report and in the
+    /// journal, although the step itself went well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn links_and_empty_folders_that_are_not_on_disk_fail_the_job() {
+        for fail_dir_sync in [false, true] {
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            std::fs::create_dir(src.path().join("empty")).unwrap();
+            std::os::unix::fs::symlink("nowhere", src.path().join("link")).unwrap();
+            let mut fs = FaultFs::new(dst.path());
+            fs.fail_dir_sync = fail_dir_sync;
+            let plan = crate::plan_copy(
+                &LocalFs,
+                &["empty", "link"].map(|name| vpath_for(&src.path().join(name))),
+                &vpath_for(dst.path()),
+                PlanOptions::default(),
+                &crate::CancelToken::new(),
+            )
+            .await
+            .unwrap();
+            // Without the confined view, which is `LocalFs`'s own.
+            let mut plan = plan;
+            plan.roots.clear();
+            let steps = plan.steps.len();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let report = execute(
+                Arc::new(fs),
+                JobIdT(1),
+                JobKind::Copy,
+                plan,
+                Journal::open(JobIdT(1), state.path()).unwrap(),
+                2,
+                tx,
+                ExecutionControl::new(),
+                None,
+            )
+            .await;
+            let journal =
+                std::fs::read_to_string(state.path().join("jobs").join("1.journal")).unwrap();
+            if fail_dir_sync {
+                assert_eq!(report.errors.len(), 2, "of {steps} steps: {report:?}");
+                assert_eq!(report.files_completed, 0, "{report:?}");
+                assert_eq!(journal.matches("\"Failed\":").count(), 2, "{journal}");
+            } else {
+                assert!(report.errors.is_empty(), "{report:?}");
+                assert_eq!(report.files_completed, 1);
+            }
+        }
     }
 
     /// Cancelled while the published copy's entry waits for a window flush

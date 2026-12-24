@@ -188,6 +188,10 @@ impl FileSystem for VerifyingFs {
         self.inner.confirm_flushed(p).await
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        self.inner.entry_is_only_a_name(dir).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         self.inner.sync_fs(p).await
     }

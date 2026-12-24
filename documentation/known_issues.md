@@ -26,24 +26,23 @@ journal (FAT, exFAT, `ext4` or `ext2` made without one) two cases remain:
   lost. On `ext4` or `ext2` without a journal nothing is read back, and
   the same applies to a file with content.
 
-Also, a *plain copy* to FAT is reported done after its content and its
-folder are flushed, but not the size kept in its directory entry, nor the
-entry of a folder the copy created. Pulling the stick out within about
-half a minute of "done" without unmounting it can leave empty files. The
-source is still there.
+And when a FAT or exFAT drive is pulled out during a copy or move, a file
+that had just got its final name can be unreadable when the drive comes
+back. The job reports that file as failed and its source is still there.
+Duet removes such a file when the drive still answers; on one that is gone
+it cannot, and the report says a damaged file may be left.
 
-And when a FAT drive is pulled out during a move, a file that had just got
-its final name can be unreadable afterwards. The move reported it as
-failed and its source is still there, but nothing marks the broken copy.
+A *rename* on a FAT drive, or a move within one, is not flushed at all:
+pulled out within about half a minute, the file can have its old name, or
+both names. Its content is not lost, but `fsck` is needed before one of
+two such names is deleted. NTFS was not tested.
 
 **Why deferred:** the kernel offers no way to ask in the first two cases,
-and the drive has to fail in the same milliseconds. The third loses no
-source, and ejecting the drive first (Duet's drive menu, or the desktop's)
-avoids it.
+and the drive has to fail in the same milliseconds. Ejecting the drive
+first (Duet's drive menu, or the desktop's) avoids the others.
 
-**To close this out:** for the plain copy, let the window's entry requests
-carry the file, and flush files and new folders under their final names on
-filesystems where `settle::entry_is_only_a_name` is false.
+**To close this out:** for renames within a drive, flush at the end of the
+job where `FileSystem::entry_is_only_a_name` is false.
 
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 
@@ -784,21 +783,17 @@ the entry used to describe is now only `operations.copy_durability =
   does for `verify_after_copy`. Wiring both needs the dialog to receive
   the loaded settings from the workspace (owner of `copy_move_dialog.rs`'s
   other branch).
-- **Symlinks, hard links, and the metadata a copy applies afterwards,
-  are not flushed on their own.** A `syncfs` flushes them with the next
-  window, and directories created before the copies are always flushed
-  that way, but after the job's last window nothing is: after a power cut
-  a symlink, a preserved hard link or a timestamp applied in the job's
-  last moments can be missing while the journal says it was done. The
-  content of every file is not affected (a hard link's content is its
-  copied first name's). Closing it: park `Symlink`, `Link` and the final
-  `SetMeta`s in the window too, or one closing flush before
-  `JobFinished`.
-- **Without `syncfs`** (a kernel older than 5.8; NFS, FUSE, FAT, NTFS; a
-  remote backend) the window falls back to one `fsync` per file and per
-  directory entry. The directories a copy creates are then not `fsync`'d
-  into their parents -- the same gap the per-file path of a cross-device
-  move has had since T-5.1.5.
+- **The metadata a copy applies afterwards is not flushed on its own:**
+  after a power cut a timestamp or permission applied in the job's last
+  moments can be missing while the journal says it was done. (Links and
+  empty folders are flushed, or reported, at the end of the job since
+  2026-12-24.) Closing it: include the final `SetMeta`s in that flush.
+- **A power cut in the instant between a job's last step and its closing
+  record** can take a link or an empty folder with it, and since every
+  step has its `Completion`, the job is not offered for recovery.
+- **Without `syncfs`** (a kernel older than 5.8; NFS, FUSE, NTFS; a remote
+  backend) the window falls back to one `fsync` per file, per renamed file
+  where the filesystem needs it, and per folder: slower, not weaker.
 - **Whose writeback error it is.** `syncfs` reports a writeback error
   once, to whoever asks first, so it is not what decides a file's fate:
   after it, each file is `fdatasync`'d through a descriptor held since it

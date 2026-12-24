@@ -174,6 +174,11 @@ impl FlakeyFs {
         FlakeyFs::create(size_mb, "flakey-up-vfat")
     }
 
+    /// The same with exFAT: a larger memory stick.
+    fn exfat(size_mb: u32) -> FlakeyFs {
+        FlakeyFs::create(size_mb, "flakey-up-exfat")
+    }
+
     /// The same, with the `ext4` journal on a separate, healthy device:
     /// writes to the data device can fail without the journal aborting
     /// and the filesystem going read-only -- the case where a failed
@@ -728,6 +733,148 @@ fn dm_error_a_flush_answered_from_a_failed_commit_is_not_believed() {
             answer.is_err(),
             "a name that never reached the device was called durable"
         );
+    }
+}
+
+/// "Done" means on the device: a stick (or disk) pulled out the moment a
+/// plain copy reported a clean finish has every file whole under its final
+/// name, every empty folder, and every link the filesystem can hold. On FAT
+/// every file came back empty until 2026-12-24.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
+    for (make, links) in [
+        ((|| FlakeyFs::vfat(64)) as fn() -> FlakeyFs, false),
+        (|| FlakeyFs::exfat(64), false),
+        (|| FlakeyFs::new(64), true),
+    ] {
+        for durability in [Durability::Batched, Durability::PerFile] {
+            let fs = make();
+            let world = World::new();
+            let src = world.root.join("src");
+            for empty in ["empty", "d0/inner/empty"] {
+                std::fs::create_dir_all(src.join(empty)).unwrap();
+            }
+            if links {
+                std::os::unix::fs::symlink("nowhere", src.join("d0/link")).unwrap();
+            }
+            let (mut scenario, src, dst) = copy_onto(&world, &fs.mnt);
+            scenario.plan.options.durability = durability;
+            fs.settle();
+            let child = Child::spawn(&world, &scenario.spec(&world, Backend::Local), None);
+            let ChildEnd::Finished(report) = child.wait() else {
+                panic!("the child was killed");
+            };
+            fs.mode("error");
+            assert!(report.errors.is_empty(), "{report:?}");
+            fs.remount();
+            for i in 0..40u64 {
+                let name = format!("d{}/f{i:02}.bin", i % 4);
+                assert_eq!(
+                    std::fs::read(dst.join(&name)).ok(),
+                    std::fs::read(src.join(&name)).ok(),
+                    "{name} was reported copied ({durability:?})"
+                );
+            }
+            for empty in ["empty", "d0/inner/empty"] {
+                assert!(dst.join(empty).is_dir(), "{empty} ({durability:?})");
+            }
+            assert!(!links || dst.join("d0/link").is_symlink());
+        }
+    }
+}
+
+/// A stick that stops taking writes while plain copies are being made final
+/// and then works again: no copy the job calls done is damaged, and every
+/// damaged file under a final name is one the report names as failed.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_stick_that_fails_writes_mid_copy_names_every_damaged_file() {
+    for make in [(|| FlakeyFs::vfat(64)) as fn() -> FlakeyFs, || {
+        FlakeyFs::exfat(64)
+    }] {
+        let mut failed = 0;
+        for records in [20, 50, 90] {
+            let fs = make();
+            let world = World::new();
+            let (scenario, src, dst) = copy_onto(&world, &fs.mnt);
+            fs.settle();
+            let child = Child::spawn(&world, &scenario.spec(&world, Backend::Local), None);
+            wait_for_journal(&world.state, records);
+            fs.mode("error_writes");
+            let ChildEnd::Finished(report) = child.wait() else {
+                panic!("the child was killed");
+            };
+            fs.remount();
+            for i in 0..40u64 {
+                let name = format!("d{}/f{i:02}.bin", i % 4);
+                let at = dst.join(&name);
+                let whole = std::fs::read(&at).ok() == std::fs::read(src.join(&name)).ok();
+                let named = report
+                    .errors
+                    .iter()
+                    .any(|e| e.path.as_ref() == Some(&vp(&at)));
+                failed += u32::from(named);
+                assert!(
+                    whole || named,
+                    "{name} is damaged or missing and the report does not say so (cut after \
+                     {records} records): {report:?}"
+                );
+            }
+        }
+        assert!(failed > 0, "no write failed: this proves nothing");
+    }
+}
+
+/// A rename on FAT writes the new name into another sector than the old one
+/// was in, or not, depending on what else is in the folder. Whichever it
+/// is: once `LocalFs` calls the name durable, a stick pulled out has the
+/// file under that name and no other. (A folder's `fsync` alone left it
+/// under the scratch name.)
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_a_name_called_durable_on_a_stick_is_the_only_one_there() {
+    for make in [(|| FlakeyFs::vfat(64)) as fn() -> FlakeyFs, || {
+        FlakeyFs::exfat(64)
+    }] {
+        let fs = make();
+        for others in 0..10 {
+            let dir = fs.mnt.join(format!("d{others}"));
+            let staged = dir.join(".duet-partial-1391-1798140469389940969-0-f39.bin");
+            let published = dir.join("a rather long name, over several slots.bin");
+            let content = pattern(79, 64 * 1024);
+            write_file(&staged, &content);
+            for i in 0..others {
+                write_file(&dir.join(format!("P{i}")), b"");
+            }
+            assert!(Command::new("sync").status().unwrap().success());
+            std::fs::rename(&staged, &published).unwrap();
+            block_on(LocalFs.sync_published(&vp(&published))).unwrap();
+            fs.mode("error");
+            fs.remount();
+            assert_eq!(
+                std::fs::read(&published).ok().as_ref(),
+                Some(&content),
+                "with {others} other files in the folder"
+            );
+            assert!(!staged.exists(), "with {others} other files in the folder");
+        }
+    }
+}
+
+/// `syncfs` on FAT and exFAT, which the batched copy relies on: a directory
+/// entry that could not be written is reported.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_whole_flush_of_a_stick_reports_an_entry_it_could_not_write() {
+    for fs in [FlakeyFs::vfat(64), FlakeyFs::exfat(64)] {
+        let (staged, published) = (fs.mnt.join("staged"), fs.mnt.join("published"));
+        write_file(&staged, &pattern(78, 64 * 1024));
+        std::fs::File::open(&staged).unwrap().sync_all().unwrap();
+        std::fs::rename(&staged, &published).unwrap();
+        fs.mode("error_writes");
+        assert!(block_on(LocalFs.sync_fs(&vp(&fs.mnt))).is_err());
+        fs.mode("allow");
     }
 }
 

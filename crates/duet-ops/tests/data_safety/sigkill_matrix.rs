@@ -476,8 +476,17 @@ fn copy_rows_before_publish(opts: fn() -> CopyOpts) {
 /// (`copy.data_synced`). Under `SIGKILL` the three look the same on disk;
 /// they differ in what a power cut would keep, which `privileged::` tests.
 fn copy_rows_staged_not_renamed(opts: fn() -> CopyOpts, failpoint: &str, backends: &[Backend]) {
+    copy_rows_staged(opts, failpoint, backends, &[false, true]);
+}
+
+fn copy_rows_staged(
+    opts: fn() -> CopyOpts,
+    failpoint: &str,
+    backends: &[Backend],
+    replacing: &[bool],
+) {
     for &backend in backends {
-        for replacing in [false, true] {
+        for &replacing in replacing {
             row(
                 |w| {
                     let opts = opts();
@@ -677,6 +686,20 @@ fn copyfile_sigkill_after_rename_before_entry_sync_dest_correct_recovery_treats_
     for backend in [Backend::Local, Backend::Buffered] {
         copy_rows_renamed(CopyOpts::small, "copy.awaiting_entry_sync@0", backend);
     }
+}
+
+/// The published copy could not be flushed on a drive where that can leave
+/// it unreadable: it has just been given its scratch name back, on its way
+/// out. Nothing is under the final name, and recovery clears up and copies
+/// again.
+#[test]
+fn copyfile_sigkill_while_withdrawing_a_copy_leaves_a_marked_partial() {
+    copy_rows_staged(
+        CopyOpts::small,
+        "copy.withdrawn@0",
+        &[Backend::Stick],
+        &[false],
+    );
 }
 
 #[test]

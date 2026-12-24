@@ -22,6 +22,8 @@
 #   flakey-up-vfat <name> <image> <mountpoint> <size-mb>
 #       The same as flakey-up with FAT32, as on a memory stick: no journal,
 #       and nothing that says a flush failed after the first one that did.
+#   flakey-up-exfat <name> <image> <mountpoint> <size-mb>
+#       The same with exFAT, as on a larger one.
 #   flakey-mode <name> allow|drop|error|error_writes
 #       allow  normal operation
 #       drop   every write from now on is silently discarded -- what a
@@ -131,10 +133,11 @@ flakey-up-extjournal)
     mount "/dev/mapper/$name" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
     ;;
-flakey-up-vfat)
+flakey-up-vfat|flakey-up-exfat)
+    fat=${cmd#flakey-up-}
     name=$1; image=$2; mnt=$3; size_mb=$4
     check_name "$name"
-    command -v mkfs.vfat >/dev/null || die "mkfs.vfat is not available (try: apt-get install dosfstools)"
+    command -v "mkfs.$fat" >/dev/null || die "mkfs.$fat is not available (try: apt-get install dosfstools exfatprogs)"
     modprobe dm-flakey 2>/dev/null || true
     dmsetup targets | grep -q '^flakey' \
         || die "the dm-flakey target is not available (try: apt-get install linux-modules-extra-\$(uname -r))"
@@ -144,12 +147,16 @@ flakey-up-vfat)
     mkdir -p "$state_dir"
     printf '%s %s\n' "$loopdev" "$sectors" > "$state_dir/$name"
     dmsetup create "$name" --table "$(allow_table "$sectors" "$loopdev")"
-    # Small clusters, so that 64 MB is enough for FAT32.
-    mkfs.vfat -F 32 -s 1 "/dev/mapper/$name" >/dev/null
+    if [ "$fat" = vfat ]; then
+        # Small clusters, so that 64 MB is enough for FAT32.
+        mkfs.vfat -F 32 -s 1 "/dev/mapper/$name" >/dev/null
+    else
+        mkfs.exfat "/dev/mapper/$name" >/dev/null
+    fi
     mkdir -p "$mnt"
     # FAT has no owners: the mount says who may write.
-    mount -t vfat -o "uid=$owner_uid,gid=$owner_gid" "/dev/mapper/$name" "$mnt"
-    echo "uid=$owner_uid,gid=$owner_gid" > "$state_dir/$name.vfat"
+    mount -t "$fat" -o "uid=$owner_uid,gid=$owner_gid" "/dev/mapper/$name" "$mnt"
+    echo "$fat uid=$owner_uid,gid=$owner_gid" > "$state_dir/$name.fat"
     ;;
 flakey-mode)
     name=$1; mode=$2
@@ -169,9 +176,10 @@ flakey-remount)
     read -r loopdev sectors jloop < "$state_dir/$name"
     umount "$mnt" 2>/dev/null || umount -l "$mnt"
     load_table "$name" "$(allow_table "$sectors" "$loopdev")"
-    if [ -f "$state_dir/$name.vfat" ]; then
+    if [ -f "$state_dir/$name.fat" ]; then
+        read -r fat options < "$state_dir/$name.fat"
         # As a desktop mounts a stick that is plugged in again: no repair.
-        mount -t vfat -o "$(cat "$state_dir/$name.vfat")" "/dev/mapper/$name" "$mnt"
+        mount -t "$fat" -o "$options" "/dev/mapper/$name" "$mnt"
         exit 0
     fi
     # A filesystem that saw I/O errors is flagged; let e2fsck replay the
@@ -192,7 +200,7 @@ flakey-down)
         dmsetup remove --retry "$name" 2>/dev/null || dmsetup remove --force "$name" 2>/dev/null || true
         losetup -d "$loopdev" 2>/dev/null || true
         if [ -n "${jloop:-}" ]; then losetup -d "$jloop" 2>/dev/null || true; fi
-        rm -f "$state_dir/$name" "$state_dir/$name.vfat"
+        rm -f "$state_dir/$name" "$state_dir/$name.fat"
     fi
     ;;
 bind-up)
@@ -208,6 +216,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
     ;;
 esac

@@ -346,6 +346,9 @@ impl FileSystem for FoldCaseFs {
         }
         LocalFs.sync(&fold(p)).await
     }
+    async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
+        true
+    }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         LocalFs.sync_fs(&fold(p)).await
     }

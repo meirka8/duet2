@@ -272,3 +272,26 @@ of the cost is reopening the root by its full path on every call; keeping
 each root open for the job would remove it, but a paused job would then
 hold its drive busy, against the device guard's design (`duet_ops`'s
 `anchor` module). Large files are unaffected (a few calls per file).
+
+## Measured 2026-12-24: plain copies to a memory stick, really done
+
+`copy_bench` (release), `batched`, concurrency 4, in a virtual machine
+(Linux 6.18, 4 CPUs) onto a 2 GiB disk limited to 150 writes and 20 MB a
+second, a model of a USB stick and not a measurement of one. 1,000 files
+of 10 kB in 10 folders, and one file of 300 MB. After each run the disk
+was cut off at once and looked at again. "Before" is #127.
+
+| | Before | Files damaged | After | Files damaged |
+|---|---|---|---|---|
+| FAT32, 1,000 small (5 and 8 runs) | 12.8-13.3 s | 1000 | 11.6-12.4 s | 0 |
+| FAT32, one large (2, 3) | 15.6 s | 1 | 15.3-15.5 s | 0 |
+| exFAT, 1,000 small (5 each) | 13.7-13.8 s | 0 | 11.7-12.1 s, once 19.7 s | 0 |
+| exFAT, one large (1, 2) | 15.2 s | 0 | 15.1-15.2 s | 0 |
+| ext4, 1,000 small (4) | 0.73-0.89 s | 0 | 0.76-0.92 s | 0 |
+
+The confirmation costs nothing measurable because the window now makes FAT
+and exFAT durable with one `syncfs` instead of a flush per file. One exFAT
+run took 19.7 s: most likely its `syncfs` overran the 2 s budget and the window
+flushed its files one by one beside it. A longer budget (30 s) did not
+help on FAT32 (13.2-14.0 s). For comparison, `per_file` on FAT32: 34-35 s; and a
+window that cannot use `syncfs` at all: 16.6 s.

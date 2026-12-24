@@ -344,6 +344,13 @@ impl FileSystem for Vfs {
         self.on(&lease).confirm_flushed(p).await
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        match self.lease(dir).await {
+            Ok((dir, lease)) => self.on(&lease).entry_is_only_a_name(&dir).await,
+            Err(_) => false,
+        }
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;

@@ -558,6 +558,17 @@ pub trait FileSystem: Send + Sync {
         Ok(())
     }
 
+    /// Whether, on the filesystem the folder `dir` is on, an entry is a
+    /// name and nothing else, so that a file flushed *before* it got its
+    /// final name needs only its folder flushed after. `false` (the
+    /// provided answer, and the safe one): the file has to be flushed once
+    /// more under its final name, as [`Self::sync_published`] does. Lets a
+    /// caller that flushes many entries together do no more than needed.
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        let _ = dir;
+        false
+    }
+
     /// Makes everything written so far to the filesystem containing `p`
     /// durable at once -- every file's content and every directory entry --
     /// the way `syncfs(2)` does. One call stands in for a `sync` per file

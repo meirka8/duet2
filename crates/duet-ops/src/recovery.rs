@@ -141,11 +141,13 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
     let confined = report.plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
 
-    // A job that removes sources: a step left out as done takes the gate
-    // off the removal that depends on it, so it must be on disk, not merely
-    // visible -- the process may have died between the rename and its
-    // flush, with everything still in the page cache.
-    let removes_sources = crate::executor::needs_durable_publish(&report.plan);
+    // A step left out as done must be on disk, not merely visible: the
+    // process may have died between the rename and its flush, with
+    // everything still in the page cache. In a job that removes sources it
+    // takes the gate off the removal that depends on it; in any other the
+    // resumed job would say "done" of a copy no flush has covered.
+    let durable = report.plan.options.durability != crate::plan::Durability::None
+        || crate::executor::needs_durable_publish(&report.plan);
     let folders = crate::durability::Folders::default();
     let is_durable = async |step: &Step| {
         let (published, content) = match step {
@@ -180,10 +182,47 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
                 step
             });
         let step = at_alternate.as_ref().unwrap_or(step);
-        if already_took_effect(fs, step).await && (!removes_sources || is_durable(step).await) {
+        if already_took_effect(fs, step).await && (!durable || is_durable(step).await) {
             already_applied.push(index);
         } else {
             redo.insert(index);
+        }
+    }
+    // The links and folders the job did finish: a job flushes those at its
+    // very end (`executor::settle_what_no_file_settled`), which this one
+    // never reached. One that a power cut took, or that cannot be flushed
+    // now, is made again.
+    if durable && report.was_interrupted() {
+        let unfinished: BTreeSet<u32> = [
+            &report.incomplete_steps,
+            &report.not_started_steps,
+            &report.unsuccessful_steps,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+        let mut made: Vec<(u32, VPath)> = Vec::new();
+        for (index, step) in report.plan.steps.iter().enumerate() {
+            let index = index as u32;
+            let (Step::CreateDir { dest: at, .. }
+            | Step::Link { dest: at, .. }
+            | Step::Symlink { link_path: at, .. }) = step
+            else {
+                continue;
+            };
+            if unfinished.contains(&index) {
+                continue;
+            }
+            let landed = report.plan.landed.iter().rfind(|l| l.step_index == index);
+            made.push((index, landed.map_or(at, |l| &l.dest).clone()));
+        }
+        let entries: Vec<VPath> = made.iter().map(|(_, at)| at.clone()).collect();
+        let answers = crate::durability::settle_entries(fs, &report.plan, &folders, &entries).await;
+        for ((index, _), answer) in made.into_iter().zip(answers) {
+            if answer.is_err() {
+                redo.insert(index);
+            }
         }
     }
     // The steps the job never reached are remaining work too -- for a
@@ -577,6 +616,35 @@ mod tests {
             not_started_steps: Vec::new(),
             last_outcome: None,
         }
+    }
+
+    /// Links and folders are flushed at the very end of a job. An
+    /// interrupted one never got there, so a power cut may have taken one
+    /// its journal calls done: it is made again, and what is there is not.
+    #[tokio::test]
+    async fn a_link_or_folder_lost_after_its_completion_is_made_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| vpath(dir.path().join(name).to_str().unwrap());
+        let link = |name: &str| Step::Symlink {
+            target: "nowhere".into(),
+            link_path: at(name),
+            depends_on: None,
+        };
+        std::os::unix::fs::symlink("nowhere", dir.path().join("kept")).unwrap();
+        let steps = vec![
+            link("kept"),
+            link("lost"),
+            create_dir(at("lost-folder").inner().as_str()),
+            link("never-reached"),
+        ];
+        let mut report = report_with(Plan::new(steps, PlanOptions::default()), Vec::new());
+        report.not_started_steps = vec![3];
+        let resumed = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        assert_eq!(resumed.redo, vec![1, 2, 3]);
+        // A job that ended settled them, or said that it could not.
+        report.last_outcome = Some(crate::job::JobOutcome::Cancelled);
+        let resumed = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        assert!(resumed.redo.is_empty());
     }
 
     #[test]

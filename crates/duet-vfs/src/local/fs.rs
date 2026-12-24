@@ -139,6 +139,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.confirm_flushed(p).await
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        UNCONFINED.entry_is_only_a_name(dir).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         UNCONFINED.sync_fs(p).await
     }
@@ -360,7 +364,7 @@ impl FileSystem for Confined {
     async fn sync(&self, p: &VPath) -> Result<()> {
         super::guard::assert_not_ui_thread();
         let fd = open_for_sync(&self.roots.resolve(p)?, p, "openat(sync)")?;
-        rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))
+        super::settle::flush(&fd, p)
     }
 
     async fn sync_published(&self, p: &VPath) -> Result<()> {
@@ -385,7 +389,7 @@ impl FileSystem for Confined {
                 self.sync(p).await?;
             }
         }
-        rustix::fs::fsync(&dir).map_err(|e| super::pathutil::rustix_err("fsync", &parent, e))?;
+        super::settle::flush(&dir, &parent)?;
         super::settle::confirm(&dir, Some(&self.roots.resolve(p)?), p)
     }
 
@@ -413,6 +417,17 @@ impl FileSystem for Confined {
         }
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        super::guard::assert_not_ui_thread();
+        self.roots
+            .resolve(dir)
+            .and_then(|at| open_for_sync(&at, dir, "openat(statfs)"))
+            .is_ok_and(|fd| {
+                rustix::fs::fstatfs(&fd)
+                    .is_ok_and(|s| super::settle::entry_is_only_a_name(s.f_type))
+            })
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         super::guard::assert_not_ui_thread();
         if !kernel_reports_syncfs_errors() {
@@ -428,6 +443,11 @@ impl FileSystem for Confined {
         // sees it -- a mount can change between a caller's `stat` and here.
         let device = rustix::fs::fstat(&fd).ok().map(|st| st.st_dev);
         rustix::fs::syncfs(&fd).map_err(|e| super::pathutil::rustix_err("syncfs", p, e))?;
+        if is_fat(statfs.f_type) {
+            // FAT's `syncfs` hands everything to the drive but does not
+            // tell it to empty its own cache; its `fsync` does.
+            rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))?;
+        }
         Ok(SyncFsOutcome::Synced { device })
     }
 
@@ -691,14 +711,26 @@ fn release_at_least(release: &str, (major, minor): (u32, u32)) -> bool {
 /// recognises, and `tmpfs` (nothing to flush). Anything else -- network
 /// filesystems (whose `syncfs` does not commit to the server everywhere),
 /// FUSE (no `syncfs` before 5.15, and then only where the server
-/// implements it), FAT, NTFS -- gets [`SyncFsOutcome::Unsupported`] and so
+/// implements it), NTFS -- gets [`SyncFsOutcome::Unsupported`] and so
 /// one `fsync` per path: slower, never weaker.
+///
+/// FAT and exFAT are trusted too, followed by an `fsync` (see `sync_fs`).
+/// Their `syncfs` writes every file's size and first block into its
+/// directory entry, which no `fsync` of the folder does, and returns the
+/// error of the block device's own write-back, where those entries and the
+/// allocation table are written -- which an `fsync` of the file does not
+/// look at when the kernel happened to write them first.
 fn syncfs_is_trusted_on(f_type: i64) -> bool {
     use super::probe::{FsKind, magic_to_kind};
     matches!(
         magic_to_kind(f_type),
         FsKind::Ext | FsKind::Btrfs | FsKind::Xfs | FsKind::F2fs | FsKind::Tmpfs
-    )
+    ) || is_fat(f_type)
+}
+
+/// FAT (`MSDOS_SUPER_MAGIC`) or exFAT (`EXFAT_SUPER_MAGIC`).
+fn is_fat(f_type: i64) -> bool {
+    matches!(f_type, 0x4d44 | 0x2011_BAB0)
 }
 
 #[cfg(test)]
@@ -1319,7 +1351,9 @@ mod tests {
         assert!(syncfs_is_trusted_on(0x0102_1994)); // tmpfs
         assert!(!syncfs_is_trusted_on(0x6969)); // NFS
         assert!(!syncfs_is_trusted_on(0x6573_5546)); // FUSE
-        assert!(!syncfs_is_trusted_on(0x4d44)); // FAT
+        assert!(syncfs_is_trusted_on(0x4d44)); // FAT
+        assert!(syncfs_is_trusted_on(0x2011_BAB0)); // exFAT
+        assert!(!syncfs_is_trusted_on(0x7366_746e)); // NTFS
     }
 
     /// `$TMPDIR` is tmpfs on a workstation but the ext4 root disk on a CI
