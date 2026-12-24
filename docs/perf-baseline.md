@@ -158,3 +158,62 @@ A copy or move probes the folders it works in before its steps act (`crates/duet
 | btrfs on NVMe (LUKS), `/home` | `batched` | 1.81-2.56 | 1.73-1.91 |
 
 About 3 us per file on `tmpfs`; below the noise on a real disk. The first version probed with a full `stat` (`statx` plus extended attributes, ACL and SELinux label) and doubled the `tmpfs` time; a probe that waits on the network (NFS, a FUSE remote) costs a round trip per `Now` check, which a backend can avoid by overriding `device_of`.
+
+## Measured 2026-12-24: "a job never overwrites its own output" (same-name fix)
+
+The fix records every entry a job creates, so that a conflict with one is never resolved by replacing it. Its code review measured the first version on 10 000 × 4 KiB files on tmpfs (`copy_bench copy`), against `origin/main`: batched +23%, none +43%, per_file +52%, concurrency 8 +83%. Two causes: a full `FileSystem::stat` per published file (on `LocalFs`: `statx` plus the xattr/ACL/SELinux reads, two `lgetxattr` per file), and a single per-job lock held across each rename and that `stat`, which serialised every publish of the job.
+
+What changed: the identity comes from the new `FileSystem::entry_identity` (one bare `statx` with `AT_SYMLINK_NOFOLLOW`, inode only), and there is no lock -- a rename's inode is the source's, known before the call, so it is recorded *before* the rename (and taken back if the rename fails); `mkdir`/`symlink` are barrier steps and need none.
+
+Same corpus, same machine, `origin/main` (3eb188b) and this tree built in release side by side, runs interleaved, median of 6 (concurrency 8) or 10 (concurrency 1) runs, wall time of the whole job:
+
+| durability | concurrency | `origin/main` | this tree | change |
+|---|---|---|---|---|
+| none | 1 | 1.030 s | 1.004 s | −2.5% (noise) |
+| none | 8 | 0.315 s | 0.310 s | −1.4% (noise) |
+| batched | 1 | 1.013 s | 1.027 s | +1.4% (noise) |
+| batched | 8 | 0.645 s | 0.627 s | −2.6% (noise) |
+| per_file | 1 | 1.157 s | 1.147 s | −0.8% (noise) |
+| per_file | 8 | 0.309 s | 0.318 s | +2.9% |
+
+No measurable regression: the concurrency-1 runs spread by ±15% between identical runs on this machine, the concurrency-8 ones by ±5%. The remaining cost is one bare `statx` per published file. A re-run's first conflict also identifies every entry the earlier run wrote (one bare `statx` each, once per run); `data_safety::same_name::a_rerun_into_a_folder_full_of_the_users_files_is_not_quadratic` bounds a 2 000-conflict re-run over 2 000 claimed files (1.4 s, with the copy itself).
+
+### Overwrite-all over an existing tree (same-name fix, fourth round -- superseded below)
+
+The replace path -- every file of a copy onto an existing tree under "overwrite all" -- takes a turn so that two names a filesystem folds into one entry never both replace a file that was there. A single per-job turn serialised those copies; the code review measured 10 000 × 4 KiB onto tmpfs over an existing tree at concurrency 8: none +64%, per_file +71%, batched +23%. The turn is now keyed by the destination folder's identity and the name's digits and punctuation (`executor::replace_turn`), which every folding of one name shares.
+
+`copy_bench copy` with `COPY_BENCH_OVERWRITE=1` (destination populated by a first copy), concurrency 8, tmpfs, median of 6 interleaved runs; `main` is `origin/main` 865a5c0, "per job" is 7138abb, "per folder + name" is this tree:
+
+| durability | overwrite all | `main` | per job | per folder + name |
+|---|---|---|---|---|
+| none | yes | 0.356 s | 0.522 s (+47%) | 0.374 s (+5%) |
+| batched | yes | 0.652 s | 0.790 s (+21%) | 0.675 s (+3%) |
+| per_file | yes | 0.359 s | 0.599 s (+67%) | 0.374 s (+4%) |
+| none | no (empty destination) | 0.304 s | 0.306 s | 0.317 s (+4%) |
+| batched | no | 0.605 s | 0.630 s | 0.631 s (+4%) |
+| per_file | no | 0.308 s | 0.312 s | 0.319 s (+4%) |
+
+Within the ±5% this machine spreads by between identical runs. The corpus's names differ in digits (`f00001` …); a folder of names that differ only in letters (`notes.txt`, `todo.txt`) shares turns and replaces those files one at a time.
+
+### Overwrite-all over an existing tree (same-name fix, fifth round): the price of a folder-wide turn
+
+The fourth round's name skeleton (digits and punctuation) was unsound: vfat and exFAT drop trailing dots (`notes.` is `notes`) and NFD maps U+037E to `;`, so twins got two turns and the safety audit lost files in 82-174 rounds of 200. Which names a filesystem folds together cannot be listed (vfat 8.3 aliases), so the turn is now keyed by the destination folder's identity alone: every overwriting publish into one folder waits for the previous one.
+
+Same harness (`COPY_BENCH_OVERWRITE=1`, destination populated by a first copy), 10 000 × 4 KiB, tmpfs, concurrency 8, median of 5 interleaved runs; `main` is `origin/main` 865a5c0. "one folder": all files in one folder; "100 folders": 100 × 100.
+
+| layout | durability | overwrite all | `main` | this tree |
+|---|---|---|---|---|
+| one folder | none | yes | 0.376 s | 0.537 s (+43%) |
+| one folder | batched | yes | 0.701 s | 0.822 s (+17%) |
+| one folder | per_file | yes | 0.390 s | 0.590 s (+51%) |
+| one folder | none | no (empty destination) | 0.308 s | 0.309 s (+0%) |
+| one folder | batched | no | 0.627 s | 0.645 s (+3%) |
+| one folder | per_file | no | 0.311 s | 0.328 s (+5%) |
+| 100 folders | none | yes | 0.367 s | 0.538 s (+47%) |
+| 100 folders | batched | yes | 0.597 s | 0.790 s (+32%) |
+| 100 folders | per_file | yes | 0.370 s | 0.607 s (+64%) |
+| 100 folders | none | no | 0.317 s | 0.320 s (+1%) |
+| 100 folders | batched | no | 0.588 s | 0.591 s (+1%) |
+| 100 folders | per_file | no | 0.314 s | 0.327 s (+4%) |
+
+Copies onto an empty destination are unaffected. Overwrite-all re-copies pay about +20-60%. Spreading the files over 100 folders does not help in this harness: the plan copies one folder's files before the next one's, so the eight copies in flight are almost always in one folder. A real-disk row was not measured (the disk was busy with other builds); there the replace calls are a smaller share of each file's cost. The follow-up that would restore parallel overwrites without the risk is `RENAME_EXCHANGE` (swap the copy in, check what came out, swap back if it is the job's own), with a fallback for backends that lack it (`known_issues.md`).

@@ -280,6 +280,18 @@ impl FileSystem for LocalFs {
             mount_id,
         })
     }
+
+    /// One `statx` of the path itself asking for the inode only: no
+    /// extended attributes, ACL or label, unlike `stat`.
+    async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
+        let path = real_path(p);
+        let (dev, ino) = statx::entry_identity(CWD, &path)
+            .map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
+        Ok(crate::EntryIdentity {
+            dev: Some(dev),
+            ino,
+        })
+    }
 }
 
 /// The value of `key` (e.g. `"Dirty:"`) in `/proc/meminfo`, in KiB. The
@@ -467,6 +479,40 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// `entry_identity` names the entry itself: a file's inode, a
+    /// symlink's own (not its target's), the same for two hard links.
+    #[tokio::test]
+    async fn entry_identity_is_the_entry_itself_never_a_symlinks_target() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::hard_link(&file, dir.path().join("b.txt")).unwrap();
+        std::os::unix::fs::symlink("a.txt", dir.path().join("link")).unwrap();
+        let vp = |name: &str| {
+            VPath::local(UnixPathBuf::new(dir.path().join(name).to_str().unwrap()).unwrap())
+        };
+        let fs = LocalFs;
+        let a = fs.entry_identity(&vp("a.txt")).await.unwrap();
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert_eq!(a.dev, Some(meta.dev()));
+        assert_eq!(a.ino, Some(meta.ino()));
+        assert_eq!(fs.entry_identity(&vp("b.txt")).await.unwrap(), a);
+        let link = fs.entry_identity(&vp("link")).await.unwrap();
+        assert_eq!(
+            link.ino,
+            Some(
+                std::fs::symlink_metadata(dir.path().join("link"))
+                    .unwrap()
+                    .ino()
+            )
+        );
+        assert_ne!(link.ino, a.ino);
+        assert_eq!(
+            fs.entry_identity(&vp("missing")).await.unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+    }
 
     /// `Writeback:` and `WritebackTmp:` are told apart, and the display's
     /// upper bound adds the latter.

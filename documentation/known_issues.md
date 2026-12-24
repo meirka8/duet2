@@ -572,6 +572,133 @@ Total Commander does. What this changes and what is left:
 **To close this out:** accept a file name in the F5/F6 destination for an
 in-place duplicate; add the into-its-own-subtree guard.
 
+## FR-OPS-04: items of the same name from a flat list are renamed, and the dialog does not say so yet
+
+**Found during:** UX review of the branch view (2026-12-24); it already
+affected `main` through Find Files' "feed to panel". F5/F6 from a list
+whose items come from different folders put every item into the one
+destination under its own name, so `a/mod.rs`, `b/mod.rs` and `c/mod.rs`
+all targeted `dst/mod.rs`. With "overwrite all" (Ctrl+2, or the setting)
+each replaced the one before, and a move removed each source after its
+copy: **one file survived out of three**. Under "ask", the prompt compared
+a file with one the same job had copied a moment earlier.
+
+**Now:** the planner gives the second and later items that want a taken
+name the next free `name (N).ext` -- `mod.rs`, `mod (2).rs`, `mod (3).rs`,
+the numbering Auto-rename uses -- skipping names another item of the job
+has and names already in the destination. Directories are renamed whole
+(`src`, `src (2)`), never merged; a file and a directory of the same name
+likewise. The job's report lists each renamed item ("…/b/mod.rs was copied
+as "mod (2).rs": another item in this job is also named "mod.rs"").
+Behind that, the executor never overwrites what the job itself wrote,
+whatever the policy: such a conflict fails that item and, in a move,
+keeps its source. What is left:
+
+- **The F5/F6 dialog does not warn before the job runs.** The plan carries
+  the renames (`Plan::renamed`, its length is the count) but the dialog
+  plans only when OK is pressed and shows nothing of it; the report's
+  `renamed` list is not shown by the job-report dialog yet either. UI work.
+- **Names a filesystem folds together are not renamed at plan time.**
+  `README.md` and `readme.md`, or NFC and NFD `café.txt`, are two names to
+  the planner. Onto a filesystem that makes them one entry (vfat, exFAT,
+  NTFS, an ext4/f2fs casefolding folder) the second item is refused --
+  compared by inode, so any folding is caught -- with "… was already
+  written by this job …" and stays in its source (a move) or is not
+  copied; nothing is lost. Rename one and carry it over again. The same
+  happens to two entries of one source folder that differ only in case.
+  The check does not trust inode numbers alone (vfat and exFAT give an
+  inode another number when it is evicted from the cache and loaded
+  again): entries the job created under a name that differs only in case
+  are compared again at the moment of the conflict, and on a backend
+  without inode numbers a name that differs only in case is refused
+  outright. An evicted-and-renumbered entry whose name differs in
+  something a case fold does not see (NFC/NFD on vfat, which does not
+  normalise anyway) is the one gap.
+
+  Covered as well: both twins meeting a file of the user's that was
+  already there under one of the names, with "overwrite". Before
+  2026-12-24 (and on `main` before this fix) both found "not the job's"
+  and both replaced it, so the second replaced the first item's copy and
+  a move removed both sources. Every replacing call of a job (overwrite,
+  overwrite-if-older/-size, the remove-and-create of a link, symlink or
+  folder) now waits for the turn of its destination folder -- keyed by
+  the folder's identity alone, since which names a filesystem folds into
+  one entry cannot be listed (case, Unicode normalisation, vfat and exFAT
+  dropping trailing dots, 8.3 aliases) -- and checks again under it that
+  what is in the way is not the job's own: one twin replaces the user's
+  file, the other is refused. Prompts are never held under it, and the
+  ordinary no-replace publish takes no lock. Not covered: another program
+  creating entries in the destination while the job runs.
+- **Overwrite-all re-copies of many files into one folder replace one at
+  a time.** Every overwriting publish into one destination folder waits
+  for the previous one; copies still stage in parallel, and a copy onto
+  an empty destination (no conflicts) is not affected. Measured on
+  10 000 × 4 KiB on tmpfs at concurrency 8 (`docs/perf-baseline.md`):
+  about +20–65% against `main` (measured +43–62% none, +17–31% batched, +51% per_file in two sessions), and about
+  the same with the files spread over 100 folders, because the plan
+  copies one folder's files before the next one's, so the copies in
+  flight share a folder. On a remote backend (later) each overwriting
+  publish into one folder costs a round trip in series. The follow-up
+  that restores parallel overwrites safely is `RENAME_EXCHANGE`: swap the
+  copy in, check what came out, swap back if it is the job's own; it
+  needs a fallback for backends without it (exFAT, remote ones) and its
+  own crash-safety rows. Not built.
+- **A folder renumbered while a twin holds its replace turn.** The turn
+  is keyed by the destination folder's identity and re-probed once held,
+  but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)
+  inside one twin's check-and-rename, a second twin probing the new number
+  takes a different turn. The folder was just looked up, so it is pinned
+  in the cache for that window; not reproduced. Where the identity cannot
+  be probed at all, the turn is one per mount.
+- **Replacing a link, symlink or folder removes first.** Overwriting with a
+  hard link, a symlink or a folder removes what is there and then creates
+  the new entry -- two calls, so another program can create something in
+  between (the create then fails and the step is reported failed), and a
+  crash in between leaves neither. A file copy's overwrite is a single
+  atomic rename. Making the other three atomic (create at a temporary
+  sibling, rename over) needs a journaled temporary name so recovery can
+  clean it up; not done.
+- **A failed rename whose effect is unknown keeps its entry protected.** A
+  rename (or hard link) that fails with an error that does not prove
+  nothing happened -- an I/O error, a timeout, a retryable error, as from
+  a remote backend whose reply was lost -- leaves the entry it may have
+  created recorded as the job's own: a later twin is refused rather than
+  allowed to replace it. Only a refusal (the name is taken, the source is
+  gone, no permission, another filesystem) takes it back.
+- **A merge into a directory the job created is still a merge.** A
+  `CreateDir` that finds a directory already there merges into it, the
+  job's own included (case-insensitive twins); every file that would then
+  collide inside it is refused as above.
+- **An item listed twice is copied once.** The same path selected twice
+  is one item.
+- **A name the planner chose that something else takes meanwhile.** The
+  item goes to the next free name instead (its copy or rename is
+  pre-resolved Auto-rename, whatever the job's policy). For a renamed
+  folder the auto-renamed folder is created, but its contents were
+  planned under the planner's name and fail there; in a move their
+  sources stay.
+- **An alternate journaled but never published is skipped.** After a
+  crash between the `Landed` record and the publish, the resumed copy
+  goes to the next number (`a (3).bin`), not to the alternate the first
+  attempt chose.
+- **One more round trip per published entry.** Each entry a job creates
+  is identified once (`FileSystem::entry_identity`: a bare `statx` on
+  `LocalFs`, `docs/perf-baseline.md`); a remote backend (later) pays one
+  more request per file for it. No lock is held: copies publish in
+  parallel as before.
+- **A re-run or resume claims everything the first run wrote.** The
+  rebuilt plan lists every destination the first run finished
+  (`Plan::claimed`, written front-coded in the journal: a few bytes per
+  file in a tree), and its first conflict identifies each of them once.
+- **Downgrading across this change.** A build from before the `Landed`
+  journal record reads a journal holding one followed by further records
+  as corrupt ("not a torn tail") and does not offer it for recovery. Only
+  a downgrade with an interrupted job pending is affected.
+
+**To close this out:** show the count in the F5/F6 dialog (plan before
+confirming, or after with a confirm step) and the renamed list in the job
+report.
+
 ## FR-OPS-07 / T-10.2.1: a plain copy's durability against power loss -- what remains
 
 **Closed 2026-12-17** (G3 audit item 7, the owner's option (c), branch

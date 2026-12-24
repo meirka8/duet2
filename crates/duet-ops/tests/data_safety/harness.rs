@@ -194,6 +194,9 @@ pub enum Backend {
     /// `LocalFs` with a drive mounted at every `duet-mnt` folder, doing
     /// what [`crate::unmount::Device`] says.
     Device(crate::unmount::Device),
+    /// `LocalFs` that ignores case below every `nocase` folder, like a
+    /// vfat or exFAT stick ([`crate::same_name::FoldCaseFs`]).
+    FoldCase,
 }
 
 impl Backend {
@@ -202,6 +205,7 @@ impl Backend {
             Backend::Local => Arc::new(LocalFs),
             Backend::Buffered => Arc::new(BufferedOnly),
             Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
+            Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
         }
     }
 }

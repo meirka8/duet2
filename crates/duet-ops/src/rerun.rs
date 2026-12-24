@@ -114,7 +114,7 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
 
     include_consequences(original, &mut redo);
 
-    rebuild_subset(original, redo)
+    rebuild_subset(original, redo, &report.landed)
 }
 
 /// Widens a redo set by what redoing those steps entails, so the rebuilt
@@ -193,15 +193,48 @@ pub(crate) fn include_consequences(original: &Plan, redo: &mut BTreeSet<u32>) {
 /// contract -- ascending original order, deduplicated -- is enforced by
 /// the type the caller hands in, rather than by a documented-but-
 /// unenforced calling convention.
-pub(crate) fn rebuild_subset(original: &Plan, redo: BTreeSet<u32>) -> Plan {
+///
+/// `landed`: alternate names steps of `original` were published under by
+/// the run that is being redone ([`Plan::landed`], from the journal; the
+/// report's [`JobReport::landed`] for a re-run), on top of
+/// `original.landed`. A redone step that follows one that is *not* redone
+/// -- the `SetMeta` of a copy an `AutoRename` answer put at `a (2).bin` --
+/// is pointed at the alternate, not at the file that was at the planned
+/// name; and every alternate is claimed, so nothing of the rebuilt job
+/// overwrites it.
+pub(crate) fn rebuild_subset(
+    original: &Plan,
+    redo: BTreeSet<u32>,
+    landed: &[crate::plan::Landing],
+) -> Plan {
+    let landed: HashMap<u32, &VPath> = original
+        .landed
+        .iter()
+        .chain(landed)
+        .map(|landing| (landing.step_index, &landing.dest))
+        .collect();
+    let claimed = claimed_destinations(original, &redo, &landed);
     let mut new_index_of: HashMap<u32, u32> = HashMap::with_capacity(redo.len());
     let mut steps: Vec<Step> = Vec::with_capacity(redo.len());
-    for old_index in redo {
+    for &old_index in &redo {
         let Some(step) = original.steps.get(old_index as usize) else {
             continue;
         };
         new_index_of.insert(old_index, steps.len() as u32);
-        steps.push(step.clone());
+        let mut step = step.clone();
+        if let Some(producer) = step.depends_on()
+            && !redo.contains(&producer)
+            && let Some(alternate) = landed.get(&producer)
+            && let Some(planned) = original
+                .steps
+                .get(producer as usize)
+                .and_then(Step::written_path)
+            && let Some(path) = step.followed_path_mut()
+            && path == planned
+        {
+            *path = (*alternate).clone();
+        }
+        steps.push(step);
     }
 
     // A second pass, not a fused one: a step's dependency may point
@@ -216,13 +249,75 @@ pub(crate) fn rebuild_subset(original: &Plan, redo: BTreeSet<u32>) -> Plan {
     // Same folders to guard, each to be re-recorded by the job that runs
     // this plan: a drive re-plugged or remounted since may carry another
     // device number (`crate::anchor`, "Re-run and resume").
-    Plan::new(steps, original.options).with_anchors(
-        original
-            .anchors
-            .iter()
-            .map(DeviceAnchor::forget_device)
-            .collect(),
-    )
+    // The renamed items this plan still carries over keep their note, so
+    // the rebuilt job's report says where they went too.
+    let written: HashSet<&VPath> = steps.iter().filter_map(Step::written_path).collect();
+    let renamed = original
+        .renamed
+        .iter()
+        .filter(|renamed| written.contains(&renamed.dest))
+        .cloned()
+        .collect();
+    let mut plan = Plan::new(steps, original.options)
+        .with_anchors(
+            original
+                .anchors
+                .iter()
+                .map(DeviceAnchor::forget_device)
+                .collect(),
+        )
+        .with_renamed(renamed);
+    plan.claimed = claimed;
+    plan
+}
+
+/// The destinations an earlier run of `original`'s job wrote that a step
+/// being redone could collide with. The executor never overwrites one of
+/// them ([`Plan::claimed`]): without this, a re-run or resume would be a
+/// new job to which the first run's output is just "a file that was
+/// there", and an overwrite policy would replace it -- after a move had
+/// already removed its source. They are:
+///
+/// - every destination of a step *not* in `redo` (it succeeded, or a
+///   resume found it done, so its output is on disk). All of them, not
+///   only those in a redone step's folder: which names -- folder names
+///   included -- a filesystem makes one entry (`Docs/x.txt` and
+///   `docs/x.txt` on vfat; NFC and NFD on a casefolding ext4) is the
+///   filesystem's business, and the executor decides by inode which one
+///   is in the way;
+/// - every alternate name a conflict answer published a step's output
+///   under (`landed`), wherever it is -- except a `Landed` that names the
+///   step's own planned destination (a later attempt came home);
+/// - `original`'s own claims.
+///
+/// In a journal they are written front-coded (`plan::claimed_paths`):
+/// a tree's paths share long prefixes.
+fn claimed_destinations(
+    original: &Plan,
+    redo: &BTreeSet<u32>,
+    landed: &HashMap<u32, &VPath>,
+) -> Vec<VPath> {
+    let alternates = landed.iter().filter_map(|(&index, &dest)| {
+        let planned = original
+            .steps
+            .get(index as usize)
+            .and_then(Step::written_path);
+        (planned != Some(dest)).then_some(dest)
+    });
+    let finished = original
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !redo.contains(&(*index as u32)))
+        .filter_map(|(_, step)| step.written_path());
+    let mut seen: HashSet<&VPath> = HashSet::new();
+    let mut claimed: Vec<VPath> = Vec::new();
+    for path in original.claimed.iter().chain(alternates).chain(finished) {
+        if seen.insert(path) {
+            claimed.push(path.clone());
+        }
+    }
+    claimed
 }
 
 /// Mutable access to whichever variants carry a `depends_on` field, or
@@ -549,5 +644,130 @@ mod tests {
         let redo = plan_from_report(&original, &report);
 
         assert_eq!(redo.steps, vec![copy_file("a.txt", 100)]);
+    }
+
+    /// A re-run is a new job: what the first run wrote must still not be
+    /// overwritten by a redone step whose name a filesystem may make one
+    /// with it (here: the same name but for case, as on a vfat stick). So
+    /// everything the first run wrote in the folders the re-run writes into
+    /// is claimed -- the executor tells by inode which one is in the way.
+    #[test]
+    fn a_rebuilt_plan_claims_what_earlier_runs_wrote_under_a_redone_steps_name() {
+        let copy = |from: &str, to: &str| Step::CopyFile {
+            source: vpath(from),
+            dest: vpath(to),
+            size: 1,
+            conflict: None,
+        };
+        let original = Plan::new(
+            vec![
+                copy("/a/README.md", "/dst/README.md"),
+                copy("/b/readme.md", "/dst/readme.md"),
+                copy("/c/other.md", "/dst/other.md"),
+            ],
+            PlanOptions::default(),
+        );
+        let report = JobReport {
+            errors: vec![failure(1)],
+            ..JobReport::default()
+        };
+        let rerun = plan_from_report(&original, &report);
+        assert_eq!(rerun.steps, vec![copy("/b/readme.md", "/dst/readme.md")]);
+        assert_eq!(
+            rerun.claimed,
+            vec![vpath("/dst/README.md"), vpath("/dst/other.md")]
+        );
+
+        // A re-run of the re-run keeps the claims.
+        let again = plan_from_report(&rerun, &report_failing(0));
+        assert_eq!(again.claimed, rerun.claimed);
+    }
+
+    /// The renamed items a rebuilt plan still carries over keep their
+    /// note; the others are not listed.
+    #[test]
+    fn a_rebuilt_plan_keeps_the_renames_of_the_items_it_redoes() {
+        let copy = |from: &str, to: &str| Step::CopyFile {
+            source: vpath(from),
+            dest: vpath(to),
+            size: 1,
+            conflict: None,
+        };
+        let rename = |source: &str, dest: &str| crate::plan::SameNameRename {
+            source: vpath(source),
+            requested: vpath("/dst/mod.rs"),
+            dest: vpath(dest),
+            note: format!("{source} was copied as ..."),
+        };
+        let original = Plan::new(
+            vec![
+                copy("/a/mod.rs", "/dst/mod.rs"),
+                copy("/b/mod.rs", "/dst/mod (2).rs"),
+                copy("/c/mod.rs", "/dst/mod (3).rs"),
+            ],
+            PlanOptions::default(),
+        )
+        .with_renamed(vec![
+            rename("/b/mod.rs", "/dst/mod (2).rs"),
+            rename("/c/mod.rs", "/dst/mod (3).rs"),
+        ]);
+        let rerun = plan_from_report(&original, &report_failing(2));
+        assert_eq!(rerun.renamed, vec![rename("/c/mod.rs", "/dst/mod (3).rs")]);
+        assert_eq!(
+            rerun.claimed,
+            vec![vpath("/dst/mod.rs"), vpath("/dst/mod (2).rs")]
+        );
+    }
+
+    /// A copy an `AutoRename` answer put at `a (2).bin`, whose `SetMeta`
+    /// and `Verify` did not run: the re-run points both at `a (2).bin`,
+    /// never at the file that was at `a.bin`, and claims `a (2).bin`.
+    #[test]
+    fn a_rebuilt_plan_follows_and_claims_what_landed_under_another_name() {
+        let original = Plan::new(
+            vec![
+                Step::CopyFile {
+                    source: vpath("/src/a.bin"),
+                    dest: vpath("/dst/a.bin"),
+                    size: 1,
+                    conflict: None,
+                },
+                Step::Verify {
+                    source: vpath("/src/a.bin"),
+                    dest: vpath("/dst/a.bin"),
+                    algorithm: crate::step::VerifyAlgorithm::Blake3,
+                    depends_on: Some(0),
+                },
+                set_meta("/dst/a.bin", Some(0)),
+            ],
+            PlanOptions::default(),
+        );
+        let report = JobReport {
+            errors: vec![failure(1)],
+            landed: vec![crate::plan::Landing {
+                step_index: 0,
+                dest: vpath("/dst/a (2).bin"),
+            }],
+            ..JobReport::default()
+        };
+        let rerun = plan_from_report(&original, &report);
+        assert!(matches!(
+            &rerun.steps[0],
+            Step::Verify { dest, depends_on: None, .. } if dest == &vpath("/dst/a (2).bin")
+        ));
+        assert!(rerun.claimed.contains(&vpath("/dst/a (2).bin")));
+
+        // The same from the journal, for a resume: `Plan::landed`.
+        let mut journaled = original.clone();
+        journaled.landed = report.landed.clone();
+        let resumed = rebuild_subset(&journaled, [2].into_iter().collect(), &[]);
+        assert_eq!(resumed.steps, vec![set_meta("/dst/a (2).bin", None)]);
+    }
+
+    fn report_failing(step_index: u32) -> JobReport {
+        JobReport {
+            errors: vec![failure(step_index)],
+            ..JobReport::default()
+        }
     }
 }

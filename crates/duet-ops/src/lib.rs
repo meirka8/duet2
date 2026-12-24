@@ -152,10 +152,12 @@ pub use duet_platform::trash::{
 };
 pub use event::{JobEvent, ProgressSnapshot};
 pub use executor::{ControlState, ExecutionControl, execute, suggested_concurrency};
-pub use job::{Job, JobId, JobKind, JobOutcome, JobReport, JobState, SkipEntry, StepFailure};
+pub use job::{
+    Job, JobId, JobKind, JobOutcome, JobReport, JobState, RenamedEntry, SkipEntry, StepFailure,
+};
 pub use journal::{Journal, JournalReader, JournalRecord, RecoveryReport, StepOutcome};
 pub use mover::plan_move;
-pub use plan::{Durability, Plan, PlanOptions, PlanTotals};
+pub use plan::{Durability, Landing, Plan, PlanOptions, PlanTotals, SameNameRename};
 pub use planner::{CancelToken, PlannerError, plan_copy};
 pub use queue::{QueueError, QueueManager, QueueMove};
 pub use recovery::{

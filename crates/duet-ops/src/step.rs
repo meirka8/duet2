@@ -311,6 +311,59 @@ impl Step {
         }
     }
 
+    /// The path this step creates or puts an entry at, for the step kinds
+    /// that can meet a conflict there (`CreateDir`, `CopyFile`, `Reflink`,
+    /// `Rename`, `Link`, `Symlink`) -- what the executor marks as the job's
+    /// own output (`crate::executor`, "A job never overwrites its own
+    /// output"). Exhaustive for the same reason as [`Step::depends_on`].
+    pub(crate) fn written_path(&self) -> Option<&VPath> {
+        match self {
+            Step::CreateDir { dest, .. }
+            | Step::CopyFile { dest, .. }
+            | Step::Reflink { dest, .. }
+            | Step::Rename { dest, .. }
+            | Step::Link { dest, .. } => Some(dest),
+            Step::Symlink { link_path, .. } => Some(link_path),
+            // Written `create_new`, never through conflict resolution.
+            Step::WriteTrashInfo { .. } => None,
+            Step::SetMeta { .. }
+            | Step::Remove { .. }
+            | Step::Verify { .. }
+            | Step::Skip { .. } => None,
+        }
+    }
+
+    /// Points [`Step::written_path`] at `path` -- what a resume checks for
+    /// a step the journal says was published under an alternate name
+    /// ([`crate::Plan::landed`]). A no-op for kinds without one.
+    pub(crate) fn set_written_path(&mut self, path: VPath) {
+        match self {
+            Step::CreateDir { dest, .. }
+            | Step::CopyFile { dest, .. }
+            | Step::Reflink { dest, .. }
+            | Step::Rename { dest, .. }
+            | Step::Link { dest, .. } => *dest = path,
+            Step::Symlink { link_path, .. } => *link_path = path,
+            Step::WriteTrashInfo { .. }
+            | Step::SetMeta { .. }
+            | Step::Remove { .. }
+            | Step::Verify { .. }
+            | Step::Skip { .. } => {}
+        }
+    }
+
+    /// The path a step that follows another acts on *because* it is that
+    /// step's output: a `SetMeta`'s target, a `Verify`'s destination, a
+    /// `Link`'s source. `None` for every other kind.
+    pub(crate) fn followed_path_mut(&mut self) -> Option<&mut VPath> {
+        match self {
+            Step::SetMeta { target, .. } => Some(target),
+            Step::Verify { dest, .. } => Some(dest),
+            Step::Link { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
     /// Planned byte count this step contributes to `Plan`'s totals, or `0`
     /// for steps with no content-transfer size of their own (everything
     /// but `CopyFile`/`Reflink`).

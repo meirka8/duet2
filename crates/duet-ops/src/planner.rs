@@ -63,17 +63,56 @@
 //! aim a metadata write at a link for that reason: it would alter a file
 //! outside the copy. So the copy of a link has a fresh timestamp and the
 //! copying user as its owner (`documentation/known_issues.md`).
+//!
+//! # Items with the same name
+//!
+//! Every top-level source goes into `dest_dir` under its own name. From a
+//! panel listing one folder the names are distinct; from a flat list --
+//! Find Files results fed to a panel, the branch view -- they need not be:
+//! `a/mod.rs`, `b/mod.rs` and `c/mod.rs` all want `dest_dir/mod.rs`.
+//! Planned naively, each would replace the one before it (with "overwrite
+//! all"), and in a move each source would be removed after its copy: one
+//! file survives out of three. Under "ask", the prompt would compare a file
+//! with one the same job had written a moment earlier.
+//!
+//! So the second and later items that want a name already taken are
+//! renamed here, at plan time, with the numbering `AutoRename` uses:
+//! `mod.rs`, `mod (2).rs`, `mod (3).rs` ([`top_level_destinations`]). Plan
+//! time is the right place: every step that concerns the item -- the copy,
+//! its `Verify`, its `SetMeta`, the `CreateDir`s and copies of a directory's
+//! whole subtree, the gated `Remove` of a move -- is built from the renamed
+//! destination, and the plan is journaled whole in `JobStarted`, so a
+//! resume or a re-run, which only ever run steps of this plan, can never
+//! pick a different name. The plan lists each rename ([`Plan::renamed`]:
+//! the count for a dialog), and the job's report lists each renamed item
+//! that was carried over, with the sentence to show.
+//!
+//! - **Directories** are renamed too, never merged: merging `a/src/` and
+//!   `b/src/` would interleave two trees and then collide on every file the
+//!   two have in common. `b/src/` becomes `src (2)/`, whole.
+//! - **A file and a directory** of the same name: the later one is renamed,
+//!   whichever kind it is. So is a symlink or a special file.
+//! - **Only the top level is renamed.** Below it, every entry of one
+//!   directory has a distinct name already, and distinct top-level names
+//!   give disjoint subtrees.
+//! - A destination that already existed before the job is not this job's
+//!   business to rename: the first item that wants it goes through the
+//!   ordinary conflict policy, unchanged. The executor refuses, as a
+//!   backstop, to overwrite anything the job itself wrote, whatever the
+//!   policy (`crate::executor`, "A job never overwrites its own output"):
+//!   that covers what a plan cannot see, such as `README.md` and
+//!   `readme.md` meeting on a filesystem that ignores case.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use duet_types::{EntryKind, MetaPatch, Metadata, VPath, VfsError};
+use duet_types::{EntryKind, ErrorKind, MetaPatch, Metadata, VPath, VfsError};
 use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
-use crate::plan::{Plan, PlanOptions};
+use crate::plan::{Plan, PlanOptions, SameNameRename};
 use crate::step::{Step, VerifyAlgorithm};
 
 /// A cheaply cloneable flag a caller uses to ask an in-progress
@@ -170,11 +209,156 @@ pub(crate) async fn refuse_same_file(
 
 /// Whether `a` and `b` describe the same inode. Unknown `dev`/`ino` (a
 /// backend that does not report them) never matches.
-fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+pub(crate) fn same_inode(a: &Metadata, b: &Metadata) -> bool {
     matches!(
         (a.dev, a.ino, b.dev, b.ino),
         (Some(ad), Some(ai), Some(bd), Some(bi)) if ad == bd && ai == bi
     )
+}
+
+/// A top-level source of a copy or move, with the destination the job gives
+/// it and its own (`lstat`) metadata -- see [`top_level_destinations`].
+pub(crate) struct TopLevel {
+    pub(crate) source: VPath,
+    pub(crate) dest: VPath,
+    pub(crate) meta: Metadata,
+    /// `Some(AutoRename)` for an item [`top_level_destinations`] renamed:
+    /// the name is one the planner chose, so if something else takes it
+    /// before the job gets there, the item moves on to the next free name
+    /// rather than replace that -- whatever the job's policy. `None` (the
+    /// job's policy) for an item that keeps its own name.
+    pub(crate) conflict: Option<crate::conflict::ConflictPolicy>,
+}
+
+/// Gives every top-level source of a copy or move its destination in
+/// `dest_dir`: its own name, unless an earlier source of the job already
+/// takes that name, in which case the next free `name (N).ext` (see the
+/// module doc comment, "Items with the same name"). `verb` ("copied",
+/// "moved") words the report's note for each renamed item.
+///
+/// - **Exact duplicates** of a source (the same path listed twice) are
+///   planned once: it is one item, and a second copy of it under another
+///   name is not what anyone asked for.
+/// - **Free** means: no other source of the job has that name as its own
+///   (so an item literally called `mod (2).rs` keeps its name and the
+///   renamed one becomes `mod (3).rs`), no earlier item was given it, and
+///   nothing by that name is in `dest_dir` now (`lstat`; on a filesystem
+///   that ignores case, `MOD (2).rs` counts). Something that appears there
+///   between planning and execution is an ordinary conflict.
+/// - **The same-file refusal** ([`refuse_same_file`]) is applied to every
+///   source's *own* name first, exactly as before renaming existed: a
+///   source that already sits in `dest_dir` refuses the plan rather than
+///   being renamed, so no destination of the job is ever one of its
+///   sources.
+pub(crate) async fn top_level_destinations(
+    fs: &dyn FileSystem,
+    sources: &[VPath],
+    dest_dir: &VPath,
+    verb: &str,
+    cancel: &CancelToken,
+) -> Result<(Vec<TopLevel>, Vec<SameNameRename>), PlannerError> {
+    let reserved: HashSet<&str> = sources
+        .iter()
+        .filter_map(|source| source.inner().file_name())
+        .collect();
+    let mut seen: HashSet<&VPath> = HashSet::new();
+    let mut taken: HashSet<String> = HashSet::new();
+    // Where the numbering of each name goes on from: a list of thousands
+    // of `__init__.py` does not rescan `(2)`, `(3)`, ... for every one.
+    let mut next_number: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut top_level = Vec::with_capacity(sources.len());
+    let mut renamed = Vec::new();
+    for source in sources {
+        if cancel.is_cancelled() {
+            return Err(PlannerError::Cancelled);
+        }
+        if !seen.insert(source) {
+            continue;
+        }
+        let name = source
+            .inner()
+            .file_name()
+            .ok_or_else(|| PlannerError::NoFileName(source.clone()))?;
+        let requested = dest_dir
+            .join(name)
+            .map_err(|_| PlannerError::NoFileName(source.clone()))?;
+        let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
+        refuse_same_file(fs, source, &meta, &requested).await?;
+        let keeps_own_name = !taken.contains(name);
+        let dest = if taken.insert(name.to_string()) {
+            requested
+        } else {
+            let (new_name, dest) =
+                free_numbered_name(fs, dest_dir, name, &reserved, &taken, &mut next_number).await?;
+            taken.insert(new_name.clone());
+            renamed.push(SameNameRename {
+                source: source.clone(),
+                requested,
+                dest: dest.clone(),
+                note: format!(
+                    "{source} was {verb} as \"{new_name}\": another item in this job is also \
+                     named \"{name}\""
+                ),
+            });
+            dest
+        };
+        top_level.push(TopLevel {
+            source: source.clone(),
+            dest,
+            meta,
+            conflict: (!keeps_own_name).then_some(crate::conflict::ConflictPolicy::AutoRename),
+        });
+    }
+    Ok((top_level, renamed))
+}
+
+/// The first `name (N).ext` in `dest_dir` (N from 2, or from where the
+/// last search for `name` stopped, `next_number`) that is free in
+/// [`top_level_destinations`]' sense, and its path. There is no cap on
+/// how many items may share a name; only a thousand numbered names found
+/// already on disk make it give up.
+async fn free_numbered_name(
+    fs: &dyn FileSystem,
+    dest_dir: &VPath,
+    name: &str,
+    reserved: &HashSet<&str>,
+    taken: &HashSet<String>,
+    next_number: &mut std::collections::HashMap<String, u32>,
+) -> Result<(String, VPath), PlannerError> {
+    let mut n = next_number.get(name).copied().unwrap_or(2);
+    let mut on_disk = 0;
+    loop {
+        let candidate = crate::conflict::numbered_name(name, n);
+        n += 1;
+        if reserved.contains(candidate.as_str()) || taken.contains(&candidate) {
+            continue;
+        }
+        let path = dest_dir
+            .join(&candidate)
+            .map_err(|_| PlannerError::NoFileName(dest_dir.clone()))?;
+        match fs.stat(&path, false).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                next_number.insert(name.to_string(), n);
+                return Ok((candidate, path));
+            }
+            Ok(_) => {
+                on_disk += 1;
+                if on_disk >= crate::executor::AUTO_RENAME_MAX_ATTEMPTS {
+                    return Err(PlannerError::Vfs(Box::new(
+                        VfsError::new(
+                            ErrorKind::Fatal,
+                            format!(
+                                "no free name for another item named {name:?}: {on_disk} \
+                                 numbered names are already taken in the destination"
+                            ),
+                        )
+                        .with_path(dest_dir.clone()),
+                    )));
+                }
+            }
+            Err(e) => return Err(PlannerError::Vfs(e)),
+        }
+    }
 }
 
 /// One directory still to descend into: `source` is where to read entries
@@ -440,19 +624,21 @@ pub async fn plan_copy(
     let mut anchors = AnchorBuilder::default();
     anchors.destination(fs, dest_dir).await;
 
-    for source in sources {
+    // Every top-level item's destination, with items of the same name
+    // renamed apart (module doc comment, "Items with the same name").
+    let (top_level, renamed) =
+        top_level_destinations(fs, sources, dest_dir, "copied", cancel).await?;
+    for TopLevel {
+        source,
+        dest,
+        meta,
+        conflict,
+    } in top_level
+    {
+        let source = &source;
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
-        let name = source
-            .inner()
-            .file_name()
-            .ok_or_else(|| PlannerError::NoFileName(source.clone()))?;
-        let dest = dest_dir
-            .join(name)
-            .map_err(|_| PlannerError::NoFileName(source.clone()))?;
-        let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
-        refuse_same_file(fs, source, &meta, &dest).await?;
         anchors.source(fs, source, &meta).await;
         match meta.kind {
             EntryKind::Directory => {
@@ -482,7 +668,7 @@ pub async fn plan_copy(
                         source: source.clone(),
                         dest: dest.clone(),
                         size: meta.size,
-                        conflict: None,
+                        conflict,
                     });
                     let copy_step = (steps.len() - 1) as u32;
                     hardlinks.insert(&meta, dest.clone(), copy_step);
@@ -619,7 +805,9 @@ pub async fn plan_copy(
         });
     }
 
-    Ok(Plan::new(steps, options).with_anchors(anchors.finish()))
+    Ok(Plan::new(steps, options)
+        .with_anchors(anchors.finish())
+        .with_renamed(renamed))
 }
 
 #[cfg(test)]
@@ -1448,5 +1636,230 @@ pub(crate) mod tests {
             "took {cancel_to_response:?} to respond to cancel() -- expected a prompt \
              stop, not a stall through the rest of the {SUBDIRS} x {FILES_PER_SUBDIR}-entry tree"
         );
+    }
+
+    // -- items with the same name (flat lists: search results, branch view)
+
+    /// `root/<dir>/<name>` with `content`, for each `(dir, name, content)`.
+    fn flat_list(root: &std::path::Path, items: &[(&str, &str, &[u8])]) -> Vec<VPath> {
+        items
+            .iter()
+            .map(|(dir, name, content)| {
+                let path = root.join(dir).join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, content).unwrap();
+                VPath::local(UnixPathBuf::new(path.to_str().unwrap()).unwrap())
+            })
+            .collect()
+    }
+
+    fn copy_dests(plan: &Plan) -> Vec<String> {
+        plan.steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::CopyFile { dest, .. } => Some(dest.inner().file_name().unwrap().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn items_of_the_same_name_from_different_folders_get_numbered_names() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let sources = flat_list(
+            src.path(),
+            &[
+                ("a", "mod.rs", b"a"),
+                ("b", "mod.rs", b"bb"),
+                ("c", "mod.rs", b"ccc"),
+            ],
+        );
+        let plan = plan_copy(
+            &LocalFs,
+            &sources,
+            &vpath_for(&dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(copy_dests(&plan), ["mod.rs", "mod (2).rs", "mod (3).rs"]);
+        assert_eq!(plan.renamed.len(), 2, "{:?}", plan.renamed);
+        assert_eq!(plan.renamed[0].source, sources[1]);
+        assert_eq!(
+            plan.renamed[0].requested.inner().file_name(),
+            Some("mod.rs")
+        );
+        assert_eq!(plan.renamed[0].dest.inner().file_name(), Some("mod (2).rs"));
+        assert_eq!(
+            plan.renamed[0].note,
+            format!(
+                "{} was copied as \"mod (2).rs\": another item in this job is also named \
+                 \"mod.rs\"",
+                sources[1]
+            )
+        );
+        // Each item's metadata follows it to its own name.
+        for name in ["mod.rs", "mod (2).rs", "mod (3).rs"] {
+            assert!(plan.steps.iter().any(|step| matches!(
+                step,
+                Step::SetMeta { target, .. } if target.inner().file_name() == Some(name)
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_another_item_has_or_the_destination_holds_is_never_chosen() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        // `mod (3).rs` is already in the destination; an item is literally
+        // called `mod (2).rs`.
+        std::fs::write(dst.path().join("mod (3).rs"), b"there before").unwrap();
+        let sources = flat_list(
+            src.path(),
+            &[
+                ("a", "mod.rs", b"a"),
+                ("b", "mod.rs", b"b"),
+                ("c", "mod (2).rs", b"c"),
+            ],
+        );
+        let plan = plan_copy(
+            &LocalFs,
+            &sources,
+            &vpath_for(&dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(copy_dests(&plan), ["mod.rs", "mod (4).rs", "mod (2).rs"]);
+        assert_eq!(plan.renamed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_folder_with_the_name_of_an_earlier_item_is_renamed_whole_never_merged() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        for (dir, file) in [("a", "x.rs"), ("b", "x.rs"), ("b", "y.rs")] {
+            let path = src.path().join(dir).join("src").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, dir).unwrap();
+        }
+        // And a plain file called `src` after both.
+        let file = flat_list(src.path(), &[("c", "src", b"file")]);
+        let sources = vec![
+            vpath_for_path(&src.path().join("a/src")),
+            vpath_for_path(&src.path().join("b/src")),
+            file[0].clone(),
+        ];
+        let plan = plan_copy(
+            &LocalFs,
+            &sources,
+            &vpath_for(&dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        let root = dst.path().to_str().unwrap();
+        let dests: Vec<&str> = plan
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::CreateDir { dest, .. } | Step::CopyFile { dest, .. } => {
+                    Some(dest.inner().as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        for want in [
+            format!("{root}/src"),
+            format!("{root}/src/x.rs"),
+            format!("{root}/src (2)"),
+            format!("{root}/src (2)/x.rs"),
+            format!("{root}/src (2)/y.rs"),
+            format!("{root}/src (3)"),
+        ] {
+            assert!(dests.contains(&want.as_str()), "{want} not in {dests:?}");
+        }
+        assert_eq!(plan.renamed.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_same_source_listed_twice_is_planned_once() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let sources = flat_list(src.path(), &[("a", "mod.rs", b"a")]);
+        let twice = vec![sources[0].clone(), sources[0].clone()];
+        let plan = plan_copy(
+            &LocalFs,
+            &twice,
+            &vpath_for(&dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(copy_dests(&plan), ["mod.rs"]);
+        assert!(plan.renamed.is_empty());
+    }
+
+    /// Renaming never turns a refused plan into an accepted one: a source
+    /// already in the destination folder is still "a file onto itself",
+    /// even when an earlier item would take its name.
+    #[tokio::test]
+    async fn a_source_in_the_destination_folder_is_still_refused_not_renamed() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let mut sources = flat_list(src.path(), &[("a", "mod.rs", b"a")]);
+        std::fs::write(dst.path().join("mod.rs"), b"in the destination").unwrap();
+        sources.push(vpath_for_path(&dst.path().join("mod.rs")));
+        let result = plan_copy(
+            &LocalFs,
+            &sources,
+            &vpath_for(&dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(PlannerError::SameFile { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// Find Files for `__init__.py` easily returns more than a thousand
+    /// items: every one gets a name, the plan is not refused.
+    #[tokio::test]
+    async fn more_than_a_thousand_items_of_one_name_are_all_planned() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let dirs: Vec<String> = (0..1100).map(|i| format!("d{i}")).collect();
+        let items: Vec<(&str, &str, &[u8])> = dirs
+            .iter()
+            .map(|dir| (dir.as_str(), "__init__.py", b"" as &[u8]))
+            .collect();
+        let sources = flat_list(src.path(), &items);
+        let plan = plan_copy(
+            &LocalFs,
+            &sources,
+            &vpath_for(&dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .expect("a long list of one name is planned");
+        let names = copy_dests(&plan);
+        assert_eq!(names.len(), 1100);
+        assert_eq!(names[1099], "__init__ (1100).py");
+        assert_eq!(
+            names.iter().collect::<std::collections::HashSet<_>>().len(),
+            1100
+        );
+    }
+
+    fn vpath_for_path(path: &std::path::Path) -> VPath {
+        VPath::local(UnixPathBuf::new(path.to_str().unwrap()).unwrap())
     }
 }

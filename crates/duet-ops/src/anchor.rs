@@ -875,6 +875,8 @@ mod tests {
             }],
             started_at: None,
             finished_at: None,
+            renamed: Vec::new(),
+            landed: Vec::new(),
         };
         let rerun = plan_from_report(&plan, &report);
         assert_eq!(rerun.anchors.len(), 2);
