@@ -131,6 +131,14 @@ impl FileSystem for LocalFs {
         UNCONFINED.sync(p).await
     }
 
+    async fn sync_published(&self, p: &VPath) -> Result<()> {
+        UNCONFINED.sync_published(p).await
+    }
+
+    async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+        UNCONFINED.confirm_flushed(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         UNCONFINED.sync_fs(p).await
     }
@@ -353,6 +361,56 @@ impl FileSystem for Confined {
         super::guard::assert_not_ui_thread();
         let fd = open_for_sync(&self.roots.resolve(p)?, p, "openat(sync)")?;
         rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))
+    }
+
+    async fn sync_published(&self, p: &VPath) -> Result<()> {
+        super::guard::assert_not_ui_thread();
+        let Some(parent) = p.parent() else {
+            self.sync(p).await?;
+            return self.confirm_flushed(p).await;
+        };
+        let dir = open_for_sync(&self.roots.resolve(&parent)?, &parent, "openat(sync)")?;
+        let statfs = rustix::fs::fstatfs(&dir)
+            .map_err(|e| super::pathutil::rustix_err("fstatfs", &parent, e))?;
+        // Where a file's size lives in its inode, its content was flushed
+        // with it before the rename and the folder is all that is left.
+        // Elsewhere (FAT, exFAT: in the directory entry, which a rename
+        // writes back empty) the entry itself has to be flushed again.
+        if !super::settle::entry_is_only_a_name(statfs.f_type) {
+            let at = self.roots.resolve(p)?;
+            let st =
+                rustix::fs::statat(at.dirfd(), at.name(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| super::pathutil::rustix_err("statat", p, e))?;
+            if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_symlink() {
+                self.sync(p).await?;
+            }
+        }
+        rustix::fs::fsync(&dir).map_err(|e| super::pathutil::rustix_err("fsync", &parent, e))?;
+        super::settle::confirm(&dir, Some(&self.roots.resolve(p)?), p)
+    }
+
+    async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+        super::guard::assert_not_ui_thread();
+        let at = self.roots.resolve(p)?;
+        let fd = match open_for_sync(&at, p, "openat(confirm)") {
+            Ok(fd) => Some(fd),
+            // A symlink that leads to no folder: asked where it is.
+            Err(_) if p.parent().is_some() => None,
+            Err(e) => return Err(e),
+        };
+        let is_dir = |fd: &rustix::fd::OwnedFd| {
+            rustix::fs::fstat(fd)
+                .is_ok_and(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir())
+        };
+        match (fd, p.parent()) {
+            (Some(fd), _) if is_dir(&fd) => super::settle::confirm(&fd, None, p),
+            (_, Some(parent)) => {
+                let dir = open_for_sync(&self.roots.resolve(&parent)?, &parent, "openat(confirm)")?;
+                super::settle::confirm(&dir, Some(&at), p)
+            }
+            (Some(fd), None) => super::settle::confirm(&fd, None, p),
+            (None, None) => Ok(()),
+        }
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {

@@ -332,6 +332,18 @@ impl FileSystem for Vfs {
         self.on(&lease).sync(p).await
     }
 
+    async fn sync_published(&self, p: &VPath) -> Result<()> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        self.on(&lease).sync_published(p).await
+    }
+
+    async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        self.on(&lease).confirm_flushed(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;

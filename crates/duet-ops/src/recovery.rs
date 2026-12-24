@@ -141,6 +141,26 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
     let confined = report.plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
 
+    // A job that removes sources: a step left out as done takes the gate
+    // off the removal that depends on it, so it must be on disk, not merely
+    // visible -- the process may have died between the rename and its
+    // flush, with everything still in the page cache.
+    let removes_sources = crate::executor::needs_durable_publish(&report.plan);
+    let folders = crate::durability::Folders::default();
+    let is_durable = async |step: &Step| {
+        let (published, content) = match step {
+            Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } => (dest, true),
+            Step::Link { dest, .. } => (dest, true),
+            Step::Symlink { link_path, .. } => (link_path, false),
+            // Removes nothing's only copy: nothing is gated on it.
+            _ => return true,
+        };
+        (!content || fs.sync(published).await.is_ok())
+            && crate::durability::settle(fs, &report.plan, &folders, published)
+                .await
+                .is_ok()
+    };
+
     let mut redo: BTreeSet<u32> = BTreeSet::new();
     let mut already_applied: Vec<u32> = Vec::new();
     for &index in &report.incomplete_steps {
@@ -159,7 +179,8 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
                 step.set_written_path(landing.dest.clone());
                 step
             });
-        if already_took_effect(fs, at_alternate.as_ref().unwrap_or(step)).await {
+        let step = at_alternate.as_ref().unwrap_or(step);
+        if already_took_effect(fs, step).await && (!removes_sources || is_durable(step).await) {
             already_applied.push(index);
         } else {
             redo.insert(index);

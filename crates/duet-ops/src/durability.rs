@@ -661,6 +661,19 @@ impl Coordinator {
                     members.iter().map(|w| Err(failed(&w.target, &e))).collect()
                 }
             };
+            // The flushes said yes; the filesystem has the last word
+            // (`FileSystem::confirm_flushed`).
+            let answers = if answers.iter().any(|answer| answer.is_ok())
+                && let Err(e) = self.handle.block_on(self.fs.confirm_flushed(&dir))
+            {
+                answers
+                    .into_iter()
+                    .zip(&members)
+                    .map(|(answer, w)| answer.and_then(|()| Err(failed(&w.target, &e))))
+                    .collect()
+            } else {
+                answers
+            };
             for (i, answer) in indices.into_iter().zip(answers) {
                 results[i] = Some(answer);
             }
@@ -914,6 +927,96 @@ fn failed(target: &SyncTarget, e: &VfsError) -> Box<VfsError> {
     )
 }
 
+/// The destination folders of one job run that are known to be on disk
+/// under their own names (`None`) or known not to be (why not). A folder's
+/// failed flush is remembered: the kernel reports it once, so asking again
+/// would be answered "fine".
+#[derive(Default)]
+pub(crate) struct Folders(tokio::sync::Mutex<HashMap<VPath, Option<(ErrorKind, String)>>>);
+
+/// Makes the entry at `published`, which a step of `plan` has just given
+/// that name, durable -- together with every folder between it and the
+/// job's destination: a file safely in a folder whose own entry never
+/// reached the disk is as lost as one that did not. (A journalling
+/// filesystem commits those with the file; FAT does not.) Each folder is
+/// flushed once per run (`folders`).
+///
+/// `Ok` is the only evidence on which a source may be removed. It rests on
+/// [`FileSystem::sync_published`], whose last act is to ask the filesystem
+/// whether it still commits anything: that comes after the folders'
+/// flushes, and so vouches for them too.
+pub(crate) async fn settle(
+    fs: &dyn FileSystem,
+    plan: &crate::plan::Plan,
+    folders: &Folders,
+    published: &VPath,
+) -> Result<()> {
+    for folder in folders_above(plan, published) {
+        // Held across the flush: whoever comes second waits for the first
+        // one's answer instead of asking the kernel again.
+        let mut known = folders.0.lock().await;
+        if !known.contains_key(&folder) {
+            let failure = settle_folder(fs, &folder)
+                .await
+                .err()
+                .map(|e| (e.kind(), format!("the folder {folder} is not on disk: {e}")));
+            known.insert(folder.clone(), failure);
+        }
+        if let Some(Some((kind, why))) = known.get(&folder) {
+            return Err(Box::new(
+                VfsError::new(*kind, why.clone()).with_path(folder),
+            ));
+        }
+    }
+    fs.sync_published(published).await
+}
+
+/// The folders above `published` and below the job's destination folder,
+/// outermost first. None when the plan does not say what its destination
+/// is (a journal from before [`crate::Plan::roots`]).
+fn folders_above(plan: &crate::plan::Plan, published: &VPath) -> Vec<VPath> {
+    let Some(root) = plan
+        .roots
+        .iter()
+        .filter(|root| root.role == crate::anchor::AnchorRole::Destination)
+        .map(|root| &root.path)
+        .find(|root| crate::plan::is_within(published, root))
+    else {
+        return Vec::new();
+    };
+    let mut above = Vec::new();
+    let mut next = published.parent();
+    while let Some(folder) = next {
+        if folder == *root || !crate::plan::is_within(&folder, root) {
+            break;
+        }
+        next = folder.parent();
+        above.push(folder);
+    }
+    above.reverse();
+    above
+}
+
+async fn settle_folder(fs: &dyn FileSystem, folder: &VPath) -> Result<()> {
+    let Some(parent) = folder.parent() else {
+        return Ok(());
+    };
+    // Another drive is mounted there: its entry is not the job's.
+    let (here, above) = (fs.device_of(folder).await?, fs.device_of(&parent).await?);
+    if here != above {
+        return Ok(());
+    }
+    for path in [folder, &parent] {
+        match fs.sync(path).await {
+            // A folder that cannot be opened for reading was there before
+            // the job (which could not have listed its counterpart).
+            Err(e) if e.kind() == ErrorKind::Permission => {}
+            answer => answer?,
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -953,6 +1056,8 @@ mod tests {
         /// Hand out a `SyncHandle` for every file.
         handles: bool,
         handle_syncs: Arc<AtomicUsize>,
+        /// Every flush succeeds, and none of it can be believed.
+        lying: bool,
     }
 
     struct CountingHandle {
@@ -1049,6 +1154,9 @@ mod tests {
                 None => Ok(()),
             }
         }
+        async fn confirm_flushed(&self, _: &VPath) -> Result<()> {
+            if self.lying { unused() } else { Ok(()) }
+        }
         async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
             if !self.whole {
                 return Ok(SyncFsOutcome::Unsupported);
@@ -1141,6 +1249,29 @@ mod tests {
         calls.sort();
         assert_eq!(calls, vec!["/a", "/b"]);
         assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Flushes that succeeded on a filesystem that has given up its journal
+    /// vouch for nothing: neither content nor entries are answered durable,
+    /// whichever way the window was flushed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_window_flushed_by_a_filesystem_that_gave_up_is_not_durable() {
+        for whole in [true, false] {
+            let fs = Arc::new(CountingFs {
+                whole,
+                lying: true,
+                ..CountingFs::default()
+            });
+            let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+            let members = window.join(2);
+            let waits = [
+                members[0].park(data(0), 1, None),
+                members[1].park(SyncTarget::Entry(vp("/a")), 0, None),
+            ];
+            for wait in waits {
+                assert!(wait.await.is_err(), "whole-filesystem flush: {whole}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

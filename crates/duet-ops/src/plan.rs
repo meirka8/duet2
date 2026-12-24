@@ -235,7 +235,7 @@ pub(crate) fn roots_of(sources: &[VPath], dest: Option<&VPath>) -> Vec<JobRoot> 
 }
 
 /// `path` is `folder` or below it (whole components, same mount).
-fn is_within(path: &VPath, folder: &VPath) -> bool {
+pub(crate) fn is_within(path: &VPath, folder: &VPath) -> bool {
     if path.mount() != folder.mount() {
         return false;
     }

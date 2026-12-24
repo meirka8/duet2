@@ -390,6 +390,9 @@ was first run, and each is now pinned by the test named:
 | 12 | A failed commit in the buffered copy kept its progress credit. | A retried file counted twice in the job's byte total. | (fixed alongside 9) |
 | 13 | Steps that had *failed* before a crash counted as finished. | A job that hit an error and was then killed was not offered for recovery, or resumed to "completed" over files never copied; the error reached nobody. | `permissions::a_crash_after_a_reported_failure_does_not_bury_the_failure` |
 | 14 | Nothing refused a copy or move of an entry onto itself (same path, second hardlink, or the same directory through a bind mount or symlink). Found by review, not by the suite. | **Data loss with Overwrite.** A move across a bind mount (`rename(2)` fails with `EXDEV`) copies the file onto itself, then removes the source -- the only copy. The planner now refuses the plan. | `conflicts::*_is_refused`, `privileged::bind_mount_move_of_a_file_onto_itself_is_refused_and_loses_nothing` |
+| 15 | A move believed an `fsync` of the destination folder that returned 0. On `ext4` a second thread's `fsync` returns 0 when the transaction its rename was in has just been given up with another thread's. Found by CI's privileged job (2026-12-24, intermittent), present since moves run more than one copy at a time. | **Data loss when the destination drive disappears during a move:** the source of a file whose rename never reached the drive was removed. | `privileged::dm_error_a_flush_answered_from_a_failed_commit_is_not_believed`, `mover::tests::a_flush_that_succeeds_after_the_device_is_gone_removes_no_source` |
+| 16 | A move flushed the file before its rename and the folder after it, which is not enough on FAT: the size and first block are in the directory entry and a rename writes them back empty; and a new folder's own entry was never flushed. | **Data loss when a FAT memory stick is pulled out during a move** (every run of the test). | `privileged::dm_error_memory_stick_disappearing_mid_move_loses_no_file`, `mover::tests::cross_device_move_flushes_the_whole_way_down_before_removing_a_source` |
+| 17 | A hard link's entry was not flushed before the removal of the name it stands for; and a resume took the gate off a removal whose copy it found complete but nobody had flushed. | A name, or after a crash *and* then a power cut a file, could be lost. | `mover::tests::cross_device_move_flushes_the_whole_way_down_...`, `mover::tests::a_resumed_move_flushes_a_copy_it_finds_done_before_ungating_the_removal` |
 
 ### What recovery does with a row's journal state
 
@@ -434,6 +437,35 @@ there:
   setting says. The accelerated copy path used to leave the destination
   in the page cache, so a move could delete the source of a file that
   existed nowhere on stable storage.
+
+  The evidence a removal waits for (`durability::settle`,
+  `FileSystem::sync_published`; copies, hard links and symlinks alike),
+  in this order:
+
+  1. the content, `fsync`'d under its partial name, before the rename;
+  2. every folder between the job's destination and the file, and each
+     one's own entry, `fsync`'d once per run -- a folder whose flush
+     failed fails everything below it for the rest of the run;
+  3. where an entry is more than a name (FAT, exFAT, anything
+     `local::probe` does not know), the file `fsync`'d again under its
+     final name;
+  4. the folder it is in, `fsync`'d;
+  5. **that the filesystem still commits** (`FileSystem::confirm_flushed`).
+     An `fsync` reports a failed commit once. The next one, for a rename
+     that was in the same transaction, finds nothing to wait for and
+     returns 0: seen on `ext4` with Linux 6.6, 6.12 and 6.18. The state
+     left behind cannot be missed: a filesystem whose commit failed
+     accepts no change until it is mounted again. `LocalFs` asks for one
+     (an `O_TMPFILE`, dropped at once and never flushed); accepted, it
+     proves that no commit had failed before it. Where there is no such
+     state to ask (FAT), the start of the file is read back from the
+     device past the page cache: a drive that was pulled out does not
+     answer.
+
+  Any "no" fails the step, and the removal gated on it does not run. A
+  resume asks the same (1-5) of a copy or link it finds done before it
+  takes the gate off the removal. The batched window below asks 5 after
+  each flush.
 - **A plain copy is durable before it is reported done** (G3 audit item 7,
   `PlanOptions::durability`, default `Batched`). Its content is flushed
   before the rename, so a file under its final name is never shorter

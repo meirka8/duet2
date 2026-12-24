@@ -318,7 +318,7 @@ use crate::anchor::{DeviceGuard, Freshness};
 use crate::conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
-use crate::durability::{Durable, Participant, SyncTarget, SyncWindow};
+use crate::durability::{Durable, Folders, Participant, SyncTarget, SyncWindow, settle};
 use crate::event::{JobEvent, ProgressSnapshot};
 use crate::job::{JobId, JobKind, JobOutcome, JobReport, StepFailure};
 use crate::journal::{Journal, JournalRecord, StepOutcome};
@@ -482,6 +482,9 @@ struct ExecutorContext {
     /// checked against before any policy may replace the entry in the way
     /// (module doc comment, "A job never overwrites its own output").
     own: Arc<OwnOutputs>,
+    /// Which destination folders are known to be on disk under their own
+    /// names, for `durable_publish` jobs (`crate::durability::Folders`).
+    folders: Arc<Folders>,
 }
 
 /// Whether `plan` contains a step that removes something *because* another
@@ -489,7 +492,7 @@ struct ExecutorContext {
 /// a cross-device move. Derived from the plan rather than from `JobKind`
 /// so that a resumed or re-run remainder of such a job (whose plan still
 /// carries the gated `Remove`s) gets the same treatment as the original.
-fn needs_durable_publish(plan: &Plan) -> bool {
+pub(crate) fn needs_durable_publish(plan: &Plan) -> bool {
     plan.steps.iter().any(|step| {
         matches!(
             step,
@@ -1113,6 +1116,54 @@ async fn folder_turn(ctx: &ExecutorContext, dest: &VPath) -> tokio::sync::OwnedM
             return held;
         }
         key = now;
+    }
+}
+
+/// Makes what a step just published at `published` durable under that name,
+/// and every folder above it the job may have made: what has to be known
+/// before the source it was made from may be removed. See
+/// [`crate::durability::settle`].
+async fn make_published_durable(ctx: &ExecutorContext, published: &VPath) -> Result<()> {
+    settle(&*ctx.fs, &ctx.plan, &ctx.folders, published).await
+}
+
+/// [`make_published_durable`] for a hard link or symlink step that
+/// succeeded, whose output is at `planned` unless a conflict answer put it
+/// elsewhere. A link is an entry and nothing else, so a move that removes
+/// the old one first and then loses the device has lost it. Not known
+/// durable is a failed step -- the gated removal then does not run -- and
+/// is not retried, since a redo would only collide with the link just made.
+///
+/// Nothing to do in a job that removes nothing (`durable_publish`).
+async fn flush_created(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    planned: &VPath,
+    attempt: StepAttempt,
+) -> StepAttempt {
+    if !ctx.durable_publish || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
+        return attempt;
+    }
+    let at = ctx
+        .own
+        .landed
+        .lock()
+        .unwrap()
+        .get(&step_index)
+        .cloned()
+        .unwrap_or_else(|| planned.clone());
+    // Writing, not stalled, for the progress estimate.
+    let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+    match make_published_durable(ctx, &at).await {
+        Ok(()) => attempt,
+        Err(e) => StepAttempt::Done(StepOutcome::Failed(StepFailure {
+            step_index,
+            path: Some(at.clone()),
+            kind: e.kind(),
+            message: format!(
+                "{at} was created but its directory entry could not be made durable: {e}"
+            ),
+        })),
     }
 }
 
@@ -2244,6 +2295,7 @@ pub async fn execute(
         plan: Arc::clone(&plan),
         guard,
         own: Arc::new(OwnOutputs::default()),
+        folders: Arc::new(Folders::default()),
     };
 
     let totals = regime_totals(&plan.steps);
@@ -4075,7 +4127,7 @@ async fn link_step(
     source: &VPath,
     dest: &VPath,
 ) -> Result<StepAttempt> {
-    match publishing(
+    let attempt = match publishing(
         ctx,
         step_index,
         Identity::Before {
@@ -4086,13 +4138,15 @@ async fn link_step(
     )
     .await
     {
-        Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
+        Ok(()) => StepAttempt::Done(StepOutcome::Succeeded),
         Err(e) if e.kind() == ErrorKind::Conflict => {
             let resolution = resolve_conflict(ctx, step_index, None, source, dest).await?;
-            apply_link_conflict_resolution(ctx, step_index, resolution, source, dest).await
+            apply_link_conflict_resolution(ctx, step_index, resolution, source, dest).await?
         }
-        Err(e) => Err(e),
-    }
+        Err(e) => return Err(e),
+    };
+    // As for a symlink: a move removes this name's source next.
+    Ok(flush_created(ctx, step_index, dest, attempt).await)
 }
 
 async fn apply_link_conflict_resolution(
@@ -4274,33 +4328,8 @@ async fn symlink_step(
         Err(e) => return Err(e),
     };
     // A cross-device move removes the source link on the strength of this
-    // step (FR-OPS-01; `mover`'s phase 3). A link exists only as a
-    // directory entry, so "the destination is durable" means the directory
-    // it was created in is: flush that before reporting success, exactly
-    // as `copy_file_step` does for a published copy. Not known durable is
-    // a failure -- the gated removal then does not run -- and is not
-    // retried, since a redo would only collide with the link just made.
-    //
-    // (`link_path` rather than wherever a `RenameTarget`/`AutoRename`
-    // answer put the link: both names share the one parent directory.)
-    if ctx.durable_publish
-        && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
-        && let Some(parent) = link_path.parent()
-        && let Err(e) = {
-            // Writing, not stalled, for the progress estimate.
-            let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-            ctx.fs.sync(&parent).await
-        }
-    {
-        return Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
-            step_index,
-            path: Some(link_path.clone()),
-            kind: e.kind(),
-            message: format!(
-                "{link_path} was created but its directory entry could not be made durable: {e}"
-            ),
-        })));
-    }
+    // step (FR-OPS-01; `mover`'s phase 3).
+    let attempt = flush_created(ctx, step_index, link_path, attempt).await;
     if matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
         // The live "n/m files" counter, for the same reason `apply_outcome`
         // counts a link in the final report. Copied and on disk at once.
@@ -5154,7 +5183,7 @@ async fn copy_file_step(
         && let Err(e) = {
             // Writing, not stalled, for the progress estimate.
             let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-            ctx.fs.sync(&published_dir).await
+            make_published_durable(ctx, &published_at).await
         }
     {
         // The content is durable and published, but the directory entry
@@ -8758,6 +8787,7 @@ mod tests {
             plan: Arc::new(Plan::new(Vec::new(), PlanOptions::default())),
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
+            folders: Arc::new(Folders::default()),
         };
 
         let step = Step::CopyFile {
@@ -9306,6 +9336,7 @@ mod tests {
             plan: Arc::new(Plan::new(Vec::new(), PlanOptions::default())),
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
+            folders: Arc::new(Folders::default()),
         };
 
         let step1 = Step::CopyFile {
@@ -9542,6 +9573,7 @@ mod tests {
             plan: Arc::new(Plan::new(Vec::new(), PlanOptions::default())),
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
+            folders: Arc::new(Folders::default()),
         };
         let mut report = JobReport::default();
         for (i, step) in steps.iter().enumerate() {
@@ -11098,6 +11130,7 @@ mod tests {
             plan: Arc::new(Plan::new(Vec::new(), PlanOptions::default())),
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
+            folders: Arc::new(Folders::default()),
         };
         (ctx, counters)
     }
@@ -11893,8 +11926,10 @@ mod tests {
             assert!(flushes.lock().unwrap().is_empty(), "{durability:?}");
             let syncs = per_path.load(Ordering::SeqCst);
             match durability {
-                // A file and its directory, per copy.
-                Durability::PerFile => assert_eq!(syncs, 10),
+                // Per copy, the file before it is renamed, then the file
+                // under its name and the folder it is in; and once, the
+                // new folder and the one it was made in.
+                Durability::PerFile => assert_eq!(syncs, 5 * 3 + 2),
                 _ => assert_eq!(syncs, 0),
             }
         }

@@ -166,7 +166,12 @@ struct FlakeyFs {
 
 impl FlakeyFs {
     fn new(size_mb: u32) -> FlakeyFs {
-        FlakeyFs::create(size_mb, false)
+        FlakeyFs::create(size_mb, "flakey-up")
+    }
+
+    /// The same with FAT32: a memory stick.
+    fn vfat(size_mb: u32) -> FlakeyFs {
+        FlakeyFs::create(size_mb, "flakey-up-vfat")
     }
 
     /// The same, with the `ext4` journal on a separate, healthy device:
@@ -174,10 +179,10 @@ impl FlakeyFs {
     /// and the filesystem going read-only -- the case where a failed
     /// writeback is reported only through the writeback error mechanism.
     fn with_external_journal(size_mb: u32) -> FlakeyFs {
-        FlakeyFs::create(size_mb, true)
+        FlakeyFs::create(size_mb, "flakey-up-extjournal")
     }
 
-    fn create(size_mb: u32, external_journal: bool) -> FlakeyFs {
+    fn create(size_mb: u32, verb: &str) -> FlakeyFs {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let scratch = scratch();
         let name = format!(
@@ -189,24 +194,12 @@ impl FlakeyFs {
         let journal = scratch.path().join("journal.img");
         let mnt = scratch.path().join("mnt");
         let size = size_mb.to_string();
-        if external_journal {
-            device(&[
-                "flakey-up-extjournal",
-                &name,
-                image.to_str().unwrap(),
-                journal.to_str().unwrap(),
-                mnt.to_str().unwrap(),
-                &size,
-            ]);
-        } else {
-            device(&[
-                "flakey-up",
-                &name,
-                image.to_str().unwrap(),
-                mnt.to_str().unwrap(),
-                &size,
-            ]);
+        let mut args = vec![verb, &name, image.to_str().unwrap()];
+        if verb == "flakey-up-extjournal" {
+            args.push(journal.to_str().unwrap());
         }
+        args.extend([mnt.to_str().unwrap(), &size]);
+        device(&args);
         FlakeyFs {
             _scratch: scratch,
             name,
@@ -694,10 +687,79 @@ fn assert_every_file_survives(before: &Tree, world: &World, dst: &Path, context:
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_device_disappearing_mid_move_loses_no_file() {
-    // The device goes away before the job starts (0), and at three
-    // different depths into it.
+    device_disappears_mid_move(|| FlakeyFs::new(64), true);
+}
+
+/// The same with a FAT32 memory stick. FAT keeps a file's size and first
+/// block in its directory entry and writes an empty one on a rename, does
+/// not commit a new folder with the files in it, and forgets a failed
+/// flush once it was reported: until 2026-12-24 every run of this lost
+/// files.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_memory_stick_disappearing_mid_move_loses_no_file() {
+    device_disappears_mid_move(|| FlakeyFs::vfat(64), false);
+}
+
+/// The kernel behaviour both tests above meet by chance, met on purpose:
+/// a file is renamed, the device goes, and *another* flush is told so. The
+/// next flush of the same folder finds nothing left to wait for, and on
+/// `ext4` succeeds. Asked whether the new name is durable, `LocalFs` must
+/// still say no.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_a_flush_answered_from_a_failed_commit_is_not_believed() {
+    for fs in [FlakeyFs::new(64), FlakeyFs::vfat(64)] {
+        let (staged, published) = (fs.mnt.join("staged"), fs.mnt.join("published"));
+        write_file(&staged, &pattern(77, 64 * 1024));
+        std::fs::File::open(&staged).unwrap().sync_all().unwrap();
+        fs.settle();
+        std::fs::rename(&staged, &published).unwrap();
+        fs.mode("error");
+        let flush = || std::fs::File::open(&fs.mnt).unwrap().sync_all();
+        let first = flush();
+        assert!(
+            first.is_err(),
+            "the device was not gone: this proves nothing"
+        );
+        println!("the next flush of the folder answers {:?}", flush());
+        let answer = block_on(LocalFs.sync_published(&vp(&published)));
+        assert!(
+            answer.is_err(),
+            "a name that never reached the device was called durable"
+        );
+    }
+}
+
+/// [`assert_every_file_survives`] for [`move_onto`]'s files on a
+/// filesystem without a journal: every one is whole at its source or at
+/// its destination. There, a file that was being written or flushed when
+/// the device went -- a scratch file, or one that had just got its final
+/// name -- can come back with a broken block chain, which reads as an error
+/// (and cannot even be removed). That is a file which is not there; what
+/// must hold is that it is never the only copy.
+#[track_caller]
+fn assert_every_file_is_whole_somewhere(world: &World, dst: &Path, context: &str) {
+    for i in 0..40u64 {
+        let name = format!("src/d{}/f{i:02}.bin", i % 4);
+        let content = pattern(700 + i, 256 * 1024);
+        let whole = |root: &Path| std::fs::read(root.join(&name)).is_ok_and(|got| got == content);
+        assert!(
+            whole(&world.root) || whole(dst),
+            "{context}: {name} is whole at neither its source (there: {}) nor its destination \
+             (there: {})",
+            world.root.join(&name).exists(),
+            dst.join(&name).exists()
+        );
+    }
+}
+
+/// Moves files onto the device `make` creates and takes it away before the
+/// job starts (0) and at three different depths into it. `journal`: whether
+/// its filesystem has one, and so must come back with every file readable.
+fn device_disappears_mid_move(make: impl Fn() -> FlakeyFs, journal: bool) {
     for records in [0, 20, 60, 120] {
-        let fs = FlakeyFs::new(64);
+        let fs = make();
         let world = World::new();
         let (scenario, dst) = move_onto(&world, &fs.mnt);
         fs.settle();
@@ -724,7 +786,11 @@ fn dm_error_device_disappearing_mid_move_loses_no_file() {
         // With the device still gone: nothing that was at the source and
         // is no longer there may be missing from the page cache's view.
         fs.remount();
-        assert_every_file_survives(&before, &world, &dst, &context);
+        if journal {
+            assert_every_file_survives(&before, &world, &dst, &context);
+        } else {
+            assert_every_file_is_whole_somewhere(&world, &dst, &context);
+        }
         // A job that lost its device must not have reported a clean
         // finish unless everything really arrived.
         if report.errors.is_empty() && report.skipped.is_empty() {
