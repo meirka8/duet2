@@ -12,10 +12,9 @@
 //! each viewer holds its own [`MountLease`]; the table closes the archive
 //! with the last one. A history entry holds none and opens it again.
 //!
-//! **Cancelling** ([`OpenTicket`]). The token given to the mount table stays
-//! with the archive once it is open, so cancelling it late would break an
-//! archive somebody is reading. The ticket cancels only while the open
-//! runs.
+//! **Cancelling** ([`OpenTicket`]). One opening may mount several archives,
+//! one inside the other. The ticket cancels the mount that runs, by a token
+//! of its own, and keeps the next one from starting.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -425,12 +424,7 @@ impl Archives {
         let mounted = self.table().mount_with(id, "tab", options).await;
         match (mounted, ticket.end()) {
             (Ok(lease), true) => Ok(lease),
-            (Ok(lease), false) => {
-                // Its token is cancelled: nobody may be given this one.
-                self.table().retire(lease.id());
-                Err(OpenError::Cancelled)
-            }
-            (Err(_), false) => Err(OpenError::Cancelled),
+            (_, false) => Err(OpenError::Cancelled),
             (Err(err), true) => Err(err.into()),
         }
     }
@@ -539,16 +533,22 @@ impl Archives {
     /// drive holding them can be unmounted; at most `limit`.
     /// A file may be a typed path that goes on inside its archive.
     pub(crate) async fn wait_closed(&self, files: &[PathBuf], limit: Duration) {
-        let deadline = Instant::now() + limit;
-        let open = || {
-            self.table().live().iter().any(|mount| {
-                crate::location::container_on_disk(&root_of(mount.id.clone()))
-                    .is_some_and(|archive| files.iter().any(|file| file.starts_with(&archive)))
-            })
+        let on = |id: &MountId| {
+            crate::location::container_on_disk(&root_of(id.clone()))
+                .is_some_and(|archive| files.iter().any(|file| file.starts_with(&archive)))
         };
-        while open() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let closed = async {
+            loop {
+                // In this order: an opening that ends well is among the
+                // live ones before it is no longer in progress.
+                self.table().idle(on).await;
+                if !self.table().live().iter().any(|mount| on(&mount.id)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let _ = tokio::time::timeout(limit, closed).await;
     }
 
     /// The end of the app: removes the temporary copies. Blocking, off the
@@ -557,7 +557,8 @@ impl Archives {
     /// left is reported (in a debug build).
     pub(crate) fn shut_down(&self) {
         let deadline = Instant::now() + Duration::from_millis(500);
-        while !self.table().live().is_empty() && Instant::now() < deadline {
+        let in_use = || !self.table().busy().is_empty() || !self.table().live().is_empty();
+        while in_use() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         if let Some(report) = self.table().leak_report() {
@@ -711,13 +712,13 @@ mod tests {
         assert_eq!(default.1, ArchiveLimits::DEFAULT);
         let (nesting, limits) = limits_from(&duet_config::VfsSettings {
             max_nesting: 2,
-            archive_max_members: 5_000_000,
+            archive_max_members: 2_000_000,
             archive_max_total_size: 7 << 20,
             archive_max_ratio: 20,
         });
         assert_eq!(nesting, 2);
-        assert_eq!(limits.max_members, 5_000_000);
-        assert_eq!(limits.max_nodes, 10_000_000);
+        assert_eq!(limits.max_members, 2_000_000);
+        assert_eq!(limits.max_nodes, 4_000_000);
         assert_eq!(limits.max_total_size, 7 << 20);
         assert_eq!(limits.max_ratio, 20);
     }

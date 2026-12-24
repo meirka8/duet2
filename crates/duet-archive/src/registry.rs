@@ -106,7 +106,9 @@ impl Formats {
     }
 
     /// Reads the head of `path` in `fs` and [`Self::detect`]s its format.
-    /// Runs on the core runtime (it reads the file).
+    /// Runs on the core runtime (it reads the file). `None` for anything
+    /// but a regular file (symlinks followed), whatever its name: a FIFO is
+    /// not waited for, a device not read.
     ///
     /// A program (`MZ` or ELF) that no format claims by its content is also
     /// checked for a zip archive at its end: a self-extracting archive.
@@ -122,7 +124,9 @@ impl Formats {
     ) -> Result<Option<&'static str>> {
         let mut head = Vec::with_capacity(self.probe_len());
         let io_err = |e| Box::new(duet_types::VfsError::from_io(e).with_path(path.clone()));
-        let mut r = fs.open_read(path).await?;
+        let Some(mut r) = fs.open_regular(path).await? else {
+            return Ok(None);
+        };
         (&mut r)
             .take(self.probe_len() as u64)
             .read_to_end(&mut head)

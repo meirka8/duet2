@@ -13,7 +13,7 @@ use crate::archives::Archives;
 
 // -- making archives ------------------------------------------------------
 
-fn zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn zip(members: &[(&str, &[u8])]) -> Vec<u8> {
     let (mut out, mut directory) = (Vec::new(), Vec::new());
     let u16s = |v: &mut Vec<u8>, xs: &[u16]| xs.iter().for_each(|x| v.extend(x.to_le_bytes()));
     let u32s = |v: &mut Vec<u8>, xs: &[u32]| xs.iter().for_each(|x| v.extend(x.to_le_bytes()));
@@ -48,7 +48,7 @@ fn zip(members: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-fn tar_gz(members: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn tar_gz(members: &[(&str, &[u8])]) -> Vec<u8> {
     let mut tar = Vec::new();
     for (name, data) in members {
         let mut header = [0u8; 512];
@@ -83,7 +83,7 @@ fn folder(files: &[(&str, Vec<u8>)]) -> (tempfile::TempDir, PathBuf) {
 
 // -- driving a panel ------------------------------------------------------
 
-fn where_is(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> String {
+pub(super) fn where_is(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> String {
     table.read_with(vcx, |t, _| t.location().path_text())
 }
 
@@ -112,7 +112,7 @@ fn settled(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> bool {
 
 /// Waits until `table` shows `place`, listed.
 #[track_caller]
-fn wait_at(vcx: &mut VisualTestContext, table: &Entity<FileTable>, place: &Path) {
+pub(super) fn wait_at(vcx: &mut VisualTestContext, table: &Entity<FileTable>, place: &Path) {
     let place = place.to_string_lossy().into_owned();
     wait_until_no_draw(vcx, |vcx| {
         settled(vcx, table) && where_is(vcx, table) == place
@@ -144,7 +144,7 @@ fn last_notice(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> String
     })
 }
 
-fn archives(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Archives {
+pub(super) fn archives(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Archives {
     workspace.update(vcx, |ws, cx| Archives::current(&ws.tokio_handle, cx))
 }
 
@@ -1099,7 +1099,8 @@ fn unmounting_leaves_the_archives_on_the_drive_first(cx: &mut TestAppContext) {
         assert_eq!(where_is(vcx, &right), home.join("b.zip").to_string_lossy());
         assert_eq!(where_is(vcx, &shown), stick.to_string_lossy());
         assert_eq!(where_is(vcx, &hidden), home.join("link").to_string_lossy());
-        assert_eq!(cursor(vcx, &shown).as_deref(), Some("a.tar.gz"));
+        // Not on the archive: a key meant for a file in it must not hit it.
+        assert_eq!(cursor(vcx, &shown), None);
         answer.send(Ok(None)).unwrap();
         vcx.run_until_parked();
     });
@@ -1182,10 +1183,18 @@ fn the_viewer_says_why_a_file_in_an_archive_cannot_be_read(cx: &mut TestAppConte
         ];
         let [aes, zipcrypto] = locked;
         let plain = zip(&[("one.txt", b"first"), ("two.txt", b"second")]);
+        // PKWARE strong encryption: bits 0 and 6 of the flags, in the local
+        // header and in the directory.
+        let mut strong = zip(&[("s.txt", b"xxxxxxxxxxxxxxxx")]);
+        let entry = strong.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        for flags in [6, entry + 8] {
+            strong[flags] |= 0x41;
+        }
         let (_dir, dir) = folder(&[
             ("aes.zip", aes),
             ("zipcrypto.zip", zipcrypto),
             ("plain.zip", plain),
+            ("strong.zip", strong),
         ]);
         let table = left_at(&workspace, vcx, &dir);
         for archive in ["aes.zip", "zipcrypto.zip"] {
@@ -1200,6 +1209,18 @@ fn the_viewer_says_why_a_file_in_an_archive_cannot_be_read(cx: &mut TestAppConte
             vcx.simulate_keystrokes("backspace");
             wait_at(vcx, &table, &dir);
         }
+        // A password would not help with this one, and it is not said to.
+        press_on(vcx, &table, "strong.zip", "enter");
+        wait_at(vcx, &table, &dir.join("strong.zip"));
+        press_on(vcx, &table, "s.txt", "f3");
+        wait_until(vcx, |vcx| view_status(&workspace, vcx).is_some());
+        let status = view_status(&workspace, vcx).unwrap();
+        assert!(status.contains("strong encryption"), "{status}");
+        assert!(!status.contains("password-protected"), "{status}");
+        vcx.dispatch_action(crate::viewer::ViewerClose);
+        vcx.simulate_keystrokes("backspace");
+        wait_at(vcx, &table, &dir);
+
         press_on(vcx, &table, "plain.zip", "enter");
         wait_at(vcx, &table, &dir.join("plain.zip"));
         press_on(vcx, &table, "one.txt", "f3");
@@ -1339,7 +1360,7 @@ fn what_the_palette_opens_has_the_keyboard(cx: &mut TestAppContext) {
 
 /// From now on reading a file on disk takes an hour to begin: an archive
 /// being opened stays so.
-fn stall(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+pub(super) fn stall(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
     let slow = SlowLocalFs {
         inner: LocalFs,
         delay: Duration::from_secs(3600),

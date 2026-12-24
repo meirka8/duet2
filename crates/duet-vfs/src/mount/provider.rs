@@ -8,7 +8,7 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -141,12 +141,20 @@ impl OpenProgress {
 /// capacity, spare bytes included -- after copying. A provider that
 /// derives a key from the secret (PBKDF2/AES key schedules) must hold the
 /// derived key in `zeroize::Zeroizing` too.
-pub struct Secret(Zeroizing<Box<[u8]>>);
+pub struct Secret {
+    bytes: Zeroizing<Box<[u8]>>,
+    /// See [`Secret::serial`].
+    serial: u64,
+}
 
 impl Secret {
     /// Copies `bytes` into a new secret. The caller wipes its own copy.
     pub fn from_slice(bytes: &[u8]) -> Self {
-        Secret(Zeroizing::new(Box::from(bytes)))
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Secret {
+            bytes: Zeroizing::new(Box::from(bytes)),
+            serial: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
     /// Moves the content of `bytes` into a new secret and wipes `bytes`,
@@ -158,7 +166,23 @@ impl Secret {
     }
 
     pub fn expose(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// Which secret this is: unique per one built, the same for a
+    /// [`Self::duplicate`]. Names it in [`SecretSource::reject`] without
+    /// the bytes; says nothing about them.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Another copy of the same secret (same [`Self::serial`]), for a
+    /// source that hands one out and keeps one.
+    pub fn duplicate(&self) -> Secret {
+        Secret {
+            bytes: Zeroizing::new(Box::from(self.expose())),
+            serial: self.serial,
+        }
     }
 }
 
@@ -173,20 +197,39 @@ impl fmt::Debug for Secret {
 #[async_trait]
 pub trait SecretSource: Send + Sync {
     /// A secret for `mount`. `attempt` counts from 0; it grows after each
-    /// `BadPassword`. `None` means the user declined: the provider then
-    /// fails with `ErrorKind::NeedsPassword`. Build the result with
+    /// `BadPassword`. `None` means there is no (other) one, or the user
+    /// declined: the provider then fails with `ErrorKind::NeedsPassword`,
+    /// or `BadPassword` if an earlier attempt was wrong. Providers give up
+    /// after a few attempts whatever the source says. Build the result with
     /// [`Secret::take`] from the buffer the password was typed into, so
     /// that buffer is wiped too.
     async fn secret(&self, mount: &MountId, attempt: u32) -> Option<Secret>;
+
+    /// The secret with this [`Secret::serial`] passed `mount`'s quick
+    /// check, but the data it decrypted then failed its integrity check:
+    /// it is wrong, or the file is damaged. A source that remembers
+    /// secrets drops it (and only it), so the next open asks again. Called
+    /// from inside a read: must not block.
+    fn reject(&self, mount: &MountId, serial: u64) {
+        let _ = (mount, serial);
+    }
+
+    /// Forgets every remembered secret. Called by the table's shutdown.
+    fn clear(&self) {}
 }
 
 /// Per-open options: how to get a secret and how to cancel.
 #[derive(Clone, Default)]
 pub struct MountOptions {
-    /// Where an encrypted container's provider gets its password. `None`:
-    /// an encrypted container fails with `ErrorKind::NeedsPassword`.
+    /// Where an encrypted container's provider gets its password, for as
+    /// long as the mount lives. `None`: the table's own source
+    /// ([`super::MountTable::set_secret_source`]); without one, encrypted
+    /// data fails with `ErrorKind::NeedsPassword`.
     pub secrets: Option<Arc<dyn SecretSource>>,
-    /// Cancels the open (parse and spill).
+    /// Cancels the open (parse and spill). Not kept once the mount is open:
+    /// a cancel that comes too late leaves the mount as good as any, for
+    /// its opener and for everyone sharing it, so there is no call for
+    /// retiring it.
     pub cancel: CancelToken,
     /// Told how far the open has come. Not kept once the mount is open.
     pub progress: Option<OpenProgress>,
@@ -195,6 +238,9 @@ pub struct MountOptions {
     /// `None` when the table has none (no cache directory), and whatever
     /// the caller put here is replaced.
     pub scratch: Option<super::scratch::ScratchSpace>,
+    /// Counts this open in [`super::MountTable::busy`]. Filled in by the
+    /// mount table; whatever the caller put here is replaced.
+    pub busy: Option<super::BusyGuard>,
 }
 
 impl fmt::Debug for MountOptions {
@@ -228,6 +274,9 @@ pub struct MountSource {
     /// the container into its spill directory first; [`Self::fs`] and
     /// [`Self::path`] then name that local copy.
     pub spilled: bool,
+    /// The container is encrypted content, or is inside an archive that is
+    /// (`ContentTraits::confidential`); so is everything in it.
+    pub confidential: bool,
     /// Secrets and cancellation for this open.
     pub options: MountOptions,
 }
@@ -240,6 +289,7 @@ impl fmt::Debug for MountSource {
             .field("path", &self.path)
             .field("size", &self.size)
             .field("spilled", &self.spilled)
+            .field("confidential", &self.confidential)
             .field("options", &self.options)
             .finish()
     }
@@ -276,6 +326,9 @@ pub trait MountProvider: Send + Sync {
 
     /// See [`TypedProvider::hidden_members`]. 0 for a foreign index.
     fn hidden_members(&self, index: &ParsedIndex) -> u64;
+
+    /// See [`TypedProvider::index_bytes`]. 0 for a foreign index.
+    fn index_bytes(&self, index: &ParsedIndex) -> u64;
 
     /// Builds the filesystem that serves `src` from `index`.
     fn instantiate(&self, src: MountSource, index: ParsedIndex) -> Result<Arc<dyn FileSystem>>;
@@ -324,10 +377,15 @@ pub trait TypedProvider: Send + Sync {
     /// show, because their names are unsafe or they were superseded by
     /// another member of the same name. The mount's leases report it
     /// ([`super::MountLease::hidden_members`]) so the UI can say so.
-    fn hidden_members(&self, index: &Self::Index) -> u64 {
-        let _ = index;
-        0
-    }
+    /// No default: a format that drops members must not forget to say so.
+    fn hidden_members(&self, index: &Self::Index) -> u64;
+
+    /// Roughly how much memory `index` takes, heap included. The table
+    /// keeps the indexes of torn-down mounts only within a budget
+    /// ([`super::MountTableConfig::index_cache_bytes`]). Asked once per
+    /// parse. No default: an index that forgets to say is one the budget
+    /// does not see.
+    fn index_bytes(&self, index: &Self::Index) -> u64;
 
     /// Builds the filesystem serving `src` from `index`. Should be cheap.
     fn instantiate(&self, src: MountSource, index: Arc<Self::Index>)
@@ -371,6 +429,12 @@ impl<T: TypedProvider> MountProvider for T {
         index
             .downcast_ref::<T::Index>()
             .map_or(0, |typed| TypedProvider::hidden_members(self, typed))
+    }
+
+    fn index_bytes(&self, index: &ParsedIndex) -> u64 {
+        index
+            .downcast_ref::<T::Index>()
+            .map_or(0, |typed| TypedProvider::index_bytes(self, typed))
     }
 
     fn instantiate(&self, src: MountSource, index: ParsedIndex) -> Result<Arc<dyn FileSystem>> {

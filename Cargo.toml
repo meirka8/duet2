@@ -147,6 +147,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+# Encrypted zip members: a PBKDF2 per open, an HMAC-SHA1 over every byte.
+[profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

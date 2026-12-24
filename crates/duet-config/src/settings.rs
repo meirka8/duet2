@@ -119,7 +119,7 @@ impl Vfs {
 
     /// `archive_max_members` clamped to its documented range.
     pub fn effective_archive_max_members(&self) -> u64 {
-        self.archive_max_members.clamp(1000, 10_000_000)
+        self.archive_max_members.clamp(1000, 2_000_000)
     }
 
     /// `archive_max_total_size`, at least the documented 1 MiB.
@@ -733,7 +733,7 @@ columns = [
             archive_max_ratio: u64::MAX,
         };
         assert_eq!(all.effective_max_nesting(), 16);
-        assert_eq!(all.effective_archive_max_members(), 10_000_000);
+        assert_eq!(all.effective_archive_max_members(), 2_000_000);
         assert_eq!(all.effective_archive_max_total_size(), u64::MAX);
         assert_eq!(all.effective_archive_max_ratio(), 1_000_000);
     }

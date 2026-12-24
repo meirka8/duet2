@@ -127,6 +127,13 @@ pub trait ArchiveFormat: Send + Sync + 'static {
         Err(no_parser(self.scheme(), "blocking"))
     }
 
+    /// Memory `index` holds through its locators beyond their own size:
+    /// tables they point to, counting a shared one once.
+    fn locator_bytes(&self, index: &ArchiveIndex<Self::Locator>) -> u64 {
+        let _ = index;
+        0
+    }
+
     /// The state a new mount of `index` starts with (see
     /// [`Self::MountState`]). Runs when the mount is created, on the open
     /// path: no I/O here; build decoders lazily in `open_member`.
@@ -159,6 +166,12 @@ pub trait ArchiveFormat: Send + Sync + 'static {
         let _ = data;
         self.member_caps(parent)
     }
+
+    /// Whether a member is stored encrypted. Its stream then only vouches
+    /// for what it returned when it was read to its end
+    /// (`duet_vfs::ContentTraits`). No default: an encrypted member taken
+    /// for a plain one is parsed unchecked and its copies are kept.
+    fn is_encrypted(&self, data: &Self::Locator) -> bool;
 
     /// A stream of one file member's bytes, exactly `member.size` long.
     async fn open_member(
@@ -277,6 +290,10 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
 
     fn hidden_members(&self, index: &Self::Index) -> u64 {
         index.rejected_total()
+    }
+
+    fn index_bytes(&self, index: &Self::Index) -> u64 {
+        index.heap_bytes() + self.format.locator_bytes(index)
     }
 
     fn instantiate(

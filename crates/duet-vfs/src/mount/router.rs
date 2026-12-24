@@ -36,8 +36,9 @@ const CALL: &str = "call";
 /// on a retired one ([`MountTable::retire`]) that wants the version it has
 /// open asks [`MountLease::fs`].
 ///
-/// The UI's listings go through this; the executor switches from `LocalFs`
-/// in a later Phase 6 branch (B10).
+/// Nothing in the application goes through this yet: the UI's listings
+/// switch to it with the archive panel PR (B5), the executor and the
+/// recovery after a crash with B10.
 ///
 /// # What is not a per-mount question
 ///
@@ -143,6 +144,17 @@ impl FileSystem for Vfs {
             .unwrap_or_else(Caps::empty)
     }
 
+    /// For a mount that is not open, the cautious answer: nothing is known
+    /// of its content.
+    fn content_traits(&self, p: &VPath) -> crate::ContentTraits {
+        self.open_lease(p)
+            .map(|(p, lease)| lease.fs().content_traits(&p))
+            .unwrap_or(crate::ContentTraits {
+                checked_at_end: true,
+                confidential: true,
+            })
+    }
+
     fn read_locality(&self, p: &VPath) -> Option<u64> {
         let (p, lease) = self.open_lease(p)?;
         lease.fs().read_locality(&p)
@@ -210,6 +222,18 @@ impl FileSystem for Vfs {
         Ok(Box::new(LeasedReader {
             inner,
             _lease: lease,
+        }))
+    }
+
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        let inner = self.on(&lease).open_regular(p).await?;
+        Ok(inner.map(|inner| {
+            Box::new(LeasedReader {
+                inner,
+                _lease: lease,
+            }) as Box<dyn AsyncReadSeek>
         }))
     }
 
@@ -370,57 +394,25 @@ impl FileSystem for Vfs {
         let p = &p;
         self.on(&lease).entry_identity(p).await
     }
+
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        let Ok((p, lease)) = self.lease(p).await else {
+            return false;
+        };
+        lease.fs().exchange_replace_supported(&p).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    /// The names of the `fn`s declared at the top level of the block that
-    /// follows `header` in `source` (4-space indent, as rustfmt writes).
-    fn methods_after(source: &str, header: &str) -> Vec<String> {
-        let start = source.find(header).expect("header present");
-        let body = &source[start..];
-        let end = body.find("\n}\n").expect("block closes");
-        body[..end]
-            .lines()
-            .filter_map(|line| {
-                let rest = line
-                    .strip_prefix("    async fn ")
-                    .or_else(|| line.strip_prefix("    fn "))?;
-                Some(rest.split(['(', '<']).next()?.trim().to_string())
-            })
-            .collect()
-    }
-
-    /// Every `FileSystem` method is overridden by the router (each one
-    /// forwards to the backend serving the path, or answers for the whole
-    /// router on purpose, as `caps` does). A provided
-    /// method left to its default answers for the router, not for the
-    /// backend serving the path: `pending_writeback_upper_bound` once fell
-    /// back that way to a figure that leaves out FUSE writeback pages, and
-    /// the on-disk progress figure could then read high.
+    /// Each method forwards to the backend serving the path, or answers
+    /// for the whole router on purpose, as `caps` does.
     #[test]
     fn the_router_overrides_every_file_system_method() {
-        let trait_methods = methods_after(include_str!("../fs.rs"), "pub trait FileSystem");
-        let forwarded = methods_after(include_str!("router.rs"), "impl FileSystem for Vfs {");
-        assert!(
-            trait_methods.len() > 10,
-            "parsed the trait: {trait_methods:?}"
-        );
-        // The router overrides everything, so the counts match too: a
-        // trait method the parser cannot see (`unsafe fn`, an attribute
-        // on the same line) still fails here.
-        assert_eq!(
-            trait_methods.len(),
-            forwarded.len(),
-            "trait {trait_methods:?} vs router {forwarded:?}"
-        );
-        let missing: Vec<_> = trait_methods
-            .iter()
-            .filter(|name| !forwarded.contains(name))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "not forwarded by the router: {missing:?}"
+        crate::overrides::assert_all_but(
+            include_str!("router.rs"),
+            "impl FileSystem for Vfs {",
+            &[],
         );
     }
 }

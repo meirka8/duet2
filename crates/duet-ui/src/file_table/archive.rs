@@ -289,16 +289,19 @@ impl FileTable {
         }
         match arrival {
             Arrival::Folder(dir) => self.navigate_in_place(dir.into(), history, select, cx),
-            Arrival::Archive(opened) => self.show_opened(opened, history, select, cx),
+            Arrival::Archive(opened) => self.show_opened(opened, history, select, false, cx),
         }
     }
 
     /// Shows a freshly opened archive.
+    /// `by_itself`: the user did not ask to go there (see
+    /// [`Self::park_next_cursor`]).
     fn show_opened(
         &mut self,
         opened: Opened,
         history: History,
         select: Option<String>,
+        by_itself: bool,
         cx: &mut Context<Self>,
     ) {
         let Opened {
@@ -318,6 +321,9 @@ impl FileTable {
         drop(old);
         self.archive_stale = false;
         self.archive_device = device;
+        if by_itself {
+            self.park_next_cursor(cx);
+        }
         let has_parent = self.location.up().is_some();
         show_listing(
             &self.state.clone(),
@@ -352,7 +358,11 @@ impl FileTable {
         let at = at.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let wanted = at.clone();
+        #[cfg(test)]
+        let gate = PathBuf::from(self.location.path_text());
         self.tokio_handle.spawn(async move {
+            #[cfg(test)]
+            super::listing_gate::pass(&gate).await;
             let _ = tx.send(list_nearest(&lease, wanted).await);
         });
         cx.spawn(async move |this, cx| {
@@ -363,7 +373,11 @@ impl FileTable {
                 }
                 match result {
                     Ok(Ok((found, entries))) => {
-                        let select = this.moved_up(&at, found, cx).or(select);
+                        this.unlisted = None;
+                        if at != found {
+                            this.moved_up(&at, found, cx);
+                            this.park_next_cursor(cx);
+                        }
                         let has_parent = this.location.up().is_some();
                         show_listing(
                             &this.state.clone(),
@@ -376,10 +390,7 @@ impl FileTable {
                         );
                     }
                     failed => {
-                        this.state.update(cx, |state, cx| {
-                            state.delegate_mut().set_loading(false);
-                            cx.notify();
-                        });
+                        this.clear_unlisted(this.location.up().is_some(), cx);
                         if let Ok(Err(err)) = failed {
                             let name = this.location.label();
                             if let Some(message) = OpenError::from(err).message(&name) {
@@ -397,18 +408,9 @@ impl FileTable {
     }
 
     /// The folder `wanted` is not in the archive (any more) and `found`,
-    /// above it, is shown instead: says so, and returns the entry to put
-    /// the cursor on. `None` when they are the same.
-    fn moved_up(&mut self, wanted: &VPath, found: VPath, cx: &mut Context<Self>) -> Option<String> {
-        if *wanted == found {
-            return None;
-        }
-        let mut child = wanted.clone();
-        while let Some(up) = child.parent()
-            && up != found
-        {
-            child = up;
-        }
+    /// above it, is shown instead: says so. The rows of `wanted` must be
+    /// gone by now.
+    fn moved_up(&mut self, wanted: &VPath, found: VPath, cx: &mut Context<Self>) {
         let gone = PanelLocation::Virtual(wanted.clone()).label();
         self.location = PanelLocation::Virtual(found);
         let message = format!(
@@ -418,7 +420,6 @@ impl FileTable {
         );
         self.live_notice(message, false, cx);
         cx.emit(FileTableEvent::DirectoryChanged);
-        child.inner().file_name().map(str::to_string)
     }
 
     fn not_opened(
@@ -453,7 +454,10 @@ impl FileTable {
                     // A locked tab stays; the folder opens in a new one, as
                     // for any other step of its history.
                     Some(handler) if !in_place => handler(dir.into(), window, cx),
-                    _ => self.navigate_in_place(dir.into(), history, archive, cx),
+                    _ => {
+                        self.navigate_in_place(dir.into(), history, archive, cx);
+                        self.park_next_cursor(cx);
+                    }
                 }
             }
             OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
@@ -511,7 +515,11 @@ impl FileTable {
             return None;
         }
         let lease = self.mount.take();
-        self.go_beside(cx);
+        // Not on the archive: a key meant for a file in it must not reach
+        // the archive itself.
+        let (dir, _) = self.location.clone().session_place(None);
+        self.navigate_in_place(dir.into(), History::Keep, None, cx);
+        self.park_next_cursor(cx);
         lease
     }
 
@@ -675,6 +683,11 @@ impl FileTable {
                 match result {
                     Ok(Refreshed::Same) => {
                         this.archive_stale = false;
+                        if asked && this.unlisted.is_some() {
+                            let sort = this.state.read(cx).delegate().model().sort_options();
+                            let sort = (sort.column, sort.ascending);
+                            this.load_from_archive(None, sort, generation, cx);
+                        }
                         // A branch view stopped early lists again.
                         if asked && this.is_branch_view() {
                             this.reread_branch_view(keep_selection, cx);
@@ -741,22 +754,33 @@ impl FileTable {
         }
         self.mount = Some(lease);
         self.archive_stale = false;
-        let cursor = self.moved_up(&was, at, cx);
+        self.unlisted = None;
+        if moved {
+            // The rows and the location change together, and the cursor
+            // does not land on a file that only has the old one's name.
+            self.state
+                .update(cx, |state, _| state.delegate_mut().leave_listing());
+            self.moved_up(&was, at, cx);
+            self.park_next_cursor(cx);
+        }
         if self.is_branch_view() {
-            self.reread_branch_view(keep_selection, cx);
+            self.reread_branch_view(keep_selection && !moved, cx);
             return;
         }
+        let state = self.state.clone();
         let has_parent = self.location.up().is_some();
+        if moved {
+            let sort = state.read(cx).delegate().model().sort_options();
+            let sort = (sort.column, sort.ascending);
+            show_listing(&state, entries, has_parent, None, sort, generation, cx);
+            return;
+        }
         let reread = RereadKind {
             changed: None,
-            keep_selection: keep_selection && !moved,
+            keep_selection,
             live: false,
         };
-        let state = self.state.clone();
         swap_listing(&state, entries, &reread, has_parent, generation, cx);
-        if let Some(name) = cursor {
-            self.select_file_by_name(&name, cx);
-        }
     }
 
     /// The archive was deleted, renamed or replaced by something else, or
@@ -800,8 +824,11 @@ impl FileTable {
             cx.emit(FileTableEvent::LockRootMoved);
         }
         match arrival {
-            Arrival::Folder(dir) => self.navigate_in_place(dir.into(), History::Keep, None, cx),
-            Arrival::Archive(opened) => self.show_opened(opened, History::Keep, None, cx),
+            Arrival::Folder(dir) => {
+                self.navigate_in_place(dir.into(), History::Keep, None, cx);
+                self.park_next_cursor(cx);
+            }
+            Arrival::Archive(opened) => self.show_opened(opened, History::Keep, None, true, cx),
         }
         self.live_notice(message, false, cx);
     }

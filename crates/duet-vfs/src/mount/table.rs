@@ -11,9 +11,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use duet_types::{Caps, ErrorKind, Metadata, MountId, Result, Scheme, Timestamp, VPath, VfsError};
 use tokio::runtime::Handle;
 
+use super::busy::{Busy, BusyMount, Work};
 use super::canon::canonical_mount;
-use super::provider::{MountOptions, MountProvider, MountSource, ParsedIndex};
-use super::spill::{self, PendingRemovals, SpillArea, SpillFile};
+use super::drift::ctime_drifts;
+use super::provider::{
+    CancelToken, MountOptions, MountProvider, MountSource, ParsedIndex, SecretSource,
+};
+use super::spill::{self, SpillArea, SpillFile};
+use super::verify;
 use crate::FileSystem;
 use crate::local::is_ui_thread;
 
@@ -23,6 +28,9 @@ pub const DEFAULT_MAX_NESTING: usize = 5;
 
 /// Default number of torn-down archive indexes kept for cheap re-entry.
 pub const DEFAULT_INDEX_CACHE: usize = 8;
+
+/// Default for the memory those indexes may take together.
+pub const DEFAULT_INDEX_CACHE_BYTES: u64 = 256 << 20;
 
 /// The capabilities a spill copy makes up for.
 const SPILLABLE: Caps = Caps::RANDOM_READ.union(Caps::CHEAP_SEEK);
@@ -39,6 +47,11 @@ pub struct MountTableConfig {
     /// showing a directory inside an archive) must keep a lease rather than
     /// rely on the router's per-call leases.
     pub index_cache: usize,
+    /// How much memory they may take together, by their providers'
+    /// estimates ([`super::TypedProvider::index_bytes`]). The oldest go
+    /// first; one larger than this on its own is not kept at all, and
+    /// opening that archive again reads it again.
+    pub index_cache_bytes: u64,
     /// Where containers on a parent that cannot seek cheaply are copied
     /// (`$XDG_CACHE_HOME/duet/mounts` by default; `None` disables spilling).
     pub spill_root: Option<PathBuf>,
@@ -53,6 +66,7 @@ impl Default for MountTableConfig {
         MountTableConfig {
             max_nesting: DEFAULT_MAX_NESTING,
             index_cache: DEFAULT_INDEX_CACHE,
+            index_cache_bytes: DEFAULT_INDEX_CACHE_BYTES,
             spill_root: spill::default_spill_root(),
             spill_budget: None,
         }
@@ -65,25 +79,47 @@ impl Default for MountTableConfig {
 struct Fingerprint {
     size: u64,
     modified: Option<Timestamp>,
+    /// The ctime, where the backend has one.
+    changed: Option<Timestamp>,
     dev: Option<u64>,
     ino: Option<u64>,
+    /// For a container inside another archive, which parse of that archive
+    /// it was found by ([`LiveEntry::parse`]). A member has no more than a
+    /// size and a modification time of its own, both of which the outer
+    /// archive's author chose: what tells two versions of it apart is that
+    /// the outer container is still the one that was parsed.
+    within: Option<u64>,
 }
 
 impl Fingerprint {
-    fn of(meta: &Metadata) -> Self {
+    fn of(meta: &Metadata, within: Option<u64>) -> Self {
         Fingerprint {
             size: meta.size,
             modified: meta.modified,
+            changed: meta.changed,
             dev: meta.dev,
             ino: meta.ino,
+            within,
         }
+    }
+
+    /// Whether nothing but the ctime differs.
+    fn but_for_ctime(&self, other: &Fingerprint) -> bool {
+        Fingerprint {
+            changed: other.changed,
+            ..*self
+        } == *other
     }
 
     /// Reuse needs a modification time with sub-second precision: with
     /// whole seconds (FAT, many remote protocols, `nanos == 0`) an archive
     /// rewritten twice in one second at the same size would look
-    /// unchanged. (`Metadata` carries no ctime; dev/ino catch a file
-    /// replaced by rename.)
+    /// unchanged.
+    ///
+    /// The ctime counts too, though a `chmod`, a rename or a new hard link
+    /// moves it without touching the bytes, and the index is then built
+    /// again for nothing: a stale one would return the wrong bytes. For the
+    /// same reason no allowance is made here for a ctime that drifts.
     fn reusable_for(&self, current: &Fingerprint) -> bool {
         matches!(self.modified, Some(t) if t.nanos != 0) && self == current
     }
@@ -105,8 +141,15 @@ struct LiveEntry {
     /// See [`MountLease::hidden_members`].
     hidden: u64,
     spill: Option<Arc<SpillFile>>,
+    /// Decrypted content: `spill` and `index` go with the last lease.
+    confidential: bool,
     index: ParsedIndex,
     fingerprint: Fingerprint,
+    /// Which parse made `index`: the serial of the mount that ran it, kept
+    /// with the index in the cache.
+    parse: u64,
+    /// Estimated size of `index`.
+    index_bytes: u64,
     /// Lease id -> holder label, for the leak report. Debug builds only.
     #[cfg(debug_assertions)]
     holders: std::collections::BTreeMap<u64, &'static str>,
@@ -127,6 +170,9 @@ enum Freshness {
 struct CachedIndex {
     index: ParsedIndex,
     fingerprint: Fingerprint,
+    /// [`LiveEntry::parse`].
+    parse: u64,
+    index_bytes: u64,
     /// Whether the mount needed a spill copy. The copy itself (`spill`)
     /// may have been dropped to make room; it is made again on reuse.
     spilled: bool,
@@ -139,6 +185,12 @@ struct CachedIndex {
 struct Remains {
     entries: Vec<LiveEntry>,
     cached: Vec<CachedIndex>,
+    /// Root filesystems no longer registered.
+    #[allow(dead_code, reason = "held to be dropped")]
+    roots: Vec<Arc<dyn FileSystem>>,
+    /// The last lease's own reference: it may be the one that closes the
+    /// spill copy.
+    fs: Option<Arc<dyn FileSystem>>,
 }
 
 #[derive(Default)]
@@ -197,9 +249,18 @@ impl State {
         }
     }
 
-    /// Trims the cache to `cap`, evicting spill-bearing entries before
-    /// others, oldest first.
-    fn trim_cache(&mut self, cap: usize, out: &mut Remains) {
+    fn cached_bytes(&self) -> u64 {
+        self.cache.iter().map(|(_, c)| c.index_bytes).sum()
+    }
+
+    /// Trims the cache to `bytes`, oldest first, then to `cap` entries,
+    /// evicting spill-bearing entries before others, oldest first.
+    fn trim_cache(&mut self, cap: usize, bytes: u64, out: &mut Remains) {
+        while self.cached_bytes() > bytes
+            && let Some((_, c)) = self.cache.pop_back()
+        {
+            out.cached.push(c);
+        }
         while self.cache.len() > cap {
             let victim = self
                 .cache
@@ -217,8 +278,10 @@ struct Inner {
     config: MountTableConfig,
     state: Mutex<State>,
     spill: Arc<SpillArea>,
-    pending: PendingRemovals,
     handle: Option<Handle>,
+    busy: Arc<Busy>,
+    /// See [`MountTable::set_secret_source`].
+    secrets: Mutex<Option<Arc<dyn SecretSource>>>,
 }
 
 impl Inner {
@@ -226,6 +289,10 @@ impl Inner {
         // A panic while holding the lock leaves plain bookkeeping behind;
         // keep serving rather than poisoning every caller.
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn secret_source(&self) -> MutexGuard<'_, Option<Arc<dyn SecretSource>>> {
+        self.secrets.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Drops `remains` off the UI thread: on the runtime's blocking pool
@@ -269,7 +336,7 @@ impl Inner {
         Some(MountLease {
             inner: self.clone(),
             id: id.clone(),
-            fs,
+            fs: Some(fs),
             serial,
             lease_id,
             holder,
@@ -278,7 +345,9 @@ impl Inner {
         })
     }
 
-    fn release(&self, id: &MountId, serial: u64, lease_id: u64) {
+    /// `fs` is the lease's own reference. While the entry is live or retired
+    /// it holds another one, so dropping `fs` under the lock closes nothing.
+    fn release(&self, id: &MountId, serial: u64, lease_id: u64, fs: Option<Arc<dyn FileSystem>>) {
         let mut remains = Remains::default();
         {
             let mut st = self.lock();
@@ -292,8 +361,10 @@ impl Inner {
             #[cfg(not(debug_assertions))]
             let _ = lease_id;
             if entry.refs > 0 {
+                drop(fs);
                 return;
             }
+            remains.fs = fs;
             // A retired entry goes for good: its index is of a container
             // that has changed, and must not displace the current one's.
             let retired = st.retired.remove(&serial).map(|(_, e)| e);
@@ -302,6 +373,10 @@ impl Inner {
                 Some(e) => e,
                 None => st.live.remove(id).expect("checked above"),
             };
+            let fits = entry.index_bytes <= self.config.index_cache_bytes;
+            // An index of decrypted content is content too: names, and for
+            // a compressed tar pieces of the data.
+            let cacheable = cacheable && fits && !entry.confidential;
             if cacheable && self.config.index_cache > 0 {
                 if let Some(pos) = st.cache.iter().position(|(cid, _)| cid == id)
                     && let Some((_, old)) = st.cache.remove(pos)
@@ -313,17 +388,39 @@ impl Inner {
                     CachedIndex {
                         index: entry.index.clone(),
                         fingerprint: entry.fingerprint,
+                        parse: entry.parse,
+                        index_bytes: entry.index_bytes,
                         spilled: entry.spill.is_some(),
                         spill: entry.spill.clone(),
                     },
                 ));
-                st.trim_cache(self.config.index_cache, &mut remains);
+                let (cap, bytes) = (self.config.index_cache, self.config.index_cache_bytes);
+                st.trim_cache(cap, bytes, &mut remains);
             }
             remains.entries.push(entry);
         }
         // Outside the lock: dropping the entry drops its parent lease,
         // which re-enters `release` for the parent.
         self.dispose(remains);
+    }
+
+    /// A root lease is not counted, but once its root was replaced it may be
+    /// what keeps that filesystem open.
+    fn release_root(&self, id: &MountId, fs: Arc<dyn FileSystem>) {
+        if !is_ui_thread() {
+            return;
+        }
+        {
+            let st = self.lock();
+            if st.roots.get(id).is_some_and(|r| Arc::ptr_eq(r, &fs)) {
+                drop(fs);
+                return;
+            }
+        }
+        self.dispose(Remains {
+            roots: vec![fs],
+            ..Remains::default()
+        });
     }
 }
 
@@ -335,12 +432,19 @@ impl Inner {
 /// scheme, reference-counted through [`MountLease`]s, and torn down when
 /// the last lease is dropped. The parsed index of a torn-down mount stays
 /// in a small LRU, so entering the same unchanged archive again skips
-/// parsing it.
+/// parsing it (not if it came from decrypted content).
 ///
 /// An open mount keeps showing the container as it was when it was opened.
 /// [`Self::is_current`] says whether that is still what is on disk, and
 /// [`Self::retire`] (or both at once, [`Self::refresh`]) makes the next
 /// open read it again while leases already out keep the view they have.
+///
+/// That view is the tree. The members' bytes are read from the container
+/// when they are asked for, so once the file on disk is another one, or
+/// was rewritten, an old lease still lists and `stat`s but opening a member
+/// fails with `Retryable` ("the archive changed since it was opened"):
+/// it never returns bytes of the new file as the old member's. Only a
+/// mount served from a spill copy ([`LiveMount::spilled`]) goes on reading.
 ///
 /// Leases are held by whoever uses a mount for longer than one call: a
 /// tab showing a directory in it, a job reading from it, the viewer, and
@@ -403,11 +507,9 @@ impl MountTable {
     }
 
     fn build(config: MountTableConfig, handle: Option<Handle>) -> Self {
-        let pending = PendingRemovals::default();
         let spill = Arc::new(SpillArea::new(
             config.spill_root.clone(),
             config.spill_budget,
-            pending.clone(),
             handle.clone(),
         ));
         MountTable {
@@ -415,14 +517,25 @@ impl MountTable {
                 config,
                 state: Mutex::new(State::default()),
                 spill,
-                pending,
                 handle,
+                busy: Arc::default(),
+                secrets: Mutex::new(None),
             }),
         }
     }
 
     pub fn config(&self) -> &MountTableConfig {
         &self.inner.config
+    }
+
+    /// Sets where mounts opened without a source of their own
+    /// (`MountOptions::secrets`) get passwords: the router's opens carry
+    /// none. Meant for a source that answers at once, such as
+    /// [`super::PasswordCache`]; one that asks the user would stall every
+    /// call. Set it before opening mounts: a mount keeps the source it was
+    /// opened with. [`Self::shutdown`] clears and removes it.
+    pub fn set_secret_source(&self, source: Option<Arc<dyn SecretSource>>) {
+        *self.inner.secret_source() = source;
     }
 
     /// Registers the filesystem serving a root mount (`MountId::local()`
@@ -435,7 +548,12 @@ impl MountTable {
             !id.is_nested(),
             "register_root takes a root mount; nested mounts come from providers"
         );
-        self.inner.lock().roots.insert(id, fs);
+        let replaced = self.inner.lock().roots.insert(id, fs);
+        // Outside the lock: closing a connection takes its time.
+        self.inner.dispose(Remains {
+            roots: replaced.into_iter().collect(),
+            ..Remains::default()
+        });
     }
 
     /// Registers a container format. Returns the provider it replaced, if
@@ -504,7 +622,7 @@ impl MountTable {
         Ok(MountLease {
             inner: self.inner.clone(),
             id: id.clone(),
-            fs,
+            fs: Some(fs),
             serial: 0,
             lease_id: 0,
             holder,
@@ -513,8 +631,8 @@ impl MountTable {
         })
     }
 
-    /// [`Self::mount_with`] with default options: no secrets (an
-    /// encrypted container fails with `NeedsPassword`), not cancellable.
+    /// [`Self::mount_with`] with default options: secrets from the table's
+    /// source if one is set, not cancellable.
     pub async fn mount(&self, id: &MountId, holder: &'static str) -> Result<MountLease> {
         self.mount_with(id, holder, MountOptions::default()).await
     }
@@ -578,10 +696,15 @@ impl MountTable {
                     .with_path(parent.as_ref().clone()),
                 ));
             }
+            let mut counted = None;
             loop {
                 if let Some(lease) = self.inner.lease_live(id, holder) {
                     return Ok(lease);
                 }
+                let options = &*counted.get_or_insert_with(|| MountOptions {
+                    busy: Some(self.inner.busy.begin(id, Work::Open)),
+                    ..options.clone()
+                });
                 // Single flight: one open per mount at a time; later
                 // callers find it live once the first finishes.
                 let gate = self
@@ -641,7 +764,13 @@ impl MountTable {
                 format!("cannot open as '{scheme}:': not a regular file"),
             )));
         }
-        let fingerprint = Fingerprint::of(&meta);
+        let within = self
+            .inner
+            .lock()
+            .entry(&parent_lease.id, parent_lease.serial)
+            .filter(|_| parent_lease.counted)
+            .map(|outer| outer.parse);
+        let fingerprint = Fingerprint::of(&meta, within);
 
         let needs = provider.required_parent_caps();
         let have = parent_fs.caps_for(parent);
@@ -656,10 +785,16 @@ impl MountTable {
             )));
         }
         let must_spill = !have.contains(needs.intersection(SPILLABLE));
+        let traits = parent_fs.content_traits(parent);
+        if traits.checked_at_end && !must_spill {
+            // On every open, also when a cached index is about to be
+            // reused. (Making a spill copy reads it all too.)
+            verify::read_through(&parent_fs, parent, meta.size, &options.cancel).await?;
+        }
 
         // A cached index, if the container is unchanged and the provider
         // still recognises and accepts it.
-        let mut reused: Option<(ParsedIndex, Option<Arc<SpillFile>>)> = None;
+        let mut reused = None;
         if let Some(c) = self.take_cached(id, &fingerprint)
             && provider.accepts_index(&c.index)
         {
@@ -673,18 +808,18 @@ impl MountTable {
             };
             let src = self.source(id, &parent_fs, parent, meta.size, spill.as_deref(), options)?;
             if provider.revalidate(&src, &c.index).await? {
-                reused = Some((c.index, spill));
+                reused = Some((c.index, (c.parse, c.index_bytes), spill));
             } else {
                 // The old copy goes before a fresh one is reserved.
                 drop(src);
-                self.unlink_spills(spill.into_iter().collect()).await?;
+                self.drop_spills(spill.into_iter().collect()).await?;
             }
         }
-        let (index, spill, mut src) = match reused {
-            Some((index, spill)) => {
+        let (index, known, spill, mut src) = match reused {
+            Some((index, known, spill)) => {
                 let src =
                     self.source(id, &parent_fs, parent, meta.size, spill.as_deref(), options)?;
-                (index, spill, src)
+                (index, Some(known), spill, src)
             }
             None => {
                 let spill = if must_spill {
@@ -699,12 +834,16 @@ impl MountTable {
                     self.source(id, &parent_fs, parent, meta.size, spill.as_deref(), options)?;
                 options.cancel.check()?;
                 let index = provider.open_index(&src).await?;
-                (index, spill, src)
+                (index, None, spill, src)
             }
         };
-        // The open is over: the mount does not report to its opener.
+        // The open is over: the mount does not report to its opener, nor
+        // can that one cancel what others may share by now.
         src.options.progress = None;
+        src.options.cancel = CancelToken::new();
+        src.options.busy = None;
         let hidden = provider.hidden_members(&index);
+        let index_bytes = known.map_or_else(|| provider.index_bytes(&index), |(_, bytes)| bytes);
         let fs = provider.instantiate(src, index.clone())?;
 
         let mut st = self.inner.lock();
@@ -719,8 +858,11 @@ impl MountTable {
             parent: parent_lease,
             hidden,
             spill,
+            confidential: traits.confidential,
             index,
             fingerprint,
+            parse: known.map_or(serial, |(parse, _)| parse),
+            index_bytes,
             #[cfg(debug_assertions)]
             holders: [(lease_id, holder)].into_iter().collect(),
         };
@@ -736,7 +878,7 @@ impl MountTable {
         Ok(MountLease {
             inner: self.inner.clone(),
             id: id.clone(),
-            fs,
+            fs: Some(fs),
             serial,
             lease_id,
             holder,
@@ -750,9 +892,16 @@ impl MountTable {
     /// one around it) changed since it was opened, and it was not retired.
     /// One `stat` per level; from the core runtime.
     ///
-    /// A container changed only if its size, modification time, device or
-    /// inode did: one rewritten in place at the same size within the
-    /// filesystem's timestamp resolution goes unnoticed.
+    /// A container changed if its size, modification time, device, inode
+    /// or, where the backend reports one (`Metadata::changed`, any local
+    /// file), its ctime did. The ctime catches a rewrite that restored the
+    /// modification time; it also moves on a `chmod`, a rename there and
+    /// back or a new hard link, so those count as changes although the
+    /// bytes are the same. Unnoticed: a rewrite in place at the same size
+    /// within the filesystem's timestamp resolution, and, without a ctime,
+    /// one that restored the modification time. A ctime that moves with
+    /// every `stat` while nothing else does ([`super::ctime_drifts`]) is
+    /// not counted.
     ///
     /// # Errors
     /// The container's `stat` error: `NotFound` when it was deleted or
@@ -766,8 +915,12 @@ impl MountTable {
     /// the router's calls) get, and their cached indexes are dropped;
     /// leases already out, and clones of them, keep the mount they have
     /// until they are dropped, and then it is torn down without being
-    /// cached. An open in progress still succeeds for its caller, but is
-    /// not handed to anyone else.
+    /// cached. Those keep the old tree, but member reads through them fail
+    /// with `Retryable` ("the archive changed since it was opened") if the
+    /// container really is another file or was rewritten, unless the mount
+    /// is served from a spill copy. A reader already open is checked again
+    /// only when it has to open the container anew. An open in progress
+    /// still succeeds for its caller, but is not handed to anyone else.
     ///
     /// Never blocks and does no I/O on the UI thread. Returns whether a
     /// mount of `id` itself was open.
@@ -848,6 +1001,9 @@ impl MountTable {
                 "archives are checked on the core runtime, never on the UI thread".to_string(),
             ));
         }
+        let _busy = lease
+            .counted
+            .then(|| self.inner.busy.begin(&lease.id, Work::Check));
         // The levels from `lease` outwards. `lease` holds its entry, which
         // holds its parent's, so all of them stay while it is borrowed.
         let mut levels = Vec::new();
@@ -869,7 +1025,7 @@ impl MountTable {
                     at.id.clone(),
                     at.serial,
                     entry.fingerprint,
-                    entry.parent.fs.clone(),
+                    entry.parent.fs().clone(),
                     container.clone(),
                 ));
                 at = &entry.parent;
@@ -878,7 +1034,11 @@ impl MountTable {
         // Outermost first: below a changed container nothing means much.
         for (id, serial, opened, fs, container) in levels.into_iter().rev() {
             let meta = fs.stat(&container, true).await?;
-            if Fingerprint::of(&meta) != opened {
+            let now = Fingerprint::of(&meta, opened.within);
+            if now != opened
+                && !(now.but_for_ctime(&opened)
+                    && ctime_drifts(fs.as_ref(), &container, &meta).await?)
+            {
                 return Ok(Freshness::Changed { id, serial });
             }
         }
@@ -940,18 +1100,16 @@ impl MountTable {
                 .filter_map(|(_, c)| c.spill.take())
                 .collect()
         };
-        self.unlink_spills(spills).await
+        self.drop_spills(spills).await
     }
 
-    /// Unlinks `spills` on the blocking pool and waits for it.
-    async fn unlink_spills(&self, spills: Vec<Arc<SpillFile>>) -> Result<()> {
+    /// Closes `spills` on the blocking pool and waits for it: they have no
+    /// name, so that frees their space.
+    async fn drop_spills(&self, spills: Vec<Arc<SpillFile>>) -> Result<()> {
         if spills.is_empty() {
             return Ok(());
         }
         spill::blocking(self.inner.spill.handle(), move || {
-            for s in &spills {
-                s.remove_blocking();
-            }
             drop(spills);
             Ok(())
         })
@@ -969,7 +1127,11 @@ impl MountTable {
     ) -> Result<MountSource> {
         let mut options = options.clone();
         options.scratch = super::scratch::ScratchSpace::of(self.inner.spill.clone());
+        if options.secrets.is_none() {
+            options.secrets = self.inner.secret_source().clone();
+        }
         let options = &options;
+        let confidential = parent_fs.content_traits(parent).confidential;
         Ok(match spill {
             Some(file) => {
                 let (fs, path) = file.source();
@@ -979,6 +1141,7 @@ impl MountTable {
                     path,
                     size,
                     spilled: true,
+                    confidential,
                     options: options.clone(),
                 }
             }
@@ -988,10 +1151,12 @@ impl MountTable {
                 path: parent.clone(),
                 size,
                 spilled: false,
+                confidential,
                 options: options.clone(),
             },
         })
     }
+
     /// Removes and returns the cached index for `id` if it still matches
     /// the container; disposes of a stale one.
     fn take_cached(&self, id: &MountId, current: &Fingerprint) -> Option<CachedIndex> {
@@ -1011,9 +1176,10 @@ impl MountTable {
         found
     }
 
-    /// The open mounts, retired ones included, shallowest first. In a debug build each entry names
-    /// the holders of its leases; the binary prints this at exit as a leak
-    /// report (anything but an empty list there is a lease never dropped).
+    /// The open mounts, retired ones included, shallowest first. In a debug
+    /// build each entry names the holders of its leases; the binary prints
+    /// this at exit as a leak report (anything but an empty list there is a
+    /// lease never dropped).
     pub fn live(&self) -> Vec<LiveMount> {
         let st = self.inner.lock();
         let live = st.live.iter().map(|(id, e)| (id, e, false));
@@ -1037,6 +1203,28 @@ impl MountTable {
         drop(st);
         out.sort_by_key(|(serial, m)| (m.id.depth(), format!("{:?}", m.id), *serial));
         out.into_iter().map(|(_, m)| m).collect()
+    }
+
+    /// The opens and checks (`is_current`, `refresh`) in progress, one
+    /// entry per container: what may have a container file open without a
+    /// lease in [`Self::live`] to show for it. An open abandoned by its
+    /// caller is counted until its parse has let go of the file. An archive
+    /// inside an archive is an entry of its own; compare the outermost
+    /// container (`MountId::parent`, repeatedly) to find what is on a drive.
+    ///
+    /// An open that ends well is in `live` before it leaves this list, so
+    /// ask this first and `live` second to miss nothing.
+    pub fn busy(&self) -> Vec<BusyMount> {
+        self.inner.busy.list()
+    }
+
+    /// Waits until no open or check is in progress on a mount `on` picks
+    /// (see [`Self::busy`]), e.g. before unmounting the drive the container
+    /// is on. Does not keep new ones from starting, and an open waiting for
+    /// a password lasts until it is answered: cancel those
+    /// ([`MountOptions::cancel`]) or put a timeout around this.
+    pub async fn idle(&self, on: impl Fn(&MountId) -> bool) {
+        self.inner.busy.idle(on).await
     }
 
     /// A human-readable report of mounts still open, for a debug build to
@@ -1071,6 +1259,11 @@ impl MountTable {
         self.inner.lock().cache.len()
     }
 
+    /// The memory they take, as their providers estimate it.
+    pub fn cached_index_bytes(&self) -> u64 {
+        self.inner.lock().cached_bytes()
+    }
+
     /// Bytes of spill files (and spills in progress) of this table.
     pub fn spill_bytes(&self) -> u64 {
         self.inner.spill.bytes_in_use()
@@ -1085,7 +1278,6 @@ impl MountTable {
         }
         let dead = std::mem::take(&mut self.inner.lock().graveyard);
         drop(dead);
-        spill::drain_pending(&self.inner.pending);
     }
 
     /// Removes leftover spill files of this host's instances that are no
@@ -1103,10 +1295,15 @@ impl MountTable {
         self.inner.spill.root()
     }
 
-    /// Drops the index cache and removes this instance's spill directory.
-    /// For shutdown, from the blocking pool: live mounts that still read
-    /// from a spill file lose it.
+    /// Forgets the passwords of the table's secret source, drops the index
+    /// cache and removes this instance's spill directory.
+    /// For shutdown, from the blocking pool. Live mounts keep reading from
+    /// their spill files, which have no name and go when closed.
     pub fn shutdown(&self) {
+        let secrets = self.inner.secret_source().take();
+        if let Some(s) = secrets {
+            s.clear();
+        }
         let cache = std::mem::take(&mut self.inner.lock().cache);
         drop(cache);
         self.reap();
@@ -1133,7 +1330,8 @@ fn root_display(id: &MountId) -> String {
 pub struct MountLease {
     inner: Arc<Inner>,
     id: MountId,
-    fs: Arc<dyn FileSystem>,
+    /// `None` only while dropping.
+    fs: Option<Arc<dyn FileSystem>>,
     /// The entry this lease counts on ([`LiveEntry::serial`]).
     serial: u64,
     lease_id: u64,
@@ -1156,7 +1354,7 @@ impl MountLease {
     /// spill file may already be gone. Keep the lease for as long as the
     /// filesystem is used, and do not clone the `Arc` out of it.
     pub fn fs(&self) -> &Arc<dyn FileSystem> {
-        &self.fs
+        self.fs.as_ref().expect("a lease has its filesystem")
     }
 
     /// How many of the container's members the mount does not show: their
@@ -1201,7 +1399,10 @@ impl Clone for MountLease {
 impl Drop for MountLease {
     fn drop(&mut self) {
         if self.counted {
-            self.inner.release(&self.id, self.serial, self.lease_id);
+            let fs = self.fs.take();
+            self.inner.release(&self.id, self.serial, self.lease_id, fs);
+        } else if let Some(fs) = self.fs.take() {
+            self.inner.release_root(&self.id, fs);
         }
     }
 }

@@ -621,28 +621,55 @@ keeps its source. What is left:
   and both replaced it, so the second replaced the first item's copy and
   a move removed both sources. Every replacing call of a job (overwrite,
   overwrite-if-older/-size, the remove-and-create of a link, symlink or
-  folder) now waits for the turn of its destination folder -- keyed by
-  the folder's identity alone, since which names a filesystem folds into
+  folder) now holds a replace turn across "check that what is there is not
+  the job's own, then replace it", and one twin replaces the user's file
+  while the other is refused. Since 2026-12-24 (second follow-up) the turn
+  is the replaced entry's own on a filesystem that keeps inode numbers and
+  swaps entries atomically (ext4, btrfs, xfs, f2fs, tmpfs): keyed by the
+  entry's identity, so two replaces of one entry under any names wait for
+  each other and replaces of different files run in parallel; a copy is
+  swapped in with `RENAME_EXCHANGE`, what came out is identified, and it
+  is swapped back and the step refused if it is the job's own, removed
+  otherwise. Elsewhere -- vfat and exFAT (they renumber an evicted inode;
+  exFAT has no exchange), NTFS, FUSE, overlayfs, network filesystems,
+  backends without inode numbers, and any destination on another device
+  than its folder -- the turn is the destination folder's (the filesystem
+  is asked about the folder, so a symlink at the destination that points
+  into tmpfs does not change it),
+  keyed by its identity alone, since which names a filesystem folds into
   one entry cannot be listed (case, Unicode normalisation, vfat and exFAT
-  dropping trailing dots, 8.3 aliases) -- and checks again under it that
-  what is in the way is not the job's own: one twin replaces the user's
-  file, the other is refused. Prompts are never held under it, and the
-  ordinary no-replace publish takes no lock. Not covered: another program
-  creating entries in the destination while the job runs.
+  dropping trailing dots, 8.3 aliases). Prompts are never held under a
+  turn, and the ordinary no-replace publish takes none. Not covered:
+  another program creating entries in the destination while the job runs.
 - **Overwrite-all re-copies of many files into one folder replace one at
-  a time.** Every overwriting publish into one destination folder waits
-  for the previous one; copies still stage in parallel, and a copy onto
-  an empty destination (no conflicts) is not affected. Measured on
-  10 000 × 4 KiB on tmpfs at concurrency 8 (`docs/perf-baseline.md`):
-  about +20–65% against `main` (measured +43–62% none, +17–31% batched, +51% per_file in two sessions), and about
-  the same with the files spread over 100 folders, because the plan
-  copies one folder's files before the next one's, so the copies in
-  flight share a folder. On a remote backend (later) each overwriting
-  publish into one folder costs a round trip in series. The follow-up
-  that restores parallel overwrites safely is `RENAME_EXCHANGE`: swap the
-  copy in, check what came out, swap back if it is the job's own; it
-  needs a fallback for backends without it (exFAT, remote ones) and its
-  own crash-safety rows. Not built.
+  a time -- on filesystems without exchange.** On vfat, exFAT, NTFS, FUSE,
+  overlayfs and network filesystems every overwriting publish into one
+  destination folder waits for the previous one; copies still stage in
+  parallel, and a copy onto an empty destination (no conflicts) is not
+  affected. Measured on 10 000 × 4 KiB on tmpfs at concurrency 8 with the
+  folder turn (`docs/perf-baseline.md`): about +20–65%, and the same with
+  the files spread over 100 folders, because the plan copies one folder's
+  files before the next one's. On a remote backend (later) each
+  overwriting publish into one folder costs a round trip in series. On
+  ext4, btrfs, xfs, f2fs and tmpfs overwrites run in parallel again
+  (`RENAME_EXCHANGE`, above): the same re-copy is 3–13% faster than
+  before #118 and 25–46% faster than with the folder turn.
+- **Overwrite by exchange: a file another program moves into the way.**
+  A copy that overwrites by `RENAME_EXCHANGE` leaves what it replaced
+  under its `.duet-partial-*` name for the instant before that entry is
+  identified. The job's own replaces cannot put one of its outputs there
+  (they wait for each other's turn), but another program that moves a
+  file the job wrote onto the destination in the instant before the swap
+  can; the job then swaps it back and refuses the step (anything else
+  that is not exactly the file checked under the turn -- another file, a
+  directory -- is swapped back too and the replace starts again). If the job is
+  also killed in the instant between the swap and the swap back,
+  recovery removes the partial and with it that file
+  (`docs/crash-safety.md`, `CopyFile` row 5c). Not reproduced outside the
+  test that forces it. The allowlist is what keeps vfat and exFAT out:
+  an inode renumbered inside the swap window defeats every check by
+  inode number (forced in a test, a move then lost a twin in 9 of 40
+  runs), so those filesystems keep the folder turn.
 - **A folder renumbered while a twin holds its replace turn.** The turn
   is keyed by the destination folder's identity and re-probed once held,
   but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)
@@ -1459,6 +1486,30 @@ No installable `.desktop` file ships yet (only the S-8 packaging spike's
 for docks to group the window by; the window's Wayland `app_id` is
 `duet`. Left for phase 11 packaging.
 
+## T-6.1.1: when an open archive counts as changed
+
+**Found during:** the safety audit and review of the B5 path guard
+(2026-12-24). An archive is taken for the file that was opened while its
+size, modification time, ctime, device and inode are the same.
+
+- **A chmod, a rename or a new hard link of an open archive makes its
+  member reads fail until it is reopened**, although the bytes are the
+  same: the kernel moves the ctime for these as it does for a write, and
+  without looking at it a rewrite that puts the old modification time back
+  would go unnoticed and members would return the wrong bytes. The error
+  is `Retryable` ("the archive changed since it was opened"); opening the
+  archive again reads its index anew. A job reading from the archive at
+  that moment fails for the members it has not opened yet.
+- **A rewrite in place at the same size within one tick of the
+  filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
+  second or two on filesystems with coarse timestamps). So does one that
+  restores the modification time where the backend has no ctime, or one
+  that moves with every `stat`.
+- **The table of contents of a very large archive is not kept once it is
+  closed**, so entering it again reads it again. Closed archives' indexes
+  share 256 MiB (`MountTableConfig::index_cache_bytes`, by estimate), which
+  an archive of about half a million members takes on its own.
+
 ## T-6.1.2: what the archive framework does not do yet
 
 **Found during:** T-6.1.2 (branch `feature/phase-6-archive-framework`,
@@ -1518,7 +1569,9 @@ that does not do yet is the next section.
   the viewer: the member is decompressed again from its start.
 - **After a restart a tab that was in an archive shows the folder the
   archive is in.**
-- **Password-protected members cannot be opened,** and say so.
+- **Password-protected members cannot be opened yet,** and say so: there is
+  no password dialog. PKWARE strong encryption is not supported at all, and
+  has its own message.
 - **An archive that is being written is reopened at growing intervals**
   (eight times what the last opening took, up to a minute). F2 does not
   wait.
@@ -1529,8 +1582,11 @@ that does not do yet is the next section.
 - **A command typed while `cd` is still on its way waits for it** and runs
   in the new folder. If the `cd` fails, is cancelled with Esc or another
   navigation takes over, or the user has gone to the other panel or tab,
-  the command is not run and stays typed. A line
-  changed meanwhile is not run either.
+  the command is not run and stays typed. A line changed meanwhile is
+  not run either.
+- **When an archive goes away by itself** (deleted, or its drive is
+  unmounted) the panel shows the folder it was in with the cursor on `..`,
+  not on the archive, so that a key pressed at that moment hits no file.
 - **A notification can cover the right edge of a dialog in a narrow
   window.** Clicking it, or Esc once the dialog is closed, takes it down.
 
@@ -1605,9 +1661,8 @@ the same day.
 - **Not persisted.** A tab that showed a branch view comes back after a
   restart as the folder's own listing; entering and leaving it does not
   touch the tab's history (it is the same folder).
-- **Local filesystem only.** The walker works on any `FileSystem`
-  backend, but the panel lists through `LocalFs` until browsing archives
-  and remotes lands (B5, phase 7).
+- **No remotes yet.** The walker works on any `FileSystem`
+  backend and lists archives too; remotes come with phase 7.
 - **Rows move while it streams in when sorted** -- once the user has
   moved the cursor or scrolled. Until then the view stays at the top with
   the cursor on the first file; afterwards new entries are merged into
@@ -1718,16 +1773,51 @@ listings add at planning; forward `confined` through the test wrappers.
 ## T-6.1.3 (read): what the zip backend does not do yet
 
 **Found during:** T-6.1.3 read half (branch `feature/phase-6-zip-read`,
-2026-12-24, Phase 6 plan B6). Not visible until the panels use the router
-(B5). Writing into zip archives is B12.
+2026-12-24, Phase 6 plan B6). Browsable in the panels since B5. Writing into zip archives is B12.
 
-- **Encrypted members cannot be opened yet.** Traditional PKWARE
-  ("ZipCrypto"), WinZip AES and PKWARE strong-encryption members are listed
-  with their sizes; opening one fails with `NeedsPassword` ("this zip
-  member is protected by AES-256 encryption") and nothing of it is read.
-  Decryption and the password prompt come with B5 (see T-6.1.3's Status
-  cell for the plan). An archive whose *central directory* is encrypted is
-  refused.
+- **Encrypted members: there is no password prompt yet.** Duet can decrypt
+  ZipCrypto and WinZip AES members, but nothing in the app asks for the
+  password so far; opening one fails with `NeedsPassword`. The dialog comes
+  in a later PR.
+- **Encrypted members: what stays limited.**
+  - PKWARE strong encryption and archives with an encrypted central
+    directory do not open.
+  - One password is remembered per archive, for the session. In an archive
+    whose members have different passwords, each switch needs the other
+    password again.
+  - Encrypted symbolic links are not shown; they count as hidden entries.
+  - A password is tried as UTF-8 only; one typed in another code page by an
+    old Windows tool does not match.
+  - Data read from the middle of a member is not checked yet; the verdict
+    comes with its last bytes. A wrong ZipCrypto password passes the quick
+    check 1 time in 256 and shows garbage until then.
+- **An archive inside an encrypted member is read in full first.** Every
+  time it is opened, the whole member is read and checked before anything
+  is shown, which takes time for a large one.
+- **Changes to an open archive inside an encrypted member can go
+  unnoticed, in fewer cases for local files.** The full check above is made
+  when the inner archive is opened. After that, the outer file's size,
+  times (ctime included), device and inode are compared each time a member
+  of the inner archive is opened. For a local file that catches a rewrite
+  that put the modification time back: opening the member fails until the
+  archive is reopened. Changed bytes are still shown and copied as if they
+  were genuine if a member was already being read when the file was
+  rewritten in place (a zip member's checksum usually catches that, `ar`
+  and plain tar have none), or if the rewrite kept the size and fell within one
+  tick of the filesystem's clock or between the comparison and the open.
+  Remote files have no ctime, so a rewrite there with the size and
+  modification time unchanged, or a server swapping the content, goes
+  unnoticed: they need a local copy or a second check first (T-7.1.1). The
+  listing itself never looks. An inner archive that was copied to the cache
+  folder (inside a deflated or ZipCrypto member) keeps showing the copy,
+  which was checked.
+- **Decrypted data can stay on the disk.** An archive inside a deflated or
+  ZipCrypto member is copied, decrypted, to `$XDG_CACHE_HOME/duet/mounts`
+  while it is open; a compressed tar keeps parts of its data there too. The
+  files have no name and are freed when the archive is closed or Duet
+  exits, but freed blocks are not overwritten, and swap or hibernation can
+  hold the data and keys. If the cache folder is on NFS, a `.nfs*` file
+  with the data is visible there until the archive is closed.
 - **Only stored, deflate and deflate64 members are readable.** bzip2,
   LZMA, zstd, xz, PPMd and the legacy methods (shrink, reduce, implode)
   are listed and refuse to open with "compression method … is not
@@ -1737,13 +1827,12 @@ listings add at planning; forward `confined` through the test wrappers.
   its start** (compressed members claim `RANDOM_READ`, not `CHEAP_SEEK`).
   Copies read sequentially and are not affected; a viewer jumping around a
   large deflated member is slower than in a stored one.
-- **The CRC-32 verdict comes when a read reaches a member's end.** Bytes
-  a seek skipped are read (stored) or decompressed (deflate) and hashed
-  then, so any read that reaches the end is checked; a read that seeks
-  and stops before the end returns its bytes without a verdict. For a
-  stored member the read returning the last byte carries the verdict; for
-  a compressed one it is the read after it (the 0-byte read the copy
-  engine always makes). After a mismatch every read fails.
+- **The CRC-32 verdict comes at a member's end.** Bytes a seek skipped are
+  read or decompressed and hashed then; a read that stops before the end
+  has no verdict. The last byte of a compressed or encrypted member is only
+  returned once checked. A plain stored member read in order does the same,
+  but after a seek its last bytes come first and the verdict with the next
+  read, which copies always make. After a mismatch every read fails.
 - **DOS timestamps are read as UTC.** The DOS date/time field carries no
   zone (the writer's local time); members with an extended timestamp
   (0x5455, Info-ZIP and most Unix tools) or NTFS times (0x000A, 7-Zip,
@@ -1769,8 +1858,7 @@ listings add at planning; forward `confined` through the test wrappers.
 ## T-6.1.4: what the tar family does not do yet
 
 **Found during:** T-6.1.4 (branch `feature/phase-6-tar-family`,
-2026-12-24, Phase 6 plan B7). Not visible in the app until the panels
-switch to the router (B5).
+2026-12-24, Phase 6 plan B7). Browsable in the panels since B5.
 
 - **Solid streams: what the spill cache covers, and what not.**
   zstd frames, xz blocks and bzip2 streams are the only places those
@@ -1806,7 +1894,7 @@ switch to the router (B5).
   under a budget shortfall.
 - **The archive changing under a live mount.** Every member read checks
   that the container is still the file that was indexed (size, mtime,
-  device, inode) and fails `Retryable` ("the archive changed since it was
+  ctime, device, inode) and fails `Retryable` ("the archive changed since it was
   opened") otherwise, for every format. Not detected: a rewrite at the
   same size and inode within one tick of the kernel's coarse timestamp
   clock (a few milliseconds) after the archive was indexed; a rewrite
@@ -1834,8 +1922,8 @@ switch to the router (B5).
 - **Indexing a compressed tar decompresses all of it once** (a tar has
   no directory; its headers are between the members), on the blocking
   pool, cancellable. A 2 GiB `.tar.zst` takes ~1.9 s, a 100k-member
-  100 MB `.tar.xz` ~0.7 s (release); the panel shows nothing until it is
-  done (progress reporting comes with B5).
+  100 MB `.tar.xz` ~0.7 s (release); the footer shows the progress, and
+  Esc cancels.
 - **Checkpoint memory.** gzip checkpoints keep a 32 KiB window each,
   at most 16 MiB of windows per archive (about 512; a 2 GiB `.tar.gz` has
   one every ~4 MiB). Each archive keeps at most 8192 checkpoints.
@@ -1865,3 +1953,10 @@ switch to the router (B5).
   holes to data past 64 MiB is refused as a decompression bomb, like any
   other member (copying it out would write that many zeros). An archive
   may hold at most 1 000 000 sparse-map entries in all.
+
+## Panel that moves up by itself (fix/stale-rows-after-navigation)
+
+When the shown folder is deleted, the panel moves to the nearest folder that
+exists, with the cursor on `..`. If that folder has an entry with the deleted
+folder's name (for example a file replaced it), the cursor goes onto that
+entry, so a file key pressed at that moment acts on it.

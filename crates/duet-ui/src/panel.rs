@@ -434,9 +434,14 @@ impl Panel {
                         let weak_panel = weak_panel.clone();
                         window
                             .spawn(app, async move |cx| {
-                                let Ok(Some(location)) = weak_table
-                                    .update(cx, |table, _cx| table.location().join(&name))
-                                else {
+                                // The name is from the row as it was
+                                // painted: the panel may have left that
+                                // folder since.
+                                let Ok(Some(location)) = weak_table.update(cx, |table, cx| {
+                                    let listed =
+                                        table.state().read(cx).delegate().has_directory(&name);
+                                    listed.then(|| table.location().join(&name)).flatten()
+                                }) else {
                                     return;
                                 };
                                 let _ =

@@ -14,8 +14,14 @@
 //!     mounts/                            0700, ours, opened O_DIRECTORY|O_NOFOLLOW
 //!         <host>-<pid>-<n>.lock          flock(LOCK_EX) held for the instance's lifetime
 //!         <host>-<pid>-<n>/              0700, this instance's spill files
-//!             spill-<k>.bin              0600, O_EXCL | O_NOFOLLOW
+//!             spill-<k>.bin              0600, O_EXCL | O_NOFOLLOW; unlinked at once
 //! ```
+//!
+//! A spill or scratch file has a name only between its creation and the
+//! unlink right after, while it is still empty: its bytes are reached
+//! through the open descriptor alone, and the kernel frees them when that
+//! closes, also if Duet crashes. What the sweep finds are empty instance
+//! directories (and files of older versions).
 //!
 //! `<host>` is the host name with every character outside `[A-Za-z0-9.]`
 //! replaced by `_`, so it never contains `-` and a name parses from the
@@ -43,14 +49,14 @@
 //! reserved before copying starts, so concurrent spills cannot overshoot
 //! together. When a new spill does not fit, the table first deletes the
 //! spill files of cached (unmounted) indexes, synchronously, then retries.
+//! (`fstatvfs` counts an unlinked file's blocks as used until it closes.)
 //!
 //! # Blocking I/O
 //!
 //! Every filesystem call here runs on the blocking pool of the runtime the
 //! table was created on (`spawn_blocking`), chunk by chunk while copying.
-//! [`SpillFile`]'s `Drop` removes the file the same way; without a runtime
-//! it removes inline, except on the UI thread, where it queues the removal
-//! for the table's next reap.
+//! Dropping a [`SpillFile`] closes it; the table drops them off the UI
+//! thread.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -58,7 +64,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -72,15 +78,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 
 use super::provider::{CancelToken, OpenPhase, OpenProgress};
-use crate::local::{assert_not_ui_thread, is_ui_thread};
+use crate::local::assert_not_ui_thread;
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
     Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
 };
-
-/// Removals deferred because the last reference was dropped on the UI
-/// thread with no runtime to hand them to: (directory, file name).
-pub(crate) type PendingRemovals = Arc<Mutex<Vec<(Arc<OwnedFd>, String)>>>;
 
 const CHUNK: usize = 1024 * 1024;
 
@@ -368,7 +370,7 @@ fn sweep_stale_for(root: &Path, host: &str) -> Result<usize> {
 struct Instance {
     root: OwnedFd,
     name: String,
-    dir: Arc<OwnedFd>,
+    dir: OwnedFd,
     dir_path: PathBuf,
     /// Held, never read: the `flock` lives as long as this descriptor.
     _lock: OwnedFd,
@@ -433,7 +435,6 @@ pub(crate) struct SpillArea {
     root: Option<PathBuf>,
     budget: Option<u64>,
     instance: Mutex<Option<Arc<Instance>>>,
-    pending: PendingRemovals,
     handle: Option<Handle>,
     acct: Arc<Accounting>,
     /// Test hook: `(total, available)` bytes instead of `fstatvfs`.
@@ -444,17 +445,11 @@ pub(crate) struct SpillArea {
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl SpillArea {
-    pub(crate) fn new(
-        root: Option<PathBuf>,
-        budget: Option<u64>,
-        pending: PendingRemovals,
-        handle: Option<Handle>,
-    ) -> Self {
+    pub(crate) fn new(root: Option<PathBuf>, budget: Option<u64>, handle: Option<Handle>) -> Self {
         SpillArea {
             root,
             budget,
             instance: Mutex::new(None),
-            pending,
             handle,
             acct: Arc::default(),
             #[cfg(test)]
@@ -516,7 +511,7 @@ impl SpillArea {
                 dir_path: root_path.join(&name),
                 root,
                 name,
-                dir: Arc::new(dir),
+                dir,
                 _lock: lock,
                 next: AtomicU64::new(0),
             };
@@ -531,8 +526,8 @@ impl SpillArea {
         if let Some(d) = *self.disk.lock().unwrap() {
             return Ok(d);
         }
-        let st = rustix::fs::fstatvfs(&*inst.dir)
-            .map_err(|e| errno_err(e, "statvfs", &inst.dir_path))?;
+        let st =
+            rustix::fs::fstatvfs(&inst.dir).map_err(|e| errno_err(e, "statvfs", &inst.dir_path))?;
         Ok((
             st.f_blocks.saturating_mul(st.f_frsize),
             st.f_bavail.saturating_mul(st.f_frsize),
@@ -581,7 +576,7 @@ impl SpillArea {
     }
 
     /// Copies `size` bytes of `path` in `fs` to a new private spill file
-    /// covered by `reservation`. The file is removed again if anything
+    /// covered by `reservation`. The file is closed (and so gone) if anything
     /// fails, or if the returned future is dropped, at any point before it
     /// is complete.
     pub(crate) async fn spill(
@@ -601,28 +596,14 @@ impl SpillArea {
         let acct = reservation.acct.clone();
         // The guard is made inside the blocking task: if this future is
         // dropped while the task runs, the task's result (the guard) is
-        // dropped with it and the file removed.
+        // dropped with it and the file closed.
         let guard = blocking(self.handle.as_ref(), move || {
-            let inst = me.instance()?;
-            let k = inst.next.fetch_add(1, Ordering::Relaxed);
-            let name = format!("spill-{k}.bin");
-            let fd = rustix::fs::openat(
-                &*inst.dir,
-                name.as_str(),
-                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                RMode::from_raw_mode(0o600),
-            )
-            .map_err(|e| errno_err(e, "cannot create", &inst.dir_path.join(&name)))?;
+            let (file, display) = me.create_unnamed("spill")?;
             Ok(Arc::new(SpillFile {
-                display: inst.dir_path.join(&name),
-                dir: inst.dir.clone(),
-                name,
-                file: Arc::new(File::from(fd)),
+                display,
+                file: Arc::new(file),
                 bytes: used,
                 acct,
-                pending: me.pending.clone(),
-                handle: me.handle.clone(),
-                removed: AtomicBool::new(false),
             }))
         })
         .await?;
@@ -673,12 +654,24 @@ impl SpillArea {
         Ok(guard)
     }
 
-    /// This instance's directory, its path, and a fresh file number
-    /// (scratch files, `scratch.rs`). Blocking.
-    pub(crate) fn instance_for_scratch(&self) -> Result<(Arc<OwnedFd>, PathBuf, u64)> {
+    /// A new private file in this instance's directory, unlinked before
+    /// anything is written to it, and the path it had for a moment (for
+    /// messages). Refused if the name cannot be removed. Blocking.
+    pub(crate) fn create_unnamed(&self, what: &str) -> Result<(File, PathBuf)> {
         let inst = self.instance()?;
         let k = inst.next.fetch_add(1, Ordering::Relaxed);
-        Ok((inst.dir.clone(), inst.dir_path.clone(), k))
+        let name = format!("{what}-{k}.bin");
+        let display = inst.dir_path.join(&name);
+        let fd = rustix::fs::openat(
+            &inst.dir,
+            name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            RMode::from_raw_mode(0o600),
+        )
+        .map_err(|e| errno_err(e, "cannot create", &display))?;
+        rustix::fs::unlinkat(&inst.dir, name.as_str(), AtFlags::empty())
+            .map_err(|e| errno_err(e, "cannot unlink", &display))?;
+        Ok((File::from(fd), display))
     }
 
     /// Reserves `size` more bytes for a scratch file, for good (until
@@ -715,17 +708,8 @@ impl SpillArea {
         *self.disk.lock().unwrap() = Some((total, available));
     }
 
-    /// Queues a removal for the table's next reap (a drop on the UI
-    /// thread, which does no I/O).
-    pub(crate) fn defer_removal(&self, dir: Arc<OwnedFd>, name: String) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push((dir, name));
-    }
-
-    /// Removes this instance's directory and lock file. Called at shutdown;
-    /// anything still open there is gone afterwards. Blocking.
+    /// Removes this instance's directory and lock file. Called at shutdown.
+    /// Blocking.
     pub(crate) fn remove_instance(&self) {
         let inst = self
             .instance
@@ -743,20 +727,14 @@ impl SpillArea {
     }
 }
 
-/// One spill file: an open descriptor plus its name in the instance
-/// directory. Removed (fd-relative) when the last reference -- the live
-/// mount and the index-cache entry each hold one -- is dropped, or
-/// earlier by [`SpillFile::remove_blocking`].
+/// One spill file: an open descriptor, without a name. Its space is freed
+/// when the last reference to the descriptor -- the live mount and the
+/// index-cache entry each hold one -- is dropped.
 pub(crate) struct SpillFile {
-    dir: Arc<OwnedFd>,
-    name: String,
     display: PathBuf,
     file: Arc<File>,
     bytes: u64,
     acct: Arc<Accounting>,
-    pending: PendingRemovals,
-    handle: Option<Handle>,
-    removed: AtomicBool,
 }
 
 impl SpillFile {
@@ -772,52 +750,11 @@ impl SpillFile {
             VPath::local(path),
         )
     }
-
-    /// Unlinks the file now (blocking). Its descriptor stays readable for
-    /// whoever still holds it; the budget share is released on drop.
-    pub(crate) fn remove_blocking(&self) {
-        if !self.removed.swap(true, Ordering::SeqCst) {
-            let _ = rustix::fs::unlinkat(&*self.dir, self.name.as_str(), AtFlags::empty());
-        }
-    }
 }
 
 impl Drop for SpillFile {
     fn drop(&mut self) {
         self.acct.release(self.bytes, 0);
-        if self.removed.load(Ordering::SeqCst) {
-            return;
-        }
-        let dir = self.dir.clone();
-        let name = std::mem::take(&mut self.name);
-        match &self.handle {
-            Some(h) => {
-                h.spawn_blocking(move || {
-                    let _ = rustix::fs::unlinkat(&*dir, name.as_str(), AtFlags::empty());
-                });
-            }
-            None if is_ui_thread() => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((dir, name));
-            }
-            None => {
-                let _ = rustix::fs::unlinkat(&*dir, name.as_str(), AtFlags::empty());
-            }
-        }
-    }
-}
-
-/// Removes the files queued by drops on the UI thread. No-op on the UI
-/// thread itself.
-pub(crate) fn drain_pending(pending: &PendingRemovals) {
-    if is_ui_thread() {
-        return;
-    }
-    let items = std::mem::take(&mut *pending.lock().unwrap_or_else(|p| p.into_inner()));
-    for (dir, name) in items {
-        let _ = rustix::fs::unlinkat(&*dir, name.as_str(), AtFlags::empty());
     }
 }
 
@@ -972,7 +909,7 @@ mod tests {
     use super::*;
 
     fn area(root: PathBuf) -> Arc<SpillArea> {
-        Arc::new(SpillArea::new(Some(root), None, Arc::default(), None))
+        Arc::new(SpillArea::new(Some(root), None, None))
     }
 
     #[test]
@@ -1084,7 +1021,7 @@ mod tests {
 
     #[test]
     fn no_cache_directory_is_a_clear_fatal_error() {
-        let a = SpillArea::new(None, None, Arc::default(), None);
+        let a = SpillArea::new(None, None, None);
         let err = a.instance().err().unwrap();
         assert_eq!(err.kind(), ErrorKind::Fatal);
         assert!(err.to_string().contains("XDG_CACHE_HOME"), "{err}");
@@ -1096,7 +1033,6 @@ mod tests {
         let a = Arc::new(SpillArea::new(
             Some(tmp.path().join("mounts")),
             Some(100),
-            Arc::default(),
             None,
         ));
         let r1 = a.reserve_blocking(60).unwrap().unwrap();
@@ -1115,7 +1051,6 @@ mod tests {
         let a = Arc::new(SpillArea::new(
             Some(tmp.path().join("mounts")),
             Some(u64::MAX),
-            Arc::default(),
             None,
         ));
         // 1000 bytes total, 600 free, 50 kept free: room for 550.
@@ -1130,7 +1065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spill_file_is_served_from_its_descriptor_and_unlinked_on_demand() {
+    async fn spill_file_is_served_from_its_descriptor_and_has_no_name() {
         let tmp = tempfile::tempdir().unwrap();
         let a = area(tmp.path().join("mounts"));
         let mem = crate::memfs::MemFs::new();
@@ -1143,9 +1078,15 @@ mod tests {
             .unwrap();
         assert_eq!(a.bytes_in_use(), 10);
         let (fs, path) = f.source();
-        f.remove_blocking();
-        assert!(!f.display.exists(), "unlinked at once");
-        // Still readable through the open descriptor.
+        use std::os::unix::fs::MetadataExt;
+        let st = f.file.metadata().unwrap();
+        assert_eq!((st.nlink(), st.mode() & 0o777), (0, 0o600));
+        assert_eq!(
+            std::fs::read_dir(f.display.parent().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
         let mut rd = fs.open_read(&path).await.unwrap();
         tokio::io::AsyncSeekExt::seek(&mut rd, io::SeekFrom::Start(4))
             .await
@@ -1155,41 +1096,5 @@ mod tests {
         assert_eq!(s, "456789");
         drop(f);
         assert_eq!(a.bytes_in_use(), 0);
-    }
-
-    #[test]
-    fn drop_on_the_ui_thread_without_a_runtime_defers_removal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let a = area(tmp.path().join("mounts"));
-        let inst = a.instance().unwrap();
-        std::fs::write(inst.dir_path.join("spill-9.bin"), b"x").unwrap();
-        let pending: PendingRemovals = Arc::default();
-        let acct = Arc::new(Accounting::default());
-        acct.lock().used = 1;
-        let file = Arc::new(File::open(inst.dir_path.join("spill-9.bin")).unwrap());
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                crate::local::mark_ui_thread();
-                drop(SpillFile {
-                    dir: inst.dir.clone(),
-                    name: "spill-9.bin".into(),
-                    display: inst.dir_path.join("spill-9.bin"),
-                    file,
-                    bytes: 1,
-                    acct: acct.clone(),
-                    pending: pending.clone(),
-                    handle: None,
-                    removed: AtomicBool::new(false),
-                });
-                drain_pending(&pending); // refuses on the UI thread
-            });
-        });
-        assert!(
-            inst.dir_path.join("spill-9.bin").exists(),
-            "not removed on the UI thread"
-        );
-        assert_eq!(acct.used(), 0, "accounting released at once");
-        drain_pending(&pending);
-        assert!(!inst.dir_path.join("spill-9.bin").exists());
     }
 }

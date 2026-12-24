@@ -760,7 +760,7 @@ pub fn check_interrupted(
             continue;
         }
         if actual.is_some() && is_partial(path) {
-            if let Err(why) = check_partial(path, plan, statuses) {
+            if let Err(why) = check_partial(path, plan, statuses, before) {
                 problems.push(why);
             }
             continue;
@@ -804,8 +804,16 @@ pub fn check_interrupted(
 
 /// A `.duet-partial-*` file is legal only as the staging file of a step
 /// that was in flight or failed, and only if what it holds is a prefix of
-/// that step's source -- "partial and marked", never an arbitrary stray.
-fn check_partial(path: &Path, plan: &Plan, statuses: &[StepStatus]) -> Result<(), String> {
+/// that step's source -- "partial and marked", never an arbitrary stray --
+/// or exactly the file that was at the step's destination before the job:
+/// an overwrite by `RENAME_EXCHANGE` swaps the copy in and leaves what it
+/// replaced under the partial's name until it is removed.
+fn check_partial(
+    path: &Path,
+    plan: &Plan,
+    statuses: &[StepStatus],
+    before: &Tree,
+) -> Result<(), String> {
     let name = path.file_name().unwrap().to_str().unwrap();
     let parent = path.parent().unwrap();
     for (step, status) in plan.steps.iter().zip(statuses) {
@@ -825,6 +833,12 @@ fn check_partial(path: &Path, plan: &Plan, statuses: &[StepStatus]) -> Result<()
                     continue;
                 }
                 let partial = std::fs::read(path).map_err(|e| e.to_string())?;
+                if let Some(Node::File { len, hash, .. }) = before.get(&dest)
+                    && *len == partial.len() as u64
+                    && *hash == *blake3::hash(&partial).as_bytes()
+                {
+                    return Ok(());
+                }
                 let source = std::fs::read(real(source)).map_err(|e| e.to_string())?;
                 return if source.starts_with(&partial) {
                     Ok(())

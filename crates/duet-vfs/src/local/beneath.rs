@@ -157,10 +157,9 @@ impl Roots {
 
     /// The local roots among `roots` (others belong to other backends).
     pub fn new(roots: &[crate::ConfineRoot]) -> Roots {
-        let local = duet_types::MountId::local();
         let mut out: Vec<Root> = roots
             .iter()
-            .filter(|r| *r.path.mount() == local)
+            .filter(|r| r.path.mount().is_local())
             .map(|r| Root {
                 path: r.path.inner().clone(),
                 identity: r.identity.and_then(|id| id.dev.zip(id.ino)),
@@ -442,6 +441,7 @@ mod tests {
         let identity = crate::EntryIdentity {
             dev: Some(meta.dev()),
             ino: Some(meta.ino()),
+            is_dir: Some(true),
         };
         let recorded = Roots::new(&[crate::ConfineRoot {
             path: vp(&root),

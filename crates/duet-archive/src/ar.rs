@@ -29,6 +29,7 @@ use duet_vfs::AsyncReadSeek;
 use duet_vfs::mount::MountSource;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use crate::container::open_container;
 use crate::format::{ArchiveFormat, Probe};
 use crate::index::{FileMember, IndexBuilder, MemberMeta, RawKind, RawMember};
 use crate::io::RangeReader;
@@ -87,7 +88,7 @@ impl ArFormat {
         out: &mut IndexBuilder<ArLocator>,
     ) -> Result<()> {
         let size = src.size;
-        let mut r = src.fs.open_read(&src.path).await?;
+        let mut r = open_container(src).await?;
         let mut magic = [0u8; 8];
         if size < 8 {
             return Err(corrupt(0, "too short for an ar archive"));
@@ -297,6 +298,10 @@ impl ArchiveFormat for ArFormat {
         "ar"
     }
 
+    fn is_encrypted(&self, _data: &Self::Locator) -> bool {
+        false
+    }
+
     fn describe(&self) -> &'static str {
         "ar archive"
     }
@@ -320,7 +325,7 @@ impl ArchiveFormat for ArFormat {
     }
 
     async fn revalidate(&self, src: &MountSource) -> Result<bool> {
-        let mut r = src.fs.open_read(&src.path).await?;
+        let mut r = open_container(src).await?;
         let mut magic = [0u8; 8];
         Ok(r.read_exact(&mut magic).await.is_ok() && &magic == MAGIC)
     }
@@ -336,7 +341,7 @@ impl ArchiveFormat for ArFormat {
         _state: &(),
         member: FileMember<'_, ArLocator>,
     ) -> Result<Box<dyn AsyncReadSeek>> {
-        let inner = src.fs.open_read(&src.path).await?;
+        let inner = open_container(src).await?;
         let r = RangeReader::new(inner, member.data.offset, member.size)
             .await
             .map_err(io_err)?;

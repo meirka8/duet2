@@ -62,6 +62,9 @@ pub struct BlockingSource {
     progress: Option<OpenProgress>,
     /// Where the next read starts.
     pos: u64,
+    /// The open counts as going on until `inner` is closed (so declared
+    /// after it).
+    _busy: Option<super::BusyGuard>,
 }
 
 /// Marks the parse abandoned unless `run` saw it finish.
@@ -106,7 +109,16 @@ impl BlockingSource {
         F: FnOnce(&mut BlockingSource) -> Result<T> + Send + 'static,
     {
         src.options.cancel.check()?;
-        let inner = src.fs.open_read(&src.path).await?;
+        // It was a regular file a moment ago; a FIFO is not waited for.
+        let inner = src.fs.open_regular(&src.path).await?.ok_or_else(|| {
+            Box::new(
+                VfsError::new(
+                    ErrorKind::Retryable,
+                    "the archive is no longer a regular file; open it again",
+                )
+                .with_path(src.path.clone()),
+            )
+        })?;
         let handle = Handle::current();
         let cancel = src.options.cancel.clone();
         let abandoned = Arc::new(AtomicBool::new(false));
@@ -125,6 +137,7 @@ impl BlockingSource {
             abandoned,
             progress,
             pos: 0,
+            _busy: src.options.busy.clone(),
         };
         let joined = handle
             .spawn_blocking(move || {
@@ -212,6 +225,7 @@ mod tests {
             path: VPath::local(UnixPathBuf::new("/c").unwrap()),
             size: data.len() as u64,
             spilled: false,
+            confidential: false,
             options,
         }
     }
@@ -360,6 +374,7 @@ mod tests {
             abandoned: Arc::new(AtomicBool::new(false)),
             progress: None,
             pos: 0,
+            _busy: None,
         };
         let e = s.read(&mut [0u8; 4]).unwrap_err();
         assert!(e.to_string().contains("outside"), "{e}");

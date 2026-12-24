@@ -98,6 +98,10 @@ impl ArchiveFormat for Toy {
         "toyarc"
     }
 
+    fn is_encrypted(&self, _data: &Self::Locator) -> bool {
+        false
+    }
+
     fn describe(&self) -> &'static str {
         "toy archive"
     }
@@ -379,6 +383,10 @@ impl ArchiveFormat for SolidToy {
 
     fn scheme(&self) -> &'static str {
         "solidtoy"
+    }
+
+    fn is_encrypted(&self, _data: &Self::Locator) -> bool {
+        false
     }
 
     fn describe(&self) -> &'static str {

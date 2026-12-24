@@ -2858,9 +2858,10 @@ impl Workspace {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
-        let paths = panel.read(cx).active_table().read(cx).clipboard_targets(cx);
+        let table = panel.read(cx).active_table().clone();
+        let paths = table.read(cx).clipboard_targets(cx);
         if paths.is_empty() {
-            window.push_notification(toast::info("Nothing to copy."), cx);
+            Self::notice_nothing_to_act_on(&table, "Nothing to copy.", window, cx);
             return;
         }
         let count = paths.len();
@@ -2873,6 +2874,29 @@ impl Workspace {
         let verb = if cut { "Cut" } else { "Copied" };
         window.push_notification(toast::info(format!("{verb} {what} to the clipboard.")), cx);
         cx.notify();
+    }
+
+    /// A command found no file to act on in `table`: says so with
+    /// `otherwise` -- or, when that is because the folder is still being
+    /// read, with that. The key is not remembered for later.
+    fn notice_nothing_to_act_on(
+        table: &Entity<FileTable>,
+        otherwise: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reading = table
+            .read(cx)
+            .state()
+            .read(cx)
+            .delegate()
+            .awaiting_listing();
+        let message = if reading {
+            "This folder is still being read, so nothing was done. Try again in a moment."
+        } else {
+            otherwise
+        };
+        window.push_notification(toast::info(message).id::<NothingToActOnNotice>(), cx);
     }
 
     /// `clipboard.copy_path` / `clipboard.copy_name`: `side`'s selection
@@ -2890,13 +2914,10 @@ impl Workspace {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
-        let paths = panel
-            .read(cx)
-            .active_table()
-            .read(cx)
-            .clipboard_locations(cx);
+        let table = panel.read(cx).active_table().clone();
+        let paths = table.read(cx).clipboard_locations(cx);
         if paths.is_empty() {
-            window.push_notification(toast::info("Nothing to copy."), cx);
+            Self::notice_nothing_to_act_on(&table, "Nothing to copy.", window, cx);
             return;
         }
         let mut text = String::new();
@@ -3880,7 +3901,7 @@ impl Workspace {
             crate::copy_move_dialog::resolve_source_names(table_state.delegate())
         };
         if names.is_empty() {
-            window.push_notification(toast::info("Nothing selected."), cx);
+            Self::notice_nothing_to_act_on(&source_table, "Nothing selected.", window, cx);
             return;
         }
         let sources: Vec<VPath> = names
@@ -4024,7 +4045,7 @@ impl Workspace {
             (names, dir_names)
         };
         if names.is_empty() {
-            window.push_notification(toast::info("Nothing selected."), cx);
+            Self::notice_nothing_to_act_on(&source_table, "Nothing selected.", window, cx);
             return;
         }
 
@@ -4295,6 +4316,15 @@ impl Workspace {
         panel.read(cx).active_table().read(cx).cursor_entry_name(cx)
     }
 
+    /// The focused panel's active tab.
+    fn focused_table(&self, window: &Window, cx: &App) -> Entity<FileTable> {
+        let panel = match self.focused_panel_side(window, cx) {
+            PanelSide::Left => &self.left_panel,
+            PanelSide::Right => &self.right_panel,
+        };
+        panel.read(cx).active_table().clone()
+    }
+
     /// F3 (`ViewFile`, `view.open`, T-5.3.6): opens the internal viewer on
     /// the focused panel's cursor entry. Directories are refused with a
     /// notice (Total Commander's F3 on a directory counts its size, a
@@ -4311,7 +4341,12 @@ impl Workspace {
         };
         let table = panel.read(cx).active_table().clone();
         let Some(name) = table.read(cx).cursor_file_name(cx) else {
-            window.push_notification(toast::info("F3 views files; move the cursor onto one."), cx);
+            Self::notice_nothing_to_act_on(
+                &table,
+                "F3 views files; move the cursor onto one.",
+                window,
+                cx,
+            );
             return;
         };
         let Some(place) = table.read(cx).view_place() else {
@@ -4642,7 +4677,8 @@ impl Workspace {
             return;
         };
         let Some(name) = self.focused_cursor_entry_name(window, cx) else {
-            window.push_notification(toast::info("Nothing to rename."), cx);
+            let table = self.focused_table(window, cx);
+            Self::notice_nothing_to_act_on(&table, "Nothing to rename.", window, cx);
             return;
         };
         let Ok(source) = crate::file_table::local_vpath(&dir.join(&name)) else {
@@ -4720,7 +4756,8 @@ impl Workspace {
             return;
         };
         let Some(name) = self.focused_cursor_entry_name(window, cx) else {
-            window.push_notification(toast::info("Nothing to link to."), cx);
+            let table = self.focused_table(window, cx);
+            Self::notice_nothing_to_act_on(&table, "Nothing to link to.", window, cx);
             return;
         };
         let Ok(source) = crate::file_table::local_vpath(&source_dir.join(&name)) else {
@@ -4822,6 +4859,9 @@ impl Workspace {
             PanelSide::Right => self.right_panel.clone(),
         };
         let source_table = source_panel.read(cx).active_table().clone();
+        // With the names, not when the dialog opens: the panel may show
+        // another listing by then, and the check would be against that.
+        let flat = crate::flat_source::FlatSource::of(source_table.read(cx));
         let (names, dir_names) = {
             let table_state = source_table.read(cx).state().read(cx);
             let delegate = table_state.delegate();
@@ -4838,7 +4878,7 @@ impl Workspace {
             (names, dir_names)
         };
         if names.is_empty() {
-            window.push_notification(toast::info("Nothing selected."), cx);
+            Self::notice_nothing_to_act_on(&source_table, "Nothing selected.", window, cx);
             return;
         }
 
@@ -4863,6 +4903,7 @@ impl Workspace {
                 single_name,
                 has_directory_target,
                 None,
+                flat,
                 window,
                 cx,
             );
@@ -4901,6 +4942,7 @@ impl Workspace {
                         single_name,
                         has_directory_target,
                         prefill,
+                        flat,
                         window,
                         cx,
                     );
@@ -4923,6 +4965,7 @@ impl Workspace {
         single_name: Option<String>,
         has_directory_target: bool,
         prefill: Option<AttributesPrefill>,
+        flat: Option<crate::flat_source::FlatSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4935,7 +4978,6 @@ impl Workspace {
         let queue = self.queue.clone();
         let state_dir = self.state_dir.clone();
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
-        let flat = self.focused_flat_source(window, cx);
         let state = cx.new(|cx| {
             let mut state = AttributesDialogState::new(
                 targets,
@@ -7311,6 +7353,10 @@ pub(crate) fn not_a_folder(err: &OpenError, path: &Path) -> Option<String> {
     }
 }
 
+/// Marks "nothing to act on" notices, so that a repeated key replaces the
+/// notice rather than stacking another.
+struct NothingToActOnNotice;
+
 /// T-4.2.7's per-panel footer text: `FR-SEL-05`'s "n of m files selected,
 /// x of y bytes" (T-4.2.3's stats, relocated here from a one-off slot in
 /// the *global* status bar -- TC's own footer is per-panel, not
@@ -7329,16 +7375,23 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
     let state = table.state().read(cx);
     let delegate = state.delegate();
     let (files, dirs) = delegate.entries_in_view();
-    let mut text = selection_footer_text(
-        delegate.model().selection_stats(),
-        files,
-        dirs,
-        delegate.total_bytes_in_view(),
-    );
+    let mut text = match table.no_rows_text(cx) {
+        Some(text) => text.to_string(),
+        None => selection_footer_text(
+            delegate.model().selection_stats(),
+            files,
+            dirs,
+            delegate.total_bytes_in_view(),
+        ),
+    };
     // An archive being opened, or that this is the inside of one. First,
     // since a narrow panel cuts the end off.
     if let Some(status) = table.archive_status_text() {
-        text = format!("{status} \u{2014} {text}");
+        text = match table.is_opening() && table.no_rows_text(cx).is_some() {
+            // A new tab: nothing is read yet but the archive itself.
+            true => status,
+            false => format!("{status} \u{2014} {text}"),
+        };
     }
 
     if let Some(vol) = table.volume_stats() {
@@ -7976,6 +8029,8 @@ mod tests {
     use duet_widgets::input::IndentInline;
 
     use super::*;
+
+    mod stale_rows;
 
     /// Marks the calling thread as the UI thread for both guards
     /// (`duet_vfs::local` and `duet_config::guard`) until dropped.

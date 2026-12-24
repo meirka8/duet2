@@ -67,6 +67,9 @@ fn fields_to_mask(fields: ListFields) -> StatxFlags {
     if fields.contains(ListFields::CREATED) {
         mask |= StatxFlags::BTIME;
     }
+    if fields.contains(ListFields::CHANGED) {
+        mask |= StatxFlags::CTIME;
+    }
     if fields.contains(ListFields::MODE) {
         mask |= StatxFlags::MODE;
     }
@@ -120,6 +123,9 @@ fn statx_to_metadata(st: &rustix::fs::Statx, fields: ListFields) -> Metadata {
         created: fields
             .contains(ListFields::CREATED)
             .then(|| statx_ts(st.stx_btime)),
+        changed: (fields.contains(ListFields::CHANGED)
+            && st.stx_mask & StatxFlags::CTIME.bits() != 0)
+            .then(|| statx_ts(st.stx_ctime)),
         mode: fields
             .contains(ListFields::MODE)
             .then_some(u32::from(st.stx_mode)),
@@ -236,21 +242,23 @@ pub fn device_of(
     Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), mount_id))
 }
 
-/// The device and inode of `name` itself (a symlink is not followed), from
-/// a `statx` that asks for nothing else.
+/// The device and inode of `name` itself (a symlink is not followed), and
+/// whether it is a directory, from a `statx` that asks for nothing else.
 pub fn entry_identity(
     dir_fd: impl AsFd,
     name: impl rustix::path::Arg,
-) -> Result<(u64, Option<u64>), Errno> {
+) -> Result<(u64, Option<u64>, Option<bool>), Errno> {
     guard::assert_not_ui_thread();
     let st = fs::statx(
         dir_fd.as_fd(),
         name,
         AtFlags::STATX_DONT_SYNC | AtFlags::SYMLINK_NOFOLLOW,
-        fs::StatxFlags::INO,
+        fs::StatxFlags::INO | fs::StatxFlags::TYPE,
     )?;
     let ino = (st.stx_mask & fs::StatxFlags::INO.bits() != 0).then_some(st.stx_ino);
-    Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), ino))
+    let is_dir = (st.stx_mask & fs::StatxFlags::TYPE.bits() != 0)
+        .then(|| fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory);
+    Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), ino, is_dir))
 }
 
 #[cfg(test)]
@@ -297,12 +305,14 @@ mod tests {
         let results = batch_stat(&fd, &names, ListFields::SIZE, false);
         let md = results[0].as_ref().unwrap();
         assert!(md.modified.is_none());
+        assert!(md.changed.is_none());
         assert!(md.mode.is_none());
         assert!(md.uid.is_none());
 
         let results = batch_stat(&fd, &names, ListFields::all(), false);
         let md = results[0].as_ref().unwrap();
         assert!(md.modified.is_some());
+        assert!(md.changed.is_some());
         assert!(md.mode.is_some());
         assert!(md.uid.is_some());
     }

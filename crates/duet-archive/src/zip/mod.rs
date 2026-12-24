@@ -36,13 +36,38 @@
 //! Stored members are a byte range of the container (`RANDOM_READ |
 //! CHEAP_SEEK` when the container has them); deflate and deflate64 members
 //! decompress as they are read and seek by re-decompressing (`RANDOM_READ`
-//! only). Both check the CRC-32 when read to the end, and a decompressed
-//! stream that is longer or shorter than the directory says fails. Other
+//! only). Both check the CRC-32 before the end is reported, and a decompressed
+//! stream that is longer or shorter than the directory says fails. The
+//! last byte itself comes checked from a compressed member, and from a
+//! stored one read in order; a caller that seeks near the end of a plain
+//! stored member gets its last bytes unchecked, and the verdict with the
+//! next read, the one that would report the end. Other
 //! methods (bzip2, LZMA, zstd, xz, PPMd, implode...) are listed and fail to
-//! open with "compression method ... is not supported". Encrypted members
-//! (traditional PKWARE, WinZip AES, PKWARE strong) are listed, marked in
-//! their [`ZipLocator::encryption`], and fail to open with
-//! `ErrorKind::NeedsPassword` before any byte of them is read.
+//! open with "compression method ... is not supported".
+//!
+//! # Encrypted members
+//!
+//! Listed without a password, marked in [`ZipLocator::encryption`].
+//! Opening one of the traditional PKWARE (ZipCrypto) or WinZip AES (AE-1,
+//! AE-2; 128, 192, 256 bits) kind asks the mount's secret source
+//! (`MountOptions::secrets`, or the table's):
+//! - no password: `ErrorKind::NeedsPassword`, before any byte is read;
+//! - the member's quick check fails: `ErrorKind::BadPassword`;
+//! - the check passes and the data then turns out corrupt: the *read*
+//!   fails with [`WrongPasswordOrDamaged`] and the password is dropped.
+//!
+//! What a read that touches an encrypted member's last byte returns was
+//! checked first (AES: the authentication code; ZipCrypto: the CRC-32),
+//! also after a seek, which then costs a pass over the member. An archive
+//! inside such a member is checked in full before it is parsed. An error
+//! of the container itself is passed on and leaves the password alone. Stored AES members seek for free;
+//! ZipCrypto ones decrypt from the start. What no password can help with is
+//! `Fatal` without asking: PKWARE strong encryption, an AES field that is
+//! missing or has an unknown key size, an unsupported compression method,
+//! sizes too small for the encryption header. An encrypted symbolic link is
+//! refused by the index (its target is needed to list it, and an index
+//! never depends on a password). The formats and their limits are in
+//! `crypto.rs`.
 //!
 //! # Hostile input
 //!
@@ -64,14 +89,16 @@
 //! and node counts.
 
 mod cd;
+mod crypto;
 mod stream;
 
 use async_trait::async_trait;
 use duet_types::{Caps, EntryKind, ErrorKind, Result, Timestamp, VfsError};
 use duet_vfs::AsyncReadSeek;
-use duet_vfs::mount::MountSource;
+use duet_vfs::mount::{MountSource, Secret};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader};
 
+use crate::container::open_container;
 use crate::format::{ArchiveFormat, Probe};
 use crate::index::{FileMember, IndexBuilder, MemberMeta, RawKind, RawMember};
 use crate::io::RangeReader;
@@ -80,6 +107,11 @@ use crate::registry::has_extension;
 
 pub use cd::Encryption;
 use cd::*;
+pub use crypto::WrongPasswordOrDamaged;
+use crypto::{
+    AES_CODE, AES_VERIFIER, AesKeys, AesStrength, Body, EncryptedMember, UsedSecret,
+    ZIPCRYPTO_HEADER, ZipCryptoKeys,
+};
 use stream::{Codec, InflatingMember, StoredMember};
 
 /// The zip format.
@@ -101,14 +133,16 @@ pub struct ZipLocator {
     /// CRC-32 of the directory's name for the member, to check the local
     /// header's.
     name_crc: u32,
-    /// Low 30 bits: the bytes the local header's name and extra field may
+    /// Low 29 bits: the bytes the local header's name and extra field may
     /// take before the member's data would reach the next member (or the
-    /// central directory), saturated; bit 30: the directory's encryption
-    /// flag; bit 31: sizes in a data descriptor.
+    /// central directory), saturated (they take at most 131 070); bit 29:
+    /// AE-2, no CRC-32; bit 30: the directory's encryption flag; bit 31:
+    /// sizes in a data descriptor.
     room_flags: u32,
 }
 
-const ROOM_MASK: u32 = (1 << 30) - 1;
+const ROOM_MASK: u32 = (1 << 29) - 1;
+const RF_AE2: u32 = 1 << 29;
 const RF_ENCRYPTED: u32 = 1 << 30;
 const RF_DESCRIPTOR: u32 = 1 << 31;
 
@@ -116,6 +150,12 @@ impl ZipLocator {
     /// Whether opening it needs a password.
     pub fn is_encrypted(&self) -> bool {
         self.encryption.is_some()
+    }
+
+    /// WinZip AE-2: the CRC-32 field means nothing, the authentication code
+    /// replaces it. Any other version keeps the CRC-32 check.
+    fn is_ae2(&self) -> bool {
+        self.room_flags & RF_AE2 != 0
     }
 
     /// The method field the directory (and so the local header) holds.
@@ -342,12 +382,12 @@ impl ZipFormat {
         out: &mut IndexBuilder<ZipLocator>,
     ) -> Result<()> {
         let size = src.size;
-        let mut r = src.fs.open_read(&src.path).await?;
+        let mut r = open_container(src).await?;
         let dir = self.find_directory(&mut r, size).await?;
         let limits = *out.limits();
         if dir.entries > limits.max_members {
             return Err(fatal(format!(
-                "the archive claims {} members, more than {} (archive limit max_members)",
+                "the archive claims {} members, more than {} (vfs.archive_max_members)",
                 dir.entries, limits.max_members
             )));
         }
@@ -543,7 +583,7 @@ impl ZipFormat {
         let encryption = (f.flags & FLAG_ENCRYPTED != 0 || f.method == METHOD_AES).then(|| {
             if f.method == METHOD_AES {
                 Encryption::Aes {
-                    strength: x.aes.map(|(s, _)| s),
+                    strength: x.aes.map(|a| a.strength),
                 }
             } else if f.flags & FLAG_STRONG != 0 {
                 Encryption::Strong
@@ -552,7 +592,7 @@ impl ZipFormat {
             }
         });
         let method = match (f.method, x.aes) {
-            (METHOD_AES, Some((_, m))) => m,
+            (METHOD_AES, Some(a)) => a.method,
             (m, _) => m,
         };
         let modified = x
@@ -582,6 +622,11 @@ impl ZipFormat {
                 }
                 | if f.flags & FLAG_DESCRIPTOR != 0 {
                     RF_DESCRIPTOR
+                } else {
+                    0
+                }
+                | if f.method == METHOD_AES && x.aes.is_some_and(|a| a.version == 2) {
+                    RF_AE2
                 } else {
                     0
                 },
@@ -695,7 +740,7 @@ impl ZipFormat {
                     return Ok(None);
                 };
                 // Checks the size and the CRC.
-                let mut s = InflatingMember::new(raw, codec, size, loc.crc32);
+                let mut s = InflatingMember::new(Body::Plain(raw), codec, size, Some(loc.crc32));
                 let mut t = Vec::new();
                 if s.read_to_end(&mut t).await.is_err() {
                     return Ok(None);
@@ -744,7 +789,7 @@ impl Window {
             let want = len.max(WINDOW).min(src.size - off);
             let r = match &mut self.r {
                 Some(r) => r,
-                None => self.r.insert(src.fs.open_read(&src.path).await?),
+                None => self.r.insert(open_container(src).await?),
             };
             // `want` is at most `len` (bounded by the caller) or WINDOW.
             self.buf.resize(want as usize, 0);
@@ -818,8 +863,12 @@ fn check_overlaps(spans: &mut [(u64, u64)]) -> Result<()> {
     Ok(())
 }
 
-/// Reads and checks `loc`'s local header; returns where its data starts.
-async fn local_data_start(r: &mut Box<dyn AsyncReadSeek>, loc: &ZipLocator) -> Result<u64> {
+/// Reads and checks `loc`'s local header; returns it and where the
+/// member's data starts.
+async fn local_data_start(
+    r: &mut Box<dyn AsyncReadSeek>,
+    loc: &ZipLocator,
+) -> Result<(LocalFixed, u64)> {
     let at = loc.header_offset;
     let mut fixed = [0u8; LFH_LEN];
     read_at(r, at, &mut fixed, "local header").await?;
@@ -841,7 +890,91 @@ async fn local_data_start(r: &mut Box<dyn AsyncReadSeek>, loc: &ZipLocator) -> R
         }
     })?;
     check_local(&l, &name, loc).map_err(|e| corrupt(at, e))?;
-    Ok(at + LFH_LEN as u64 + var)
+    Ok((l, at + LFH_LEN as u64 + var))
+}
+
+/// Passwords tried per open, whatever the source keeps answering.
+const MAX_ATTEMPTS: u32 = 8;
+
+/// A password for `src` from its secret source, if it has one.
+async fn ask(src: &MountSource, attempt: u32) -> Option<Secret> {
+    src.options.secrets.as_ref()?.secret(&src.id, attempt).await
+}
+
+/// How a member's data is wrapped, for the kinds Duet can open.
+#[derive(Debug, Clone, Copy)]
+enum Cipher {
+    None,
+    ZipCrypto,
+    Aes(AesStrength),
+}
+
+/// What unlocks a [`Cipher`].
+enum Keys {
+    None,
+    ZipCrypto(ZipCryptoKeys),
+    Aes(Box<AesKeys>),
+}
+
+impl Cipher {
+    fn of(loc: &ZipLocator) -> Result<Cipher> {
+        match loc.encryption {
+            None => Ok(Cipher::None),
+            Some(Encryption::Traditional) => Ok(Cipher::ZipCrypto),
+            Some(Encryption::Strong) => Err(fatal(
+                "this member uses PKWARE strong encryption, which is not supported (no password \
+                 will open it here)",
+            )),
+            Some(Encryption::Aes { strength }) => strength
+                .and_then(AesStrength::from_byte)
+                .map(Cipher::Aes)
+                .ok_or_else(|| {
+                    corrupt(
+                        loc.header_offset,
+                        "an AES member's key size is missing or unknown",
+                    )
+                }),
+        }
+    }
+
+    /// Bytes in front of the data.
+    fn head_len(self) -> usize {
+        match self {
+            Cipher::None => 0,
+            Cipher::ZipCrypto => ZIPCRYPTO_HEADER,
+            Cipher::Aes(s) => s.salt_len() + AES_VERIFIER,
+        }
+    }
+
+    /// Bytes around the data.
+    fn overhead(self) -> u64 {
+        match self {
+            Cipher::Aes(s) => s.overhead(),
+            c => c.head_len() as u64,
+        }
+    }
+
+    /// The keys, or `None` if `password` fails the member's quick check.
+    /// `head` is [`Self::head_len`] bytes. Under a millisecond for AES.
+    fn unlock(self, password: &[u8], head: &[u8], local: &LocalFixed) -> Option<Keys> {
+        match self {
+            Cipher::None => Some(Keys::None),
+            Cipher::ZipCrypto => {
+                // The CRC's high byte; the time's when the CRC was not known
+                // yet (it follows in a data descriptor).
+                let check = if local.flags & FLAG_DESCRIPTOR != 0 {
+                    (local.dos_time >> 8) as u8
+                } else {
+                    (local.crc32 >> 24) as u8
+                };
+                ZipCryptoKeys::unlock(password, head.try_into().ok()?, check).map(Keys::ZipCrypto)
+            }
+            Cipher::Aes(s) => {
+                let (salt, verifier) = head.split_at_checked(s.salt_len())?;
+                AesKeys::derive(s, password, salt, verifier.try_into().ok()?).map(Keys::Aes)
+            }
+        }
+    }
 }
 
 fn disagree(what: &str) -> String {
@@ -919,7 +1052,7 @@ impl ArchiveFormat for ZipFormat {
     }
 
     async fn revalidate(&self, src: &MountSource) -> Result<bool> {
-        let mut r = src.fs.open_read(&src.path).await?;
+        let mut r = open_container(src).await?;
         Ok(self.find_directory(&mut r, src.size).await.is_ok())
     }
 
@@ -930,10 +1063,12 @@ impl ArchiveFormat for ZipFormat {
     }
 
     fn member_caps_for(&self, parent: Caps, data: &ZipLocator) -> Caps {
-        if data.encryption.is_some() {
+        let Ok(cipher) = Cipher::of(data) else {
             return Caps::empty();
-        }
+        };
         match data.method {
+            // ZipCrypto must decrypt from the start to reach a position.
+            METHOD_STORED if matches!(cipher, Cipher::ZipCrypto) => parent & Caps::RANDOM_READ,
             METHOD_STORED => parent & (Caps::RANDOM_READ | Caps::CHEAP_SEEK),
             METHOD_DEFLATE | METHOD_DEFLATE64 => parent & Caps::RANDOM_READ,
             _ => Caps::empty(),
@@ -947,13 +1082,9 @@ impl ArchiveFormat for ZipFormat {
         member: FileMember<'_, ZipLocator>,
     ) -> Result<Box<dyn AsyncReadSeek>> {
         let loc = member.data;
-        if let Some(enc) = loc.encryption {
-            // Nothing is read: no partially decrypted bytes can leak.
-            return Err(Box::new(VfsError::new(
-                ErrorKind::NeedsPassword,
-                format!("this zip member is protected by {}", enc.describe()),
-            )));
-        }
+        // Everything that no password can help is said before asking for
+        // one.
+        let cipher = Cipher::of(loc)?;
         let codec = match loc.method {
             METHOD_STORED => None,
             m => Some(Codec::new(m).ok_or_else(|| {
@@ -963,17 +1094,39 @@ impl ArchiveFormat for ZipFormat {
                 ))
             })?),
         };
-        if codec.is_none() && loc.compressed_size != member.size {
+        let len = loc
+            .compressed_size
+            .checked_sub(cipher.overhead())
+            .ok_or_else(|| {
+                corrupt(
+                    loc.header_offset,
+                    format!(
+                        "an encrypted member's {} bytes are too few for its encryption header",
+                        loc.compressed_size
+                    ),
+                )
+            })?;
+        if codec.is_none() && len != member.size {
             return Err(corrupt(
                 loc.header_offset,
                 format!(
-                    "a stored member's sizes disagree ({} stored, {} declared)",
-                    loc.compressed_size, member.size
+                    "a stored member's sizes disagree ({len} stored, {} declared)",
+                    member.size
                 ),
             ));
         }
-        let mut r = src.fs.open_read(&src.path).await?;
-        let start = local_data_start(&mut r, loc).await?;
+        // Without a password nothing is read.
+        let mut secret = match loc.encryption {
+            Some(enc) => Some(ask(src, 0).await.ok_or_else(|| {
+                Box::new(VfsError::new(
+                    ErrorKind::NeedsPassword,
+                    format!("this zip member is protected by {}", enc.describe()),
+                ))
+            })?),
+            None => None,
+        };
+        let mut r = open_container(src).await?;
+        let (local, start) = local_data_start(&mut r, loc).await?;
         if start
             .checked_add(loc.compressed_size)
             .is_none_or(|e| e > src.size)
@@ -983,13 +1136,70 @@ impl ArchiveFormat for ZipFormat {
                 "the member's data runs past the end of the archive",
             ));
         }
-        let raw = RangeReader::new(r, start, loc.compressed_size)
+        // The largest: a 16-byte salt and the 2-byte verifier.
+        let mut head = [0u8; 16 + AES_VERIFIER];
+        let head = &mut head[..cipher.head_len()];
+        let mut code = [0u8; AES_CODE];
+        if !head.is_empty() {
+            read_at(&mut r, start, head, "encryption header").await?;
+        }
+        if let Cipher::Aes(_) = cipher {
+            let at = start + loc.compressed_size - AES_CODE as u64;
+            read_at(&mut r, at, &mut code, "authentication code").await?;
+        }
+        let mut attempt = 0;
+        let keys = loop {
+            let password = secret.as_ref().map_or(&[][..], Secret::expose);
+            if let Some(k) = cipher.unlock(password, head, &local) {
+                break k;
+            }
+            attempt += 1;
+            secret = match attempt {
+                MAX_ATTEMPTS.. => None,
+                n => ask(src, n).await,
+            };
+            if secret.is_none() {
+                return Err(Box::new(VfsError::new(
+                    ErrorKind::BadPassword,
+                    "the password does not open this zip member",
+                )));
+            }
+        };
+        let used = secret
+            .as_ref()
+            .zip(src.options.secrets.as_ref())
+            .map(|(s, source)| UsedSecret {
+                source: source.clone(),
+                mount: src.id.clone(),
+                serial: s.serial(),
+            });
+        drop(secret);
+        let mut raw = RangeReader::new(r, start + head.len() as u64, len)
             .await
             .map_err(io_err)?;
-        Ok(match codec {
-            None => Box::new(StoredMember::new(raw, loc.crc32)),
-            Some(c) => Box::new(InflatingMember::new(raw, c, member.size, loc.crc32)),
+        let container_failed = raw.failure_flag();
+        let body = match keys {
+            Keys::None => Body::Plain(raw),
+            Keys::ZipCrypto(k) => Body::zipcrypto(raw, k),
+            Keys::Aes(k) => Body::aes(raw, k, code),
+        };
+        let expected = (!loc.is_ae2()).then_some(loc.crc32);
+        let stream: Box<dyn AsyncReadSeek> = match codec {
+            None => Box::new(StoredMember::new(body, expected)),
+            Some(c) => Box::new(InflatingMember::new(body, c, member.size, expected)),
+        };
+        Ok(match used {
+            None => stream,
+            Some(used) => Box::new(EncryptedMember {
+                inner: stream,
+                used: Some(used),
+                container_failed,
+            }),
         })
+    }
+
+    fn is_encrypted(&self, data: &ZipLocator) -> bool {
+        data.encryption.is_some()
     }
 
     fn locality(&self, data: &ZipLocator) -> Option<u64> {
@@ -1016,6 +1226,32 @@ mod tests {
         assert_eq!(z.probe(b"PK\x05\x06", Some("x")), Probe::Magic);
         assert_eq!(z.probe(b"MZ\x90\x00", Some("setup.zip")), Probe::Extension);
         assert_eq!(z.probe(b"MZ\x90\x00", Some("setup.exe")), Probe::No);
+    }
+
+    #[test]
+    fn the_room_does_not_reach_into_the_flags() {
+        for flags in [0, RF_AE2, RF_ENCRYPTED, RF_DESCRIPTOR, !ROOM_MASK] {
+            let mut l = ZipLocator {
+                header_offset: 0,
+                compressed_size: 0,
+                crc32: 0,
+                method: 0,
+                encryption: None,
+                name_crc: 0,
+                room_flags: flags | ROOM_MASK,
+            };
+            for (set, get) in [
+                (u64::MAX, u64::from(ROOM_MASK)),
+                (0, 0),
+                (131_070, 131_070),
+                (u64::MAX, u64::from(ROOM_MASK)),
+            ] {
+                l.set_room(set);
+                assert_eq!(l.room(), get);
+                assert_eq!(l.room_flags & !ROOM_MASK, flags);
+                assert_eq!(l.is_ae2(), flags & RF_AE2 != 0);
+            }
+        }
     }
 
     #[test]

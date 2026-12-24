@@ -82,9 +82,68 @@ pub struct FoldCaseFs {
     /// try did it.
     pub retransmit_first_rename: bool,
     retransmitted: std::sync::atomic::AtomicBool,
+    /// Answers "no" to [`FileSystem::exchange_replace_supported`], as a
+    /// filesystem without `RENAME_EXCHANGE` does: replaces take the
+    /// destination folder's turn.
+    pub no_exchange: bool,
+    /// Just before the first copy is swapped into a [`NOCASE`] folder,
+    /// another program replaces what is at the destination with this.
+    pub before_exchange: Option<Outsider>,
+    /// Answers "yes" to [`FileSystem::exchange_replace_supported`] even
+    /// while renumbering inodes: what the allowlist keeps out, forced in.
+    pub claim_exchange: bool,
+    /// Makes the exchange path into a [`NOCASE`] folder fail one way.
+    pub exchange_fault: Option<ExchangeFault>,
+    exchanges: std::sync::atomic::AtomicUsize,
+    exchanged: std::sync::atomic::AtomicBool,
+}
+
+/// What another program puts at a destination ([`FoldCaseFs::before_exchange`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outsider {
+    /// A file of its own.
+    File,
+    /// A directory holding `precious.txt`.
+    Dir,
+    /// The job's own output of this name, from the same folder, moved
+    /// over the destination.
+    JobOutput(&'static str),
+    /// Nothing: the destination is removed.
+    Gone,
+}
+
+/// How [`FoldCaseFs::exchange_fault`] makes the exchange path fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExchangeFault {
+    /// Every exchange is refused without effect (`EINVAL`, a kernel
+    /// without it).
+    Refused,
+    /// The first exchange happens and then reports `EIO`.
+    AnswerLost,
+    /// After an exchange, `entry_identity` of a partial fails with `EIO`.
+    IdentityOfPartialFails,
+    /// After an exchange, removing a partial fails with `EIO`.
+    RemoveOfPartialFails,
+    /// The second exchange (the swap back) is refused with `EIO`.
+    SwapBackFails,
+    /// The first exchange happens and reports `EIO`, and `entry_identity`
+    /// of a partial then fails too: whether it swapped cannot be told.
+    AnswerLostThenIdentityFails,
+}
+
+fn eio() -> Box<VfsError> {
+    Box::new(VfsError::from_io(std::io::Error::from_raw_os_error(5)))
 }
 
 impl FoldCaseFs {
+    /// `p` is a partial below a [`NOCASE`] folder and an exchange has run.
+    fn partial_after_exchange(&self, p: &VPath) -> bool {
+        let text = p.inner().as_str();
+        text.contains(&format!("/{NOCASE}/"))
+            && text.contains(".duet-partial-")
+            && self.exchanges.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
     fn renumbered(&self, p: &VPath, mut meta: Metadata) -> Metadata {
         let after = self.renumber_after_renames.unwrap_or(usize::MAX);
         if self.renames.load(std::sync::atomic::Ordering::SeqCst) >= after
@@ -162,9 +221,70 @@ impl FileSystem for FoldCaseFs {
         LocalFs.create_dir(&fold(p), mode).await
     }
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
+        if self.exchange_fault == Some(ExchangeFault::RemoveOfPartialFails)
+            && self.partial_after_exchange(p)
+        {
+            return Err(eio());
+        }
         LocalFs.remove(&fold(p), kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
+        if let Some(outsider) = self.before_exchange
+            && flags.contains(RenameFlags::EXCHANGE)
+            && to.inner().as_str().contains(&format!("/{NOCASE}/"))
+            && !self
+                .exchanged
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let at = real(&fold(to));
+            match outsider {
+                Outsider::File => {
+                    std::fs::remove_file(&at).expect("outsider: remove");
+                    write_file(&at, b"the outsider's own file");
+                }
+                Outsider::Dir => {
+                    std::fs::remove_file(&at).expect("outsider: remove");
+                    write_file(&at.join("precious.txt"), b"precious");
+                }
+                Outsider::Gone => std::fs::remove_file(&at).expect("outsider: remove"),
+                Outsider::JobOutput(name) => {
+                    // The job's copies of small files may run side by side:
+                    // wait for that output to be published.
+                    let output = at.with_file_name(name);
+                    let mut moved = std::fs::rename(&output, &at);
+                    for _ in 0..1000 {
+                        if moved.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        moved = std::fs::rename(&output, &at);
+                    }
+                    moved.expect("outsider: move");
+                }
+            }
+        }
+        let exchange = flags.contains(RenameFlags::EXCHANGE)
+            && to.inner().as_str().contains(&format!("/{NOCASE}/"));
+        if exchange {
+            let n = self
+                .exchanges
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.exchange_fault {
+                Some(ExchangeFault::Refused) => {
+                    return Err(Box::new(VfsError::from_io(
+                        std::io::Error::from_raw_os_error(22),
+                    )));
+                }
+                Some(ExchangeFault::SwapBackFails) if n == 1 => return Err(eio()),
+                Some(ExchangeFault::AnswerLost | ExchangeFault::AnswerLostThenIdentityFails)
+                    if n == 0 =>
+                {
+                    LocalFs.rename(&fold(from), &fold(to), flags).await?;
+                    return Err(eio());
+                }
+                _ => {}
+            }
+        }
         if let Some(delay) = self.replace_delay
             && !flags.contains(RenameFlags::NO_REPLACE)
         {
@@ -239,11 +359,28 @@ impl FileSystem for FoldCaseFs {
         LocalFs.device_of(&fold(p)).await
     }
     async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
+        if matches!(
+            self.exchange_fault,
+            Some(
+                ExchangeFault::IdentityOfPartialFails | ExchangeFault::AnswerLostThenIdentityFails
+            )
+        ) && self.partial_after_exchange(p)
+        {
+            return Err(eio());
+        }
         let meta = self.stat(p, false).await?;
         Ok(duet_vfs::EntryIdentity {
             dev: meta.dev,
             ino: meta.ino,
+            is_dir: Some(meta.is_dir()),
         })
+    }
+    /// What the folder underneath answers -- unless this one renumbers
+    /// inodes (vfat, exFAT) or is told to say no.
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        !self.no_exchange
+            && (self.claim_exchange || self.renumber_after_renames.is_none())
+            && LocalFs.exchange_replace_supported(&fold(p)).await
     }
 }
 
@@ -1881,17 +2018,45 @@ fn twins_named_onto_a_file_that_was_there(
     let world = World::with_second_device();
     let a = world.root.join("a").join(a_name);
     let b = world.root.join("b").join(b_name);
-    write_file(&a, &pattern(seed, 3000));
-    write_file(&b, &pattern(seed + 1, 4000));
     let dst = world.far().join(NOCASE).join("dst");
     let users = dst.join(users_name);
-    write_file(&users, &pattern(seed + 2, 500));
+    twins_onto(
+        kind,
+        durability,
+        fs,
+        seed,
+        &world,
+        (&a, &b),
+        &users,
+        [vp(&a), vp(&b)],
+        true,
+    );
+}
+
+/// `a` and `b`, which the folding filesystem makes one entry at `users`
+/// (where a file of the user's is), carried there by copying or moving
+/// `sources` under "overwrite all".
+#[allow(clippy::too_many_arguments)]
+fn twins_onto(
+    kind: JobKind,
+    durability: Durability,
+    fs: Arc<FoldCaseFs>,
+    seed: u64,
+    world: &World,
+    (a, b): (&Path, &Path),
+    users: &Path,
+    sources: [VPath; 2],
+    strict: bool,
+) {
+    let dst = world.far().join(NOCASE).join("dst");
+    write_file(a, &pattern(seed, 3000));
+    write_file(b, &pattern(seed + 1, 4000));
+    write_file(users, &pattern(seed + 2, 500));
     let options = PlanOptions {
         default_conflict: ConflictPolicy::Overwrite,
         durability,
         ..PlanOptions::default()
     };
-    let sources = [vp(&a), vp(&b)];
     let plan = block_on(async {
         if kind == JobKind::Move {
             plan_move(&*fs, &sources, &vp(&dst), options, &CancelToken::new()).await
@@ -1901,8 +2066,14 @@ fn twins_named_onto_a_file_that_was_there(
     })
     .unwrap();
     let before = world.capture();
-    let report = run(fs, &world, 1, kind, plan, 4, None);
+    let report = run(fs, world, 1, kind, plan, 4, None);
     let context = format!("{kind:?} {durability:?} seed {seed}");
+    if !strict {
+        let after = world.capture();
+        check_no_content_lost(&before, &after, &[users.to_path_buf()])
+            .unwrap_or_else(|why| panic!("{context}: {why} -- {report:?}"));
+        return;
+    }
     let refused: Vec<_> = report
         .errors
         .iter()
@@ -1914,11 +2085,11 @@ fn twins_named_onto_a_file_that_was_there(
         "{context}: exactly one twin is refused: {report:?}"
     );
     let after = world.capture();
-    let stored = content(&after, &users);
-    let (winner, loser) = if stored == content(&before, &a) {
-        (&a, &b)
+    let stored = content(&after, users);
+    let (winner, loser) = if stored == content(&before, a) {
+        (a, b)
     } else {
-        (&b, &a)
+        (b, a)
     };
     assert_eq!(
         stored,
@@ -1932,7 +2103,7 @@ fn twins_named_onto_a_file_that_was_there(
     );
     // The user's file was replaced -- they chose "overwrite all" -- and
     // nothing else is gone.
-    check_no_content_lost(&before, &after, std::slice::from_ref(&users))
+    check_no_content_lost(&before, &after, &[users.to_path_buf()])
         .unwrap_or_else(|why| panic!("{context}: {why}"));
 }
 
@@ -2110,4 +2281,339 @@ fn twins_that_differ_in_punctuation_meeting_a_file_that_was_there_replace_it_onc
             }
         }
     }
+}
+
+/// Every pair of twins the audits used -- case (`README.md`/`readme.md`),
+/// vfat's trailing dot (`notes.`/`notes`), NFD's U+037E (`a\u{37e}b.txt`/
+/// `a;b.txt`) and case-twin folders (`a/Docs`/`b/docs`, each holding
+/// `x.txt`) -- meeting a file of the user's under the folded name, 200
+/// rounds each, copy and move, every durability, replacing by
+/// `RENAME_EXCHANGE` under the entry's turn and, on a filesystem said to
+/// have no exchange, under the folder's: exactly one twin replaces the
+/// user's file, the other is refused, nothing is lost.
+///
+/// 200 rounds take about an hour (the second device is a real disk, and
+/// two of the durabilities `fsync`); the gate runs 3, and
+/// `DUET_TWIN_ROUNDS=200` runs the audit's full count.
+#[test]
+fn every_kind_of_twin_meeting_a_file_that_was_there_replaces_it_once_by_either_turn() {
+    let rounds: u64 = std::env::var("DUET_TWIN_ROUNDS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(3);
+    for no_exchange in [false, true] {
+        for durability in [Durability::None, Durability::Batched, Durability::PerFile] {
+            for kind in [JobKind::Copy, JobKind::Move] {
+                for seed in 0..rounds {
+                    let fs = || {
+                        Arc::new(FoldCaseFs {
+                            no_exchange,
+                            ..FoldCaseFs::default()
+                        })
+                    };
+                    let seed = 20_000 + seed * 3;
+                    for (names, users) in [
+                        (("README.md", "readme.md"), "readme.md"),
+                        (("notes.", "notes"), "notes"),
+                        (("a\u{37e}b.txt", "a;b.txt"), "a;b.txt"),
+                    ] {
+                        twins_named_onto_a_file_that_was_there(
+                            kind,
+                            durability,
+                            fs(),
+                            seed,
+                            names,
+                            users,
+                        );
+                    }
+                    let world = World::with_second_device();
+                    let a = world.root.join("a/Docs/x.txt");
+                    let b = world.root.join("b/docs/x.txt");
+                    let users = world.far().join(NOCASE).join("dst/docs/x.txt");
+                    let sources = [
+                        vp(&world.root.join("a/Docs")),
+                        vp(&world.root.join("b/docs")),
+                    ];
+                    twins_onto(
+                        kind,
+                        durability,
+                        fs(),
+                        seed,
+                        &world,
+                        (&a, &b),
+                        &users,
+                        sources,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Another program replaces the destination between the check under the
+/// replaced entry's turn and the swap. What the swap takes out is then not
+/// the file that was checked: it is swapped back and the replace starts
+/// again. A file of the outsider's is then overwritten like any other; a
+/// directory refuses the copy and stays where it is, whole -- never moved
+/// under a scratch name.
+#[test]
+fn an_entry_changed_before_the_swap_is_swapped_back_and_looked_at_again() {
+    for outsider in [Outsider::File, Outsider::Dir] {
+        let world = World::new();
+        let source = world.root.join("src/a.txt");
+        write_file(&source, &pattern(11, 2000));
+        let dst = world.root.join(NOCASE).join("dst");
+        let dest = dst.join("a.txt");
+        write_file(&dest, &pattern(12, 700));
+        let fs = Arc::new(FoldCaseFs {
+            before_exchange: Some(outsider),
+            ..FoldCaseFs::default()
+        });
+        if !block_on(fs.exchange_replace_supported(&vp(&dst))) {
+            eprintln!("skipped: the test filesystem has no RENAME_EXCHANGE replace");
+            return;
+        }
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let plan = block_on(plan_copy(
+            &*fs,
+            &[vp(&source)],
+            &vp(&dst),
+            options,
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        let report = run(fs, &world, 1, JobKind::Copy, plan, 4, None);
+        let partials: Vec<_> = std::fs::read_dir(&dst)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".duet-partial-"))
+            .collect();
+        assert!(
+            partials.is_empty(),
+            "{outsider:?}: left behind {partials:?}"
+        );
+        match outsider {
+            Outsider::File => {
+                assert!(report.errors.is_empty(), "{report:?}");
+                assert_eq!(std::fs::read(&dest).unwrap(), pattern(11, 2000));
+            }
+            Outsider::Dir => {
+                assert_eq!(report.errors.len(), 1, "{report:?}");
+                assert_eq!(
+                    std::fs::read(dest.join("precious.txt")).unwrap(),
+                    b"precious",
+                    "the outsider's folder stays where it was, whole"
+                );
+            }
+            Outsider::JobOutput(_) | Outsider::Gone => unreachable!(),
+        }
+    }
+}
+
+/// Twins meeting a file of the user's on a filesystem that renumbers
+/// inodes once the first publish has completed, forced onto entry turns
+/// (the allowlist keeps vfat and exFAT out; this is what happens if one
+/// got in): checks by inode number then cannot recognise anything, so
+/// steps are refused or left failed with their copy kept -- but nothing is
+/// lost, in a copy or a move. Inode numbers that change *inside* the swap
+/// window are not covered (`known_issues.md`, "Overwrite by exchange").
+#[test]
+fn renumbering_under_entry_turns_refuses_rather_than_loses() {
+    for kind in [JobKind::Copy, JobKind::Move] {
+        for seed in 0..12 {
+            let world = World::with_second_device();
+            let a = world.root.join("a/README.md");
+            let b = world.root.join("b/readme.md");
+            let users = world.far().join(NOCASE).join("dst/readme.md");
+            twins_onto(
+                kind,
+                Durability::None,
+                Arc::new(FoldCaseFs {
+                    claim_exchange: true,
+                    renumber_after_renames: Some(1),
+                    replace_delay: Some(std::time::Duration::from_millis(100)),
+                    ..FoldCaseFs::default()
+                }),
+                40_000 + seed * 3,
+                &world,
+                (&a, &b),
+                &users,
+                [vp(&a), vp(&b)],
+                false,
+            );
+        }
+    }
+}
+
+/// One copy of `src/a.txt` onto a file of the user's under "overwrite all"
+/// on `fs`, `src/0.txt` copied too when `job_output_first`. The world, the destination folder and the report.
+fn overwrite_once(
+    fs: Arc<FoldCaseFs>,
+    job_output_first: bool,
+) -> (World, std::path::PathBuf, JobReport) {
+    let world = World::new();
+    let first = world.root.join("src/0.txt");
+    let source = world.root.join("src/a.txt");
+    write_file(&first, &pattern(31, 900));
+    write_file(&source, &pattern(32, 2000));
+    let dst = world.root.join(NOCASE).join("dst");
+    write_file(&dst.join("a.txt"), &pattern(33, 700));
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        // Each copy publishes before the next starts (batched durability
+        // would let `a.txt` overtake `0.txt` while it waits for its flush).
+        durability: Durability::None,
+        ..PlanOptions::default()
+    };
+    let sources: Vec<VPath> = if job_output_first {
+        vec![vp(&first), vp(&source)]
+    } else {
+        vec![vp(&source)]
+    };
+    let plan = block_on(plan_copy(
+        &*fs,
+        &sources,
+        &vp(&dst),
+        options,
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    // More than one at a time: the plan may put `a.txt` first, and an
+    // outsider waiting for `0.txt` needs that copy to run meanwhile.
+    let report = run(fs, &world, 1, JobKind::Copy, plan, 4, None);
+    (world, dst, report)
+}
+
+/// The failures of the steps writing `a.txt` (the outsider that moves
+/// `0.txt` away also fails that file's own `SetMeta`).
+fn failures_at_a(report: &JobReport) -> Vec<&duet_ops::StepFailure> {
+    report
+        .errors
+        .iter()
+        .filter(|e| {
+            e.path
+                .as_ref()
+                .is_some_and(|p| p.inner().as_str().ends_with("/a.txt"))
+        })
+        .collect()
+}
+
+fn partials_in(dst: &Path) -> Vec<Vec<u8>> {
+    std::fs::read_dir(dst)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".duet-partial-")
+        })
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .collect()
+}
+
+fn exchange_available() -> bool {
+    let world = World::new();
+    let supported = block_on(LocalFs.exchange_replace_supported(&vp(&world.root)));
+    if !supported {
+        eprintln!("skipped: the test filesystem has no RENAME_EXCHANGE replace");
+    }
+    supported
+}
+
+/// Another program moves a file the job wrote (`0.txt`) over the
+/// destination just before the swap: the swap takes that file out -- two
+/// different entries, really exchanged -- and it is swapped back and the
+/// step refused. Nothing the job wrote is lost.
+#[test]
+fn a_job_output_swapped_out_is_swapped_back_and_the_step_refused() {
+    if !exchange_available() {
+        return;
+    }
+    let (_world, dst, report) = overwrite_once(
+        Arc::new(FoldCaseFs {
+            before_exchange: Some(Outsider::JobOutput("0.txt")),
+            ..FoldCaseFs::default()
+        }),
+        true,
+    );
+    let failures = failures_at_a(&report);
+    assert_eq!(failures.len(), 1, "{report:?}");
+    assert_eq!(failures[0].kind, ErrorKind::Conflict, "{report:?}");
+    assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), pattern(31, 900));
+    assert!(partials_in(&dst).is_empty());
+}
+
+/// Every way the exchange path can fail: the outcome is either a
+/// finished overwrite, or a failed step that leaves whatever came out of
+/// the destination under the partial's name -- never removed.
+#[test]
+fn every_failure_of_the_exchange_path_keeps_what_it_took_out() {
+    if !exchange_available() {
+        return;
+    }
+    let copy = pattern(32, 2000);
+    let users = pattern(33, 700);
+    for fault in [
+        ExchangeFault::Refused,
+        ExchangeFault::AnswerLost,
+        ExchangeFault::IdentityOfPartialFails,
+        ExchangeFault::RemoveOfPartialFails,
+        ExchangeFault::AnswerLostThenIdentityFails,
+    ] {
+        let (_world, dst, report) = overwrite_once(
+            Arc::new(FoldCaseFs {
+                exchange_fault: Some(fault),
+                ..FoldCaseFs::default()
+            }),
+            false,
+        );
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), copy, "{fault:?}");
+        match fault {
+            ExchangeFault::Refused | ExchangeFault::AnswerLost => {
+                assert!(report.errors.is_empty(), "{fault:?}: {report:?}");
+                assert!(partials_in(&dst).is_empty(), "{fault:?}");
+            }
+            _ => {
+                assert_eq!(report.errors.len(), 1, "{fault:?}: {report:?}");
+                assert_eq!(partials_in(&dst), vec![users.clone()], "{fault:?}");
+            }
+        }
+    }
+    // The swap back of a job's own output fails: the copy stays at the
+    // destination and the job's output under the partial's name.
+    let (_world, dst, report) = overwrite_once(
+        Arc::new(FoldCaseFs {
+            before_exchange: Some(Outsider::JobOutput("0.txt")),
+            exchange_fault: Some(ExchangeFault::SwapBackFails),
+            ..FoldCaseFs::default()
+        }),
+        true,
+    );
+    assert_eq!(failures_at_a(&report).len(), 1, "{report:?}");
+    assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), copy);
+    assert_eq!(partials_in(&dst), vec![pattern(31, 900)]);
+}
+
+/// The destination is removed between the check and the swap: the swap
+/// is refused (nothing to swap with), and the copy is published with no
+/// replace on the next look.
+#[test]
+fn a_destination_removed_before_the_swap_gets_the_copy_all_the_same() {
+    if !exchange_available() {
+        return;
+    }
+    let (_world, dst, report) = overwrite_once(
+        Arc::new(FoldCaseFs {
+            before_exchange: Some(Outsider::Gone),
+            ..FoldCaseFs::default()
+        }),
+        false,
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), pattern(32, 2000));
+    assert!(partials_in(&dst).is_empty());
 }

@@ -30,6 +30,9 @@ pub struct DeviceIdentity {
 pub struct EntryIdentity {
     pub dev: Option<u64>,
     pub ino: Option<u64>,
+    /// Whether the entry is a directory (a symlink to one is not); `None`:
+    /// the backend did not say.
+    pub is_dir: Option<bool>,
 }
 
 /// One of the roots of [`FileSystem::confined`]: a folder a job's paths
@@ -51,6 +54,19 @@ impl From<VPath> for ConfineRoot {
             identity: None,
         }
     }
+}
+
+/// How the bytes of one file may be treated ([`FileSystem::content_traits`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentTraits {
+    /// Whether the content is genuine is only known once a stream of it
+    /// was read to its end (an encrypted archive member: wrong password,
+    /// tampering). The mount table reads such a file through before it
+    /// opens it as a container in place.
+    pub checked_at_end: bool,
+    /// The content is stored encrypted, or is inside something that is: a
+    /// decrypted copy must not be kept longer than it is in use.
+    pub confidential: bool,
 }
 
 /// A mounted filesystem backend: local disk, an archive opened as a
@@ -105,6 +121,15 @@ pub trait FileSystem: Send + Sync {
     fn caps_for(&self, p: &VPath) -> Caps {
         let _ = p;
         self.caps()
+    }
+
+    /// What a caller must know before it opens `p` as a container and
+    /// reads it piecemeal, or keeps a copy of it. The provided body
+    /// ([`ContentTraits::default`]) is right for a backend that serves
+    /// plain files. A wrapper must forward it.
+    fn content_traits(&self, p: &VPath) -> ContentTraits {
+        let _ = p;
+        ContentTraits::default()
     }
 
     /// Where `p`'s content sits relative to other files in this backend, as
@@ -210,6 +235,24 @@ pub trait FileSystem: Send + Sync {
     ///   instead.
     /// - `Retryable` / `Fatal` — as for any I/O.
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>>;
+
+    /// [`Self::open_read`] for a path that may be anything (a file the
+    /// user points at, not one just listed as regular): `None` unless `p`,
+    /// followed if it is a symlink, is a regular file. A directory, FIFO,
+    /// socket or device is neither read nor waited for.
+    ///
+    /// The provided implementation asks `stat` first. A backend whose
+    /// `open_read` can block on something swapped in between the two (a
+    /// FIFO) must close that gap, as `LocalFs` does.
+    ///
+    /// # Errors
+    /// As for [`Self::open_read`], without the `Conflict`.
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        if !self.stat(p, true).await?.kind.is_file() {
+            return Ok(None);
+        }
+        self.open_read(p).await.map(Some)
+    }
 
     /// Opens `p` for writing per `o`, returning a handle that separates
     /// writing from publishing (see [`AsyncWriteCommit`]'s doc comment for
@@ -589,6 +632,27 @@ pub trait FileSystem: Send + Sync {
         Ok(EntryIdentity {
             dev: meta.dev,
             ino: meta.ino,
+            is_dir: Some(meta.is_dir()),
         })
+    }
+
+    /// Whether entries in the folder `p` may be replaced by swapping
+    /// another entry in with [`RenameFlags::EXCHANGE`] and then deciding
+    /// what to do with the one that came out -- `duet_ops`'s parallel
+    /// overwrite. `duet_ops` asks it of the destination's folder, never of
+    /// the destination (a symlink there would answer for the filesystem
+    /// it points into). Both must hold on the filesystem `p` is on:
+    ///
+    /// - `rename` with `RenameFlags::EXCHANGE` swaps two existing entries
+    ///   atomically;
+    /// - [`Self::entry_identity`] names an entry by numbers that do not
+    ///   change while it exists. vfat and exFAT number an inode when it is
+    ///   loaded, so one evicted and loaded again comes back with another
+    ///   number; a backend without inode numbers cannot name it at all.
+    ///
+    /// The provided implementation answers `false`, which is always safe:
+    /// the caller then replaces one entry per folder at a time.
+    async fn exchange_replace_supported(&self, _p: &VPath) -> bool {
+        false
     }
 }

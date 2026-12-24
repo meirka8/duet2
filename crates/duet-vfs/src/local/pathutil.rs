@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 
-use duet_types::{ErrorKind, MountId, Result, VPath, VfsError};
+use duet_types::{ErrorKind, Result, VPath, VfsError};
 
 /// The real absolute OS path a local `VPath` addresses: the **only** way
 /// from a [`VPath`] to a path a system call may be given
@@ -41,7 +41,7 @@ pub fn local_path(p: &VPath) -> Result<PathBuf> {
 /// # Errors
 /// [`ErrorKind::Fatal`] for a path that is not in the `file:` mount.
 pub fn check_local(p: &VPath) -> Result<()> {
-    if *p.mount() == MountId::local() {
+    if p.mount().is_local() {
         return Ok(());
     }
     Err(Box::new(

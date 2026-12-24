@@ -9,9 +9,11 @@
 //! parent: that is what makes the spill path observable.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Poll;
 
 use async_trait::async_trait;
 use duet_types::{
@@ -20,10 +22,10 @@ use duet_types::{
 use duet_vfs::memfs::MemFs;
 use duet_vfs::mount::{MountOptions, MountSource, Secret, SecretSource};
 use duet_vfs::{
-    CopyOutcome, FileSystem, ListOpts, MountTable, MountTableConfig, RemoveKind, RenameFlags,
-    TypedProvider, Vfs,
+    CopyOutcome, FileSystem, ListOpts, MountLease, MountTable, MountTableConfig, RemoveKind,
+    RenameFlags, TypedProvider, Vfs,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 // ------------------------------------------------------------ toy format
@@ -139,6 +141,14 @@ impl TypedProvider for ToyProvider {
 
     async fn revalidate(&self, _src: &MountSource, _index: &Arc<Members>) -> Result<bool> {
         Ok(!self.distrust.load(Ordering::SeqCst))
+    }
+
+    fn hidden_members(&self, _: &Members) -> u64 {
+        0
+    }
+
+    fn index_bytes(&self, index: &Members) -> u64 {
+        index.values().map(|c| c.len() as u64).sum()
     }
 
     fn instantiate(&self, _src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
@@ -336,6 +346,36 @@ async fn the_index_cache_is_bounded_and_evicts_the_oldest() {
     assert_eq!(w.zip.parses(), 4);
 }
 
+/// By the providers' estimates, not only by number: the toy format's is the
+/// bytes of its members.
+#[tokio::test]
+async fn the_index_cache_is_bounded_by_size() {
+    let w = world_with(|c| c.index_cache_bytes = 100, MemFs::new());
+    let open = async |n: &str, size: usize| {
+        w.remote
+            .put(&format!("/{n}.zip"), &toy(&[("f", &vec![0; size])]));
+        let p = vp(&format!("zip:sftp://host/{n}.zip!/f"));
+        assert_eq!(read(&w.vfs, &p).await.len(), size);
+        (w.table.cached_indexes(), w.table.cached_index_bytes())
+    };
+    assert_eq!(open("a", 40).await, (1, 40));
+    assert_eq!(open("b", 60).await, (2, 100));
+    // Too large on its own: not kept, and nothing made room for it.
+    assert_eq!(open("large", 101).await, (2, 100));
+    let reenter = async |n: &str| {
+        let p = vp(&format!("zip:sftp://host/{n}.zip!/f"));
+        read(&w.vfs, &p).await;
+        w.zip.parses()
+    };
+    assert_eq!(reenter("large").await, 4);
+    assert_eq!(reenter("a").await, 4, "small ones are still there");
+    assert_eq!(reenter("b").await, 4);
+    // The oldest goes for a newer one.
+    assert_eq!(open("c", 30).await, (2, 90));
+    assert_eq!(reenter("b").await, 5);
+    assert_eq!(reenter("a").await, 6);
+}
+
 #[tokio::test]
 async fn concurrent_opens_of_one_archive_share_one_mount() {
     let w = world();
@@ -412,7 +452,7 @@ async fn leak_report_names_the_holders_of_open_mounts() {
 }
 
 #[test]
-fn a_lease_dropped_on_the_ui_thread_defers_its_io_to_the_next_reap() {
+fn a_lease_dropped_on_the_ui_thread_defers_its_teardown_to_the_next_reap() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -422,14 +462,11 @@ fn a_lease_dropped_on_the_ui_thread_defers_its_io_to_the_next_reap() {
         .block_on(w.table.mount(vp("zip:sftp://host/a.zip!/").mount(), "tab"))
         .unwrap();
     assert!(w.table.live()[0].spilled);
-    let spill_root = w.table.spill_root().unwrap().to_path_buf();
-    let spill_files = || {
-        walk(&spill_root)
-            .into_iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-            .count()
-    };
-    assert_eq!(spill_files(), 1);
+    assert!(w.table.spill_bytes() > 0);
+    // The lease's own reference counts too: a filesystem may hold the
+    // copy open by itself, and whichever reference goes last closes it.
+    let fs = Arc::downgrade(lease.fs());
+    let held = fs.strong_count();
 
     std::thread::scope(|s| {
         s.spawn(move || {
@@ -438,9 +475,62 @@ fn a_lease_dropped_on_the_ui_thread_defers_its_io_to_the_next_reap() {
         });
     });
     assert!(w.table.live().is_empty(), "torn down at once");
-    assert_eq!(spill_files(), 1, "file removal waits for a non-UI thread");
+    assert!(
+        w.table.spill_bytes() > 0,
+        "closing the copy waits for a non-UI thread"
+    );
+    assert_eq!(fs.strong_count(), held, "nothing dropped on the UI thread");
     w.table.reap();
-    assert_eq!(spill_files(), 0);
+    assert_eq!(fs.strong_count(), 0);
+    assert_eq!(w.table.spill_bytes(), 0);
+}
+
+/// The same for a lease on a retired mount, and for a lease on a root that
+/// was replaced: each is what keeps its filesystem open.
+#[test]
+fn the_last_lease_on_a_retired_mount_or_replaced_root_closes_nothing_on_the_ui_thread() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let forward_only = || MemFs::new().with_caps(Caps::empty());
+    let w = world_with(|_| {}, forward_only());
+    w.remote.put("/a.zip", &toy(&[("f", b"1")]));
+    let id = vp("zip:sftp://host/a.zip!/").mount().clone();
+    let root = w.table.try_lease(&sftp_root(), "tab").unwrap();
+    let nested = rt.block_on(w.table.mount(&id, "tab")).unwrap();
+    let copy = w.table.spill_bytes();
+    assert!(copy > 0);
+    assert!(w.table.retire(&id));
+    let mount = Arc::downgrade(nested.fs());
+    let mount_held = mount.strong_count();
+
+    let on_ui = |lease: MountLease| {
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                duet_vfs::local::mark_ui_thread();
+                drop(lease);
+            });
+        });
+    };
+    on_ui(nested);
+    assert!(w.table.live().is_empty(), "torn down at once");
+    assert_eq!(mount.strong_count(), mount_held);
+    assert_eq!(w.table.spill_bytes(), copy);
+    w.table.reap();
+    assert_eq!(mount.strong_count(), 0);
+    assert_eq!(w.table.spill_bytes(), 0);
+    assert_eq!(w.table.cached_indexes(), 0);
+
+    // Still registered: nothing to put off.
+    let fs = Arc::downgrade(root.fs());
+    on_ui(root.clone());
+    assert_eq!(fs.strong_count(), 2, "the table's and `root`'s");
+    w.table.register_root(sftp_root(), Arc::new(forward_only()));
+    assert_eq!(fs.strong_count(), 1);
+    on_ui(root);
+    assert_eq!(fs.strong_count(), 1, "closed on the UI thread");
+    w.table.reap();
+    assert_eq!(fs.strong_count(), 0);
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -531,23 +621,20 @@ async fn a_parent_without_random_read_is_spilled_locally() {
     assert!(w.table.live()[0].spilled);
     assert_eq!(read(lease.fs().as_ref(), &p).await, b"spilled");
     let root = w.table.spill_root().unwrap().to_path_buf();
-    let files = walk(&root);
-    let spill: Vec<_> = files
-        .iter()
-        .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-        .collect();
-    assert_eq!(spill.len(), 1);
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(spill[0]).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "spill files are private");
+    let size = w.table.spill_bytes();
+    assert!(size > 0);
+    // Its mode is checked where it is made (`spill.rs`).
+    assert!(
+        !walk(&root)
+            .iter()
+            .any(|p| p.extension().is_some_and(|e| e == "bin")),
+        "the copy has no name, even while it is in use"
+    );
 
     drop(lease);
     assert_eq!(
-        walk(&root)
-            .iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-            .count(),
-        1,
+        w.table.spill_bytes(),
+        size,
         "the cached index keeps its spill file"
     );
     // Re-entering reuses both.
@@ -831,12 +918,6 @@ async fn spills_stay_within_the_budget_and_cached_copies_make_room() {
         size,
         "a's cached copy was dropped for b"
     );
-    let root = w.table.spill_root().unwrap().to_path_buf();
-    let on_disk = walk(&root)
-        .iter()
-        .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-        .count();
-    assert_eq!(on_disk, 1, "a's copy was unlinked before b's was reserved");
     drop(held_b);
     // a's index is still cached: re-entering re-spills without re-parsing.
     let before = w.zip.parses();
@@ -1113,6 +1194,19 @@ struct Gated {
     inner: Arc<ToyProvider>,
     started: tokio::sync::Semaphore,
     go: tokio::sync::Semaphore,
+    /// What the last mount was made from.
+    source: std::sync::Mutex<Option<MountSource>>,
+}
+
+impl Gated {
+    fn new() -> Arc<Gated> {
+        Arc::new(Gated {
+            inner: ToyProvider::new("zip"),
+            started: tokio::sync::Semaphore::new(0),
+            go: tokio::sync::Semaphore::new(0),
+            source: std::sync::Mutex::new(None),
+        })
+    }
 }
 
 #[async_trait]
@@ -1130,8 +1224,19 @@ impl TypedProvider for Gated {
         Ok(index)
     }
 
+    fn hidden_members(&self, _: &Members) -> u64 {
+        0
+    }
+
+    fn index_bytes(&self, index: &Members) -> u64 {
+        index.values().map(|c| c.len() as u64).sum()
+    }
+
     fn instantiate(&self, src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
         assert!(src.options.progress.is_none(), "kept past the open");
+        assert!(src.options.busy.is_none(), "kept past the open");
+        assert!(!src.options.cancel.is_cancelled());
+        *self.source.lock().unwrap() = Some(src.clone());
         TypedProvider::instantiate(self.inner.as_ref(), src, members)
     }
 }
@@ -1141,11 +1246,7 @@ impl TypedProvider for Gated {
 #[tokio::test]
 async fn an_open_overtaken_by_retire_is_not_handed_to_anyone_else() {
     let w = world();
-    let gated = Arc::new(Gated {
-        inner: ToyProvider::new("zip"),
-        started: tokio::sync::Semaphore::new(0),
-        go: tokio::sync::Semaphore::new(0),
-    });
+    let gated = Gated::new();
     w.table.register_provider(gated.clone()).unwrap();
     w.remote.put("/a.zip", &toy(&[("f", b"old")]));
     let f = vp("zip:sftp://host/a.zip!/f");
@@ -1177,6 +1278,334 @@ async fn an_open_overtaken_by_retire_is_not_handed_to_anyone_else() {
     assert_eq!(gated.inner.parses(), 2);
     drop((first, waiter, late));
     assert!(w.table.live().is_empty());
+}
+
+/// The opener's cancel token goes with the open: cancelled later, it does
+/// nothing to a mount that others share by then.
+#[tokio::test]
+async fn a_late_cancel_does_not_reach_the_open_mount() {
+    let w = world();
+    let gated = Gated::new();
+    gated.go.add_permits(1);
+    w.table.register_provider(gated.clone()).unwrap();
+    w.remote.put("/a.zip", &toy(&[("f", b"1")]));
+    let id = vp("zip:sftp://host/a.zip!/").mount().clone();
+    let options = MountOptions::default();
+    let token = options.cancel.clone();
+    let first = w.table.mount_with(&id, "tab", options).await.unwrap();
+    let second = w.table.mount(&id, "tab").await.unwrap();
+    token.cancel();
+    let src = gated.source.lock().unwrap().take().unwrap();
+    assert!(src.options.cancel.check().is_ok(), "the token was kept");
+    assert!(Arc::ptr_eq(first.fs(), second.fs()));
+}
+
+/// An unmount has to see, and be able to wait for, opens and checks that
+/// have no lease yet.
+#[tokio::test]
+async fn opens_and_checks_in_progress_are_counted_and_can_be_waited_for() {
+    let w = world();
+    let gated = Gated::new();
+    w.table.register_provider(gated.clone()).unwrap();
+    w.remote.put("/a.zip", &toy(&[("f", b"1")]));
+    let id = vp("zip:sftp://host/a.zip!/").mount().clone();
+    let other = vp("zip:sftp://host/b.zip!/").mount().clone();
+    let spawn = || {
+        let (table, id) = (w.table.clone(), id.clone());
+        tokio::spawn(async move { table.mount(&id, "tab").await })
+    };
+    assert_eq!(w.table.busy(), []);
+    w.table.idle(|_| true).await;
+
+    let (first, second) = (spawn(), spawn());
+    gated.started.acquire().await.unwrap().forget();
+    tokio::task::yield_now().await;
+    let busy = w.table.busy();
+    assert_eq!(busy.len(), 1);
+    assert_eq!((&busy[0].id, busy[0].opens, busy[0].checks), (&id, 2, 0));
+    assert!(w.table.live().is_empty());
+    w.table.idle(|m| *m == other).await;
+    assert!(w.table.idle(|m| *m == id).now_or_never().is_none());
+
+    // One caller gives up; the other's open goes on.
+    let waiting = {
+        let (table, id) = (w.table.clone(), id.clone());
+        tokio::spawn(async move {
+            table.idle(|m| *m == id).await;
+            table.live().len()
+        })
+    };
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    assert_eq!(w.table.busy()[0].opens, 1);
+    assert!(!waiting.is_finished());
+    gated.go.add_permits(1);
+    assert_eq!(waiting.await.unwrap(), 1, "live before it stops being busy");
+    let lease = first.await.unwrap().unwrap();
+    assert_eq!(w.table.busy(), []);
+
+    // A check, looked at from inside its `stat` of the container.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (table, log) = (w.table.clone(), seen.clone());
+    let fs = MemFs::new().with_ctime(move |_| {
+        log.lock().unwrap().push(table.busy());
+        duet_types::Timestamp { secs: 1, nanos: 1 }
+    });
+    fs.put("/h.zip", &toy(&[("f", b"1")]));
+    w.table.register_root(sftp_root(), Arc::new(fs));
+    gated.go.add_permits(1);
+    let id = vp("zip:sftp://host/h.zip!/").mount().clone();
+    let slow = w.table.mount(&id, "tab").await.unwrap();
+    seen.lock().unwrap().clear();
+    assert!(w.table.refresh(&slow).await.unwrap());
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].len(), 1);
+    let check = &seen[0][0];
+    assert_eq!((&check.id, check.opens, check.checks), (&id, 0, 1));
+    assert_eq!(w.table.busy(), []);
+    drop((lease, slow));
+}
+
+/// Parses on the blocking pool, stopping in the middle until told.
+struct Pooled {
+    started: std::sync::mpsc::Sender<()>,
+    go: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[async_trait]
+impl TypedProvider for Pooled {
+    type Index = Members;
+
+    fn scheme(&self) -> &'static str {
+        "zip"
+    }
+
+    async fn open_index(&self, src: &MountSource) -> Result<Arc<Members>> {
+        let (started, go) = (self.started.clone(), self.go.clone());
+        duet_vfs::mount::BlockingSource::run(src, move |_| {
+            started.send(()).unwrap();
+            go.lock().unwrap().recv().unwrap();
+            Ok(Arc::new(Members::new()))
+        })
+        .await
+    }
+
+    fn hidden_members(&self, _: &Members) -> u64 {
+        0
+    }
+
+    fn index_bytes(&self, _: &Members) -> u64 {
+        0
+    }
+
+    fn instantiate(&self, _: MountSource, _: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
+        Ok(Arc::new(MemFs::new()))
+    }
+}
+
+/// An open whose caller has gone still has the container open while its
+/// parse runs on, and an unmount would fail.
+#[tokio::test]
+async fn an_abandoned_open_counts_until_its_parse_lets_go_of_the_file() {
+    let w = world();
+    let (started, has_started) = std::sync::mpsc::channel();
+    let (go, gone) = std::sync::mpsc::channel();
+    let go_on = Arc::new(std::sync::Mutex::new(gone));
+    let pooled = Pooled { started, go: go_on };
+    w.table.register_provider(Arc::new(pooled)).unwrap();
+    w.remote.put("/a.zip", b"");
+    let id = vp("zip:sftp://host/a.zip!/").mount().clone();
+    {
+        let mut open = std::pin::pin!(w.table.mount(&id, "tab"));
+        assert!(open.as_mut().now_or_never().is_none());
+        has_started.recv().unwrap();
+    }
+    assert_eq!(w.table.busy().len(), 1);
+    assert_eq!(w.table.busy()[0].opens, 1);
+    go.send(()).unwrap();
+    w.table.idle(|_| true).await;
+    assert_eq!(w.table.busy(), []);
+    assert!(w.table.live().is_empty());
+}
+
+/// Runs its function when dropped.
+struct OnDrop<F: Fn()>(F);
+
+impl<F: Fn()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
+/// Closing a connection can take long, or come back to the table.
+#[tokio::test]
+async fn a_replaced_root_is_dropped_outside_the_lock() {
+    let w = world();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let table = w.table.clone();
+    let id = sftp_root();
+    let probe = OnDrop(move || {
+        let (table, (done, answer)) = (table.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            table.live();
+            let _ = done.send(());
+        });
+        let answered = answer.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = tx.send(answered.is_ok());
+    });
+    let fs = MemFs::new().with_ctime(move |_| {
+        let _owned = &probe;
+        duet_types::Timestamp { secs: 1, nanos: 1 }
+    });
+    w.table.register_root(id.clone(), Arc::new(fs));
+    w.table.register_root(id, Arc::new(MemFs::new()));
+    assert!(rx.recv().unwrap(), "the table was locked");
+}
+
+/// Gives other tasks a turn in the middle of its parse, twice: after it
+/// read the container, so what it returns may be out of date by then.
+struct Yielding(Arc<ToyProvider>);
+
+#[async_trait]
+impl TypedProvider for Yielding {
+    type Index = Members;
+
+    fn scheme(&self) -> &'static str {
+        "zip"
+    }
+
+    async fn open_index(&self, src: &MountSource) -> Result<Arc<Members>> {
+        tokio::task::yield_now().await;
+        let index = TypedProvider::open_index(self.0.as_ref(), src).await?;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        Ok(index)
+    }
+
+    fn hidden_members(&self, _: &Members) -> u64 {
+        0
+    }
+
+    fn index_bytes(&self, index: &Members) -> u64 {
+        index.values().map(|c| c.len() as u64).sum()
+    }
+
+    fn instantiate(&self, src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
+        TypedProvider::instantiate(self.0.as_ref(), src, members)
+    }
+}
+
+/// Polls `f` at most `polls` times, then drops it where it stands.
+async fn poll_at_most<T>(polls: usize, f: impl Future<Output = T>) -> Option<T> {
+    let mut f = std::pin::pin!(f);
+    let mut left = polls;
+    std::future::poll_fn(|cx| {
+        if left == 0 {
+            return Poll::Ready(None);
+        }
+        left -= 1;
+        f.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// Retires, refreshes, opens and abandoned opens of an archive and of one
+/// inside it, all at once, while the container is rewritten. Whatever the
+/// interleaving: once a version is stored and the mount retired, no open
+/// started afterwards shows an older one; a lease never changes what it
+/// shows; and nothing is left when the leases are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount() {
+    const TASKS: u64 = 8;
+    const ROUNDS: u64 = 6_000;
+    // Spilled, so a leaked mount also shows as spill bytes.
+    let w = Arc::new(world_with(|_| {}, MemFs::new().with_caps(Caps::empty())));
+    w.table
+        .register_provider(Arc::new(Yielding(w.zip.clone())))
+        .unwrap();
+    let version = |n: u64| {
+        // All of one size: a spill copy fails if the file grew meanwhile.
+        let n = format!("{n:06}");
+        toy(&[
+            ("inner.zip", &toy(&[("f", n.as_bytes())])),
+            ("f", n.as_bytes()),
+        ])
+    };
+    w.remote.put("/o.zip", &version(0));
+    let outer = vp("zip:sftp://host/o.zip!/f");
+    let inner = vp("zip:zip:sftp://host/o.zip!/inner.zip!/f");
+    // The newest version stored *and* retired, and the lock writers take.
+    let settled = Arc::new(AtomicUsize::new(0));
+    let writer = Arc::new(tokio::sync::Mutex::new(0u64));
+
+    let shown = async |lease: &MountLease, p: &VPath| -> usize {
+        let text = read(lease.fs().as_ref(), p).await;
+        std::str::from_utf8(&text).unwrap().parse().unwrap()
+    };
+    let mut tasks = Vec::new();
+    for t in 0..TASKS {
+        let (w, outer, inner) = (w.clone(), outer.clone(), inner.clone());
+        let (settled, writer) = (settled.clone(), writer.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t + 1) | 1;
+            let mut held: Option<(VPath, MountLease, usize)> = None;
+            for _ in 0..ROUNDS {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let p = if rng & 0x100 == 0 { &outer } else { &inner };
+                match rng % 8 {
+                    0 => {
+                        let mut n = writer.lock().await;
+                        *n += 1;
+                        w.remote.put("/o.zip", &version(*n));
+                        w.table.retire(outer.mount());
+                        settled.store(*n as usize, Ordering::SeqCst);
+                    }
+                    1 => {
+                        w.table.retire(p.mount());
+                    }
+                    2 | 3 => {
+                        let open = w.table.mount(p.mount(), "abandoned");
+                        drop(poll_at_most(1 + (rng >> 16) as usize % 6, open).await);
+                    }
+                    4 => {
+                        if let Some((_, lease, _)) = &held {
+                            w.table.refresh(lease).await.unwrap();
+                        }
+                    }
+                    5 => held = None,
+                    _ => {
+                        let at_least = settled.load(Ordering::SeqCst);
+                        let lease = w.table.mount(p.mount(), "tab").await.unwrap();
+                        let got = shown(&lease, p).await;
+                        assert!(got >= at_least, "version {got} after {at_least} settled");
+                        held = Some((p.clone(), lease, got));
+                    }
+                }
+                if let Some((p, lease, got)) = &held {
+                    assert_eq!(shown(lease, p).await, *got, "a lease changed its view");
+                }
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(w.table.live(), [], "every lease is gone");
+    let last = *writer.lock().await as usize;
+    assert!(last > 100, "the writers ran");
+    for p in [&outer, &inner] {
+        let lease = w.table.mount(p.mount(), "tab").await.unwrap();
+        assert!(w.table.is_current(&lease).await.unwrap());
+        assert_eq!(shown(&lease, p).await, last);
+    }
+    w.table.retire(outer.mount());
+    assert_eq!(w.table.live(), []);
+    assert_eq!(w.table.cached_indexes(), 0);
+    w.table.reap();
+    assert_eq!(w.table.spill_bytes(), 0);
 }
 
 // ------------------------------------------------------------ path display
