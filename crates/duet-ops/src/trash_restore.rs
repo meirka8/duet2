@@ -124,6 +124,7 @@ pub async fn plan_trash_restore(
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
     let mut steps: Vec<Step> = Vec::new();
+    let mut roots: Vec<crate::JobRoot> = Vec::new();
 
     for entry in entries {
         if cancel.is_cancelled() {
@@ -133,6 +134,10 @@ pub async fn plan_trash_restore(
         let content = path_to_vpath(&entry.content_path)?;
         let info = path_to_vpath(&entry.info_path)?;
         let original = path_to_vpath(&entry.original_path)?;
+        roots.extend(crate::plan::roots_of(
+            &[content.clone(), info.clone()],
+            None,
+        ));
 
         // AC: "restore into a deleted parent recreates it." Purely
         // positional ordering (no `depends_on`) -- see the module doc
@@ -140,6 +145,15 @@ pub async fn plan_trash_restore(
         // omission.
         if let Some(parent) = original.parent() {
             let mkdir_plan = crate::creators::plan_mkdir(fs, &parent).await?;
+            // The folder the restore writes into: the one its missing
+            // folders are created in, or its existing parent.
+            if mkdir_plan.roots.is_empty() {
+                roots.push(crate::JobRoot {
+                    path: parent,
+                    role: crate::AnchorRole::Destination,
+                });
+            }
+            roots.extend(mkdir_plan.roots);
             steps.extend(mkdir_plan.steps);
         }
 
@@ -162,7 +176,7 @@ pub async fn plan_trash_restore(
         });
     }
 
-    Ok(Plan::new(steps, options))
+    Ok(Plan::new(steps, options).with_roots(dedup_roots(roots)))
 }
 
 /// Builds the [`Plan`] `trash.empty`/`trash.delete_selected` both run:
@@ -186,6 +200,7 @@ pub async fn plan_trash_purge(
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
     let mut steps: Vec<Step> = Vec::new();
+    let mut roots: Vec<crate::JobRoot> = Vec::new();
 
     for entry in entries {
         if cancel.is_cancelled() {
@@ -193,6 +208,11 @@ pub async fn plan_trash_purge(
         }
 
         let content = path_to_vpath(&entry.content_path)?;
+        let info = path_to_vpath(&entry.info_path)?;
+        roots.extend(crate::plan::roots_of(
+            &[content.clone(), info.clone()],
+            None,
+        ));
         match fs.stat(&content, false).await {
             Ok(meta) => {
                 let mode = if meta.kind.is_dir() {
@@ -210,7 +230,6 @@ pub async fn plan_trash_purge(
             Err(e) => return Err(PlannerError::Vfs(e)),
         }
 
-        let info = path_to_vpath(&entry.info_path)?;
         match fs.stat(&info, false).await {
             Ok(_) => steps.push(Step::Remove {
                 target: info,
@@ -222,7 +241,18 @@ pub async fn plan_trash_purge(
         }
     }
 
-    Ok(Plan::new(steps, options))
+    Ok(Plan::new(steps, options).with_roots(dedup_roots(roots)))
+}
+
+/// `roots` with each one kept once, in order.
+fn dedup_roots(roots: Vec<crate::JobRoot>) -> Vec<crate::JobRoot> {
+    let mut out: Vec<crate::JobRoot> = Vec::new();
+    for root in roots {
+        if !out.contains(&root) {
+            out.push(root);
+        }
+    }
+    out
 }
 
 /// `std::path::Path` -> `VPath`, for a path [`duet_platform::trash::

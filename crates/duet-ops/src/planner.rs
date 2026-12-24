@@ -807,6 +807,7 @@ pub async fn plan_copy(
 
     Ok(Plan::new(steps, options)
         .with_anchors(anchors.finish())
+        .with_roots(crate::plan::roots_of(sources, Some(dest_dir)))
         .with_renamed(renamed))
 }
 

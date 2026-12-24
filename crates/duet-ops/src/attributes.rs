@@ -179,7 +179,7 @@ pub async fn plan_attributes(
         }
     }
 
-    Ok(Plan::new(steps, PlanOptions::default()))
+    Ok(Plan::new(steps, PlanOptions::default()).with_roots(crate::plan::roots_of(targets, None)))
 }
 
 #[cfg(test)]

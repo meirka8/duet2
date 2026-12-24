@@ -157,7 +157,7 @@ pub use job::{
 };
 pub use journal::{Journal, JournalReader, JournalRecord, RecoveryReport, StepOutcome};
 pub use mover::plan_move;
-pub use plan::{Durability, Landing, Plan, PlanOptions, PlanTotals, SameNameRename};
+pub use plan::{Durability, JobRoot, Landing, Plan, PlanOptions, PlanTotals, SameNameRename};
 pub use planner::{CancelToken, PlannerError, plan_copy};
 pub use queue::{QueueError, QueueManager, QueueMove};
 pub use recovery::{

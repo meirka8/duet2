@@ -1604,6 +1604,7 @@ mod tests {
             renamed: Vec::new(),
             claimed: Vec::new(),
             landed: Vec::new(),
+            roots: Vec::new(),
         }
     }
 

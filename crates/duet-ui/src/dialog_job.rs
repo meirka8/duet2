@@ -122,6 +122,7 @@ where
     tokio_handle.spawn(async move {
         // T-6.1.13: entries of a flat listing are checked first (see
         // `crate::flat_source`).
+        let flat = guard.as_ref().map(|(flat, _)| flat.clone());
         if let Some((flat, targets)) = guard
             && let Err(message) = check_flat(Some(flat), &targets).await
         {
@@ -130,15 +131,18 @@ where
         }
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let outcome = match plan(Arc::clone(&fs)).await {
-            Ok(plan) => Ok(queue.enqueue(
-                kind,
-                plan,
-                0,
-                fs,
-                state_dir,
-                JOB_CONCURRENCY,
-                Some(resolver),
-            )),
+            Ok(mut plan) => Ok({
+                crate::flat_source::confine_plan(flat.as_ref(), &mut plan);
+                queue.enqueue(
+                    kind,
+                    plan,
+                    0,
+                    fs,
+                    state_dir,
+                    JOB_CONCURRENCY,
+                    Some(resolver),
+                )
+            }),
             Err(err) => Err(describe_planner_error(&err)),
         };
         let _ = tx.send(outcome);

@@ -23,6 +23,7 @@ use duet_types::{Result, VPath};
 use rustix::fs::{self, CWD, Mode, OFlags};
 use rustix::io::Errno;
 
+use super::beneath::Loc;
 use super::guard;
 use super::pathutil::{real_path, rustix_err};
 
@@ -309,27 +310,35 @@ const COPY_FILE_RANGE_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 /// filesystem that cannot report its holes the copy is correct but dense.
 /// `Copied::bytes` counts data actually moved, which for a sparse source
 /// is less than its length (a reflink reports the full length).
+///
+/// `src` and `dst` say where `from` and `to` are acted on (by path, or
+/// beneath a job's root: `local::beneath`).
 pub fn accelerated_copy(
+    src: &Loc,
     from: &VPath,
+    dst: &Loc,
     to: &VPath,
     on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
 ) -> Result<crate::CopyOutcome> {
-    accelerated_copy_with(from, to, on_progress, real_seek)
+    accelerated_copy_with(src, from, dst, to, on_progress, real_seek)
 }
 
 /// [`accelerated_copy`] with the `lseek` its extent walk uses passed in, so
 /// a test can stand in a filesystem that misbehaves.
 fn accelerated_copy_with(
+    src: &Loc,
     from: &VPath,
+    dst: &Loc,
     to: &VPath,
     on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     seek: SeekFn,
 ) -> Result<crate::CopyOutcome> {
     guard::assert_not_ui_thread();
-    let from_path = real_path(from);
-    let to_path = real_path(to);
+    let unlink_dst = || {
+        let _ = fs::unlinkat(dst.dirfd(), dst.name(), fs::AtFlags::empty());
+    };
 
-    if fs::statat(CWD, &to_path, fs::AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+    if fs::statat(dst.dirfd(), dst.name(), fs::AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         return Err(Box::new(
             duet_types::VfsError::new(
                 duet_types::ErrorKind::Conflict,
@@ -340,8 +349,8 @@ fn accelerated_copy_with(
     }
 
     let src_fd = fs::openat(
-        CWD,
-        &from_path,
+        src.dirfd(),
+        src.name(),
         OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )
@@ -350,8 +359,8 @@ fn accelerated_copy_with(
     let size = u64::try_from(src_stat.st_size).unwrap_or(0);
 
     let dst_fd = fs::openat(
-        CWD,
-        &to_path,
+        dst.dirfd(),
+        dst.name(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o644),
     )
@@ -401,7 +410,7 @@ fn accelerated_copy_with(
             Ok(Some(extent)) => extent,
             Ok(None) => break,
             Err((op, e)) => {
-                let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
+                unlink_dst();
                 return Err(rustix_err(op, from, e));
             }
         };
@@ -436,7 +445,7 @@ fn accelerated_copy_with(
                     // progress up to the file's size once this returns
                     // `Copied` (see `sparse_buffered_copy`'s doc comment).
                     if on_progress(n as u64) {
-                        let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
+                        unlink_dst();
                         return Ok(crate::CopyOutcome::Interrupted);
                     }
                 }
@@ -455,23 +464,14 @@ fn accelerated_copy_with(
                     // this is not "can't accelerate," it's "tried and
                     // failed," so it's a genuine error per the trait's
                     // documented buckets.
-                    let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
+                    unlink_dst();
                     return Err(rustix_err("copy_file_range", to, e));
                 }
             }
         }
     }
     if buffered_fallback {
-        return sparse_buffered_copy(
-            &src_fd,
-            &dst_fd,
-            size,
-            from,
-            to,
-            &to_path,
-            on_progress,
-            seek,
-        );
+        return sparse_buffered_copy(&src_fd, &dst_fd, size, from, to, dst, on_progress, seek);
     }
 
     // Extend the destination over a trailing hole (or the whole length of
@@ -481,7 +481,7 @@ fn accelerated_copy_with(
         .map_err(|e| ("fstat(src)", from, e))
         .and_then(|len| fs::ftruncate(&dst_fd, len).map_err(|e| ("ftruncate", to, e)));
     if let Err((op, path, e)) = set_length {
-        let _ = fs::unlinkat(CWD, &to_path, fs::AtFlags::empty());
+        unlink_dst();
         return Err(rustix_err(op, path, e));
     }
     Ok(crate::CopyOutcome::Copied {
@@ -662,16 +662,16 @@ fn sparse_buffered_copy(
     size: u64,
     from: &VPath,
     to: &VPath,
-    to_path: &Path,
+    dst: &Loc,
     on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     seek: SeekFn,
 ) -> Result<crate::CopyOutcome> {
     let fail = |op: &'static str, path: &VPath, e: Errno| -> Box<duet_types::VfsError> {
-        let _ = fs::unlinkat(CWD, to_path, fs::AtFlags::empty());
+        let _ = fs::unlinkat(dst.dirfd(), dst.name(), fs::AtFlags::empty());
         rustix_err(op, path, e)
     };
     let interrupted = || {
-        let _ = fs::unlinkat(CWD, to_path, fs::AtFlags::empty());
+        let _ = fs::unlinkat(dst.dirfd(), dst.name(), fs::AtFlags::empty());
         Ok(crate::CopyOutcome::Interrupted)
     };
 
@@ -791,7 +791,9 @@ mod tests {
             size,
             from,
             to,
-            to_path,
+            &super::Loc::by_path(&VPath::local(
+                duet_types::UnixPathBuf::new(to_path.to_str().unwrap()).unwrap(),
+            )),
             on_progress,
             real_seek,
         )
@@ -1033,10 +1035,16 @@ mod tests {
         let from = vp(dir).join("sparse.src").unwrap();
         let to = vp(dir).join("sparse.dst").unwrap();
         let reported = std::sync::atomic::AtomicU64::new(0);
-        let outcome = accelerated_copy(&from, &to, &|n| {
-            reported.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-            false
-        })
+        let outcome = accelerated_copy(
+            &super::Loc::by_path(&from),
+            &from,
+            &super::Loc::by_path(&to),
+            &to,
+            &|n| {
+                reported.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                false
+            },
+        )
         .unwrap();
 
         let crate::CopyOutcome::Copied { bytes, reflinked } = outcome else {
@@ -1118,7 +1126,14 @@ mod tests {
             .unwrap();
         let from = vp(&dir).join("hole.src").unwrap();
         let to = vp(&dir).join("hole.dst").unwrap();
-        let outcome = accelerated_copy(&from, &to, &|_| false).unwrap();
+        let outcome = accelerated_copy(
+            &super::Loc::by_path(&from),
+            &from,
+            &super::Loc::by_path(&to),
+            &to,
+            &|_| false,
+        )
+        .unwrap();
         let crate::CopyOutcome::Copied { bytes, .. } = outcome else {
             panic!("expected Copied, got {outcome:?}");
         };
@@ -1215,7 +1230,15 @@ mod tests {
         write_sparse_fixture(&dir.path().join("sparse.src"));
         let from = vp(&dir).join("sparse.src").unwrap();
         let to = vp(&dir).join("sparse.dst").unwrap();
-        let outcome = accelerated_copy_with(&from, &to, &|_| false, truncating_seek).unwrap();
+        let outcome = accelerated_copy_with(
+            &super::Loc::by_path(&from),
+            &from,
+            &super::Loc::by_path(&to),
+            &to,
+            &|_| false,
+            truncating_seek,
+        )
+        .unwrap();
         assert!(
             matches!(outcome, crate::CopyOutcome::Copied { .. }),
             "{outcome:?}"
@@ -1243,7 +1266,9 @@ mod tests {
             SPARSE_FIXTURE_LEN,
             &from,
             &to,
-            &dst_path,
+            &super::Loc::by_path(&VPath::local(
+                UnixPathBuf::new(dst_path.to_str().unwrap()).unwrap(),
+            )),
             &|_| false,
             truncating_seek,
         )
@@ -1402,7 +1427,14 @@ mod tests {
         let on_progress =
             |_bytes: u64| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
 
-        let outcome = accelerated_copy(&from, &to, &on_progress).unwrap();
+        let outcome = accelerated_copy(
+            &super::Loc::by_path(&from),
+            &from,
+            &super::Loc::by_path(&to),
+            &to,
+            &on_progress,
+        )
+        .unwrap();
         assert_eq!(outcome, crate::CopyOutcome::Interrupted);
         assert!(
             !dir.path().join("big.dst").exists(),
@@ -1516,7 +1548,14 @@ mod tests {
 
         let from = VPath::local(UnixPathBuf::new(src_path.to_str().unwrap()).unwrap());
         let to = VPath::local(UnixPathBuf::new(dst_path.to_str().unwrap()).unwrap());
-        let outcome = accelerated_copy(&from, &to, &|_| false).unwrap();
+        let outcome = accelerated_copy(
+            &super::Loc::by_path(&from),
+            &from,
+            &super::Loc::by_path(&to),
+            &to,
+            &|_| false,
+        )
+        .unwrap();
         assert_eq!(
             outcome,
             crate::CopyOutcome::Copied {
@@ -1687,7 +1726,14 @@ mod tests {
         let from = VPath::local(UnixPathBuf::new(src_path.to_str().unwrap()).unwrap());
         let to = VPath::local(UnixPathBuf::new(ours_dst.to_str().unwrap()).unwrap());
         let start = std::time::Instant::now();
-        accelerated_copy(&from, &to, &|_| false).unwrap();
+        accelerated_copy(
+            &super::Loc::by_path(&from),
+            &from,
+            &super::Loc::by_path(&to),
+            &to,
+            &|_| false,
+        )
+        .unwrap();
         let ours = start.elapsed();
 
         let cp_dst = dir.path().join("cp.dst");
@@ -1756,7 +1802,14 @@ mod tests {
             false // never cancel
         };
 
-        let outcome = accelerated_copy(&from, &to, &on_progress).unwrap();
+        let outcome = accelerated_copy(
+            &super::Loc::by_path(&from),
+            &from,
+            &super::Loc::by_path(&to),
+            &to,
+            &on_progress,
+        )
+        .unwrap();
         assert_eq!(
             outcome,
             crate::CopyOutcome::Copied {

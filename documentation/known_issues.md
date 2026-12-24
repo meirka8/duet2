@@ -1592,34 +1592,81 @@ the same day.
   Ctrl+F7 (unsorted) keeps the walk's order and nothing moves.
 - **Directory symlinks are listed, never followed**, so a symlinked
   subtree is not shown.
-- **The folders between the panel's folder and an entry are checked, not
-  locked.** Right before F5/F6/F8/Shift+F8, Shift+F6, the attributes and
-  link dialogs plan anything on a flat listing's entries (branch view or
-  fed search results), every folder between the panel's folder and each
-  entry is `lstat`ed, and the operation is refused if one is now a symlink
-  or no longer a folder (`crates/duet-ui/src/flat_source.rs`). The window
-  between that check and the job's own path-based syscalls remains: a
-  folder swapped for a symlink in that window still redirects the job
-  outside the tree. For a job that waits in the queue (F5/F6 "Queued",
-  or behind another job) the window is the whole wait, not milliseconds.
-  The F4 editor's save of a nested file is not checked either. Closing it
-  needs the executor to resolve paths with
-  `openat2(RESOLVE_BENEATH)` (or an `*at` walk from an open directory
-  descriptor) in `duet-vfs` -- a separate change. Paste (Ctrl+V) and drag
-  and drop of items cut or copied from a flat listing are not checked:
-  the clipboard does not remember which listing they came from.
+- **A folder swapped for a symlink after listing is refused, at planning
+  and again at each system call -- except for paste and drag and drop.**
+  Right before F5/F6/F8/Shift+F8, Shift+F6, the attributes and link
+  dialogs plan anything on a flat listing's entries (branch view or fed
+  search results), every folder between the panel's folder and each
+  entry is `lstat`ed, and the operation is refused if one is now a
+  symlink or no longer a folder (`crates/duet-ui/src/flat_source.rs`).
+  The job then records the panel's folder as its source root
+  (`Plan::list_sources_from`), and every step resolves its paths beneath
+  it with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (see "Symlink
+  swap guard" below), so a swap during a queue wait fails the step
+  instead of redirecting it. Paste (Ctrl+V) and drag and drop of items
+  cut or copied from a flat listing are neither checked up front nor
+  rooted at the panel's folder: the clipboard does not remember which
+  listing they came from, so their root is each item's own folder and
+  the folders between the panel's folder and it are not guarded. The F4
+  editor's save of a nested file is not a job and is not guarded
+  either.
 
 **Why deferred:** the AC (a 200k-file tree streams in and stays
 operable) is met and measured (`task.md` T-6.1.13); the rest are TC
-variants and refinements past it, and the `RESOLVE_BENEATH` fix belongs
-in the VFS layer.
+variants and refinements past it.
 
 **To close this out:** Ctrl+Shift+B over the selection (walk each
 selected folder, names relative to the panel's folder); a reread that
 walks into a shadow model and swaps it in once complete; a `branch`
 flag in `session.json`; route the walk through the mount table with B5;
-raw-byte `VPath`s; `RESOLVE_BENEATH` resolution in the executor, and the
-flat root carried through the clipboard.
+raw-byte `VPath`s; the flat root carried through the clipboard (and
+through the F4 editor's save).
+
+## T-3.1.3 / FR-NAV-10: what the symlink swap guard does not cover
+
+**Found during:** the follow-up to T-6.1.13's safety audit (branch
+`feature/phase-6-resolve-beneath`, 2026-12-24), which reproduced F8 of
+`sub/x` deleting the outside file after `sub` became a symlink.
+
+**Behavior:** every plan now records the folders its paths were listed
+from (`Plan::roots`: each source's folder, or the panel's folder for a
+flat listing, and the destination folder). The executor runs the job on
+`FileSystem::confined(roots)`: for a path strictly below a root,
+`LocalFs` opens the entry's folder relative to the root with
+`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`
+(where `openat2` is missing or refused, one `openat(O_PATH | O_DIRECTORY
+| O_NOFOLLOW)` per folder) and acts on the name relative to it. A
+symlink or a non-folder in place of a folder on the way fails the step
+("refused: a folder on the way to it is no longer a folder ...; nothing
+was done", `Fatal`, not retried). What it leaves open:
+
+- **A root is opened by its path.** The user chose that folder; a root
+  that is itself replaced by a symlink is followed (the device guard
+  notices a destination that moved to another drive, not one that moved
+  on the same drive). With nested roots the deepest one applies, so a
+  destination folder inside a flat listing's folder is trusted as a root
+  for the sources below it too.
+- **Paste, drag and drop, and the F4 editor's save** of a flat listing's
+  entries: see the FR-NAV-10 section above.
+- **A folder renamed away between resolving it and the call** is acted
+  in where it now is (it is the folder that was listed); nothing outside
+  that folder is touched.
+- **Archives and remotes** have no confined view (`FileSystem::confined`
+  returns `None`): they resolve their own paths and are not reached
+  through local symlinks. The router forwards the view to each mount.
+- **Without `/proc`** the calls the kernel only offers by path
+  (extended attributes, `statvfs`) fail for a confined path instead of
+  falling back to the unguarded one.
+- **Jobs from journals written before `Plan::roots`** resume and re-run
+  unguarded.
+
+**Why deferred:** each needs something outside the VFS layer (the
+clipboard, the editor, raw-byte paths) or is a deliberate choice (roots
+by path).
+
+**To close this out:** carry the flat root through the clipboard and the
+editor; consider recording a root's identity (`dev`, `ino`) at plan time
+and refusing a root that changed.
 
 ## T-6.1.3 (read): what the zip backend does not do yet
 

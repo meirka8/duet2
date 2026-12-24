@@ -56,13 +56,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use duet_types::{Metadata, Result, Timestamp, VPath};
-use rustix::fs::{
-    self, AtFlags, CWD, Gid, Mode as RustixMode, Timespec, Timestamps, Uid, XattrFlags,
-};
+use rustix::fs::{self, AtFlags, Gid, Mode as RustixMode, Timespec, Timestamps, Uid, XattrFlags};
 use rustix::io::Errno;
 
 use super::guard;
-use super::pathutil::{real_path, rustix_err};
+use super::pathutil::rustix_err;
 use crate::ListFields;
 
 /// The well-known xattr name POSIX ACLs live under (access ACL; there is
@@ -189,9 +187,17 @@ fn omit_timespec() -> Timespec {
 /// position -- exactly the kind of "tricky file" T-5.1.6's own AC
 /// (byte-identical `stat` comparison for a corpus of tricky files) exists
 /// to catch.
+#[cfg(test)]
 pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
+    set_meta_at(&super::beneath::Loc::by_path(p), p, m)
+}
+
+/// [`set_meta`] of `p` acted on where `at` says (by path, or beneath a
+/// job's root: `local::beneath`). The extended attributes, which the
+/// kernel only sets by path, go through [`super::beneath::Loc::path`].
+pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
     guard::assert_not_ui_thread();
-    let path = real_path(p);
+    let path = at.path();
     let mut warnings: Vec<String> = Vec::new();
 
     // 1. Mode. Linux has no `lchmod`; `chmodat` always follows a symlink
@@ -219,8 +225,8 @@ pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
             mode_bits
         };
         fs::chmodat(
-            CWD,
-            &path,
+            at.dirfd(),
+            at.name(),
             RustixMode::from_raw_mode(first),
             AtFlags::empty(),
         )
@@ -274,8 +280,8 @@ pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
     // 2b. The mode exactly as asked (see step 1).
     if let Some(mode_bits) = reapplied_mode {
         fs::chmodat(
-            CWD,
-            &path,
+            at.dirfd(),
+            at.name(),
             RustixMode::from_raw_mode(mode_bits),
             AtFlags::empty(),
         )
@@ -292,7 +298,7 @@ pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
             last_access: m.accessed.map(to_timespec).unwrap_or_else(omit_timespec),
             last_modification: m.modified.map(to_timespec).unwrap_or_else(omit_timespec),
         };
-        fs::utimensat(CWD, &path, &times, AtFlags::SYMLINK_NOFOLLOW)
+        fs::utimensat(at.dirfd(), at.name(), &times, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|e| rustix_err("utimensat", p, e))?;
     }
 
@@ -309,7 +315,7 @@ pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
     if m.uid.is_some() || m.gid.is_some() {
         let uid = m.uid.map(Uid::from_raw);
         let gid = m.gid.map(Gid::from_raw);
-        if let Err(e) = fs::chownat(CWD, &path, uid, gid, AtFlags::SYMLINK_NOFOLLOW) {
+        if let Err(e) = fs::chownat(at.dirfd(), at.name(), uid, gid, AtFlags::SYMLINK_NOFOLLOW) {
             if e == Errno::PERM || e == Errno::ROFS {
                 warnings.push(format!(
                     "ownership could not be set (not privileged, or a read-only \
@@ -336,6 +342,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::local::pathutil::real_path;
+    use rustix::fs::CWD;
 
     fn vp(dir: &TempDir, name: &str) -> VPath {
         VPath::local(UnixPathBuf::new(&format!("{}/{}", dir.path().display(), name)).unwrap())

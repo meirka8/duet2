@@ -97,6 +97,36 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// A view of this backend that will not follow a symbolic link in any
+    /// folder between one of `roots` and an entry below it (the
+    /// symlink-swap guard; design.md §9.3, `docs/crash-safety.md`).
+    ///
+    /// A job is planned from listings: the folders between the folder a
+    /// source was listed in and the source were real folders then. If one
+    /// of them is replaced by a symlink before a step's system call runs,
+    /// a call made by full path follows it and acts outside the tree. In
+    /// the view this returns, every path strictly below a root (the
+    /// deepest one, when roots nest) is resolved relative to that root
+    /// without following a symlink in any folder on the way, and the call
+    /// then acts on the entry's name relative to the folder so opened. A
+    /// symlink (or anything but a folder) in place of such a folder fails
+    /// the call with `Fatal`, and nothing is touched.
+    ///
+    /// The last component of a path keeps the meaning it has here (a
+    /// `remove` of a symlink removes the link, a `stat` with `follow`
+    /// follows it), and a root is resolved by its path, symlinks and all:
+    /// it is the folder the user chose. A path that is a root, or is below
+    /// none, is resolved as by `self`. Roots of other backends are ignored.
+    ///
+    /// `None` (the provided body): the backend cannot resolve this way and
+    /// the caller goes on with `self`. A backend with no symlinks, or one
+    /// that resolves its own paths without following any (an archive),
+    /// has nothing to add.
+    fn confined(&self, roots: &[VPath]) -> Option<std::sync::Arc<dyn FileSystem>> {
+        let _ = roots;
+        None
+    }
+
     /// Streams a directory's contents in chunks, so the panel can render
     /// the first chunk before the last arrives (design.md §9.1).
     ///

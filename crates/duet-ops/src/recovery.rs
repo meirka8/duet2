@@ -250,6 +250,14 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
 /// caller must then *not* close the job's journal: a partial still on
 /// disk, unaccounted for, would never be offered for cleanup again.
 pub async fn discard_orphaned_partials(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<()> {
+    // Removed under the job's own symlink-swap guard (`Plan::roots`): a
+    // folder swapped for a symlink since then fails the removal (and so
+    // keeps the journal) rather than removing a file outside the tree.
+    let confined = match report.plan.roots.is_empty() {
+        true => None,
+        false => fs.confined(&report.plan.root_paths()),
+    };
+    let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
     for (step_index, partial_name) in &report.orphaned_partials {
         // A stale or foreign step index names nothing to delete --
         // `orphaned_partial_path` degrades to `None` for it.

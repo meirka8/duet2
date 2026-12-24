@@ -217,7 +217,24 @@ async fn plan_trash_delete(
             depends_on: Some(write_trash_info_index),
         });
     }
-    Ok(Plan::new(steps, options))
+    // The trash's own folders are written into: destination roots.
+    let mut roots = crate::plan::roots_of(targets, None);
+    for step in &steps {
+        let written = match step {
+            Step::WriteTrashInfo { info_path, .. } => info_path.parent(),
+            Step::Rename { dest, .. } => dest.parent(),
+            _ => None,
+        };
+        if let Some(folder) = written
+            && !roots.iter().any(|r| r.path == folder)
+        {
+            roots.push(crate::JobRoot {
+                path: folder,
+                role: crate::AnchorRole::Destination,
+            });
+        }
+    }
+    Ok(Plan::new(steps, options).with_roots(roots))
 }
 
 /// `std::path::Path` -> `VPath` for a path `duet_platform::trash` produced
@@ -264,7 +281,7 @@ async fn plan_permanent_delete(
             depends_on: None,
         });
     }
-    Ok(Plan::new(steps, options))
+    Ok(Plan::new(steps, options).with_roots(crate::plan::roots_of(targets, None)))
 }
 
 /// Why a write-protected file the user chose to keep is not deleted: the
@@ -329,7 +346,12 @@ pub fn write_protected_targets(
 /// index moves. Linear in the plan's length (a hash set over `keep`).
 pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
     let keep: HashSet<&VPath> = keep.iter().collect();
-    let Plan { steps, options, .. } = plan;
+    let Plan {
+        steps,
+        options,
+        roots,
+        ..
+    } = plan;
     let steps = steps
         .into_iter()
         .map(|step| match step {
@@ -344,7 +366,7 @@ pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
             other => other,
         })
         .collect();
-    Plan::new(steps, options)
+    Plan::new(steps, options).with_roots(roots)
 }
 
 /// `true` for a step [`skip_write_protected`] made: a user's "skip it",

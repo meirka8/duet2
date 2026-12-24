@@ -266,7 +266,8 @@ pub(crate) fn rebuild_subset(
                 .map(DeviceAnchor::forget_device)
                 .collect(),
         )
-        .with_renamed(renamed);
+        .with_renamed(renamed)
+        .with_roots(original.roots.clone());
     plan.claimed = claimed;
     plan
 }
