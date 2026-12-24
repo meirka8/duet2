@@ -229,7 +229,13 @@ async fn plan_trash_delete(
             Step::Rename { dest, .. } => dest.parent(),
             _ => None,
         };
-        if let Some(folder) = written
+        let drive = match step {
+            Step::WriteTrashInfo { info_path: p, .. } | Step::Rename { dest: p, .. } => {
+                crate::trash_restore::drive_root(p)
+            }
+            _ => None,
+        };
+        if let Some(folder) = drive.or(written)
             && !roots.iter().any(|r| r.path == folder)
         {
             roots.push(crate::JobRoot {
