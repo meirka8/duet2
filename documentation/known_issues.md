@@ -652,8 +652,8 @@ keeps its source. What is left:
   files before the next one's. On a remote backend (later) each
   overwriting publish into one folder costs a round trip in series. On
   ext4, btrfs, xfs, f2fs and tmpfs overwrites run in parallel again
-  (`RENAME_EXCHANGE`, above): the same re-copy is 3–15% faster than
-  before #118 and 27–43% faster than with the folder turn.
+  (`RENAME_EXCHANGE`, above): the same re-copy is 3–13% faster than
+  before #118 and 25–46% faster than with the folder turn.
 - **Overwrite by exchange: a file another program moves into the way.**
   A copy that overwrites by `RENAME_EXCHANGE` leaves what it replaced
   under its `.duet-partial-*` name for the instant before that entry is
