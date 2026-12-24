@@ -550,8 +550,9 @@ job-level default, so the choice in the dialog and
 Ask (the default) prompts, any other choice applies without a prompt.
 What remains:
 
-- **Paste (Ctrl+V) and drag-and-drop always ask.** They do not read
+- **Paste (Ctrl+V) always asks.** It does not read
   `operations.default_conflict_policy`; every conflict opens the prompt.
+  (Dragging files into or out of Duet does not exist yet, see T-9.1.12.)
 - **`rename` in settings behaves as `ask`.** The new name is typed into
   the prompt, so there is nothing to apply without one.
 - **A policy from settings that has no dialog key cannot be picked again
@@ -1399,11 +1400,22 @@ note). The visible tab of each panel follows changes other programs
 make to its directory (`panels.auto_refresh`, default on). When the
 shown directory is deleted, renamed away or replaced by a file, the
 panel moves up to the nearest directory that still exists, with the
-cursor on the vanished name if an entry of that name is there, and a
-notice says so (TC's behaviour); one that can no longer be read keeps
+cursor on `..` (never on an entry, not even one of the vanished name:
+a file key already on its way must hit nothing), and a notice says so;
+one that can no longer be read keeps
 its listing, says so once and stops being watched. What live refresh
 does not do:
 
+- **A replaced folder is not always noticed.** If another folder takes
+  the shown one's place under the same name, a reread drops the marks and
+  puts the cursor on `..`. A branch view or a results tab keeps its marks
+  by path instead. A swap in the instant between identifying the folder
+  and listing it goes unnoticed, and so does a replacement with the same
+  modification time and an identical listing, until F2 or a finished job.
+- **Keys typed ahead reach the parent folder.** After the panel moves up
+  by itself, a single file key does nothing, but a movement key followed
+  by a file key acts on the entry it moved to. With delete confirmation
+  on, the dialog names that entry.
 - **It rereads the whole directory, not a diff, and not within 100 ms
   of every change.** `DirectoryModel::apply_diff` (T-3.2.7) is not
   built, so each refresh lists the directory again and rebuilds the
@@ -1478,6 +1490,28 @@ does not do:
 - **`panels.auto_refresh` is read at startup**, like the other panel
   settings; changing it takes effect at the next start. With it off the
   footer says "auto-refresh off".
+
+## T-3.2.5: the cursor takes the place of a file another program deleted
+
+When the file the cursor is on is deleted by another program, the cursor
+stays on its row, which is then another file, as after a delete in Duet.
+A folder emptied and filled again in two steps leaves the cursor on a file
+nobody pointed at, and F8 with `confirm_delete = "never"` deletes that
+one. Two ignored tests in `workspace/tests/fast_keys.rs`
+(`f8_after_files_were_replaced_...`, `f8_while_files_are_replaced_...`)
+show it. A folder that is itself replaced is not affected: there the cursor
+goes to `..`.
+
+## FR-CFG-04: `theme_follow_system = false` has no effect
+
+Duet follows the desktop's light or dark preference whatever
+`appearance.theme_follow_system` says, and `appearance.theme` is not used.
+
+## A small window with stacked panels loses the command line and the F-key bar
+
+At 640x600 with the panels one above the other, the command line and the
+F-key bar are pushed out of the window. A larger window, or panels side by
+side, shows them.
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 
@@ -1695,18 +1729,13 @@ size, modification time, ctime, device and inode are the same.
 ## T-6.1.2: what the archive framework does not do yet
 
 **Found during:** T-6.1.2 (branch `feature/phase-6-archive-framework`,
-2026-12-23, Phase 6 plan B4). Nothing opens archives in the app until the
-panels switch to the router (B5); until then none of this is visible.
+2026-12-23, Phase 6 plan B4). Browsing in the panels came with B5; what
+that does not do yet is the next section.
 
-- **The archive limits are not in `settings.toml` yet.** They are
-  configurable through `duet_archive::ArchiveLimits` (defaults: 1 000 000
-  members, 256 MiB of names, 1 TiB declared total, 1000:1 compression
-  ratio past 64 MiB, 4096-byte paths, 255-byte components, 256 levels);
-  B5 wires them with `vfs.max_nesting`.
-- **Hostile members are hidden, not shown as hidden.** A member with a
-  traversal, absolute, drive-prefixed, NUL-containing or overlong name is
-  left out of the listing and recorded by the index (`rejected()`); the
-  panel does not yet tell the user that some members were left out (B5).
+- **Hostile members are counted, not listed.** A member with a traversal,
+  absolute, drive-prefixed, NUL-containing or overlong name, or shadowed
+  by a later one, is left out. The panel says how many on opening, and the
+  footer keeps the number; which ones is only in the index (`rejected()`).
 - **Case collisions are kept.** `README` and `readme` in one directory
   are distinct names on Linux and both are listed; the index can report
   them (`case_collisions()`), but nothing warns yet when extracting to a
@@ -1743,6 +1772,48 @@ panels switch to the router (B5); until then none of this is visible.
   `ArchiveLimits` to lower that.
 - **`MemFs` (the test backend) follows symlinked parents on the read side
   only.** Its write-side methods still treat them as missing.
+
+## Browsing archives in the panels: what it does not do yet
+
+**Found during:** T-6.1.1 / T-6.1.2 (Phase 6 plan B5), 2026-12-24.
+
+- **Nothing is copied out of or launched from an archive** until B10/B11.
+  F3 and the quick view read members; Enter on one, F5, Ctrl+C, the
+  attributes and the search say that they are not available there.
+- **Folder sizes (Space) are not computed inside an archive.**
+- **Scrolling back a long way in a large compressed member is slow** in
+  the viewer: the member is decompressed again from its start.
+- **After a restart a tab that was in an archive shows the folder the
+  archive is in.**
+- **Password-protected members cannot be opened yet,** and say so: there is
+  no password dialog. PKWARE strong encryption is not supported at all, and
+  has its own message.
+- **An archive that is being written is reopened at growing intervals**
+  (eight times what the last opening took, up to a minute). F2 does not
+  wait.
+- **On a mount whose ctime means "now" but moves in steps,** for example
+  behind an attribute cache, an open archive starts failing with "the
+  archive changed" until it is refreshed (F2). No wrong data is read.
+- **While a tar is open its file is held open,** so another program's
+  unmount of that drive can be refused. Duet's own unmount closes it first.
+- **Zip times without a time zone are shown as stored,** times on disk as
+  UTC, so the same file can differ by the zone's offset.
+- **A command typed while `cd` is still on its way waits for it** and runs
+  in the new folder. If the `cd` fails, is cancelled with Esc or another
+  navigation takes over, or the user has gone to the other panel or tab,
+  the command is not run and stays typed. A line changed meanwhile is
+  not run either.
+- **When an archive goes away by itself** (deleted, or its drive is
+  unmounted) the panel shows the folder it was in with the cursor on `..`,
+  not on the archive, so that a key pressed at that moment hits no file.
+  The same when the history leads to an archive that cannot be opened (any
+  more). Leaving with Backspace puts the cursor on the archive.
+- **When an archive is replaced by another version, its marked files are
+  unmarked,** also those that did not change: only the names could be
+  compared. A notice says so. The cursor stays on its name. A new mode or
+  owner of the file alone keeps the marks.
+- **A notification can cover the right edge of a dialog in a narrow
+  window.** Clicking it, or Esc once the dialog is closed, takes it down.
 
 ## FR-NAV-10 / T-6.1.13: what the branch view does not do yet
 
@@ -1815,9 +1886,8 @@ the same day.
 - **Not persisted.** A tab that showed a branch view comes back after a
   restart as the folder's own listing; entering and leaving it does not
   touch the tab's history (it is the same folder).
-- **Local filesystem only.** The walker works on any `FileSystem`
-  backend, but the panel lists through `LocalFs` until browsing archives
-  and remotes lands (B5, phase 7).
+- **No remotes yet.** The walker works on any `FileSystem`
+  backend and lists archives too; remotes come with phase 7.
 - **Rows move while it streams in when sorted** -- once the user has
   moved the cursor or scrolled. Until then the view stays at the top with
   the cursor on the first file; afterwards new entries are merged into
@@ -1928,8 +1998,7 @@ listings add at planning; forward `confined` through the test wrappers.
 ## T-6.1.3 (read): what the zip backend does not do yet
 
 **Found during:** T-6.1.3 read half (branch `feature/phase-6-zip-read`,
-2026-12-24, Phase 6 plan B6). Not visible until the panels use the router
-(B5). Writing into zip archives is B12.
+2026-12-24, Phase 6 plan B6). Browsable in the panels since B5. Writing into zip archives is B12.
 
 - **Encrypted members: there is no password prompt yet.** Duet can decrypt
   ZipCrypto and WinZip AES members, but nothing in the app asks for the
@@ -2017,8 +2086,7 @@ listings add at planning; forward `confined` through the test wrappers.
 ## T-6.1.4: what the tar family does not do yet
 
 **Found during:** T-6.1.4 (branch `feature/phase-6-tar-family`,
-2026-12-24, Phase 6 plan B7). Not visible in the app until the panels
-switch to the router (B5).
+2026-12-24, Phase 6 plan B7). Browsable in the panels since B5.
 
 - **Solid streams: what the spill cache covers, and what not.**
   zstd frames, xz blocks and bzip2 streams are the only places those
@@ -2084,8 +2152,8 @@ switch to the router (B5).
 - **Indexing a compressed tar decompresses all of it once** (a tar has
   no directory; its headers are between the members), on the blocking
   pool, cancellable. A 2 GiB `.tar.zst` takes ~1.9 s, a 100k-member
-  100 MB `.tar.xz` ~0.7 s (release); the panel shows nothing until it is
-  done (progress reporting comes with B5).
+  100 MB `.tar.xz` ~0.7 s (release); the footer shows the progress, and
+  Esc cancels.
 - **Checkpoint memory.** gzip checkpoints keep a 32 KiB window each,
   at most 16 MiB of windows per archive (about 512; a 2 GiB `.tar.gz` has
   one every ~4 MiB). Each archive keeps at most 8192 checkpoints.

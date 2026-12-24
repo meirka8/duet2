@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use duet_config::MaskHistory;
 use duet_search::NameMask;
 use duet_widgets::input::{Escape, Input, InputEvent, InputState, Position};
+use duet_widgets::layout::ClickOutside as _;
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -45,7 +46,7 @@ use gpui::{
     Styled as _, Subscription, WeakEntity, Window, actions, div, px,
 };
 
-use crate::file_table::FileTable;
+use crate::file_table::{FileTable, MenuListing};
 use crate::workspace::{NoticeLevel, Workspace};
 
 actions!(
@@ -265,6 +266,8 @@ pub(crate) struct MaskDialogState {
     programmatic_value: Option<String>,
     /// The table of the panel that had focus when the dialog opened.
     target: WeakEntity<FileTable>,
+    /// What that table showed then: the mask is for those files.
+    listing: Option<MenuListing>,
     workspace: WeakEntity<Workspace>,
     _subscriptions: Vec<Subscription>,
 }
@@ -295,6 +298,10 @@ impl MaskDialogState {
         input.update(cx, |state, cx| {
             state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
         });
+        let listing = target
+            .read_with(cx, |table, _| table.state().clone())
+            .ok()
+            .map(|state| state.update(cx, |state, cx| MenuListing::of(state.delegate(), cx)));
         Self {
             mode,
             input,
@@ -303,6 +310,7 @@ impl MaskDialogState {
             recall,
             programmatic_value: Some(initial_echo),
             target,
+            listing,
             workspace,
             _subscriptions,
         }
@@ -418,6 +426,25 @@ impl MaskDialogState {
             }
             MaskOutcome::Apply(mask) => mask,
         };
+        if !self.listing.as_ref().is_some_and(|l| l.is_current(cx)) {
+            let _ = self.workspace.update(cx, |ws, cx| {
+                ws.push_pending_notice(
+                    NoticeLevel::Warning,
+                    "The listing changed while the dialog was open; nothing was changed."
+                        .to_string(),
+                    cx,
+                );
+            });
+            self.cancel(window, cx);
+            return;
+        }
+        let reading = self
+            .target
+            .update(cx, |table, cx| table.tell_still_reading(window, cx));
+        if reading.unwrap_or(false) {
+            self.cancel(window, cx);
+            return;
+        }
         let select = self.mode == MaskMode::Select;
         let include_dirs = self.include_dirs;
         let Ok(applied) = self.target.update(cx, |table, cx| {
@@ -571,7 +598,7 @@ pub(crate) fn mask_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_mask_dialog(window, cx);
                 })),
         )

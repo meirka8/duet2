@@ -107,6 +107,7 @@ use gpui::{
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::dialog_job::report_job_outcome;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
+use crate::location::{escape_for_display, shorten_middle};
 use crate::workspace::{NoticeLevel, Workspace};
 
 // This dialog's own three actions. Enter/Escape are the same
@@ -322,17 +323,15 @@ impl DeleteDialogState {
         self.flat = flat;
     }
 
-    /// The headline: a flat listing's single target is named by its path.
+    /// The headline: a single target by its name, in a flat listing by its
+    /// path; several are counted.
     fn headline(&self) -> String {
-        match self
-            .flat
-            .as_ref()
-            .and_then(|flat| single_name(&flat.root, &self.targets))
-        {
-            Some(name) if self.permanent => format!("Delete \u{201c}{name}\u{201d} permanently?"),
-            Some(name) => format!("Move \u{201c}{name}\u{201d} to trash?"),
-            None => delete_title(self.targets.len(), self.permanent),
-        }
+        let name = match (&self.flat, self.targets.as_slice()) {
+            (Some(flat), targets) => single_name(&flat.root, targets),
+            (None, [only]) => only.inner().file_name().map(str::to_string),
+            (None, _) => None,
+        };
+        delete_title(name.as_deref(), self.targets.len(), self.permanent)
     }
 
     /// Where a flat listing's targets come from, and whether it is still
@@ -478,9 +477,7 @@ impl DeleteDialogState {
             let _ = workspace.update(cx, |workspace, cx| {
                 workspace.push_pending_notice(
                     NoticeLevel::Error,
-                    "Can't run the operation: no writable state directory found \
-                     (is $HOME/$XDG_STATE_HOME set?)."
-                        .to_string(),
+                    crate::dialog_job::NO_STATE_DIR.to_string(),
                     cx,
                 );
             });
@@ -707,11 +704,21 @@ impl Focusable for DeleteDialogState {
     }
 }
 
-/// The dialog's headline -- pluralised exactly the way
-/// `CopyMoveDialogState::render`'s own `"{verb} {n} item{s} to:"` is. A
-/// free function so it's unit-testable without a GPUI harness, same
+/// The dialog's headline: names the target if there is one, else counts
+/// them. A free function so it's unit-testable without a GPUI harness, same
 /// reasoning as `conflict_dialog::hash_line`.
-fn delete_title(count: usize, permanent: bool) -> String {
+fn delete_title(name: Option<&str>, count: usize, permanent: bool) -> String {
+    /// Characters of a name shown: about two lines of the dialog.
+    const NAME: usize = 56;
+    if let Some(name) = name {
+        let name = escape_for_display(name);
+        let name = shorten_middle(&name, NAME);
+        return if permanent {
+            format!("Delete \u{201c}{name}\u{201d} permanently?")
+        } else {
+            format!("Move \u{201c}{name}\u{201d} to trash?")
+        };
+    }
     let plural = if count == 1 { "" } else { "s" };
     if permanent {
         format!("Delete {count} item{plural} permanently?")
@@ -1085,15 +1092,43 @@ mod tests {
     // -- delete_title -----------------------------------------------------
 
     #[test]
-    fn delete_title_distinguishes_trash_from_permanent() {
-        assert_eq!(delete_title(1, false), "Move 1 item to trash?");
-        assert_eq!(delete_title(1, true), "Delete 1 item permanently?");
+    fn delete_title_names_a_single_target() {
+        let title = |name: &str, permanent| delete_title(Some(name), 1, permanent);
+        assert_eq!(
+            title("a.txt", false),
+            "Move \u{201c}a.txt\u{201d} to trash?"
+        );
+        assert_eq!(
+            title("a.txt", true),
+            "Delete \u{201c}a.txt\u{201d} permanently?"
+        );
+        // A name cannot break the line or show as another.
+        assert_eq!(
+            title("a\n\u{202e}txt.exe", false),
+            "Move \u{201c}a\\n\\u{202e}txt.exe\u{201d} to trash?"
+        );
     }
 
     #[test]
-    fn delete_title_pluralises_beyond_one_item() {
-        assert_eq!(delete_title(3, false), "Move 3 items to trash?");
-        assert_eq!(delete_title(0, true), "Delete 0 items permanently?");
+    fn delete_title_keeps_both_ends_of_a_long_name() {
+        let name = format!("report-{}-final.tar.gz", "x".repeat(200));
+        let title = delete_title(Some(&name), 1, true);
+        assert!(title.starts_with("Delete \u{201c}report-"), "{title}");
+        assert!(title.contains('\u{2026}'), "{title}");
+        assert!(
+            title.ends_with("-final.tar.gz\u{201d} permanently?"),
+            "{title}"
+        );
+        assert!(title.chars().count() < 90, "{title}");
+        // Characters, not bytes.
+        let title = delete_title(Some(&"\u{65e5}".repeat(200)), 1, false);
+        assert!(title.chars().count() < 90, "{title}");
+    }
+
+    #[test]
+    fn delete_title_counts_several() {
+        assert_eq!(delete_title(None, 3, false), "Move 3 items to trash?");
+        assert_eq!(delete_title(None, 3, true), "Delete 3 items permanently?");
     }
 
     // -- non_empty_warning --------------------------------------------------

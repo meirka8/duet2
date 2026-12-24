@@ -28,6 +28,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{App, Context, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce};
 use gpui::{SharedString, Styled as _, Task, WeakEntity, Window, div, px};
 
+use crate::location::escape_for_display;
 use crate::workspace::Workspace;
 
 /// One rendered row: the entry's label (or, absent one, its path),
@@ -45,15 +46,12 @@ pub(crate) struct HotlistRow {
 
 impl HotlistRow {
     fn new(ix: usize, entry: &HotlistEntry) -> Self {
-        let display_name = entry
-            .label
-            .clone()
-            .unwrap_or_else(|| entry.path.clone())
-            .into();
+        // A folder in an archive has a name its maker chose.
+        let path = SharedString::new(escape_for_display(&entry.path));
         Self {
             ix,
-            display_name,
-            path: entry.path.clone().into(),
+            display_name: entry.label.clone().map_or_else(|| path.clone(), Into::into),
+            path,
             selected: false,
         }
     }

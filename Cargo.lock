@@ -1814,6 +1814,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
+ "duet-archive",
  "duet-bench",
  "duet-commands",
  "duet-config",
@@ -1865,6 +1866,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui-component",
+ "resvg",
 ]
 
 [[package]]

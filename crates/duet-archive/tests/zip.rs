@@ -369,6 +369,26 @@ async fn zip_slip_names_are_rejected() {
 }
 
 #[tokio::test]
+async fn a_member_for_the_root_folder_is_not_left_out() {
+    let idx = parse(&zip(&[
+        M::file(b"./", b""),
+        M::file(b".\\", b"").dos(),
+        M::file(b"./a", b"a"),
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(root_names(&idx), vec!["a"]);
+    assert_eq!(idx.rejected_total(), 0);
+    let bad = [
+        M::file(b".", b"x"),
+        M::file(b"../", b""),
+        M::file(b"/", b""),
+    ];
+    let idx = parse(&zip(&bad)).await.unwrap();
+    assert_eq!(idx.rejected_total(), 3);
+}
+
+#[tokio::test]
 async fn duplicates_keep_the_last_and_case_collisions_are_reported() {
     let w = World::plain();
     let bytes = zip(&[

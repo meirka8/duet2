@@ -8,13 +8,13 @@
 //! `QueueManager::resume_queue`. This module is what the user sees in
 //! between:
 //!
-//! - one persistent warning toast (no autohide, a fixed notification id,
-//!   so a second full job replaces it rather than stacking a second one)
-//!   that names the filesystem that ran out of space and says how to
-//!   resume; clicking it opens the operation manager;
-//! - a banner at the top of the operation manager carrying the same
-//!   information for as long as the queue stays paused, since a toast can
-//!   be dismissed;
+//! - a banner at the top of the operation manager, for as long as the queue
+//!   stays paused, that names the filesystem that ran out of space and says
+//!   how to resume;
+//! - while the manager is closed, one persistent warning toast in its place
+//!   (no autohide, a fixed notification id, so a second full job replaces it
+//!   rather than stacking a second one) with the same information; clicking
+//!   it opens the manager. The two are never shown together;
 //! - the `ops.queue.resume_all` command (`Shift+R` in the operation
 //!   manager, or the palette), which calls `resume_queue` and takes both
 //!   down.
@@ -38,20 +38,12 @@ use std::path::{Path, PathBuf};
 
 use duet_types::VPath;
 use duet_widgets::layout::WindowExt as _;
-use duet_widgets::toast::Notification;
+use duet_widgets::toast;
 use gpui::{App, Window};
 
 /// The type whose `TypeId` identifies the one out-of-space toast, so it
 /// can be replaced and removed by id (`Notification::id`).
 pub(crate) struct SpacePauseNotice;
-
-/// What [`SpacePause::apply_pending`] still has to do to the toast on the
-/// next render, the first moment with a live `Window`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoticeChange {
-    Show,
-    Hide,
-}
 
 /// The workspace's record of the queue-wide space pause. Set by
 /// `JobEvent::QueuePausedForSpace`, cleared only by the workspace's own
@@ -64,7 +56,10 @@ pub(crate) struct SpacePause {
     /// ran out of space during this pause, in the order they were
     /// resolved, without duplicates.
     filesystems: Vec<String>,
-    pending: Option<NoticeChange>,
+    /// The toast does not say what it should (or is not shown yet).
+    outdated: bool,
+    /// The toast was put up and not taken down since.
+    shown: bool,
     /// Bumped by every [`Self::clear`]; a lookup started in an earlier
     /// pause carries an older value and is ignored.
     generation: u64,
@@ -83,7 +78,7 @@ impl SpacePause {
     pub(crate) fn begin(&mut self) -> u64 {
         if !self.paused {
             self.paused = true;
-            self.pending = Some(NoticeChange::Show);
+            self.outdated = true;
         }
         self.generation
     }
@@ -99,18 +94,15 @@ impl SpacePause {
             && !self.filesystems.contains(&name)
         {
             self.filesystems.push(name);
-            self.pending = Some(NoticeChange::Show);
+            self.outdated = true;
         }
     }
 
     /// The queue was resumed: forget the pause and take the toast down.
     pub(crate) fn clear(&mut self) {
-        let was_paused = std::mem::take(&mut self.paused);
+        self.paused = false;
         self.filesystems.clear();
         self.generation = self.generation.wrapping_add(1);
-        if was_paused {
-            self.pending = Some(NoticeChange::Hide);
-        }
     }
 
     /// The toast's text: what happened, where, and how to resume.
@@ -147,13 +139,28 @@ impl SpacePause {
         })
     }
 
-    /// Shows, replaces or removes the toast. Called from
-    /// `Workspace::render`, the first place with a live `Window` after an
-    /// event arrived on the queue's (window-less) consumer task.
-    pub(crate) fn apply_pending(&mut self, window: &mut Window, cx: &mut App) {
-        match self.pending.take() {
-            Some(NoticeChange::Show) => {
-                let note = Notification::warning(self.notice_text())
+    /// Shows, replaces or removes the toast: `Some(true)` to show it now,
+    /// `Some(false)` to take it down.
+    fn notice_change(&mut self, manager_open: bool) -> Option<bool> {
+        let wanted = self.paused && !manager_open;
+        if wanted && (self.outdated || !self.shown) {
+            (self.shown, self.outdated) = (true, false);
+            return Some(true);
+        }
+        if !wanted && std::mem::take(&mut self.shown) {
+            return Some(false);
+        }
+        None
+    }
+
+    /// Brings the toast in line with the pause; the operation manager, when
+    /// open, says the same in its banner. Called from `Workspace::render`,
+    /// the first place with a live `Window` after an event arrived on the
+    /// queue's (window-less) consumer task.
+    pub(crate) fn sync_notice(&mut self, manager_open: bool, window: &mut Window, cx: &mut App) {
+        match self.notice_change(manager_open) {
+            Some(true) => {
+                let note = toast::warning(self.notice_text())
                     .id::<SpacePauseNotice>()
                     .autohide(false)
                     .on_click(|_, window, cx| {
@@ -162,7 +169,7 @@ impl SpacePause {
                     });
                 window.push_notification(note, cx);
             }
-            Some(NoticeChange::Hide) => window.remove_notification::<SpacePauseNotice>(cx),
+            Some(false) => window.remove_notification::<SpacePauseNotice>(cx),
             None => {}
         }
     }
@@ -245,14 +252,11 @@ mod tests {
         assert_eq!(pause.banner_text(), None);
         let generation = pause.begin();
         assert!(pause.banner_text().unwrap().contains("destination disk"));
-        assert_eq!(
-            pause.pending,
-            Some(NoticeChange::Show),
-            "the generic toast shows before any lookup returns"
-        );
-        pause.pending = None;
+        // The generic toast shows before any lookup returns.
+        assert_eq!(pause.notice_change(false), Some(true));
         assert_eq!(pause.begin(), generation);
-        assert_eq!(pause.pending, None, "a second report does not re-show it");
+        // A second report does not show it again.
+        assert_eq!(pause.notice_change(false), None);
         pause.resolved(generation, Some("/mnt/a".to_string()));
         pause.resolved(generation, Some("/mnt/a".to_string()));
         pause.resolved(generation, Some("/mnt/b".to_string()));
@@ -261,10 +265,14 @@ mod tests {
                 .notice_text()
                 .starts_with("No space left on /mnt/a, /mnt/b.")
         );
-        assert_eq!(pause.pending, Some(NoticeChange::Show));
+        assert_eq!(pause.notice_change(false), Some(true));
+        // The manager's banner says it: never both.
+        assert_eq!(pause.notice_change(true), Some(false));
+        assert_eq!(pause.notice_change(true), None);
+        assert_eq!(pause.notice_change(false), Some(true));
         pause.clear();
         assert!(!pause.is_paused());
-        assert_eq!(pause.pending, Some(NoticeChange::Hide));
+        assert_eq!(pause.notice_change(false), Some(false));
         assert_eq!(pause.banner_text(), None);
     }
 
@@ -273,9 +281,8 @@ mod tests {
         let mut pause = SpacePause::default();
         let stale = pause.begin();
         pause.clear();
-        pause.pending = None;
         pause.resolved(stale, Some("/mnt/a".to_string()));
-        assert_eq!(pause.pending, None);
+        assert_eq!(pause.notice_change(false), None);
         assert!(pause.filesystems.is_empty());
         // Nor in a later pause.
         let current = pause.begin();
