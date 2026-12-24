@@ -86,6 +86,7 @@ use gpui::{
 };
 
 use crate::dialog_job::{focus_at_end, report_job_outcome, spawn_plan_and_enqueue};
+use crate::flat_source::FlatSource;
 use crate::workspace::{NoticeLevel, Workspace};
 
 /// Splits an entry name into the editable stem and the fixed extension --
@@ -146,10 +147,18 @@ pub(crate) struct RenameDialogState {
     queue: Arc<QueueManager>,
     state_dir: Option<PathBuf>,
     conflict_resolver: Arc<dyn ConflictResolver>,
+    /// T-6.1.13: the flat listing the target comes from, if any: its
+    /// folders are checked before planning (`crate::flat_source`).
+    flat: Option<FlatSource>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl RenameDialogState {
+    /// T-6.1.13: see the `flat` field.
+    pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
+        self.flat = flat;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         source: VPath,
@@ -182,6 +191,7 @@ impl RenameDialogState {
             queue,
             state_dir,
             conflict_resolver,
+            flat: None,
             _subscriptions,
         }
     }
@@ -305,6 +315,7 @@ impl RenameDialogState {
             self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
+            self.flat.clone().map(|flat| (flat, vec![source.clone()])),
             move |_fs| async move { plan_rename_in_place(&source, &new_name, PlanOptions::default()) },
         );
         let workspace = self.workspace.clone();

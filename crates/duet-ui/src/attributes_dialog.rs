@@ -107,6 +107,7 @@ use gpui::{
 
 use crate::dialog_job::{report_job_outcome, spawn_plan_and_enqueue};
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
+use crate::flat_source::FlatSource;
 use crate::workspace::{NoticeLevel, Workspace};
 
 // This dialog's one option. `Ctrl+R` is **this codebase's own reasonable
@@ -208,10 +209,18 @@ pub(crate) struct AttributesDialogState {
     /// Keeps all six subscriptions (a `PressEnter` on each of the four
     /// fields, plus the two mirrored `Change` syncs) alive for as long as
     /// this view exists.
+    /// T-6.1.13: the flat listing the target comes from, if any: its
+    /// folders are checked before planning (`crate::flat_source`).
+    flat: Option<FlatSource>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AttributesDialogState {
+    /// T-6.1.13: see the `flat` field.
+    pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
+        self.flat = flat;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         targets: Vec<VPath>,
@@ -298,6 +307,7 @@ impl AttributesDialogState {
             queue,
             state_dir,
             conflict_resolver,
+            flat: None,
             _subscriptions,
         }
     }
@@ -569,6 +579,7 @@ impl AttributesDialogState {
             // here would only mean this call site silently missing out if
             // `SetMeta` ever grows one.
             self.conflict_resolver.clone(),
+            self.flat.clone().map(|flat| (flat, targets.clone())),
             move |fs| async move { plan_attributes(fs.as_ref(), &targets, patch, recursive).await },
         );
         let workspace = self.workspace.clone();

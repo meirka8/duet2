@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use duet_types::{EntryId, EntryKind};
+use duet_types::{EntryId, EntryKind, Metadata};
 use roaring::RoaringBitmap;
 
 use crate::diff::DirDiffBatch;
@@ -156,6 +156,9 @@ pub struct DirectoryModel {
     /// directories the user asked about. A fresh listing starts empty.
     dir_sizes: HashMap<u32, u64>,
     cursor: Option<EntryId>,
+    /// Bumped whenever the selection changes -- what lets a caller tell
+    /// that someone else (the user) changed it since it last looked.
+    selection_revision: u64,
     /// Bumped on every mutation (population, sort, filter, watch-driven
     /// update). Cheap diffing and stale-batch detection (see
     /// `DirDiffBatch`) both hinge on this monotonically increasing.
@@ -179,6 +182,7 @@ impl DirectoryModel {
             selected_dirs: 0,
             dir_sizes: HashMap::new(),
             cursor: None,
+            selection_revision: 0,
             generation: 0,
         }
     }
@@ -230,6 +234,12 @@ impl DirectoryModel {
         }
     }
 
+    /// Changes whenever the selection does (any select, deselect or
+    /// clear that changed something).
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
     pub fn is_selected(&self, id: EntryId) -> bool {
         self.selection.contains(id.index())
     }
@@ -250,6 +260,7 @@ impl DirectoryModel {
     }
 
     fn count_in(&mut self, id: EntryId) {
+        self.selection_revision += 1;
         if self.entries.kind(id) == EntryKind::Directory {
             self.selected_dirs += 1;
             self.selected_bytes += self.dir_size(id).unwrap_or(0);
@@ -259,6 +270,7 @@ impl DirectoryModel {
     }
 
     fn count_out(&mut self, id: EntryId) {
+        self.selection_revision += 1;
         if self.entries.kind(id) == EntryKind::Directory {
             self.selected_dirs -= 1;
             self.selected_bytes -= self.dir_size(id).unwrap_or(0);
@@ -407,6 +419,9 @@ impl DirectoryModel {
     }
 
     pub fn clear_selection(&mut self) {
+        if !self.selection.is_empty() {
+            self.selection_revision += 1;
+        }
         self.selection.clear();
         self.selected_bytes = 0;
         self.selected_dirs = 0;
@@ -515,6 +530,61 @@ impl DirectoryModel {
         self.generation += 1;
     }
 
+    /// T-6.1.13: appends `batch` to the listing and merges it into the
+    /// current order -- the new entries' keys built and sorted on their
+    /// own, then one `O(n)` merge pass over `full_order` (and `order`,
+    /// through the active filter) -- instead of re-sorting the whole
+    /// listing per batch, which is what keeps a 200k-entry branch view
+    /// cheap to stream in. The entries already listed keep their relative
+    /// order, ids, selection and cursor. Returns the id of the first new
+    /// entry (every id from it on is new). A model never sorted yet is
+    /// sorted in full instead.
+    pub fn extend_sorted<'a>(
+        &mut self,
+        batch: impl IntoIterator<Item = (&'a str, &'a Metadata)>,
+    ) -> u32 {
+        let start = self.entries.len() as u32;
+        for (name, metadata) in batch {
+            self.entries.push(name, metadata);
+        }
+        let end = self.entries.len() as u32;
+        if start == end {
+            return start;
+        }
+        let Some(mut keys) = self.sort_keys.take() else {
+            self.resort();
+            return start;
+        };
+        let options = self.sort_options;
+        self.sorter
+            .extend_keys(&mut keys, &self.entries, options.column);
+        let mut fresh: Vec<u32> = (start..end).collect();
+        sort::sort_order(&mut fresh, &keys, &self.entries, options);
+        let cmp = |a: u32, b: u32| sort::compare(a, b, &keys, &self.entries, options);
+        self.full_order = merge_sorted(&self.full_order, &fresh, cmp);
+        self.order = match &self.filter {
+            None => self.full_order.clone(),
+            Some(spec) => {
+                let visible: Vec<u32> = fresh
+                    .iter()
+                    .copied()
+                    .filter(|&ix| {
+                        let id = EntryId::new(ix);
+                        spec.matches(
+                            self.entries.name(id),
+                            self.entries.flags(id).hidden(),
+                            self.entries.kind(id),
+                        )
+                    })
+                    .collect();
+                merge_sorted(&self.order, &visible, cmp)
+            }
+        };
+        self.sort_keys = Some(keys);
+        self.generation += 1;
+        start
+    }
+
     /// Drops any selected id that has since been tombstoned (e.g. a watch-
     /// driven delete, once T-3.2.7 wires diffs through here), keeping
     /// `selected_bytes` from silently drifting away from the truth. `O(k)`
@@ -601,11 +671,231 @@ impl Default for DirectoryModel {
     }
 }
 
+/// Merges two runs sorted by `cmp` into one; on ties `old`'s entries come
+/// first. Each of `fresh`'s entries finds its place in what is left of
+/// `old` by galloping (exponential, then binary search) from where the
+/// previous one went, so the cost is at most `O(k log n)` comparisons
+/// for `k` fresh entries -- far fewer when they cluster, as a walk's
+/// batch does (one folder's files sort next to each other) -- plus one
+/// `O(n)` copy. A comparison (collation keys in separate allocations) is
+/// far dearer than copying an index.
+fn merge_sorted(
+    old: &[u32],
+    fresh: &[u32],
+    mut cmp: impl FnMut(u32, u32) -> std::cmp::Ordering,
+) -> Vec<u32> {
+    use std::cmp::Ordering;
+    let mut out = Vec::with_capacity(old.len() + fresh.len());
+    let mut i = 0;
+    for &f in fresh {
+        let rest = &old[i..];
+        // `f` goes before the first old entry it is less than.
+        let mut before = |o: u32| cmp(f, o) == Ordering::Less;
+        let mut hi = 1;
+        while hi <= rest.len() && !before(rest[hi - 1]) {
+            hi *= 2;
+        }
+        let lo = hi / 2;
+        let hi = hi.min(rest.len());
+        let step = lo + rest[lo..hi].partition_point(|&o| !before(o));
+        out.extend_from_slice(&rest[..step]);
+        out.push(f);
+        i += step;
+    }
+    out.extend_from_slice(&old[i..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use duet_types::{EntryKind, Metadata};
 
     use super::*;
+
+    /// Deterministic pseudo-random entries for the merge tests.
+    fn streamed(n: usize, seed: u64) -> Vec<(String, Metadata)> {
+        let mut x = seed;
+        (0..n)
+            .map(|i| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let kind = if x.is_multiple_of(7) {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::File
+                };
+                let mut meta = Metadata::minimal(kind);
+                meta.size = (x >> 20) % 50;
+                meta.mode = Some(0o600 | ((((x >> 44) % 4) as u32) * 0o011));
+                meta.modified = Some(duet_types::Timestamp {
+                    secs: ((x >> 30) % 9) as i64,
+                    nanos: 0,
+                });
+                let ext = ["rs", "txt", "", "md"][(x >> 40) as usize % 4];
+                let name = if ext.is_empty() {
+                    format!("d{}/f{}", (x >> 8) % 13, i)
+                } else {
+                    format!("d{}/F{}.{ext}", (x >> 8) % 13, (x >> 12) % 997)
+                };
+                // Names stay unique: the index makes them so.
+                (format!("{name}_{i}"), meta)
+            })
+            .collect()
+    }
+
+    fn sorted_in_one_go(entries: &[(String, Metadata)], options: SortOptions) -> Vec<String> {
+        let mut model = DirectoryModel::new();
+        for (name, meta) in entries {
+            model.entries_mut().push(name, meta);
+        }
+        model.set_sort_options(options);
+        model.ordered_names().map(|(_, n)| n.to_string()).collect()
+    }
+
+    #[test]
+    fn extend_sorted_matches_a_full_sort_for_every_column() {
+        let entries = streamed(700, 42);
+        for column in [
+            SortColumn::Name,
+            SortColumn::Extension,
+            SortColumn::Size,
+            SortColumn::Modified,
+            SortColumn::Kind,
+            SortColumn::Attributes,
+            SortColumn::Unsorted,
+        ] {
+            for ascending in [true, false] {
+                for (natural, case_sensitive, dirs_first) in [
+                    (true, false, true),
+                    (false, true, false),
+                    (true, true, false),
+                    (false, false, true),
+                ] {
+                    let options = SortOptions {
+                        column,
+                        ascending,
+                        natural,
+                        case_sensitive,
+                        dirs_first,
+                    };
+                    let mut model = DirectoryModel::new();
+                    model.set_sort_options(options);
+                    for chunk in entries.chunks(97) {
+                        model.extend_sorted(chunk.iter().map(|(n, m)| (n.as_str(), m)));
+                    }
+                    let streamed: Vec<String> =
+                        model.ordered_names().map(|(_, n)| n.to_string()).collect();
+                    assert_eq!(streamed, sorted_in_one_go(&entries, options), "{options:?}");
+                }
+            }
+        }
+    }
+
+    /// A sort change part-way through (the user pressing Ctrl+F6 while a
+    /// branch view streams in): later batches merge into the new order.
+    #[test]
+    fn extend_sorted_after_a_sort_change_merges_into_the_new_order() {
+        let entries = streamed(500, 3);
+        let mut model = DirectoryModel::new();
+        model.set_sort_options(SortOptions::default());
+        model.extend_sorted(entries[..200].iter().map(|(n, m)| (n.as_str(), m)));
+        let by_size = SortOptions {
+            column: SortColumn::Size,
+            ascending: false,
+            ..SortOptions::default()
+        };
+        model.set_sort_options(by_size);
+        for chunk in entries[200..].chunks(64) {
+            model.extend_sorted(chunk.iter().map(|(n, m)| (n.as_str(), m)));
+        }
+        let streamed: Vec<String> = model.ordered_names().map(|(_, n)| n.to_string()).collect();
+        assert_eq!(streamed, sorted_in_one_go(&entries, by_size));
+    }
+
+    #[test]
+    fn extend_sorted_keeps_selection_cursor_and_filter() {
+        let entries = streamed(300, 7);
+        let mut model = DirectoryModel::new();
+        model.set_sort_options(SortOptions::default());
+        model.extend_sorted(entries[..100].iter().map(|(n, m)| (n.as_str(), m)));
+        let picked = EntryId::new(5);
+        model.select(picked);
+        model.set_cursor(Some(EntryId::new(9)));
+        model.set_filter(Some(FilterSpec {
+            show_hidden: true,
+            quick_filter: Some("rs".into()),
+            mask: None,
+        }));
+        let first_new = model.extend_sorted(entries[100..].iter().map(|(n, m)| (n.as_str(), m)));
+        assert_eq!(first_new, 100);
+        assert!(model.is_selected(picked));
+        assert_eq!(model.selection().len(), 1);
+        assert_eq!(model.cursor(), Some(EntryId::new(9)));
+        assert_eq!(model.full_order().len(), 300);
+        // The filter applies to the new entries too, in sorted order
+        // (directories pass a quick filter).
+        let names: Vec<&str> = model.ordered_names().map(|(_, n)| n).collect();
+        let is_dir = |name: &str| {
+            entries
+                .iter()
+                .any(|(n, m)| n == name && m.kind == EntryKind::Directory)
+        };
+        let expected: Vec<String> = sorted_in_one_go(&entries, SortOptions::default())
+            .into_iter()
+            .filter(|n| n.contains("rs") || is_dir(n))
+            .collect();
+        assert!(expected.len() < 300);
+        assert_eq!(names, expected);
+    }
+
+    /// T-6.1.13's measured numbers: streaming 200k entries in batches of
+    /// 2048 by merging versus re-sorting the whole listing per batch.
+    /// Printed (`--nocapture`); asserted only under `--release`, where
+    /// the merge path must stay far cheaper than one full re-sort per
+    /// batch.
+    #[test]
+    fn streaming_200k_entries_by_merge_is_cheap_per_batch() {
+        const N: usize = 200_000;
+        const BATCH: usize = 2048;
+        let entries: Vec<(String, Metadata)> = (0..N)
+            .map(|i| {
+                (
+                    format!(
+                        "dir{:03}/sub{:02}/file_{i:07}.txt",
+                        (i * 7919) % 997,
+                        i % 37
+                    ),
+                    Metadata::minimal(EntryKind::File),
+                )
+            })
+            .collect();
+        let mut model = DirectoryModel::new();
+        model.set_sort_options(SortOptions::default());
+        let mut worst = std::time::Duration::ZERO;
+        let started = std::time::Instant::now();
+        for chunk in entries.chunks(BATCH) {
+            let t = std::time::Instant::now();
+            model.extend_sorted(chunk.iter().map(|(n, m)| (n.as_str(), m)));
+            worst = worst.max(t.elapsed());
+        }
+        let total = started.elapsed();
+        assert_eq!(model.order().len(), N);
+
+        let t = std::time::Instant::now();
+        model.set_sort_options(SortOptions::default());
+        let full = t.elapsed();
+        println!(
+            "extend_sorted 200k in {BATCH}-entry batches: total {total:?}, worst batch {worst:?}; \
+             one full re-sort of 200k: {full:?}"
+        );
+        if !cfg!(debug_assertions) {
+            assert!(
+                worst < full,
+                "a merged batch ({worst:?}) must cost less than a full re-sort ({full:?})"
+            );
+        }
+    }
 
     #[test]
     fn new_model_is_empty_with_no_cursor() {

@@ -33,7 +33,7 @@ use gpui::{
 
 use crate::columns::ColumnLayoutStore;
 use crate::file_table::{
-    FileTable, FileTableEvent, FileTableSettings, LockedNavigationHandler, TabRestore,
+    FedKind, FileTable, FileTableEvent, FileTableSettings, LockedNavigationHandler, TabRestore,
 };
 use crate::live_refresh::PanelWatch;
 use crate::view_mode::ViewMode;
@@ -1050,7 +1050,9 @@ fn tab_label(tab: &TabEntry, cx: &App) -> SharedString {
     let table = tab.table.read(cx);
     let here = match table.fed_listing() {
         // T-5.3.7: a fed search result set.
-        Some(fed) => format!("Search: {}", fed.label),
+        Some(fed) if fed.kind == FedKind::Search => format!("Search: {}", fed.label),
+        // T-6.1.13: a branch view of the tab's directory.
+        Some(_) => format!("Branch: {}", dir_label(table.current_dir())),
         None => dir_label(table.current_dir()),
     };
     match &tab.lock {
@@ -1198,6 +1200,9 @@ mod tests {
             default_view: ViewMode::Full,
             remember_view_per_tab: true,
             auto_refresh: true,
+            branch_show_hidden: false,
+            branch_cross_filesystems: false,
+            branch_max_entries: 2_000_000,
         };
         let mut panel_cell: Option<Entity<Panel>> = None;
         let (_root, vcx) = cx.add_window_view(|window, cx| {

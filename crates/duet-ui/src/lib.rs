@@ -28,6 +28,7 @@ mod delete_dialog;
 mod dialog_job;
 mod drive_menu;
 pub mod file_table;
+mod flat_source;
 mod function_bar;
 mod hotlist;
 pub mod icons;

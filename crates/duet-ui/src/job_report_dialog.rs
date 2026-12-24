@@ -282,6 +282,7 @@ impl JobReportDialogState {
             self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
+            None,
             move |_fs| async move { Ok(plan) },
         );
         let workspace = self.workspace.clone();

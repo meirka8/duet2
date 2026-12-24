@@ -2626,6 +2626,11 @@ impl Workspace {
                 table.update(cx, |table, cx| table.reread_current_dir(true, cx));
                 true
             }
+            "panel.branch_view" => {
+                let table = panel.read(cx).active_table().clone();
+                table.update(cx, |table, cx| table.toggle_branch_view(cx));
+                true
+            }
             "sel.same_name" | "sel.same_extension" => {
                 let f = if id.as_str() == "sel.same_name" {
                     file_table::FileTableDelegate::select_same_name
@@ -3721,8 +3726,9 @@ impl Workspace {
         // loop).
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
         let conflict_choice = self.default_conflict_choice;
+        let flat = crate::flat_source::FlatSource::of(source_table.read(cx));
         let state = cx.new(|cx| {
-            CopyMoveDialogState::new(
+            let mut state = CopyMoveDialogState::new(
                 kind,
                 sources,
                 initial_destination,
@@ -3734,7 +3740,9 @@ impl Workspace {
                 conflict_choice,
                 window,
                 cx,
-            )
+            );
+            state.set_flat_source(flat);
+            state
         });
         self.copy_move_dialog = Some(state);
         cx.notify();
@@ -3809,6 +3817,7 @@ impl Workspace {
         };
         let source_table = source_panel.read(cx).active_table().clone();
         let current_dir = source_table.read(cx).current_dir().to_path_buf();
+        let flat = crate::flat_source::FlatSource::of(source_table.read(cx));
         let (names, dir_names) = {
             let table_state = source_table.read(cx).state().read(cx);
             let delegate = table_state.delegate();
@@ -3849,21 +3858,29 @@ impl Workspace {
         }
 
         let permanent = permanent_forced || self.delete_default_permanent;
-        let policy = self.confirm_delete.clone();
+        // T-6.1.13: while a branch view is still listing, the row under the
+        // cursor can change from one batch to the next -- always confirm,
+        // naming what goes, whatever `confirm_delete` says.
+        let policy = if flat.as_ref().is_some_and(|f| f.still_listing) {
+            "always".to_string()
+        } else {
+            self.confirm_delete.clone()
+        };
 
         if policy == "never" {
-            self.start_delete_job(targets, permanent, permanent_forced, window, cx);
+            self.start_delete_job(targets, permanent, permanent_forced, flat, window, cx);
             return;
         }
         if dir_targets.is_empty() {
             if policy == "non_empty_dirs" {
-                self.start_delete_job(targets, permanent, permanent_forced, window, cx);
+                self.start_delete_job(targets, permanent, permanent_forced, flat, window, cx);
             } else {
                 self.show_delete_dialog(
                     targets,
                     permanent,
                     permanent_forced,
                     Vec::new(),
+                    flat,
                     window,
                     cx,
                 );
@@ -3889,13 +3906,21 @@ impl Workspace {
                 let non_empty = rx.await.unwrap_or_default();
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
                     if non_empty.is_empty() && policy == "non_empty_dirs" {
-                        this.start_delete_job(targets, permanent, permanent_forced, window, cx);
+                        this.start_delete_job(
+                            targets,
+                            permanent,
+                            permanent_forced,
+                            flat,
+                            window,
+                            cx,
+                        );
                     } else {
                         this.show_delete_dialog(
                             targets,
                             permanent,
                             permanent_forced,
                             non_empty,
+                            flat,
                             window,
                             cx,
                         );
@@ -3912,12 +3937,14 @@ impl Workspace {
     /// rather than in `open_delete_dialog` itself: the paths that never
     /// show a dialog never take focus away, so they have nothing to
     /// restore.
+    #[allow(clippy::too_many_arguments)]
     fn show_delete_dialog(
         &mut self,
         targets: Vec<VPath>,
         permanent: bool,
         permanent_forced: bool,
         non_empty_dir_names: Vec<String>,
+        flat: Option<crate::flat_source::FlatSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3930,7 +3957,7 @@ impl Workspace {
         let queue = self.queue.clone();
         let state_dir = self.state_dir.clone();
         let state = cx.new(|cx| {
-            DeleteDialogState::new(
+            let mut state = DeleteDialogState::new(
                 targets,
                 permanent,
                 permanent_forced,
@@ -3941,7 +3968,9 @@ impl Workspace {
                 state_dir,
                 window,
                 cx,
-            )
+            );
+            state.set_flat_source(flat);
+            state
         });
         self.delete_dialog = Some(state);
         cx.notify();
@@ -3962,6 +3991,7 @@ impl Workspace {
         targets: Vec<VPath>,
         permanent: bool,
         permanent_forced: bool,
+        flat: Option<crate::flat_source::FlatSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3982,6 +4012,7 @@ impl Workspace {
             state_dir,
             // Nothing to cancel it from: no dialog is open on this path.
             duet_ops::CancelToken::new(),
+            flat.clone(),
         );
         let workspace = cx.entity().downgrade();
         window
@@ -4007,6 +4038,7 @@ impl Workspace {
                                 permanent,
                                 permanent_forced,
                                 Vec::new(),
+                                flat,
                                 window,
                                 cx,
                             );
@@ -4056,6 +4088,20 @@ impl Workspace {
     /// the piece `open_copy_move_dialog`/`open_delete_dialog` each spell
     /// out inline. Returns the `PanelSide` too, since the link dialog also
     /// needs the *other* side's directory for its default.
+    /// T-6.1.13: the focused panel's flat listing, if it shows one (see
+    /// `crate::flat_source`).
+    fn focused_flat_source(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::flat_source::FlatSource> {
+        let panel = match self.focused_panel_side(window, cx) {
+            PanelSide::Left => &self.left_panel,
+            PanelSide::Right => &self.right_panel,
+        };
+        crate::flat_source::FlatSource::of(panel.read(cx).active_table().read(cx))
+    }
+
     fn focused_panel_dir(&self, window: &Window, cx: &App) -> (PanelSide, PathBuf) {
         let side = self.focused_panel_side(window, cx);
         let panel = match side {
@@ -4453,8 +4499,9 @@ impl Workspace {
         let queue = self.queue.clone();
         let state_dir = self.state_dir.clone();
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
+        let flat = self.focused_flat_source(window, cx);
         let state = cx.new(|cx| {
-            RenameDialogState::new(
+            let mut state = RenameDialogState::new(
                 source,
                 name,
                 workspace,
@@ -4464,7 +4511,9 @@ impl Workspace {
                 conflict_resolver,
                 window,
                 cx,
-            )
+            );
+            state.set_flat_source(flat);
+            state
         });
         self.rename_dialog = Some(state);
         cx.notify();
@@ -4530,8 +4579,9 @@ impl Workspace {
         let queue = self.queue.clone();
         let state_dir = self.state_dir.clone();
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
+        let flat = self.focused_flat_source(window, cx);
         let state = cx.new(|cx| {
-            LinkDialogState::new(
+            let mut state = LinkDialogState::new(
                 kind,
                 source,
                 name,
@@ -4543,7 +4593,9 @@ impl Workspace {
                 conflict_resolver,
                 window,
                 cx,
-            )
+            );
+            state.set_flat_source(flat);
+            state
         });
         self.link_dialog = Some(state);
         cx.notify();
@@ -4720,8 +4772,9 @@ impl Workspace {
         let queue = self.queue.clone();
         let state_dir = self.state_dir.clone();
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
+        let flat = self.focused_flat_source(window, cx);
         let state = cx.new(|cx| {
-            AttributesDialogState::new(
+            let mut state = AttributesDialogState::new(
                 targets,
                 single_name,
                 has_directory_target,
@@ -4733,7 +4786,9 @@ impl Workspace {
                 conflict_resolver,
                 window,
                 cx,
-            )
+            );
+            state.set_flat_source(flat);
+            state
         });
         self.attributes_dialog = Some(state);
         cx.notify();
@@ -6962,6 +7017,13 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
         text.push_str(&format!(" \u{2014} {indicator}"));
     }
 
+    // T-6.1.13: the branch view's progress while it streams in, and the
+    // folders it could not read.
+    if let Some(status) = table.branch_status_text() {
+        text.push_str(" \u{2014} ");
+        text.push_str(&status);
+    }
+
     // T-3.2.5: say when this panel does not follow outside changes at
     // once -- polled (a network or FUSE mount, or out of inotify watches)
     // or live refresh switched off.
@@ -7040,9 +7102,12 @@ fn panel_header_footer(panel: &Entity<Panel>, cx: &App) -> (PanelHeader, SharedS
     let table = panel.active_table().read(cx);
     let header = PanelHeader {
         dir: table.current_dir().to_path_buf(),
-        fed: table
-            .fed_listing()
-            .map(|fed| SharedString::from(format!("Search results: {}", fed.label))),
+        fed: table.fed_listing().map(|fed| match fed.kind {
+            file_table::FedKind::Search => {
+                SharedString::from(format!("Search results: {}", fed.label))
+            }
+            file_table::FedKind::Branch => SharedString::from(table.branch_header_text()),
+        }),
     };
     let footer = panel_footer_text(table, cx);
     (header, footer)
@@ -7281,6 +7346,9 @@ fn file_table_settings(settings: &duet_config::Settings) -> FileTableSettings {
         default_view: ViewMode::from_settings_str(&settings.panels.default_view),
         remember_view_per_tab: settings.panels.remember_view_per_tab,
         auto_refresh: settings.panels.auto_refresh,
+        branch_show_hidden: settings.navigation.branch_view_show_hidden,
+        branch_cross_filesystems: settings.navigation.branch_view_cross_filesystems,
+        branch_max_entries: settings.navigation.branch_view_max_entries,
     }
 }
 
@@ -17853,6 +17921,643 @@ mod tests {
                 assert!(table.fed_listing().is_some());
                 assert_eq!(table.current_dir(), dir.path());
             });
+        });
+    }
+
+    // -- T-6.1.13 branch view (Ctrl+B) ----------------------------------------
+
+    /// `top.txt`, `sub/b.txt`, `sub/deep/c.rs`, and `.git/config` (hidden).
+    fn branch_tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(p.join(".git")).unwrap();
+        std::fs::write(p.join("top.txt"), b"top\n").unwrap();
+        std::fs::write(p.join("sub/b.txt"), b"bee\n").unwrap();
+        std::fs::write(p.join("sub/deep/c.rs"), b"fn c() {}\n").unwrap();
+        std::fs::write(p.join(".git/config"), b"x\n").unwrap();
+        dir
+    }
+
+    /// `n` folders of `per` empty files each.
+    fn wide_tree(n: usize, per: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for d in 0..n {
+            let sub = dir.path().join(format!("d{d:03}"));
+            std::fs::create_dir(&sub).unwrap();
+            for f in 0..per {
+                std::fs::write(sub.join(format!("f{f:04}")), b"").unwrap();
+            }
+        }
+        dir
+    }
+
+    fn left_table(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Entity<FileTable> {
+        workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone())
+    }
+
+    /// Shows `dir` in the focused left panel, presses Ctrl+B and waits for
+    /// the walk to finish.
+    fn open_branch_view(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        dir: &Path,
+    ) -> Entity<FileTable> {
+        focus_left_panel_at(workspace, vcx, dir);
+        vcx.simulate_keystrokes("ctrl-b");
+        let table = left_table(workspace, vcx);
+        wait_until(vcx, |vcx| table.read_with(vcx, |t, _| t.branch_done()));
+        table
+    }
+
+    fn cursor_name(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> Option<String> {
+        table.read_with(vcx, |t, cx| {
+            t.state().read(cx).delegate().cursor_entry_name()
+        })
+    }
+
+    fn files(names: &[&str]) -> Vec<(String, duet_types::Metadata)> {
+        names
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    duet_types::Metadata::minimal(duet_types::EntryKind::File),
+                )
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn ctrl_b_lists_every_file_below_by_relative_path_and_toggles_back(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = branch_tree();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+
+            // Files only, named relative to the folder; dot-folders are
+            // skipped by default (`navigation.branch_view_show_hidden`),
+            // and the header says so.
+            assert_eq!(
+                table_names(vcx, &table),
+                ["sub/b.txt", "sub/deep/c.rs", "top.txt"]
+            );
+            table.read_with(vcx, |t, _| {
+                assert!(t.is_branch_view());
+                assert_eq!(t.current_dir(), dir.path());
+                assert_eq!(t.branch_status_text(), None);
+            });
+            let (header, footer) =
+                workspace.read_with(vcx, |ws, cx| panel_header_footer(&ws.left_panel, cx));
+            assert_eq!(
+                header.fed.as_ref().map(|f| f.as_ref()),
+                Some("Branch view (hidden files not listed)")
+            );
+            assert!(footer.starts_with("0 of 3 files selected"), "{footer}");
+            // Untouched, the cursor is on the first file.
+            assert_eq!(cursor_name(vcx, &table).as_deref(), Some("sub/b.txt"));
+
+            // Ctrl+B again: the folder's own listing, the cursor on the
+            // folder the cursor file was in.
+            table.update(vcx, |t, cx| t.select_file_by_name("sub/deep/c.rs", cx));
+            vcx.simulate_keystrokes("ctrl-b");
+            wait_until(vcx, |vcx| {
+                table.read_with(vcx, |t, cx| {
+                    !t.is_branch_view() && !t.state().read(cx).delegate().loading(cx)
+                })
+            });
+            assert_eq!(table_names(vcx, &table), [".git", "sub", "top.txt"]);
+            assert_eq!(cursor_name(vcx, &table).as_deref(), Some("sub"));
+        });
+    }
+
+    /// `..`/Backspace in a branch view is Ctrl+B: same folder, history
+    /// untouched, the cursor on the folder.
+    #[gpui::test]
+    fn backspace_leaves_a_branch_view_without_touching_the_history(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = branch_tree();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            let history = table.read_with(vcx, |t, _| t.history_back_len_for_test());
+            table.update(vcx, |t, cx| t.select_file_by_name("sub/deep/c.rs", cx));
+            vcx.simulate_keystrokes("backspace");
+            wait_until(vcx, |vcx| {
+                table.read_with(vcx, |t, cx| {
+                    !t.is_branch_view() && !t.state().read(cx).delegate().loading(cx)
+                })
+            });
+            table.read_with(vcx, |t, _| {
+                assert_eq!(t.current_dir(), dir.path());
+                assert_eq!(t.history_back_len_for_test(), history);
+            });
+            assert_eq!(cursor_name(vcx, &table).as_deref(), Some("sub"));
+        });
+    }
+
+    #[gpui::test]
+    fn the_branch_view_shows_hidden_files_when_the_setting_says_so(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some("schema_version = 1\n\n[navigation]\nbranch_view_show_hidden = true\n"),
+            |workspace, vcx, _| {
+                let dir = branch_tree();
+                let table = open_branch_view(&workspace, vcx, dir.path());
+                assert_eq!(
+                    table_names(vcx, &table),
+                    [".git/config", "sub/b.txt", "sub/deep/c.rs", "top.txt"]
+                );
+                table.read_with(vcx, |t, _| {
+                    assert_eq!(t.branch_header_text(), "Branch view")
+                });
+            },
+        );
+    }
+
+    /// `navigation.branch_view_max_entries` bounds the listing, and the
+    /// footer says it stopped.
+    #[gpui::test]
+    fn the_branch_view_stops_at_its_entry_cap(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some("schema_version = 1\n\n[navigation]\nbranch_view_max_entries = 5\n"),
+            |workspace, vcx, _| {
+                let dir = wide_tree(3, 4);
+                let table = open_branch_view(&workspace, vcx, dir.path());
+                assert_eq!(table_names(vcx, &table).len(), 5);
+                // Exactly at the cap is not past it: a tree of five lists
+                // in full, with no "stopped" message.
+                let five = wide_tree(1, 5);
+                let table = open_branch_view(&workspace, vcx, five.path());
+                assert_eq!(table_names(vcx, &table).len(), 5);
+                table.read_with(vcx, |t, _| assert_eq!(t.branch_status_text(), None));
+                let dir = wide_tree(3, 4);
+                let table = open_branch_view(&workspace, vcx, dir.path());
+                table.read_with(vcx, |t, _| {
+                    assert_eq!(
+                        t.branch_status_text().as_deref(),
+                        Some("Listing stopped at 5 files (navigation.branch_view_max_entries)")
+                    );
+                });
+            },
+        );
+    }
+
+    /// The AC's "remains fully operable": operations act on the real
+    /// files below, Enter's target is the real path, and the palette
+    /// command toggles too.
+    #[gpui::test]
+    fn a_branch_view_is_operable_f5_copies_a_nested_file(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = branch_tree();
+            let dest = tempfile::tempdir().unwrap();
+            let right_table =
+                workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+            navigate_panel_to(vcx, &right_table, dest.path().to_path_buf());
+            let table = open_branch_view(&workspace, vcx, dir.path());
+
+            table.update(vcx, |t, cx| t.select_file_by_name("sub/deep/c.rs", cx));
+            table.read_with(vcx, |t, cx| {
+                assert_eq!(
+                    t.cursor_file_path(cx),
+                    Some(dir.path().join("sub/deep/c.rs"))
+                );
+            });
+            vcx.dispatch_action(CopyDialog);
+            workspace.read_with(vcx, |ws, _| assert!(ws.copy_move_dialog.is_some()));
+            press_enter(vcx);
+            let copied = dest.path().join("c.rs");
+            wait_until(vcx, |vcx| {
+                copied.is_file() && workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.is_none())
+            });
+            assert_eq!(std::fs::read(&copied).unwrap(), b"fn c() {}\n");
+            // The refresh after the job walks again; the view stays a
+            // branch view and the cursor comes back to its file.
+            wait_until(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.is_branch_view() && t.branch_done())
+                    && cursor_name(vcx, &table).as_deref() == Some("sub/deep/c.rs")
+            });
+            assert_eq!(
+                table_names(vcx, &table),
+                ["sub/b.txt", "sub/deep/c.rs", "top.txt"]
+            );
+
+            // The palette command leaves it again.
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.dispatch_palette_command(
+                    &CommandId::new("panel.branch_view").unwrap(),
+                    "Toggle branch view",
+                    window,
+                    cx,
+                )
+            });
+            table.read_with(vcx, |t, _| assert!(!t.is_branch_view()));
+        });
+    }
+
+    /// F8 deletes the real file; the reread after the job drops it and
+    /// puts the cursor on the next file, as TC does.
+    #[gpui::test]
+    fn f8_in_a_branch_view_deletes_the_real_file_and_the_cursor_moves_on(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("permanent", "always", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = branch_tree();
+                let table = open_branch_view(&workspace, vcx, dir.path());
+                table.update(vcx, |t, cx| t.select_file_by_name("sub/b.txt", cx));
+                vcx.dispatch_action(DeleteDialog);
+                let state = open_delete_dialog_state(&workspace, vcx);
+                state.read_with(vcx, |d, _| {
+                    assert_eq!(
+                        d.title_text(),
+                        "Delete \u{201c}sub/b.txt\u{201d} permanently?"
+                    );
+                });
+                vcx.dispatch_action(ConfirmDelete);
+                wait_until(vcx, |vcx| {
+                    !dir.path().join("sub/b.txt").exists()
+                        && table.read_with(vcx, |t, _| t.branch_done())
+                        && table_names(vcx, &table) == ["sub/deep/c.rs", "top.txt"]
+                });
+                assert!(dir.path().join("top.txt").exists());
+                assert_eq!(cursor_name(vcx, &table).as_deref(), Some("sub/deep/c.rs"));
+            },
+        );
+    }
+
+    /// The delete confirmation says where a flat list's items come from.
+    #[gpui::test]
+    fn the_delete_confirmation_lists_where_flat_items_come_from(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = branch_tree();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            table.update(vcx, |t, cx| {
+                t.with_selection(cx, crate::file_table::FileTableDelegate::select_all)
+            });
+            vcx.dispatch_action(DeleteDialog);
+            let state = open_delete_dialog_state(&workspace, vcx);
+            let base = dir
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            state.read_with(vcx, |d, _| {
+                assert_eq!(d.title_text(), "Move 3 items to trash?");
+                assert_eq!(
+                    d.scope_lines(),
+                    [
+                        format!("From 3 folders in \u{201c}{base}\u{201d}:"),
+                        "sub/b.txt".to_string(),
+                        "sub/deep/c.rs".to_string(),
+                        "top.txt".to_string(),
+                    ]
+                );
+            });
+            press_escape(vcx);
+        });
+    }
+
+    /// The safety check before planning: a folder between the panel's
+    /// folder and the entry swapped for a symlink refuses the operation,
+    /// so F8 cannot delete a file outside the tree.
+    #[gpui::test]
+    fn f8_refuses_when_a_folder_was_replaced_by_a_symlink(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("permanent", "always", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = branch_tree();
+                let outside = tempfile::tempdir().unwrap();
+                std::fs::write(outside.path().join("c.rs"), b"precious").unwrap();
+                let table = open_branch_view(&workspace, vcx, dir.path());
+                table.update(vcx, |t, cx| t.select_file_by_name("sub/deep/c.rs", cx));
+                // After listing: `sub/deep` becomes a link to the outside.
+                std::fs::remove_file(dir.path().join("sub/deep/c.rs")).unwrap();
+                std::fs::remove_dir(dir.path().join("sub/deep")).unwrap();
+                std::os::unix::fs::symlink(outside.path(), dir.path().join("sub/deep")).unwrap();
+                vcx.dispatch_action(DeleteDialog);
+                let state = open_delete_dialog_state(&workspace, vcx);
+                vcx.dispatch_action(ConfirmDelete);
+                wait_until(vcx, |vcx| state.read_with(vcx, |d, _| !d.is_busy()));
+                // Refused: the dialog stays open (with a toast saying why)
+                // and the file outside is untouched.
+                workspace.read_with(vcx, |ws, _| assert!(ws.delete_dialog.is_some()));
+                assert_eq!(
+                    std::fs::read(outside.path().join("c.rs")).unwrap(),
+                    b"precious"
+                );
+            },
+        );
+    }
+
+    /// Selection is by entry id, so entries streaming in -- before and
+    /// after the selected one in the sort order -- leave it selected, and
+    /// the cursor, once the user moved it, stays on its entry.
+    #[gpui::test]
+    fn the_selection_and_cursor_survive_entries_streaming_in(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = branch_tree();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            table.update(vcx, |t, cx| t.select_file_by_name("sub/b.txt", cx));
+            vcx.simulate_keystrokes("insert");
+            table.update(vcx, |t, cx| t.select_file_by_name("sub/deep/c.rs", cx));
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(
+                    files(&["a/first.txt", "sub/a.txt", "zz/last.txt"]),
+                    false,
+                    cx,
+                )
+            });
+            table.read_with(vcx, |t, cx| {
+                let delegate = t.state().read(cx).delegate();
+                assert_eq!(
+                    delegate.selected_names(),
+                    std::collections::HashSet::from(["sub/b.txt".to_string()])
+                );
+                assert_eq!(
+                    delegate.cursor_entry_name().as_deref(),
+                    Some("sub/deep/c.rs")
+                );
+            });
+            assert_eq!(table_names(vcx, &table).len(), 6);
+        });
+    }
+
+    /// Untouched, the view stays at the top with the cursor on the first
+    /// file however the list grows -- it does not follow the first file
+    /// that happened to arrive.
+    #[gpui::test]
+    fn an_untouched_branch_view_keeps_the_cursor_on_the_first_row(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(files(&["m/1", "n/2"]), false, cx);
+                t.feed_branch_entries_for_test(files(&["a/0", "b/0"]), false, cx);
+            });
+            assert_eq!(cursor_name(vcx, &table).as_deref(), Some("a/0"));
+            table.read_with(vcx, |t, cx| {
+                assert_eq!(t.state().read(cx).delegate().display_row(), Some(1));
+            });
+        });
+    }
+
+    /// A reread gives back the selection and cursor by name -- but never
+    /// over what the user did since: after they moved the cursor and
+    /// cleared the selection, the old entries arriving change neither.
+    #[gpui::test]
+    fn a_reread_never_overrides_what_the_user_did_meanwhile(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            let old = ["a/1", "a/2", "b/3", "b/4"];
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(files(&old), true, cx);
+                t.select_file_by_name("b/3", cx);
+                t.with_selection(cx, crate::file_table::FileTableDelegate::select_all);
+                // F2 (no ticking: the real walk of the empty folder stays
+                // out of the way).
+                t.reread_current_dir(true, cx);
+            });
+            table.read_with(vcx, |t, _| {
+                assert_eq!(t.branch_restore_pending(), (4, Some("b/3".to_string())));
+            });
+            table.update(vcx, |t, cx| {
+                // The first half comes back: restored.
+                t.feed_branch_entries_for_test(files(&old[..2]), false, cx);
+            });
+            table.read_with(vcx, |t, cx| {
+                assert_eq!(t.state().read(cx).delegate().selected_names().len(), 2);
+            });
+            table.update(vcx, |t, cx| {
+                // The user moves the cursor and clears the selection.
+                t.select_file_by_name("a/2", cx);
+                t.with_selection(cx, crate::file_table::FileTableDelegate::deselect_all);
+                // The rest comes back, the old cursor entry with it.
+                t.feed_branch_entries_for_test(files(&old[2..]), true, cx);
+            });
+            table.read_with(vcx, |t, cx| {
+                let delegate = t.state().read(cx).delegate();
+                assert!(delegate.selected_names().is_empty());
+                assert_eq!(delegate.cursor_entry_name().as_deref(), Some("a/2"));
+            });
+        });
+    }
+
+    /// Two rereads close together (two jobs finishing): the second one
+    /// carries over what the first had not restored yet.
+    #[gpui::test]
+    fn a_second_reread_during_a_refill_keeps_the_whole_restore(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            let old = ["a/1", "a/2", "b/3", "b/4"];
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(files(&old), true, cx);
+                t.select_file_by_name("b/3", cx);
+                t.with_selection(cx, crate::file_table::FileTableDelegate::select_all);
+                t.reread_current_dir(true, cx);
+                t.feed_branch_entries_for_test(files(&old[..2]), false, cx);
+                // The second reread, half-way through the refill.
+                t.reread_current_dir(true, cx);
+            });
+            table.read_with(vcx, |t, _| {
+                assert_eq!(t.branch_restore_pending(), (4, Some("b/3".to_string())));
+            });
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(files(&old), true, cx)
+            });
+            table.read_with(vcx, |t, cx| {
+                let delegate = t.state().read(cx).delegate();
+                assert_eq!(delegate.selected_names().len(), 4);
+                assert_eq!(delegate.cursor_entry_name().as_deref(), Some("b/3"));
+            });
+        });
+    }
+
+    /// The user's commands count even when they leave nothing different
+    /// to see: Num- on a still-empty refill, Up onto `..`.
+    #[gpui::test]
+    fn user_commands_before_anything_arrives_stop_the_restore(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            let old = ["a/1", "b/3"];
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(files(&old), true, cx);
+                t.select_file_by_name("b/3", cx);
+                t.with_selection(cx, crate::file_table::FileTableDelegate::select_all);
+                t.reread_current_dir(true, cx);
+                // Nothing has come back yet: deselecting changes nothing
+                // visible, Up lands on `..`.
+                t.with_selection(cx, crate::file_table::FileTableDelegate::deselect_all);
+                t.with_selection(cx, |d| {
+                    d.move_cursor_to(0);
+                });
+                t.feed_branch_entries_for_test(files(&old), true, cx);
+            });
+            table.read_with(vcx, |t, cx| {
+                let delegate = t.state().read(cx).delegate();
+                assert!(delegate.selected_names().is_empty());
+                assert_eq!(delegate.cursor_entry_name(), None, "still on ..");
+            });
+        });
+    }
+
+    /// While listing, F8 always asks -- even with `confirm_delete =
+    /// "never"` -- and the dialog names the file.
+    #[gpui::test]
+    fn f8_while_listing_always_confirms_and_names_the_file(cx: &mut TestAppContext) {
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("permanent", "never", true)),
+            |workspace, vcx, _data_dir| {
+                let dir = wide_tree(40, 500);
+                let (table, _slot) = start_a_stalled_branch_view(&workspace, vcx, dir.path());
+                table.update(vcx, |t, cx| {
+                    t.feed_branch_entries_for_test(files(&["d000/f0000"]), false, cx)
+                });
+                focus_left_panel(&workspace, vcx);
+                vcx.dispatch_action(DeleteDialog);
+                let state = open_delete_dialog_state(&workspace, vcx);
+                state.read_with(vcx, |d, _| {
+                    assert_eq!(
+                        d.title_text(),
+                        "Delete \u{201c}d000/f0000\u{201d} permanently?"
+                    );
+                    assert_eq!(
+                        d.scope_lines(),
+                        [crate::flat_source::STILL_LISTING.to_string()]
+                    );
+                });
+                assert!(dir.path().join("d000/f0000").exists());
+                press_escape(vcx);
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn quick_search_finds_a_nested_file_in_a_branch_view(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = branch_tree();
+            let table = open_branch_view(&workspace, vcx, dir.path());
+            vcx.simulate_keystrokes("c period r s");
+            assert_eq!(cursor_name(vcx, &table).as_deref(), Some("sub/deep/c.rs"));
+            table.read_with(vcx, |t, _| assert!(t.is_branch_view()));
+        });
+    }
+
+    /// Starts a branch view of a 20k-file tree without letting the UI
+    /// take anything, and waits (on the walk's own counter, without
+    /// running the UI's executor) until the walk is under way. With the
+    /// queues as small as they are in tests, the walk then waits on the
+    /// table, far from done.
+    fn start_a_stalled_branch_view(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        dir: &Path,
+    ) -> (
+        Entity<FileTable>,
+        Arc<std::sync::Mutex<Option<duet_vfs::walk::WalkSummary>>>,
+    ) {
+        focus_left_panel_at(workspace, vcx, dir);
+        let table = left_table(workspace, vcx);
+        table.update(vcx, |t, cx| t.toggle_branch_view(cx));
+        let (slot, walked) = table.read_with(vcx, |t, _| {
+            (
+                t.branch_summary_slot().expect("a branch view is showing"),
+                t.branch_walked_handle().expect("a branch view is showing"),
+            )
+        });
+        let deadline = std::time::Instant::now() + WAIT_UNTIL_DEADLINE;
+        while walked.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the walk never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "the walk cannot have finished"
+        );
+        (table, slot)
+    }
+
+    /// Leaving the view stops the walk.
+    #[gpui::test]
+    fn leaving_a_branch_view_cancels_its_walk(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = wide_tree(40, 500);
+            let (table, slot) = start_a_stalled_branch_view(&workspace, vcx, dir.path());
+            vcx.simulate_keystrokes("backspace");
+            wait_until(vcx, |vcx| {
+                table.read_with(vcx, |t, cx| {
+                    !t.is_branch_view() && !t.state().read(cx).delegate().loading(cx)
+                })
+            });
+            wait_until_no_draw(vcx, |_| slot.lock().unwrap().is_some());
+            let summary = slot.lock().unwrap().unwrap();
+            assert!(summary.cancelled, "{summary:?}");
+            assert!(summary.entries < 20_000, "{summary:?}");
+            assert_eq!(table_names(vcx, &table).len(), 40);
+        });
+    }
+
+    /// Esc stops a running walk and keeps what was listed.
+    #[gpui::test]
+    fn esc_stops_the_walk_and_keeps_the_partial_list(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = wide_tree(40, 500);
+            let (table, slot) = start_a_stalled_branch_view(&workspace, vcx, dir.path());
+            // What the table has taken so far.
+            table.update(vcx, |t, cx| {
+                t.feed_branch_entries_for_test(files(&["x/1", "x/2"]), false, cx)
+            });
+            vcx.simulate_keystrokes("escape");
+            table.read_with(vcx, |t, _| {
+                assert!(t.is_branch_view());
+                assert!(t.branch_done());
+                assert_eq!(
+                    t.branch_status_text().as_deref(),
+                    Some("Listing stopped. F2 lists again.")
+                );
+            });
+            wait_until_no_draw(vcx, |_| slot.lock().unwrap().is_some());
+            assert!(slot.lock().unwrap().unwrap().cancelled);
+            assert_eq!(table_names(vcx, &table), ["x/1", "x/2"]);
+        });
+    }
+
+    #[gpui::test]
+    fn the_footer_reports_progress_and_unreadable_folders(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = branch_tree();
+            let locked = dir.path().join("sub/deep");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let readable = std::fs::read_dir(&locked).is_ok();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_table(&workspace, vcx);
+            table.update(vcx, |t, cx| t.toggle_branch_view(cx));
+            table.read_with(vcx, |t, _| {
+                assert_eq!(
+                    t.branch_status_text().as_deref(),
+                    Some("Listing\u{2026} 0 files")
+                );
+            });
+            wait_until(vcx, |vcx| table.read_with(vcx, |t, _| t.branch_done()));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if readable {
+                return; // running as root: nothing is unreadable
+            }
+            assert_eq!(table_names(vcx, &table), ["sub/b.txt", "top.txt"]);
+            let (_, footer) =
+                workspace.read_with(vcx, |ws, cx| panel_header_footer(&ws.left_panel, cx));
+            assert!(
+                footer.ends_with("1 folder could not be read; its files are not listed"),
+                "{footer}"
+            );
         });
     }
 

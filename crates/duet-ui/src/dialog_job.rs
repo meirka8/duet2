@@ -52,11 +52,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{ConflictResolver, JobId, JobKind, Plan, PlannerError, QueueManager};
+use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::input::{InputState, Position};
 use gpui::{AsyncApp, Context, WeakEntity, Window};
 
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
+use crate::flat_source::{FlatSource, check_flat};
 use crate::workspace::{NoticeLevel, Workspace};
 
 /// Moves `state`'s cursor to the end of its current text and focuses it --
@@ -109,6 +111,7 @@ pub(crate) fn spawn_plan_and_enqueue<F, Fut>(
     queue: Arc<QueueManager>,
     state_dir: PathBuf,
     resolver: Arc<dyn ConflictResolver>,
+    guard: Option<(FlatSource, Vec<VPath>)>,
     plan: F,
 ) -> tokio::sync::oneshot::Receiver<Result<JobId, String>>
 where
@@ -117,6 +120,14 @@ where
 {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
+        // T-6.1.13: entries of a flat listing are checked first (see
+        // `crate::flat_source`).
+        if let Some((flat, targets)) = guard
+            && let Err(message) = check_flat(Some(flat), &targets).await
+        {
+            let _ = tx.send(Err(message));
+            return;
+        }
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let outcome = match plan(Arc::clone(&fs)).await {
             Ok(plan) => Ok(queue.enqueue(

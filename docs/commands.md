@@ -111,7 +111,7 @@ Total entries: **313**, across 23 categories. Every id named in `design.md` §9.
 | panel.swap | Swap left and right panel contents | Panel & view | `app` | Ctrl+U |
 | panel.transfer_left | Open the directory under the cursor (or the current directory, on a file or `..`) in the left panel (top when stacked) | Panel & view | `panel` | Ctrl+←; TC `cm_TransferLeft` |
 | panel.transfer_right | Open the directory under the cursor (or the current directory, on a file or `..`) in the right panel (bottom when stacked) | Panel & view | `panel` | Ctrl+→; TC `cm_TransferRight` |
-| panel.branch_view | Toggle branch view (flat recursive listing) | Panel & view | `panel` | Ctrl+B; FR-NAV-10 |
+| panel.branch_view | Toggle branch view (flat recursive listing) | Panel & view | `panel` | Ctrl+B; FR-NAV-10; TC `cm_ShowBranch`. Files only, named by relative path; Ctrl+B again, `..` or Backspace go back (T-6.1.13) |
 | panel.quick_view | Toggle quick-view preview in the inactive panel | Panel & view | `panel` | Ctrl+Q; FR-TOOL-02 |
 | panel.sync_to_other | Change the other panel's directory to match active | Panel & view | `panel` | |
 | panel.change_drive | Open the drive/mount picker for the active panel | Panel & view | `panel` | The drive menu (T-6.1.14) |
