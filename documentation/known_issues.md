@@ -606,8 +606,14 @@ keeps its source. What is left:
   written by this job …" and stays in its source (a move) or is not
   copied; nothing is lost. Rename one and carry it over again. The same
   happens to two entries of one source folder that differ only in case.
-  A backend that reports no inode numbers is protected only against a
-  later step planned onto exactly the same path.
+  The check does not trust inode numbers alone (vfat and exFAT give an
+  inode another number when it is evicted from the cache and loaded
+  again): entries the job created under a name that differs only in case
+  are compared again at the moment of the conflict, and on a backend
+  without inode numbers a name that differs only in case is refused
+  outright. An evicted-and-renumbered entry whose name differs in
+  something a case fold does not see (NFC/NFD on vfat, which does not
+  normalise anyway) is the one gap.
 - **A merge into a directory the job created is still a merge.** A
   `CreateDir` that finds a directory already there merges into it, the
   job's own included (case-insensitive twins); every file that would then
@@ -624,10 +630,19 @@ keeps its source. What is left:
   crash between the `Landed` record and the publish, the resumed copy
   goes to the next number (`a (3).bin`), not to the alternate the first
   attempt chose.
-- **Entries of one job are created one at a time.** Each `mkdir`,
-  rename, link and symlink of a job, with the `lstat` that records it,
-  holds the job's publishing turn; copies still stage in parallel. A
-  backend with slow renames (a remote one, later) publishes serially.
+- **One more round trip per published entry.** Each entry a job creates
+  is identified once (`FileSystem::entry_identity`: a bare `statx` on
+  `LocalFs`, `docs/perf-baseline.md`); a remote backend (later) pays one
+  more request per file for it. No lock is held: copies publish in
+  parallel as before.
+- **A re-run or resume claims everything the first run wrote.** The
+  rebuilt plan lists every destination the first run finished
+  (`Plan::claimed`, written front-coded in the journal: a few bytes per
+  file in a tree), and its first conflict identifies each of them once.
+- **Downgrading across this change.** A build from before the `Landed`
+  journal record reads a journal holding one followed by further records
+  as corrupt ("not a torn tail") and does not offer it for recovery. Only
+  a downgrade with an interrupted job pending is affected.
 
 **To close this out:** show the count in the F5/F6 dialog (plan before
 confirming, or after with a confirm step) and the renamed list in the job

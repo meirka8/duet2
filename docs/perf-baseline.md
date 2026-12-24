@@ -158,3 +158,22 @@ A copy or move probes the folders it works in before its steps act (`crates/duet
 | btrfs on NVMe (LUKS), `/home` | `batched` | 1.81-2.56 | 1.73-1.91 |
 
 About 3 us per file on `tmpfs`; below the noise on a real disk. The first version probed with a full `stat` (`statx` plus extended attributes, ACL and SELinux label) and doubled the `tmpfs` time; a probe that waits on the network (NFS, a FUSE remote) costs a round trip per `Now` check, which a backend can avoid by overriding `device_of`.
+
+## Measured 2026-12-24: "a job never overwrites its own output" (same-name fix)
+
+The fix records every entry a job creates, so that a conflict with one is never resolved by replacing it. Its code review measured the first version on 10 000 × 4 KiB files on tmpfs (`copy_bench copy`), against `origin/main`: batched +23%, none +43%, per_file +52%, concurrency 8 +83%. Two causes: a full `FileSystem::stat` per published file (on `LocalFs`: `statx` plus the xattr/ACL/SELinux reads, two `lgetxattr` per file), and a single per-job lock held across each rename and that `stat`, which serialised every publish of the job.
+
+What changed: the identity comes from the new `FileSystem::entry_identity` (one bare `statx` with `AT_SYMLINK_NOFOLLOW`, inode only), and there is no lock -- a rename's inode is the source's, known before the call, so it is recorded *before* the rename (and taken back if the rename fails); `mkdir`/`symlink` are barrier steps and need none.
+
+Same corpus, same machine, `origin/main` (3eb188b) and this tree built in release side by side, runs interleaved, median of 6 (concurrency 8) or 10 (concurrency 1) runs, wall time of the whole job:
+
+| durability | concurrency | `origin/main` | this tree | change |
+|---|---|---|---|---|
+| none | 1 | 1.030 s | 1.004 s | −2.5% (noise) |
+| none | 8 | 0.315 s | 0.310 s | −1.4% (noise) |
+| batched | 1 | 1.013 s | 1.027 s | +1.4% (noise) |
+| batched | 8 | 0.645 s | 0.627 s | −2.6% (noise) |
+| per_file | 1 | 1.157 s | 1.147 s | −0.8% (noise) |
+| per_file | 8 | 0.309 s | 0.318 s | +2.9% |
+
+No measurable regression: the concurrency-1 runs spread by ±15% between identical runs on this machine, the concurrency-8 ones by ±5%. The remaining cost is one bare `statx` per published file. A re-run's first conflict also identifies every entry the earlier run wrote (one bare `statx` each, once per run); `data_safety::same_name::a_rerun_into_a_folder_full_of_the_users_files_is_not_quadratic` bounds a 2 000-conflict re-run over 2 000 claimed files (1.4 s, with the copy itself).
