@@ -139,6 +139,14 @@ impl FileSystem for LocalFs {
         UNCONFINED.sync(p).await
     }
 
+    async fn sync_published(&self, p: &VPath) -> Result<()> {
+        UNCONFINED.sync_published(p).await
+    }
+
+    async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+        UNCONFINED.confirm_flushed(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         UNCONFINED.sync_fs(p).await
     }
@@ -375,7 +383,68 @@ impl FileSystem for Confined {
     async fn sync(&self, p: &VPath) -> Result<()> {
         super::guard::assert_not_ui_thread();
         let fd = open_for_sync(&self.roots.resolve(p)?, p, "openat(sync)")?;
-        rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))
+        super::settle::flush(&fd, p)
+    }
+
+    async fn sync_published(&self, p: &VPath) -> Result<()> {
+        super::guard::assert_not_ui_thread();
+        let Some(parent) = p.parent() else {
+            self.sync(p).await?;
+            return self.confirm_flushed(p).await;
+        };
+        let dir = open_for_sync(&self.roots.resolve(&parent)?, &parent, "openat(sync)")?;
+        let statfs = rustix::fs::fstatfs(&dir)
+            .map_err(|e| super::pathutil::rustix_err("fstatfs", &parent, e))?;
+        // Where a file's size lives in its inode, its content was flushed
+        // with it before the rename and the folder is all that is left.
+        // Elsewhere (FAT, exFAT: in the directory entry, which a rename
+        // writes back empty) the entry itself has to be flushed again.
+        let only_a_name = super::settle::entry_is_only_a_name(statfs.f_type);
+        // Looked at in the very folder that is flushed, not by path again:
+        // the flush of a folder that has taken this one's place says
+        // nothing about an entry that is not in it.
+        let before = super::settle::entry_in(&dir, p)?;
+        if !only_a_name && !rustix::fs::FileType::from_raw_mode(before.st_mode).is_symlink() {
+            self.sync(p).await?;
+        }
+        super::settle::flush(&dir, &parent)?;
+        let after = super::settle::entry_in(&dir, p)?;
+        // (FAT and exFAT number an inode anew whenever they load it.)
+        if only_a_name && (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino) {
+            return Err(Box::new(
+                VfsError::new(
+                    ErrorKind::Fatal,
+                    "another entry took this one's place while it was being flushed",
+                )
+                .with_path(p.clone()),
+            ));
+        }
+        super::settle::confirm(&dir, Some(&self.roots.resolve(p)?), p)
+    }
+
+    async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+        super::guard::assert_not_ui_thread();
+        let at = self.roots.resolve(p)?;
+        let fd = match open_for_sync(&at, p, "openat(confirm)") {
+            Ok(fd) => Some(fd),
+            // A symlink that leads to no folder: asked where it is.
+            Err(_) if p.parent().is_some() => None,
+            Err(e) => return Err(e),
+        };
+        let is_dir = |fd: &rustix::fd::OwnedFd| {
+            rustix::fs::fstat(fd)
+                .is_ok_and(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir())
+        };
+        match (fd, p.parent()) {
+            (Some(fd), _) if is_dir(&fd) => super::settle::confirm(&fd, None, p),
+            (_, Some(parent)) => {
+                let dir = open_for_sync(&self.roots.resolve(&parent)?, &parent, "openat(confirm)")?;
+                super::settle::entry_in(&dir, p)?;
+                super::settle::confirm(&dir, Some(&at), p)
+            }
+            (Some(fd), None) => super::settle::confirm(&fd, None, p),
+            (None, None) => Ok(()),
+        }
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
@@ -1267,6 +1336,8 @@ mod tests {
                     fs.server_side_copy(&real, &new, &|_| true).await,
                 );
                 refused(&w("sync"), fs.sync(&file).await);
+                refused(&w("sync_published"), fs.sync_published(&file).await);
+                refused(&w("confirm_flushed"), fs.confirm_flushed(&file).await);
                 refused(&w("sync_fs"), fs.sync_fs(&folder).await);
                 refused(&w("sync_handle"), fs.sync_handle(&file).await);
                 refused(&w("device_of"), fs.device_of(&file).await);

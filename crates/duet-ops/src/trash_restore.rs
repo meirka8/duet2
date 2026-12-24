@@ -151,6 +151,7 @@ pub async fn plan_trash_restore(
                     path: parent,
                     role: crate::AnchorRole::Destination,
                     identity: None,
+                    born: None,
                 });
             }
             if !on_drive {
@@ -268,6 +269,7 @@ fn entry_roots(content: &VPath, info: &VPath) -> Vec<crate::JobRoot> {
             path,
             role: crate::AnchorRole::Source,
             identity: None,
+            born: None,
         }],
         None => crate::plan::roots_of(&[content.clone(), info.clone()], None),
     }

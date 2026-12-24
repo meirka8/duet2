@@ -31,6 +31,7 @@ mod pathutil;
 mod probe;
 mod readdir;
 mod rw;
+mod settle;
 mod statx;
 mod traverse;
 

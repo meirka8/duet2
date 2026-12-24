@@ -7,6 +7,44 @@ it's deferred rather than fixed immediately, and what fixing it would
 take. Not a place for design questions or TODOs with no confirmed impact
 — see `task.md` for the WBS instead.
 
+## FR-OPS-07: what a move cannot know about a destination without a journal
+
+**Found during:** the file lost in CI's data-safety job on 2026-12-24
+(`docs/crash-safety.md`, defects 15 to 17, all fixed).
+
+**Behavior:** a move removes a source once the destination filesystem has
+flushed the copy and has then shown that it still works
+(`docs/crash-safety.md`, "Power loss"). On `ext4` with its journal, XFS,
+btrfs and F2FS that is asked of the filesystem itself. On one without a
+journal (FAT, exFAT, `ext4` or `ext2` made without one) two cases remain:
+
+- a drive that fails a single write, reports it to one of the two copies
+  running, and then works again: the other copy's flush succeeds and its
+  source is removed;
+- a drive pulled out in the instant an *empty* file, a hard link or a
+  symlink is flushed: there is no content to read back, so its name can be
+  lost. On `ext4` or `ext2` without a journal nothing is read back, and
+  the same applies to a file with content.
+
+Also, a *plain copy* to FAT is reported done after its content and its
+folder are flushed, but not the size kept in its directory entry, nor the
+entry of a folder the copy created. Pulling the stick out within about
+half a minute of "done" without unmounting it can leave empty files. The
+source is still there.
+
+And when a FAT drive is pulled out during a move, a file that had just got
+its final name can be unreadable afterwards. The move reported it as
+failed and its source is still there, but nothing marks the broken copy.
+
+**Why deferred:** the kernel offers no way to ask in the first two cases,
+and the drive has to fail in the same milliseconds. The third loses no
+source, and ejecting the drive first (Duet's drive menu, or the desktop's)
+avoids it.
+
+**To close this out:** for the plain copy, let the window's entry requests
+carry the file, and flush files and new folders under their final names on
+filesystems where `settle::entry_is_only_a_name` is false.
+
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 
 **Found during:** T-4.3.3 (quick search / quick filter), UAT.
@@ -877,6 +915,42 @@ compares that.)
   job listed as interrupted at the next start. Resuming both is safe --
   the second finds the first's work done or collides with it and
   reports skips -- but confusing.
+
+## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
+
+**Found during:** the safety audit of the resumed move, 2026-12-24. A
+resume never replaces what it finds at the destination of a step the
+interrupted job had begun or finished
+(`docs/crash-safety.md`, "Resuming replaces nothing that is there").
+
+- **An "overwrite" caught in the middle is not finished.** The few files
+  that were being copied over existing ones at the moment of the crash are
+  listed in the resumed job's report as skipped; the user copies or moves
+  them again. The rest of the job overwrites as asked.
+- **A damaged copy is reported, not repaired.** A FAT memory stick pulled
+  out during a move can leave an empty or damaged file under a final name.
+  It cannot be told from a file the user put there, so both it and the
+  source are kept; the user deletes the damaged one and moves the file
+  again.
+- **After a reboot some jobs cannot be resumed.** If the drive got another
+  device number, its folder is recognised by inode number and time of
+  birth. A journal from before 2026-12-24, a filesystem that keeps no birth
+  times, and the root folder of a FAT drive give nothing to recognise it
+  by: the resume is refused, nothing is changed, and the job stays in the
+  list until the drive has its old number again or the job is discarded
+  (the files are then copied or moved anew). If the job left a partial file
+  there, discarding it is refused as well, and it is offered at every start.
+- **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs
+  rollback or a block-level clone at the same path can look like the same
+  folder. A move compares every source with its copy before removing it, so
+  none is lost; a copy job does not look again at files it had finished.
+- **A hard link or symlink can still replace a file**, when the job
+  overwrites and somebody puts the file there between the resume's check
+  and the moment the link is made. Copies and renames cannot.
+- **What changes after the comparison is not noticed**: a source edited,
+  or a copy deleted, between the resume and the removal of that source --
+  or before a *second* resume, whose removals no longer say which copy they
+  stood on.
 
 ## FR-OPS-07: what the device guard does not catch
 

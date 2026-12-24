@@ -16520,6 +16520,59 @@ mod tests {
         );
     }
 
+    /// Enter on a job whose destination folder is away (its drive is not
+    /// mounted, say): the job stays, in the dialog and in its journal, and can
+    /// be resumed once the folder is back. (What
+    /// the user is told: `crate::recovery_dialog`'s own tests.)
+    #[gpui::test]
+    fn a_job_whose_destination_is_away_stays_in_the_recovery_dialog(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let away = dir.path().join("away");
+        let job_id = JobId(203);
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            {
+                let away = away.clone();
+                move |state_dir| {
+                    let mut plan = duet_ops::Plan::new(
+                        vec![duet_ops::Step::CreateDir {
+                            dest: crate::file_table::local_vpath(&away.join("new")).unwrap(),
+                            mode: None,
+                        }],
+                        duet_ops::PlanOptions::default(),
+                    );
+                    plan.roots = vec![duet_ops::JobRoot {
+                        path: crate::file_table::local_vpath(&away).unwrap(),
+                        identity: None,
+                        born: None,
+                        role: duet_ops::AnchorRole::Destination,
+                    }];
+                    write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);
+                }
+            },
+            move |workspace, vcx, _data_dir| {
+                let state = recovery_dialog_state(&workspace, vcx);
+                vcx.dispatch_action(RecoveryDialogResume);
+                wait_until(vcx, |vcx| state.read_with(vcx, |state, _| !state.busy()));
+                state.read_with(vcx, |state, _| assert_eq!(state.reports().len(), 1));
+                workspace.read_with(vcx, |ws, _| assert!(ws.recovery_dialog.is_some()));
+                let state_dir = duet_config::paths::duet_state_dir().unwrap();
+                let reports = JournalReader::scan(&state_dir).unwrap();
+                let original = reports.iter().find(|r| r.job_id == job_id).unwrap();
+                assert_eq!(original.incomplete_steps, [0]);
+                assert!(original.last_outcome.is_none());
+                assert!(!away.exists());
+
+                std::fs::create_dir(&away).unwrap();
+                vcx.dispatch_action(RecoveryDialogResume);
+                wait_until(vcx, |vcx| {
+                    away.join("new").is_dir()
+                        && workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_none())
+                });
+            },
+        );
+    }
+
     /// `D` (`RecoveryDialogDiscard`) on a crashed copy with a real orphaned
     /// `.duet-partial-*` file actually deletes it from disk, removes that
     /// report from the dialog, and a fresh rescan shows the original job

@@ -242,6 +242,7 @@ async fn plan_trash_delete(
                 path: folder,
                 role: crate::AnchorRole::Destination,
                 identity: None,
+                born: None,
             });
         }
     }

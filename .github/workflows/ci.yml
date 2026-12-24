@@ -105,7 +105,8 @@ jobs:
           }
           sudo dmsetup targets
           sudo dmsetup targets | grep -q '^flakey'
-      # Real NTFS, FAT and exFAT images; without the tools those cases skip,
+      # Real NTFS, FAT and exFAT images, one of them a memory stick unplugged
+      # in the middle of a move; without the tools those cases skip,
       # which DUET_REQUIRE_DRIVE_TOOLS below turns into a failure.
       - name: Install the NTFS and exFAT tools
         run: |
