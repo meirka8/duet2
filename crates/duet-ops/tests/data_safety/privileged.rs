@@ -295,6 +295,112 @@ fn loop_device_a_journal_that_fills_up_mid_job_stops_the_job_cleanly_and_resumes
     );
 }
 
+/// Whether `tool` is there; if not, the case is skipped, unless
+/// `DUET_REQUIRE_DRIVE_TOOLS=1` (set in CI) says that it must run.
+#[track_caller]
+fn installed(tool: &str) -> bool {
+    let found = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+        .iter()
+        .any(|dir| Path::new(dir).join(tool).exists());
+    let required = std::env::var_os("DUET_REQUIRE_DRIVE_TOOLS").is_some_and(|v| v == "1");
+    assert!(
+        found || !required,
+        "DUET_REQUIRE_DRIVE_TOOLS=1 but {tool} is not installed"
+    );
+    found
+}
+
+/// A prepared trash on a real NTFS filesystem mounted with ntfs-3g. The part
+/// that matters there is purging: restoring fails in any case, for want of a
+/// no-replace rename (`drive_trash`). Skipped where ntfs-3g is not installed.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ntfs_3g_a_prepared_trash_reaches_nothing() {
+    if !installed("ntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: ntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let scratch = scratch();
+    let image = scratch.path().join("fs.img");
+    let mnt = scratch.path().join("mnt");
+    device(&[
+        "ntfs-up",
+        image.to_str().unwrap(),
+        mnt.to_str().unwrap(),
+        "128",
+    ]);
+    // Unmounted on drop, like any other.
+    let fs = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+    crate::drive_trash::run_hostile_trash(&fs.mnt);
+}
+
+/// The trash of an ext4 drive: made, used again, listed; and one that
+/// somebody prepared.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ext4_trash_works_and_a_prepared_one_reaches_nothing() {
+    let fs = LoopFs::new(64);
+    crate::drive_trash::run_trash_twice(&fs.mnt);
+    crate::drive_trash::run_hostile_trash(&fs.mnt);
+    // Swapped in where Duet's own trash was: refused, and nothing outside
+    // gets another mode.
+    let world = World::new();
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    let before = mode(&world.root);
+    let trash = fs
+        .mnt
+        .join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
+    std::fs::remove_dir(trash.join("files")).unwrap();
+    std::os::unix::fs::symlink(&world.root, trash.join("files")).unwrap();
+    std::fs::write(fs.mnt.join("f"), b"f").unwrap();
+    let mode_home = duet_ops::DeleteMode::Trash {
+        data_home: vp(&world.state),
+    };
+    let planned = block_on(duet_ops::plan_delete(
+        &LocalFs,
+        &[vp(&fs.mnt.join("f"))],
+        mode_home,
+        PlanOptions::default(),
+        &duet_ops::CancelToken::new(),
+    ));
+    assert!(planned.is_err(), "{planned:?}");
+    assert_eq!(mode(&world.root), before);
+    assert!(fs.mnt.join("f").exists());
+}
+
+/// The trash of a drive that keeps no permissions and ignores `chmod`:
+/// used a second time and listed, though it cannot be made private.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_trash_works_more_than_once() {
+    for kind in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{kind}")) {
+            eprintln!("skipped: mkfs.{kind} is not installed");
+            continue;
+        }
+        let scratch = scratch();
+        let image = scratch.path().join("fs.img");
+        let mnt = scratch.path().join("mnt");
+        device(&[
+            "fat-up",
+            image.to_str().unwrap(),
+            mnt.to_str().unwrap(),
+            "64",
+            kind,
+        ]);
+        let fs = LoopFs {
+            _scratch: scratch,
+            mnt,
+        };
+        eprintln!("case {kind}");
+        crate::drive_trash::run_trash_twice(&fs.mnt);
+    }
+}
+
 /// Reads `path` as the device has it, not as the page cache does: a page
 /// whose writeback failed stays in the cache, clean and readable, so only
 /// a read after dropping it shows what was really written. `None` if the
