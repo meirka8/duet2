@@ -296,6 +296,28 @@ flushed its files one by one beside it. A longer budget (30 s) did not
 help on FAT32 (13.2-14.0 s). For comparison, `per_file` on FAT32: 34-35 s; and a
 window that cannot use `syncfs` at all: 16.6 s.
 
+That last figure is what a stick costs whose `syncfs` overruns its budget
+every time: slower than before (12.8-13.3 s), not faster. There the window
+flushes file by file, and each file twice: its content under the partial
+name, and, because FAT keeps the size and first block with the name, again
+under the final one. Before, the second flush was missing, and with it
+every one of the 1,000 files after the disk was cut off. It is kept: the
+cost is that of the guarantee, and only `syncfs` has it for less.
+
+## Measured 2026-12-25: moving and resuming empty folders
+
+`copy_bench move` (release) of a folder with 1,000 empty ones from a tmpfs
+to btrfs on an NVMe drive in use, journal on the tmpfs, three runs each,
+taking turns; and `prepare_resume` of a job with 2,000 finished folders.
+
+| | One flush for each | One for all |
+|---|---|---|
+| move, 1,000 folders | 13.5-19.8 s | 0.40-1.08 s |
+| resume, 2,000 folders | 25.6 s (review) | 0.18-0.58 s |
+
+With the journal on the same btrfs both take about 40 s: each removal's
+intent and completion are an `fsync` of their own, as they were before.
+
 ## Measured 2026-12-24: a move of many small folders to another drive
 
 `copy_bench move` (release), concurrency 4: 200 files of 10 kB, each in a

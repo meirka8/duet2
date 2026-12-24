@@ -408,16 +408,21 @@ impl FileSystem for Confined {
         // the flush of a folder that has taken this one's place says
         // nothing about an entry that is not in it.
         let before = super::settle::entry_in(&dir, p)?;
-        if !only_a_name && !rustix::fs::FileType::from_raw_mode(before.st_mode).is_symlink() {
+        let is_link = rustix::fs::FileType::from_raw_mode(before.st_mode).is_symlink();
+        if !only_a_name && !is_link {
             self.sync(p).await?;
         }
         super::settle::flush(&dir, &parent)?;
+        if is_link && super::settle::a_link_needs_syncfs(statfs.f_type) {
+            rustix::fs::syncfs(&dir)
+                .map_err(|e| super::pathutil::rustix_err("syncfs", &parent, e))?;
+        }
         let after = super::settle::entry_in(&dir, p)?;
         // (FAT and exFAT number an inode anew whenever they load it.)
         if only_a_name && (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino) {
             return Err(Box::new(
                 VfsError::new(
-                    ErrorKind::Fatal,
+                    ErrorKind::Conflict,
                     "another entry took this one's place while it was being flushed",
                 )
                 .with_path(p.clone()),

@@ -806,8 +806,19 @@ fn a_failed_window_flush_publishes_nothing_and_journals_no_success() {
         rerun,
         4,
     );
+    // The links were made, and reported because their flush failed too: the
+    // re-run finds them there.
+    let links = scenario.plan.steps.iter().filter_map(|step| match step {
+        Step::Symlink { link_path, .. } => Some(link_path),
+        _ => None,
+    });
+    let links: Vec<_> = links.collect();
     assert!(
-        rerun_report.errors.is_empty() && rerun_report.skipped.is_empty(),
+        rerun_report.errors.is_empty()
+            && rerun_report
+                .skipped
+                .iter()
+                .all(|s| links.contains(&&s.path)),
         "{rerun_report:?}"
     );
     check_finished(&before, &scenario.plan, &world.capture())

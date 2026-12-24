@@ -12,6 +12,11 @@
 #       lazily by the kernel after mounting (whose background writes would
 #       otherwise land in the middle of a test).
 #   loop-down   <mountpoint>
+#   ntfs-up     <image> <mountpoint> <size-mb>
+#       A small NTFS filesystem in an image file, mounted with ntfs-3g (a
+#       FUSE driver) for the caller. Taken down with loop-down.
+#   fat-up      <image> <mountpoint> <size-mb> <vfat|exfat>
+#       The same with the kernel's FAT or exFAT driver.
 #
 #   flakey-up   <name> <image> <mountpoint> <size-mb>
 #       The same, but through a device-mapper `flakey` target, so the
@@ -93,6 +98,21 @@ loop-up)
     mkdir -p "$mnt"
     mount -o loop "$image" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
+    ;;
+ntfs-up)
+    image=$1; mnt=$2; size_mb=$3
+    make_image "$image" "$size_mb"
+    mkfs.ntfs -q -F "$image" >/dev/null 2>&1 || die "mkfs.ntfs failed"
+    mkdir -p "$mnt"
+    ntfs-3g "$image" "$mnt" -o "uid=$owner_uid,gid=$owner_gid"
+    ;;
+fat-up)
+    image=$1; mnt=$2; size_mb=$3; kind=$4
+    case $kind in vfat|exfat) ;; *) die "not a FAT filesystem: $kind" ;; esac
+    make_image "$image" "$size_mb"
+    "mkfs.$kind" "$image" >/dev/null || die "mkfs.$kind failed"
+    mkdir -p "$mnt"
+    mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid" "$image" "$mnt"
     ;;
 loop-down)
     mnt=$1
@@ -240,6 +260,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-ntfs3|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|fat-up|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-ntfs3|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
     ;;
 esac

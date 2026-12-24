@@ -43,7 +43,7 @@ Between the write and the `Completion` sits the step's durability (FR-OPS-07 und
 | 5c | The same, where what came out is the job's own entry, killed before it is swapped back. The job cannot get here by itself: its replaces of one entry wait for each other, and the check runs under that wait. Only another program moving a file the job wrote onto `dest` in the instant before the swap can; the SIGKILL test has one link the copy itself there (a different output really swapped out and back, without a kill: `same_name::a_job_output_swapped_out_is_swapped_back_and_the_step_refused`) | `Intent` present, no `Completion` | Each of the two names holds one of the two entries. In the test both are the copy, and recovery removes the partial name and infers the step done from `dest`'s content. Had the outside program moved a *different* file of the job's there, recovery's removal of the partial would remove that file (`known_issues.md`, "Overwrite by exchange"). | `copyfile_sigkill_after_exchange_of_the_jobs_own_entry_before_swap_back_nothing_is_lost` |
 | 5d | The same, once the job's entry has been swapped back into `dest`, before the step's refusal is journaled | `Intent` present, no `Completion` | `dest` holds the job's entry again, the partial the copy, which recovery removes. A resume judges the step by `dest`'s content (#6): the source's, it is done; anything else, the step runs again and meets the job's entry, which it refuses as the run did. | `copyfile_sigkill_after_swap_back_before_completion_record_nothing_is_lost` |
 | 6a | After `rename(2)` returns, waiting for the window to make the directory entry durable (`Batched`) | `Intent` present, no `Completion` | `dest` holds the complete, correctly-named copy, as in #6. Under power loss the content is durable (#4b) and the name may still be the partial's, never a short file under `dest`'s: a rename is a metadata operation that a journalling filesystem commits whole. No `Completion` can exist yet, so recovery never trusts a name the flush has not confirmed. | `copyfile_sigkill_after_rename_before_entry_sync_dest_correct_recovery_treats_as_done` |
-| 6b | FAT and exFAT only: the renamed copy could not be confirmed on the drive, and the step is taking it away again -- it has its partial name back and is not removed yet | `Intent` present (with `partial_name`), no `Completion` | `dest` is absent (what an overwrite replaced went with the rename, as in #6), and the journal-named `.duet-partial-<rand>` holds the copy, which on the drive may be damaged. The source is untouched: its removal waits for this step. Recovery removes the partial and copies again. | `copyfile_sigkill_while_withdrawing_a_copy_leaves_a_marked_partial` |
+| 6b | FAT, exFAT, and any filesystem not known to keep only a name in a directory entry (NTFS, FUSE, the network ones: `FileSystem::entry_is_only_a_name`): the renamed copy could not be confirmed on the drive, and the step is taking it away again -- it has its partial name back and is not removed yet | `Intent` present (with `partial_name`), no `Completion` | `dest` is absent (what an overwrite replaced went with the rename, as in #6), and the journal-named `.duet-partial-<rand>` holds the copy, which on the drive may be damaged. The source is untouched: its removal waits for this step. Recovery removes the partial and copies again. | `copyfile_sigkill_while_withdrawing_a_copy_leaves_a_marked_partial` |
 | 6 | After `rename(2)` returns (and, under `Batched`/`PerFile`, after its directory entry is durable), before `Completion` is fsync'd | `Intent` present, no `Completion`, but `dest` already has the final content on disk | `dest` holds the complete, correctly-named copy. The *journal* is stale (doesn't yet know the step succeeded), but the *data* is safe — recovery re-derives success by noticing `dest` exists with the planned size/hash and treats the step as already done rather than re-copying. | `copyfile_sigkill_after_rename_before_completion_record_dest_correct_journal_catches_up` |
 | 7 | After `Completion` is fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable terminal state; recovery has nothing to do for this step. | `copyfile_sigkill_after_completion_record_step_is_stable` |
 
@@ -144,7 +144,7 @@ Added after T-2.3.1 (T-5.2.7). `symlinkat` of `link_path` storing `target` verba
 | 1 | Before `Intent` fsync'd | No record | `link_path` does not exist. | `symlink_sigkill_before_intent_leaves_no_trace` |
 | 2 | After `Intent` fsync'd, before `symlinkat` is issued | `Intent`, no `Completion` | `link_path` does not exist. | `symlink_sigkill_after_intent_before_symlinkat_link_absent` |
 | 3 | After `symlinkat` returns, before `Completion` fsync'd | `Intent`, no `Completion`, link already present | Recovery reads the link, finds exactly the planned text, and treats the step as done rather than colliding with its own earlier work. The text is compared as stored (`Metadata::symlink_target` is what `readlink` returns, not a resolved path), so a relative or dangling target is recognised exactly like an absolute one -- which a resumed cross-device move depends on: the source link's gated `Remove` runs only if this step is found done or succeeds again. | `symlink_sigkill_after_symlinkat_before_completion_record_recovery_treats_as_done` |
-| 4 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable. | `symlink_sigkill_after_completion_record_step_is_stable` |
+| 4 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Nothing to redo after a kill. The link itself is flushed later: before a move removes its source, otherwise at the end of the job; an interrupted job's resume does it ("Power loss"). | `symlink_sigkill_after_completion_record_step_is_stable` |
 
 ("Mid-`symlinkat`" is kernel-atomic exactly like `linkat` and has no row of its own; the `Link` table's row 3 exercises the same claim.)
 
@@ -594,18 +594,39 @@ there:
   `fsck`, which no file manager can prevent.
 
   Links, and folders no file was copied into, have no flush of their own
-  in this. A copy or move that ran to its end flushes the folders those
-  are in, each once, before `JobFinished` and before it reports
-  (`executor::settle_what_no_file_settled`). One that cannot be is a
+  in this. A copy or move that ran to its end flushes them before
+  `JobFinished` and before it reports
+  (`executor::settle_what_no_file_settled`): eight or more with one
+  `syncfs` per drive and one question whether that can be believed, within
+  the same bounds as a window's; fewer, or where that is not to be had,
+  one after the other, each folder they are in once
+  (`durability::settle_entries`). One that cannot be flushed is a
   failure in the report, and a second `Completion { Failed }` in the
-  journal, which counts instead of the first. A job interrupted before
-  that has them checked, flushed or made again by its resume.
+  journal, which counts instead of the first. A move flushes all the
+  symlinks and folders it made the same way before it removes the first
+  source of one; the removal of one whose counterpart is not known to be on
+  disk is held back like any other whose prerequisite failed. A symlink
+  alone is flushed with its folder and, on ext2, ext3 and ext4, a `syncfs`:
+  without a journal the folder's flush writes the link's name and not the
+  link, and which of them have one cannot be told. A job interrupted before that has its links and folders checked,
+  flushed or made again by its resume; a folder with a finished copy in it
+  only has to be there still, since that copy was not called done before
+  its folders were on disk. The user can cancel any of this but the
+  resume's; the job then ends cancelled, with what it made in place and
+  nothing vouched for.
+
+  Only an error of the drive counts against the rest of a run. That an
+  entry is gone, or is somebody else's by now (`NotFound`, `Conflict`: a
+  program that watches the folder does that), fails its own step, keeps
+  its own source, and says nothing about the others.
 
   A copy that could not be confirmed under its final name is reported as
   failed, by name. On a journalled filesystem it stays: its content was
   flushed first, so what is there is whole. On FAT and exFAT it can be
-  unreadable, so the step takes it away again (row 6b), and only the file
-  it wrote: same inode, size and time as when it was published. On a
+  unreadable, and on a filesystem Duet does not know that cannot be ruled
+  out, so there the step takes it away again (row 6b), and only the file
+  it wrote: same inode, size and time as the partial had just before its
+  rename, and not at all once another entry was seen there. On a
   drive that is gone that cannot reach the drive; the report then says
   that a damaged file may be left there.
 

@@ -91,12 +91,14 @@ use crate::step::Step;
 /// One line in a job's append-only journal file.
 ///
 /// Every [`Step`] produces exactly one [`JournalRecord::Intent`] before it
-/// starts and exactly one [`JournalRecord::Completion`] after it ends
-/// (successfully, skipped, or failed) — a recovery reader replays the
-/// sequence, and any `Intent` without a matching `Completion` is exactly
-/// the crash window FR-OPS-07 has to cover: "an interrupted operation
-/// leaves either the old file intact or a clearly-marked partial file,
-/// never a silently truncated destination."
+/// starts and a [`JournalRecord::Completion`] after it ends
+/// (successfully, skipped, or failed). There can be a second one: a link or
+/// folder that was made, and that the flush at the end of the job could not
+/// confirm to be on disk, is then `Failed`, and the last one counts. A
+/// recovery reader replays the sequence, and any `Intent` without a
+/// matching `Completion` is exactly the crash window FR-OPS-07 has to
+/// cover: "an interrupted operation leaves either the old file intact or a
+/// clearly-marked partial file, never a silently truncated destination."
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JournalRecord {
     /// First record in the file: the job started, with the full plan it is

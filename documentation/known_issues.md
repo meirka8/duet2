@@ -23,7 +23,7 @@ journal (FAT, exFAT, `ext4` or `ext2` made without one) two cases remain:
   source is removed;
 - a drive pulled out in the instant an *empty* file, a hard link or a
   symlink is flushed: there is no content to read back, so its name can be
-  lost. (On `ext2` a symlink's own record is not flushed either.) The same
+  lost. The same
   goes for an empty folder on FAT or exFAT when the job has not yet put a
   file there that could be read back instead.
 
@@ -828,7 +828,13 @@ the entry used to describe is now only `operations.copy_durability =
   step has its `Completion`, the job is not offered for recovery.
 - **Without `syncfs`** (a kernel older than 5.8; NFS, FUSE, NTFS; a remote
   backend) the window falls back to one `fsync` per file, per renamed file
-  where the filesystem needs it, and per folder: slower, not weaker.
+  where the filesystem needs it, and per folder: slower, not weaker. So
+  does a memory stick whose `syncfs` always takes longer than its budget:
+  1,000 small files took 16.6 s instead of about 13 s in the model of one
+  (`docs/perf-baseline.md`).
+- **The flush of a job's links and empty folders** shows as "Finishing…"
+  with the time, not with a count. On a drive without `syncfs` it goes one
+  by one and can take a while; it can be cancelled.
 - **Whose writeback error it is.** `syncfs` reports a writeback error
   once, to whoever asks first, so it is not what decides a file's fate:
   after it, each file is `fdatasync`'d through a descriptor held since it
@@ -863,6 +869,43 @@ the entry used to describe is now only `operations.copy_durability =
   the journal, so the cancelled job is offered for recovery and a resume
   recognises those files as done (`CopyFile` row 6a). The flush itself
   cannot be interrupted and finishes in the background.
+
+## FR-CFG-07 / T-5.3.1, T-5.3.2: the trash of a drive
+
+A drive's trash (`.Trash-<uid>`, or `.Trash/<uid>`) can be anybody's work: a
+stick may come with one. Until 2026-12-24 Duet checked that folder but not
+`files` and `info` inside it. With `files` a symbolic link to one of your
+folders, "Empty trash" deleted what was in that folder, and trashing something
+on the drive changed the folder's permissions. Now a drive's trash is not
+trusted:
+
+- `files` and `info` must be real folders of yours on that drive. With a
+  symbolic link there the trash is not used, and the listing reports it as
+  unreadable.
+- An entry whose recorded path leads off the drive (absolute, or with `..`),
+  or is no possible path, is not listed.
+- Restoring, deleting and trashing follow no symbolic link between the drive's
+  top folder and the entry. An entry that came from below a symlinked folder
+  of the drive therefore cannot be restored there; copy it out of
+  `.Trash-<uid>/files` instead.
+
+What is not covered: a bind mount of the same drive at `files` is followed
+(only root can make one), and another filesystem mounted inside a trashed
+folder is emptied with it, as by any deletion. The home trash is yours and may
+be, or contain, symbolic links.
+
+**Drives without permissions.** On FAT, exFAT and NTFS (with the kernel's
+`ntfs3` driver) the trash cannot be made private and is as readable as the rest
+of the drive. Duet used to refuse its own trash folder for that from the second
+time on, and did not list it. It is accepted there now if it is yours and no
+more open than the drive's top folder; on other filesystems an open trash
+folder is refused as before. That includes SMB shares: where the server keeps
+no permissions the trash may still be refused from the second time on.
+
+**NTFS with ntfs-3g** does not have a working trash yet: that driver refuses
+the no-replace rename (`RENAME_NOREPLACE`) by which a file gets into the trash
+and out again, and which every copy and move ends with. The step fails and the
+file stays where it was; an existing trash there is not listed.
 
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 
@@ -1817,7 +1860,7 @@ flat listing, and the destination folder). The executor runs the job on
 (where `openat2` is missing or refused, one `openat(O_PATH | O_DIRECTORY
 | O_NOFOLLOW)` per folder) and acts on the name relative to it. A
 symlink or a non-folder in place of a folder on the way fails the step
-("refused: a folder on the way to it is no longer a folder ...; nothing
+("refused: a folder on the way to it is a symbolic link ...; nothing
 was done", `Fatal`, not retried). Each root's folder is recorded at
 planning (`JobRoot::identity`, `(st_dev, st_ino)` with symlinks followed)
 and a root that resolves to another folder by the time a step runs fails

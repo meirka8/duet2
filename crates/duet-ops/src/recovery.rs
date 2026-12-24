@@ -235,21 +235,49 @@ pub async fn prepare_resume(
     // now, is made again.
     if durable && report.was_interrupted() {
         let mut made: Vec<(u32, VPath)> = Vec::new();
+        let mut copied: Vec<VPath> = Vec::new();
         for (index, step) in report.plan.steps.iter().enumerate() {
             let index = index as u32;
             let (Step::CreateDir { dest: at, .. }
             | Step::Link { dest: at, .. }
-            | Step::Symlink { link_path: at, .. }) = step
+            | Step::Symlink { link_path: at, .. }
+            | Step::CopyFile { dest: at, .. }
+            | Step::Reflink { dest: at, .. }) = step
             else {
                 continue;
             };
             if open.contains(&index) {
                 continue;
             }
-            made.push((index, (*landed.get(&index).unwrap_or(&at)).clone()));
+            let at = (*landed.get(&index).unwrap_or(&at)).clone();
+            match step {
+                Step::CopyFile { .. } | Step::Reflink { .. } => copied.push(at),
+                _ => made.push((index, at)),
+            }
         }
+        // A finished copy was reported done only once the folders above it
+        // were on disk too: those only have to be there still.
+        let covered = crate::durability::folders_with_copies(fs, &report.plan, copied).await;
+        let mut unsettled = Vec::new();
+        for (index, at) in made {
+            if !covered.contains(&at) {
+                unsettled.push((index, at));
+            } else if fs.stat(&at, false).await.is_err() {
+                redo.insert(index);
+            }
+        }
+        let made = unsettled;
         let entries: Vec<VPath> = made.iter().map(|(_, at)| at.clone()).collect();
-        let answers = crate::durability::settle_entries(fs, &report.plan, &folders, &entries).await;
+        let answers = crate::durability::settle_entries(
+            fs,
+            confined.as_ref(),
+            &report.plan,
+            &folders,
+            &entries,
+            &|| false,
+        )
+        .await
+        .expect("nothing cancels it");
         for ((index, _), answer) in made.into_iter().zip(answers) {
             if answer.is_err() {
                 redo.insert(index);
@@ -1225,7 +1253,8 @@ mod tests {
         report.not_started_steps = vec![3];
         let resumed = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
         assert_eq!(resumed.redo, vec![1, 2, 3]);
-        // A job that ended settled them, or said that it could not.
+        // One that ended is not looked at: it settled them, or said that it
+        // could not -- or it was cancelled, and vouched for nothing.
         report.last_outcome = Some(crate::job::JobOutcome::Cancelled);
         let resumed = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
         assert!(resumed.redo.is_empty());

@@ -134,10 +134,7 @@ pub async fn plan_trash_restore(
         let content = path_to_vpath(&entry.content_path)?;
         let info = path_to_vpath(&entry.info_path)?;
         let original = path_to_vpath(&entry.original_path)?;
-        roots.extend(crate::plan::roots_of(
-            &[content.clone(), info.clone()],
-            None,
-        ));
+        roots.extend(entry_roots(&content, &info));
 
         // AC: "restore into a deleted parent recreates it." Purely
         // positional ordering (no `depends_on`) -- see the module doc
@@ -147,7 +144,9 @@ pub async fn plan_trash_restore(
             let mkdir_plan = crate::creators::plan_mkdir(fs, &parent).await?;
             // The folder the restore writes into: the one its missing
             // folders are created in, or its existing parent.
-            if mkdir_plan.roots.is_empty() {
+            // On the trash's own drive, its top folder stands for both.
+            let on_drive = drive_root(&content).is_some();
+            if mkdir_plan.roots.is_empty() && !on_drive {
                 roots.push(crate::JobRoot {
                     path: parent,
                     role: crate::AnchorRole::Destination,
@@ -155,7 +154,9 @@ pub async fn plan_trash_restore(
                     born: None,
                 });
             }
-            roots.extend(mkdir_plan.roots);
+            if !on_drive {
+                roots.extend(mkdir_plan.roots);
+            }
             steps.extend(mkdir_plan.steps);
         }
 
@@ -214,10 +215,7 @@ pub async fn plan_trash_purge(
 
         let content = path_to_vpath(&entry.content_path)?;
         let info = path_to_vpath(&entry.info_path)?;
-        roots.extend(crate::plan::roots_of(
-            &[content.clone(), info.clone()],
-            None,
-        ));
+        roots.extend(entry_roots(&content, &info));
         match fs.stat(&content, false).await {
             Ok(meta) => {
                 let mode = if meta.kind.is_dir() {
@@ -250,6 +248,31 @@ pub async fn plan_trash_purge(
         .with_roots(dedup_roots(roots))
         .with_recorded_roots(fs)
         .await)
+}
+
+/// The top folder of the drive whose own trash holds `trashed`, or `None`
+/// for the home trash.
+///
+/// It is the root of a job on such an entry, not the trash's `files` and
+/// `info`: a drive may come from anybody, and a symlink on the way from its
+/// top folder to the entry -- `files` itself, or a folder the entry is
+/// restored to -- must fail the step, not lead it into the user's folders.
+pub(crate) fn drive_root(trashed: &VPath) -> Option<VPath> {
+    let path = duet_vfs::local::local_path(trashed).ok()?;
+    path_to_vpath(duet_platform::trash::drive_of_trashed(&path)?).ok()
+}
+
+/// The roots of a job on the entry `content`, `info`.
+fn entry_roots(content: &VPath, info: &VPath) -> Vec<crate::JobRoot> {
+    match drive_root(content) {
+        Some(path) => vec![crate::JobRoot {
+            path,
+            role: crate::AnchorRole::Source,
+            identity: None,
+            born: None,
+        }],
+        None => crate::plan::roots_of(&[content.clone(), info.clone()], None),
+    }
 }
 
 /// `roots` with each one kept once, in order.

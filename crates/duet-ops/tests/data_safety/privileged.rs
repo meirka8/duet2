@@ -193,14 +193,7 @@ impl FlakeyFs {
 
     /// The same with XFS; `None` where `mkfs.xfs` is not installed.
     fn xfs() -> Option<FlakeyFs> {
-        let there = Command::new("sh")
-            .args(["-c", "PATH=$PATH:/usr/sbin:/sbin command -v mkfs.xfs"])
-            .output()
-            .is_ok_and(|out| out.status.success());
-        if !there {
-            println!("skipped: mkfs.xfs is not installed");
-        }
-        there.then(|| FlakeyFs::create(320, "flakey-up-xfs"))
+        installed("mkfs.xfs").then(|| FlakeyFs::create(320, "flakey-up-xfs"))
     }
 
     /// The same, with the `ext4` journal on a separate, healthy device:
@@ -323,6 +316,112 @@ fn loop_device_a_journal_that_fills_up_mid_job_stops_the_job_cleanly_and_resumes
         "journal_filling_up_mid_job_stops_cleanly_and_resumes",
         &fs.mnt,
     );
+}
+
+/// Whether `tool` is there; if not, the case is skipped, unless
+/// `DUET_REQUIRE_DRIVE_TOOLS=1` (set in CI) says that it must run.
+#[track_caller]
+fn installed(tool: &str) -> bool {
+    let found = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+        .iter()
+        .any(|dir| Path::new(dir).join(tool).exists());
+    let required = std::env::var_os("DUET_REQUIRE_DRIVE_TOOLS").is_some_and(|v| v == "1");
+    assert!(
+        found || !required,
+        "DUET_REQUIRE_DRIVE_TOOLS=1 but {tool} is not installed"
+    );
+    found
+}
+
+/// A prepared trash on a real NTFS filesystem mounted with ntfs-3g. The part
+/// that matters there is purging: restoring fails in any case, for want of a
+/// no-replace rename (`drive_trash`). Skipped where ntfs-3g is not installed.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ntfs_3g_a_prepared_trash_reaches_nothing() {
+    if !installed("ntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: ntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let scratch = scratch();
+    let image = scratch.path().join("fs.img");
+    let mnt = scratch.path().join("mnt");
+    device(&[
+        "ntfs-up",
+        image.to_str().unwrap(),
+        mnt.to_str().unwrap(),
+        "128",
+    ]);
+    // Unmounted on drop, like any other.
+    let fs = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+    crate::drive_trash::run_hostile_trash(&fs.mnt);
+}
+
+/// The trash of an ext4 drive: made, used again, listed; and one that
+/// somebody prepared.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ext4_trash_works_and_a_prepared_one_reaches_nothing() {
+    let fs = LoopFs::new(64);
+    crate::drive_trash::run_trash_twice(&fs.mnt);
+    crate::drive_trash::run_hostile_trash(&fs.mnt);
+    // Swapped in where Duet's own trash was: refused, and nothing outside
+    // gets another mode.
+    let world = World::new();
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    let before = mode(&world.root);
+    let trash = fs
+        .mnt
+        .join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
+    std::fs::remove_dir(trash.join("files")).unwrap();
+    std::os::unix::fs::symlink(&world.root, trash.join("files")).unwrap();
+    std::fs::write(fs.mnt.join("f"), b"f").unwrap();
+    let mode_home = duet_ops::DeleteMode::Trash {
+        data_home: vp(&world.state),
+    };
+    let planned = block_on(duet_ops::plan_delete(
+        &LocalFs,
+        &[vp(&fs.mnt.join("f"))],
+        mode_home,
+        PlanOptions::default(),
+        &duet_ops::CancelToken::new(),
+    ));
+    assert!(planned.is_err(), "{planned:?}");
+    assert_eq!(mode(&world.root), before);
+    assert!(fs.mnt.join("f").exists());
+}
+
+/// The trash of a drive that keeps no permissions and ignores `chmod`:
+/// used a second time and listed, though it cannot be made private.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_trash_works_more_than_once() {
+    for kind in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{kind}")) {
+            eprintln!("skipped: mkfs.{kind} is not installed");
+            continue;
+        }
+        let scratch = scratch();
+        let image = scratch.path().join("fs.img");
+        let mnt = scratch.path().join("mnt");
+        device(&[
+            "fat-up",
+            image.to_str().unwrap(),
+            mnt.to_str().unwrap(),
+            "64",
+            kind,
+        ]);
+        let fs = LoopFs {
+            _scratch: scratch,
+            mnt,
+        };
+        eprintln!("case {kind}");
+        crate::drive_trash::run_trash_twice(&fs.mnt);
+    }
 }
 
 /// Reads `path` as the device has it, not as the page cache does: a page
@@ -942,9 +1041,10 @@ fn dm_error_a_file_on_a_full_filesystem_is_durable_until_the_device_goes() {
 }
 
 /// "Done" means on the device: a stick (or disk) pulled out the moment a
-/// plain copy reported a clean finish has every file whole under its final
-/// name, every empty folder, and every link the filesystem can hold. On FAT
-/// every file came back empty until 2026-12-24.
+/// plain copy, or a move, reported a clean finish has every file whole under
+/// its final name, every empty folder, and every link the filesystem can
+/// hold. On FAT every file came back empty until 2026-12-24; without a
+/// journal the links were missing.
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
@@ -952,18 +1052,46 @@ fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
         ((|| FlakeyFs::vfat(64)) as fn() -> FlakeyFs, false),
         (|| FlakeyFs::exfat(64), false),
         (|| FlakeyFs::new(64), true),
+        (|| FlakeyFs::ext2(64), true),
+        (|| FlakeyFs::without_journal(64), true),
     ] {
-        for durability in [Durability::Batched, Durability::PerFile] {
+        // Few links are flushed one by one, many together.
+        for (durability, moves, many) in [
+            (Durability::Batched, false, false),
+            (Durability::Batched, false, true),
+            (Durability::PerFile, false, false),
+            (Durability::Batched, true, false),
+            (Durability::Batched, true, true),
+        ] {
+            let case = format!("{durability:?}, move: {moves}, many links: {many}");
             let fs = make();
             let world = World::new();
             let src = world.root.join("src");
             for empty in ["empty", "d0/inner/empty"] {
                 std::fs::create_dir_all(src.join(empty)).unwrap();
             }
-            if links {
-                std::os::unix::fs::symlink("nowhere", src.join("d0/link")).unwrap();
+            let links: Vec<String> = (0..if many { 40 } else { 2 })
+                .filter(|_| links)
+                .map(|i| format!("d0/{}link{i}", if i % 2 == 0 { "" } else { "inner/" }))
+                .collect();
+            for link in &links {
+                std::os::unix::fs::symlink("nowhere", src.join(link)).unwrap();
             }
             let (mut scenario, src, dst) = copy_onto(&world, &fs.mnt);
+            let whole: Vec<_> = (0..40u64)
+                .map(|i| format!("d{}/f{i:02}.bin", i % 4))
+                .map(|name| (std::fs::read(src.join(&name)).unwrap(), name))
+                .collect();
+            if moves {
+                let plan = block_on(plan_move(
+                    &LocalFs,
+                    &[vp(&src)],
+                    &vp(dst.parent().unwrap()),
+                    PlanOptions::default(),
+                    &CancelToken::new(),
+                ));
+                scenario = Scenario::planned(JobKind::Move, plan.unwrap());
+            }
             scenario.plan.options.durability = durability;
             fs.settle();
             let child = Child::spawn(&world, &scenario.spec(&world, Backend::Local), None);
@@ -973,18 +1101,22 @@ fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
             fs.mode("error");
             assert!(report.errors.is_empty(), "{report:?}");
             fs.remount();
-            for i in 0..40u64 {
-                let name = format!("d{}/f{i:02}.bin", i % 4);
-                assert_eq!(
-                    std::fs::read(dst.join(&name)).ok(),
-                    std::fs::read(src.join(&name)).ok(),
-                    "{name} was reported copied ({durability:?})"
+            for (content, name) in whole {
+                assert!(
+                    std::fs::read(dst.join(&name)).ok() == Some(content),
+                    "{name} was reported copied ({}, {case})",
+                    fs.kind
                 );
             }
             for empty in ["empty", "d0/inner/empty"] {
-                assert!(dst.join(empty).is_dir(), "{empty} ({durability:?})");
+                assert!(dst.join(empty).is_dir(), "{empty} ({}, {case})", fs.kind);
             }
-            assert!(!links || dst.join("d0/link").is_symlink());
+            let lost: Vec<_> = links
+                .iter()
+                .filter(|link| !dst.join(link).is_symlink())
+                .collect();
+            assert!(lost.is_empty(), "{lost:?} ({}, {case})", fs.kind);
+            assert_eq!(src.exists(), !moves, "{case}");
         }
     }
 }

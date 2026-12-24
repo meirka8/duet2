@@ -536,6 +536,8 @@ pub trait FileSystem: Send + Sync {
     /// because some filesystems (FAT) keep a file's size and first block in
     /// its directory entry and write them there only when the *file* is
     /// flushed: after a rename the folder's own flush stores an empty one.
+    /// For a symlink, every other one in the same folder is durable as well
+    /// afterwards.
     /// A backend whose filesystem does not need all of that may do less.
     ///
     /// The folders above are not covered: a caller that created those

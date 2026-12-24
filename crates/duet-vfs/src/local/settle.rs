@@ -79,6 +79,15 @@ const EXT: i64 = 0xef53;
 /// `MSDOS_SUPER_MAGIC`: FAT12, FAT16 and FAT32.
 const FAT: i64 = 0x4d44;
 
+/// Whether a symlink on this filesystem may need more than the flush of the
+/// folder it is in: without a journal (`ext2`, and `ext4` made so) that
+/// writes the link's name and not the link, which cannot be opened to be
+/// flushed itself. (With a journal both are one commit, but the two cannot
+/// be told apart here.)
+pub(super) fn a_link_needs_syncfs(f_type: i64) -> bool {
+    f_type == EXT
+}
+
 /// Flushes the open file or folder `fd`: `fsync`, and for a folder on FAT
 /// `syncfs` first.
 ///

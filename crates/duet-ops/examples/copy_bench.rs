@@ -336,6 +336,9 @@ impl FileSystem for NoSyncFs {
     async fn sync_fs(&self, _p: &VPath) -> Result<SyncFsOutcome> {
         Ok(SyncFsOutcome::Unsupported)
     }
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        LocalFs.entry_is_only_a_name(dir).await
+    }
     // Forwarded, or every device-guard probe would pay a full `stat`.
     async fn device_of(&self, p: &VPath) -> Result<duet_vfs::DeviceIdentity> {
         LocalFs.device_of(p).await

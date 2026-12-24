@@ -105,18 +105,21 @@ jobs:
           }
           sudo dmsetup targets
           sudo dmsetup targets | grep -q '^flakey'
-      # The cases of a memory stick (FAT32, exFAT) that is unplugged or fails,
-      # and of a full XFS (skipped by the test where mkfs.xfs is missing).
-      - name: Install mkfs.vfat, mkfs.exfat and mkfs.xfs
+      # Real NTFS, FAT, exFAT and XFS images, among them memory sticks
+      # unplugged in the middle of a job; without the tools those cases skip,
+      # which DUET_REQUIRE_DRIVE_TOOLS below turns into a failure.
+      - name: Install the NTFS, FAT, exFAT and XFS tools
         run: |
-          command -v mkfs.vfat && command -v mkfs.exfat && command -v mkfs.xfs || {
+          command -v ntfs-3g && command -v mkfs.ntfs && command -v mkfs.exfat && command -v mkfs.vfat && command -v mkfs.xfs || {
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends dosfstools exfatprogs xfsprogs
+            sudo apt-get install -y --no-install-recommends ntfs-3g exfatprogs dosfstools xfsprogs
           }
           sudo modprobe exfat
       # One at a time: each case owns a loop device and a device-mapper
       # target.
       - run: cargo nextest run -p duet-ops --test data_safety --run-ignored ignored-only --test-threads 1 --no-fail-fast
+        env:
+          DUET_REQUIRE_DRIVE_TOOLS: "1"
 
   supply-chain:
     name: cargo-deny (advisories, licenses, bans, sources)
