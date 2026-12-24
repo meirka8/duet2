@@ -168,6 +168,10 @@ fn parse_svg(data: &[u8], budget: &Arc<AtomicUsize>) -> Result<usvg::Tree, Strin
             if !matches!(mime, "image/svg+xml" | "text/plain") {
                 return None;
             }
+            // Refused already: not again for every `<use>` of the image.
+            if exceeded.get().is_some() {
+                return None;
+            }
             // As in `usvg` itself, an embedded SVG has no images.
             let mut options = self_contained_svg_options();
             options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
@@ -250,21 +254,10 @@ fn parse_svg_with(
 /// An upper bound of what the document's own entities (`<!ENTITY a "...">`,
 /// used as `&a;`) add to its text: "billion laughs". Zero without any.
 fn entity_expansion(data: &[u8]) -> usize {
-    use memchr::memmem;
-
-    let Some(start) = memmem::find(data, b"<!ENTITY") else {
+    let declared = internal_subset(data);
+    if memchr::memmem::find(declared, b"<!ENTITY").is_none() {
         return 0;
-    };
-    // The declarations end with the document type's `]>`: the last one in
-    // the file, or before it (`]]>` ends a CDATA section, never these). A
-    // value may hold anything that looks like an end earlier on.
-    let end = memchr::memrchr_iter(b']', data)
-        .find(|&at| {
-            data[at + 1..].trim_ascii_start().starts_with(b">")
-                && at.checked_sub(1).is_none_or(|before| data[before] != b']')
-        })
-        .unwrap_or(data.len());
-    let declared = data.get(start..end).unwrap_or(&data[start..]);
+    }
     let own_references = |text: &[u8]| {
         memchr::memchr_iter(b'&', text)
             .filter(|&at| {
@@ -281,6 +274,75 @@ fn entity_expansion(data: &[u8]) -> usize {
         .len()
         .saturating_mul(own_references(data))
         .saturating_mul(nested)
+}
+
+/// What stands between the brackets of `<!DOCTYPE svg [...]>`, where alone
+/// entities are declared. This reads the file from the top exactly as
+/// `roxmltree` does (`tokenizer.rs`), so nothing that looks like a beginning
+/// or an end hides a declaration from it. It stops where the parser fails.
+fn internal_subset(data: &[u8]) -> &[u8] {
+    /// From the first of `ends` that is not in quotes.
+    fn unquoted<'a>(data: &'a [u8], ends: &[&[u8]]) -> &'a [u8] {
+        let mut at = 0;
+        while at < data.len() {
+            let rest = &data[at..];
+            if ends.iter().any(|end| rest.starts_with(end)) {
+                return rest;
+            }
+            at += match rest[0] {
+                quote @ (b'"' | b'\'') => {
+                    memchr::memchr(quote, &rest[1..]).map_or(rest.len(), |len| len + 2)
+                }
+                _ => 1,
+            };
+        }
+        &[]
+    }
+    /// Past the first `end`, looking from `skip` on.
+    fn past<'a>(data: &'a [u8], skip: usize, end: &[u8]) -> &'a [u8] {
+        memchr::memmem::find(&data[skip..], end).map_or(&[], |at| &data[skip + at + end.len()..])
+    }
+    /// Past blanks, comments and processing instructions.
+    fn past_misc(mut data: &[u8]) -> &[u8] {
+        loop {
+            let blank = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+            let blanks = data.iter().take_while(|b| blank(b)).count();
+            data = &data[blanks..];
+            data = if data.starts_with(b"<!--") {
+                past(data, 4, b"-->")
+            } else if data.starts_with(b"<?") {
+                past(data, 2, b"?>")
+            } else {
+                return data;
+            };
+        }
+    }
+
+    let mut rest = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    if rest.starts_with(b"<?xml ") {
+        // Unlike the other instructions it has values in quotes.
+        rest = unquoted(rest, &[b"?>"]).get(2..).unwrap_or_default();
+    }
+    rest = past_misc(rest);
+    if !rest.starts_with(b"<!DOCTYPE") {
+        return &[];
+    }
+    let Some(subset) = unquoted(rest, &[b"[", b">"]).strip_prefix(b"[") else {
+        return &[];
+    };
+    rest = subset;
+    loop {
+        rest = past_misc(rest);
+        rest = if rest.starts_with(b"<!ENTITY") {
+            unquoted(rest, &[b">"]).get(1..).unwrap_or_default()
+        } else if rest.starts_with(b"<!") {
+            // The parser ends these at the first `>`, in quotes or not.
+            past(rest, 2, b">")
+        } else {
+            // `]`, or something it refuses.
+            return &subset[..subset.len() - rest.len()];
+        };
+    }
 }
 
 #[cfg(test)]
@@ -508,6 +570,117 @@ mod tests {
         )
         .unwrap();
         assert_eq!(middle(&picture), [0, 0, 255, 255]);
+    }
+
+    /// Old Illustrator exports declare their namespaces as entities.
+    #[test]
+    fn brackets_after_the_document_type_are_not_its_end() {
+        let entities = format!("<!ENTITY ns 'http://example.org/{}'>", "x".repeat(1000));
+        for later in [
+            "<style>g[id]>path{fill:#f00}</style>",
+            "<desc>a]></desc>",
+            "<desc>a] ></desc>",
+            "<!--]>-->",
+        ] {
+            let mut data = format!("<!DOCTYPE svg [{entities}]>").into_bytes();
+            data.extend(svg(&format!(
+                "<desc>{}{}</desc>{later}",
+                "x".repeat(130_000),
+                "&ns;".repeat(500)
+            )));
+            // Before, the whole drawing counted as declared.
+            assert!(entity_expansion(&data) < 600_000, "{later}");
+            let result = decode(data, true);
+            assert!(result.is_ok(), "{later}: {:?}", result.unwrap_err());
+        }
+    }
+
+    #[test]
+    fn declarations_cannot_be_hidden_from_the_count() {
+        let long = "x".repeat(100_000);
+        let bomb = format!("<!ENTITY a '{long}'>");
+        let body = svg(&format!("<desc>{}</desc>", "&a;".repeat(10_000)));
+        for (before, inside) in [
+            ("", ""),
+            ("", "<!-- ]> -->"),
+            ("", "<!-- ' -->"),
+            ("", "<?x ]> ' ?>"),
+            ("", "<!ENTITY b ']>'>"),
+            ("", "<!ENTITY b \"]>'\">"),
+            ("", "<!ENTITY % b ']>'>"),
+            ("", "<!ENTITY b SYSTEM ']>'>"),
+            ("", "<!ENTITY b PUBLIC \"]>\" ']>' NDATA c>"),
+            ("", "<!ELEMENT svg ANY ]>"),
+            ("", "<!ELEMENT svg '>"),
+            ("", "<!ATTLIST svg a CDATA \"]>"),
+            ("", "<!NOTATION n ' ]>"),
+            ("\u{feff}", ""),
+            ("\u{feff}\r\n\t ", ""),
+            ("<?xml version='1.0'?>", ""),
+            ("<?xml version='?>' encoding=\"?>\"?>", ""),
+            ("<!-- <!ENTITY a ''> ]> -->", ""),
+            ("<!--><!DOCTYPE svg []>-->", ""),
+            ("<?x <!DOCTYPE svg []> '?>", ""),
+        ] {
+            for id in ["", " SYSTEM '[]>'", " PUBLIC \"[]>'\" '[\"]>' "] {
+                let mut data = format!("{before}<!DOCTYPE svg{id}[{inside}{bomb}] >").into_bytes();
+                data.extend(&body);
+                assert!(
+                    std::str::from_utf8(&data).is_ok_and(|text| {
+                        // The parser does see the declaration.
+                        let text = text
+                            .replace(&long, "x")
+                            .replace(&"&a;".repeat(10_000), "&a;");
+                        let options = roxmltree::ParsingOptions {
+                            allow_dtd: true,
+                            ..Default::default()
+                        };
+                        roxmltree::Document::parse_with_options(&text, options)
+                            .is_ok_and(|doc| doc.descendants().any(|n| n.text() == Some("x")))
+                    }),
+                    "a poor test: {before} {id} {inside}"
+                );
+                let error = decode(data, true).unwrap_err();
+                assert!(
+                    error.starts_with("Image too large to show"),
+                    "{before} {id} {inside}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_external_entity_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "<rect width='8' height='8' fill='#f00'/>").unwrap();
+        for path in [
+            other.display().to_string(),
+            format!("file://{}", other.display()),
+        ] {
+            let mut data = format!("<!DOCTYPE svg [<!ENTITY a SYSTEM '{path}'>]>").into_bytes();
+            data.extend(svg("&a;"));
+            assert_eq!(decode(data, true).unwrap_err(), "Not a valid SVG");
+        }
+    }
+
+    #[test]
+    fn a_refused_embedded_image_is_not_unpacked_for_every_use_of_it() {
+        let image = |uses: usize| {
+            svg(&format!(
+                "<image id='i' width='8' height='8' href='data:image/svg+xml;base64,{}'/>{}",
+                base64(&svgz_bomb(80)),
+                "<use href='#i'/>".repeat(uses)
+            ))
+        };
+        let time = |bytes| {
+            let started = std::time::Instant::now();
+            let error = decode(bytes, true).unwrap_err();
+            assert!(error.starts_with("Image too large to show"), "{error}");
+            started.elapsed()
+        };
+        let once = time(image(0));
+        assert!(time(image(20)) < once * 6);
     }
 
     /// Peak memory of one file, in a process of its own:

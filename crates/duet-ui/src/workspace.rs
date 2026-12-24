@@ -17612,6 +17612,52 @@ mod tests {
         });
     }
 
+    /// What the previous file's worker sent last, when the view has moved
+    /// on before seeing it, is not taken for the new file's.
+    #[gpui::test]
+    fn late_answers_about_the_previous_file_are_dropped(cx: &mut TestAppContext) {
+        use crate::viewer::Mode;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = two_text_files();
+            let mut png = std::io::Cursor::new(Vec::new());
+            // Large enough to be still drawn when the view looks away.
+            image::RgbaImage::new(2000, 2000)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            std::fs::write(dir.path().join("a.png"), png.into_inner()).unwrap();
+            let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>";
+            std::fs::write(dir.path().join("b.svg"), svg).unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(QuickViewToggle);
+            let viewer = quick_view_viewer(&workspace, vcx);
+            let file = |name: &str| QuickTarget::File(dir.path().join(name));
+            let mode = |vcx: &mut VisualTestContext| viewer.read_with(vcx, |v, _| v.mode());
+            let has_image =
+                |vcx: &mut VisualTestContext| viewer.read_with(vcx, |v, _| v.has_image());
+            // Long enough for the worker to answer, with the view not
+            // looking.
+            let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+
+            // Late "opened": says it is a picture.
+            viewer.update(vcx, |v, cx| v.show(file("a.png"), cx));
+            pause(300);
+            viewer.update(vcx, |v, cx| v.show(file("b.svg"), cx));
+            wait_until(vcx, |vcx| mode(vcx).is_some());
+            assert_eq!(mode(vcx), Some(Mode::Text));
+
+            // A late picture, under a file and under nothing.
+            for next in [file("b.svg"), QuickTarget::Nothing] {
+                viewer.update(vcx, |v, cx| v.show(file("a.png"), cx));
+                wait_until(vcx, |vcx| mode(vcx) == Some(Mode::Image));
+                // The view has looked away, so this answer waits to be seen.
+                pause(2000);
+                viewer.update(vcx, |v, cx| v.show(next, cx));
+                vcx.run_until_parked();
+                assert!(!has_image(vcx));
+            }
+        });
+    }
+
     // -- Ctrl+Q quick view (T-5.3.8) ---------------------------------------
 
     fn quick_view_viewer(

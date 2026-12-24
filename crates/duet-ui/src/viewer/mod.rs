@@ -47,7 +47,7 @@ use std::sync::Arc;
 use duet_widgets::input::{InputEvent, InputState};
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, KeyBinding, Pixels, RenderImage,
-    Size, Subscription, WeakEntity, Window, actions, px,
+    Size, Subscription, Task, WeakEntity, Window, actions, px,
 };
 
 use crate::workspace::{PanelSide, Workspace, yield_once};
@@ -185,6 +185,8 @@ pub(crate) struct ViewerState {
     focus_handle: FocusHandle,
 
     worker: Option<WorkerHandle>,
+    /// Hands on what `worker` answers.
+    replies: Option<Task<()>>,
     len: u64,
     detected: Option<Detected>,
     mime: Option<&'static str>,
@@ -288,6 +290,7 @@ impl ViewerState {
             workspace,
             focus_handle: cx.focus_handle(),
             worker: None,
+            replies: None,
             len: 0,
             detected: None,
             mime: None,
@@ -383,6 +386,7 @@ impl ViewerState {
     fn clear_file(&mut self, _cx: &mut Context<Self>) {
         self.end_forced_image(None);
         self.worker = None;
+        self.replies = None;
         self.files.clear();
         self.file_ix = 0;
         self.len = 0;
@@ -423,6 +427,11 @@ impl ViewerState {
     #[cfg(test)]
     pub(crate) fn highlight(&self) -> Option<Range<u64>> {
         self.highlight.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_image(&self) -> bool {
+        self.image.is_some()
     }
 
     #[cfg(test)]
@@ -473,7 +482,9 @@ impl ViewerState {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Reply>();
         let handle = worker::spawn(path, tx, !self.embedded);
         self.worker = Some(handle);
-        cx.spawn(async move |this, cx| {
+        // Replacing the task also drops what the previous file's worker has
+        // sent and nobody has seen yet.
+        self.replies = Some(cx.spawn(async move |this, cx| {
             while let Some(reply) = rx.recv().await {
                 if this
                     .update(cx, |this, cx| this.on_reply(reply, cx))
@@ -483,8 +494,7 @@ impl ViewerState {
                 }
                 yield_once().await;
             }
-        })
-        .detach();
+        }));
         cx.notify();
     }
 

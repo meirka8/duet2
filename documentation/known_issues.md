@@ -1901,7 +1901,7 @@ switch to the router (B5).
 - Images over 134 megapixels, or over 512 MiB decoded (for example 16-bit RGB
   above about 89 megapixels), are not shown. Some large TIFFs stored as a
   single strip are refused below that. A 134-megapixel progressive JPEG can
-  take about 800 MB while it opens.
+  take about 1.1 GB while it opens.
 - Pictures an SVG links to as separate files are not shown.
 - **A hostile SVG shown as an image can still end the program**, or take
   all memory, or keep the viewer busy without end. F3 and quick view show
