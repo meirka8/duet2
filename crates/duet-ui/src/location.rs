@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use duet_types::{MountId, VPath};
 use duet_vfs::local::local_path;
 use duet_widgets::layout::WindowExt as _;
-use duet_widgets::toast::Notification;
+use duet_widgets::toast;
 use gpui::{App, Window};
 
 /// What a panel shows -- see the module documentation.
@@ -173,7 +173,7 @@ impl PanelLocation {
     pub(crate) fn display_text(&self) -> String {
         match self {
             PanelLocation::Local(dir) => dir.display().to_string(),
-            PanelLocation::Virtual(at) => escape_for_display(&virtual_text(at)),
+            PanelLocation::Virtual(at) => escape_for_display(&virtual_text(at)).into_owned(),
         }
     }
 
@@ -186,7 +186,7 @@ impl PanelLocation {
                 .inner()
                 .file_name()
                 .or_else(|| at.mount().parent().and_then(|c| c.inner().file_name()))
-                .map(escape_for_display),
+                .map(|name| escape_for_display(name).into_owned()),
         };
         name.unwrap_or_else(|| self.display_text())
     }
@@ -250,7 +250,7 @@ fn virtual_segments(at: &VPath) -> Vec<(String, PanelLocation)> {
         let label = here
             .inner()
             .file_name()
-            .map(escape_for_display)
+            .map(|name| escape_for_display(name).into_owned())
             .unwrap_or_default();
         up.push((label, PanelLocation::Virtual(here)));
         here = parent;
@@ -259,12 +259,12 @@ fn virtual_segments(at: &VPath) -> Vec<(String, PanelLocation)> {
         Some(container) => match local_path(container) {
             Ok(archive) => local_segments(&archive)
                 .into_iter()
-                .map(|(label, target)| (escape_for_display(&label), target))
+                .map(|(label, target)| (escape_for_display(&label).into_owned(), target))
                 .collect(),
             Err(_) => virtual_segments(container),
         },
         None => vec![(
-            escape_for_display(&here.to_string()),
+            escape_for_display(&here.to_string()).into_owned(),
             PanelLocation::Virtual(here.clone()),
         )],
     };
@@ -307,25 +307,37 @@ fn virtual_text(at: &VPath) -> String {
 /// `text` with every control character, line separator and bidirectional
 /// formatting character written out (`\n`, `\u{202e}`), so that a hostile
 /// name can neither break the line nor display as a different one.
-pub(crate) fn escape_for_display(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+///
+/// Text without any, nearly all there is, comes back as it is.
+pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
+    // Every one of them is a control byte, DEL, or begins with a byte from
+    // 0xC2 (U+0080..), 0xD8 (U+061C) or 0xE2 (U+2000..) on.
+    let suspect = |b: u8| b < 0x20 || b == 0x7f || matches!(b, 0xc2 | 0xd8 | 0xe2);
+    if !text.bytes().any(suspect) || !text.chars().any(is_hidden) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
-        let hidden = c.is_control()
-            || matches!(
-                c,
-                '\u{61c}'
-                    | '\u{200e}'
-                    | '\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            );
-        if hidden {
+        if is_hidden(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// A character that shows as nothing, or changes how others show.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// An action that needs a folder on disk, for the notice that refuses it
@@ -357,9 +369,10 @@ impl LocalAction {
     /// messages (T-9.1.14).
     fn refusal(self) -> &'static str {
         match self {
-            Self::CopyFrom | Self::Open | Self::CopyFilesToClipboard => {
+            Self::CopyFrom | Self::CopyFilesToClipboard => {
                 "Copying out of archives isn\u{2019}t available yet."
             }
+            Self::Open => "Opening files from archives isn\u{2019}t available yet. F3 views them.",
             Self::MoveFrom | Self::CutFilesToClipboard => {
                 "Files can\u{2019}t be moved out of an archive."
             }
@@ -372,7 +385,7 @@ impl LocalAction {
             Self::LinkTo => "Links can\u{2019}t point into an archive.",
             Self::LinkInto => "Links can\u{2019}t be created in an archive.",
             Self::Attributes => "Attributes can\u{2019}t be changed in an archive.",
-            Self::RunCommand => "Commands can\u{2019}t run inside an archive.",
+            Self::RunCommand => "Commands can\u{2019}t run inside an archive. cd still works.",
             Self::InsertName => {
                 "Names from an archive can\u{2019}t be used in the command line: commands \
                  can\u{2019}t reach them."
@@ -409,10 +422,7 @@ pub(crate) fn require_local(
     }
     #[cfg(test)]
     cx.set_global(LastRefusal(Some(action)));
-    window.push_notification(
-        Notification::info(action.refusal()).id::<RefusalNotice>(),
-        cx,
-    );
+    window.push_notification(toast::info(action.refusal()).id::<RefusalNotice>(), cx);
     None
 }
 
@@ -520,6 +530,18 @@ mod tests {
             "/a\u{202e}b",
             "folders on disk are shown as before"
         );
+    }
+
+    /// Every character that is escaped is noticed by the quick look at the
+    /// bytes, and no other makes a copy.
+    #[test]
+    fn only_names_that_need_it_are_copied() {
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let name = format!("a{c}b");
+            let shown = escape_for_display(&name);
+            assert_eq!(matches!(shown, Cow::Owned(_)), is_hidden(c), "{c:?}");
+            assert_eq!(shown == name, !is_hidden(c), "{c:?}");
+        }
     }
 
     #[test]

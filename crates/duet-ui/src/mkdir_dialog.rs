@@ -207,9 +207,7 @@ impl MkdirDialogState {
             let _ = workspace.update(cx, |workspace, cx| {
                 workspace.push_pending_notice(
                     NoticeLevel::Error,
-                    "Can't run the operation: no writable state directory found \
-                     (is $HOME/$XDG_STATE_HOME set?)."
-                        .to_string(),
+                    crate::dialog_job::NO_STATE_DIR.to_string(),
                     cx,
                 );
             });

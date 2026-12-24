@@ -311,7 +311,7 @@ pub(crate) struct PathBarState {
     programmatic_value: Option<String>,
     /// `Enter` was pressed and the panel is on its way: Esc stops it, which
     /// matters for an archive that takes long to open.
-    awaiting: bool,
+    awaiting: Option<PathBuf>,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     _subscription: Subscription,
@@ -345,7 +345,7 @@ impl PathBarState {
             window_start: 0,
             error: None,
             programmatic_value: None,
-            awaiting: false,
+            awaiting: None,
             workspace,
             tokio_handle,
             _subscription: subscription,
@@ -363,6 +363,11 @@ impl PathBarState {
     #[cfg(test)]
     pub(crate) fn candidates(&self) -> &[String] {
         &self.candidates
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_awaiting(&self) -> bool {
+        self.awaiting.is_some()
     }
 
     #[cfg(test)]
@@ -464,7 +469,7 @@ impl PathBarState {
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
-        let (side, opening) = (self.side, self.awaiting);
+        let (side, opening) = (self.side, self.awaiting.is_some());
         let _ = workspace.update(cx, |workspace, cx| {
             if opening {
                 workspace.cancel_opening(side, cx);
@@ -485,6 +490,11 @@ impl PathBarState {
             return;
         };
 
+        if self.awaiting.as_ref() == Some(&target) {
+            return;
+        }
+        self.awaiting = Some(target.clone());
+
         let side = self.side;
         let workspace = self.workspace.clone();
         let this = cx.entity().downgrade();
@@ -503,7 +513,11 @@ impl PathBarState {
                             });
                         }
                         Err(err) => bar.update(cx, |bar, cx| {
-                            bar.awaiting = false;
+                            // Another path was asked for since.
+                            if bar.awaiting.as_ref() != Some(&target) {
+                                return;
+                            }
+                            bar.awaiting = None;
                             bar.error = not_a_folder(&err, &target);
                             cx.notify();
                         }),
@@ -511,7 +525,6 @@ impl PathBarState {
                 },
             )
         };
-        self.awaiting = true;
         cx.defer_in(window, move |_, window, cx| {
             let _ = workspace.update(cx, |workspace, cx| {
                 workspace.open_typed_path(side, target, after, window, cx);
@@ -640,7 +653,7 @@ impl Render for PathBarState {
                         .px_1()
                         .text_size(px(10.))
                         .text_color(tokens.color.error)
-                        .truncate()
+                        .whitespace_normal()
                         .child(error),
                 )
             })

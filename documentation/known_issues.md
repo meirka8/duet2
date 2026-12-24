@@ -1462,18 +1462,13 @@ for docks to group the window by; the window's Wayland `app_id` is
 ## T-6.1.2: what the archive framework does not do yet
 
 **Found during:** T-6.1.2 (branch `feature/phase-6-archive-framework`,
-2026-12-23, Phase 6 plan B4). Nothing opens archives in the app until the
-panels switch to the router (B5); until then none of this is visible.
+2026-12-23, Phase 6 plan B4). Browsing in the panels came with B5; what
+that does not do yet is the next section.
 
-- **The archive limits are not in `settings.toml` yet.** They are
-  configurable through `duet_archive::ArchiveLimits` (defaults: 1 000 000
-  members, 256 MiB of names, 1 TiB declared total, 1000:1 compression
-  ratio past 64 MiB, 4096-byte paths, 255-byte components, 256 levels);
-  B5 wires them with `vfs.max_nesting`.
-- **Hostile members are hidden, not shown as hidden.** A member with a
-  traversal, absolute, drive-prefixed, NUL-containing or overlong name is
-  left out of the listing and recorded by the index (`rejected()`); the
-  panel does not yet tell the user that some members were left out (B5).
+- **Hostile members are counted, not listed.** A member with a traversal,
+  absolute, drive-prefixed, NUL-containing or overlong name, or shadowed
+  by a later one, is left out. The panel says how many on opening, and the
+  footer keeps the number; which ones is only in the index (`rejected()`).
 - **Case collisions are kept.** `README` and `readme` in one directory
   are distinct names on Linux and both are listed; the index can report
   them (`case_collisions()`), but nothing warns yet when extracting to a
@@ -1510,6 +1505,34 @@ panels switch to the router (B5); until then none of this is visible.
   `ArchiveLimits` to lower that.
 - **`MemFs` (the test backend) follows symlinked parents on the read side
   only.** Its write-side methods still treat them as missing.
+
+## Browsing archives in the panels: what it does not do yet
+
+**Found during:** T-6.1.1 / T-6.1.2 (Phase 6 plan B5), 2026-12-24.
+
+- **Nothing is copied out of or launched from an archive** until B10/B11.
+  F3 and the quick view read members; Enter on one, F5, Ctrl+C, the
+  attributes and the search say that they are not available there.
+- **Folder sizes (Space) are not computed inside an archive.**
+- **Scrolling back a long way in a large compressed member is slow** in
+  the viewer: the member is decompressed again from its start.
+- **After a restart a tab that was in an archive shows the folder the
+  archive is in.**
+- **Password-protected members cannot be opened,** and say so.
+- **An archive that is being written is reopened at growing intervals**
+  (eight times what the last opening took, up to a minute). F2 does not
+  wait.
+- **While a tar is open its file is held open,** so another program's
+  unmount of that drive can be refused. Duet's own unmount closes it first.
+- **Zip times without a time zone are shown as stored,** times on disk as
+  UTC, so the same file can differ by the zone's offset.
+- **A command typed while `cd` is still on its way waits for it** and runs
+  in the new folder. If the `cd` fails, is cancelled with Esc or another
+  navigation takes over, or the user has gone to the other panel or tab,
+  the command is not run and stays typed. A line
+  changed meanwhile is not run either.
+- **A notification can cover the right edge of a dialog in a narrow
+  window.** Clicking it, or Esc once the dialog is closed, takes it down.
 
 ## FR-NAV-10 / T-6.1.13: what the branch view does not do yet
 

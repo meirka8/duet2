@@ -61,6 +61,13 @@ use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::flat_source::{FlatSource, check_flat};
 use crate::workspace::{NoticeLevel, Workspace};
 
+/// There is nowhere to keep an operation's journal, without which none runs.
+pub(crate) const NO_STATE_DIR: &str = "The operation can\u{2019}t start: Duet has nowhere to keep \
+                                       its record. Check that you can write to ~/.local/state.";
+
+/// Preparing the operation ended without an answer (its task died).
+pub(crate) const NOT_STARTED: &str = "The operation couldn\u{2019}t be started. Try again.";
+
 /// Moves `state`'s cursor to the end of its current text and focuses it --
 /// see the module doc comment for why every pre-filled `InputState` in
 /// this crate's dialogs wants this instead of `InputState::focus` alone.
@@ -179,7 +186,7 @@ pub(crate) fn report_job_outcome(
             let _ = workspace.update(cx, |workspace, cx| {
                 workspace.push_pending_notice(
                     NoticeLevel::Error,
-                    "The planning task was dropped before completing.".to_string(),
+                    crate::dialog_job::NOT_STARTED.to_string(),
                     cx,
                 );
             });

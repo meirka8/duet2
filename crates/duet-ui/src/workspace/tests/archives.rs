@@ -350,8 +350,17 @@ fn every_file_key_is_refused_inside_an_archive(cx: &mut TestAppContext) {
             });
             assert_eq!(take_refusal(vcx), Some(LocalAction::Open));
         }
-        vcx.run_until_parked();
+        // Whatever a key set going without saying so has ended by now, and
+        // has harmed nothing either.
+        let queue = workspace.read_with(vcx, |ws, _| ws.queue.clone());
+        let until = std::time::Instant::now() + Duration::from_millis(500);
+        wait_until_no_draw(vcx, |_| {
+            let jobs = queue.snapshot();
+            let running = |state: &JobState| !matches!(state, JobState::Terminal { .. });
+            std::time::Instant::now() > until && !jobs.iter().any(|job| running(&job.state))
+        });
         assert_eq!(started(&workspace, vcx), Vec::<&str>::new());
+        assert_eq!(decoy.damage(), None);
         workspace.read_with(vcx, |ws, cx| {
             assert_eq!(ws.command_line.read(cx).value(cx), "");
             assert_eq!(
@@ -769,8 +778,9 @@ fn enter_and_ctrl_pgdn_per_kind_of_file(cx: &mut TestAppContext) {
                     let notice = last_notice(vcx, &table);
                     let expected = match (*name, key) {
                         ("a.tgz", _) => "",
-                        // By its name a zip: said to be broken.
-                        ("fake.zip", _) => "can\u{2019}t be opened: ",
+                        // A zip by its name alone: like any other file.
+                        ("fake.zip", "ctrl-pagedown") => "isn\u{2019}t an archive",
+                        ("fake.zip", _) => "",
                         _ => "Press Ctrl+PgDn",
                     };
                     assert!(notice.contains(expected), "{key} on {name}: {notice}");
@@ -1003,13 +1013,13 @@ fn a_panel_follows_changes_to_its_archive(cx: &mut TestAppContext) {
             table.read_with(vcx, |t, cx| panel_footer_text(t, cx).to_string())
         };
         replace(b"half".to_vec());
-        wait_until_live(vcx, |vcx| footer(vcx).contains("F2 tries again"));
+        wait_until_live(vcx, |vcx| footer(vcx).contains("F2 retries"));
         assert_eq!(names(vcx, &table), ["k"]);
         assert!(last_notice(vcx, &table).contains("can\u{2019}t be read now"));
         std::fs::write(&file, zip(&[("whole", b"w")])).unwrap();
         vcx.simulate_keystrokes("f2");
         wait_until_live(vcx, |vcx| names(vcx, &table) == ["whole"]);
-        assert!(!footer(vcx).contains("F2 tries again"));
+        assert!(!footer(vcx).contains("F2 retries"));
 
         // A new mode alone is a new version too, without a word.
         table.update(vcx, |t, _| t.forget_live_notice());
@@ -1322,5 +1332,449 @@ fn what_the_palette_opens_has_the_keyboard(cx: &mut TestAppContext) {
             lost.is_empty() && not_back.is_empty(),
             "the panel kept the keyboard: {lost:?}; it did not get it back: {not_back:?}"
         );
+    });
+}
+
+// -- commands and navigations that follow each other ----------------------
+
+/// From now on reading a file on disk takes an hour to begin: an archive
+/// being opened stays so.
+fn stall(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+    let slow = SlowLocalFs {
+        inner: LocalFs,
+        delay: Duration::from_secs(3600),
+    };
+    let archives = archives(workspace, vcx);
+    archives
+        .table()
+        .register_root(duet_types::MountId::local(), Arc::new(slow));
+}
+
+/// Types `line` into the command line and presses Enter.
+fn run_line(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, line: &str) {
+    let cl = workspace.read_with(vcx, |ws, _| ws.command_line.clone());
+    cl.update_in(vcx, |cl, window, cx| {
+        cl.replace_text(line.to_string(), window, cx);
+        cl.execute(false, window, cx);
+    });
+}
+
+fn typed_line(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> String {
+    workspace.read_with(vcx, |ws, cx| ws.command_line.read(cx).value(cx))
+}
+
+/// What is typed right after `cd` runs where the `cd` leads, and nowhere
+/// else: relative `cd`s one after the other, and then a command.
+#[gpui::test]
+fn a_command_typed_after_cd_runs_in_the_new_folder(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[]);
+        std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        let table = left_at(&workspace, vcx, &dir);
+        for (cds, place) in [
+            (&["cd sub"][..], dir.join("sub")),
+            (&["cd ..", "cd sub", "cd deep"][..], dir.join("sub/deep")),
+        ] {
+            for cd in cds {
+                run_line(&workspace, vcx, cd);
+                if *cd == "cd .." {
+                    wait_at(vcx, &table, &dir);
+                }
+            }
+            if cds.len() > 1 {
+                wait_at(vcx, &table, &place);
+                run_line(&workspace, vcx, "cd ../..");
+                wait_at(vcx, &table, &dir);
+                run_line(&workspace, vcx, "cd sub/deep");
+            }
+            run_line(&workspace, vcx, "echo x > made");
+            wait_until_no_draw(vcx, |_| {
+                place.join("made").exists() || dir.join("made").exists()
+            });
+            assert!(place.join("made").exists());
+            assert!(!dir.join("made").exists());
+            wait_until_no_draw(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, cx| {
+                    ws.command_line.read(cx).answer_entity().is_none()
+                })
+            });
+            assert_eq!(typed_line(&workspace, vcx), "");
+        }
+    });
+}
+
+/// The `cd` fails, is cancelled, is overtaken by another navigation, or
+/// the user goes to the other panel: the command does not run at all, and
+/// stays typed.
+#[gpui::test]
+fn a_command_typed_after_a_cd_that_leads_nowhere_does_not_run(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("f", b"f")]))]);
+        let (_other, other) = folder(&[]);
+        let right = active_table_on(&workspace, vcx, PanelSide::Right);
+        navigate_panel_to(vcx, &right, other.clone());
+        let table = left_at(&workspace, vcx, &dir);
+        let nothing_ran = |vcx: &mut VisualTestContext, what: &str| {
+            for _ in 0..20 {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for place in [&dir, &other] {
+                assert!(!place.join("made").exists(), "{what}: {}", place.display());
+            }
+            assert_eq!(typed_line(&workspace, vcx), "echo x > made", "{what}");
+        };
+        run_line(&workspace, vcx, "cd nowhere");
+        run_line(&workspace, vcx, "echo x > made");
+        nothing_ran(vcx, "failed");
+
+        stall(&workspace, vcx);
+        for what in ["Esc", "a navigation", "the other panel"] {
+            focus_left_panel(&workspace, vcx);
+            run_line(&workspace, vcx, "cd a.zip");
+            run_line(&workspace, vcx, "echo x > made");
+            match what {
+                "Esc" => vcx.simulate_keystrokes("escape"),
+                "a navigation" => table.update_in(vcx, |t, window, cx| {
+                    t.navigate_to_path(dir.clone(), window, cx);
+                }),
+                _ => {
+                    focus_right_panel(&workspace, vcx);
+                    draw(vcx);
+                    archives(&workspace, vcx)
+                        .table()
+                        .register_root(duet_types::MountId::local(), Arc::new(LocalFs));
+                    table.update_in(vcx, |t, window, cx| {
+                        t.navigate_to_path(dir.clone(), window, cx);
+                    });
+                }
+            }
+            nothing_ran(vcx, what);
+        }
+        // Nothing is waited for any more: it runs now, here.
+        focus_left_panel(&workspace, vcx);
+        draw(vcx);
+        run_line(&workspace, vcx, "echo x > made");
+        wait_until_no_draw(vcx, |_| dir.join("made").exists());
+    });
+}
+
+/// The history of a locked tab leads to an archive that is gone: the tab
+/// stays, and a new one shows the folder the archive was in.
+#[gpui::test]
+fn a_locked_tab_stays_when_its_history_leads_to_a_deleted_archive(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("f", b"f")]))]);
+        let (_home, home) = folder(&[]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        navigate_panel_to(vcx, &table, home.clone());
+        std::fs::remove_file(dir.join("a.zip")).unwrap();
+        let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+        panel.update(vcx, |panel, cx| panel.toggle_lock(cx));
+        vcx.simulate_keystrokes("alt-left");
+        wait_until_no_draw(vcx, |vcx| settled(vcx, &table));
+        vcx.run_until_parked();
+        assert_eq!(where_is(vcx, &table), home.to_string_lossy());
+        let shown = active_table_on(&workspace, vcx, PanelSide::Left);
+        assert_ne!(shown, table);
+        wait_at(vcx, &shown, &dir);
+    });
+}
+
+/// A tab in an archive on the drive that is opening another one elsewhere
+/// is still in the first: unmounting leaves it.
+#[gpui::test]
+fn unmounting_leaves_an_archive_whose_tab_is_opening_another(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_stick, stick) = folder(&[("a.zip", zip(&[("f", b"f")]))]);
+        let (_home, home) = folder(&[("b.zip", zip(&[("g", b"g")]))]);
+        let volume = crate::drive_menu::fake::stick("sdb1", "STICK", stick.to_str());
+        let fake = install_fake_drives(&workspace, vcx, vec![volume]);
+        let table = left_at(&workspace, vcx, &home);
+        navigate_panel_to(vcx, &table, stick.clone());
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &stick.join("a.zip"));
+        stall(&workspace, vcx);
+        workspace.update_in(vcx, |ws, window, cx| {
+            let place = home.join("b.zip");
+            ws.go_to_typed_path(PanelSide::Left, place, |_, _, _| {}, window, cx);
+        });
+        assert!(table.read_with(vcx, |t, _| t.is_opening()));
+        workspace.update_in(vcx, |ws, window, cx| {
+            let id = duet_platform::mounts::VolumeId::new("sdb1");
+            ws.start_drive_action(DriveAction::Unmount, id, "STICK".into(), None, window, cx);
+        });
+        wait_until_no_draw(vcx, |_| !fake.calls().is_empty());
+        let live = archives(&workspace, vcx).table().live();
+        let on_stick = live
+            .iter()
+            .filter(|m| format!("{:?}", m.id).contains("a.zip"));
+        assert_eq!(on_stick.count(), 0, "{live:?}");
+        assert_eq!(where_is(vcx, &table), stick.to_string_lossy());
+    });
+}
+
+/// The path bar waits for the archive it asked for; when something else
+/// takes the panel elsewhere it stops waiting.
+#[gpui::test]
+fn the_path_bar_hears_that_its_archive_was_given_up(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("f", b"f")]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        stall(&workspace, vcx);
+        workspace.update_in(vcx, |ws, window, cx| {
+            ws.open_path_bar(PanelSide::Left, window, cx);
+        });
+        let bar = workspace.read_with(vcx, |ws, _| ws.path_bar.clone().unwrap());
+        bar.update_in(vcx, |bar, window, cx| {
+            bar.set_value_for_test("a.zip", window, cx);
+            bar.confirm(window, cx);
+        });
+        assert!(table.read_with(vcx, |t, _| t.is_opening()));
+        assert!(bar.read_with(vcx, |bar, _| bar.is_awaiting()));
+        table.update_in(vcx, |t, window, cx| {
+            t.navigate_to_path(dir.clone(), window, cx);
+        });
+        wait_until_no_draw(vcx, |vcx| !bar.read_with(vcx, |bar, _| bar.is_awaiting()));
+        assert!(bar.read_with(vcx, |bar, _| bar.error().is_none()));
+    });
+}
+
+/// The drive with the archive is pulled out: that is not the archive being
+/// deleted, and the notice must not say so.
+#[gpui::test]
+fn an_archive_whose_folder_went_with_it_cannot_be_reached(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_base, base) = folder(&[]);
+        let stick = base.join("STICK");
+        std::fs::create_dir(&stick).unwrap();
+        std::fs::write(stick.join("a.zip"), zip(&[("f", b"f")])).unwrap();
+        let table = left_at(&workspace, vcx, &stick);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &stick.join("a.zip"));
+        std::fs::rename(&stick, base.join("gone")).unwrap();
+        vcx.simulate_keystrokes("f2");
+        let mut notices = Vec::new();
+        wait_until_live(vcx, |vcx| {
+            let notice = last_notice(vcx, &table);
+            if notices.last() != Some(&notice) {
+                notices.push(notice);
+            }
+            where_is(vcx, &table) == base.to_string_lossy()
+        });
+        let about = notices.iter().find(|n| n.contains("a.zip")).cloned();
+        let about = about.unwrap_or_default();
+        assert!(about.contains("can\u{2019}t be reached"), "{notices:?}");
+    });
+}
+
+/// Enter held down, or pressed again out of impatience, goes on opening
+/// the same archive; Enter on another one opens that instead.
+#[gpui::test]
+fn asking_for_the_archive_being_opened_does_not_start_over(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[
+            ("a.zip", zip(&[("f", b"f")])),
+            ("b.zip", zip(&[("g", b"g")])),
+        ]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        vcx.simulate_keystrokes("backspace");
+        wait_at(vcx, &table, &dir);
+        wait_all_closed(&workspace, vcx);
+        // The index is not to be had from the cache.
+        std::fs::write(dir.join("a.zip"), zip(&[("f", b"changed")])).unwrap();
+        stall(&workspace, vcx);
+        let started = |vcx: &mut VisualTestContext| table.read_with(vcx, |t, _| t.openings());
+        press_on(vcx, &table, "a.zip", "enter");
+        let first = started(vcx);
+        vcx.simulate_keystrokes("enter enter");
+        assert_eq!(started(vcx), first);
+        press_on(vcx, &table, "b.zip", "enter");
+        assert!(started(vcx) > first);
+        vcx.simulate_keystrokes("alt-left");
+        let back = started(vcx);
+        vcx.simulate_keystrokes("alt-left");
+        assert_eq!(started(vcx), back);
+        assert!(table.read_with(vcx, |t, _| t.is_opening()));
+    });
+}
+
+/// Names a hostile archive chose: shown written out, so that a name can
+/// neither read as another nor break the row; opened by their real name.
+#[gpui::test]
+fn control_and_bidi_characters_in_names_are_written_out(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let hostile = "exe\u{202e}gpj.\u{202e}t";
+        let (_dir, dir) = folder(&[("a.zip", zip(&[(hostile, b"text"), ("plain.t", b"p")]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        assert!(names(vcx, &table).contains(&hostile.to_string()));
+        let shown = table.read_with(vcx, |t, cx| t.state().read(cx).delegate().shown_names());
+        assert_eq!(shown, ["exe\\u{202e}gpj.\\u{202e}t", "plain.t"]);
+        press_on(vcx, &table, hostile, "f3");
+        wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["text"]);
+    });
+}
+
+/// An archive being written is opened again and again: the longer that
+/// takes, the longer until the next time. A folder shown next is not held
+/// back by it.
+#[gpui::test]
+fn reopening_a_slow_archive_backs_off(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("f", b"f")]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        let wait = |vcx: &mut VisualTestContext| table.read_with(vcx, |t, _| t.live_interval());
+        assert_eq!(wait(vcx), Duration::from_millis(500));
+        let slow = SlowLocalFs {
+            inner: LocalFs,
+            delay: Duration::from_millis(700),
+        };
+        let mounts = archives(&workspace, vcx);
+        mounts
+            .table()
+            .register_root(duet_types::MountId::local(), Arc::new(slow));
+        std::fs::write(dir.join("a.zip"), zip(&[("f", b"f"), ("g", b"g")])).unwrap();
+        vcx.simulate_keystrokes("f2");
+        wait_until_live(vcx, |vcx| names(vcx, &table) == ["f", "g"]);
+        // Eight times what it took, and beyond what a folder may take.
+        assert!(wait(vcx) > Duration::from_secs(5), "{:?}", wait(vcx));
+        vcx.simulate_keystrokes("backspace");
+        wait_at(vcx, &table, &dir);
+        assert!(wait(vcx) <= Duration::from_secs(5));
+    });
+}
+
+/// A job starts on the drive while its archives are being closed: the
+/// unmount is refused as if it had been there from the start.
+#[gpui::test]
+fn a_job_that_starts_while_archives_close_keeps_the_drive(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_stick, stick) = folder(&[("a.zip", zip(&[("f", b"f")])), ("big", vec![1; 4096])]);
+        let (_home, home) = folder(&[]);
+        let volume = crate::drive_menu::fake::stick("sdb1", "STICK", stick.to_str());
+        let fake = install_fake_drives(&workspace, vcx, vec![volume]);
+        let table = left_at(&workspace, vcx, &stick);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &stick.join("a.zip"));
+        // Something that does not let go of the archive in time.
+        let mounts = archives(&workspace, vcx);
+        let id = table.read_with(vcx, |t, _| match t.location() {
+            PanelLocation::Virtual(at) => at.mount().clone(),
+            PanelLocation::Local(_) => panic!("on disk"),
+        });
+        let runtime = workspace.read_with(vcx, |ws, _| ws.tokio_handle.clone());
+        let ticket = crate::archives::OpenTicket::default();
+        let held = runtime.block_on(mounts.mount(&id, &ticket)).unwrap();
+        workspace.update_in(vcx, |ws, window, cx| {
+            let id = duet_platform::mounts::VolumeId::new("sdb1");
+            ws.start_drive_action(DriveAction::Unmount, id, "STICK".into(), None, window, cx);
+        });
+        wait_until_no_draw(vcx, |vcx| where_is(vcx, &table) == stick.to_string_lossy());
+        let (queue, state_dir) = workspace.read_with(vcx, |ws, _| {
+            (ws.queue.clone(), ws.state_dir.clone().unwrap())
+        });
+        let slow: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
+            inner: LocalFs,
+            delay: Duration::from_secs(5),
+        });
+        let source = crate::file_table::local_vpath(&stick.join("big")).unwrap();
+        let to = crate::file_table::local_vpath(&home).unwrap();
+        enqueue_slow_copy(&runtime, queue, slow, source, to, state_dir);
+        wait_until_no_draw(vcx, |vcx| !drive_notices(&workspace, vcx).is_empty());
+        let said = drive_notices(&workspace, vcx);
+        assert!(said[0].contains("not unmounted"), "{said:?}");
+        assert!(fake.calls().is_empty());
+        drop(held);
+    });
+}
+
+/// A zip in an archive that is one by its name alone: said so, and how to
+/// see what it is.
+#[gpui::test]
+fn enter_on_a_member_named_like_an_archive_says_it_is_none(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("x.zip", b"plain text")]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        press_on(vcx, &table, "x.zip", "enter");
+        wait_until_no_draw(vcx, |vcx| !last_notice(vcx, &table).is_empty());
+        assert_eq!(
+            last_notice(vcx, &table),
+            "\u{201c}x.zip\u{201d} isn\u{2019}t an archive Duet can open. F3 views it."
+        );
+    });
+}
+
+/// What does not fit beside "Opening…" and in the path bar's error is the
+/// folder, which the user knows.
+#[gpui::test]
+fn opening_and_its_error_name_the_file_alone(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("f", b"f")]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        let missing = not_a_folder(&OpenError::Missing, &dir.join("no.zip")).unwrap();
+        assert_eq!(missing, "No such folder or archive: no.zip");
+        stall(&workspace, vcx);
+        workspace.update_in(vcx, |ws, window, cx| {
+            let place = dir.join("a.zip");
+            ws.go_to_typed_path(PanelSide::Left, place, |_, _, _| {}, window, cx);
+        });
+        let status = |vcx: &mut VisualTestContext| {
+            table.read_with(vcx, |t, _| t.archive_status_text().unwrap_or_default())
+        };
+        wait_until_live(vcx, |vcx| !status(vcx).is_empty());
+        let text = status(vcx);
+        assert!(!text.contains('/'), "{text}");
+        assert!(text.contains("a.zip"), "{text}");
+        assert!(text.contains("Esc cancels"), "{text}");
+    });
+}
+
+/// In a locked tab a `cd` opens a new tab, a moment later, and that one
+/// opens the archive: a command typed after it waits for both, and never
+/// runs in the locked folder.
+#[gpui::test]
+fn a_command_typed_after_cd_in_a_locked_tab_runs_in_the_new_tab(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("f", b"f")]))]);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let locked = left_at(&workspace, vcx, &dir);
+        let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+        panel.update(vcx, |panel, cx| panel.toggle_lock(cx));
+        run_line(&workspace, vcx, "cd sub");
+        run_line(&workspace, vcx, "echo x > made");
+        wait_until_live(vcx, |_| {
+            dir.join("sub/made").exists() || dir.join("made").exists()
+        });
+        assert!(!dir.join("made").exists());
+        wait_until_live(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, cx| {
+                ws.command_line.read(cx).answer_entity().is_none()
+            })
+        });
+        assert_eq!(where_is(vcx, &locked), dir.to_string_lossy());
+
+        // Into an archive: there the command is refused, not run beside it.
+        panel.update_in(vcx, |panel, window, cx| panel.close_active(window, cx));
+        assert_eq!(active_table_on(&workspace, vcx, PanelSide::Left), locked);
+        take_refusal(vcx);
+        run_line(&workspace, vcx, "cd a.zip");
+        run_line(&workspace, vcx, "echo x > made");
+        wait_until_live(vcx, |vcx| {
+            take_refusal(vcx) == Some(LocalAction::RunCommand)
+        });
+        assert!(!dir.join("made").exists());
+        assert_eq!(typed_line(&workspace, vcx), "echo x > made");
+        let shown = active_table_on(&workspace, vcx, PanelSide::Left);
+        assert_eq!(where_is(vcx, &shown), dir.join("a.zip").to_string_lossy());
     });
 }

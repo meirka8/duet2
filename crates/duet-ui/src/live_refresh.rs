@@ -53,6 +53,10 @@ pub(crate) const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// this often while it keeps changing.
 const MAX_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The longest wait between two looks at an archive that keeps changing. A
+/// large one takes seconds to read again; F2 does not wait.
+const MAX_ARCHIVE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// The interval is at least this many times what the last reread cost on
 /// the UI thread, so a huge directory under constant churn (an extraction
 /// into it) spends at most about an eighth of the UI thread on rereads.
@@ -532,6 +536,25 @@ impl RefreshThrottle {
             .clamp(MIN_REFRESH_INTERVAL, MAX_REFRESH_INTERVAL);
     }
 
+    /// The last look at an archive took `elapsed` off the UI thread:
+    /// reopening one that is being written costs its whole index each time.
+    /// As [`Self::record_cost`], up to [`MAX_ARCHIVE_INTERVAL`].
+    pub(crate) fn record_archive(&mut self, elapsed: Duration) {
+        self.interval = elapsed
+            .saturating_mul(COST_FACTOR)
+            .clamp(MIN_REFRESH_INTERVAL, MAX_ARCHIVE_INTERVAL);
+    }
+
+    /// Another place is shown: what the last one cost says nothing.
+    pub(crate) fn forget_cost(&mut self) {
+        self.interval = MIN_REFRESH_INTERVAL;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interval(&self) -> Duration {
+        self.interval
+    }
+
     fn next(&mut self, now: Instant, blocked: bool) -> ThrottleStep {
         if !self.dirty {
             return ThrottleStep::Idle;
@@ -704,6 +727,11 @@ mod tests {
         );
         throttle.record_cost(Duration::from_secs(10));
         assert_eq!(throttle.interval, MAX_REFRESH_INTERVAL);
+        // An archive may take longer to be read again than a folder.
+        throttle.record_archive(Duration::from_secs(1));
+        assert_eq!(throttle.interval(), Duration::from_secs(8));
+        throttle.record_archive(Duration::from_secs(100));
+        assert_eq!(throttle.interval(), MAX_ARCHIVE_INTERVAL);
         throttle.record_cost(ms(1));
         assert_eq!(throttle.interval, MIN_REFRESH_INTERVAL);
     }

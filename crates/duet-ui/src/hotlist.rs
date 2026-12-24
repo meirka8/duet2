@@ -47,7 +47,7 @@ pub(crate) struct HotlistRow {
 impl HotlistRow {
     fn new(ix: usize, entry: &HotlistEntry) -> Self {
         // A folder in an archive has a name its maker chose.
-        let path = SharedString::from(escape_for_display(&entry.path));
+        let path = SharedString::new(escape_for_display(&entry.path));
         Self {
             ix,
             display_name: entry.label.clone().map_or_else(|| path.clone(), Into::into),

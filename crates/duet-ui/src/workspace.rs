@@ -25,11 +25,11 @@ use duet_platform::clipboard::CutMarkerConvention;
 use duet_types::{UnixPathBuf, VPath};
 use duet_vfs::{FileSystem, ListOpts, LocalFs};
 use duet_widgets::{
-    layout::{Root, TitleBar, WindowExt, h_flex, v_flex},
+    layout::{ClickOutside as _, Root, TitleBar, WindowExt, h_flex, v_flex},
     list::{IndexPath, List, ListState},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     theme::{ActiveTheme as _, TokenPalette},
-    toast::Notification,
+    toast,
 };
 use futures_util::StreamExt;
 use gpui::prelude::FluentBuilder as _;
@@ -602,7 +602,8 @@ pub fn run() {
     archives.sweep(&tokio_handle);
     let at_exit = archives.clone();
 
-    Application::new().run(move |cx: &mut App| {
+    let app = Application::new().with_assets(duet_widgets::assets::Assets);
+    app.run(move |cx: &mut App| {
         duet_widgets::init(cx);
         cx.set_global(archives);
         bind_workspace_keys(cx);
@@ -1680,9 +1681,9 @@ impl Workspace {
                     ws.push_pending_notice(
                         NoticeLevel::Warning,
                         format!(
-                            "Couldn't save the setting -- settings.toml can't be \
-                             read: {err}. Fix the file; Duet will not change it \
-                             until then."
+                            "The setting wasn\u{2019}t saved, because settings.toml \
+                             can\u{2019}t be read: {err}. Fix the file, then change the \
+                             setting again."
                         ),
                         cx,
                     );
@@ -2570,7 +2571,7 @@ impl Workspace {
                 }
                 None => {
                     window.push_notification(
-                        Notification::info("Open a file in the viewer (F3) first."),
+                        toast::info("Open a file in the viewer (F3) first."),
                         cx,
                     );
                     true
@@ -2859,7 +2860,7 @@ impl Workspace {
         };
         let paths = panel.read(cx).active_table().read(cx).clipboard_targets(cx);
         if paths.is_empty() {
-            window.push_notification(Notification::info("Nothing to copy."), cx);
+            window.push_notification(toast::info("Nothing to copy."), cx);
             return;
         }
         let count = paths.len();
@@ -2870,10 +2871,7 @@ impl Workspace {
             format!("{count} items")
         };
         let verb = if cut { "Cut" } else { "Copied" };
-        window.push_notification(
-            Notification::info(format!("{verb} {what} to the clipboard.")),
-            cx,
-        );
+        window.push_notification(toast::info(format!("{verb} {what} to the clipboard.")), cx);
         cx.notify();
     }
 
@@ -2898,7 +2896,7 @@ impl Workspace {
             .read(cx)
             .clipboard_locations(cx);
         if paths.is_empty() {
-            window.push_notification(Notification::info("Nothing to copy."), cx);
+            window.push_notification(toast::info("Nothing to copy."), cx);
             return;
         }
         let mut text = String::new();
@@ -2914,10 +2912,7 @@ impl Workspace {
             text.push_str(&line);
         }
         clipboard::write_text(cx, text);
-        window.push_notification(
-            Notification::info(copied_text_notice(paths.len(), names_only)),
-            cx,
-        );
+        window.push_notification(toast::info(copied_text_notice(paths.len(), names_only)), cx);
         cx.notify();
     }
 
@@ -2936,12 +2931,12 @@ impl Workspace {
             return;
         };
         let Some(files) = clipboard::read_files(cx) else {
-            window.push_notification(Notification::info("The clipboard holds no files."), cx);
+            window.push_notification(toast::info("The clipboard holds no files."), cx);
             return;
         };
         let Ok(dest) = crate::file_table::local_vpath(&dest_dir) else {
             window.push_notification(
-                Notification::warning("This panel isn't a local directory."),
+                toast::warning("Files can\u{2019}t be pasted here: the folder\u{2019}s path isn\u{2019}t valid UTF-8. Rename the folder first."),
                 cx,
             );
             return;
@@ -2953,7 +2948,7 @@ impl Workspace {
             .filter_map(|p| crate::file_table::local_vpath(p).ok())
             .collect();
         if sources.is_empty() {
-            window.push_notification(Notification::info("Those files are already here."), cx);
+            window.push_notification(toast::info("Those files are already here."), cx);
             return;
         }
         let kind = if files.cut {
@@ -2979,12 +2974,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(state_dir) = self.state_dir.clone() else {
-            self.push_pending_notice(
-                NoticeLevel::Error,
-                "Can't run the operation: no writable state directory found \
-                 (is $HOME/$XDG_STATE_HOME set?).",
-                cx,
-            );
+            self.push_pending_notice(NoticeLevel::Error, crate::dialog_job::NO_STATE_DIR, cx);
             return;
         };
         let options = PlanOptions {
@@ -3019,9 +3009,9 @@ impl Workspace {
             let _ = tx.send(outcome);
         });
         cx.spawn(async move |this, cx| {
-            let outcome = rx
-                .await
-                .unwrap_or_else(|_| Err("the planning task was dropped".to_string()));
+            let outcome = rx.await.unwrap_or_else(|_| {
+                Err("the operation couldn\u{2019}t be started. Try again.".to_string())
+            });
             if let Err(message) = outcome {
                 let _ = this.update(cx, |this, cx| {
                     this.push_pending_notice(
@@ -3165,7 +3155,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = rx
                 .await
-                .unwrap_or_else(|_| Err("launch task dropped".to_string()));
+                .unwrap_or_else(|_| Err(launcher::NOT_STARTED.to_string()));
             if let Err(message) = result {
                 let _ = this.update(cx, |this, cx| {
                     this.pending_notice.push(PendingNotice {
@@ -3185,7 +3175,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.go_to_typed_path(self.hotlist_target_panel, dir.into(), window, cx);
+        let side = self.hotlist_target_panel;
+        self.go_to_typed_path(side, dir.into(), |_, _, _| {}, window, cx);
         self.close_hotlist(window, cx);
     }
 
@@ -3391,7 +3382,7 @@ impl Workspace {
         self.sync_drive_menu_pending(cx);
         if from_menu.is_none() {
             window.push_notification(
-                Notification::info(crate::drive_menu::started_notice(action, &label)),
+                toast::info(crate::drive_menu::started_notice(action, &label)),
                 cx,
             );
         }
@@ -3406,13 +3397,41 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let blocking = tokio.spawn_blocking(move || {
                 let job = crate::drive_menu::job_on_mounts(&jobs, &mounts);
-                (
-                    job,
-                    crate::drive_menu::files_on_mounts(archive_files, &mounts),
-                )
+                let files = crate::drive_menu::files_on_mounts(archive_files, &mounts);
+                (job, files, mounts)
             });
             // Fail closed: a check that did not finish is not "no job".
-            let Ok((in_use, on_drive)) = blocking.await else {
+            let mut checked = blocking.await.ok();
+            if let Some((None, on_drive, mounts)) = &mut checked
+                && !on_drive.is_empty()
+            {
+                let left = this.update_in(cx, |this, window, cx| {
+                    this.leave_archives_in(on_drive, window, cx)
+                });
+                if let Ok((leases, archives)) = left {
+                    // Dropped, and waited for, off the UI thread: a viewer's
+                    // thread lets go of its own a moment later.
+                    let on_drive = std::mem::take(on_drive);
+                    let _ = tokio
+                        .spawn(async move {
+                            let _ = tokio::task::spawn_blocking(move || drop(leases)).await;
+                            archives.wait_closed(&on_drive, LEAVE_ARCHIVES_WITHIN).await;
+                        })
+                        .await;
+                }
+                // A job may have started in that time.
+                let jobs = this.update(cx, |this, _| this.queue.snapshot());
+                let mounts = std::mem::take(mounts);
+                checked = match jobs {
+                    Ok(jobs) => {
+                        let again = move || crate::drive_menu::job_on_mounts(&jobs, &mounts);
+                        let job = tokio.spawn_blocking(again).await.ok();
+                        job.map(|job| (job, Vec::new(), Vec::new()))
+                    }
+                    Err(_) => None,
+                };
+            }
+            let Some((in_use, ..)) = checked else {
                 let _ = this.update(cx, |this, cx| {
                     this.drive_pending.remove(&id);
                     this.sync_drive_menu_pending(cx);
@@ -3430,21 +3449,6 @@ impl Workspace {
                 });
                 return;
             }
-            if !on_drive.is_empty() {
-                let left = this.update_in(cx, |this, window, cx| {
-                    this.leave_archives_in(&on_drive, window, cx)
-                });
-                if let Ok((leases, archives)) = left {
-                    // Dropped, and waited for, off the UI thread: a viewer's
-                    // thread lets go of its own a moment later.
-                    let _ = tokio
-                        .spawn(async move {
-                            let _ = tokio::task::spawn_blocking(move || drop(leases)).await;
-                            archives.wait_closed(&on_drive, LEAVE_ARCHIVES_WITHIN).await;
-                        })
-                        .await;
-                }
-            }
             let rx = crate::drive_menu::spawn_drive_action(&backend, &tokio, action, &id);
             let result = rx.await.unwrap_or(Err(DriveError::Cancelled));
             let _ = this.update_in(cx, |this, window, cx| {
@@ -3452,6 +3456,15 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// The tab `side` shows.
+    fn table_on(&self, side: PanelSide, cx: &App) -> Entity<FileTable> {
+        let panel = match side {
+            PanelSide::Left => &self.left_panel,
+            PanelSide::Right => &self.right_panel,
+        };
+        panel.read(cx).active_table().clone()
     }
 
     /// Every tab of both panels.
@@ -3467,7 +3480,7 @@ impl Workspace {
         let mut files: Vec<PathBuf> = self
             .all_tables(cx)
             .iter()
-            .filter_map(|table| table.read(cx).archive_file())
+            .flat_map(|table| table.read(cx).archive_files())
             .chain(
                 self.viewers()
                     .filter_map(|viewer| viewer.read(cx).archive_file()),
@@ -3510,9 +3523,7 @@ impl Workspace {
         }
         let mut leases = Vec::new();
         for table in self.all_tables(cx) {
-            if in_them(table.read(cx).archive_file()) {
-                leases.extend(table.update(cx, |table, cx| table.leave_archive(cx)));
-            }
+            leases.extend(table.update(cx, |table, cx| table.let_go_of(files, cx)));
         }
         (leases, Archives::current(&self.tokio_handle, cx))
     }
@@ -3616,7 +3627,7 @@ impl Workspace {
                                    while it looked for the drive. Run the command again.";
                     #[cfg(test)]
                     this.drive_notices.push(message.to_owned());
-                    window.push_notification(Notification::info(message), cx);
+                    window.push_notification(toast::info(message), cx);
                     return;
                 }
                 let volume = match &resolution {
@@ -3637,7 +3648,7 @@ impl Workspace {
                 if let Some(message) = message {
                     #[cfg(test)]
                     this.drive_notices.push(message.to_owned());
-                    window.push_notification(Notification::info(message), cx);
+                    window.push_notification(toast::info(message), cx);
                     return;
                 }
                 let Some(volume) = volume else {
@@ -3682,7 +3693,7 @@ impl Workspace {
 
         if self.hotlist_entries.iter().any(|e| e.path == dir) {
             window.push_notification(
-                Notification::info(format!("{shown} is already in the hotlist.")),
+                toast::info(format!("{shown} is already in the hotlist.")),
                 cx,
             );
             return;
@@ -3693,7 +3704,7 @@ impl Workspace {
             label: None,
         });
         self.persist_hotlist(cx);
-        window.push_notification(Notification::success(format!("Bookmarked {shown}")), cx);
+        window.push_notification(toast::success(format!("Bookmarked {shown}")), cx);
     }
 
     /// `Delete` (`HotlistRemoveEntry`, `hotlist.remove`, inside the
@@ -3869,7 +3880,7 @@ impl Workspace {
             crate::copy_move_dialog::resolve_source_names(table_state.delegate())
         };
         if names.is_empty() {
-            window.push_notification(Notification::info("Nothing selected."), cx);
+            window.push_notification(toast::info("Nothing selected."), cx);
             return;
         }
         let sources: Vec<VPath> = names
@@ -3877,10 +3888,7 @@ impl Workspace {
             .filter_map(|name| crate::file_table::local_vpath(&current_dir.join(name)).ok())
             .collect();
         if sources.is_empty() {
-            window.push_notification(
-                Notification::warning("The selected item(s) don't have a valid path."),
-                cx,
-            );
+            window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         }
 
@@ -4016,7 +4024,7 @@ impl Workspace {
             (names, dir_names)
         };
         if names.is_empty() {
-            window.push_notification(Notification::info("Nothing selected."), cx);
+            window.push_notification(toast::info("Nothing selected."), cx);
             return;
         }
 
@@ -4032,10 +4040,7 @@ impl Workspace {
             targets.push(vpath);
         }
         if targets.is_empty() {
-            window.push_notification(
-                Notification::warning("The selected item(s) don't have a valid path."),
-                cx,
-            );
+            window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         }
 
@@ -4178,12 +4183,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(state_dir) = self.state_dir.clone() else {
-            self.push_pending_notice(
-                NoticeLevel::Error,
-                "Can't run the operation: no writable state directory found \
-                 (is $HOME/$XDG_STATE_HOME set?).",
-                cx,
-            );
+            self.push_pending_notice(NoticeLevel::Error, crate::dialog_job::NO_STATE_DIR, cx);
             return;
         };
         let rx = crate::delete_dialog::spawn_delete_job(
@@ -4311,10 +4311,7 @@ impl Workspace {
         };
         let table = panel.read(cx).active_table().clone();
         let Some(name) = table.read(cx).cursor_file_name(cx) else {
-            window.push_notification(
-                Notification::info("F3 views files; move the cursor onto one."),
-                cx,
-            );
+            window.push_notification(toast::info("F3 views files; move the cursor onto one."), cx);
             return;
         };
         let Some(place) = table.read(cx).view_place() else {
@@ -4463,10 +4460,8 @@ impl Workspace {
             Some(name) => {
                 if table.cursor_file_name(cx).is_some() {
                     QuickTarget::File(ViewTarget { place, name })
-                } else if place.location.is_virtual() {
-                    QuickTarget::Directory(crate::location::escape_for_display(&name))
                 } else {
-                    QuickTarget::Directory(name)
+                    QuickTarget::Directory(crate::location::escape_for_display(&name).into_owned())
                 }
             }
         })
@@ -4647,14 +4642,11 @@ impl Workspace {
             return;
         };
         let Some(name) = self.focused_cursor_entry_name(window, cx) else {
-            window.push_notification(Notification::info("Nothing to rename."), cx);
+            window.push_notification(toast::info("Nothing to rename."), cx);
             return;
         };
         let Ok(source) = crate::file_table::local_vpath(&dir.join(&name)) else {
-            window.push_notification(
-                Notification::warning("That entry doesn't have a valid path."),
-                cx,
-            );
+            window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         };
         // A fed search result is named by its relative path (T-5.3.7);
@@ -4728,14 +4720,11 @@ impl Workspace {
             return;
         };
         let Some(name) = self.focused_cursor_entry_name(window, cx) else {
-            window.push_notification(Notification::info("Nothing to link to."), cx);
+            window.push_notification(toast::info("Nothing to link to."), cx);
             return;
         };
         let Ok(source) = crate::file_table::local_vpath(&source_dir.join(&name)) else {
-            window.push_notification(
-                Notification::warning("That entry doesn't have a valid path."),
-                cx,
-            );
+            window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         };
 
@@ -4849,7 +4838,7 @@ impl Workspace {
             (names, dir_names)
         };
         if names.is_empty() {
-            window.push_notification(Notification::info("Nothing selected."), cx);
+            window.push_notification(toast::info("Nothing selected."), cx);
             return;
         }
 
@@ -4863,10 +4852,7 @@ impl Workspace {
             targets.push(vpath);
         }
         if targets.is_empty() {
-            window.push_notification(
-                Notification::warning("The selected item(s) don't have a valid path."),
-                cx,
-            );
+            window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         }
 
@@ -5018,10 +5004,8 @@ impl Workspace {
         let xdg_data_home = match duet_config::paths::xdg_data_home() {
             Ok(dir) => dir,
             Err(err) => {
-                window.push_notification(
-                    Notification::error(format!("Can't locate the trash: {err}")),
-                    cx,
-                );
+                window
+                    .push_notification(toast::error(format!("Can't locate the trash: {err}")), cx);
                 return;
             }
         };
@@ -5357,30 +5341,96 @@ impl Workspace {
 
     /// Takes `side`'s panel where `path` leads: a folder on disk, an
     /// archive, or a folder inside one (the hotlist, `cd`). Says so when it
-    /// leads nowhere.
+    /// leads nowhere. `then` hears, always, whether the panel in use now
+    /// shows it: not when it failed or was given up, nor when the user has
+    /// gone to another panel or tab meanwhile.
     pub(crate) fn go_to_typed_path(
         &mut self,
         side: PanelSide,
         path: PathBuf,
+        then: impl FnOnce(bool, &mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let table = self.table_on(side, cx);
+        // A locked tab stays, and what it leads to opens in a new tab.
+        let locked = table.read(cx).is_locked();
         let weak = cx.weak_entity();
         let shown = path.clone();
         self.open_typed_path(
             side,
             path,
-            Box::new(move |result, _, cx| {
-                let Some(message) = result.err().and_then(|e| not_a_folder(&e, &shown)) else {
-                    return;
-                };
-                let _ = weak.update(cx, |this, cx| {
-                    this.push_pending_notice(NoticeLevel::Error, message, cx);
+            Box::new(move |result, window, cx| {
+                let there = weak.update(cx, |this, cx| match result {
+                    Ok(()) => this.shows(side, &table, cx),
+                    Err(err) => {
+                        if let Some(message) = not_a_folder(&err, &shown) {
+                            this.push_pending_notice(NoticeLevel::Error, message, cx);
+                        }
+                        false
+                    }
                 });
+                let there = there.unwrap_or(false);
+                if !(there && locked) {
+                    then(there, window, cx);
+                    return;
+                }
+                let tab = async move |cx: &mut gpui::AsyncWindowContext| {
+                    let there = Self::new_tab_arrived(&weak, side, &table, cx).await;
+                    let _ = cx.update(|window, cx| then(there, window, cx));
+                };
+                window.spawn(cx, tab).detach();
             }),
             window,
             cx,
         );
+    }
+
+    /// Whether `table` is what the user looks at: the shown tab of the panel
+    /// in use, which is `side`'s.
+    fn shows(&self, side: PanelSide, table: &Entity<FileTable>, cx: &App) -> bool {
+        self.active_side(cx) == side && self.table_on(side, cx) == *table
+    }
+
+    /// Waits for the tab that a `locked` one was just told to open in its
+    /// place, and for the archive that one may be opening. `false` if it
+    /// does not come, does not get there, or the user has gone elsewhere.
+    async fn new_tab_arrived(
+        this: &gpui::WeakEntity<Self>,
+        side: PanelSide,
+        locked: &Entity<FileTable>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> bool {
+        const LOOK_EVERY: Duration = Duration::from_millis(20);
+        /// The tab itself comes with the next task the window runs.
+        const TAB_WITHIN: Duration = Duration::from_secs(1);
+        let mut waited = Duration::ZERO;
+        let (mut tab, mut was_opening) = (None, false);
+        loop {
+            let step = this.update(cx, |this, cx| {
+                if tab.is_none() && this.shows(side, locked, cx) {
+                    return (waited >= TAB_WITHIN).then_some(false);
+                }
+                let tab = tab.get_or_insert_with(|| this.table_on(side, cx));
+                if !this.shows(side, tab, cx) {
+                    return Some(false);
+                }
+                let table = tab.read(cx);
+                if table.is_opening() {
+                    was_opening = true;
+                    return None;
+                }
+                // Not opened: it shows the folder the archive is in.
+                Some(!was_opening || table.location().is_virtual())
+            });
+            match step {
+                Ok(Some(there)) => return there,
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+            cx.background_executor().timer(LOOK_EVERY).await;
+            waited += LOOK_EVERY;
+        }
     }
 
     /// Esc in the path bar while the archive it asked for is being opened.
@@ -6137,13 +6187,14 @@ impl Render for Workspace {
         // more than one of these before the next render ever runs.
         for notice in self.pending_notice.drain(..) {
             let toast = match notice.level {
-                NoticeLevel::Success => Notification::success(notice.message),
-                NoticeLevel::Warning => Notification::warning(notice.message),
-                NoticeLevel::Error => Notification::error(notice.message),
+                NoticeLevel::Success => toast::success(notice.message),
+                NoticeLevel::Warning => toast::warning(notice.message),
+                NoticeLevel::Error => toast::error(notice.message),
             };
             window.push_notification(toast, cx);
         }
-        self.space_pause.apply_pending(window, cx);
+        let manager_open = self.operation_manager.is_some();
+        self.space_pause.sync_notice(manager_open, window, cx);
 
         // T-5.2.1 (post-UAT): a finished copy/move job means either panel
         // may now be showing stale rows -- sources that moved away,
@@ -6377,7 +6428,17 @@ impl Render for Workspace {
                         ),
                 )
             })
-            .child(gpui::div().flex_1().p_2().child(self.dual_pane(window, cx)))
+            .child(
+                gpui::div()
+                    .flex_1()
+                    .p_2()
+                    .relative()
+                    .child(self.dual_pane(window, cx))
+                    // Drawn over everything, dialogs and viewer included,
+                    // but placed by the panels: above the command line and
+                    // the panels' footers, never over a field to type in.
+                    .children(duet_widgets::toast::layer(window, cx)),
+            )
             .child(self.command_line_row(cx))
             .child(self.status_bar_row(cx))
             .child(self.function_key_bar(cx))
@@ -6432,8 +6493,6 @@ impl Render for Workspace {
             .when_some(self.search_dialog.clone(), |this, state| {
                 this.child(search_dialog_overlay(&state, viewport_height, cx))
             })
-            // Over the dialogs: a notice may be about one.
-            .children(duet_widgets::layout::notification_layer(window, cx))
     }
 }
 
@@ -6494,7 +6553,7 @@ fn search_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_search_dialog_from_outside(window, cx);
                 })),
         )
@@ -6558,7 +6617,7 @@ fn command_palette_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(List::new(state).max_h(px(420.)))
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_command_palette(window, cx);
                 })),
         )
@@ -6614,7 +6673,7 @@ fn open_with_overlay(
                         .child(title),
                 )
                 .child(List::new(state).max_h(px(360.)))
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_open_with(window, cx);
                 })),
         )
@@ -6655,7 +6714,7 @@ fn hotlist_overlay(
                 .on_action(cx.listener(|this, _: &HotlistMoveDown, window, cx| {
                     this.move_selected_hotlist_entry(1, window, cx);
                 }))
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_hotlist(window, cx);
                 })),
         )
@@ -6698,7 +6757,7 @@ fn copy_move_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_copy_move_dialog(window, cx);
                 })),
         )
@@ -6741,7 +6800,7 @@ fn delete_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_delete_dialog(window, cx);
                 })),
         )
@@ -6781,7 +6840,7 @@ fn mkdir_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_mkdir_dialog(window, cx);
                 })),
         )
@@ -6851,7 +6910,7 @@ fn rename_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_rename_dialog(window, cx);
                 })),
         )
@@ -6885,7 +6944,7 @@ fn link_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_link_dialog(window, cx);
                 })),
         )
@@ -6921,7 +6980,7 @@ fn attributes_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_attributes_dialog(window, cx);
                 })),
         )
@@ -6958,7 +7017,7 @@ fn recovery_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_recovery_dialog(window, cx);
                 })),
         )
@@ -6995,7 +7054,7 @@ fn trash_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_trash_dialog(window, cx);
                 })),
         )
@@ -7035,7 +7094,7 @@ fn operation_manager_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_operation_manager(window, cx);
                 })),
         )
@@ -7056,10 +7115,16 @@ fn update_after<T: 'static>(
     });
 }
 
+/// The entries acted on cannot be named to the file operations.
+const NOT_UTF8: &str = "Duet can\u{2019}t use this name: it, or its folder\u{2019}s path, \
+                        isn\u{2019}t valid UTF-8. Rename it first.";
+
 /// Says that the palette's `title` has no implementation yet.
 fn notify_unwired(title: &str, window: &mut Window, cx: &mut App) {
     window.push_notification(
-        Notification::info(format!("\u{201c}{title}\u{201d} isn't wired up yet.")),
+        toast::info(format!(
+            "\u{201c}{title}\u{201d} isn\u{2019}t available yet."
+        )),
         cx,
     );
 }
@@ -7100,7 +7165,7 @@ fn job_report_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_job_report_dialog(window, cx);
                 })),
         )
@@ -7229,17 +7294,20 @@ fn plural_category(n: u64) -> PluralCategory {
 
 /// Why a typed `path` leads nowhere a panel can show, if `err` says so.
 pub(crate) fn not_a_folder(err: &OpenError, path: &Path) -> Option<String> {
-    let path = path.to_string_lossy();
+    // The name alone: the path is what was just typed, and a long one hides
+    // the rest.
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy();
     match err {
         OpenError::Missing => Some(format!(
             "No such folder or archive: {}",
-            crate::location::escape_for_display(&path)
+            crate::location::escape_for_display(&name)
         )),
         OpenError::NotAnArchive => Some(format!(
             "Not a folder or an archive: {}",
-            crate::location::escape_for_display(&path)
+            crate::location::escape_for_display(&name)
         )),
-        err => err.message(&path),
+        err => err.message(&name),
     }
 }
 
@@ -7713,8 +7781,9 @@ fn column_layout_patch(
 
 /// Turns a finished T-5.2.1 copy/move job's outcome/report into one
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
-/// consumer loop. `Cancelled` gets no toast at all -- the user asked for
-/// it, it's not noteworthy. Every other `JobEvent` variant is ignored by
+/// consumer loop. A job that did everything asked gets none: the panels show
+/// the result, and the operation manager keeps the record. Neither does
+/// `Cancelled` -- the user asked for it. Every other `JobEvent` variant is ignored by
 /// that loop entirely; a live progress UI (T-5.2.2) is a separate, later
 /// task this one deliberately doesn't attempt.
 fn summarize_job_finished(
@@ -7722,14 +7791,7 @@ fn summarize_job_finished(
     report: &JobReport,
 ) -> Option<(NoticeLevel, String)> {
     match outcome {
-        JobOutcome::Completed => {
-            let mut bytes = String::new();
-            write_byte_count(&mut bytes, report.bytes_completed);
-            Some((
-                NoticeLevel::Success,
-                format!("Finished: {} file(s), {bytes}.", report.files_completed),
-            ))
-        }
+        JobOutcome::Completed | JobOutcome::Cancelled => None,
         JobOutcome::CompletedWithSkips => Some((
             NoticeLevel::Warning,
             format!(
@@ -7751,7 +7813,6 @@ fn summarize_job_finished(
             };
             Some((NoticeLevel::Error, format!("Failed: {first}{suffix}")))
         }
-        JobOutcome::Cancelled => None,
     }
 }
 
@@ -8673,26 +8734,8 @@ mod tests {
     // `Workspace::render` uses for the drag region), so those clicks never
     // reached the root's focus-transfer listener even before this fix.
 
-    /// Pushed is not shown: `Root` keeps the notifications and leaves the
-    /// drawing to the workspace.
-    #[gpui::test]
-    fn a_notification_is_drawn(cx: &mut TestAppContext) {
-        with_workspace(cx, |_, vcx| {
-            draw(vcx);
-            assert!(vcx.debug_bounds("the-notice").is_none());
-            vcx.update(|window, cx| {
-                let text = || {
-                    let text = gpui::div().debug_selector(|| "the-notice".to_string());
-                    text.child("Notice").into_any_element()
-                };
-                let notice = Notification::info("").content(move |_, _, _| text());
-                window.push_notification(notice, cx);
-            });
-            draw(vcx);
-            let bounds = vcx.debug_bounds("the-notice").expect("drawn");
-            assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
-        });
-    }
+    // Notices drawn over the window.
+    mod notices;
 
     #[gpui::test]
     fn dispatch_palette_command_for_a_wired_id_runs_the_real_panel_method(cx: &mut TestAppContext) {
@@ -13087,6 +13130,11 @@ mod tests {
                 banner.as_deref().is_some_and(|b| b.contains(&expected)),
                 "the manager must say which disk is full, got {banner:?}"
             );
+            // The banner says it now: not the toast too.
+            vcx.executor().advance_clock(Duration::from_millis(200));
+            wait_until(vcx, |vcx| {
+                vcx.update(|window, cx| window.notifications(cx).is_empty())
+            });
 
             // "The user freed some space."
             full.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -13117,19 +13165,15 @@ mod tests {
             workspace.read_with(vcx, |ws, _| assert!(!ws.space_pause.is_paused()));
             assert_eq!(state.read_with(vcx, |s, cx| s.banner_for_test(cx)), None);
 
-            // The out-of-space toast is gone; what is left is the two
-            // jobs' own "Finished" toasts. Both `Finished` events are
-            // already queued, so running until parked delivers them; the
-            // clock advance lets the dismissed toast's 150 ms close
-            // animation end (the finished toasts' 5 s autohide does not).
+            // Nothing is left to say: both jobs did what was asked.
             vcx.run_until_parked();
             vcx.executor().advance_clock(Duration::from_millis(200));
             vcx.run_until_parked();
             let _ = vcx.update(|window, cx| window.draw(cx));
             assert_eq!(
                 vcx.update(|window, cx| window.notifications(cx).len()),
-                2,
-                "only the two jobs' Finished toasts may remain"
+                0,
+                "no toast may remain"
             );
         });
     }

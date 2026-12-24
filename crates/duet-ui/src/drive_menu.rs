@@ -42,6 +42,7 @@ use std::time::Duration;
 use duet_config::HotlistEntry;
 use duet_ops::{Job, JobState, Step};
 use duet_platform::mounts::{BackendState, DriveError, Drives, DrivesSnapshot, Volume, VolumeId};
+use duet_widgets::layout::ClickOutside as _;
 use duet_widgets::theme::TokenPalette;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
@@ -342,12 +343,18 @@ pub(crate) fn job_on_mounts(jobs: &[Job], mounts: &[PathBuf]) -> Option<Job> {
 }
 
 /// Those of `files` that are under one of `mounts`, whatever symlinks their
-/// paths go through. Blocking.
+/// paths go through. A file may be a typed path that goes on inside an
+/// archive: what of it is on disk decides. Blocking.
 pub(crate) fn files_on_mounts(files: Vec<PathBuf>, mounts: &[PathBuf]) -> Vec<PathBuf> {
     let on = |path: &Path| mounts.iter().any(|mount| path.starts_with(mount));
     files
         .into_iter()
-        .filter(|file| on(file) || std::fs::canonicalize(file).is_ok_and(|real| on(&real)))
+        .filter(|file| {
+            let mut on_disk = file
+                .ancestors()
+                .filter_map(|p| std::fs::canonicalize(p).ok());
+            on(file) || on_disk.next().is_some_and(|real| on(&real))
+        })
         .collect()
 }
 
@@ -1257,7 +1264,7 @@ impl Render for DriveMenu {
                         this.on_key_down(event, cx)
                     }),
                 )
-                .on_mouse_down_out(
+                .on_click_outside(
                     cx.listener(|_, _event, _window, cx| cx.emit(DriveMenuEvent::Dismiss)),
                 )
                 .child(

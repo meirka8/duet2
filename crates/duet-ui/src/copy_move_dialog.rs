@@ -501,9 +501,7 @@ impl CopyMoveDialogState {
             let _ = workspace.update(cx, |workspace, cx| {
                 workspace.push_pending_notice(
                     crate::workspace::NoticeLevel::Error,
-                    "Can't run the operation: no writable state directory found \
-                     (is $HOME/$XDG_STATE_HOME set?)."
-                        .to_string(),
+                    crate::dialog_job::NO_STATE_DIR.to_string(),
                     cx,
                 );
             });
@@ -589,7 +587,7 @@ impl CopyMoveDialogState {
                     let _ = workspace.update(cx, |workspace, cx| {
                         workspace.push_pending_notice(
                             crate::workspace::NoticeLevel::Error,
-                            "The planning task was dropped before completing.".to_string(),
+                            crate::dialog_job::NOT_STARTED.to_string(),
                             cx,
                         );
                     });

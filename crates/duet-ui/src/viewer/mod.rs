@@ -388,7 +388,7 @@ impl ViewerState {
     pub(crate) fn file_name(&self) -> String {
         let name = self.files.get(self.file_ix).map_or("", String::as_str);
         if self.place.location.is_virtual() {
-            escape_for_display(name)
+            escape_for_display(name).into_owned()
         } else {
             name.to_string()
         }

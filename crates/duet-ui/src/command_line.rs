@@ -65,7 +65,7 @@ use gpui::{
 
 use duet_meta::run::{Interrupt, OutputTail, RunControl, RunEvent};
 
-use crate::location::{LocalAction, PanelLocation};
+use crate::location::{LocalAction, PanelLocation, escape_for_display};
 use crate::path_bar::{HINT_VISIBLE, common_prefix, cycle_index, scroll_hint_window};
 use crate::workspace::{PanelSide, Workspace};
 
@@ -519,6 +519,10 @@ pub(crate) struct CommandLineState {
     /// head of the line before the token, the candidates, the selection
     /// and the hint window -- see `path_bar.rs` for the same shape.
     completion: Option<CompletionSession>,
+    /// A `cd` on its way: until the panel is there, nothing else runs.
+    pending_cd: Option<PendingCd>,
+    /// Bumped per `cd`, so a late end of an earlier one is told apart.
+    cd_seq: u64,
     /// Set when the bar writes its own input so the resulting `Change`
     /// doesn't clear the completion hint (see `path_bar.rs`).
     programmatic_value: Option<String>,
@@ -577,6 +581,22 @@ struct AnswerField {
     _subscription: Subscription,
 }
 
+/// A `cd` whose folder the panel does not show yet: it is looked up off the
+/// UI thread, and an archive has to be opened. A line entered meanwhile
+/// waits, in the field, and runs in the new folder ([`CommandLineState::
+/// cd_ended`]) or not at all: run at once, it would run in the old one.
+struct PendingCd {
+    seq: u64,
+    /// The `cd` itself, for the notices.
+    line: String,
+    side: PanelSide,
+    /// The line to run next, and whether in a terminal.
+    next: Option<(String, bool)>,
+}
+
+/// A `cd` shorter than this holds a command back without a word.
+const TELL_WAITING_AFTER: Duration = Duration::from_millis(300);
+
 struct CompletionSession {
     head: String,
     dir_text: String,
@@ -611,6 +631,8 @@ impl CommandLineState {
             history: History::default(),
             recall: Recall::default(),
             completion: None,
+            pending_cd: None,
+            cd_seq: 0,
             programmatic_value: None,
             output: VecDeque::new(),
             partial: None,
@@ -946,6 +968,10 @@ impl CommandLineState {
             }
             return;
         }
+        if self.pending_cd.is_some() {
+            self.wait_for_cd(line, in_terminal, cx);
+            return;
+        }
         let Some((side, location, _)) = self.panel_context(cx) else {
             return;
         };
@@ -972,8 +998,20 @@ impl CommandLineState {
             let base = location.typed_base();
             match resolve_cd_target(arg.as_deref(), &base, home.as_deref()) {
                 Some(target) => {
+                    self.cd_seq += 1;
+                    let seq = self.cd_seq;
+                    self.pending_cd = Some(PendingCd {
+                        seq,
+                        line,
+                        side,
+                        next: None,
+                    });
+                    let this = cx.weak_entity();
+                    let then = move |there, window: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |this, cx| this.cd_ended(seq, there, window, cx));
+                    };
                     let _ = self.workspace.update(cx, |ws, cx| {
-                        ws.go_to_typed_path(side, target, window, cx);
+                        ws.go_to_typed_path(side, target, then, window, cx);
                     });
                 }
                 None => self.push_notice("cd: no home directory", cx),
@@ -1066,6 +1104,61 @@ impl CommandLineState {
         .detach();
         self.refresh_footer();
         cx.notify();
+    }
+
+    /// Enter while a `cd` is on its way: `line` stays typed and runs once
+    /// the panel is there.
+    fn wait_for_cd(&mut self, line: String, in_terminal: bool, cx: &mut Context<Self>) {
+        let Some(pending) = &mut self.pending_cd else {
+            return;
+        };
+        let told = pending.next.replace((line, in_terminal)).is_some();
+        if told {
+            return;
+        }
+        let seq = pending.seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TELL_WAITING_AFTER).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(pending) = this.pending_cd.as_ref().filter(|p| p.seq == seq) else {
+                    return;
+                };
+                let message = format!(
+                    "Waiting for \u{201c}{}\u{201d}; the next command runs after it. Esc cancels.",
+                    ellipsize(&escape_for_display(&pending.line), 48)
+                );
+                this.push_notice(&message, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The `cd` numbered `seq` is over. `there`: the panel in use shows the
+    /// folder it led to, so what was typed for that folder runs now. If not
+    /// (no such folder, Esc, another navigation, the user went to another
+    /// panel or tab) it stays in the field.
+    fn cd_ended(&mut self, seq: u64, there: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_cd.take_if(|p| p.seq == seq) else {
+            return;
+        };
+        let Some((line, in_terminal)) = pending.next else {
+            return;
+        };
+        // Changed since: a line still being written.
+        if self.value(cx).trim() != line {
+            return;
+        }
+        if there {
+            self.execute(in_terminal, window, cx);
+            return;
+        }
+        // Without the newline Enter may have left.
+        self.set_text(line, window, cx);
+        let message = format!(
+            "The command wasn\u{2019}t run: the panel isn\u{2019}t where \u{201c}{}\u{201d} leads.",
+            ellipsize(&escape_for_display(&pending.line), 48)
+        );
+        self.push_notice(&message, cx);
     }
 
     /// Masks the answer field when the prompt asks for a secret. Only
@@ -1380,9 +1473,20 @@ impl CommandLineState {
         }
     }
 
-    /// Esc: one layer at a time -- hint, text, output pane, then focus
+    /// Esc: one layer at a time -- a `cd` on its way, hint, text, output pane, then focus
     /// back to the panel.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A `cd` on its way first; what waits for it stays typed.
+        if let Some(pending) = self.pending_cd.take() {
+            if let Some((line, _)) = pending.next {
+                self.set_text(line, window, cx);
+            }
+            let _ = self
+                .workspace
+                .update(cx, |ws, cx| ws.cancel_opening(pending.side, cx));
+            cx.notify();
+            return;
+        }
         // The answer field: an ended one is discarded; typed text is
         // dropped with a fresh field (no undo of it).
         if let Some(answer) = self.answer.as_ref() {

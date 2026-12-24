@@ -532,7 +532,7 @@ not baked into the theme).
 | `border_default` / `border_focus` | color | Panel/splitter/dialog borders; `border_focus` for the focused pane's border. |
 | `scrollbar_thumb` / `scrollbar_track` | color | Scrollbar chrome. |
 | `accent` | color | Primary interactive accent (focus rings, active tab underline, progress default). |
-| `error` / `warning` / `success` / `info` | color | Status/severity colors used across dialogs, the operation tray, and inline diagnostics. |
+| `error` / `warning` / `success` / `info` | color | Status/severity colors used across dialogs, the operation tray, and inline diagnostics. `error`, `success`, `info` and `warning_fg` also colour the icons of notifications, so the built-in themes keep them at 3:1 or more on `dialog_bg`. |
 | `warning_fg` | color | Warning-coloured *text* (e.g. the F5/F6 dialog's conflict line when the choice overwrites without asking). Kept at WCAG AA (4.5:1) on `panel_bg_active`/`dialog_bg`; the light built-in uses `#7f5400`, since `warning` (`#df8e1d`) reads at about 2.3:1 there. |
 | `link` | color | Hyperlink-like text (e.g. paths in error messages). |
 | `dialog_bg` / `dialog_fg` | color | Modal overlay background/text (§9.5 dialogs). |

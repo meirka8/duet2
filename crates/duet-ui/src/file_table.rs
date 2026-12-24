@@ -63,7 +63,7 @@ use duet_widgets::table::{
     Column, ColumnSort, Table, TableDelegate, TableEvent, TableRow, TableState,
 };
 use duet_widgets::theme::{TokenPalette, suppress_row_hover, unsuppress_row_hover};
-use duet_widgets::toast::Notification;
+use duet_widgets::toast;
 use futures_util::StreamExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -86,7 +86,7 @@ use crate::live_refresh::{
     ListFailure, ListingFingerprint, LiveEvent, PanelWatch, PendingChanges, RefreshThrottle,
     ThrottleStep,
 };
-use crate::location::{LocalAction, PanelLocation, require_local};
+use crate::location::{LocalAction, PanelLocation, escape_for_display, require_local};
 use crate::tree_view::{EnterHandler, TreeView};
 use crate::view_mode::{
     BRIEF_COLUMN_WIDTH, BRIEF_ROW_HEIGHT, BriefGeometry, GridGeometry, THUMB_CELL_HEIGHT,
@@ -1988,7 +1988,8 @@ impl FileTableDelegate {
         let entries = self.model.entries();
         let kind = entries.kind(id);
 
-        let name = SharedString::new(entries.name(id));
+        // As shown: a plain name is copied once, as before.
+        let name = SharedString::new(escape_for_display(entries.name(id)));
         let icon = match &self.icon_tables {
             // The base name: a fed search result is named by its
             // relative path (T-5.3.7), and `a.d/Makefile` is a Makefile.
@@ -2028,7 +2029,7 @@ impl FileTableDelegate {
         let modified = SharedString::new(self.scratch.as_str());
 
         let ext = match extension_of(entries.name(id)) {
-            e if want_ext && !e.is_empty() => SharedString::new(e),
+            e if want_ext && !e.is_empty() => SharedString::new(escape_for_display(e)),
             _ => SharedString::default(),
         };
         let attrs = if want_attrs {
@@ -2047,6 +2048,12 @@ impl FileTableDelegate {
             attrs,
             icon,
         }
+    }
+
+    /// The Name column as drawn.
+    #[cfg(test)]
+    pub(crate) fn shown_names(&self) -> Vec<String> {
+        self.row_text.iter().map(|r| r.name.to_string()).collect()
     }
 
     /// Space on a directory (FR-SEL-02), called right after Space toggled
@@ -2840,7 +2847,11 @@ impl TableDelegate for FileTableDelegate {
                 match session.mode {
                     QuickSearchMode::Jump => {
                         let jump_match = session.jump_match.as_ref()?;
-                        (jump_match.model_row == model_row)
+                        // The match counts characters of the name itself.
+                        let as_is = self.model.order().get(model_row).is_some_and(|ix| {
+                            self.model.entries().name(EntryId::new(*ix)) == text.as_ref()
+                        });
+                        (jump_match.model_row == model_row && as_is)
                             .then(|| char_indices_to_byte_ranges(&text, &jump_match.indices))
                     }
                     QuickSearchMode::Filter => {
@@ -3600,6 +3611,8 @@ pub struct FileTable {
     /// Counts openings started and given up, so that one that finishes
     /// late decides nothing.
     opening_seq: u64,
+    /// The file system the archive the tab is in was on.
+    archive_device: Option<u64>,
     /// The archive's file changed and could not be read again: the listing
     /// is of the old version.
     archive_stale: bool,
@@ -4348,6 +4361,7 @@ impl FileTable {
             mount: None,
             opening: None,
             opening_seq: 0,
+            archive_device: None,
             archive_stale: false,
             locked_navigation: None,
             lock_root: None,
@@ -4382,6 +4396,7 @@ impl FileTable {
                     history: History::Keep,
                     select: first.0,
                     on_failure: archive::OnFailure::Beside(this.location.clone()),
+                    after: None,
                     in_place: true,
                 },
                 window,
@@ -4485,7 +4500,7 @@ impl FileTable {
             return;
         }
         if self.view_mode == ViewMode::Tree {
-            window.push_notification(Notification::info("No menu in Tree view."), cx);
+            window.push_notification(toast::info("No menu in Tree view."), cx);
             return;
         }
         self.exit_quick_search(cx);
@@ -4844,6 +4859,11 @@ impl FileTable {
         .into_any_element()
     }
 
+    /// Whether navigating here opens a new tab instead.
+    pub(crate) fn is_locked(&self) -> bool {
+        self.locked_navigation.is_some()
+    }
+
     /// See the `locked_navigation` field's doc comment. `Panel` calls this
     /// with `Some(..)` when a tab is locked without `lock_dir_change`, and
     /// with `None` to unlock it (or to allow in-place navigation again
@@ -5175,7 +5195,7 @@ impl FileTable {
                 cx.notify();
             });
             window.push_notification(
-                Notification::error(format!(
+                toast::error(format!(
                     "Could not compute the size of \u{201c}{name}\u{201d}: {err}"
                 )),
                 cx,
@@ -5268,7 +5288,7 @@ impl FileTable {
                         size.unreadable
                     )
                 };
-                window.push_notification(Notification::warning(message), cx);
+                window.push_notification(toast::warning(message), cx);
             }
             SizeOutcome::Error(err) => {
                 tracing::warn!(
@@ -5276,7 +5296,7 @@ impl FileTable {
                     "directory size of {name} not computed: {err}"
                 );
                 window.push_notification(
-                    Notification::error(format!(
+                    toast::error(format!(
                         "Could not compute the size of \u{201c}{name}\u{201d}: {err}"
                     )),
                     cx,
@@ -5300,13 +5320,17 @@ impl FileTable {
     }
 
     /// Esc in the panel: ends a quick search if one runs, else stops
-    /// opening an archive, else cancels the directory sizes being computed (FR-SEL-02).
-    fn escape(&mut self, cx: &mut Context<Self>) {
+    /// opening an archive, else cancels the directory sizes being computed
+    /// (FR-SEL-02), else takes the notices down: an error stays until then.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.read(cx).delegate().quick_search.is_some() {
             self.exit_quick_search(cx);
-        } else if !self.cancel_opening(cx) && !self.stop_branch_walk(cx) {
-            // T-6.1.13: Esc first stops a branch view still listing.
-            self.cancel_dir_sizes(cx);
+        // T-6.1.13: Esc first stops a branch view still listing.
+        } else if !self.cancel_opening(cx)
+            && !self.stop_branch_walk(cx)
+            && !self.cancel_dir_sizes(cx)
+        {
+            window.clear_notifications(cx);
         }
     }
 
@@ -5939,6 +5963,12 @@ impl FileTable {
         self.live.throttle.is_dirty()
     }
 
+    /// How long after a look at a changing place the next one comes.
+    #[cfg(test)]
+    pub(crate) fn live_interval(&self) -> Duration {
+        self.live.throttle.interval()
+    }
+
     /// Points the panel's watch at `location` -- unless this tab is
     /// hidden, live refresh is off, the tab shows a fed listing, or the
     /// directory was found unreadable -- and forgets changes reported for
@@ -5946,6 +5976,7 @@ impl FileTable {
     /// [`Self::live_event`] (routed by `Panel` to its visible tab).
     fn restart_live_watch(&mut self, cx: &mut Context<Self>) {
         self.live.throttle.clear();
+        self.live.throttle.forget_cost();
         self.live.changes.clear();
         self.live.watching = None;
         self.live.watched_id = None;
@@ -6293,9 +6324,9 @@ impl FileTable {
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
                 let notification = if warning {
-                    Notification::warning(message)
+                    toast::warning(message)
                 } else {
-                    Notification::info(message)
+                    toast::info(message)
                 };
                 // One live-refresh notice at a time: a newer one replaces
                 // it rather than stacking.
@@ -6578,6 +6609,7 @@ impl FileTable {
                     history,
                     select: select_name,
                     on_failure,
+                    after: None,
                     in_place: false,
                 },
                 window,
@@ -6845,7 +6877,7 @@ impl FileTable {
         cx.spawn_in(window, async move |this, cx| {
             let (labels, errors) = rx
                 .await
-                .unwrap_or_else(|_| (Vec::new(), vec!["launch task dropped".to_string()]));
+                .unwrap_or_else(|_| (Vec::new(), vec![launcher::NOT_STARTED.to_string()]));
             let _ = this.update_in(cx, |this, window, cx| {
                 if !labels.is_empty() {
                     tracing::info!(target: "duet_ui::launcher", "opened with {}", labels.join(", "));
@@ -6853,7 +6885,7 @@ impl FileTable {
                 if !errors.is_empty() {
                     let message = errors.join("\n");
                     this.record_notice(&message);
-                    window.push_notification(Notification::error(message), cx);
+                    window.push_notification(toast::error(message), cx);
                 }
             });
         })
@@ -7163,8 +7195,8 @@ impl Render for FileTable {
                 this.exit_quick_search_if_jump(cx);
                 this.move_cursor_by_page(1, cx);
             }))
-            .on_action(cx.listener(|this, _: &QuickSearchCancel, _window, cx| {
-                this.escape(cx);
+            .on_action(cx.listener(|this, _: &QuickSearchCancel, window, cx| {
+                this.escape(window, cx);
             }))
             .on_action(cx.listener(|this, _: &QuickFilterToggle, _window, cx| {
                 this.toggle_quick_filter(cx);

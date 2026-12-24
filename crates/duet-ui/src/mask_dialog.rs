@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use duet_config::MaskHistory;
 use duet_search::NameMask;
 use duet_widgets::input::{Escape, Input, InputEvent, InputState, Position};
+use duet_widgets::layout::ClickOutside as _;
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -571,7 +572,7 @@ pub(crate) fn mask_dialog_overlay(
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
                 .child(state.clone())
-                .on_mouse_down_out(cx.listener(|this, _event, window, cx| {
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_mask_dialog(window, cx);
                 })),
         )

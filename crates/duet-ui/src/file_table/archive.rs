@@ -31,8 +31,9 @@ const SHOW_OPENING_AFTER: Duration = Duration::from_millis(300);
 /// How often the progress shown follows.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
-/// What an opening tells whoever started it, once it is over. Not called
-/// when it was cancelled or another navigation took over.
+/// What an opening tells whoever started it, once it is over: always, with
+/// [`OpenError::Cancelled`] when it was cancelled, another navigation took
+/// over or the tab was closed.
 pub(crate) type AfterOpening = Box<dyn FnOnce(Result<(), OpenError>, &mut Window, &mut App)>;
 
 /// What to do when an archive cannot be opened.
@@ -47,8 +48,8 @@ pub(super) enum OnFailure {
     /// There is nowhere to stay: show the folder holding the archive this
     /// place is in.
     Beside(PanelLocation),
-    /// The caller says why (and hears of success too).
-    Tell(AfterOpening),
+    /// [`Trip::after`] says why.
+    Tell,
 }
 
 /// A navigation that has to open an archive first.
@@ -57,17 +58,20 @@ pub(super) struct Trip {
     pub(super) history: History,
     pub(super) select: Option<String>,
     pub(super) on_failure: OnFailure,
+    pub(super) after: Option<AfterOpening>,
     /// Even in a locked tab.
     pub(super) in_place: bool,
 }
 
 /// An archive being opened for this tab. Dropping it cancels.
 pub(super) struct Opening {
+    to: Destination,
+    history: History,
     ticket: OpenTicket,
     task: tokio::task::AbortHandle,
     /// What the user called it.
     name: String,
-    /// The file on disk it is (in).
+    /// The file on disk it is (in), or a typed path that goes on inside it.
     file: Option<PathBuf>,
     /// It takes long enough to say so.
     shown: bool,
@@ -88,7 +92,10 @@ fn name_of(to: &Destination) -> String {
             let archive = at.mount().parent().and_then(|c| c.inner().file_name());
             archive.unwrap_or_default().to_string()
         }
-        Destination::Path(path) => path.to_string_lossy().into_owned(),
+        Destination::Path(path) => {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            name.to_string_lossy().into_owned()
+        }
     }
 }
 
@@ -119,14 +126,43 @@ impl FileTable {
         })
     }
 
-    /// The archive file on disk this tab is in or is opening.
-    pub(crate) fn archive_file(&self) -> Option<PathBuf> {
+    /// The archive files on disk this tab keeps busy: the one it is in, and
+    /// the one it is opening.
+    pub(crate) fn archive_files(&self) -> impl Iterator<Item = PathBuf> {
         let opening = self.opening.as_ref().and_then(|o| o.file.clone());
-        opening.or_else(|| self.location.container_on_disk())
+        self.location.container_on_disk().into_iter().chain(opening)
     }
 
-    /// Opens an archive and then goes into it.
+    /// Lets go of the archives in `files`, whose drive is to be unmounted:
+    /// leaves the one the tab is in, gives up the one it is opening. The
+    /// lease is handed over: dropping it closes files, off the UI thread.
+    pub(crate) fn let_go_of(
+        &mut self,
+        files: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> Option<MountLease> {
+        let is_in = self.location.container_on_disk();
+        if is_in.is_some_and(|file| files.contains(&file)) {
+            return self.leave_archive(cx);
+        }
+        let opening = self.opening.as_ref().and_then(|o| o.file.as_ref());
+        if opening.is_some_and(|file| files.contains(file)) {
+            self.cancel_opening(cx);
+        }
+        None
+    }
+
+    /// Opens an archive and then goes into it. Asked again for the one
+    /// being opened (a key held down, or pressed out of impatience), it goes
+    /// on with that.
     pub(super) fn travel(&mut self, trip: Trip, window: &mut Window, cx: &mut Context<Self>) {
+        if trip.after.is_none()
+            && let Some(opening) = &self.opening
+            && opening.to == trip.to
+            && opening.history == trip.history
+        {
+            return;
+        }
         self.forget_opening(cx);
         let seq = self.opening_seq;
         let archives = Archives::current(&self.tokio_handle, cx);
@@ -136,6 +172,7 @@ impl FileTable {
             history,
             select,
             on_failure,
+            after,
             in_place,
         } = trip;
         let name = name_of(&to);
@@ -157,7 +194,7 @@ impl FileTable {
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = self.tokio_handle.spawn({
-            let ticket = ticket.clone();
+            let (ticket, to) = (ticket.clone(), to.clone());
             async move {
                 if let Some((source, overrides, path)) = associated {
                     let launch = tokio::task::spawn_blocking(move || {
@@ -172,6 +209,8 @@ impl FileTable {
             }
         });
         self.opening = Some(Opening {
+            to,
+            history,
             ticket,
             task: task.abort_handle(),
             name: name.clone(),
@@ -201,24 +240,30 @@ impl FileTable {
         .detach();
         cx.spawn_in(window, async move |this, cx| {
             let result = rx.await.unwrap_or(Err(OpenError::Cancelled));
-            let _ = this.update_in(cx, |this, window, cx| {
+            let ended = this.update_in(cx, |this, window, cx| {
                 if this.opening_seq != seq {
                     // Cancelled, or another navigation took over. What was
                     // opened, if it was, closes here.
-                    return;
+                    return Err(OpenError::Cancelled);
                 }
                 this.opening = None;
                 cx.notify();
                 match result {
                     Ok(arrival) => {
                         this.arrive(arrival, history, select, in_place, window, cx);
-                        if let OnFailure::Tell(after) = on_failure {
-                            window.defer(cx, move |window, cx| after(Ok(()), window, cx));
-                        }
+                        Ok(())
                     }
-                    Err(err) => this.not_opened(err, &name, history, on_failure, window, cx),
+                    Err(err) => {
+                        let place = (history, in_place);
+                        this.not_opened(&err, &name, place, on_failure, window, cx);
+                        Err(err)
+                    }
                 }
             });
+            if let Some(after) = after {
+                let ended = ended.unwrap_or(Err(OpenError::Cancelled));
+                let _ = cx.update(|window, cx| after(ended, window, cx));
+            }
         })
         .detach();
     }
@@ -256,7 +301,12 @@ impl FileTable {
         select: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Opened { lease, at, entries } = opened;
+        let Opened {
+            lease,
+            at,
+            device,
+            entries,
+        } = opened;
         // Within the archive it was said on the way in.
         if !self.holds(&at) {
             self.tell_hidden(&lease, cx);
@@ -267,6 +317,7 @@ impl FileTable {
         // share it.
         drop(old);
         self.archive_stale = false;
+        self.archive_device = device;
         let has_parent = self.location.up().is_some();
         show_listing(
             &self.state.clone(),
@@ -372,32 +423,38 @@ impl FileTable {
 
     fn not_opened(
         &mut self,
-        err: OpenError,
+        err: &OpenError,
         name: &str,
-        history: History,
+        (history, in_place): (History, bool),
         on_failure: OnFailure,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let on_failure = match (on_failure, &err) {
+        let on_failure = match (on_failure, err) {
             (OnFailure::Launch(target), OpenError::NotAnArchive) => {
                 self.open_files(vec![target], window, cx);
                 return;
             }
             (OnFailure::RefuseLaunch, OpenError::NotAnArchive) => {
-                require_local(&self.location, LocalAction::Open, window, cx);
+                let name = escape_for_display(name);
+                let message = format!(
+                    "\u{201c}{name}\u{201d} isn\u{2019}t an archive Duet can open. F3 views it."
+                );
+                self.live_notice(message, false, cx);
                 return;
             }
             (other, _) => other,
         };
         match on_failure {
-            OnFailure::Tell(after) => {
-                window.defer(cx, move |window, cx| after(Err(err), window, cx));
-                return;
-            }
+            OnFailure::Tell => return,
             OnFailure::Beside(place) => {
                 let (dir, archive) = place.session_place(None);
-                self.navigate_in_place(dir.into(), history, archive, cx);
+                match self.locked_navigation.clone() {
+                    // A locked tab stays; the folder opens in a new one, as
+                    // for any other step of its history.
+                    Some(handler) if !in_place => handler(dir.into(), window, cx),
+                    _ => self.navigate_in_place(dir.into(), history, archive, cx),
+                }
             }
             OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
         }
@@ -406,8 +463,13 @@ impl FileTable {
         }
     }
 
-    /// Whether an archive is being opened for this tab.
+    /// How many openings were started or dropped.
     #[cfg(test)]
+    pub(crate) fn openings(&self) -> u64 {
+        self.opening_seq
+    }
+
+    /// Whether an archive is being opened for this tab.
     pub(crate) fn is_opening(&self) -> bool {
         self.opening.is_some()
     }
@@ -469,11 +531,14 @@ impl FileTable {
         if !self.location.is_virtual() {
             return None;
         }
-        Some(if self.archive_stale {
-            "Archive, read-only; the file changed and can\u{2019}t be read now (F2 tries again)"
-                .to_string()
-        } else {
-            "Archive, read-only".to_string()
+        let hidden = self.mount.as_ref().map_or(0, MountLease::hidden_members);
+        Some(match (self.archive_stale, hidden) {
+            (true, 0) => "Archive, out of date (F2 retries)".to_string(),
+            (true, 1) => "Archive, out of date (F2 retries), 1 entry hidden".to_string(),
+            (true, n) => format!("Archive, out of date (F2 retries), {n} entries hidden"),
+            (false, 0) => "Archive, read-only".to_string(),
+            (false, 1) => "Archive, read-only, 1 entry hidden".to_string(),
+            (false, n) => format!("Archive, read-only, {n} entries hidden"),
         })
     }
 
@@ -533,12 +598,16 @@ impl FileTable {
                     history: History::Push,
                     select: None,
                     on_failure,
+                    after: None,
                     in_place: false,
                 },
                 window,
                 cx,
             ),
-            Err(err) => self.not_opened(err, name, History::Keep, on_failure, window, cx),
+            Err(err) => {
+                let place = (History::Keep, false);
+                self.not_opened(&err, name, place, on_failure, window, cx);
+            }
         }
     }
 
@@ -557,7 +626,8 @@ impl FileTable {
                 to: Destination::Path(path),
                 history: History::Push,
                 select: None,
-                on_failure: OnFailure::Tell(after),
+                on_failure: OnFailure::Tell,
+                after: Some(after),
                 in_place: false,
             },
             window,
@@ -582,9 +652,12 @@ impl FileTable {
         let generation = self.state.read(cx).delegate().nav_generation();
         self.live.in_flight = Some(generation);
         let archives = Archives::current(&self.tokio_handle, cx);
+        let device = self.archive_device;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
-            let _ = tx.send(archives.refresh(&lease, &at).await);
+            let started = std::time::Instant::now();
+            let result = archives.refresh(&lease, &at, device).await;
+            let _ = tx.send((result, started.elapsed()));
         });
         cx.spawn(async move |this, cx| {
             let result = rx.await;
@@ -593,6 +666,12 @@ impl FileTable {
                 if this.state.read(cx).delegate().nav_generation() != generation {
                     return;
                 }
+                // An archive still being written is not read over and over.
+                let (result, elapsed) = match result {
+                    Ok((result, elapsed)) => (Ok(result), elapsed),
+                    Err(err) => (Err(err), Duration::ZERO),
+                };
+                this.live.throttle.record_archive(elapsed);
                 match result {
                     Ok(Refreshed::Same) => {
                         this.archive_stale = false;
@@ -604,7 +683,9 @@ impl FileTable {
                     Ok(Refreshed::Reopened(opened)) => {
                         this.show_reopened(opened, keep_selection, generation, cx);
                     }
-                    Ok(Refreshed::Gone(arrival)) => this.archive_gone(arrival, cx),
+                    Ok(Refreshed::Gone { to, with_its_drive }) => {
+                        this.archive_gone(to, with_its_drive, cx);
+                    }
                     Ok(Refreshed::Unreadable(err)) => {
                         // Once until it can be read again, not per change.
                         if (asked || !this.archive_stale)
@@ -633,7 +714,7 @@ impl FileTable {
             return None;
         };
         let name = at.mount().parent()?.inner().file_name()?;
-        Some(escape_for_display(name))
+        Some(escape_for_display(name).into_owned())
     }
 
     /// The archive changed and was opened again.
@@ -647,7 +728,13 @@ impl FileTable {
         let PanelLocation::Virtual(was) = self.location.clone() else {
             return;
         };
-        let Opened { lease, at, entries } = opened;
+        let Opened {
+            lease,
+            at,
+            device,
+            entries,
+        } = opened;
+        self.archive_device = device;
         let moved = at != was;
         if self.mount.as_ref().map(MountLease::hidden_members) != Some(lease.hidden_members()) {
             self.tell_hidden(&lease, cx);
@@ -672,8 +759,9 @@ impl FileTable {
         }
     }
 
-    /// The archive was deleted, renamed or replaced by something else.
-    fn archive_gone(&mut self, arrival: Arrival, cx: &mut Context<Self>) {
+    /// The archive was deleted, renamed or replaced by something else, or
+    /// went `with_its_drive`.
+    fn archive_gone(&mut self, arrival: Arrival, with_its_drive: bool, cx: &mut Context<Self>) {
         let was = self.location.clone();
         let name = self.archive_name().unwrap_or_default();
         let landed = match &arrival {
@@ -690,13 +778,22 @@ impl FileTable {
         };
         let base_moved = self.lock_root.as_ref().is_some_and(in_it);
         let shown = landed.label();
-        let message = if base_moved {
-            format!(
+        let message = match (with_its_drive, base_moved) {
+            (false, false) => {
+                format!("\u{201c}{name}\u{201d} no longer exists; showing \u{201c}{shown}\u{201d}.")
+            }
+            (false, true) => format!(
                 "\u{201c}{name}\u{201d} no longer exists; showing \u{201c}{shown}\u{201d}, which \
                  is now this tab\u{2019}s locked folder."
-            )
-        } else {
-            format!("\u{201c}{name}\u{201d} no longer exists; showing \u{201c}{shown}\u{201d}.")
+            ),
+            (true, false) => format!(
+                "\u{201c}{name}\u{201d} can\u{2019}t be reached: its drive or folder is gone. \
+                 Showing \u{201c}{shown}\u{201d}."
+            ),
+            (true, true) => format!(
+                "\u{201c}{name}\u{201d} can\u{2019}t be reached: its drive or folder is gone. \
+                 Showing \u{201c}{shown}\u{201d}, which is now this tab\u{2019}s locked folder."
+            ),
         };
         if base_moved {
             self.lock_root = Some(landed);

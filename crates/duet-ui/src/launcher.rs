@@ -59,6 +59,9 @@ impl LaunchSettings {
     }
 }
 
+/// The launch ended without an answer (its task died).
+pub(crate) const NOT_STARTED: &str = "The program couldn\u{2019}t be started. Try again.";
+
 /// The lookup tables -- see the module doc comment.
 pub(crate) struct LaunchTables {
     mime: MimeDb,
