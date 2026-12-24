@@ -70,7 +70,7 @@
 
 use std::collections::BTreeSet;
 
-use duet_types::{ErrorKind, Result, VPath};
+use duet_types::{ErrorKind, MountId, Result, VPath};
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
 use tokio::io::AsyncReadExt;
@@ -247,6 +247,12 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
 ///   directory listing can find. Only names of exactly that shape, for
 ///   exactly the dangling steps' own outputs, are touched.
 ///
+/// A file in another mount (inside an archive, on a remote) is left alone
+/// when `fs` is the local backend: that backend refuses such a path, so no
+/// job of its ever staged anything there, and refusing here as well would
+/// bring the journal back at every start. The local file its inner path
+/// spells is somebody else's.
+///
 /// A file that is already gone is success (a previous, interrupted discard
 /// got that far).
 ///
@@ -266,6 +272,9 @@ pub async fn discard_orphaned_partials(fs: &dyn FileSystem, report: &RecoveryRep
         let Some(path) = orphaned_partial_path(report, *step_index, partial_name) else {
             continue;
         };
+        if out_of_reach(fs, &path) {
+            continue;
+        }
         remove_if_present(fs, &path).await?;
         if let Some(parent) = path.parent() {
             remove_staging_siblings(fs, &parent, partial_name).await?;
@@ -275,11 +284,20 @@ pub async fn discard_orphaned_partials(fs: &dyn FileSystem, report: &RecoveryRep
         if let Some(Step::WriteTrashInfo { info_path, .. }) =
             report.plan.steps.get(step_index as usize)
             && let (Some(parent), Some(name)) = (info_path.parent(), info_path.inner().file_name())
+            && !out_of_reach(fs, info_path)
         {
             remove_staging_siblings(fs, &parent, name).await?;
         }
     }
     Ok(())
+}
+
+/// Whether `path` is in a mount `fs` can neither have written to nor
+/// clean up: `fs` is the local backend and `path` is not local. Any other
+/// backend (the mount router) is asked, and its error keeps the journal.
+fn out_of_reach(fs: &dyn FileSystem, path: &VPath) -> bool {
+    let local = MountId::local();
+    fs.scheme() == local.scheme().as_str() && *path.mount() != local
 }
 
 async fn remove_if_present(fs: &dyn FileSystem, path: &VPath) -> Result<()> {
@@ -480,7 +498,7 @@ pub fn orphaned_partial_path(
 
 #[cfg(test)]
 mod tests {
-    use duet_types::{MountId, UnixPathBuf, VPath};
+    use duet_types::UnixPathBuf;
 
     use super::*;
     use crate::conflict::ConflictPolicy;

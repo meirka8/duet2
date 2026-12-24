@@ -6,13 +6,19 @@
 //! A member read opens the container again by path, so if the file was
 //! rewritten after indexing -- even in place, at the same size -- those
 //! offsets would point into different bytes and the read would return
-//! them without error. [`ContainerIdentity`] (size, modification time,
-//! device, inode, taken when the index is built) is checked every time a
+//! them without error. [`ContainerIdentity`] (size, modification and
+//! change times, device, inode, taken when the index is built) is checked every time a
 //! format opens the container for a member: [`VerifyingFs`] wraps the
 //! source filesystem the framework hands to every format, so `ar`, zip and
 //! the tar family all get the check without doing anything. A mismatch is
 //! `Retryable` ("the archive changed since it was opened"): re-opening the
 //! archive indexes the new file.
+//!
+//! The change time (ctime) is what tells a rewrite that put the old
+//! modification time back. The kernel also moves it for a `chmod`, a
+//! rename or a new hard link of the container, which leave the bytes
+//! alone: those too end the mount's reads until the archive is opened
+//! again. Where the backend has no ctime the other fields decide.
 //!
 //! Limits: the check runs when the container is opened, so a rewrite while
 //! a member stream is already reading is caught only by the codec's own
@@ -36,6 +42,8 @@ use futures_core::stream::BoxStream;
 pub struct ContainerIdentity {
     pub size: u64,
     pub modified: Option<Timestamp>,
+    /// Where the backend has one ([`Metadata::changed`]).
+    pub changed: Option<Timestamp>,
     pub dev: Option<u64>,
     pub ino: Option<u64>,
 }
@@ -45,6 +53,7 @@ impl ContainerIdentity {
         ContainerIdentity {
             size: m.size,
             modified: m.modified,
+            changed: m.changed,
             dev: m.dev,
             ino: m.ino,
         }
@@ -117,6 +126,13 @@ impl FileSystem for VerifyingFs {
             self.verify().await?;
         }
         self.inner.open_read(p).await
+    }
+
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        if p == &self.path {
+            self.verify().await?;
+        }
+        self.inner.open_regular(p).await
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {

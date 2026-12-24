@@ -211,6 +211,24 @@ pub trait FileSystem: Send + Sync {
     /// - `Retryable` / `Fatal` — as for any I/O.
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>>;
 
+    /// [`Self::open_read`] for a path that may be anything (a file the
+    /// user points at, not one just listed as regular): `None` unless `p`,
+    /// followed if it is a symlink, is a regular file. A directory, FIFO,
+    /// socket or device is neither read nor waited for.
+    ///
+    /// The provided implementation asks `stat` first. A backend whose
+    /// `open_read` can block on something swapped in between the two (a
+    /// FIFO) must close that gap, as `LocalFs` does.
+    ///
+    /// # Errors
+    /// As for [`Self::open_read`], without the `Conflict`.
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        if !self.stat(p, true).await?.kind.is_file() {
+            return Ok(None);
+        }
+        self.open_read(p).await.map(Some)
+    }
+
     /// Opens `p` for writing per `o`, returning a handle that separates
     /// writing from publishing (see [`AsyncWriteCommit`]'s doc comment for
     /// the full write-then-commit contract).

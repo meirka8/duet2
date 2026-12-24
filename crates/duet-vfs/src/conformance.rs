@@ -463,6 +463,14 @@ pub async fn open_read_on_a_directory_is_conflict_not_a_hang(b: &dyn ReadOnlyBac
     let m = b.build(&Tree::new().file("d/x", b"x")).await;
     let err = expect_err(m.fs.open_read(&m.path("d")).await);
     assert_eq!(err.kind(), ErrorKind::Conflict);
+    // `open_regular` takes a file and nothing else.
+    assert!(m.fs.open_regular(&m.path("d")).await.unwrap().is_none());
+    let mut r = m.fs.open_regular(&m.path("d/x")).await.unwrap().unwrap();
+    let mut v = Vec::new();
+    r.read_to_end(&mut v).await.unwrap();
+    assert_eq!(v, b"x");
+    let err = expect_err(m.fs.open_regular(&m.path("nope")).await);
+    assert_eq!(err.kind(), ErrorKind::NotFound);
 }
 
 pub async fn concurrent_readers_are_independent(b: &dyn ReadOnlyBackend) {

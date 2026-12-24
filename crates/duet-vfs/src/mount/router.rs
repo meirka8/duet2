@@ -213,6 +213,18 @@ impl FileSystem for Vfs {
         }))
     }
 
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        let inner = self.on(&lease).open_regular(p).await?;
+        Ok(inner.map(|inner| {
+            Box::new(LeasedReader {
+                inner,
+                _lease: lease,
+            }) as Box<dyn AsyncReadSeek>
+        }))
+    }
+
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;

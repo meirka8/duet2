@@ -596,6 +596,10 @@ pub async fn plan_copy(
     options: PlanOptions,
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
+    // Nothing writes into another mount yet, and a job that cannot run
+    // should not be journalled. This line goes when something does (B10).
+    duet_vfs::local::local_path(dest_dir).map_err(PlannerError::Vfs)?;
+
     let mut steps = Vec::new();
     let mut queue: VecDeque<PendingDir> = VecDeque::new();
     // T-5.1.6: every entry's own `SetMeta` is deferred to the very end of

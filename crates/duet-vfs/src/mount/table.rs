@@ -65,6 +65,8 @@ impl Default for MountTableConfig {
 struct Fingerprint {
     size: u64,
     modified: Option<Timestamp>,
+    /// The ctime, where the backend has one.
+    changed: Option<Timestamp>,
     dev: Option<u64>,
     ino: Option<u64>,
 }
@@ -74,6 +76,7 @@ impl Fingerprint {
         Fingerprint {
             size: meta.size,
             modified: meta.modified,
+            changed: meta.changed,
             dev: meta.dev,
             ino: meta.ino,
         }
@@ -82,8 +85,11 @@ impl Fingerprint {
     /// Reuse needs a modification time with sub-second precision: with
     /// whole seconds (FAT, many remote protocols, `nanos == 0`) an archive
     /// rewritten twice in one second at the same size would look
-    /// unchanged. (`Metadata` carries no ctime; dev/ino catch a file
-    /// replaced by rename.)
+    /// unchanged.
+    ///
+    /// The ctime counts too, though a `chmod`, a rename or a new hard link
+    /// moves it without touching the bytes, and the index is then built
+    /// again for nothing: a stale one would return the wrong bytes.
     fn reusable_for(&self, current: &Fingerprint) -> bool {
         matches!(self.modified, Some(t) if t.nanos != 0) && self == current
     }
@@ -341,6 +347,13 @@ impl Inner {
 /// [`Self::is_current`] says whether that is still what is on disk, and
 /// [`Self::retire`] (or both at once, [`Self::refresh`]) makes the next
 /// open read it again while leases already out keep the view they have.
+///
+/// That view is the tree. The members' bytes are read from the container
+/// when they are asked for, so once the file on disk is another one, or
+/// was rewritten, an old lease still lists and `stat`s but opening a member
+/// fails with `Retryable` ("the archive changed since it was opened"):
+/// it never returns bytes of the new file as the old member's. Only a
+/// mount served from a spill copy ([`LiveMount::spilled`]) goes on reading.
 ///
 /// Leases are held by whoever uses a mount for longer than one call: a
 /// tab showing a directory in it, a job reading from it, the viewer, and
@@ -750,9 +763,14 @@ impl MountTable {
     /// one around it) changed since it was opened, and it was not retired.
     /// One `stat` per level; from the core runtime.
     ///
-    /// A container changed only if its size, modification time, device or
-    /// inode did: one rewritten in place at the same size within the
-    /// filesystem's timestamp resolution goes unnoticed.
+    /// A container changed if its size, modification time, device, inode
+    /// or, where the backend reports one (`Metadata::changed`, any local
+    /// file), its ctime did. The ctime catches a rewrite that restored the
+    /// modification time; it also moves on a `chmod`, a rename there and
+    /// back or a new hard link, so those count as changes although the
+    /// bytes are the same. Unnoticed: a rewrite in place at the same size
+    /// within the filesystem's timestamp resolution, and, without a ctime,
+    /// one that restored the modification time.
     ///
     /// # Errors
     /// The container's `stat` error: `NotFound` when it was deleted or
@@ -766,8 +784,12 @@ impl MountTable {
     /// the router's calls) get, and their cached indexes are dropped;
     /// leases already out, and clones of them, keep the mount they have
     /// until they are dropped, and then it is torn down without being
-    /// cached. An open in progress still succeeds for its caller, but is
-    /// not handed to anyone else.
+    /// cached. Those keep the old tree, but member reads through them fail
+    /// with `Retryable` ("the archive changed since it was opened") if the
+    /// container really is another file or was rewritten, unless the mount
+    /// is served from a spill copy. A reader already open is checked again
+    /// only when it has to open the container anew. An open in progress
+    /// still succeeds for its caller, but is not handed to anyone else.
     ///
     /// Never blocks and does no I/O on the UI thread. Returns whether a
     /// mount of `id` itself was open.

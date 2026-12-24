@@ -9,9 +9,11 @@
 //! parent: that is what makes the spill path observable.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Poll;
 
 use async_trait::async_trait;
 use duet_types::{
@@ -20,8 +22,8 @@ use duet_types::{
 use duet_vfs::memfs::MemFs;
 use duet_vfs::mount::{MountOptions, MountSource, Secret, SecretSource};
 use duet_vfs::{
-    CopyOutcome, FileSystem, ListOpts, MountTable, MountTableConfig, RemoveKind, RenameFlags,
-    TypedProvider, Vfs,
+    CopyOutcome, FileSystem, ListOpts, MountLease, MountTable, MountTableConfig, RemoveKind,
+    RenameFlags, TypedProvider, Vfs,
 };
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -1177,6 +1179,143 @@ async fn an_open_overtaken_by_retire_is_not_handed_to_anyone_else() {
     assert_eq!(gated.inner.parses(), 2);
     drop((first, waiter, late));
     assert!(w.table.live().is_empty());
+}
+
+/// Gives other tasks a turn in the middle of its parse, twice: after it
+/// read the container, so what it returns may be out of date by then.
+struct Yielding(Arc<ToyProvider>);
+
+#[async_trait]
+impl TypedProvider for Yielding {
+    type Index = Members;
+
+    fn scheme(&self) -> &'static str {
+        "zip"
+    }
+
+    async fn open_index(&self, src: &MountSource) -> Result<Arc<Members>> {
+        tokio::task::yield_now().await;
+        let index = TypedProvider::open_index(self.0.as_ref(), src).await?;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        Ok(index)
+    }
+
+    fn instantiate(&self, src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
+        TypedProvider::instantiate(self.0.as_ref(), src, members)
+    }
+}
+
+/// Polls `f` at most `polls` times, then drops it where it stands.
+async fn poll_at_most<T>(polls: usize, f: impl Future<Output = T>) -> Option<T> {
+    let mut f = std::pin::pin!(f);
+    let mut left = polls;
+    std::future::poll_fn(|cx| {
+        if left == 0 {
+            return Poll::Ready(None);
+        }
+        left -= 1;
+        f.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// Retires, refreshes, opens and abandoned opens of an archive and of one
+/// inside it, all at once, while the container is rewritten. Whatever the
+/// interleaving: once a version is stored and the mount retired, no open
+/// started afterwards shows an older one; a lease never changes what it
+/// shows; and nothing is left when the leases are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount() {
+    const TASKS: u64 = 8;
+    const ROUNDS: u64 = 6_000;
+    // Spilled, so a leaked mount also shows as spill bytes.
+    let w = Arc::new(world_with(|_| {}, MemFs::new().with_caps(Caps::empty())));
+    w.table
+        .register_provider(Arc::new(Yielding(w.zip.clone())))
+        .unwrap();
+    let version = |n: u64| {
+        // All of one size: a spill copy fails if the file grew meanwhile.
+        let n = format!("{n:06}");
+        toy(&[
+            ("inner.zip", &toy(&[("f", n.as_bytes())])),
+            ("f", n.as_bytes()),
+        ])
+    };
+    w.remote.put("/o.zip", &version(0));
+    let outer = vp("zip:sftp://host/o.zip!/f");
+    let inner = vp("zip:zip:sftp://host/o.zip!/inner.zip!/f");
+    // The newest version stored *and* retired, and the lock writers take.
+    let settled = Arc::new(AtomicUsize::new(0));
+    let writer = Arc::new(tokio::sync::Mutex::new(0u64));
+
+    let shown = async |lease: &MountLease, p: &VPath| -> usize {
+        let text = read(lease.fs().as_ref(), p).await;
+        std::str::from_utf8(&text).unwrap().parse().unwrap()
+    };
+    let mut tasks = Vec::new();
+    for t in 0..TASKS {
+        let (w, outer, inner) = (w.clone(), outer.clone(), inner.clone());
+        let (settled, writer) = (settled.clone(), writer.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t + 1) | 1;
+            let mut held: Option<(VPath, MountLease, usize)> = None;
+            for _ in 0..ROUNDS {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let p = if rng & 0x100 == 0 { &outer } else { &inner };
+                match rng % 8 {
+                    0 => {
+                        let mut n = writer.lock().await;
+                        *n += 1;
+                        w.remote.put("/o.zip", &version(*n));
+                        w.table.retire(outer.mount());
+                        settled.store(*n as usize, Ordering::SeqCst);
+                    }
+                    1 => {
+                        w.table.retire(p.mount());
+                    }
+                    2 | 3 => {
+                        let open = w.table.mount(p.mount(), "abandoned");
+                        drop(poll_at_most(1 + (rng >> 16) as usize % 6, open).await);
+                    }
+                    4 => {
+                        if let Some((_, lease, _)) = &held {
+                            w.table.refresh(lease).await.unwrap();
+                        }
+                    }
+                    5 => held = None,
+                    _ => {
+                        let at_least = settled.load(Ordering::SeqCst);
+                        let lease = w.table.mount(p.mount(), "tab").await.unwrap();
+                        let got = shown(&lease, p).await;
+                        assert!(got >= at_least, "version {got} after {at_least} settled");
+                        held = Some((p.clone(), lease, got));
+                    }
+                }
+                if let Some((p, lease, got)) = &held {
+                    assert_eq!(shown(lease, p).await, *got, "a lease changed its view");
+                }
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(w.table.live(), [], "every lease is gone");
+    let last = *writer.lock().await as usize;
+    assert!(last > 100, "the writers ran");
+    for p in [&outer, &inner] {
+        let lease = w.table.mount(p.mount(), "tab").await.unwrap();
+        assert!(w.table.is_current(&lease).await.unwrap());
+        assert_eq!(shown(&lease, p).await, last);
+    }
+    w.table.retire(outer.mount());
+    assert_eq!(w.table.live(), []);
+    assert_eq!(w.table.cached_indexes(), 0);
+    w.table.reap();
+    assert_eq!(w.table.spill_bytes(), 0);
 }
 
 // ------------------------------------------------------------ path display

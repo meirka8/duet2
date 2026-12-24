@@ -8,12 +8,18 @@ mod common;
 mod tar_util;
 mod zip_support;
 
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::time::Duration;
+
 use common::*;
 use duet_archive::Formats;
-use duet_types::{Caps, VPath};
+use duet_types::{Caps, ErrorKind, Result, UnixPathBuf, VPath, VfsError};
 use duet_vfs::memfs::MemFs;
 use duet_vfs::mount::{MountOptions, OpenPhase, OpenProgress};
+use duet_vfs::{FileSystem, LocalFs};
 use tar_util::{Comp, TarW, compress, pattern};
+use tokio::io::AsyncReadExt;
 use zip_support::*;
 
 async fn detect(fs: &MemFs, name: &str, bytes: &[u8]) -> Option<&'static str> {
@@ -214,4 +220,225 @@ async fn copying_a_container_locally_reports_the_copy() {
         (bytes.len() as u64, bytes.len() as u64)
     );
     drop(lease);
+}
+
+// ------------------------------------------------------- special files
+
+fn mkfifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo must be runnable");
+    assert!(status.success(), "mkfifo {}", path.display());
+}
+
+fn local(path: &Path) -> VPath {
+    VPath::local(UnixPathBuf::from_os_lossy(path.as_os_str()).unwrap())
+}
+
+/// What is not a regular file is no archive, whatever it is called, and
+/// asking neither blocks (a FIFO nobody writes to) nor reads (a device).
+#[test]
+fn a_fifo_a_device_and_a_directory_are_not_archives() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // `LocalFs` blocks its thread, so a hang can only be seen from another.
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let w = World::plain();
+            let at = |n: &str| w.dir.path().join(n);
+            mkfifo(&at("pipe.zip"));
+            std::os::unix::fs::symlink(at("pipe.zip"), at("to-pipe.zip")).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", at("zero.zip")).unwrap();
+            std::fs::create_dir(at("dir.zip")).unwrap();
+            std::fs::write(at("real"), zip(&[M::file("a", "b")])).unwrap();
+            std::os::unix::fs::symlink(at("real"), at("to-real")).unwrap();
+            let formats = Formats::builtin();
+            for (name, want) in [
+                ("pipe.zip", None),
+                ("dir.zip", None),
+                ("zero.zip", None),
+                ("to-pipe.zip", None),
+                ("real", Some("zip")),
+                ("to-real", Some("zip")),
+            ] {
+                let p = local(&at(name));
+                let fss: [&dyn FileSystem; 2] = [&LocalFs, &*w.vfs];
+                for fs in fss {
+                    let got = formats.detect_at(fs, &p).await;
+                    tx.send((name, want, fs.scheme(), got)).unwrap();
+                }
+            }
+        });
+    });
+    for _ in 0..12 {
+        let (name, want, fs, got) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("detection hangs (or panicked)");
+        assert_eq!(got.unwrap(), want, "{name} through {fs}");
+    }
+}
+
+// ------------------------------------- a container changed under a mount
+
+fn ctime(path: &Path) -> (i64, i64) {
+    let m = std::fs::metadata(path).unwrap();
+    (m.ctime(), m.ctime_nsec())
+}
+
+/// Repeats `change` until the kernel's clock has moved on enough for it to
+/// show in the file's ctime.
+fn until_ctime_moves(path: &Path, change: impl Fn()) {
+    let before = ctime(path);
+    while ctime(path) == before {
+        change();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    RenamedOver,
+    InPlace,
+    /// The same size and mtime afterwards: only the ctime tells.
+    InPlaceMtimeRestored,
+}
+
+fn change(file: &Path, how: Change, bytes: &[u8]) {
+    let mtime = std::fs::metadata(file).unwrap().modified().unwrap();
+    until_ctime_moves(file, || match how {
+        Change::RenamedOver => {
+            let new = file.with_extension("new");
+            std::fs::write(&new, bytes).unwrap();
+            std::fs::rename(&new, file).unwrap();
+        }
+        Change::InPlace | Change::InPlaceMtimeRestored => {
+            std::fs::write(file, bytes).unwrap();
+            if let Change::InPlaceMtimeRestored = how {
+                let f = std::fs::File::options().write(true).open(file).unwrap();
+                f.set_modified(mtime).unwrap();
+            }
+        }
+    });
+}
+
+async fn read_all(fs: &dyn FileSystem, p: &VPath) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    let mut r = fs.open_read(p).await?;
+    r.read_to_end(&mut v).await.map_err(VfsError::from_io)?;
+    Ok(v)
+}
+
+/// One archive in two versions of the same size: the members swap places,
+/// so an index of one reads the other's bytes from the other.
+fn two_versions(scheme: &str) -> (Vec<u8>, Vec<u8>) {
+    let version = |names: [&str; 2]| {
+        let (x, y) = (vec![b'x'; 3000], vec![b'y'; 3000]);
+        if scheme == "ar" {
+            ar_gnu(&[(names[0].as_bytes(), &x), (names[1].as_bytes(), &y)])
+        } else {
+            let mut t = TarW::new();
+            t.file(names[0], &x).file(names[1], &y);
+            t.finish()
+        }
+    };
+    let (old, new) = (version(["a", "b"]), version(["b", "a"]));
+    assert_eq!(old.len(), new.len());
+    (old, new)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_on_a_replaced_container_fails_its_reads_and_refresh_recovers() {
+    for scheme in ["ar", "tar"] {
+        let (one, two) = two_versions(scheme);
+        for how in [
+            Change::RenamedOver,
+            Change::InPlace,
+            Change::InPlaceMtimeRestored,
+        ] {
+            let what = format!("{scheme} {how:?}");
+            let w = World::plain();
+            let file = w.dir.path().join("c");
+            std::fs::write(&file, &one).unwrap();
+            let a = nested(scheme, local(&file)).join("a").unwrap();
+            let old = w.table.mount(a.mount(), "tab").await.unwrap();
+            assert!(read_all(&**old.fs(), &a).await.unwrap() == [b'x'; 3000]);
+
+            change(&file, how, &two);
+            assert!(!w.table.is_current(&old).await.unwrap(), "{what}");
+            for retired in [false, true] {
+                let e = read_all(&**old.fs(), &a).await.expect_err(&what);
+                assert_eq!(e.kind(), ErrorKind::Retryable, "{what} {retired}");
+                assert!(e.to_string().contains("the archive changed"), "{what}: {e}");
+                // The tree itself is the old one, and still answers.
+                assert_eq!(old.fs().stat(&a, false).await.unwrap().size, 3000);
+                assert!(!w.table.refresh(&old).await.unwrap(), "{what}");
+            }
+            let new = w.table.mount(a.mount(), "tab").await.unwrap();
+            assert!(read_all(&**new.fs(), &a).await.unwrap() == [b'y'; 3000]);
+            assert!(w.table.refresh(&new).await.unwrap(), "{what}");
+        }
+    }
+}
+
+/// The index kept after a teardown must not serve a container rewritten
+/// since, or "a" would return the bytes of "b".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_index_is_not_reused_after_a_rewrite_that_restores_the_mtime() {
+    for scheme in ["ar", "tar"] {
+        let (one, two) = two_versions(scheme);
+        let w = World::plain();
+        let file = w.dir.path().join("c");
+        std::fs::write(&file, &one).unwrap();
+        let a = nested(scheme, local(&file)).join("a").unwrap();
+        assert!(read_all(&*w.vfs, &a).await.unwrap() == [b'x'; 3000]);
+        assert_eq!(w.table.cached_indexes(), 1);
+        change(&file, Change::InPlaceMtimeRestored, &two);
+        assert!(read_all(&*w.vfs, &a).await.unwrap() == [b'y'; 3000]);
+    }
+}
+
+/// A chmod or a rename there and back leaves the bytes alone but moves the
+/// ctime, so it counts as a change: one refresh, and everything reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_recovers_from_a_chmod_and_from_a_rename_there_and_back() {
+    let (bytes, _) = two_versions("tar");
+    let w = World::plain();
+    let file = w.dir.path().join("c");
+    std::fs::write(&file, &bytes).unwrap();
+    let a = nested("tar", local(&file)).join("a").unwrap();
+    let mut tab = w.table.mount(a.mount(), "tab").await.unwrap();
+    let chmod = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&file, mode).unwrap();
+    };
+    let away = || {
+        std::fs::rename(&file, file.with_extension("away")).unwrap();
+        std::fs::rename(file.with_extension("away"), &file).unwrap();
+    };
+    let changes: [&dyn Fn(); 2] = [&|| chmod(0o600), &away];
+    for touch in changes {
+        until_ctime_moves(&file, touch);
+        assert!(!w.table.refresh(&tab).await.unwrap());
+        let e = read_all(&**tab.fs(), &a).await.expect_err("old lease");
+        assert_eq!(e.kind(), ErrorKind::Retryable);
+        tab = w.table.mount(a.mount(), "tab").await.unwrap();
+        assert!(w.table.refresh(&tab).await.unwrap(), "settled at once");
+        assert!(read_all(&**tab.fs(), &a).await.unwrap() == [b'x'; 3000]);
+        assert_eq!(w.table.live().len(), 1, "the old mount went");
+    }
+}
+
+/// A container that was copied locally is not looked at again: its old
+/// lease goes on reading the old bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_on_a_replaced_container_that_was_copied_still_reads() {
+    let (one, two) = two_versions("ar");
+    let mem = MemFs::new().with_caps(MemFs::DEFAULT_CAPS - Caps::RANDOM_READ - Caps::CHEAP_SEEK);
+    let w = World::new(mem, duet_archive::ArchiveLimits::DEFAULT);
+    let a = w.remote_ar("c", &one).join("a").unwrap();
+    let old = w.table.mount(a.mount(), "tab").await.unwrap();
+    w.remote.put("/a/c", &two);
+    assert!(!w.table.refresh(&old).await.unwrap());
+    assert!(read_all(&**old.fs(), &a).await.unwrap() == [b'x'; 3000]);
+    assert!(read_all(&*w.vfs, &a).await.unwrap() == [b'y'; 3000]);
 }

@@ -143,6 +143,53 @@ pub fn open_read(at: &Loc, p: &VPath) -> Result<LocalFile> {
     })
 }
 
+/// Opens `p` for reading if it is a regular file, `None` if it is anything
+/// else (`FileSystem::open_regular`). Never blocks, whatever `p` becomes
+/// between the checks: a FIFO opened `O_NONBLOCK` does not wait for a
+/// writer, and what was opened is looked at before anything is read. The
+/// first check is there because opening a device can have effects of its
+/// own (a tape rewinds).
+///
+/// Beneath a root a symlink is refused, as by [`open_read`].
+pub fn open_regular(at: &Loc, p: &VPath) -> Result<Option<LocalFile>> {
+    guard::assert_not_ui_thread();
+    let (stat_flags, nofollow) = if at.is_beneath() {
+        (AtFlags::SYMLINK_NOFOLLOW, OFlags::NOFOLLOW)
+    } else {
+        (AtFlags::empty(), OFlags::empty())
+    };
+    let st =
+        fs::statat(at.dirfd(), at.name(), stat_flags).map_err(|e| rustix_err("statat", p, e))?;
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::RegularFile => {}
+        FileType::Symlink => return Err(super::beneath::refused_symlink(p)),
+        _ => return Ok(None),
+    }
+    let fd = match fs::openat(
+        at.dirfd(),
+        at.name(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | nofollow,
+        RustixMode::empty(),
+    ) {
+        Ok(fd) => fd,
+        // A socket, or a device with nothing behind it, by now.
+        Err(rustix::io::Errno::NXIO | rustix::io::Errno::NODEV) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) if at.is_beneath() => {
+            return Err(super::beneath::refused_symlink(p));
+        }
+        Err(e) => return Err(rustix_err("open", p, e)),
+    };
+    let st = fs::fstat(&fd).map_err(|e| rustix_err("fstat", p, e))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Ok(None);
+    }
+    super::beneath::regular_file_blocking(&fd, p)?;
+    Ok(Some(LocalFile {
+        file: std::fs::File::from(fd),
+        pending_seek: None,
+    }))
+}
+
 /// The write handle `LocalFs::open_write` returns. See module doc comment
 /// for the crash-safety argument this type exists to provide.
 pub struct LocalWriteHandle {

@@ -67,6 +67,9 @@ fn fields_to_mask(fields: ListFields) -> StatxFlags {
     if fields.contains(ListFields::CREATED) {
         mask |= StatxFlags::BTIME;
     }
+    if fields.contains(ListFields::CHANGED) {
+        mask |= StatxFlags::CTIME;
+    }
     if fields.contains(ListFields::MODE) {
         mask |= StatxFlags::MODE;
     }
@@ -120,6 +123,9 @@ fn statx_to_metadata(st: &rustix::fs::Statx, fields: ListFields) -> Metadata {
         created: fields
             .contains(ListFields::CREATED)
             .then(|| statx_ts(st.stx_btime)),
+        changed: (fields.contains(ListFields::CHANGED)
+            && st.stx_mask & StatxFlags::CTIME.bits() != 0)
+            .then(|| statx_ts(st.stx_ctime)),
         mode: fields
             .contains(ListFields::MODE)
             .then_some(u32::from(st.stx_mode)),
@@ -297,12 +303,14 @@ mod tests {
         let results = batch_stat(&fd, &names, ListFields::SIZE, false);
         let md = results[0].as_ref().unwrap();
         assert!(md.modified.is_none());
+        assert!(md.changed.is_none());
         assert!(md.mode.is_none());
         assert!(md.uid.is_none());
 
         let results = batch_stat(&fd, &names, ListFields::all(), false);
         let md = results[0].as_ref().unwrap();
         assert!(md.modified.is_some());
+        assert!(md.changed.is_some());
         assert!(md.mode.is_some());
         assert!(md.uid.is_some());
     }

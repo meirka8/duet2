@@ -90,6 +90,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.open_read(p).await
     }
 
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        UNCONFINED.open_regular(p).await
+    }
+
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
         UNCONFINED.open_write(p, o).await
     }
@@ -249,6 +253,12 @@ impl FileSystem for Confined {
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         let at = self.roots.resolve(p)?;
         super::rw::open_read(&at, p).map(|f| Box::new(f) as Box<dyn AsyncReadSeek>)
+    }
+
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        let at = self.roots.resolve(p)?;
+        let file = super::rw::open_regular(&at, p)?;
+        Ok(file.map(|f| Box::new(f) as Box<dyn AsyncReadSeek>))
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
@@ -824,6 +834,58 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Fatal, "{err}");
+    }
+
+    /// `open_regular` while the path keeps changing between a file and a
+    /// FIFO nobody writes to: it never waits (`open_read` would), and never
+    /// hands out the FIFO.
+    #[test]
+    fn open_regular_never_waits_for_a_fifo_swapped_in() {
+        let dir = TempDir::new().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::write(at("file"), b"data").unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            at("fifo"),
+            RustixMode::from_raw_mode(0o644),
+        )
+        .unwrap();
+        std::fs::hard_link(at("file"), at("x")).unwrap();
+        let p = root_of(&dir).join("x").unwrap();
+        let reader = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let (mut files, mut others) = (0, 0);
+            // Until both were seen often, so the swaps did happen.
+            while files < 2_000 || others < 2_000 {
+                rt.block_on(async {
+                    match LocalFs.open_regular(&p).await.unwrap() {
+                        Some(mut r) => {
+                            let mut text = Vec::new();
+                            tokio::io::AsyncReadExt::read_to_end(&mut r, &mut text)
+                                .await
+                                .unwrap();
+                            assert_eq!(text, b"data");
+                            files += 1;
+                        }
+                        None => others += 1,
+                    }
+                });
+            }
+        });
+        let start = std::time::Instant::now();
+        while !reader.is_finished() {
+            for n in ["fifo", "file"] {
+                std::fs::hard_link(at(n), at("next")).unwrap();
+                std::fs::rename(at("next"), at("x")).unwrap();
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "open_regular waits for the FIFO"
+            );
+        }
+        reader.join().unwrap();
     }
 
     /// The guard changes nothing for an ordinary tree: the same calls
