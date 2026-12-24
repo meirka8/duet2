@@ -20,19 +20,21 @@
 //! killed at any point before `commit` runs has, by definition, not yet
 //! called the one function that ever touches `dest_path`.
 
-use std::ffi::OsStr;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use duet_types::{ErrorKind, Result, VPath, VfsError};
-use rustix::fs::{self, AtFlags, CWD, FileType, Mode as RustixMode, OFlags, RenameFlags};
+use rustix::fs::{self, AtFlags, FileType, Mode as RustixMode, OFlags, RenameFlags};
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
+use super::beneath::Loc;
 use super::guard;
-use super::pathutil::{io_err, partial_sibling_name, real_path, rustix_err, split_parent};
+use super::pathutil::{io_err, partial_sibling_name, rustix_err};
 use crate::{AsyncWriteCommit, CommitOutcome, Mode, WriteOpts};
 
 /// The read handle `LocalFs::open_read` returns.
@@ -86,10 +88,32 @@ impl AsyncSeek for LocalFile {
 /// rather than deferring to the first `read()` call's error, since a
 /// directory opens successfully on Linux (`O_RDONLY` with no `O_DIRECTORY`
 /// requirement) and only fails once actually read from.
-pub fn open_read(p: &VPath) -> Result<LocalFile> {
+///
+/// `at` says where `p` is acted on (by path, or beneath a job's root:
+/// `local::beneath`).
+///
+/// Beneath a root (a job's read) a symlink in the last component is not
+/// followed but refused: a job reads only regular files it listed as
+/// such (it copies a link as a link), so a link there was swapped in since
+/// and could point anywhere -- at a file only the user may read.
+pub fn open_read(at: &Loc, p: &VPath) -> Result<LocalFile> {
     guard::assert_not_ui_thread();
-    let path = real_path(p);
-    let st = fs::statat(CWD, &path, AtFlags::empty()).map_err(|e| rustix_err("statat", p, e))?;
+    // Beneath a root also `O_NONBLOCK`, cleared once the open is known to
+    // be of a regular file: a FIFO swapped in for a listed file would
+    // otherwise block the open, and the job, until a writer came.
+    let (stat_flags, nofollow) = if at.is_beneath() {
+        (
+            AtFlags::SYMLINK_NOFOLLOW,
+            OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        )
+    } else {
+        (AtFlags::empty(), OFlags::empty())
+    };
+    let st =
+        fs::statat(at.dirfd(), at.name(), stat_flags).map_err(|e| rustix_err("statat", p, e))?;
+    if matches!(FileType::from_raw_mode(st.st_mode), FileType::Symlink) {
+        return Err(super::beneath::refused_symlink(p));
+    }
     if matches!(FileType::from_raw_mode(st.st_mode), FileType::Directory) {
         return Err(Box::new(
             VfsError::new(
@@ -99,7 +123,20 @@ pub fn open_read(p: &VPath) -> Result<LocalFile> {
             .with_path(p.clone()),
         ));
     }
-    let file = std::fs::File::open(&path).map_err(|e| io_err("open", p, e))?;
+    let fd = fs::openat(
+        at.dirfd(),
+        at.name(),
+        OFlags::RDONLY | OFlags::CLOEXEC | nofollow,
+        RustixMode::empty(),
+    )
+    .map_err(|e| match e {
+        rustix::io::Errno::LOOP if at.is_beneath() => super::beneath::refused_symlink(p),
+        e => rustix_err("open", p, e),
+    })?;
+    if at.is_beneath() {
+        super::beneath::regular_file_blocking(&fd, p)?;
+    }
+    let file = std::fs::File::from(fd);
     Ok(LocalFile {
         file,
         pending_seek: None,
@@ -110,8 +147,12 @@ pub fn open_read(p: &VPath) -> Result<LocalFile> {
 /// for the crash-safety argument this type exists to provide.
 pub struct LocalWriteHandle {
     file: std::fs::File,
-    dest_path: PathBuf,
-    temp_path: PathBuf,
+    /// The folder the staged file was created in; the publish renames
+    /// within it, so a folder renamed or swapped for a symlink in the
+    /// meantime cannot redirect it.
+    dir: Arc<OwnedFd>,
+    dest_name: PathBuf,
+    temp_name: PathBuf,
     dest_vpath: VPath,
     /// `true` when `WriteOpts::fail_if_exists` was set: `commit` uses
     /// `RENAME_NOREPLACE` so the exclusivity check is atomic against the
@@ -169,10 +210,16 @@ impl AsyncWriteCommit for LocalWriteHandle {
         if this.no_replace {
             flags |= RenameFlags::NOREPLACE;
         }
-        if let Err(e) = fs::renameat_with(CWD, &this.temp_path, CWD, &this.dest_path, flags) {
+        if let Err(e) = fs::renameat_with(
+            &*this.dir,
+            &this.temp_name,
+            &*this.dir,
+            &this.dest_name,
+            flags,
+        ) {
             // Best-effort cleanup: don't leave the temp sibling behind if
             // we know for certain the publish never happened.
-            let _ = fs::unlinkat(CWD, &this.temp_path, AtFlags::empty());
+            let _ = fs::unlinkat(&*this.dir, &this.temp_name, AtFlags::empty());
             return Err(rustix_err("renameat2(commit)", &this.dest_vpath, e));
         }
         Ok(CommitOutcome {
@@ -185,7 +232,7 @@ impl AsyncWriteCommit for LocalWriteHandle {
         guard::assert_not_ui_thread();
         let this = *self;
         drop(this.file);
-        match fs::unlinkat(CWD, &this.temp_path, AtFlags::empty()) {
+        match fs::unlinkat(&*this.dir, &this.temp_name, AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(e) => Err(rustix_err("unlinkat(abort)", &this.dest_vpath, e)),
         }
@@ -197,29 +244,24 @@ impl AsyncWriteCommit for LocalWriteHandle {
 /// -safety contract this establishes.
 ///
 /// [`FileSystem::open_write`]: crate::FileSystem::open_write
-pub fn open_write(p: &VPath, o: WriteOpts) -> Result<LocalWriteHandle> {
+///
+/// `at` says where `p` is acted on (by path, or beneath a job's root:
+/// `local::beneath`).
+pub fn open_write(at: &Loc, p: &VPath, o: WriteOpts) -> Result<LocalWriteHandle> {
     guard::assert_not_ui_thread();
-    let dest_path = real_path(p);
-    let Some((parent, file_name)) = split_parent(&dest_path) else {
+    let Some((parent_fd, file_name)) = at.split(p)? else {
         return Err(Box::new(
             VfsError::new(ErrorKind::Fatal, "open_write: path has no parent (is root)")
                 .with_path(p.clone()),
         ));
     };
-
-    let parent_fd = fs::openat(
-        CWD,
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        RustixMode::empty(),
-    )
-    .map_err(|e| rustix_err("openat(parent)", p, e))?;
+    let file_name = file_name.as_os_str();
 
     if !o.create {
-        fs::statat(&parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
+        fs::statat(&*parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|e| rustix_err("statat", p, e))?;
     } else if o.fail_if_exists
-        && fs::statat(&parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+        && fs::statat(&*parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
     {
         // Friendly up-front check; the real, race-free enforcement is
         // `RENAME_NOREPLACE` at commit time (see `no_replace` above) --
@@ -237,7 +279,7 @@ pub fn open_write(p: &VPath, o: WriteOpts) -> Result<LocalWriteHandle> {
     let mode = RustixMode::from_raw_mode(o.mode.unwrap_or(Mode::DEFAULT_FILE).bits());
     let temp_name = partial_sibling_name(file_name);
     let temp_fd = fs::openat(
-        &parent_fd,
+        &*parent_fd,
         temp_name.as_os_str(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
         mode,
@@ -245,12 +287,12 @@ pub fn open_write(p: &VPath, o: WriteOpts) -> Result<LocalWriteHandle> {
     .map_err(|e| rustix_err("openat(temp create)", p, e))?;
 
     let file = std::fs::File::from(temp_fd);
-    let temp_path = parent.join(<std::ffi::OsString as AsRef<OsStr>>::as_ref(&temp_name));
 
     Ok(LocalWriteHandle {
         file,
-        dest_path,
-        temp_path,
+        dest_name: PathBuf::from(file_name),
+        temp_name: PathBuf::from(temp_name),
+        dir: parent_fd,
         dest_vpath: p.clone(),
         no_replace: o.fail_if_exists,
         bytes_written: 0,
@@ -285,7 +327,8 @@ mod tests {
     async fn write_then_commit_publishes_atomically() {
         let dir = TempDir::new().unwrap();
         let target = vp(&dir, "out.txt");
-        let mut handle = open_write(&target, WriteOpts::overwrite()).unwrap();
+        let mut handle =
+            open_write(&Loc::by_path(&target), &target, WriteOpts::overwrite()).unwrap();
         handle.write_all(b"hello world").await.unwrap();
         let outcome = Box::new(handle).commit().await.unwrap();
         assert!(outcome.atomic);
@@ -318,7 +361,8 @@ mod tests {
         std::fs::write(dir.path().join("out.txt"), b"ORIGINAL CONTENT").unwrap();
         let target = vp(&dir, "out.txt");
 
-        let mut handle = open_write(&target, WriteOpts::overwrite()).unwrap();
+        let mut handle =
+            open_write(&Loc::by_path(&target), &target, WriteOpts::overwrite()).unwrap();
         handle
             .write_all(b"only some of the new bytes")
             .await
@@ -351,7 +395,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("out.txt"), b"ORIGINAL").unwrap();
         let target = vp(&dir, "out.txt");
-        let mut handle = open_write(&target, WriteOpts::overwrite()).unwrap();
+        let mut handle =
+            open_write(&Loc::by_path(&target), &target, WriteOpts::overwrite()).unwrap();
         handle.write_all(b"discarded").await.unwrap();
         Box::new(handle).abort().await.unwrap();
 
@@ -372,7 +417,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("out.txt"), b"already here").unwrap();
         let target = vp(&dir, "out.txt");
-        let err = expect_err(open_write(&target, WriteOpts::create_new()));
+        let err = expect_err(open_write(
+            &Loc::by_path(&target),
+            &target,
+            WriteOpts::create_new(),
+        ));
         assert_eq!(err.kind(), ErrorKind::Conflict);
     }
 
@@ -381,6 +430,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let target = vp(&dir, "missing.txt");
         let err = expect_err(open_write(
+            &Loc::by_path(&target),
             &target,
             WriteOpts {
                 create: false,
@@ -394,7 +444,7 @@ mod tests {
     async fn open_read_reads_full_contents_and_seeks() {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("in.txt"), b"0123456789").unwrap();
-        let mut file = open_read(&vp(&dir, "in.txt")).unwrap();
+        let mut file = open_read(&Loc::by_path(&vp(&dir, "in.txt")), &vp(&dir, "in.txt")).unwrap();
         let mut buf = String::new();
         file.read_to_string(&mut buf).await.unwrap();
         assert_eq!(buf, "0123456789");
@@ -409,14 +459,17 @@ mod tests {
     async fn open_read_on_directory_is_conflict() {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join("d")).unwrap();
-        let err = expect_err(open_read(&vp(&dir, "d")));
+        let err = expect_err(open_read(&Loc::by_path(&vp(&dir, "d")), &vp(&dir, "d")));
         assert_eq!(err.kind(), ErrorKind::Conflict);
     }
 
     #[tokio::test]
     async fn open_read_missing_file_is_not_found() {
         let dir = TempDir::new().unwrap();
-        let err = expect_err(open_read(&vp(&dir, "missing.txt")));
+        let err = expect_err(open_read(
+            &Loc::by_path(&vp(&dir, "missing.txt")),
+            &vp(&dir, "missing.txt"),
+        ));
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 }

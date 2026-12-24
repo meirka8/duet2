@@ -2192,6 +2192,20 @@ pub async fn execute(
         };
     }
 
+    // The symlink-swap guard: every path below one of the plan's roots
+    // is resolved without following a symlink in a folder on the way
+    // (`Plan::roots`, `duet_vfs::FileSystem::confined`), so a folder
+    // replaced by a symlink since the job was planned fails the step that
+    // reaches through it instead of redirecting it outside the tree. A
+    // backend with no confined view, and a plan with no roots (journals
+    // from before them), resolve by path as before.
+    // A root not recorded at planning time (a rebuilt plan, a root added
+    // after planning) is recorded now: from here on it must stay the
+    // folder it is.
+    let mut plan = plan;
+    plan.record_root_identities(fs.as_ref()).await;
+    let fs = plan.confined(fs.as_ref()).unwrap_or(fs);
+
     let default_conflict = plan.options.default_conflict;
     let durable_publish =
         needs_durable_publish(&plan) || plan.options.durability == Durability::PerFile;

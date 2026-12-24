@@ -7,7 +7,9 @@
 //! commits.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use duet_types::{ErrorKind, VPath, VfsError};
 
@@ -52,6 +54,7 @@ pub fn io_err(op: &str, path: &VPath, err: std::io::Error) -> Box<VfsError> {
 /// root path or any path with no file-name component — every `LocalFs`
 /// mutation needs a parent to operate `*at`-relative to (T-3.1.3's
 /// no-path-re-resolution discipline).
+#[cfg(test)]
 pub fn split_parent(path: &Path) -> Option<(&Path, &OsStr)> {
     let parent = path.parent()?;
     let name = path.file_name()?;

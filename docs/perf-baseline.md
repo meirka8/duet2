@@ -235,4 +235,40 @@ On a filesystem that keeps inode numbers and swaps entries atomically (`FileSyst
 
 An earlier run of the same harness under heavy load (load average 26-82) gave the same picture: −15% / −3% / −15% against before #118 and −40% / −27% / −43% against the folder turn.
 
+After merging `main` with the symlink swap guard (#120, babcb1b), which adds a few system calls to every call: the same harness against that `main`, median of 6 interleaved runs, load average 14-19:
+
+| durability | overwrite all | `main` babcb1b (folder turn) | this tree | change |
+|---|---|---|---|---|
+| none | yes | 1.042 s | 0.580 s | −44% |
+| batched | yes | 1.348 s | 0.948 s | −30% |
+| per_file | yes | 1.082 s | 0.609 s | −44% |
+| none | no | 0.547 s | 0.526 s | −4% |
+| batched | no | 0.823 s | 0.812 s | −1% |
+| per_file | no | 0.578 s | 0.555 s | −4% |
+
+The guard's extra calls inside each replace made the folder turn's cost larger; overwrites in parallel recover it.
+
 Overwrites are back in parallel and faster than before #118 -- one call fewer under the directory's lock per file (the no-replace rename that used to fail first). Copies onto an empty destination are unchanged. With exchange alone (the failed no-replace rename still first), a first measurement in the same session gave +15-30% against before #118 and −24-42% against the folder turn.
+
+## Measured 2026-12-24: the symlink swap guard (`FileSystem::confined`)
+
+Every guarded call opens its root by path, checks the root's recorded
+identity (`fstat`) and opens the folder below it with `openat2` before it
+acts: about three system calls more per call than by full path, a handful
+of calls per copied file. Measured with `copy_bench` (release), 20,000
+files of 64 bytes in 100 folders, source, destination and journal on
+tmpfs (the worst case: no disk time to hide the cost), concurrency 4,
+`COPY_BENCH_UNGUARDED=1` for the unguarded runs:
+
+| Durability | Guarded | Unguarded | Cost per file |
+|---|---|---|---|
+| `none` (3 runs each) | 1.09–1.12 s | 0.75–0.84 s | ~15 µs |
+| `batched`, the default (2 runs each) | 1.32–1.33 s | 1.01–1.02 s | ~15 µs |
+
+On a disk the flushes of the batched window and the journal dominate a
+small-file copy, so the guard's share is smaller than on tmpfs; it was not
+measured there (the workstation's disk was shared with other loads). Most
+of the cost is reopening the root by its full path on every call; keeping
+each root open for the job would remove it, but a paused job would then
+hold its drive busy, against the device guard's design (`duet_ops`'s
+`anchor` module). Large files are unaffected (a few calls per file).

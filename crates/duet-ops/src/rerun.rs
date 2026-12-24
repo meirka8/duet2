@@ -266,7 +266,10 @@ pub(crate) fn rebuild_subset(
                 .map(DeviceAnchor::forget_device)
                 .collect(),
         )
-        .with_renamed(renamed);
+        .with_renamed(renamed)
+        // Identities kept: a re-run right after the guard refused a
+        // swapped root must not record the swapped-in folder as the root.
+        .with_roots(original.roots.clone());
     plan.claimed = claimed;
     plan
 }

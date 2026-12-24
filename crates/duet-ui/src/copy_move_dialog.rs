@@ -530,7 +530,7 @@ impl CopyMoveDialogState {
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
-            if let Err(message) = check_flat(flat, &sources).await {
+            if let Err(message) = check_flat(flat.clone(), &sources).await {
                 let _ = tx.send(Err(message));
                 return;
             }
@@ -547,15 +547,18 @@ impl CopyMoveDialogState {
                 ),
             };
             let outcome = match plan_result {
-                Ok(plan) => Ok(queue.enqueue(
-                    kind,
-                    plan,
-                    priority,
-                    fs,
-                    state_dir,
-                    JOB_CONCURRENCY,
-                    conflict_resolver,
-                )),
+                Ok(mut plan) => Ok({
+                    crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
+                    queue.enqueue(
+                        kind,
+                        plan,
+                        priority,
+                        fs,
+                        state_dir,
+                        JOB_CONCURRENCY,
+                        conflict_resolver,
+                    )
+                }),
                 Err(err) => Err(describe_planner_error(&err)),
             };
             let _ = tx.send(outcome);

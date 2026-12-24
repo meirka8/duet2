@@ -31,6 +31,9 @@
 //!   flat list: search results, the branch view) carried into one: each
 //!   arrives under a name of its own, and a job never overwrites what it
 //!   wrote itself.
+//! - [`swap`] -- a folder swapped for a symbolic link between planning
+//!   and execution: the step reaching through it is refused, and nothing
+//!   outside the tree changes.
 //! - [`unmount`] -- a drive unmounted under a job: the device guard stops
 //!   it, and nothing lands on the filesystem underneath the mount point.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
@@ -51,6 +54,7 @@ mod same_name;
 mod scenarios;
 mod sigkill_matrix;
 mod sigkill_sweep;
+mod swap;
 mod unmount;
 
 /// The child half of every crash test: a no-op unless this process was

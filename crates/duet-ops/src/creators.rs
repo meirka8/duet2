@@ -143,6 +143,19 @@ pub async fn plan_mkdir(fs: &dyn FileSystem, dest: &VPath) -> Result<Plan, Plann
 
     // Collected deepest-first; the executor needs shallowest-first.
     missing.reverse();
+    // The folder the first missing one is created in: every folder the
+    // job creates below it is then guarded too.
+    let roots = missing
+        .first()
+        .and_then(VPath::parent)
+        .map(|folder| {
+            vec![crate::JobRoot {
+                path: folder,
+                role: crate::AnchorRole::Destination,
+                identity: None,
+            }]
+        })
+        .unwrap_or_default();
     let steps = missing
         .into_iter()
         .map(|dest| Step::CreateDir {
@@ -154,7 +167,10 @@ pub async fn plan_mkdir(fs: &dyn FileSystem, dest: &VPath) -> Result<Plan, Plann
             mode: None,
         })
         .collect();
-    Ok(Plan::new(steps, PlanOptions::default()))
+    Ok(Plan::new(steps, PlanOptions::default())
+        .with_roots(roots)
+        .with_recorded_roots(fs)
+        .await)
 }
 
 /// Builds the [`Plan`] for Shift+F6 "rename in place": `source` keeps its
@@ -198,7 +214,8 @@ pub fn plan_rename_in_place(
             depends_on: None,
         }],
         options,
-    ))
+    )
+    .with_roots(crate::plan::roots_of(std::slice::from_ref(source), None)))
 }
 
 /// Builds the [`Plan`] for "create a symlink at `link_path` pointing at
@@ -218,6 +235,16 @@ pub fn plan_rename_in_place(
 /// enqueuing; the field is public precisely so a single-step plan doesn't
 /// need a builder.
 pub fn plan_symlink(target: impl Into<String>, link_path: VPath) -> Plan {
+    let roots = link_path
+        .parent()
+        .map(|folder| {
+            vec![crate::JobRoot {
+                path: folder,
+                role: crate::AnchorRole::Destination,
+                identity: None,
+            }]
+        })
+        .unwrap_or_default();
     Plan::new(
         vec![Step::Symlink {
             target: target.into(),
@@ -226,6 +253,7 @@ pub fn plan_symlink(target: impl Into<String>, link_path: VPath) -> Plan {
         }],
         PlanOptions::default(),
     )
+    .with_roots(roots)
 }
 
 /// Builds the [`Plan`] for "create a hardlink at `dest` pointing at
@@ -268,7 +296,13 @@ pub async fn plan_hardlink(
             depends_on: None,
         }],
         PlanOptions::default(),
+    )
+    .with_roots(crate::plan::roots_of(
+        std::slice::from_ref(source),
+        dest.parent().as_ref(),
     ))
+    .with_recorded_roots(fs)
+    .await)
 }
 
 #[cfg(test)]

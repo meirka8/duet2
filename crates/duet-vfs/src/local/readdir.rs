@@ -38,10 +38,10 @@ use std::os::fd::OwnedFd;
 use duet_types::{EntryKind, ErrorKind, Metadata, Result, VPath, VfsError};
 use futures_core::stream::BoxStream;
 use futures_util::stream;
-use rustix::fs::{self, CWD, FileType, Mode, OFlags, RawDir};
+use rustix::fs::{self, FileType, Mode, OFlags, RawDir};
 
 use super::guard;
-use super::pathutil::{real_path, rustix_err};
+use super::pathutil::rustix_err;
 use super::statx::batch_stat;
 use crate::{DirEntry, ListFields, ListOpts};
 
@@ -209,12 +209,18 @@ fn resolve_chunk(dir_fd: &OwnedFd, raw: Vec<RawEntry>, opts: ListOpts) -> Vec<Di
 
 /// Opens `p` as a directory (`O_RDONLY|O_DIRECTORY|O_CLOEXEC`), classifying
 /// the open failure per `FileSystem::read_dir`'s documented error buckets.
+#[cfg(test)]
 pub fn open_dir(p: &VPath) -> Result<OwnedFd> {
+    open_dir_at(&super::beneath::Loc::by_path(p), p)
+}
+
+/// [`open_dir`] of `p` acted on where `at` says (by path, or beneath a
+/// job's root: `local::beneath`).
+pub fn open_dir_at(at: &super::beneath::Loc, p: &VPath) -> Result<OwnedFd> {
     guard::assert_not_ui_thread();
-    let path = real_path(p);
     match fs::openat(
-        CWD,
-        &path,
+        at.dirfd(),
+        at.name(),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     ) {

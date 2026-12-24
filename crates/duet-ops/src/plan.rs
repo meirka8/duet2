@@ -14,8 +14,9 @@
 use serde::{Deserialize, Serialize};
 
 use duet_types::VPath;
+use duet_vfs::{ConfineRoot, EntryIdentity, FileSystem};
 
-use crate::anchor::DeviceAnchor;
+use crate::anchor::{AnchorRole, DeviceAnchor};
 use crate::conflict::ConflictPolicy;
 use crate::step::Step;
 
@@ -175,6 +176,71 @@ pub struct Plan {
     /// Empty for a fresh plan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landed: Vec<Landing>,
+    /// The folders the job's paths were listed from: the folder each
+    /// source was selected in (or, for a flat listing, the panel's folder:
+    /// [`Plan::list_sources_from`]) and the folder it writes into. The
+    /// executor resolves every path below one of them without following a
+    /// symlink in a folder on the way (`duet_vfs::FileSystem::confined`),
+    /// so a folder swapped for a symlink after the job was planned fails
+    /// the step instead of redirecting it outside the tree. Empty in
+    /// journals written before the field existed, whose jobs resolve by
+    /// path as they did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<JobRoot>,
+}
+
+/// One of a plan's [`Plan::roots`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRoot {
+    /// A folder the job's paths were listed from or write into.
+    pub path: VPath,
+    /// The folder `path` resolved to (symlinks followed) when the job was
+    /// planned, as `(st_dev, st_ino)`: a root that resolves to another
+    /// folder by the time a step runs (replaced, or swapped for a symlink)
+    /// fails the step. Kept in a plan rebuilt for a re-run or resume, so a
+    /// re-run of a job the guard refused is refused again (a filesystem
+    /// whose device number changed across a remount then refuses the
+    /// re-run too: plan the operation again). `None` when not recorded --
+    /// a root added after planning, or one that could not be looked at --
+    /// and then recorded when the job starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<(u64, u64)>,
+    /// Which side of the job the folder is on: [`Plan::list_sources_from`]
+    /// replaces source roots only.
+    pub role: AnchorRole,
+}
+
+/// The roots of a job on `sources` writing into `dest`: each source's
+/// parent folder, and `dest` (see [`Plan::roots`]). One root per folder.
+pub(crate) fn roots_of(sources: &[VPath], dest: Option<&VPath>) -> Vec<JobRoot> {
+    let mut roots: Vec<JobRoot> = Vec::new();
+    let mut add = |path: VPath, role: AnchorRole| {
+        if !roots.iter().any(|r| r.path == path && r.role == role) {
+            roots.push(JobRoot {
+                path,
+                role,
+                identity: None,
+            });
+        }
+    };
+    for source in sources {
+        if let Some(parent) = source.parent() {
+            add(parent, AnchorRole::Source);
+        }
+    }
+    if let Some(dest) = dest {
+        add(dest.clone(), AnchorRole::Destination);
+    }
+    roots
+}
+
+/// `path` is `folder` or below it (whole components, same mount).
+fn is_within(path: &VPath, folder: &VPath) -> bool {
+    if path.mount() != folder.mount() {
+        return false;
+    }
+    let mut p = path.inner().components();
+    folder.inner().components().all(|c| p.next() == Some(c))
 }
 
 /// A step's output published under an alternate name -- see
@@ -305,7 +371,77 @@ impl Plan {
             renamed: Vec::new(),
             claimed: Vec::new(),
             landed: Vec::new(),
+            roots: Vec::new(),
         }
+    }
+
+    /// The same plan, with `roots` (see [`Plan::roots`]).
+    pub fn with_roots(mut self, roots: Vec<JobRoot>) -> Self {
+        self.roots = roots;
+        self
+    }
+
+    /// Says the plan's sources were listed from `folder`, a flat listing
+    /// (the branch view, search results) naming entries below it
+    /// (`sub/dir/file.txt`): the source roots inside `folder` give way to
+    /// `folder` itself, so every folder between it and a source is
+    /// guarded (see [`Plan::roots`]). Source roots elsewhere, and the
+    /// destination's, are kept.
+    pub fn list_sources_from(&mut self, folder: &VPath) {
+        self.roots
+            .retain(|root| root.role != AnchorRole::Source || !is_within(&root.path, folder));
+        self.roots.push(JobRoot {
+            path: folder.clone(),
+            role: AnchorRole::Source,
+            identity: None,
+        });
+    }
+
+    /// Records, for every root that has none, the folder its path resolves
+    /// to now ([`JobRoot::identity`]). Planners call it on the plan they
+    /// return, and a caller that adds a root ([`Plan::list_sources_from`])
+    /// calls it again; the executor does for whatever is still missing
+    /// when the job starts. A root that cannot be looked at, or whose
+    /// backend reports no inode, stays unrecorded.
+    pub async fn record_root_identities(&mut self, fs: &dyn FileSystem) {
+        for root in &mut self.roots {
+            if root.identity.is_none()
+                && let Ok(meta) = fs.stat(&root.path, true).await
+            {
+                root.identity = meta.dev.zip(meta.ino);
+            }
+        }
+    }
+
+    /// The same plan with its roots recorded (see
+    /// [`Plan::record_root_identities`]).
+    pub(crate) async fn with_recorded_roots(mut self, fs: &dyn FileSystem) -> Self {
+        self.record_root_identities(fs).await;
+        self
+    }
+
+    /// [`Plan::roots`] as `FileSystem::confined` takes them.
+    pub fn confine_roots(&self) -> Vec<ConfineRoot> {
+        self.roots
+            .iter()
+            .map(|r| ConfineRoot {
+                path: r.path.clone(),
+                identity: r.identity.map(|(dev, ino)| EntryIdentity {
+                    dev: Some(dev),
+                    ino: Some(ino),
+                    is_dir: None,
+                }),
+            })
+            .collect()
+    }
+
+    /// `fs`'s confined view of this plan's roots (the symlink-swap guard),
+    /// or `None` when the plan has none or the backend has no such view.
+    pub fn confined(&self, fs: &dyn FileSystem) -> Option<std::sync::Arc<dyn FileSystem>> {
+        if self.roots.is_empty() {
+            return None;
+        }
+        fs.confined(&self.confine_roots())
     }
 
     /// The same plan, listing the items its planner renamed (see
@@ -359,6 +495,80 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
+
+    /// `Plan::roots` round-trips through a journal, and a journal written
+    /// before the field existed loads with none; a plan with none writes
+    /// no `roots` key at all.
+    #[test]
+    fn roots_round_trip_and_default_to_none() {
+        use crate::anchor::AnchorRole;
+        let p = |s: &str| VPath::local(duet_types::UnixPathBuf::new(s).unwrap());
+        let mut plan = super::Plan::new(Vec::new(), super::PlanOptions::default());
+        let bare = serde_json::to_string(&plan).unwrap();
+        assert!(!bare.contains("roots"), "{bare}");
+        plan.roots = vec![super::JobRoot {
+            path: p("/a"),
+            role: AnchorRole::Source,
+            identity: Some((1, 2)),
+        }];
+        let text = serde_json::to_string(&plan).unwrap();
+        let back: super::Plan = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.roots, plan.roots);
+        let old: super::Plan = serde_json::from_str(&bare).unwrap();
+        assert!(old.roots.is_empty());
+    }
+
+    /// A flat listing's folder replaces the source roots inside it (whole
+    /// components only, same mount) and keeps the destination's.
+    #[test]
+    fn list_sources_from_replaces_the_source_roots_inside_the_folder() {
+        use crate::anchor::AnchorRole;
+        let p = |s: &str| VPath::local(duet_types::UnixPathBuf::new(s).unwrap());
+        let mut plan = super::Plan::new(Vec::new(), super::PlanOptions::default()).with_roots(
+            super::roots_of(
+                &[p("/p/sub/x"), p("/p/sub/deep/y"), p("/px/z"), p("/q/w")],
+                Some(&p("/p/sub/dst")),
+            ),
+        );
+        plan.list_sources_from(&p("/p"));
+        let got: Vec<(String, AnchorRole)> = plan
+            .roots
+            .iter()
+            .map(|r| (r.path.inner().as_str().to_string(), r.role))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("/px".to_string(), AnchorRole::Source),
+                ("/q".to_string(), AnchorRole::Source),
+                ("/p/sub/dst".to_string(), AnchorRole::Destination),
+                ("/p".to_string(), AnchorRole::Source),
+            ]
+        );
+    }
+
+    /// A rebuilt plan (re-run, resume) keeps its roots with their
+    /// identities: a re-run of a refused job must not take the swapped-in
+    /// folder as the root.
+    #[test]
+    fn a_rebuilt_plan_keeps_its_roots_and_their_identities() {
+        use crate::anchor::AnchorRole;
+        let p = |s: &str| VPath::local(duet_types::UnixPathBuf::new(s).unwrap());
+        let mut plan = super::Plan::new(
+            vec![crate::step::Step::CreateDir {
+                dest: p("/d/x"),
+                mode: None,
+            }],
+            super::PlanOptions::default(),
+        );
+        plan.roots = vec![super::JobRoot {
+            path: p("/d"),
+            role: AnchorRole::Destination,
+            identity: Some((1, 2)),
+        }];
+        let rebuilt = crate::rerun::rebuild_subset(&plan, [0].into_iter().collect(), &[]);
+        assert_eq!(rebuilt.roots, plan.roots);
+    }
     use duet_types::{MountId, UnixPathBuf, VPath};
 
     use super::*;

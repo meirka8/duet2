@@ -35,12 +35,13 @@
 use std::os::fd::OwnedFd;
 
 use duet_types::{ErrorKind, Result, VPath};
-use rustix::fs::{self, AtFlags, CWD, FileType, Mode, OFlags, RawDir};
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawDir};
 use rustix::io::Errno;
 use std::mem::MaybeUninit;
 
+use super::beneath::Loc;
 use super::guard;
-use super::pathutil::{real_path, rustix_err};
+use super::pathutil::rustix_err;
 
 const SCAN_BUF_BYTES: usize = 64 * 1024;
 
@@ -188,16 +189,15 @@ fn empty_dir_contents(dir_fd: &OwnedFd) -> std::result::Result<(), Errno> {
 /// `p` and everything under it. The *only* path resolution in this whole
 /// call is the single `openat` below, against `p`'s real path — every
 /// subsequent step is fd-relative (see module doc comment).
-pub fn remove_recursive(p: &VPath) -> Result<()> {
+pub fn remove_recursive(at: &Loc, p: &VPath) -> Result<()> {
     guard::assert_not_ui_thread();
-    let path = real_path(p);
 
     // O_NOFOLLOW: if `p` itself is a symlink (not a directory to recurse
     // into), refuse to follow it here -- `RemoveKind::Recursive` on a
     // symlink should unlink the link, not walk through it.
     let dir_fd = match fs::openat(
-        CWD,
-        &path,
+        at.dirfd(),
+        at.name(),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
@@ -206,7 +206,7 @@ pub fn remove_recursive(p: &VPath) -> Result<()> {
             // Not a (non-symlink) directory: treat as removing a single
             // node, matching RemoveKind::File semantics rather than
             // erroring out of a Recursive call on a plain file/symlink.
-            return fs::unlinkat(CWD, &path, AtFlags::empty())
+            return fs::unlinkat(at.dirfd(), at.name(), AtFlags::empty())
                 .map_err(|e| rustix_err("unlinkat", p, e));
         }
         Err(e) => return Err(rustix_err("openat(O_DIRECTORY|O_NOFOLLOW)", p, e)),
@@ -218,21 +218,15 @@ pub fn remove_recursive(p: &VPath) -> Result<()> {
     drop(dir_fd);
 
     // Directories can't be removed via their own fd (AT_REMOVEDIR needs a
-    // parent fd + name) -- one more, final, parent-relative resolution.
-    let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+    // parent fd + name) -- the folder `at` is in: the one already opened
+    // beneath a job's root, or one more, final, resolution of the parent.
+    let Some((parent_fd, name)) = at.split(p)? else {
         return Err(Box::new(
             duet_types::VfsError::new(ErrorKind::Fatal, "remove_recursive: path has no parent")
                 .with_path(p.clone()),
         ));
     };
-    let parent_fd = fs::openat(
-        CWD,
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| rustix_err("openat(parent)", p, e))?;
-    match fs::unlinkat(&parent_fd, name, AtFlags::REMOVEDIR) {
+    match fs::unlinkat(&*parent_fd, &name, AtFlags::REMOVEDIR) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(rustix_err("unlinkat(REMOVEDIR)", p, e)),
     }
@@ -244,6 +238,7 @@ mod tests {
     use std::thread;
 
     use duet_types::UnixPathBuf;
+    use rustix::fs::CWD;
     use tempfile::TempDir;
 
     use super::*;
@@ -258,7 +253,7 @@ mod tests {
         std::fs::write(root.join("a/b/c/f3.txt"), b"z").unwrap();
 
         let vp = VPath::local(UnixPathBuf::new(root.to_str().unwrap()).unwrap());
-        remove_recursive(&vp).unwrap();
+        remove_recursive(&Loc::by_path(&vp), &vp).unwrap();
         assert!(!root.exists());
     }
 
@@ -268,7 +263,7 @@ mod tests {
         let root = base.path().join("empty");
         std::fs::create_dir(&root).unwrap();
         let vp = VPath::local(UnixPathBuf::new(root.to_str().unwrap()).unwrap());
-        remove_recursive(&vp).unwrap();
+        remove_recursive(&Loc::by_path(&vp), &vp).unwrap();
         assert!(!root.exists());
     }
 
@@ -281,7 +276,7 @@ mod tests {
 
         let vp =
             VPath::local(UnixPathBuf::new(base.path().join("victim").to_str().unwrap()).unwrap());
-        remove_recursive(&vp).unwrap();
+        remove_recursive(&Loc::by_path(&vp), &vp).unwrap();
         assert!(!base.path().join("victim").exists());
         assert_eq!(
             std::fs::read(base.path().join("sibling.txt")).unwrap(),
@@ -299,7 +294,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let vp = VPath::local(UnixPathBuf::new(link.to_str().unwrap()).unwrap());
-        remove_recursive(&vp).unwrap();
+        remove_recursive(&Loc::by_path(&vp), &vp).unwrap();
 
         assert!(!link.exists());
         // The real target and its contents are untouched.
@@ -443,7 +438,7 @@ mod tests {
         barrier.wait();
         let vp =
             VPath::local(UnixPathBuf::new(base.path().join("victim").to_str().unwrap()).unwrap());
-        let result = remove_recursive(&vp);
+        let result = remove_recursive(&Loc::by_path(&vp), &vp);
         renamer.join().unwrap();
 
         assert!(result.is_ok());
