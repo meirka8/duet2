@@ -68,13 +68,14 @@
 //!    removes them first, through the same [`discard_orphaned_partials`]
 //!    the "discard" action uses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use duet_types::{ErrorKind, Result, VPath};
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
 use tokio::io::AsyncReadExt;
 
+use crate::conflict::ConflictPolicy;
 use crate::journal::RecoveryReport;
 use crate::plan::Plan;
 use crate::step::Step;
@@ -224,58 +225,231 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
         }
     }
 
-    // A removal still to come stands on a copy or link that is not redone.
-    // One the journal calls done is not taken at its word: a version before
-    // 2026-12-24 could journal success for a rename that was then thrown
-    // away with the device. What is not there, whole and flushed, is made
-    // again, and the removal keeps its gate.
-    let mut vouched: BTreeSet<u32> = already_applied.iter().copied().collect();
+    // A removal still to come is let go by a copy or link that is not
+    // redone. Whatever made that one, and whatever the journal says of it
+    // (a version before 2026-12-24 could journal success for a rename that
+    // was then thrown away with the device; either side may have been
+    // changed since): the entry to be removed is compared with it.
+    let mut kept: BTreeMap<u32, &str> = BTreeMap::new();
+    let mut stands: BTreeSet<u32> = BTreeSet::new();
     for index in redo.clone() {
         let Some(Step::Remove {
+            target,
             depends_on: Some(gate),
             ..
         }) = report.plan.steps.get(index as usize)
         else {
             continue;
         };
-        let mut producer = *gate;
-        while let Some(Step::Verify {
-            depends_on: Some(verified),
-            ..
-        }) = report.plan.steps.get(producer as usize)
-            && *verified < producer
-        {
-            producer = *verified;
-        }
-        if redo.contains(&producer) || !vouched.insert(producer) {
-            continue;
-        }
+        let producer = producer_of(&report.plan, *gate);
         let Some(step) = where_it_landed(&report.plan, producer) else {
             continue;
         };
-        let copies = matches!(
-            step,
-            Step::CopyFile { .. } | Step::Reflink { .. } | Step::Link { .. } | Step::Symlink { .. }
-        );
-        if copies && !(already_took_effect(fs, &step).await && is_durable(&step).await) {
-            redo.insert(producer);
+        let Some(at) = step.written_path().filter(|_| is_copy_or_link(&step)) else {
+            continue;
+        };
+        if redo.contains(&producer) {
+            // A link still to be made is to another copy of the file that
+            // is to be removed: that one has to be as good.
+            if let Step::Link { source, .. } = &step {
+                let copy = step.depends_on();
+                let original = match copy.and_then(|copy| report.plan.steps.get(copy as usize)) {
+                    Some(Step::CopyFile { source, .. } | Step::Reflink { source, .. })
+                        if copy.is_some_and(|copy| redo.contains(&copy)) =>
+                    {
+                        source
+                    }
+                    _ => source,
+                };
+                if same_entry(fs, target, original).await == Same::No {
+                    kept.insert(producer, CHANGED_SINCE);
+                }
+            }
+            continue;
         }
+        if same_entry(fs, target, at).await == Same::No {
+            kept.insert(producer, CHANGED_SINCE);
+        } else if !is_absent(fs, at).await && is_durable(&step).await {
+            stands.insert(producer);
+            continue;
+        }
+        already_applied.retain(|&applied| applied != producer);
+        redo.insert(producer);
     }
 
     // And what redoing those entails: the steps gated on them, and the
     // deferred metadata of every directory they create something in --
-    // never, though, a step already found to have taken effect.
+    // never, though, a step already found to have taken effect, nor a
+    // removal that was carried out: what is there now is something else.
+    let to_do = redo.clone();
     crate::rerun::include_consequences(&report.plan, &mut redo);
+    redo.retain(|index| {
+        to_do.contains(index)
+            || !stands.contains(index)
+                && !matches!(
+                    report.plan.steps.get(*index as usize),
+                    Some(Step::Remove { .. })
+                )
+    });
     for index in &already_applied {
         redo.remove(index);
     }
 
+    // Nothing is made again over something else, whatever the policy says:
+    // it answered for what was there when the job was started, not for what
+    // was put there or changed since, and the two cannot be told apart.
+    let not_started: BTreeSet<u32> = report.not_started_steps.iter().copied().collect();
+    let mut plan = report.plan.clone();
+    for &index in &redo {
+        let started = !(report.was_interrupted() && not_started.contains(&index));
+        let Some(step) = plan.steps.get_mut(index as usize) else {
+            continue;
+        };
+        if started && !kept.contains_key(&index) {
+            let landed = report.plan.landed.iter().any(|l| l.step_index == index);
+            if landed && let Some(conflict) = conflict_of(step) {
+                // It was to go under another name, which is free again.
+                *conflict = Some(ConflictPolicy::AutoRename);
+            } else {
+                match at_its_place(fs, step).await {
+                    // Nor over what is there by the time it runs.
+                    There::Nothing => {
+                        if let Some(conflict) = conflict_of(step) {
+                            *conflict = Some(ConflictPolicy::Skip);
+                        }
+                    }
+                    There::ItsOwn => {}
+                    There::SomethingElse => {
+                        let done = !report.incomplete_steps.contains(&index)
+                            && !report.unsuccessful_steps.contains(&index);
+                        kept.insert(index, if done { CHANGED_SINCE } else { IN_THE_WAY });
+                    }
+                }
+            }
+        }
+        if let Some(reason) = kept.get(&index)
+            && let Some(path) = step.written_path().cloned()
+        {
+            *step = Step::Skip {
+                path,
+                reason: reason.to_string(),
+            };
+        }
+    }
+
     let redo_list: Vec<u32> = redo.iter().copied().collect();
     Ok(ResumePlan {
-        plan: crate::rerun::rebuild_subset(&report.plan, redo, &[]),
+        plan: crate::rerun::rebuild_subset(&plan, redo, &[]),
         redo: redo_list,
         already_applied,
     })
+}
+
+/// Why a resumed job leaves a finished copy, and its source, alone.
+const CHANGED_SINCE: &str = "changed since it was moved; the source was kept";
+/// The same of a copy that was not finished.
+const IN_THE_WAY: &str = "something else is there now, perhaps a damaged copy left by the \
+                          interrupted job; it was not overwritten, and the source was kept";
+
+/// The step that made what `gate` -- itself, or a `Verify` of it -- vouches
+/// for.
+fn producer_of(plan: &Plan, gate: u32) -> u32 {
+    let mut producer = gate;
+    while let Some(Step::Verify {
+        depends_on: Some(verified),
+        ..
+    }) = plan.steps.get(producer as usize)
+        && *verified < producer
+    {
+        producer = *verified;
+    }
+    producer
+}
+
+fn is_copy_or_link(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::CopyFile { .. } | Step::Reflink { .. } | Step::Link { .. } | Step::Symlink { .. }
+    )
+}
+
+/// The step's own conflict policy, for the kinds that have one.
+fn conflict_of(step: &mut Step) -> Option<&mut Option<ConflictPolicy>> {
+    match step {
+        Step::CopyFile { conflict, .. }
+        | Step::Reflink { conflict, .. }
+        | Step::Rename { conflict, .. } => Some(conflict),
+        _ => None,
+    }
+}
+
+/// What is where a step writes.
+enum There {
+    Nothing,
+    /// Exactly what the step makes: nothing is lost if it is made again.
+    ItsOwn,
+    /// Anything else, also what cannot be looked at: a damaged copy of the
+    /// interrupted run (a memory stick pulled out can leave one, empty or
+    /// not) cannot be told from somebody's work.
+    SomethingElse,
+}
+
+async fn at_its_place(fs: &dyn FileSystem, step: &Step) -> There {
+    let own = match step {
+        Step::CopyFile { .. }
+        | Step::Reflink { .. }
+        | Step::Rename { .. }
+        | Step::Link { .. }
+        | Step::Symlink { .. } => already_took_effect(fs, step).await,
+        Step::CreateDir { dest, .. } => fs.stat(dest, false).await.is_ok_and(|meta| meta.is_dir()),
+        _ => true,
+    };
+    let source = match step {
+        Step::CopyFile { source, .. }
+        | Step::Reflink { source, .. }
+        | Step::Rename { source, .. }
+        | Step::Link { source, .. } => Some(source),
+        _ => None,
+    };
+    match step.written_path() {
+        _ if own => There::ItsOwn,
+        // The backend refuses the step, and says so.
+        Some(at)
+            if [Some(at), source]
+                .into_iter()
+                .flatten()
+                .any(|p| out_of_reach(fs, p)) =>
+        {
+            There::Nothing
+        }
+        Some(at) if is_absent(fs, at).await => There::Nothing,
+        _ => There::SomethingElse,
+    }
+}
+
+/// See [`same_entry`].
+#[derive(PartialEq)]
+enum Same {
+    Yes,
+    No,
+    /// One of the two is not there.
+    Absent,
+}
+
+/// Whether `a` and `b` are the same file, two with the same content, or two
+/// links with the same text. What cannot be read is not the same.
+async fn same_entry(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Same {
+    let (meta_a, meta_b) = match (fs.stat(a, false).await, fs.stat(b, false).await) {
+        (Ok(meta_a), Ok(meta_b)) => (meta_a, meta_b),
+        (Err(e), _) | (_, Err(e)) if e.kind() == ErrorKind::NotFound => return Same::Absent,
+        _ => return Same::No,
+    };
+    let same = if meta_a.kind.is_symlink() && meta_b.kind.is_symlink() {
+        meta_a.symlink_target.is_some() && meta_a.symlink_target == meta_b.symlink_target
+    } else {
+        same_file_content(fs, a, b).await
+    };
+    if same { Same::Yes } else { Same::No }
 }
 
 /// Removes every scratch file the interrupted job left behind -- the whole
@@ -647,6 +821,74 @@ mod tests {
             not_started_steps: Vec::new(),
             last_outcome: None,
         }
+    }
+
+    /// The user may act between this and the resumed job, too: what is
+    /// made again goes to a free name or nowhere, however the plan answers
+    /// conflicts, and a removal that was carried out is not repeated.
+    #[tokio::test]
+    async fn what_a_resume_makes_again_can_replace_nothing() {
+        let (src, dst) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let from = |name: &str| vpath(src.path().join(name).to_str().unwrap());
+        let to = |name: &str| vpath(dst.path().join(name).to_str().unwrap());
+        for name in ["f", "h", "i"] {
+            std::fs::write(src.path().join(name), b"content").unwrap();
+        }
+        let copy = |name: &str| Step::CopyFile {
+            source: from(name),
+            dest: to(name),
+            size: 7,
+            conflict: Some(ConflictPolicy::Overwrite),
+        };
+        let removal = |name: &str, gate| Step::Remove {
+            target: from(name),
+            mode: RemoveMode::File,
+            depends_on: Some(gate),
+        };
+        let mut plan = Plan::new(
+            vec![
+                copy("f"), // 0: done, says the journal, and is not there
+                Step::Link {
+                    source: to("f"),
+                    dest: to("g"),
+                    depends_on: Some(0),
+                },
+                copy("h"),       // 2: was to go under another name
+                copy("i"),       // 3: never reached
+                removal("f", 0), // 4: still to come
+                removal("g", 1), // 5: carried out
+            ],
+            PlanOptions::default(),
+        );
+        std::fs::write(dst.path().join("h"), b"theirs").unwrap();
+        plan.landed.push(crate::plan::Landing {
+            step_index: 2,
+            dest: to("h (2)"),
+        });
+        let mut report = report_with(plan, vec![2]);
+        report.not_started_steps = vec![3, 4];
+        let resume = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        assert_eq!(resume.redo, vec![0, 1, 2, 3, 4]);
+        let policies: Vec<_> = resume
+            .plan
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::CopyFile { conflict, .. } => *conflict,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            policies,
+            [
+                ConflictPolicy::Skip,
+                ConflictPolicy::AutoRename,
+                ConflictPolicy::Overwrite
+            ]
+        );
     }
 
     #[test]

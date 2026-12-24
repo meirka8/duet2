@@ -879,6 +879,27 @@ compares that.)
   the second finds the first's work done or collides with it and
   reports skips -- but confusing.
 
+## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
+
+**Found during:** the safety audit of the resumed move, 2026-12-24. A
+resume never replaces what it finds at the destination of a step the
+interrupted job had begun or finished
+(`docs/crash-safety.md`, "Resuming replaces nothing").
+
+- **An "overwrite" caught in the middle is not finished.** The few files
+  that were being copied over existing ones at the moment of the crash are
+  listed in the resumed job's report as skipped; the user copies or moves
+  them again. The rest of the job overwrites as asked.
+- **A damaged copy is reported, not repaired.** A FAT memory stick pulled
+  out during a move can leave an empty or damaged file under a final name.
+  It cannot be told from a file the user put there, so both it and the
+  source are kept; the user deletes the damaged one and moves the file
+  again.
+- **What changes after the comparison is not noticed**: a source edited,
+  or a copy deleted, between the resume and the removal of that source --
+  or before a *second* resume, whose removals no longer say which copy they
+  stood on.
+
 ## FR-OPS-07: what the device guard does not catch
 
 **Found during:** the safety audit of the drive menu (unmount/eject),

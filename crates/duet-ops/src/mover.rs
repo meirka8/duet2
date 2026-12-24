@@ -1220,6 +1220,172 @@ mod tests {
         }
     }
 
+    /// What a resume under "overwrite" makes of a move whose steps are in
+    /// the states `report` gives them; returns the job's report.
+    async fn resume_overwriting(
+        fs: Arc<dyn FileSystem>,
+        plan: Plan,
+        state: &Path,
+        fill: impl FnOnce(&mut crate::journal::RecoveryReport),
+    ) -> crate::job::JobReport {
+        let mut report = crate::journal::RecoveryReport {
+            job_id: JobId(38),
+            kind: JobKind::Move,
+            plan,
+            incomplete_steps: Vec::new(),
+            orphaned_partials: Vec::new(),
+            unsuccessful_steps: Vec::new(),
+            not_started_steps: Vec::new(),
+            last_outcome: None,
+        };
+        fill(&mut report);
+        let resume = crate::recovery::prepare_resume(&*fs, &report)
+            .await
+            .unwrap();
+        run(fs, 39, resume.plan, state).await
+    }
+
+    fn overwriting(verify: bool) -> PlanOptions {
+        PlanOptions {
+            verify,
+            default_conflict: crate::conflict::ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        }
+    }
+
+    /// A copy was edited, or damaged, after the crash: whatever the journal
+    /// says of the step that made it, and although the job overwrites, the
+    /// resume leaves it and its source alone and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_move_never_overwrites_a_copy_changed_since() {
+        for verify in [false, true] {
+            for journaled in ["done", "in flight", "failed"] {
+                for found in [&b"edited by hand"[..], b""] {
+                    let src = TempDir::new().unwrap();
+                    let dst = TempDir::new().unwrap();
+                    let state = TempDir::new().unwrap();
+                    let (from, to) = (src.path().join("f"), dst.path().join("f"));
+                    std::fs::write(&from, b"content").unwrap();
+                    let fs: Arc<dyn FileSystem> = Arc::new(FakeDeviceFs::new(dst.path()));
+                    let plan = plan_move(
+                        &*fs,
+                        &[vpath_for(&from)],
+                        &vpath_for(dst.path()),
+                        overwriting(verify),
+                        &CancelToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                    std::fs::write(&to, found).unwrap();
+                    let report = resume_overwriting(fs, plan, state.path(), |report| {
+                        report.not_started_steps = (1..report.plan.steps.len() as u32).collect();
+                        match journaled {
+                            "in flight" => report.incomplete_steps = vec![0],
+                            "failed" => report.unsuccessful_steps = vec![0],
+                            _ => {}
+                        }
+                    })
+                    .await;
+                    let context = format!("{journaled}, verify {verify}: {report:?}");
+                    assert_eq!(std::fs::read(&to).unwrap(), found, "{context}");
+                    assert_eq!(std::fs::read(&from).unwrap(), b"content", "{context}");
+                    assert_eq!(report.skipped.len(), 1, "{context}");
+                    assert_eq!(report.skipped[0].path, vpath_for(&to), "{context}");
+                }
+            }
+        }
+    }
+
+    /// Two hard links to one file, `f` and `g`: `f` was copied, `g` linked
+    /// to the copy, `f` removed -- and then the crash. `g` goes only if it
+    /// is what is at the destination.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_move_compares_a_hard_linked_file_before_it_removes_it() {
+        for verify in [false, true] {
+            for link in ["done", "in flight", "failed and gone"] {
+                for changed in [None, Some("copy"), Some("source")] {
+                    let src = TempDir::new().unwrap();
+                    let dst = TempDir::new().unwrap();
+                    let state = TempDir::new().unwrap();
+                    let from = |name: &str| src.path().join(name);
+                    let to = |name: &str| dst.path().join(name);
+                    std::fs::write(from("f"), b"content").unwrap();
+                    std::fs::hard_link(from("f"), from("g")).unwrap();
+                    let fs: Arc<dyn FileSystem> = Arc::new(FakeDeviceFs::new(dst.path()));
+                    let plan = plan_move(
+                        &*fs,
+                        &[vpath_for(&from("f")), vpath_for(&from("g"))],
+                        &vpath_for(dst.path()),
+                        overwriting(verify),
+                        &CancelToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                    let first_removal = plan
+                        .steps
+                        .iter()
+                        .position(|step| step.kind() == StepKind::Remove)
+                        .unwrap() as u32;
+                    std::fs::write(to("f"), b"content").unwrap();
+                    if link != "failed and gone" {
+                        std::fs::hard_link(to("f"), to("g")).unwrap();
+                    }
+                    std::fs::remove_file(from("f")).unwrap();
+                    match changed {
+                        Some("copy") => std::fs::write(to("f"), b"damaged").unwrap(),
+                        Some(_) => std::fs::write(from("g"), b"changed").unwrap(),
+                        None => {}
+                    }
+                    let report = resume_overwriting(fs, plan, state.path(), |report| {
+                        assert_eq!(report.plan.steps[1].kind(), StepKind::Link);
+                        report.not_started_steps =
+                            (first_removal + 1..report.plan.steps.len() as u32).collect();
+                        match link {
+                            "done" => {}
+                            "in flight" => report.incomplete_steps = vec![1],
+                            _ => report.unsuccessful_steps = vec![1],
+                        }
+                    })
+                    .await;
+                    let context = format!("{changed:?}, link {link}, verify {verify}: {report:?}");
+                    assert!(report.errors.is_empty(), "{context}");
+                    let left = std::fs::read(from("g")).ok();
+                    match changed {
+                        None => {
+                            assert_eq!(left, None, "{context}");
+                            assert_eq!(std::fs::read(to("g")).unwrap(), b"content", "{context}");
+                        }
+                        Some("copy") => assert_eq!(left.unwrap(), b"content", "{context}"),
+                        Some(_) => assert_eq!(left.unwrap(), b"changed", "{context}"),
+                    }
+                    assert_eq!(report.skipped.len(), changed.iter().count(), "{context}");
+                }
+            }
+        }
+    }
+
+    /// A symlink pointed elsewhere since it was recreated stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_move_keeps_a_symlink_pointed_elsewhere_since() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (from, to) = (src.path().join("l"), dst.path().join("l"));
+        std::os::unix::fs::symlink("old", &from).unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(FakeDeviceFs::new(dst.path()));
+        let plan = plan(&fs, &[vpath_for(&from)], dst.path()).await;
+        std::os::unix::fs::symlink("old", &to).unwrap();
+        std::fs::remove_file(&from).unwrap();
+        std::os::unix::fs::symlink("new", &from).unwrap();
+        let report = resume_overwriting(fs, plan, state.path(), |report| {
+            report.not_started_steps = vec![1];
+        })
+        .await;
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(std::fs::read_link(&from).unwrap(), Path::new("new"));
+        assert_eq!(std::fs::read_link(&to).unwrap(), Path::new("old"));
+    }
+
     /// The process died between a copy's rename and the flush of its
     /// entry. The resume finds the copy complete, which takes the gate off
     /// the removal of its source -- so it must be flushed first, and one
