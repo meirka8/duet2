@@ -341,6 +341,7 @@ impl FileTable {
         let root = self.current_dir.clone();
         // A walk still running for an earlier start stops here.
         self.branch = None;
+        self.unlisted = None;
         self.fed = Some(FedListing {
             label: String::new(),
             kind: FedKind::Branch,

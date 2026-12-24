@@ -1895,3 +1895,10 @@ switch to the router (B5).
   holes to data past 64 MiB is refused as a decompression bomb, like any
   other member (copying it out would write that many zeros). An archive
   may hold at most 1 000 000 sparse-map entries in all.
+
+## Panel that moves up by itself (fix/stale-rows-after-navigation)
+
+When the shown folder is deleted, the panel moves to the nearest folder that
+exists, with the cursor on `..`. If that folder has an entry with the deleted
+folder's name (for example a file replaced it), the cursor goes onto that
+entry, so a file key pressed at that moment acts on it.
