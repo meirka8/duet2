@@ -80,6 +80,16 @@ impl Fixture {
         Self::local_in(duet_vfs::failpoint::NO_FLAGS_OWN_NUMBERS)
     }
 
+    /// One number for all files.
+    fn one_number() -> Self {
+        Self::local_in(duet_vfs::failpoint::NO_FLAGS_ONE_NUMBER)
+    }
+
+    /// Another number at every look.
+    fn changing_numbers() -> Self {
+        Self::local_in(duet_vfs::failpoint::NO_FLAGS_CHANGING_NUMBERS)
+    }
+
     fn local_in(folder: &str) -> Self {
         let tmp = tempfile::tempdir().expect("create temp dir");
         let dir = tmp.path().join(folder);
@@ -864,6 +874,14 @@ macro_rules! for_each_backend {
         }
         mod own_numbers {
             $(#[tokio::test] async fn $name() { super::$name(super::Fixture::own_numbers()).await })*
+        }
+        mod one_number {
+            $(#[tokio::test] async fn $name() { super::$name(super::Fixture::one_number()).await })*
+        }
+        mod changing_numbers {
+            $(#[tokio::test] async fn $name() {
+                super::$name(super::Fixture::changing_numbers()).await
+            })*
         }
         mod memfs {
             $(#[tokio::test] async fn $name() { super::$name(super::Fixture::memfs()).await })*

@@ -32,13 +32,20 @@
 //!    call to the next: some tens of microseconds on a local driver, about
 //!    one round trip where the driver asks a server.
 //!
-//! **Which file is which** is told by inode number, and a driver may give
-//! every *name* its own (libfuse does unless the driver opts out; sshfs
-//! does not). A link that shows the number the old name had before is
-//! proof enough. If it shows another, either the old name was saved over in
-//! that moment or the numbers mean nothing there, and Duet finds out with an
-//! empty file of its own and a link to it ([`SCRATCH`]). Where they mean
-//! nothing the link is taken back and 2 is taken.
+//! **Which file is which** is told by inode number, and a driver need not
+//! have useful ones: libfuse gives every *name* its own unless the driver
+//! opts out (sshfs does not), others give 0, one number for everything, or
+//! another at every look. So before the first link on a mount Duet looks at
+//! empty files of its own ([`SCRATCH`]): one, a link to it, and another. If
+//! the first two do not have one number, or the third has it as well, files
+//! are renamed by 2 there. Only a staging file is linked all the same: its
+//! old name is Duet's alone and goes without a look.
+//!
+//! **Durability**: nothing is flushed. After a power cut a file renamed by 1
+//! can have both names or, where the driver keeps no journal (ntfs-3g), none,
+//! as with a plain rename there. A flush between the link and the removal
+//! would prevent the latter and costs some 25 ms for every file (measured
+//! on an SSD).
 //!
 //! `EINVAL` also means other things (a folder moved into itself, a name the
 //! filesystem does not allow). None is hidden: the plain call runs into the
@@ -56,7 +63,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
-use rustix::fs::{self, Access, AtFlags, Mode, OFlags, RenameFlags};
+use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 use super::pathutil::{partial_sibling_name, rustix_err};
@@ -72,14 +79,12 @@ pub struct Names<'a> {
     pub from: &'a Path,
     pub to_dir: BorrowedFd<'a>,
     pub to: &'a Path,
-    /// Both names are in one folder.
-    pub same_folder: bool,
 }
 
 /// Every staging name starts with this.
 const PRIVATE: &str = ".duet-partial-";
 const SET_ASIDE: &str = ".renamed";
-/// What the two scratch names end with that tell how links are numbered
+/// What the three scratch names end with that tell how links are numbered
 /// (`.duet-partial-<random>-duet-link-numbers`). A crash can leave them
 /// behind, empty.
 pub const SCRATCH: &str = "duet-link-numbers";
@@ -114,6 +119,14 @@ pub fn rename_no_replace(names: &Names<'_>, op: &str, shown: &VPath) -> Result<(
     match run(&real, &KNOWN) {
         Ok(()) => Ok(()),
         Err(Failed::Errno(e)) => Err(rustix_err(op, shown, e)),
+        // (The writer that made the staging file removes that name again.)
+        Err(Failed::BothNames(e)) if real.is_staged() => Err(half_done(
+            op,
+            shown,
+            e,
+            "the file is whole under its new name, but its temporary one could not be removed at \
+             first",
+        )),
         Err(Failed::BothNames(e)) => Err(half_done(
             op,
             shown,
@@ -152,8 +165,8 @@ fn half_done(op: &str, shown: &VPath, e: Errno, now: &str) -> Box<VfsError> {
 struct Links {
     /// It has no hard links.
     none: bool,
-    /// Whether two links to one file have the same inode number.
-    same_number: Option<bool>,
+    /// Whether an inode number says which file it is.
+    numbers: Option<bool>,
 }
 
 struct Known(Mutex<BTreeMap<u64, Links>>);
@@ -213,11 +226,6 @@ impl Source {
     }
 }
 
-/// Whether the two are certainly one number (a filesystem may give none).
-fn same(a: Id, b: Id) -> bool {
-    a.1.is_some() && a == b
-}
-
 /// The system calls, so that tests can stand in a filesystem.
 trait Calls {
     fn source(&self) -> std::result::Result<Source, Errno>;
@@ -227,8 +235,6 @@ trait Calls {
     fn taken(&self) -> std::result::Result<bool, Errno>;
     fn plain(&self) -> std::result::Result<(), Errno>;
     fn link(&self) -> std::result::Result<(), Errno>;
-    /// Whether the old name can be removed, as far as permissions say.
-    fn may_unlink(&self) -> bool;
     fn unlink(&self) -> std::result::Result<(), Errno>;
     /// What is at the new name.
     fn at_new(&self) -> std::result::Result<Id, Errno>;
@@ -243,9 +249,9 @@ trait Calls {
     fn link_back(&self) -> std::result::Result<(), Errno>;
     /// Renames it back, replacing.
     fn rename_back(&self) -> std::result::Result<(), Errno>;
-    /// Whether a file made for the purpose and a link to it have the same
-    /// inode number here.
-    fn links_have_one_number(&self) -> std::result::Result<bool, Errno>;
+    /// Whether files made for the purpose show that an inode number says
+    /// which file it is here.
+    fn numbers_tell_files(&self) -> std::result::Result<bool, Errno>;
 }
 
 /// Whether the error may mean that the filesystem (or the kernel, or a
@@ -284,31 +290,31 @@ fn run(fs: &impl Calls, known: &Known) -> std::result::Result<(), Failed> {
     }
     let mut source = fs.source()?;
     let links = known.get(source.mount);
-    // Nobody else writes to a staging name: no number is needed for it.
-    let usable = !links.none && (fs.is_staged() || links.same_number != Some(false));
-
-    let mut learned_no_links = false;
-    if !source.is_dir && usable && fs.may_unlink() {
-        let mut link = fs.link();
-        for _ in 0..TRIES {
-            if !link.is_err_and(replaced) {
-                break;
-            }
-            // `ENOENT` from here if it is really gone.
-            source = fs.source()?;
-            link = fs.link();
-        }
-        match link {
-            Ok(()) => {
-                // T-10.2.1 crash point: the entry has both names.
-                crate::failpoint::hit("vfs.rename.linked", 0);
-                match remove_old_name(fs, &source, known)? {
-                    Then::Done => return Ok(()),
-                    Then::RenamePlainly => {}
+    if !source.is_dir
+        && !links.none
+        // Nobody else writes to a staging name: no number is needed for it.
+        && (fs.is_staged() || numbers_tell_files(fs, &source, known))
+    {
+        let link = while_replaced(
+            || fs.link(),
+            || {
+                // `ENOENT` from here if it is really gone.
+                source = fs.source()?;
+                Ok(true)
+            },
+        );
+        match link? {
+            Some(Err(e)) if cannot_link(e) => {
+                if links_unknown(e) {
+                    known.learn(source.mount, |links| links.none = true);
                 }
             }
-            Err(e) if cannot_link(e) => learned_no_links = links_unknown(e),
-            Err(e) => return Err(e.into()),
+            Some(Err(e)) => return Err(e.into()),
+            _ => {
+                // T-10.2.1 crash point: the entry has both names.
+                crate::failpoint::hit("vfs.rename.linked", 0);
+                return remove_old_name(fs, &source);
+            }
         }
     }
 
@@ -322,29 +328,37 @@ fn run(fs: &impl Calls, known: &Known) -> std::result::Result<(), Failed> {
         Err(e) if flag_refused(e) => {}
         other => return Ok(other?),
     }
-    fs.plain()?;
-    if learned_no_links {
-        known.learn(source.mount, |links| links.none = true);
-    }
-    Ok(())
+    Ok(fs.plain()?)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Then {
-    Done,
-    /// The link is gone again, and nothing else has changed.
-    RenamePlainly,
+/// `call`, made again as long as it answers that the name was [`replaced`]
+/// and `ours`, which looks at the name, says that it is still to be done.
+/// `None` if not.
+fn while_replaced(
+    call: impl Fn() -> std::result::Result<(), Errno>,
+    mut ours: impl FnMut() -> std::result::Result<bool, Errno>,
+) -> std::result::Result<Option<std::result::Result<(), Errno>>, Errno> {
+    let mut answer = call();
+    for _ in 0..TRIES {
+        if !answer.is_err_and(replaced) {
+            break;
+        }
+        if !ours()? {
+            return Ok(None);
+        }
+        answer = call();
+    }
+    Ok(Some(answer))
 }
 
 /// The second half of a rename by link: `source` was at the old name before
 /// it, and whatever was there at the link has the new name as well.
-fn remove_old_name(
-    fs: &impl Calls,
-    source: &Source,
-    known: &Known,
-) -> std::result::Result<Then, Failed> {
+fn remove_old_name(fs: &impl Calls, source: &Source) -> std::result::Result<(), Failed> {
     if fs.is_staged() {
-        return unlink_old(fs, source.id()).map(|()| Then::Done);
+        return match fs.unlink() {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(Failed::BothNames(e)),
+        };
     }
     // The file that was linked: possibly a newer one than `source`.
     let linked = match fs.at_new() {
@@ -353,32 +367,19 @@ fn remove_old_name(
         Err(Errno::NOENT) => return Err(Errno::NOENT.into()),
         Err(e) => return Err(Failed::BothNames(e)),
     };
-    if !same(linked, source.id()) {
-        match fs.source() {
-            // Linked after it was saved over.
-            Ok(now) if same(now.id(), linked) => {}
-            Ok(_) if one_number_per_file(fs, source, known) => {}
-            Ok(_) => return take_link_back(fs, linked),
-            // Gone: the new name is the only one.
-            Err(Errno::NOENT) => return Ok(Then::Done),
-            Err(e) => return Err(Failed::BothNames(e)),
-        }
-    }
-    let mut aside = fs.set_aside();
-    for _ in 0..TRIES {
-        if !aside.is_err_and(replaced) {
-            break;
-        }
-        match fs.source() {
+    let aside = while_replaced(
+        || fs.set_aside(),
+        || match fs.source() {
             // Gone, or another file: the old name is not ours any more.
-            Err(Errno::NOENT) => return Ok(Then::Done),
-            Ok(now) if now.id() != linked => return Ok(Then::Done),
-            _ => aside = fs.set_aside(),
-        }
-    }
+            Err(Errno::NOENT) => Ok(false),
+            Ok(now) => Ok(now.id() == linked),
+            Err(_) => Ok(true),
+        },
+    );
+    let Some(aside) = aside? else { return Ok(()) };
     match aside {
         Ok(()) => {}
-        Err(Errno::NAMETOOLONG) => return unlink_old(fs, linked).map(|()| Then::Done),
+        Err(Errno::NAMETOOLONG) => return unlink_old(fs, linked),
         Err(e @ (Errno::PERM | Errno::ACCESS)) => return Err(undo_link(fs, linked, e)),
         Err(e) => return Err(Failed::BothNames(e)),
     }
@@ -401,37 +402,21 @@ fn remove_old_name(
         // The new name is not ours any more, and the file is where it was.
         return Err(Errno::EXIST.into());
     }
-    Ok(Then::Done)
+    Ok(())
 }
 
 /// Whether an inode number says which file it is on `source`'s mount.
 /// `false` as well if that cannot be found out (no space, say); then nothing
 /// is remembered.
-fn one_number_per_file(fs: &impl Calls, source: &Source, known: &Known) -> bool {
-    if let Some(answer) = known.get(source.mount).same_number {
+fn numbers_tell_files(fs: &impl Calls, source: &Source, known: &Known) -> bool {
+    if let Some(answer) = known.get(source.mount).numbers {
         return answer;
     }
-    let Ok(answer) = fs.links_have_one_number() else {
+    let Ok(answer) = fs.numbers_tell_files() else {
         return false;
     };
-    known.learn(source.mount, |links| links.same_number = Some(answer));
+    known.learn(source.mount, |links| links.numbers = Some(answer));
     answer
-}
-
-/// Removes the link just made at the new name, which had the number `linked`
-/// then.
-fn take_link_back(fs: &impl Calls, linked: Id) -> std::result::Result<Then, Failed> {
-    match fs.at_new() {
-        Ok(now) if now == linked => {}
-        // Another program's by now.
-        Ok(_) => return Err(Errno::EXIST.into()),
-        Err(Errno::NOENT) => return Ok(Then::RenamePlainly),
-        Err(e) => return Err(Failed::BothNames(e)),
-    }
-    match fs.unlink_new() {
-        Ok(()) | Err(Errno::NOENT) => Ok(Then::RenamePlainly),
-        Err(e) => Err(Failed::BothNames(e)),
-    }
 }
 
 /// Gives what was set aside its old name again, without replacing. Whether
@@ -471,14 +456,11 @@ fn unlink_old(fs: &impl Calls, linked: Id) -> std::result::Result<(), Failed> {
 /// The old name may not be removed (another user's file in a sticky folder,
 /// an append-only folder), which a rename would have said before it did
 /// anything: takes the link back. Only that link: what another program has
-/// put at the new name since is left, and then nothing of ours is there. (For
-/// a staging file that is not certain, its link may only be numbered
-/// differently: then it is reported as there.)
+/// put at the new name since is left, and then nothing of ours is there.
 fn undo_link(fs: &impl Calls, linked: Id, e: Errno) -> Failed {
     let undone = match fs.at_new() {
         Ok(new) if new == linked => matches!(fs.unlink_new(), Ok(()) | Err(Errno::NOENT)),
-        Ok(_) => !fs.is_staged(),
-        Err(Errno::NOENT) => true,
+        Ok(_) | Err(Errno::NOENT) => true,
         Err(_) => false,
     };
     if undone {
@@ -513,15 +495,24 @@ impl Kernel<'_> {
         Ok((dev, self.number(ino, dir, name)))
     }
 
+    /// As the driver shows it; 0 is none.
     #[cfg(any(test, feature = "failpoints"))]
     fn number(&self, ino: Option<u64>, dir: BorrowedFd<'_>, name: &Path) -> Option<u64> {
+        use crate::failpoint::Numbers;
         use std::hash::{Hash, Hasher};
-        if !self.refuse.numbers {
-            return ino;
-        }
-        let mut hash = std::hash::DefaultHasher::new();
-        (ino?, fs::fstat(dir).ok()?.st_ino, name).hash(&mut hash);
-        Some(hash.finish())
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let ino = ino?;
+        Some(match self.refuse.numbers {
+            Numbers::PerFile => ino,
+            Numbers::One => 1,
+            Numbers::Changing => NEXT.fetch_add(1, Ordering::Relaxed),
+            Numbers::PerName => {
+                let mut hash = std::hash::DefaultHasher::new();
+                (ino, fs::fstat(dir).ok()?.st_ino, name).hash(&mut hash);
+                hash.finish()
+            }
+        })
     }
 
     #[cfg(not(any(test, feature = "failpoints")))]
@@ -584,24 +575,6 @@ impl Calls for Kernel<'_> {
         fs::linkat(n.from_dir, n.from, n.to_dir, n.to, AtFlags::empty())
     }
 
-    fn may_unlink(&self) -> bool {
-        if self.names.same_folder {
-            // The link would be refused as well.
-            return true;
-        }
-        let folder = match self.names.from.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        fs::accessat(
-            self.names.from_dir,
-            folder,
-            Access::WRITE_OK | Access::EXEC_OK,
-            AtFlags::EACCESS,
-        )
-        .is_ok()
-    }
-
     fn unlink(&self) -> std::result::Result<(), Errno> {
         fs::unlinkat(self.names.from_dir, self.names.from, AtFlags::empty())
     }
@@ -648,728 +621,37 @@ impl Calls for Kernel<'_> {
         fs::renameat(n.from_dir, self.aside(), n.from_dir, n.from)
     }
 
-    fn links_have_one_number(&self) -> std::result::Result<bool, Errno> {
+    fn numbers_tell_files(&self) -> std::result::Result<bool, Errno> {
         let dir = self.names.from_dir;
-        let scratch = || {
+        let [one, link, other] = std::array::from_fn(|_| {
             let name = partial_sibling_name(SCRATCH.as_ref());
             self.names.from.with_file_name(name)
-        };
-        let (one, two) = (scratch(), scratch());
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-        // Closed before it is linked: some drivers number an open file apart.
-        drop(fs::openat(
-            dir,
-            &one,
-            flags | OFlags::NOFOLLOW,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        let linked = fs::linkat(dir, &one, dir, &two, AtFlags::empty());
-        let answer = linked.and_then(|()| {
-            // T-10.2.1 crash point: both scratch files are there.
-            crate::failpoint::hit("vfs.rename.numbers", 0);
-            let (a, b) = (self.id_at(dir, &one)?, self.id_at(dir, &two)?);
-            Ok(same(a, b))
         });
-        for (name, made) in [(&one, true), (&two, linked.is_ok())] {
-            if made {
-                let _ = fs::unlinkat(dir, name, AtFlags::empty());
-            }
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let mode = Mode::RUSR | Mode::WUSR;
+        // Closed again at once: some drivers number an open file apart.
+        let make = |name: &Path| fs::openat(dir, name, flags | OFlags::NOFOLLOW, mode).map(drop);
+        let mut made: Vec<&Path> = Vec::new();
+        let mut look = || {
+            make(&one)?;
+            made.push(&one);
+            fs::linkat(dir, &one, dir, &link, AtFlags::empty())?;
+            made.push(&link);
+            make(&other)?;
+            made.push(&other);
+            // T-10.2.1 crash point: all scratch files are there.
+            crate::failpoint::hit("vfs.rename.numbers", 0);
+            let (one, link) = (self.id_at(dir, &one)?, self.id_at(dir, &link)?);
+            let other = self.id_at(dir, &other)?;
+            Ok(one.1.is_some() && one == link && other.1.is_some() && one != other)
+        };
+        let answer = look();
+        for name in made {
+            let _ = fs::unlinkat(dir, name, AtFlags::empty());
         }
         answer
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::{Cell, RefCell};
-    use std::collections::BTreeMap;
-
-    use super::*;
-
-    type Answer = std::result::Result<(), Errno>;
-
-    /// A filesystem of two names, that says to each call what it is told
-    /// to and otherwise does it. An entry is its inode number; where each
-    /// name has its own, a link's is 1000 more than its file's.
-    struct Fake {
-        entries: RefCell<BTreeMap<&'static str, u64>>,
-        mount: Option<u64>,
-        is_dir: bool,
-        may_unlink: bool,
-        flag: Answer,
-        link: Answer,
-        plain: Answer,
-        unlink: Answer,
-        unlink_new: Answer,
-        set_aside: Answer,
-        link_back: Answer,
-        staged: bool,
-        own_numbers: bool,
-        /// The scratch file cannot be made.
-        no_scratch: bool,
-        /// The call of that name fails once, without effect.
-        stale: Cell<Option<(&'static str, Errno)>>,
-        /// The old name goes at the next link.
-        vanish: Cell<bool>,
-        /// Another program's doing, right after the call of that name.
-        meddle: Cell<Option<(&'static str, &'static str, u64)>>,
-        /// And after that.
-        then: Cell<Option<(&'static str, &'static str, u64)>>,
-        /// The old name goes right after the call of that name.
-        gone_after: Cell<Option<&'static str>>,
-        calls: RefCell<Vec<&'static str>>,
-    }
-
-    impl Fake {
-        fn new() -> Fake {
-            Fake {
-                entries: RefCell::new([("from", 1)].into()),
-                mount: Some(7),
-                is_dir: false,
-                may_unlink: true,
-                flag: Err(Errno::INVAL),
-                link: Ok(()),
-                plain: Ok(()),
-                unlink: Ok(()),
-                unlink_new: Ok(()),
-                set_aside: Ok(()),
-                link_back: Ok(()),
-                staged: false,
-                own_numbers: false,
-                no_scratch: false,
-                stale: Cell::new(None),
-                vanish: Cell::new(false),
-                meddle: Cell::new(None),
-                then: Cell::new(None),
-                gone_after: Cell::new(None),
-                calls: RefCell::new(Vec::new()),
-            }
-        }
-
-        fn did(&self, call: &'static str) {
-            self.calls.borrow_mut().push(call);
-            if let Some((after, name, ino)) = self.meddle.get()
-                && after == call
-            {
-                self.entries.borrow_mut().insert(name, ino);
-                self.meddle.set(self.then.take());
-            }
-            if self.gone_after.get() == Some(call) {
-                self.entries.borrow_mut().remove("from");
-            }
-        }
-
-        fn once_stale(&self, call: &str) -> Answer {
-            match self.stale.get() {
-                Some((c, e)) if c == call => {
-                    self.stale.set(None);
-                    Err(e)
-                }
-                _ => Ok(()),
-            }
-        }
-
-        fn at(&self, name: &str) -> Option<u64> {
-            self.entries.borrow().get(name).copied()
-        }
-
-        fn calls(&self) -> Vec<&'static str> {
-            self.calls.take()
-        }
-
-        fn rename(&self) {
-            let ino = self.entries.borrow_mut().remove("from").unwrap();
-            self.entries.borrow_mut().insert("to", ino);
-        }
-    }
-
-    impl Calls for Fake {
-        fn source(&self) -> std::result::Result<Source, Errno> {
-            self.did("source");
-            Ok(Source {
-                mount: self.mount,
-                dev: 1,
-                ino: Some(self.at("from").ok_or(Errno::NOENT)?),
-                is_dir: self.is_dir,
-            })
-        }
-
-        fn flagged(&self) -> Answer {
-            let r = match self.flag {
-                // A kernel without the call looks nothing up.
-                Err(Errno::NOSYS) => Err(Errno::NOSYS),
-                _ if self.at("from").is_none() => Err(Errno::NOENT),
-                _ if self.at("to").is_some() => Err(Errno::EXIST),
-                Ok(()) => {
-                    self.rename();
-                    Ok(())
-                }
-                e => e,
-            };
-            self.did("flagged");
-            r
-        }
-
-        fn taken(&self) -> std::result::Result<bool, Errno> {
-            let r = self.at("to").is_some();
-            self.did("taken");
-            Ok(r)
-        }
-
-        fn plain(&self) -> Answer {
-            self.did("plain");
-            self.plain?;
-            self.rename();
-            Ok(())
-        }
-
-        fn link(&self) -> Answer {
-            if self.at("to").is_some() {
-                return Err(Errno::EXIST);
-            }
-            self.once_stale("link")?;
-            if self.vanish.take() {
-                self.entries.borrow_mut().remove("from");
-            }
-            let r = self.link.map(|()| {
-                let ino = self.at("from").unwrap();
-                let own = if self.own_numbers { 1000 } else { 0 };
-                self.entries.borrow_mut().insert("to", ino + own);
-            });
-            self.did("link");
-            r
-        }
-
-        fn may_unlink(&self) -> bool {
-            self.may_unlink
-        }
-
-        fn unlink(&self) -> Answer {
-            self.did("unlink");
-            self.unlink?;
-            self.entries.borrow_mut().remove("from");
-            Ok(())
-        }
-
-        fn at_new(&self) -> std::result::Result<Id, Errno> {
-            Ok((1, Some(self.at("to").ok_or(Errno::NOENT)?)))
-        }
-
-        fn unlink_new(&self) -> Answer {
-            self.did("unlink_new");
-            self.unlink_new?;
-            self.entries.borrow_mut().remove("to");
-            Ok(())
-        }
-
-        fn is_staged(&self) -> bool {
-            self.staged
-        }
-
-        fn set_aside(&self) -> Answer {
-            self.once_stale("set_aside")?;
-            let r = self.set_aside.and_then(|()| {
-                let ino = self.entries.borrow_mut().remove("from");
-                let ino = ino.ok_or(Errno::NOENT)?;
-                self.entries.borrow_mut().insert("aside", ino);
-                Ok(())
-            });
-            self.did("set_aside");
-            r
-        }
-
-        fn at_aside(&self) -> std::result::Result<Id, Errno> {
-            Ok((1, Some(self.at("aside").ok_or(Errno::NOENT)?)))
-        }
-
-        fn unlink_aside(&self) -> Answer {
-            self.did("unlink_aside");
-            self.entries.borrow_mut().remove("aside");
-            Ok(())
-        }
-
-        fn link_back(&self) -> Answer {
-            let r = if self.at("from").is_some() {
-                Err(Errno::EXIST)
-            } else {
-                self.link_back.map(|()| {
-                    let ino = self.at("aside").unwrap();
-                    self.entries.borrow_mut().insert("from", ino);
-                })
-            };
-            self.did("link_back");
-            r
-        }
-
-        fn rename_back(&self) -> Answer {
-            self.did("rename_back");
-            let ino = self.entries.borrow_mut().remove("aside").unwrap();
-            self.entries.borrow_mut().insert("from", ino);
-            Ok(())
-        }
-
-        fn links_have_one_number(&self) -> std::result::Result<bool, Errno> {
-            self.did("scratch");
-            if self.no_scratch {
-                return Err(Errno::NOSPC);
-            }
-            Ok(!self.own_numbers)
-        }
-    }
-
-    const REFUSALS: [Errno; 3] = [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP];
-
-    #[test]
-    fn where_the_flag_works_it_is_the_only_call() {
-        let f = Fake {
-            flag: Ok(()),
-            ..Fake::new()
-        };
-        run(&f, &Known::new()).unwrap();
-        assert_eq!(f.calls(), ["flagged"]);
-        assert_eq!((f.at("from"), f.at("to")), (None, Some(1)));
-    }
-
-    #[test]
-    fn a_refused_flag_falls_back_to_link_and_unlink() {
-        for flag in REFUSALS {
-            let f = Fake {
-                flag: Err(flag),
-                ..Fake::new()
-            };
-            run(&f, &Known::new()).unwrap();
-            assert_eq!((f.at("from"), f.at("to")), (None, Some(1)), "{flag}");
-            assert!(!f.calls().contains(&"plain"), "{flag}");
-        }
-    }
-
-    #[test]
-    fn without_links_it_is_checked_and_renamed() {
-        for flag in REFUSALS {
-            for link in [
-                Errno::PERM,
-                Errno::NOSYS,
-                Errno::OPNOTSUPP,
-                Errno::MLINK,
-                Errno::from_raw_os_error(ENOTSUPP),
-            ] {
-                let f = Fake {
-                    flag: Err(flag),
-                    link: Err(link),
-                    ..Fake::new()
-                };
-                run(&f, &Known::new()).unwrap();
-                assert_eq!((f.at("from"), f.at("to")), (None, Some(1)));
-                // Nothing between the check and the rename.
-                let calls = f.calls();
-                assert_eq!(calls[calls.len() - 3..], ["taken", "flagged", "plain"]);
-            }
-        }
-    }
-
-    /// Nothing at the new name is ever replaced, whichever way is taken,
-    /// known or not, and whenever it got there before the last check.
-    #[test]
-    fn a_taken_name_is_never_replaced() {
-        for flag in REFUSALS {
-            for link in [Ok(()), Err(Errno::PERM), Err(Errno::NOSYS)] {
-                for is_dir in [false, true] {
-                    for known_before in [false, true] {
-                        for after in ["", "source", "flagged", "link"] {
-                            let f = Fake {
-                                flag: Err(flag),
-                                link,
-                                is_dir,
-                                ..Fake::new()
-                            };
-                            let known = Known::new();
-                            known.learn(Some(7), |links| links.none = known_before);
-                            if after.is_empty() {
-                                f.entries.borrow_mut().insert("to", 99);
-                            } else {
-                                f.meddle.set(Some((after, "to", 99)));
-                            }
-                            let r = run(&f, &known);
-                            let calls = f.calls();
-                            let what =
-                                format!("{flag} {link:?} {known_before:?} {after} {calls:?}");
-                            // Whoever overwrites the link itself after it
-                            // was made means to.
-                            let linked = link.is_ok() && !is_dir && !known_before;
-                            if after == "link" && linked || f.meddle.get().is_some() {
-                                continue;
-                            }
-                            assert_eq!(r, Err(Failed::Errno(Errno::EXIST)), "{what}");
-                            assert_eq!(f.at("to"), Some(99), "{what}");
-                            assert_eq!(f.at("from"), Some(1), "{what}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// `EINVAL` for another reason (a folder into itself) comes out, and
-    /// nothing is concluded from it.
-    #[test]
-    fn another_reason_for_einval_is_not_hidden_nor_remembered() {
-        for is_dir in [true, false] {
-            let f = Fake {
-                is_dir,
-                link: Err(Errno::INVAL),
-                plain: Err(Errno::INVAL),
-                ..Fake::new()
-            };
-            let known = Known::new();
-            assert_eq!(run(&f, &known), Err(Failed::Errno(Errno::INVAL)));
-            assert!(known.0.lock().unwrap().is_empty());
-        }
-    }
-
-    /// The kernel looks at permissions before it asks the filesystem, so the
-    /// flagged call comes first also where it is bound to be refused: a file
-    /// that may not be renamed (sticky folder) is not linked.
-    #[test]
-    fn the_flagged_call_is_always_made_first() {
-        let known = Known::new();
-        run(&Fake::new(), &known).unwrap();
-        for e in [Errno::PERM, Errno::ACCESS] {
-            let f = Fake {
-                flag: Err(e),
-                ..Fake::new()
-            };
-            assert_eq!(run(&f, &known), Err(Failed::Errno(e)));
-            assert_eq!(f.calls(), ["flagged"]);
-        }
-    }
-
-    #[test]
-    fn what_links_do_is_remembered_for_the_mount_only() {
-        let no_links = || Fake {
-            link: Err(Errno::NOSYS),
-            ..Fake::new()
-        };
-        let own_numbers = || Fake {
-            own_numbers: true,
-            ..Fake::new()
-        };
-        for fake in [no_links, own_numbers] as [fn() -> Fake; 2] {
-            let known = Known::new();
-            let linked = |mount| {
-                let f = Fake { mount, ..fake() };
-                run(&f, &known).unwrap();
-                f.calls().contains(&"link")
-            };
-            assert!(linked(Some(7)));
-            assert!(!linked(Some(7)));
-            // Another mount, and one the kernel gives no lasting id.
-            assert!(linked(Some(9)));
-            assert!(linked(None));
-            assert!(linked(None));
-        }
-    }
-
-    /// `EPERM` can be about this one file.
-    #[test]
-    fn one_file_that_cannot_be_linked_does_not_condemn_the_mount() {
-        let known = Known::new();
-        let f = Fake {
-            link: Err(Errno::PERM),
-            ..Fake::new()
-        };
-        run(&f, &known).unwrap();
-        assert!(!known.get(Some(7)).none);
-    }
-
-    /// Where every name has a number of its own (sshfs), a link cannot be
-    /// told from another file: it is taken back and the file renamed, with
-    /// one name at the end, whatever was found out before and however long
-    /// the name.
-    #[test]
-    fn names_with_numbers_of_their_own_are_renamed_plainly() {
-        for no_scratch in [false, true] {
-            for set_aside in [Ok(()), Err(Errno::NAMETOOLONG)] {
-                let known = Known::new();
-                for _ in 0..2 {
-                    let f = Fake {
-                        own_numbers: true,
-                        no_scratch,
-                        set_aside,
-                        ..Fake::new()
-                    };
-                    run(&f, &known).unwrap();
-                    assert_eq!((f.at("from"), f.at("to")), (None, Some(1)));
-                    assert_eq!(f.at("aside"), None);
-                    assert!(f.calls().contains(&"plain"));
-                }
-                let found = known.get(Some(7)).same_number;
-                assert_eq!(found, (!no_scratch).then_some(false));
-            }
-        }
-        // A staging file needs no number: never replaces, also here.
-        let staged = || Fake {
-            own_numbers: true,
-            staged: true,
-            ..Fake::new()
-        };
-        let known = Known::new();
-        known.learn(Some(7), |links| links.same_number = Some(false));
-        let f = staged();
-        run(&f, &known).unwrap();
-        assert_eq!(f.calls(), ["flagged", "source", "link", "source", "unlink"]);
-        assert_eq!((f.at("from"), f.at("to")), (None, Some(1001)));
-        // And if that cannot be removed, its link is not denied.
-        let f = Fake {
-            unlink: Err(Errno::PERM),
-            ..staged()
-        };
-        assert_eq!(run(&f, &known), Err(Failed::BothNames(Errno::PERM)));
-    }
-
-    /// The same, and the old name is saved over or goes in that moment.
-    #[test]
-    fn with_numbers_of_their_own_no_save_is_lost_either() {
-        let fake = || Fake {
-            own_numbers: true,
-            ..Fake::new()
-        };
-        for after in ["flagged", "source", "link", "scratch", "unlink_new"] {
-            let f = fake();
-            f.meddle.set(Some((after, "from", 50)));
-            run(&f, &Known::new()).unwrap();
-            assert!(f.meddle.get().is_none(), "{after}");
-            assert_eq!((f.at("from"), f.at("to")), (None, Some(50)), "{after}");
-        }
-        // Another program's file at the new name is not taken for the link.
-        let f = fake();
-        f.meddle.set(Some(("scratch", "to", 60)));
-        let r = run(&f, &Known::new());
-        assert_eq!(r, Err(Failed::Errno(Errno::EXIST)));
-        assert_eq!((f.at("from"), f.at("to")), (Some(1), Some(60)));
-        // The old name went for good: the link is the file's only name.
-        let f = fake();
-        f.gone_after.set(Some("link"));
-        run(&f, &Known::new()).unwrap();
-        assert_eq!((f.at("from"), f.at("to")), (None, Some(1001)));
-    }
-
-    /// A save during the rename says nothing about the mount's numbers.
-    #[test]
-    fn a_save_does_not_condemn_the_mount() {
-        let known = Known::new();
-        for after in ["source", "link"] {
-            let f = Fake::new();
-            f.meddle.set(Some((after, "from", 50)));
-            run(&f, &known).unwrap();
-            assert_ne!(known.get(Some(7)).same_number, Some(false), "{after}");
-        }
-        // Without one, nothing needs finding out.
-        let f = Fake::new();
-        run(&f, &Known::new()).unwrap();
-        let calls = ["flagged", "source", "link", "set_aside", "unlink_aside"];
-        assert_eq!(f.calls(), calls);
-    }
-
-    /// What was saved over the old name cannot be linked back: a folder, or
-    /// another user's file.
-    #[test]
-    fn what_cannot_be_linked_back_is_renamed_back() {
-        for taken_again in [false, true] {
-            let f = Fake {
-                link_back: Err(Errno::PERM),
-                ..Fake::new()
-            };
-            f.meddle.set(Some(("link", "from", 50)));
-            if taken_again {
-                f.then.set(Some(("link_back", "from", 51)));
-            }
-            let r = run(&f, &Known::new());
-            assert_eq!(f.at("to"), Some(1));
-            if taken_again {
-                // Nothing is replaced, and it is said where the other one is.
-                assert_eq!(r, Err(Failed::Aside(Errno::EXIST)));
-                assert_eq!((f.at("from"), f.at("aside")), (Some(51), Some(50)));
-            } else {
-                r.unwrap();
-                assert_eq!((f.at("from"), f.at("aside")), (Some(50), None));
-            }
-        }
-    }
-
-    /// The three ways the old name goes: set aside, a staging file, a name
-    /// too long to set aside.
-    fn ways() -> [Fake; 3] {
-        let staged = Fake {
-            staged: true,
-            ..Fake::new()
-        };
-        let long = Fake {
-            set_aside: Err(Errno::NAMETOOLONG),
-            ..Fake::new()
-        };
-        [Fake::new(), staged, long]
-    }
-
-    #[test]
-    fn an_old_name_that_cannot_be_removed_is_reported_as_both_names() {
-        for mut f in ways() {
-            f.unlink = Err(Errno::IO);
-            f.set_aside = f.set_aside.and(Err(Errno::IO));
-            let r = run(&f, &Known::new());
-            assert_eq!(r, Err(Failed::BothNames(Errno::IO)));
-            assert_eq!((f.at("from"), f.at("to")), (Some(1), Some(1)));
-        }
-        // One known beforehand to be so is not linked at all.
-        let f = Fake {
-            may_unlink: false,
-            plain: Err(Errno::ACCESS),
-            ..Fake::new()
-        };
-        let r = run(&f, &Known::new());
-        assert_eq!(r, Err(Failed::Errno(Errno::ACCESS)));
-        assert_eq!((f.at("from"), f.at("to")), (Some(1), None));
-    }
-
-    /// A sticky or append-only folder: as with a rename, nothing changes and
-    /// the error is the plain one.
-    #[test]
-    fn an_old_name_that_may_not_be_removed_takes_the_link_back() {
-        for e in [Errno::PERM, Errno::ACCESS] {
-            for case in ["", "stuck", "replaced"] {
-                for mut f in ways() {
-                    f.unlink = Err(e);
-                    f.set_aside = f.set_aside.and(Err(e));
-                    let (want, to) = match case {
-                        "stuck" => {
-                            f.unlink_new = Err(e);
-                            (Failed::BothNames(e), Some(1))
-                        }
-                        // What another program put at the new name since
-                        // is not touched.
-                        "replaced" => {
-                            let last = if f.staged || f.set_aside != Err(e) {
-                                "unlink"
-                            } else {
-                                "set_aside"
-                            };
-                            f.meddle.set(Some((last, "to", 60)));
-                            // Of a staging file's link that is not certain.
-                            let staged = f.staged;
-                            let said = if staged {
-                                Failed::BothNames
-                            } else {
-                                Failed::Errno
-                            };
-                            (said(e), Some(60))
-                        }
-                        _ => (Failed::Errno(e), None),
-                    };
-                    assert_eq!(run(&f, &Known::new()), Err(want), "{case}");
-                    assert_eq!((f.at("from"), f.at("to")), (Some(1), to), "{case}");
-                }
-            }
-        }
-    }
-
-    /// Another program saves over the old name, at any moment: what it saved
-    /// is under one of the two names afterwards, and one file is never
-    /// reported moved while it has both.
-    #[test]
-    fn a_file_saved_over_the_old_name_is_never_lost() {
-        for after in ["flagged", "source", "link", "set_aside"] {
-            let f = Fake::new();
-            f.meddle.set(Some((after, "from", 50)));
-            run(&f, &Known::new()).unwrap();
-            assert!(f.meddle.get().is_none(), "{after}");
-            let (from, to) = (f.at("from"), f.at("to"));
-            assert!(from == Some(50) || to == Some(50), "{after}");
-            assert_ne!(from, to, "{after}");
-            assert_eq!(f.at("aside"), None, "{after}");
-        }
-    }
-
-    /// ntfs-3g answers `ENOENT` for a name that was replaced just now.
-    #[test]
-    fn a_name_replaced_under_the_call_is_looked_up_again() {
-        for e in [Errno::NOENT, Errno::STALE] {
-            for call in ["link", "set_aside"] {
-                let f = Fake::new();
-                f.stale.set(Some((call, e)));
-                run(&f, &Known::new()).unwrap();
-                assert!(f.stale.get().is_none(), "{call}");
-                assert_eq!((f.at("from"), f.at("to")), (None, Some(1)), "{call}");
-            }
-            // Replaced for good by then: that file stays.
-            let f = Fake::new();
-            f.stale.set(Some(("set_aside", e)));
-            f.meddle.set(Some(("link", "from", 50)));
-            run(&f, &Known::new()).unwrap();
-            assert_eq!((f.at("from"), f.at("to")), (Some(50), Some(1)));
-        }
-        // Really gone.
-        let f = Fake {
-            link: Err(Errno::NOENT),
-            ..Fake::new()
-        };
-        f.vanish.set(true);
-        let r = run(&f, &Known::new());
-        assert_eq!(r, Err(Failed::Errno(Errno::NOENT)));
-    }
-
-    /// Saved twice, once before the old name was set aside and once after:
-    /// both are kept, and it is said where.
-    #[test]
-    fn what_cannot_be_put_back_is_kept_and_named() {
-        let f = Fake::new();
-        f.meddle.set(Some(("link", "from", 50)));
-        f.then.set(Some(("set_aside", "from", 51)));
-        let r = run(&f, &Known::new());
-        assert_eq!(r, Err(Failed::Aside(Errno::EXIST)));
-        assert_eq!(
-            (f.at("from"), f.at("to"), f.at("aside")),
-            (Some(51), Some(1), Some(50))
-        );
-    }
-
-    /// The new name replaced by another program's file in between: the one
-    /// that was to be moved is still where it was.
-    #[test]
-    fn a_new_name_replaced_meanwhile_costs_nothing() {
-        let f = Fake::new();
-        f.meddle.set(Some(("set_aside", "to", 70)));
-        // Replaced after the look at it: like a file replaced after a move.
-        run(&f, &Known::new()).unwrap();
-        assert_eq!((f.at("from"), f.at("to")), (None, Some(70)));
-        let f = Fake::new();
-        f.meddle.set(Some(("link", "to", 70)));
-        let r = run(&f, &Known::new());
-        assert_eq!(r, Err(Failed::Errno(Errno::EXIST)));
-        assert_eq!((f.at("from"), f.at("to")), (Some(1), Some(70)));
-    }
-
-    #[test]
-    fn a_set_aside_name_is_recognised_for_its_own_file_only() {
-        let mut name = partial_sibling_name("a-b.txt".as_ref());
-        name.push(SET_ASIDE);
-        let name = name.to_str().unwrap();
-        assert!(set_aside_for(name, "a-b.txt"), "{name}");
-        assert!(!set_aside_for(name, "b.txt"));
-        assert!(!set_aside_for(name, "a-b.txt.renamed"));
-        assert!(!set_aside_for(".duet-partial-1-a.txt", "a.txt"));
-        assert!(!set_aside_for("a.txt.renamed", "a.txt"));
-        assert!(!set_aside_for(".duet-partial-.renamed", ""));
-    }
-
-    /// Errors that are about the operation come out as they are.
-    #[test]
-    fn errors_of_the_link_that_are_not_about_links_are_returned() {
-        for e in [Errno::XDEV, Errno::NOSPC, Errno::IO, Errno::ROFS] {
-            let f = Fake {
-                link: Err(e),
-                ..Fake::new()
-            };
-            assert_eq!(run(&f, &Known::new()), Err(Failed::Errno(e)));
-            assert!(!f.calls().contains(&"plain"));
-        }
-    }
-}
+mod tests;

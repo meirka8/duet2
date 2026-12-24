@@ -537,20 +537,26 @@ struct DeferredLink {
 /// -- the graph's semantics don't depend on which planner is driving it.
 #[derive(Default)]
 pub(crate) struct HardlinkGraph {
-    seen: std::collections::HashMap<(u64, u64), (VPath, u32)>,
+    seen: std::collections::HashMap<LinkKey, (VPath, u32)>,
 }
+
+/// Device, inode, size, time of the last write.
+type LinkKey = (u64, u64, u64, Option<duet_types::Timestamp>);
 
 impl HardlinkGraph {
     /// `Some((dev, ino))` only for entries that could possibly collide with
     /// another later in the walk -- `nlink <= 1` (or an unknown dev/ino,
     /// e.g. a backend that can't report inode identity) never can, and is
     /// deliberately excluded so [`insert`](Self::insert) never grows the
-    /// map for them.
-    fn key(meta: &Metadata) -> Option<(u64, u64)> {
+    /// map for them. Size and time as well, because a FUSE driver can give
+    /// every file one number: a link in place of another file's copy would
+    /// lose that file once a move deletes its source. (Links for which they
+    /// differ are copied apart.)
+    fn key(meta: &Metadata) -> Option<LinkKey> {
         if meta.nlink.unwrap_or(1) <= 1 {
             return None;
         }
-        Some((meta.dev?, meta.ino?))
+        Some((meta.dev?, meta.ino?, meta.size, meta.modified))
     }
 
     /// If `meta`'s inode has already been recorded (a hardlink to a file
@@ -879,6 +885,29 @@ pub(crate) mod tests {
             s,
             Step::CopyFile { dest, size: 1, .. } if dest.inner().as_str() == expected_nested_dest
         )));
+    }
+
+    /// A driver can number all files alike: another file is not a link to
+    /// the first one, or a move would lose it.
+    #[test]
+    fn files_that_only_share_a_number_are_not_hard_links() {
+        let file = |size, secs| Metadata {
+            size,
+            modified: Some(duet_types::Timestamp::new(secs, 0)),
+            dev: Some(1),
+            ino: Some(7),
+            nlink: Some(2),
+            ..Metadata::minimal(EntryKind::File)
+        };
+        let mut links = HardlinkGraph::default();
+        links.insert(
+            &file(5, 100),
+            VPath::local(duet_types::UnixPathBuf::new("/dst/a").unwrap()),
+            0,
+        );
+        assert!(links.lookup(&file(5, 100)).is_some());
+        assert!(links.lookup(&file(6, 100)).is_none());
+        assert!(links.lookup(&file(5, 101)).is_none());
     }
 
     /// T-5.1.7's own AC, verbatim: "copying an rsnapshot-style tree

@@ -852,14 +852,15 @@ its last step; the sources stayed. Now:
   lost.
 - **Folders, and files on a drive without hard links** (or a file that may
   not be linked), are looked up and then renamed plainly. So are files where
-  the driver gives every *name* its own inode number, as sshfs does: there
-  Duet could not tell a second link from another file. It finds that out with
-  two empty scratch files and takes its link back. A folder still cannot
+  the driver's inode numbers do not say which file is which (sshfs gives
+  every *name* its own, others one for all): there Duet could not tell a second
+  link from another file. It finds that out beforehand with three empty scratch
+  files, once per mount. A folder still cannot
   replace anything but an empty folder. For a **file** there is a gap between
   the look and the rename, one system call to the next (tens of microseconds
   on a local driver, about one round trip on a network one): a file that
   another program creates there under the same name in that gap is replaced.
-  The same gap is there before a link is taken back. No safer way exists on
+  No safer way exists on
   such a drive, so Duet does not refuse.
 - **Overwriting** goes the way it always did without `RENAME_EXCHANGE`: one
   atomic rename over the old file, one at a time per folder.
@@ -881,13 +882,27 @@ its last step; the sources stayed. Now:
   `ignore_case`): the driver treats both spellings as one file and may do
   nothing. The job then reports the item as skipped and asks to rename it to a
   different name first.
+- **A driver that gives every file the same inode number** (none is known; a
+  small one was made to test it): a job refuses to overwrite there after its
+  first file, saying that it "was already written by this job", because it
+  knows its own files by number. Nothing is lost. The number 0 counts as none.
+- **A power cut, or a drive pulled out without unmounting it, soon after a
+  move within the drive** can cost the moved files on ntfs-3g: it keeps no
+  journal, and the removal of the old name can reach the disk before the new
+  one. Any program's rename has that weakness there (`mv` as well), and the job
+  reports a move done before it is on the disk. A flush between the two would
+  prevent it, at some 25 ms a file on an SSD (2000 files: 49 s instead of
+  0.3 s), so Duet does without. Unmount the drive before you unplug it. A move
+  from another drive is flushed before anything is removed.
 - **Before Linux 6.8** Duet does not remember what it found out about a
-  drive's links (there is no mount number that is never reused). On sshfs that
-  means a link, two scratch files and their removal for every moved file.
+  drive's links (there is no mount number that is never reused), and makes the
+  scratch files for every file moved within such a drive: about 0.2 ms on
+  ntfs-3g, several round trips on sshfs.
 
 Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
 the refusals simulated, once with links, once without, and once with an inode
-number per name; and on a small libfuse driver of that last kind. sshfs itself,
+number per name, one for all files, or a new one at every look; and on a small
+libfuse driver of each of these kinds. sshfs itself,
 NFS and SMB have not been tried.
 
 ## FR-CFG-07 / T-5.3.1, T-5.3.2: the trash of a drive
@@ -928,8 +943,8 @@ yours.
 
 **A move into the trash that fails** (a file you may not move, a name taken
 meanwhile) removes the `.trashinfo` written for it. One can stay behind if the
-drive goes away at that moment, or if Duet is killed and the job then
-discarded; it describes a file that is not in the trash, and is harmless.
+drive goes away at that moment, if Duet is killed and the job then discarded,
+or if another job wrote it; it describes a file that is not in the trash, and is harmless.
 
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 
