@@ -736,6 +736,49 @@ fn copyfile_sigkill_while_withdrawing_a_copy_leaves_a_marked_partial() {
     );
 }
 
+/// The same on a filesystem that takes no rename flags (ntfs-3g). The copy
+/// goes back to the name the journal has in one step: a private name on the
+/// way, which no record has, would keep a whole copy after a crash.
+#[test]
+fn copyfile_sigkill_while_withdrawing_without_rename_flags_takes_no_private_name() {
+    let setup = |w: &World| scenarios::copy_file(w, CopyOpts::small());
+    row_in(
+        world_without_rename_flags,
+        setup,
+        Backend::Stick,
+        "copy.withdrawn@0",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_absent("dst/a.bin");
+            c.assert_unchanged("src/a.bin");
+            let report = c.report();
+            let [(0, name)] = &report.orphaned_partials[..] else {
+                panic!("{:?}", report.orphaned_partials);
+            };
+            assert_eq!(c.partials(), [c.path("dst").join(name)]);
+        },
+        |_| {},
+    );
+    withdrawn_without_a_trace(&world_without_rename_flags());
+}
+
+/// Copies onto a drive (`world.root` is on it) whose flush of the finished
+/// copy fails: the copy is taken away again, by way of no private name.
+pub fn withdrawn_without_a_trace(world: &World) {
+    let spec = scenarios::copy_file(world, CopyOpts::small()).spec(world, Backend::Stick);
+    // The crash point of a name on its way to a private one: not reached.
+    let child = Child::spawn(world, &spec, Some("vfs.rename.set_aside"));
+    let ChildEnd::Finished(report) = child.wait() else {
+        panic!("the withdrawal went through a private name");
+    };
+    let [error] = &report.errors[..] else {
+        panic!("{report:?}");
+    };
+    assert!(error.message.contains("removed again"), "{error:?}");
+    assert!(world.capture().partials().is_empty());
+    assert!(!world.root.join("dst/a.bin").exists());
+}
+
 #[test]
 fn copyfile_sigkill_after_completion_record_step_is_stable() {
     copy_rows_after_completion(CopyOpts::small);
@@ -1026,6 +1069,178 @@ fn rename_sigkill_mid_renameat2_entry_at_exactly_one_of_source_or_dest() {
     // `inspect` enforces "exactly one of the two names" for every rename
     // caught in flight.
     storm_rounds(|| StormKind::Rename, Backend::Local, |_| {});
+}
+
+/// A world on a filesystem whose `renameat2` takes no flags.
+fn world_without_rename_flags() -> World {
+    let mut world = World::new();
+    world.root = world.root.join(duet_vfs::failpoint::NO_RENAME_FLAGS);
+    std::fs::create_dir(&world.root).unwrap();
+    world
+}
+
+/// Two hard links from before the job look the same on disk
+/// (`same_name::a_resumed_rename_removes_neither_of_two_names_of_one_file`),
+/// so the resume leaves both names and reports the item.
+#[test]
+fn rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names() {
+    for resume_it in [true, false] {
+        let world = world_without_rename_flags();
+        let scenario = scenarios::rename(&world);
+        let before = world.capture();
+        crash_at(
+            &world,
+            &scenario.spec(&world, Backend::Local),
+            "vfs.rename.linked",
+        );
+        let crashed = inspect(&world, &scenario, before);
+        let both_names = || {
+            let now = world.capture();
+            let (a, b) = (crashed.path("src/a.bin"), crashed.path("dst/a.bin"));
+            assert!(now.inodes.contains_key(&a));
+            assert_eq!(now.inodes.get(&a), now.inodes.get(&b));
+            assert_eq!(now.get(&a), crashed.before.get(&a));
+        };
+        crashed.assert_status(0, "in-flight");
+        both_names();
+        if resume_it {
+            let resumed = resume(&world, Backend::Local, crashed.report());
+            assert!(resumed.decision.already_applied.is_empty());
+            let report = resumed.report.expect("the step is not done");
+            assert!(report.errors.is_empty(), "{report:?}");
+            assert_eq!(report.skipped.len(), 1, "{report:?}");
+            assert!(report.skipped[0].reason.contains("was not overwritten"));
+            assert_nothing_left_to_recover(&world);
+        } else {
+            finish_by_discard(&crashed, Backend::Local);
+        }
+        both_names();
+    }
+}
+
+#[test]
+fn rename_sigkill_with_old_name_set_aside_resume_finds_it_done_and_cleans_up() {
+    row_in(
+        world_without_rename_flags,
+        scenarios::rename,
+        Backend::Local,
+        "vfs.rename.set_aside",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_absent("src/a.bin");
+            c.assert_content_of("dst/a.bin", "src/a.bin");
+            assert_eq!(c.partials().len(), 1);
+        },
+        inferred_done,
+    );
+}
+
+/// Kills the rename of `src/a.bin` to `dst/a.bin` right after the old name was
+/// set aside, lets `then` change what is there (it gets the old, the new and
+/// the private name), resumes or discards, and returns what the user is told
+/// was left. `finished`: whether the resume can tell that the rename was.
+fn rename_killed_with_old_name_set_aside(
+    world: &World,
+    resume_it: bool,
+    finished: bool,
+    then: impl Fn(&Path, &Path, &Path),
+) -> Vec<PathBuf> {
+    let scenario = scenarios::rename(world);
+    let spec = scenario.spec(world, Backend::Local);
+    crash_at(world, &spec, "vfs.rename.set_aside");
+    let aside = world.capture().partials().remove(0);
+    let (old, new) = (world.root.join("src/a.bin"), world.root.join("dst/a.bin"));
+    then(&old, &new, &aside);
+    let report = world.scan(JOB).unwrap();
+    let left = if resume_it {
+        let resumed = resume(world, Backend::Local, &report);
+        assert_eq!(resumed.decision.already_applied == [0], finished);
+        let skipped = resumed.report.map(|r| r.skipped).unwrap_or_default();
+        skipped.iter().map(|s| real(&s.path)).collect()
+    } else {
+        let left = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
+        discard(world, Backend::Local, &report);
+        assert_eq!(left.unseen, []);
+        left.left.iter().map(real).collect()
+    };
+    assert_nothing_left_to_recover(world);
+    left
+}
+
+/// What was set aside is a file another program had just saved over the old
+/// name: it stays under the private one, whether or not the old name is
+/// taken again, and the user is told.
+#[test]
+fn rename_sigkill_with_another_programs_file_set_aside_it_is_left_and_reported() {
+    for resume_it in [true, false] {
+        for taken_again in [false, true] {
+            let world = world_without_rename_flags();
+            let moved = std::cell::RefCell::default();
+            let private = std::cell::RefCell::default();
+            // With the old name in use again it cannot be told whether the
+            // rename was finished; nothing is replaced, and that is reported.
+            let finished = !taken_again;
+            let then = |old: &Path, new: &Path, aside: &Path| {
+                std::fs::remove_file(aside).unwrap();
+                std::fs::write(aside, b"saved").unwrap();
+                if taken_again {
+                    std::fs::write(old, b"saved again").unwrap();
+                }
+                moved.replace(std::fs::read(new).unwrap());
+                private.replace(aside.to_path_buf());
+            };
+            let left = rename_killed_with_old_name_set_aside(&world, resume_it, finished, then);
+            let private = private.into_inner();
+            assert!(left.contains(&private), "{left:?}");
+            assert_eq!(std::fs::read(private).unwrap(), b"saved");
+            let old = std::fs::read(world.root.join("src/a.bin")).ok();
+            assert_eq!(old, taken_again.then(|| b"saved again".to_vec()));
+            let new = std::fs::read(world.root.join("dst/a.bin")).unwrap();
+            assert_eq!(new, moved.into_inner());
+        }
+    }
+}
+
+/// The rename was finished, and the old name is in use again: by a newer
+/// save, or because what had been set aside was just given it back. The
+/// private file is a second name of one of the two and goes.
+#[test]
+fn rename_sigkill_after_the_old_name_was_given_back_only_the_private_name_goes() {
+    for resume_it in [true, false] {
+        for given_back in [false, true] {
+            let world = world_without_rename_flags();
+            let then = |old: &Path, _: &Path, aside: &Path| {
+                std::fs::write(old, b"saved").unwrap();
+                if given_back {
+                    std::fs::remove_file(aside).unwrap();
+                    std::fs::hard_link(old, aside).unwrap();
+                }
+            };
+            let left = rename_killed_with_old_name_set_aside(&world, resume_it, true, then);
+            assert_eq!(left, [] as [PathBuf; 0], "given back: {given_back}");
+            assert!(world.capture().partials().is_empty());
+            let old = std::fs::read(world.root.join("src/a.bin")).unwrap();
+            assert_eq!(old, b"saved");
+            assert_ne!(std::fs::read(world.root.join("dst/a.bin")).unwrap(), old);
+        }
+    }
+}
+
+#[test]
+fn copyfile_sigkill_between_link_and_unlink_dest_is_whole_and_partial_is_cleaned_up() {
+    row_in(
+        world_without_rename_flags,
+        |w| scenarios::copy_file(w, CopyOpts::small()),
+        Backend::Local,
+        "vfs.rename.linked",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_unchanged("src/a.bin");
+            c.assert_content_of("dst/a.bin", "src/a.bin");
+            assert_eq!(c.partials().len(), 1);
+        },
+        |_| {},
+    );
 }
 
 #[test]
@@ -2164,4 +2379,65 @@ fn landed_sigkill_after_the_renamed_copys_completion_before_its_setmeta_resume_l
             "the SetMeta is in flight: {report:?}"
         );
     });
+}
+
+/// A folder that can be entered but not listed: the resume goes on all the
+/// same, or the journal would come back at every start.
+#[test]
+fn rename_sigkill_in_a_folder_that_cannot_be_listed_is_settled() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    for resume_it in [true, false] {
+        let world = World::new();
+        let scenario = scenarios::rename(&world);
+        let spec = scenario.spec(&world, Backend::Local);
+        crash_at(&world, &spec, "step.before_effect@0");
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(world.root.join("src"), mode).unwrap();
+        };
+        mode(0o300);
+        let report = world.scan(JOB).unwrap();
+        if resume_it {
+            let report = resume(&world, Backend::Local, &report).report.unwrap();
+            assert!(report.errors.is_empty() && report.skipped.is_empty());
+            assert!(world.root.join("dst/a.bin").exists());
+        } else {
+            discard(&world, Backend::Local, &report);
+        }
+        mode(0o700);
+        assert_nothing_left_to_recover(&world);
+    }
+}
+
+/// The scratch files that tell how links are numbered, from a kill between
+/// making and removing them.
+#[test]
+fn rename_sigkill_while_looking_at_link_numbers_leaves_no_scratch_file() {
+    for resume_it in [true, false] {
+        let mut world = World::new();
+        let folder = duet_vfs::failpoint::NO_FLAGS_OWN_NUMBERS;
+        world.root = world.root.join(folder);
+        std::fs::create_dir(&world.root).unwrap();
+        let scenario = scenarios::rename(&world);
+        let spec = scenario.spec(&world, Backend::Local);
+        crash_at(&world, &spec, "vfs.rename.numbers");
+        assert_eq!(world.capture().partials().len(), 2);
+        let report = world.scan(JOB).unwrap();
+        if resume_it {
+            resume(&world, Backend::Local, &report);
+        } else {
+            discard(&world, Backend::Local, &report);
+        }
+        assert!(world.capture().partials().is_empty());
+        let names = ["src/a.bin", "dst/a.bin"].map(|n| world.root.join(n).exists());
+        assert_eq!(
+            names,
+            [true, true],
+            "as in the row for the kill after the link"
+        );
+        assert_nothing_left_to_recover(&world);
+    }
 }

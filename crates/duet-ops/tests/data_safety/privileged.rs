@@ -181,6 +181,12 @@ impl FlakeyFs {
         FlakeyFs::create(size_mb, "flakey-up-exfat")
     }
 
+    /// The same with NTFS mounted with ntfs-3g, if that is installed.
+    fn ntfs_3g(size_mb: u32) -> Option<FlakeyFs> {
+        (installed("ntfs-3g") && installed("mkfs.ntfs"))
+            .then(|| FlakeyFs::create(size_mb, "flakey-up-ntfs-3g"))
+    }
+
     /// The same with `ext2`: no journal to say that a flush failed.
     fn ext2(size_mb: u32) -> FlakeyFs {
         FlakeyFs::create(size_mb, "flakey-up-ext2")
@@ -333,12 +339,14 @@ fn installed(tool: &str) -> bool {
     found
 }
 
-/// A prepared trash on a real NTFS filesystem mounted with ntfs-3g. The part
-/// that matters there is purging: restoring fails in any case, for want of a
-/// no-replace rename (`drive_trash`). Skipped where ntfs-3g is not installed.
+/// Every kind of job on a real NTFS filesystem mounted with ntfs-3g, which
+/// refuses `renameat2`'s flags: before the fallback every copy there failed
+/// at its last step. Skipped where ntfs-3g is not installed; the same cases
+/// run everywhere against `LocalFs` told to act like it
+/// (`no_rename_flags`).
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
-fn ntfs_3g_a_prepared_trash_reaches_nothing() {
+fn ntfs_3g_every_kind_of_job_works() {
     if !installed("ntfs-3g") || !installed("mkfs.ntfs") {
         eprintln!("skipped: ntfs-3g or mkfs.ntfs is not installed");
         return;
@@ -357,7 +365,107 @@ fn ntfs_3g_a_prepared_trash_reaches_nothing() {
         _scratch: scratch,
         mnt,
     };
+    // The premise: a flag is refused, a plain rename is not.
+    let (a, b) = (fs.mnt.join("a"), fs.mnt.join("b"));
+    std::fs::write(&a, b"a").unwrap();
+    let cwd = rustix::fs::CWD;
+    let flag = rustix::fs::RenameFlags::NOREPLACE;
+    let refused = rustix::fs::renameat_with(cwd, &a, cwd, &b, flag);
+    assert_eq!(refused, Err(rustix::io::Errno::INVAL));
+    std::fs::remove_file(&a).unwrap();
+    crate::no_rename_flags::run_all(&fs.mnt);
+    let mut world = World::new();
+    world.root = fs.mnt.join("withdrawn");
+    std::fs::create_dir(&world.root).unwrap();
+    crate::sigkill_matrix::withdrawn_without_a_trace(&world);
     crate::drive_trash::run_hostile_trash(&fs.mnt);
+}
+
+/// The trash of a drive that is pulled out before the job got to it, with the
+/// file in the drive's top folder, which then is the job's only folder: a
+/// resume waits, also when the mount point is gone as well.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn trashing_from_a_drives_top_folder_waits_for_the_drive() {
+    let world = World::new();
+    let fs = LoopFs::new(16);
+    let file = fs.mnt.join("file");
+    std::fs::write(&file, b"mine").unwrap();
+    let (plan, entry) = crate::drive_trash::plan_trashing(&file, &world.state);
+    assert!(entry.content_path.starts_with(&fs.mnt), "{entry:?}");
+    let kind = JobKind::Delete { permanent: false };
+    let report = crate::drive_trash::interrupted(kind, plan);
+    assert!(block_on(duet_ops::prepare_resume(&LocalFs, &report)).is_ok());
+    device(&["loop-down", fs.mnt.to_str().unwrap()]);
+    assert!(!file.exists());
+    crate::drive_trash::assert_waits_for_the_drive(&report);
+    std::fs::remove_dir(&fs.mnt).unwrap();
+    crate::drive_trash::assert_waits_for_the_drive(&report);
+    std::fs::create_dir(&fs.mnt).unwrap();
+}
+
+/// lowntfs-3g with `ignore_case`, where `a.txt` and `A.txt` are one entry
+/// that may count two links (a short name): F2 from one to the other, told
+/// to overwrite, must not call it a second hard link to delete, and must not
+/// claim to have done what it has not.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn lowntfs_3g_another_case_is_not_another_file() {
+    if !installed("lowntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: lowntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let scratch = scratch();
+    let image = scratch.path().join("fs.img");
+    let mnt = scratch.path().join("mnt");
+    device(&[
+        "ntfs-ignore-case-up",
+        image.to_str().unwrap(),
+        mnt.to_str().unwrap(),
+        "64",
+    ]);
+    let fs = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+    for name in ["a.txt", "a rather long name.txt"] {
+        let (from, to) = (fs.mnt.join(name), fs.mnt.join(name.to_uppercase()));
+        std::fs::write(&from, b"mine").unwrap();
+        let options = PlanOptions {
+            default_conflict: duet_ops::ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let step = Step::Rename {
+            source: vp(&from),
+            dest: vp(&to),
+            conflict: Some(duet_ops::ConflictPolicy::Overwrite),
+            depends_on: None,
+        };
+        let state = World::new();
+        let report = crate::harness::run_job(
+            std::sync::Arc::new(LocalFs),
+            &state.state,
+            JOB,
+            JobKind::Move,
+            duet_ops::Plan::new(vec![step], options),
+            1,
+        );
+        let names: Vec<_> = std::fs::read_dir(&fs.mnt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        eprintln!("{name}: {names:?} {report:?}");
+        assert_eq!(names.len(), 1, "{names:?}");
+        let renamed = names[0] == to.file_name().unwrap();
+        let said = format!("{:?} {:?}", report.errors, report.skipped);
+        assert_eq!(
+            report.errors.is_empty() && report.skipped.is_empty(),
+            renamed
+        );
+        assert!(!said.contains("delete one"), "{said}");
+        assert_eq!(std::fs::read(&from).unwrap(), b"mine");
+        std::fs::remove_file(&from).unwrap();
+    }
 }
 
 /// The trash of an ext4 drive: made, used again, listed; and one that
@@ -1043,28 +1151,37 @@ fn dm_error_a_file_on_a_full_filesystem_is_durable_until_the_device_goes() {
 /// "Done" means on the device: a stick (or disk) pulled out the moment a
 /// plain copy, or a move, reported a clean finish has every file whole under
 /// its final name, every empty folder, and every link the filesystem can
-/// hold. On FAT every file came back empty until 2026-12-24; without a
-/// journal the links were missing.
+/// hold. The same for a copy over older files. On FAT every file came back
+/// empty until 2026-12-24; without a journal the links were missing.
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
     for (make, links) in [
-        ((|| FlakeyFs::vfat(64)) as fn() -> FlakeyFs, false),
-        (|| FlakeyFs::exfat(64), false),
-        (|| FlakeyFs::new(64), true),
-        (|| FlakeyFs::ext2(64), true),
-        (|| FlakeyFs::without_journal(64), true),
+        (
+            (|| Some(FlakeyFs::vfat(64))) as fn() -> Option<FlakeyFs>,
+            false,
+        ),
+        (|| Some(FlakeyFs::exfat(64)), false),
+        (|| Some(FlakeyFs::new(64)), true),
+        (|| Some(FlakeyFs::ext2(64)), true),
+        (|| Some(FlakeyFs::without_journal(64)), true),
+        (|| FlakeyFs::ntfs_3g(64), true),
     ] {
         // Few links are flushed one by one, many together.
-        for (durability, moves, many) in [
-            (Durability::Batched, false, false),
-            (Durability::Batched, false, true),
-            (Durability::PerFile, false, false),
-            (Durability::Batched, true, false),
-            (Durability::Batched, true, true),
+        for (durability, moves, many, over) in [
+            (Durability::Batched, false, false, false),
+            (Durability::Batched, false, true, false),
+            (Durability::PerFile, false, false, false),
+            (Durability::Batched, true, false, false),
+            (Durability::Batched, true, true, false),
+            (Durability::Batched, false, false, true),
+            (Durability::Batched, true, false, true),
         ] {
-            let case = format!("{durability:?}, move: {moves}, many links: {many}");
-            let fs = make();
+            let case = format!("{durability:?}, move: {moves}, many links: {many}, over: {over}");
+            let Some(fs) = make() else {
+                eprintln!("skipped: ntfs-3g is not installed");
+                break;
+            };
             let world = World::new();
             let src = world.root.join("src");
             for empty in ["empty", "d0/inner/empty"] {
@@ -1082,15 +1199,26 @@ fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
                 .map(|i| format!("d{}/f{i:02}.bin", i % 4))
                 .map(|name| (std::fs::read(src.join(&name)).unwrap(), name))
                 .collect();
-            if moves {
-                let plan = block_on(plan_move(
-                    &LocalFs,
-                    &[vp(&src)],
-                    &vp(dst.parent().unwrap()),
-                    PlanOptions::default(),
-                    &CancelToken::new(),
-                ));
-                scenario = Scenario::planned(JobKind::Move, plan.unwrap());
+            if over {
+                for (content, name) in &whole {
+                    write_file(&dst.join(name), &vec![b'o'; content.len() / 2]);
+                }
+                assert!(Command::new("sync").status().unwrap().success());
+            }
+            if moves || over {
+                let options = PlanOptions {
+                    default_conflict: duet_ops::ConflictPolicy::Overwrite,
+                    ..PlanOptions::default()
+                };
+                let (from, to) = ([vp(&src)], vp(dst.parent().unwrap()));
+                let cancel = CancelToken::new();
+                scenario = if moves {
+                    let plan = block_on(plan_move(&LocalFs, &from, &to, options, &cancel));
+                    Scenario::planned(JobKind::Move, plan.unwrap())
+                } else {
+                    let plan = block_on(plan_copy(&LocalFs, &from, &to, options, &cancel));
+                    Scenario::planned(JobKind::Copy, plan.unwrap())
+                };
             }
             scenario.plan.options.durability = durability;
             fs.settle();
@@ -1127,12 +1255,18 @@ fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_flakey_a_stick_that_fails_writes_mid_copy_names_every_damaged_file() {
-    for make in [(|| FlakeyFs::vfat(64)) as fn() -> FlakeyFs, || {
-        FlakeyFs::exfat(64)
-    }] {
+    for make in [
+        (|| Some(FlakeyFs::vfat(64))) as fn() -> Option<FlakeyFs>,
+        || Some(FlakeyFs::exfat(64)),
+        || FlakeyFs::ntfs_3g(64),
+    ] {
         let mut failed = 0;
         for records in [20, 50, 90] {
-            let fs = make();
+            let Some(fs) = make() else {
+                eprintln!("skipped: ntfs-3g is not installed");
+                failed = 1;
+                break;
+            };
             let world = World::new();
             let (scenario, src, dst) = copy_onto(&world, &fs.mnt);
             fs.settle();
@@ -1142,6 +1276,13 @@ fn dm_flakey_a_stick_that_fails_writes_mid_copy_names_every_damaged_file() {
             let ChildEnd::Finished(report) = child.wait() else {
                 panic!("the child was killed");
             };
+            let withdrawn = |e: &&duet_ops::StepFailure| e.message.contains("removed again");
+            eprintln!(
+                "{}: cut after {records} records, {} failed, {} of them withdrawn",
+                fs.kind,
+                report.errors.len(),
+                report.errors.iter().filter(withdrawn).count()
+            );
             fs.remount();
             for i in 0..40u64 {
                 let name = format!("d{}/f{i:02}.bin", i % 4);

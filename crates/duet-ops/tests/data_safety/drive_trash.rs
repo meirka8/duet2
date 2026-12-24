@@ -5,19 +5,15 @@
 //!
 //! The cases take a writable folder, on the test's own filesystem here and
 //! on real ext4, FAT, exFAT and NTFS drives in `privileged::`.
-//!
-//! With ntfs-3g only the prepared trash is tried: it refuses
-//! `RENAME_NOREPLACE`, by which a job moves an entry into the trash and out
-//! again, so trashing and restoring fail there, as every copy and move does
-//! (`documentation/known_issues.md`).
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_ops::{
-    CancelToken, DeleteMode, JobKind, JobReport, MountScan, Plan, PlanOptions, Step, TrashEntry,
-    list_trash_entries_with_mounts, plan_delete, plan_trash_purge, plan_trash_restore,
+    AnchorRole, CancelToken, DeleteMode, JobKind, JobReport, MountScan, Plan, PlanOptions,
+    RecoveryReport, Step, TrashEntry, list_trash_entries_with_mounts, plan_delete,
+    plan_trash_purge, plan_trash_restore,
 };
 use duet_vfs::{FileSystem, LocalFs};
 
@@ -38,6 +34,207 @@ pub fn run_trash_twice(drive: &Path) {
 fn trash_and_restore_twice() {
     let world = World::new();
     run_trash_twice(&world.root);
+}
+
+/// A real drive as far as the choice of the trash goes: `/dev/shm`, whose
+/// trash is its own. A file in its top folder makes that both the folder the
+/// file comes from and the one the trash is in.
+#[test]
+fn a_file_goes_to_its_own_drives_trash_and_back() {
+    let world = World::new();
+    let shm = Path::new("/dev/shm");
+    let dev = |p: &Path| p.metadata().map(|m| m.dev()).ok();
+    let file = tempfile::Builder::new()
+        .prefix("duet-data-safety-")
+        .tempfile_in(shm);
+    let Ok(file) = file else {
+        eprintln!("skipped: no writable /dev/shm");
+        return;
+    };
+    if dev(shm) == dev(&world.root) {
+        eprintln!("skipped: /dev/shm is not another device");
+        return;
+    }
+    let path = file.path().to_path_buf();
+    write_file(&path, b"mine");
+    let (plan, entry) = plan_trashing(&path, &world.state);
+    let trash = entry.content_path.parent().unwrap().parent().unwrap();
+    assert_eq!(trash.parent(), Some(shm), "{entry:?}");
+    let roots: Vec<_> = plan.roots.iter().map(|r| (real(&r.path), r.role)).collect();
+    assert_eq!(roots, [(shm.to_path_buf(), AnchorRole::Destination)]);
+
+    clean(&run(
+        Backend::Local,
+        JobKind::Delete { permanent: false },
+        plan,
+    ));
+    assert!(!path.exists());
+    let mounts = MountScan::Explicit(vec![shm.to_path_buf()]);
+    let listed = list_trash_entries_with_mounts(&world.state, &mounts).unwrap();
+    assert!(listed.iter().any(|e| e.original_path == path), "{listed:?}");
+    let cancel = CancelToken::new();
+    let options = PlanOptions::default();
+    let plan = block_on(plan_trash_restore(
+        &LocalFs,
+        std::slice::from_ref(&entry),
+        options,
+        &cancel,
+    ));
+    clean(&run(
+        Backend::Local,
+        JobKind::RestoreFromTrash,
+        plan.unwrap(),
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    assert!(!entry.info_path.exists() && !entry.content_path.exists());
+    // Only if nothing else is in it.
+    for dir in [trash.join("files"), trash.join("info"), trash.into()] {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// The plan that trashes `path`, and the entry it makes.
+pub fn plan_trashing(path: &Path, data_home: &Path) -> (Plan, TrashEntry) {
+    let mode = DeleteMode::Trash {
+        data_home: vp(data_home),
+    };
+    let options = PlanOptions::default();
+    let cancel = CancelToken::new();
+    let plan = block_on(plan_delete(&LocalFs, &[vp(path)], mode, options, &cancel)).unwrap();
+    let [
+        Step::WriteTrashInfo { info_path, .. },
+        Step::Rename { dest, .. },
+    ] = &plan.steps[..]
+    else {
+        panic!("{plan:?}");
+    };
+    let entry = TrashEntry {
+        content_path: real(dest),
+        info_path: real(info_path),
+        original_path: path.to_path_buf(),
+        deleted_at: std::time::SystemTime::now(),
+    };
+    (plan, entry)
+}
+
+/// A job killed before it did anything.
+pub fn interrupted(kind: JobKind, plan: Plan) -> RecoveryReport {
+    RecoveryReport {
+        job_id: duet_ops::JobId(JOB),
+        kind,
+        incomplete_steps: vec![0],
+        not_started_steps: (1..plan.steps.len() as u32).collect(),
+        plan,
+        orphaned_partials: Vec::new(),
+        unsuccessful_steps: Vec::new(),
+        last_outcome: None,
+    }
+}
+
+/// Resuming is refused, and so the journal stays.
+#[track_caller]
+pub fn assert_waits_for_the_drive(report: &RecoveryReport) {
+    let resumed = block_on(duet_ops::prepare_resume(&LocalFs, report));
+    assert!(
+        matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
+        "{resumed:?}"
+    );
+}
+
+/// The drive is pulled out while a restore or purge is unfinished: its
+/// folder is gone, or empty and another one. The job must not be found
+/// finished ("nothing there any more"), and goes on when the drive is back.
+#[test]
+fn restore_and_purge_wait_for_a_drive_that_is_away() {
+    for purge in [false, true] {
+        let world = World::new();
+        let drive = world.root.join("drive");
+        let trash = drive.join(".Trash-1000");
+        write_file(&trash.join("files/x"), b"x");
+        write_file(&trash.join("info/x.trashinfo"), b"info");
+        let entry = TrashEntry {
+            content_path: trash.join("files/x"),
+            info_path: trash.join("info/x.trashinfo"),
+            original_path: drive.join("x"),
+            deleted_at: std::time::SystemTime::now(),
+        };
+        let cancel = CancelToken::new();
+        let options = PlanOptions::default();
+        let entries = std::slice::from_ref(&entry);
+        let (kind, plan) = if purge {
+            let plan = block_on(plan_trash_purge(&LocalFs, entries, options, &cancel));
+            (JobKind::Delete { permanent: true }, plan)
+        } else {
+            let plan = block_on(plan_trash_restore(&LocalFs, entries, options, &cancel));
+            (JobKind::RestoreFromTrash, plan)
+        };
+        let report = interrupted(kind, plan.unwrap());
+        let elsewhere = world.root.join("elsewhere");
+        std::fs::rename(&drive, &elsewhere).unwrap();
+        assert_waits_for_the_drive(&report);
+        std::fs::create_dir(&drive).unwrap();
+        assert_waits_for_the_drive(&report);
+        // It can be given up all the same, also with its steps failed.
+        let unseen = [vp(&trash.join("files"))];
+        let mut failed = report.clone();
+        failed.unsuccessful_steps = std::mem::take(&mut failed.incomplete_steps);
+        for report in [&report, &failed] {
+            let discarded = block_on(duet_ops::discard_orphaned_partials(&LocalFs, report));
+            let expected = if purge { &[][..] } else { &unseen };
+            assert_eq!(discarded.unwrap().unseen, expected);
+        }
+        std::fs::remove_dir(&drive).unwrap();
+        std::fs::rename(&elsewhere, &drive).unwrap();
+        let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+        clean(&run(Backend::Local, kind, resumed.plan));
+        assert!(!entry.content_path.exists() && !entry.info_path.exists());
+        assert_eq!(entry.original_path.exists(), !purge);
+    }
+}
+
+/// A move into the trash that fails leaves no `.trashinfo` of a file that is
+/// not there, and works when it is tried again.
+#[test]
+fn a_failed_move_into_the_trash_leaves_no_sidecar() {
+    for folder in ["", duet_vfs::failpoint::NO_RENAME_FLAGS] {
+        for failure in ["not allowed", "taken", "gone"] {
+            let world = World::new();
+            let dir = world.root.join(folder);
+            let file = dir.join("file");
+            write_file(&file, b"mine");
+            let (plan, entry) = plan_trashing(&file, &dir.join("data"));
+            let files = entry.content_path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&files).unwrap();
+            let allow = |mode| {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&files, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            match failure {
+                "not allowed" => allow(0o500),
+                "taken" => write_file(&entry.content_path, b"other"),
+                _ => std::fs::remove_file(&file).unwrap(),
+            }
+            let what = format!("{folder} {failure}");
+            let kind = JobKind::Delete { permanent: false };
+            let report = run(Backend::Local, kind, plan.clone());
+            let failed = report.errors.len() + report.skipped.len();
+            assert_eq!(failed, 1, "{what}: {report:?}");
+            assert!(!entry.info_path.exists(), "{what}: a sidecar of nothing");
+            match failure {
+                "not allowed" => allow(0o700),
+                "taken" => {
+                    assert_eq!(std::fs::read(&entry.content_path).unwrap(), b"other");
+                    std::fs::remove_file(&entry.content_path).unwrap();
+                }
+                _ => write_file(&file, b"mine"),
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), b"mine", "{what}");
+            let again = duet_ops::plan_from_report(&plan, &report);
+            clean(&run(Backend::Local, kind, again));
+            assert!(entry.info_path.exists(), "{what}: no way back");
+            assert_eq!(std::fs::read(&entry.content_path).unwrap(), b"mine");
+        }
+    }
 }
 
 #[test]

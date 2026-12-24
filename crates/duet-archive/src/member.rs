@@ -27,7 +27,9 @@
 //! - a raw name longer than 4 × `max_path_len` bytes, before it is decoded;
 //! - a component longer than `max_component_len` bytes (255), a path longer
 //!   than `max_path_len` (4096) or deeper than `max_depth` (256);
-//! - a name that is empty once neutralised (`/`, `.`, `./`).
+//! - a name that is empty once neutralised (`.`, `./`), except a
+//!   directory's: that is the archive's root itself, neither listed nor
+//!   counted as left out.
 //!
 //! Neutralised (accepted in normalised form): empty components (`a//b`),
 //! `.` components (`./a/./b`), a trailing `/` (taken as "this is a

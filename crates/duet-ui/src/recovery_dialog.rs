@@ -136,8 +136,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{
-    AnchorRole, ConflictResolver, JobId, Journal, QueueManager, RecoveryReport, ResumeError, Step,
-    discard_orphaned_partials, prepare_resume,
+    AnchorRole, ConflictResolver, Discarded, JobId, Journal, QueueManager, RecoveryReport,
+    ResumeError, Step, discard_orphaned_partials, prepare_resume,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -373,6 +373,8 @@ impl RecoveryDialogState {
             };
             let resolved = Journal::open(job_id, &state_dir)
                 .and_then(|journal| journal.resolve(&report, &reason))
+                // (A resumed job reports what was left behind itself.)
+                .map(|()| None)
                 .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
         });
@@ -410,12 +412,16 @@ impl RecoveryDialogState {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-            if let Err(e) = discard_orphaned_partials(&*fs, &report).await {
-                let _ = tx.send(Err(not_resolved(&e)));
-                return;
-            }
+            let discarded = match discard_orphaned_partials(&*fs, &report).await {
+                Ok(discarded) => discarded,
+                Err(e) => {
+                    let _ = tx.send(Err(not_resolved(&e)));
+                    return;
+                }
+            };
             let resolved = Journal::open(job_id, &state_dir)
                 .and_then(|journal| journal.resolve(&report, "discarded at startup recovery"))
+                .map(|()| left_behind(&discarded))
                 .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
         });
@@ -437,7 +443,7 @@ impl RecoveryDialogState {
     fn finish_action(
         &mut self,
         job_id: JobId,
-        rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+        rx: tokio::sync::oneshot::Receiver<Result<Option<String>, String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -449,7 +455,14 @@ impl RecoveryDialogState {
                 let _ = weak.update_in(cx, |this, window, cx| {
                     this.busy = false;
                     match outcome {
-                        Ok(Ok(())) => this.retire(job_id, window, cx),
+                        Ok(Ok(notice)) => {
+                            this.retire(job_id, window, cx);
+                            if let Some(notice) = notice {
+                                let _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.push_pending_notice(NoticeLevel::Warning, notice, cx);
+                                });
+                            }
+                        }
                         Ok(Err(problem)) => {
                             cx.notify();
                             let _ = workspace.update(cx, |workspace, cx| {
@@ -721,6 +734,33 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
                 )),
         )
         .children(step_lines)
+}
+
+/// What the user is told about files a discard did not remove.
+fn left_behind(discarded: &Discarded) -> Option<String> {
+    let named = |paths: &[VPath]| {
+        let first = path_str(paths.first()?);
+        Some(match paths.len() - 1 {
+            0 => first.to_owned(),
+            n => format!("{first} and {n} more"),
+        })
+    };
+    let left = named(&discarded.left).map(|files| {
+        format!(
+            "The interrupted job left {files}. It can be what another program saved while a \
+             file was being renamed, so it wasn't removed. Look at it, then rename or delete it."
+        )
+    });
+    let unseen = named(&discarded.unseen).map(|folders| {
+        format!(
+            "The job was discarded, but Duet couldn't look into {folders}. Files whose names \
+             start with “.duet-partial-” may be left there."
+        )
+    });
+    match (left, unseen) {
+        (Some(left), Some(unseen)) => Some(format!("{left} {unseen}")),
+        (left, unseen) => left.or(unseen),
+    }
 }
 
 /// What the user is told when a resume was refused and nothing was run.

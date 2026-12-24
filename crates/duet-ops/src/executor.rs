@@ -1484,8 +1484,9 @@ async fn claimed_index(ctx: &ExecutorContext) -> &ClaimedIndex {
 fn own_output_conflict(dest: &VPath, owned: &VPath) -> Box<VfsError> {
     let message = if owned == dest {
         format!(
-            "{dest} was already written by this job, from another item with the same name; it \
-             was not overwritten. Rename one of the two and carry this one over again"
+            "{dest} was already written by this job, from another item with the same name (or \
+             from this one, just before the job was interrupted); it was not overwritten. \
+             Compare the two, then rename one and carry this one over again, or delete one"
         )
     } else {
         format!(
@@ -3121,6 +3122,7 @@ async fn run_step_with_retry(
             ctx.counters.abandon(step);
         }
         remove_abandoned_partials(ctx, step, &mut abandoned_partials).await;
+        remove_sidecar_of_nothing(ctx, step, &outcome).await;
         // T-10.2.1 crash point: the step's side effect is finished (or was
         // skipped/failed) and its `Completion` has not been handed to the
         // journal yet.
@@ -3842,6 +3844,30 @@ async fn replace_rename(
             }
             Turn::Entry(_) | Turn::Folder { .. } => RenameFlags::empty(),
         };
+        // Renaming a file over another name of the same file does nothing,
+        // and says it went well (`rename(2)`).
+        let one_file = !staged && flags.is_empty() && one_file(ctx, from, dest).await;
+        if one_file {
+            match listed(ctx, &[from, dest]).await {
+                Some(listed) if listed == [true, true] => {
+                    return Ok(skip_attempt(
+                        dest,
+                        "it is the same file as the source, a second hard link; delete one of \
+                         the two",
+                    ));
+                }
+                // `a.txt` and `A.txt` where case does not count, or a file's
+                // short DOS name: one entry. "Delete one" would cost the
+                // user the file.
+                Some(_) => {}
+                None => {
+                    return Ok(skip_attempt(
+                        dest,
+                        "it is the same file as the source; nothing was changed",
+                    ));
+                }
+            }
+        }
         match publishing(
             ctx,
             step_index,
@@ -3850,6 +3876,27 @@ async fn replace_rename(
         )
         .await
         {
+            // The kernel does nothing if the driver gave it one file for both.
+            Ok(()) if one_file && listed(ctx, &[from, dest]).await == Some(vec![true, false]) => {
+                return Ok(skip_attempt(
+                    dest,
+                    "this drive takes it for the same name as the old one, and did not change \
+                     it; rename to a different name first, then to this one",
+                ));
+            }
+            // Nor does the driver, for two links it numbers differently.
+            Ok(())
+                if !staged
+                    && flags.is_empty()
+                    && !one_file
+                    && both_there(ctx, from, dest).await =>
+            {
+                return Ok(skip_attempt(
+                    dest,
+                    "the old name is still there after the rename, with a file of the same \
+                     size: the two seem to be one file with two names, a second hard link",
+                ));
+            }
             Ok(()) => return Ok(StepAttempt::Done(StepOutcome::Succeeded)),
             Err(e) if flags == RenameFlags::NO_REPLACE && e.kind() == ErrorKind::Conflict => {}
             Err(e) => return Err(e),
@@ -4121,6 +4168,44 @@ async fn rename_to_alternate(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Whether `a` and `b` lead to one file: two hard links, or two ways to
+/// write one name.
+async fn one_file(ctx: &ExecutorContext, a: &VPath, b: &VPath) -> bool {
+    let (Ok(a), Ok(b)) = (ctx.fs.stat(a, false).await, ctx.fs.stat(b, false).await) else {
+        return false;
+    };
+    !a.is_dir() && a.dev.is_some() && a.ino.is_some() && (a.dev, a.ino) == (b.dev, b.ino)
+}
+
+/// Whether a rename of `from` over `dest` that went well seems to have done
+/// nothing: `from` is still there, as large as `dest`. Not their times:
+/// behind FUSE one of them can be from before the last write.
+async fn both_there(ctx: &ExecutorContext, from: &VPath, dest: &VPath) -> bool {
+    let Ok(from) = ctx.fs.stat(from, false).await else {
+        return false;
+    };
+    !from.is_dir()
+        && ctx
+            .fs
+            .stat(dest, false)
+            .await
+            .is_ok_and(|dest| (from.kind, from.size) == (dest.kind, dest.size))
+}
+
+/// Which of `paths` are in their folders written exactly so; `None` if a
+/// folder cannot be listed. The link count does not tell two names from one:
+/// behind FUSE the kernel remembers it for each name, one of them perhaps
+/// from before the second link, and NTFS counts a short DOS name as a link.
+async fn listed(ctx: &ExecutorContext, paths: &[&VPath]) -> Option<Vec<bool>> {
+    let mut found = Vec::new();
+    for path in paths {
+        let (dir, name) = (path.parent()?, path.inner().file_name()?);
+        let here = crate::recovery::siblings(&*ctx.fs, &dir, |n| n == name).await;
+        found.push(!here.ok()?.is_empty());
+    }
+    Some(found)
 }
 
 fn skip_attempt(dest: &VPath, reason: &str) -> StepAttempt {
@@ -4661,7 +4746,8 @@ async fn symlink_to_alternate(
 /// to `info_path` at mode `0600`, exclusively (a name collision here would
 /// mean `duet_platform::trash`'s plan-time uniqueness check and this step's
 /// actual execution disagreed, which is a genuine bug to surface as a
-/// failure, not a conflict to resolve). No partial-file staging: a
+/// failure, not a conflict to resolve -- unless what is there is this very
+/// entry, from the run a re-run or resume repeats). No partial-file staging: a
 /// `.trashinfo` sidecar is a handful of bytes, written and committed in one
 /// shot through the same `open_write`/`commit` contract every other write
 /// in this module uses, just without `naive_copy`'s chunking loop (nothing
@@ -4671,6 +4757,17 @@ async fn write_trash_info_step(
     info_path: &VPath,
     content: &str,
 ) -> Result<StepAttempt> {
+    match write_trash_info(fs, info_path, content).await {
+        // Left by the run this one repeats: the very same entry.
+        Err(e)
+            if e.kind() == ErrorKind::Conflict
+                && crate::recovery::is_written(fs, info_path, content).await => {}
+        other => other?,
+    }
+    Ok(StepAttempt::Done(StepOutcome::Succeeded))
+}
+
+async fn write_trash_info(fs: &dyn FileSystem, info_path: &VPath, content: &str) -> Result<()> {
     let mut writer = fs
         .open_write(
             info_path,
@@ -4685,8 +4782,41 @@ async fn write_trash_info_step(
     }
     // T-10.2.1 crash point: the sidecar's bytes are staged, not published.
     duet_vfs::failpoint::hit("trashinfo.before_commit", 0);
-    writer.commit().await?;
-    Ok(StepAttempt::Done(StepOutcome::Succeeded))
+    writer.commit().await.map(|_| ())
+}
+
+/// After a move into the trash that came to nothing (another user's file in
+/// a sticky folder, say): removes the `.trashinfo` written for it, which
+/// would describe a file that is not there. Kept if the file may be in the
+/// trash all the same, and if somebody has changed it.
+async fn remove_sidecar_of_nothing(ctx: &ExecutorContext, step: &Step, outcome: &StepOutcome) {
+    let Step::Rename {
+        dest,
+        depends_on: Some(gate),
+        ..
+    } = step
+    else {
+        return;
+    };
+    let Some(Step::WriteTrashInfo { info_path, content }) = ctx.plan.steps.get(*gate as usize)
+    else {
+        return;
+    };
+    let written = ctx.outcomes.lock().unwrap().get(gate) == Some(&StepOutcome::Succeeded);
+    let nothing_happened = match outcome {
+        StepOutcome::Succeeded => false,
+        StepOutcome::Skipped { .. } => true,
+        // (What is at `dest` after a conflict is another file.)
+        StepOutcome::Failed(failure) => {
+            failure.kind == ErrorKind::Conflict || crate::recovery::is_absent(&*ctx.fs, dest).await
+        }
+    };
+    if written
+        && nothing_happened
+        && crate::recovery::is_written(&*ctx.fs, info_path, content).await
+    {
+        let _ = ctx.fs.remove(info_path, RemoveKind::File).await;
+    }
 }
 
 async fn set_meta_step(
@@ -5529,7 +5659,11 @@ async fn withdraw(
         if !ctx.own.knows_inodes() || !written.is_at(fs, at).await {
             return None;
         }
-        fs.rename(at, partial, RenameFlags::NO_REPLACE).await.ok()?;
+        // A plain rename: nobody else has the scratch name, so there is
+        // nothing to replace, and without rename flags a no-replace one
+        // takes several steps and a private name no journal record has
+        // (`duet_vfs`' `local::norepl`).
+        fs.rename(at, partial, RenameFlags::empty()).await.ok()?;
         // T-10.2.1 crash point: the copy has its scratch name again.
         duet_vfs::failpoint::hit("copy.withdrawn", u64::from(step_index));
         if !written.is_at(fs, partial).await {

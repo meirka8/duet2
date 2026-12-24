@@ -17,6 +17,7 @@
 //! (`docs/config-schema.md` §4), live desktop light/dark follow, and
 //! `themes/*.toml` loading with hot reload (`theme_controller`).
 
+mod archives;
 mod attributes_dialog;
 mod clipboard;
 mod columns;
@@ -36,6 +37,7 @@ mod job_report_dialog;
 mod launcher;
 mod link_dialog;
 mod live_refresh;
+mod location;
 mod mask_dialog;
 mod mkdir_dialog;
 mod open_with;

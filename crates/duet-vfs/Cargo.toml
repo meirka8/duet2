@@ -50,5 +50,6 @@ conformance = []
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util"] }
 tempfile = "3.12"
 proptest.workspace = true
-# Integration tests (`tests/`) need `MemFs`, which is behind a feature.
-duet-vfs = { path = ".", features = ["test-backends", "conformance"] }
+# Integration tests (`tests/`) need `MemFs`, which is behind a feature,
+# and folders where `LocalFs` finds no rename flags (`failpoint::Refused`).
+duet-vfs = { path = ".", features = ["test-backends", "conformance", "failpoints"] }

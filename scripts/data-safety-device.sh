@@ -15,6 +15,8 @@
 #   ntfs-up     <image> <mountpoint> <size-mb>
 #       A small NTFS filesystem in an image file, mounted with ntfs-3g (a
 #       FUSE driver) for the caller. Taken down with loop-down.
+#   ntfs-ignore-case-up <image> <mountpoint> <size-mb>
+#       The same with lowntfs-3g, where case does not count.
 #   fat-up      <image> <mountpoint> <size-mb> <vfat|exfat>
 #       The same with the kernel's FAT or exFAT driver.
 #
@@ -32,6 +34,8 @@
 #   flakey-up-ext2 | flakey-up-nojournal | flakey-up-xfs | flakey-up-ntfs3
 #       The same with ext2, ext4 made without a journal, XFS (at least 300
 #       MB) and NTFS (the kernel's ntfs3).
+#   flakey-up-ntfs-3g
+#       The same with NTFS mounted with ntfs-3g (a FUSE driver).
 #   flakey-mode <name> allow|drop|error|error_writes
 #       allow  normal operation
 #       drop   every write from now on is silently discarded -- what a
@@ -106,6 +110,13 @@ ntfs-up)
     mkdir -p "$mnt"
     ntfs-3g "$image" "$mnt" -o "uid=$owner_uid,gid=$owner_gid"
     ;;
+ntfs-ignore-case-up)
+    image=$1; mnt=$2; size_mb=$3
+    make_image "$image" "$size_mb"
+    mkfs.ntfs -q -F "$image" >/dev/null 2>&1 || die "mkfs.ntfs failed"
+    mkdir -p "$mnt"
+    lowntfs-3g "$image" "$mnt" -o "uid=$owner_uid,gid=$owner_gid,ignore_case"
+    ;;
 fat-up)
     image=$1; mnt=$2; size_mb=$3; kind=$4
     case $kind in vfat|exfat) ;; *) die "not a FAT filesystem: $kind" ;; esac
@@ -156,13 +167,13 @@ flakey-up-extjournal)
     mount "/dev/mapper/$name" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
     ;;
-flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-ntfs3)
+flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-ntfs3|flakey-up-ntfs-3g)
     kind=${cmd#flakey-up-}
     name=$1; image=$2; mnt=$3; size_mb=$4
     check_name "$name"
     case "$kind" in
     nojournal) mkfs=mkfs.ext4 ;;
-    ntfs3) mkfs=mkfs.ntfs ;;
+    ntfs3|ntfs-3g) mkfs=mkfs.ntfs ;;
     *) mkfs=mkfs.$kind ;;
     esac
     command -v "$mkfs" >/dev/null || die "$mkfs is not available (try: apt-get install dosfstools exfatprogs xfsprogs ntfs-3g)"
@@ -184,6 +195,7 @@ flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|
     exfat) mkfs.exfat "$dev" >/dev/null ;;
     # `force`: one that lost its device is marked dirty.
     ntfs3) mkfs.ntfs -Q -F "$dev" >/dev/null 2>&1; options=$options,force ;;
+    ntfs-3g) mkfs.ntfs -Q -F "$dev" >/dev/null 2>&1 ;;
     ext2) mkfs.ext2 -q -F -m 0 "$dev"; options= ;;
     nojournal) mkfs.ext4 -q -F -m 0 -O ^has_journal "$dev"; options= ;;
     xfs)
@@ -260,6 +272,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|fat-up|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-ntfs3|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
     ;;
 esac

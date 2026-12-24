@@ -53,6 +53,7 @@ mod faults;
 mod foreign;
 mod harness;
 mod model;
+mod no_rename_flags;
 mod permissions;
 mod privileged;
 mod same_name;

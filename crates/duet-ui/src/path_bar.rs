@@ -45,8 +45,10 @@
 //!
 //! `~` and `~/...` expand to `$HOME`; a relative path is taken relative to
 //! the panel's current directory; `.`/`..` are folded lexically
-//! ([`expand_path`]). The result is checked to be a directory off the UI
-//! thread before the panel is told to navigate; anything else keeps the
+//! ([`expand_path`]). The result is looked up off the UI thread before the
+//! panel is told to navigate: a folder, or a path that leads through an
+//! archive (`/home/u/a.zip/docs`), which is opened first
+//! (`Workspace::open_typed_path`; Esc stops that). Anything else keeps the
 //! bar open with a notice, because `FileTable`'s own directory load only
 //! logs a failed listing (it has to tolerate a directory vanishing under a
 //! live panel) and would otherwise leave the user staring at an unchanged
@@ -73,7 +75,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use duet_widgets::input::{
-    Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position,
+    Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position, SelectAll,
 };
 use duet_widgets::layout::{h_flex, v_flex};
 use duet_widgets::theme::TokenPalette;
@@ -115,10 +117,12 @@ pub(crate) fn scroll_hint_window(window_start: usize, selected: usize, visible: 
     }
 }
 
-use crate::workspace::{PanelSide, Workspace};
+use crate::archives::OpenError;
+use crate::location::PanelLocation;
+use crate::workspace::{NoticeLevel, PanelSide, Workspace, not_a_folder};
 
 /// Breadcrumb click handler: called with the clicked segment's target.
-pub(crate) type SegmentHandler = Rc<dyn Fn(&Path, &mut Window, &mut App)>;
+pub(crate) type SegmentHandler = Rc<dyn Fn(&PanelLocation, &mut Window, &mut App)>;
 /// "Start editing" handler: the header's empty area or its pencil.
 pub(crate) type EditHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -126,36 +130,19 @@ pub(crate) type EditHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Segment {
     pub label: String,
-    pub target: PathBuf,
+    pub target: PanelLocation,
 }
 
-/// Splits `dir` into breadcrumb segments: a leading `/` segment for the
-/// root, then one per component, each carrying the ancestor path it stands
-/// for. A relative path (which a panel should never hold, but `PathBuf`
-/// allows) simply has no root segment.
-pub(crate) fn breadcrumb_segments(dir: &Path) -> Vec<Segment> {
-    let mut segments = Vec::new();
-    let mut so_far = PathBuf::new();
-    for component in dir.components() {
-        match component {
-            Component::RootDir => {
-                so_far.push("/");
-                segments.push(Segment {
-                    label: "/".to_string(),
-                    target: so_far.clone(),
-                });
-            }
-            Component::Normal(name) => {
-                so_far.push(name);
-                segments.push(Segment {
-                    label: name.to_string_lossy().into_owned(),
-                    target: so_far.clone(),
-                });
-            }
-            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {}
-        }
-    }
-    segments
+/// Splits `location` into breadcrumb segments: a leading `/` segment for
+/// the root, then one per component, each carrying the ancestor it stands
+/// for -- through an archive too ([`PanelLocation::segments`]).
+pub(crate) fn breadcrumb_segments(location: impl Into<PanelLocation>) -> Vec<Segment> {
+    location
+        .into()
+        .segments()
+        .into_iter()
+        .map(|(label, target)| Segment { label, target })
+        .collect()
 }
 
 /// Keeps the *tail* of `segments` that fits a rough character budget
@@ -297,9 +284,9 @@ pub(crate) fn split_parent_prefix(text: &str) -> Option<(PathBuf, String)> {
 /// closes this one first.
 pub(crate) struct PathBarState {
     side: PanelSide,
-    /// The directory the bar opened on: what relative entries resolve
-    /// against, and what `Esc` leaves untouched.
-    current: PathBuf,
+    /// Where the panel was when the bar opened: what relative entries
+    /// resolve against, and what `Esc` leaves untouched.
+    current: PanelLocation,
     input: Entity<InputState>,
     /// Ambiguous-Tab hint: the directory names the last completion attempt
     /// found. Cleared on every edit.
@@ -322,6 +309,9 @@ pub(crate) struct PathBarState {
     /// hint -- so a `Change` matching this value is ours and must not
     /// clear the hint the way a real edit does.
     programmatic_value: Option<String>,
+    /// `Enter` was pressed and the panel is on its way: Esc stops it, which
+    /// matters for an archive that takes long to open.
+    awaiting: Option<PathBuf>,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     _subscription: Subscription,
@@ -330,13 +320,13 @@ pub(crate) struct PathBarState {
 impl PathBarState {
     pub(crate) fn new(
         side: PanelSide,
-        current: PathBuf,
+        current: PanelLocation,
         workspace: WeakEntity<Workspace>,
         tokio_handle: tokio::runtime::Handle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial = current.to_string_lossy().into_owned();
+        let initial = current.path_text();
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("Type a directory path");
             state.set_value(initial.clone(), window, cx);
@@ -355,6 +345,7 @@ impl PathBarState {
             window_start: 0,
             error: None,
             programmatic_value: None,
+            awaiting: None,
             workspace,
             tokio_handle,
             _subscription: subscription,
@@ -363,6 +354,24 @@ impl PathBarState {
 
     pub(crate) fn side(&self) -> PanelSide {
         self.side
+    }
+
+    /// Where the panel was when the bar opened.
+    pub(crate) fn opened_at(&self) -> &PanelLocation {
+        &self.current
+    }
+
+    /// The path entered is being looked at, or the panel is on its way.
+    pub(crate) fn is_awaiting(&self) -> bool {
+        self.awaiting.is_some()
+    }
+
+    /// Ctrl+L on an open bar: the keyboard, and the text selected so that
+    /// typing replaces it.
+    pub(crate) fn focus_and_select(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |state, cx| state.focus(window, cx));
+        // The widget selects by its action only.
+        window.dispatch_action(Box::new(SelectAll), cx);
     }
 
     pub(crate) fn value(&self, cx: &App) -> String {
@@ -390,7 +399,6 @@ impl PathBarState {
     }
 
     /// Whether keyboard focus is currently inside the bar's own input.
-    #[cfg(test)]
     pub(crate) fn is_focused(&self, window: &Window, cx: &App) -> bool {
         use gpui::Focusable as _;
         self.input.read(cx).focus_handle(cx).is_focused(window)
@@ -473,46 +481,79 @@ impl PathBarState {
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
-        let _ = workspace.update(cx, |workspace, cx| workspace.close_path_bar(window, cx));
+        let (side, opening) = (self.side, self.awaiting.is_some());
+        let _ = workspace.update(cx, |workspace, cx| {
+            if opening {
+                workspace.cancel_opening(side, cx);
+            }
+            workspace.close_path_bar(window, cx);
+        });
     }
 
     /// `Enter`: resolve what was typed ([`expand_path`]), check off the UI
     /// thread that it is a directory, then navigate the panel and close --
     /// or keep the bar open with a notice saying why not.
-    pub(crate) fn confirm(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.value(cx);
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let Some(target) = expand_path(&typed, &self.current, home.as_deref()) else {
-            self.cancel(_window, cx);
+        let base = self.current.typed_base();
+        let Some(target) = expand_path(&typed, &base, home.as_deref()) else {
+            self.cancel(window, cx);
             return;
         };
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-        let probe = target.clone();
-        self.tokio_handle.spawn(async move {
-            let is_dir = std::fs::metadata(&probe)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
-            let _ = tx.send(is_dir);
-        });
+        if self.awaiting.as_ref() == Some(&target) {
+            return;
+        }
+        self.awaiting = Some(target.clone());
+
         let side = self.side;
         let workspace = self.workspace.clone();
         let this = cx.entity().downgrade();
-        cx.spawn_in(_window, async move |_, cx| {
-            let is_dir = rx.await.unwrap_or(false);
-            let _ = this.update_in(cx, |this, window, cx| {
-                if is_dir {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.navigate_panel_to_path(side, target.clone(), window, cx);
-                        workspace.close_path_bar(window, cx);
+        let after = {
+            let (workspace, target) = (workspace.clone(), target.clone());
+            Box::new(
+                move |result: Result<(), OpenError>, window: &mut Window, cx: &mut App| {
+                    let bar = this.upgrade().filter(|bar| {
+                        let shown = workspace.read_with(cx, |ws, _| ws.shows_path_bar(bar));
+                        shown.unwrap_or(false)
                     });
-                } else {
-                    this.error = Some(format!("Not a directory: {}", target.display()));
-                    cx.notify();
-                }
+                    // A bar closed or opened anew since is left alone; that
+                    // the path led nowhere is said without it.
+                    let Some(bar) = bar else {
+                        if let Err(err) = result
+                            && let Some(message) = not_a_folder(&err, &target)
+                        {
+                            let _ = workspace.update(cx, |ws, cx| {
+                                ws.push_pending_notice(NoticeLevel::Error, message, cx);
+                            });
+                        }
+                        return;
+                    };
+                    match result {
+                        Ok(()) => {
+                            let _ = workspace.update(cx, |workspace, cx| {
+                                workspace.close_path_bar(window, cx);
+                            });
+                        }
+                        Err(err) => bar.update(cx, |bar, cx| {
+                            // Another path was asked for since.
+                            if bar.awaiting.as_ref() != Some(&target) {
+                                return;
+                            }
+                            bar.awaiting = None;
+                            bar.error = not_a_folder(&err, &target);
+                            cx.notify();
+                        }),
+                    }
+                },
+            )
+        };
+        cx.defer_in(window, move |_, window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.open_typed_path(side, target, after, window, cx);
             });
-        })
-        .detach();
+        });
     }
 
     /// `Tab`: see the module doc comment's "Completion" section. With a
@@ -526,7 +567,8 @@ impl PathBarState {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         // Complete against the expanded form, so `~/Doc<Tab>` works, but
         // keep `~` in what the user sees only if nothing was completed.
-        let Some(expanded) = expand_path(&typed, &self.current, home.as_deref()) else {
+        let base = self.current.typed_base();
+        let Some(expanded) = expand_path(&typed, &base, home.as_deref()) else {
             return;
         };
         let expanded_text = if typed.ends_with('/') && expanded.as_os_str() != "/" {
@@ -635,7 +677,7 @@ impl Render for PathBarState {
                         .px_1()
                         .text_size(px(10.))
                         .text_color(tokens.color.error)
-                        .truncate()
+                        .whitespace_normal()
                         .child(error),
                 )
             })
@@ -654,7 +696,7 @@ const BREADCRUMB_CHAR_BUDGET: usize = 72;
 /// back to the root's own listing.
 pub(crate) fn breadcrumb_header(
     side: PanelSide,
-    dir: &Path,
+    location: PanelLocation,
     badge: Option<SharedString>,
     tokens: &TokenPalette,
     on_segment: SegmentHandler,
@@ -664,7 +706,7 @@ pub(crate) fn breadcrumb_header(
         PanelSide::Left => "left",
         PanelSide::Right => "right",
     };
-    let segments = elide_segments(&breadcrumb_segments(dir), BREADCRUMB_CHAR_BUDGET);
+    let segments = elide_segments(&breadcrumb_segments(location), BREADCRUMB_CHAR_BUDGET);
     let accent = tokens.color.accent;
     let muted = tokens.color.statusbar_fg;
     let hover_bg = tokens.color.tab_active_bg;
@@ -698,7 +740,7 @@ pub(crate) fn breadcrumb_header(
                         })
                         .child(SharedString::from(segment.label)),
                 )
-                .when(!is_last && segment.target.as_os_str() != "/", |this| {
+                .when(!is_last && segment.target != *Path::new("/"), |this| {
                     this.child(div().text_color(muted).child("/"))
                 })
         }))
@@ -737,7 +779,7 @@ mod tests {
     fn seg(label: &str, target: &str) -> Segment {
         Segment {
             label: label.to_string(),
-            target: PathBuf::from(target),
+            target: PathBuf::from(target).into(),
         }
     }
 

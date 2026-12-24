@@ -1,0 +1,859 @@
+// SPDX-License-Identifier: MIT
+//! Opening archives as folders (T-6.1.1, T-6.1.2): the app's one mount
+//! table, and the ways a panel comes to stand inside an archive.
+//!
+//! Everything here that is `async` reads files: it runs on the core
+//! runtime, never on the UI thread (the mount table refuses to open
+//! anything there). `FileTable` starts it, keeps showing what it showed
+//! until the archive is open and listed, and only then goes there
+//! ([`Opened`] carries the listing).
+//!
+//! **Who keeps an archive open.** Each tab inside it, shown or hidden, and
+//! each viewer holds its own [`MountLease`]; the table closes the archive
+//! with the last one. A history entry holds none and opens it again.
+//!
+//! **Cancelling** ([`OpenTicket`]). One opening may mount several archives,
+//! one inside the other. The ticket cancels the mount that runs, by a token
+//! of its own, and keeps the next one from starting.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use duet_archive::{ArchiveLimits, Formats, has_extension};
+use duet_types::{EntryKind, ErrorKind, MountId, Scheme, UnixPathBuf, VPath, VfsError};
+use duet_vfs::mount::{CancelToken, MountOptions, OpenPhase, OpenProgress};
+use duet_vfs::{
+    DirEntry, FileSystem, ListFields, ListOpts, LocalFs, MountLease, MountTable, MountTableConfig,
+    Vfs,
+};
+use futures_util::StreamExt as _;
+use gpui::App;
+
+use crate::location::escape_for_display;
+
+/// What Enter opens as a folder by its name. Everything else is launched,
+/// the documents and packages that happen to be zip or ar files included
+/// (`.docx`, `.jar`, `.epub`, `.deb`, ...); Ctrl+PgDn enters those.
+const ENTER_EXTENSIONS: &[&str] = &["zip", "a", "ar"];
+
+/// Whether Enter opens a file of this name as a folder.
+pub(crate) fn enter_opens(name: &str) -> bool {
+    has_extension(Some(name), ENTER_EXTENSIONS)
+        || has_extension(Some(name), duet_archive::tar::EXTENSIONS)
+}
+
+/// What `[vfs]` in `settings.toml` allows.
+pub(crate) fn limits_from(settings: &duet_config::VfsSettings) -> (usize, ArchiveLimits) {
+    let default = ArchiveLimits::DEFAULT;
+    let max_members = settings.effective_archive_max_members();
+    let limits = ArchiveLimits {
+        max_members,
+        // Room for the folders the members' paths imply.
+        max_nodes: default.max_nodes.max(max_members.saturating_mul(2)),
+        max_total_size: settings.effective_archive_max_total_size(),
+        max_ratio: settings.effective_archive_max_ratio(),
+        ..default
+    };
+    (settings.effective_max_nesting(), limits)
+}
+
+/// The app's mount table. Cheap to clone.
+#[derive(Clone)]
+pub(crate) struct Archives {
+    vfs: Vfs,
+    formats: Arc<Formats>,
+}
+
+impl gpui::Global for Archives {}
+
+/// Where to go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Destination {
+    /// The root of the archive in this file.
+    Container(VPath),
+    /// A folder inside an archive the tab knew before (history, a new tab,
+    /// a breadcrumb). If it is gone, its nearest folder that is not.
+    Place(VPath),
+    /// A path the user typed or bookmarked: a folder on disk, an archive,
+    /// or a folder inside one.
+    Path(PathBuf),
+}
+
+/// An archive open and listed at `at`.
+pub(crate) struct Opened {
+    pub(crate) lease: MountLease,
+    pub(crate) at: VPath,
+    pub(crate) stamp: ArchiveStamp,
+    pub(crate) entries: Vec<DirEntry>,
+}
+
+/// What the archive file on disk was when an archive in it was opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ArchiveStamp {
+    /// See [`device_under`].
+    pub(crate) device: Option<u64>,
+    /// `None` when it could not be told.
+    contents: Option<ContentsId>,
+}
+
+impl ArchiveStamp {
+    /// Whether the archive holds the same files as when `other` was taken:
+    /// it was opened again for a change of its mode or owner, say. `false`
+    /// when unknown.
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
+        self.contents.is_some() && self.contents == other.contents
+    }
+}
+
+/// What tells one content of a file from another, as the mount table has
+/// it but for the ctime, which a `chmod` moves too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentsId {
+    file: (u64, u64),
+    size: u64,
+    modified: (i64, i64),
+}
+
+impl ContentsId {
+    /// Blocking.
+    fn of(file: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(file).ok()?;
+        Some(ContentsId {
+            file: (meta.dev(), meta.ino()),
+            size: meta.size(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        })
+    }
+}
+
+/// Where an opening led. Handed over once, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Arrival {
+    Folder(PathBuf),
+    Archive(Opened),
+}
+
+/// Why an archive was not opened.
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    Cancelled,
+    /// The file is not an archive of a kind Duet knows.
+    NotAnArchive,
+    /// No such file, or no such folder in the archive.
+    Missing,
+    Failed(Box<VfsError>),
+}
+
+impl From<Box<VfsError>> for OpenError {
+    fn from(err: Box<VfsError>) -> Self {
+        match err.kind() {
+            ErrorKind::NotFound => OpenError::Missing,
+            _ => OpenError::Failed(err),
+        }
+    }
+}
+
+impl OpenError {
+    /// The notice for `name`, a file or path as the user knows it: one
+    /// whole message per case, ready to become Fluent messages (T-9.1.14).
+    /// `None` when there is nothing to say (the user cancelled).
+    pub(crate) fn message(&self, name: &str) -> Option<String> {
+        let name = escape_for_display(name);
+        Some(match self {
+            OpenError::Cancelled => return None,
+            OpenError::NotAnArchive => {
+                format!("\u{201c}{name}\u{201d} isn\u{2019}t an archive Duet can open.")
+            }
+            OpenError::Missing => format!("\u{201c}{name}\u{201d} no longer exists."),
+            OpenError::Failed(err) => match err.kind() {
+                ErrorKind::NeedsPassword | ErrorKind::BadPassword => format!(
+                    "\u{201c}{name}\u{201d} is password-protected. Duet can\u{2019}t open \
+                     password-protected archives yet."
+                ),
+                ErrorKind::Permission => {
+                    format!("You don\u{2019}t have permission to read \u{201c}{name}\u{201d}.")
+                }
+                ErrorKind::Retryable => {
+                    format!("\u{201c}{name}\u{201d} changed while Duet was opening it. Try again.")
+                }
+                ErrorKind::Space => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: there isn\u{2019}t enough \
+                     free disk space for its temporary copy."
+                ),
+                _ => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: {}",
+                    escape_for_display(err.message())
+                ),
+            },
+        })
+    }
+}
+
+/// What looking at an open archive again found.
+#[allow(clippy::large_enum_variant)] // handed over once
+pub(crate) enum Refreshed {
+    /// It is as it was.
+    Same,
+    /// It changed; this is the present one, at the same folder or, when
+    /// that is gone, the nearest one above it.
+    Reopened(Opened),
+    /// The file is gone: the nearest place that is not.
+    Gone {
+        to: Arrival,
+        /// Not only the file: its folder is gone too, or belongs to another
+        /// file system than it did, as when a drive is unmounted.
+        with_its_drive: bool,
+    },
+    /// It cannot be read now (half-written, say).
+    Unreadable(OpenError),
+}
+
+#[derive(Default)]
+enum Stage {
+    /// Nothing is being mounted right now.
+    #[default]
+    Idle,
+    Mounting(CancelToken),
+    Cancelled,
+}
+
+/// One opening, for its progress and to cancel it -- see the module
+/// documentation.
+#[derive(Clone, Default)]
+pub(crate) struct OpenTicket {
+    stage: Arc<Mutex<Stage>>,
+    progress: OpenProgress,
+}
+
+impl OpenTicket {
+    fn stage(&self) -> MutexGuard<'_, Stage> {
+        self.stage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stops the opening if it still runs. Safe on the UI thread.
+    pub(crate) fn cancel(&self) {
+        let mut stage = self.stage();
+        if let Stage::Mounting(token) = &*stage {
+            token.cancel();
+        }
+        *stage = Stage::Cancelled;
+    }
+
+    /// A fresh token for the next mount, or `Cancelled`.
+    fn begin(&self) -> Result<CancelToken, OpenError> {
+        let mut stage = self.stage();
+        if matches!(*stage, Stage::Cancelled) {
+            return Err(OpenError::Cancelled);
+        }
+        let token = CancelToken::new();
+        *stage = Stage::Mounting(token.clone());
+        Ok(token)
+    }
+
+    /// The mount is over; from here its token is left alone. Whether it was
+    /// not cancelled.
+    fn end(&self) -> bool {
+        let mut stage = self.stage();
+        if matches!(*stage, Stage::Cancelled) {
+            return false;
+        }
+        *stage = Stage::Idle;
+        true
+    }
+
+    /// How far it is, 0 to 100, for a format that says.
+    pub(crate) fn percent(&self) -> Option<u8> {
+        let now = self.progress.get()?;
+        if now.total == 0 || matches!(now.phase, OpenPhase::Copying) {
+            return None;
+        }
+        Some((now.done.saturating_mul(100) / now.total).min(100) as u8)
+    }
+}
+
+/// What `path` leads to on disk.
+enum OnDisk {
+    Folder,
+    /// The first component that is a file, and the names after it.
+    File(PathBuf, Vec<String>),
+    Missing,
+}
+
+/// Blocking.
+fn on_disk(path: &Path) -> Result<OnDisk, OpenError> {
+    let mut prefixes: Vec<&Path> = path.ancestors().collect();
+    prefixes.reverse();
+    // The whole path first: the ordinary case is one `stat`.
+    if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Ok(OnDisk::Folder);
+    }
+    for prefix in prefixes {
+        let meta = match std::fs::metadata(prefix) {
+            Ok(meta) => meta,
+            Err(err) => {
+                return match err.kind() {
+                    std::io::ErrorKind::NotFound => Ok(OnDisk::Missing),
+                    _ => Err(OpenError::Failed(Box::new(VfsError::from_io(err)))),
+                };
+            }
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        // Not a FIFO or a device: opening one could block forever.
+        if !meta.is_file() {
+            return Err(OpenError::NotAnArchive);
+        }
+        let rest = path.strip_prefix(prefix).unwrap_or(Path::new(""));
+        let rest = rest
+            .components()
+            .map(|c| c.as_os_str().to_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>();
+        return Ok(match rest {
+            Some(rest) => OnDisk::File(prefix.to_path_buf(), rest),
+            None => OnDisk::Missing,
+        });
+    }
+    Ok(OnDisk::Missing)
+}
+
+/// The root folder of the archive `mount`.
+fn root_of(mount: MountId) -> VPath {
+    VPath::new(mount, UnixPathBuf::root())
+}
+
+impl Archives {
+    pub(crate) fn new(
+        config: MountTableConfig,
+        limits: ArchiveLimits,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        let table = MountTable::with_runtime(config, runtime);
+        table.register_root(MountId::local(), Arc::new(LocalFs));
+        let formats = Formats::builtin();
+        if let Err(err) = formats.register_all(&table, limits) {
+            tracing::error!(target: "duet_ui::archives", "archive formats not registered: {err}");
+        }
+        Archives {
+            vfs: Vfs::new(table),
+            formats: Arc::new(formats),
+        }
+    }
+
+    /// The app's mount table; made here, with the default settings, if
+    /// `run` installed none (as in a test).
+    pub(crate) fn current(runtime: &tokio::runtime::Handle, cx: &mut App) -> Self {
+        if let Some(installed) = cx.try_global::<Self>() {
+            return installed.clone();
+        }
+        let config = MountTableConfig {
+            // No default cache directory: this is a test.
+            spill_root: None,
+            ..MountTableConfig::default()
+        };
+        let archives = Self::new(config, ArchiveLimits::DEFAULT, runtime.clone());
+        cx.set_global(archives.clone());
+        archives
+    }
+
+    /// Removes what crashed instances left of their temporary copies.
+    pub(crate) fn sweep(&self, runtime: &tokio::runtime::Handle) {
+        let table = self.table().clone();
+        runtime.spawn_blocking(move || match table.sweep_stale_spills() {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(target: "duet_ui::archives", "removed {n} stale temporary copies"),
+            Err(err) => {
+                tracing::warn!(target: "duet_ui::archives", "stale temporary copies not removed: {err}");
+            }
+        });
+    }
+
+    pub(crate) fn table(&self) -> &MountTable {
+        self.vfs.table()
+    }
+
+    /// Goes to `to`.
+    pub(crate) async fn open(
+        &self,
+        to: Destination,
+        ticket: &OpenTicket,
+    ) -> Result<Arrival, OpenError> {
+        match to {
+            Destination::Container(file) => {
+                let lease = self.container(&file, ticket).await?;
+                let at = root_of(lease.id().clone());
+                self.listed(lease, at).await.map(Arrival::Archive)
+            }
+            Destination::Place(at) => self.place(&at, ticket).await.map(Arrival::Archive),
+            Destination::Path(path) => self.path(path, ticket).await,
+        }
+    }
+
+    /// Whether `file` holds an archive Duet knows, whatever its name.
+    pub(crate) async fn is_archive(&self, file: &VPath) -> bool {
+        let named_so = self.formats.detect(&[], file.inner().file_name()).is_some();
+        self.detect(file).await.is_ok() && (!named_so || self.begins_like_one(file).await)
+    }
+
+    /// Whether the first bytes of `file` are an archive's, whatever its name
+    /// says. `false` too when they cannot be read.
+    async fn begins_like_one(&self, file: &VPath) -> bool {
+        use tokio::io::AsyncReadExt as _;
+        let Ok(reader) = self.vfs.open_read(file).await else {
+            return false;
+        };
+        let mut head = Vec::new();
+        let limit = self.formats.probe_len() as u64;
+        if reader.take(limit).read_to_end(&mut head).await.is_err() {
+            return false;
+        }
+        // bzip2 is known by its name alone to `Formats`.
+        head.starts_with(b"BZh") || self.formats.detect(&head, None).is_some()
+    }
+
+    async fn detect(&self, file: &VPath) -> Result<Scheme, OpenError> {
+        // Detection asks what the file's own mount can do, which the router
+        // knows only while that mount is open.
+        let _held = self
+            .table()
+            .mount_with(file.mount(), "opening", MountOptions::default())
+            .await?;
+        // A FIFO or a device is not opened: that could block forever.
+        if self.vfs.stat(file, true).await?.kind != EntryKind::File {
+            return Err(OpenError::NotAnArchive);
+        }
+        let scheme = self
+            .formats
+            .detect_at(&self.vfs, file)
+            .await?
+            .ok_or(OpenError::NotAnArchive)?;
+        Scheme::new(scheme).map_err(|_| OpenError::NotAnArchive)
+    }
+
+    async fn container(&self, file: &VPath, ticket: &OpenTicket) -> Result<MountLease, OpenError> {
+        let scheme = self.detect(file).await?;
+        let id = MountId::Nested {
+            scheme,
+            parent: Arc::new(file.clone()),
+        };
+        match self.mount(&id, ticket).await {
+            // Only its name said so.
+            Err(OpenError::Failed(err))
+                if err.kind() == ErrorKind::Fatal && !self.begins_like_one(file).await =>
+            {
+                tracing::info!(target: "duet_ui::archives", "not an archive: {err}");
+                Err(OpenError::NotAnArchive)
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) async fn mount(
+        &self,
+        id: &MountId,
+        ticket: &OpenTicket,
+    ) -> Result<MountLease, OpenError> {
+        let options = MountOptions {
+            cancel: ticket.begin()?,
+            progress: Some(ticket.progress.clone()),
+            ..MountOptions::default()
+        };
+        let mounted = self.table().mount_with(id, "tab", options).await;
+        match (mounted, ticket.end()) {
+            (Ok(lease), true) => Ok(lease),
+            (_, false) => Err(OpenError::Cancelled),
+            (Err(err), true) => Err(err.into()),
+        }
+    }
+
+    async fn listed(&self, lease: MountLease, at: VPath) -> Result<Opened, OpenError> {
+        let entries = list(&lease, &at).await?;
+        let stamp = self.stamp(&lease, &at).await;
+        Ok(Opened {
+            lease,
+            at,
+            stamp,
+            entries,
+        })
+    }
+
+    async fn stamp(&self, lease: &MountLease, at: &VPath) -> ArchiveStamp {
+        let contents = async {
+            let file = crate::location::container_on_disk(at)?;
+            let look = tokio::task::spawn_blocking(move || ContentsId::of(&file));
+            let contents = look.await.ok()??;
+            // Afterwards: only then is it of the version `lease` shows.
+            let current = self.table().is_current(lease).await;
+            current.unwrap_or(false).then_some(contents)
+        };
+        ArchiveStamp {
+            contents: contents.await,
+            device: device_under(at).await,
+        }
+    }
+
+    /// The folder `at`, or the nearest one above it in the same archive.
+    async fn place(&self, at: &VPath, ticket: &OpenTicket) -> Result<Opened, OpenError> {
+        let lease = self.mount(at.mount(), ticket).await?;
+        let at = duet_vfs::mount::canonical_path(at)?;
+        let (at, entries) = list_nearest(&lease, at).await?;
+        let stamp = self.stamp(&lease, &at).await;
+        Ok(Opened {
+            lease,
+            at,
+            stamp,
+            entries,
+        })
+    }
+
+    async fn path(&self, path: PathBuf, ticket: &OpenTicket) -> Result<Arrival, OpenError> {
+        let look = path.clone();
+        let found = tokio::task::spawn_blocking(move || on_disk(&look))
+            .await
+            .map_err(|_| OpenError::Cancelled)??;
+        let (file, rest) = match found {
+            OnDisk::Folder => return Ok(Arrival::Folder(path)),
+            OnDisk::Missing => return Err(OpenError::Missing),
+            OnDisk::File(file, rest) => (file, rest),
+        };
+        let mut lease = self.container(&container_path(&file)?, ticket).await?;
+        let mut at = root_of(lease.id().clone());
+        for name in rest {
+            at = at.join(&name).map_err(|_| OpenError::Missing)?;
+            match lease.fs().stat(&at, true).await?.kind {
+                EntryKind::Directory => {}
+                EntryKind::File => {
+                    // An archive in the archive. `lease` is held until the
+                    // inner one is open.
+                    lease = self.container(&at, ticket).await?;
+                    at = root_of(lease.id().clone());
+                }
+                _ => return Err(OpenError::Missing),
+            }
+        }
+        self.listed(lease, at).await.map(Arrival::Archive)
+    }
+
+    /// Whether the archive `lease` shows changed on disk, and what `at` is
+    /// now.
+    /// `device` is what [`device_under`] said when it was opened.
+    pub(crate) async fn refresh(
+        &self,
+        lease: &MountLease,
+        at: &VPath,
+        device: Option<u64>,
+    ) -> Refreshed {
+        let ticket = OpenTicket::default();
+        let err = match self.table().refresh(lease).await {
+            Ok(true) => return Refreshed::Same,
+            Ok(false) => match self.place(at, &ticket).await {
+                Ok(opened) => return Refreshed::Reopened(opened),
+                Err(err) => err,
+            },
+            Err(err) => err.into(),
+        };
+        match err {
+            OpenError::Missing => {
+                let to = self.nearest_outside(at).await;
+                let with_its_drive = drive_gone(at, device).await;
+                Refreshed::Gone { to, with_its_drive }
+            }
+            err => Refreshed::Unreadable(err),
+        }
+    }
+
+    /// The nearest place that can be shown around the archive `at` is in:
+    /// a folder of the archive around it, or the folder on disk.
+    async fn nearest_outside(&self, at: &VPath) -> Arrival {
+        let mut at = at.clone();
+        loop {
+            let Some(container) = at.mount().parent() else {
+                return Arrival::Folder(PathBuf::from("/"));
+            };
+            let folder = container.parent().unwrap_or_else(|| container.clone());
+            if let Ok(dir) = duet_vfs::local::local_path(&folder) {
+                return Arrival::Folder(nearest_folder(dir).await);
+            }
+            if let Ok(opened) = self.place(&folder, &OpenTicket::default()).await {
+                return Arrival::Archive(opened);
+            }
+            at = folder;
+        }
+    }
+
+    /// Waits until nothing keeps an archive in one of `files` open, so the
+    /// drive holding them can be unmounted; at most `limit`.
+    /// A file may be a typed path that goes on inside its archive.
+    pub(crate) async fn wait_closed(&self, files: &[PathBuf], limit: Duration) {
+        let on = |id: &MountId| {
+            crate::location::container_on_disk(&root_of(id.clone()))
+                .is_some_and(|archive| files.iter().any(|file| file.starts_with(&archive)))
+        };
+        let closed = async {
+            loop {
+                // In this order: an opening that ends well is among the
+                // live ones before it is no longer in progress.
+                self.table().idle(on).await;
+                if !self.table().live().iter().any(|mount| on(&mount.id)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let _ = tokio::time::timeout(limit, closed).await;
+    }
+
+    /// The end of the app: removes the temporary copies. Blocking, off the
+    /// UI thread; the windows are gone. A viewer's thread may still be
+    /// letting go of its archive: that is given a moment before what is
+    /// left is reported (in a debug build).
+    pub(crate) fn shut_down(&self) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let in_use = || !self.table().busy().is_empty() || !self.table().live().is_empty();
+        while in_use() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(report) = self.table().leak_report() {
+            tracing::warn!(target: "duet_ui::archives", "{report}");
+        }
+        self.table().shutdown();
+    }
+}
+
+/// `dir`, or the nearest folder above it that can be listed.
+async fn nearest_folder(dir: PathBuf) -> PathBuf {
+    tokio::task::spawn_blocking(move || {
+        let found = dir.ancestors().find(|dir| std::fs::read_dir(dir).is_ok());
+        found.unwrap_or(&dir).to_path_buf()
+    })
+    .await
+    .unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+/// The device of the folder holding the archive file on disk that `at` is
+/// in.
+pub(crate) async fn device_under(at: &VPath) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    let folder = crate::location::container_on_disk(at)?
+        .parent()?
+        .to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::metadata(folder).ok().map(|m| m.dev()))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Whether the archive file on disk that `at` is in is gone because what
+/// holds it is.
+async fn drive_gone(at: &VPath, device: Option<u64>) -> bool {
+    let Some(file) = crate::location::container_on_disk(at) else {
+        return false;
+    };
+    let there = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(file).is_ok());
+    if there.await.unwrap_or(true) {
+        return false;
+    }
+    let now = device_under(at).await;
+    now.is_none() || (device.is_some() && now != device)
+}
+
+/// `file` as the mount table names it.
+pub(crate) fn container_path(file: &Path) -> Result<VPath, OpenError> {
+    crate::file_table::local_vpath(file).map_err(|_| {
+        OpenError::Failed(Box::new(VfsError::new(
+            ErrorKind::Fatal,
+            "its path is not valid UTF-8. Rename the file or its folder first.",
+        )))
+    })
+}
+
+/// The entries of `at`, a folder in the archive `lease` keeps open.
+pub(crate) async fn list(lease: &MountLease, at: &VPath) -> Result<Vec<DirEntry>, Box<VfsError>> {
+    let options = ListOpts {
+        fields: ListFields::MODIFIED | ListFields::MODE,
+        follow_symlinks: false,
+    };
+    let mut stream = lease.fs().read_dir(at, options);
+    let mut entries = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        entries.extend(chunk?);
+    }
+    Ok(entries)
+}
+
+/// [`list`] of `at`, or of the nearest folder above it when it is gone.
+pub(crate) async fn list_nearest(
+    lease: &MountLease,
+    mut at: VPath,
+) -> Result<(VPath, Vec<DirEntry>), Box<VfsError>> {
+    loop {
+        match list(lease, &at).await {
+            Ok(entries) => return Ok((at, entries)),
+            Err(err) => match (err.kind(), at.parent()) {
+                (ErrorKind::NotFound | ErrorKind::Conflict, Some(up)) => at = up,
+                _ => return Err(err),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_opens_archives_and_not_documents_that_are_zips() {
+        for name in [
+            "a.zip",
+            "A.ZIP",
+            "lib.a",
+            "x.ar",
+            "a.tar",
+            "a.tar.gz",
+            "a.tgz",
+            "a.tar.bz2",
+            "a.tar.xz",
+            "a.tar.zst",
+        ] {
+            assert!(enter_opens(name), "{name}");
+        }
+        for name in [
+            "a.jar",
+            "a.docx",
+            "a.odt",
+            "a.epub",
+            "a.cbz",
+            "a.apk",
+            "a.deb",
+            "a.gz",
+            "zip",
+            "a.zip.txt",
+            "a",
+        ] {
+            assert!(!enter_opens(name), "{name}");
+        }
+    }
+
+    /// An empty zip in a folder of its own, and a table to open it with.
+    fn fixture(runtime: &tokio::runtime::Runtime) -> (tempfile::TempDir, VPath, Archives) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("a.zip");
+        let mut empty = b"PK\x05\x06".to_vec();
+        empty.resize(22, 0);
+        std::fs::write(&file, empty).unwrap();
+        let config = MountTableConfig {
+            spill_root: Some(dir.path().join("cache")),
+            ..MountTableConfig::default()
+        };
+        let archives = Archives::new(config, ArchiveLimits::DEFAULT, runtime.handle().clone());
+        let file = container_path(&file).unwrap();
+        (dir, file, archives)
+    }
+
+    fn opened(result: Result<Arrival, OpenError>) -> Opened {
+        match result.unwrap() {
+            Arrival::Archive(opened) => opened,
+            Arrival::Folder(dir) => panic!("at {}", dir.display()),
+        }
+    }
+
+    #[test]
+    fn the_settings_reach_the_mount_table() {
+        let default = limits_from(&duet_config::VfsSettings::default());
+        assert_eq!(default.0, duet_vfs::mount::DEFAULT_MAX_NESTING);
+        assert_eq!(default.1, ArchiveLimits::DEFAULT);
+        let (nesting, limits) = limits_from(&duet_config::VfsSettings {
+            max_nesting: 2,
+            archive_max_members: 2_000_000,
+            archive_max_total_size: 7 << 20,
+            archive_max_ratio: 20,
+        });
+        assert_eq!(nesting, 2);
+        assert_eq!(limits.max_members, 2_000_000);
+        assert_eq!(limits.max_nodes, 4_000_000);
+        assert_eq!(limits.max_total_size, 7 << 20);
+        assert_eq!(limits.max_ratio, 20);
+    }
+
+    /// The limits' own idea of the settings' maxima, for the error text.
+    #[test]
+    fn the_settings_maxima_are_the_ones_the_errors_know() {
+        let (_, limits) = limits_from(&duet_config::VfsSettings {
+            archive_max_members: u64::MAX,
+            archive_max_ratio: u64::MAX,
+            ..Default::default()
+        });
+        assert_eq!(limits.max_members, ArchiveLimits::MOST_MEMBERS);
+        assert_eq!(limits.max_ratio, ArchiveLimits::MOST_RATIO);
+    }
+
+    /// Cancelled before it starts, nothing is opened; cancelled once it is
+    /// open, whoever has it can go on reading.
+    #[test]
+    fn a_ticket_cancels_only_an_opening_still_running() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (_dir, file, archives) = fixture(&runtime);
+        runtime.block_on(async {
+            let ticket = OpenTicket::default();
+            ticket.cancel();
+            let result = archives
+                .open(Destination::Container(file.clone()), &ticket)
+                .await;
+            assert!(matches!(result, Err(OpenError::Cancelled)));
+            assert!(archives.table().live().is_empty());
+
+            let ticket = OpenTicket::default();
+            let result = archives.open(Destination::Container(file), &ticket).await;
+            let open = opened(result);
+            ticket.cancel();
+            assert_eq!(list(&open.lease, &open.at).await.unwrap().len(), 0);
+        });
+    }
+
+    /// What a tab was asked to open may be a folder in the archive, as
+    /// typed: the archive is still what keeps the drive busy.
+    #[test]
+    fn waiting_for_an_archive_to_close_goes_by_its_file() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (dir, file, archives) = fixture(&runtime);
+        let ticket = OpenTicket::default();
+        let result = runtime.block_on(archives.open(Destination::Container(file), &ticket));
+        let open = opened(result);
+        let dir = dir.path().canonicalize().unwrap();
+        let limit = Duration::from_millis(150);
+        for (typed, waits) in [
+            ("a.zip", true),
+            ("a.zip/docs", true),
+            ("a.zip2", false),
+            ("", false),
+        ] {
+            let started = Instant::now();
+            runtime.block_on(archives.wait_closed(&[dir.join(typed)], limit));
+            assert_eq!(started.elapsed() >= limit, waits, "{typed}");
+        }
+        drop(open);
+    }
+
+    /// Quitting waits a moment for a viewer still closing its archive, and
+    /// leaves no temporary copies.
+    #[test]
+    fn shutting_down_leaves_nothing_behind() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (dir, file, archives) = fixture(&runtime);
+        let ticket = OpenTicket::default();
+        let result = runtime.block_on(archives.open(Destination::Container(file), &ticket));
+        let open = opened(result);
+        // A viewer's thread that is a little late.
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(open);
+        });
+        archives.shut_down();
+        assert!(archives.table().live().is_empty());
+        late.join().unwrap();
+        let left = std::fs::read_dir(dir.path().join("cache")).map_or(0, Iterator::count);
+        assert_eq!(left, 0);
+    }
+}

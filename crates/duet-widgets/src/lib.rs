@@ -16,6 +16,7 @@
 //! T-4.1.3 adds [`compat`], a shim for the specific upstream APIs that
 //! have already shown signs of being awkward or churn-prone (ADR-003).
 
+pub mod assets;
 pub mod compat;
 pub mod dialog;
 pub mod input;

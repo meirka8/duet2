@@ -386,10 +386,7 @@ impl ZipFormat {
         let dir = self.find_directory(&mut r, size).await?;
         let limits = *out.limits();
         if dir.entries > limits.max_members {
-            return Err(fatal(format!(
-                "the archive claims {} members, more than {} (vfs.archive_max_members)",
-                dir.entries, limits.max_members
-            )));
+            return Err(limits.over_members());
         }
         if dir.entries > dir.size / CDH_LEN as u64 {
             return Err(corrupt(

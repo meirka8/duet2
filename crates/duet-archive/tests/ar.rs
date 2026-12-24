@@ -384,7 +384,10 @@ async fn member_count_bombs_are_refused() {
     let err = parse_with(&ar_bsd(&members), limits).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Fatal);
     assert!(
-        err.to_string().contains("(vfs.archive_max_members)"),
+        err.to_string().contains(
+            "it has more than 1000 entries. To open it, raise archive_max_members \
+             under [vfs] in settings.toml, then restart Duet."
+        ),
         "{err}"
     );
     // A flood of skipped symbol tables counts too.
@@ -394,7 +397,10 @@ async fn member_count_bombs_are_refused() {
     }
     let err = parse_with(&bytes, limits).await.unwrap_err();
     assert!(
-        err.to_string().contains("(vfs.archive_max_members)"),
+        err.to_string().contains(
+            "it has more than 1000 entries. To open it, raise archive_max_members \
+             under [vfs] in settings.toml, then restart Duet."
+        ),
         "{err}"
     );
 }
@@ -409,7 +415,10 @@ async fn the_total_declared_size_is_capped() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("(vfs.archive_max_total_size)"),
+        err.to_string().contains(
+            "it unpacks to more than 5 bytes. To open it, raise archive_max_total_size \
+             under [vfs] in settings.toml, then restart Duet."
+        ),
         "{err}"
     );
 }
