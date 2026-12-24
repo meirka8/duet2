@@ -18,13 +18,25 @@ workspace = true
 duet-types = { path = "../duet-types" }
 duet-vfs = { path = "../duet-vfs" }
 async-trait.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "rt"] }
 futures-core.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
+# zip (T-6.1.3): the central directory is read by hand (`src/zip/`); these
+# are the member decoders. All three were already in the dependency graph
+# (gpui's http stack), so no new crate enters it. `flate2` on its default
+# pure-Rust backend (miniz_oxide).
+flate2 = "1.1"
+crc32fast = "1.5"
+deflate64 = "0.1.12"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util"] }
 tempfile = "3.12"
 proptest.workspace = true
+criterion.workspace = true
 duet-vfs = { path = "../duet-vfs", features = ["test-backends", "conformance"] }
+
+[[bench]]
+name = "zip_list"
+harness = false
