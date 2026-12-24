@@ -8,9 +8,8 @@
 //! decoded pixels (at most [`MAX_DECODED`]) and what the decoder keeps
 //! besides. Of an SVG only the text ([`MAX_SVG_TEXT`]) and the canvas
 //! ([`MAX_SIDE`]) are limited. What `usvg` and `resvg` make of that text
-//! is not, and cannot be told from it: a small one written for the purpose
-//! can take any amount of memory or time, or run out of stack, which ends
-//! the program (see `known_issues.md`).
+//! is not, and cannot be told from it, so [`decode_svg`] is only ever run
+//! in a process of its own: see `svg_helper`.
 
 use std::io::Read as _;
 use std::sync::Arc;
@@ -19,8 +18,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use resvg::tiny_skia::{Pixmap, Transform};
 use usvg::roxmltree;
 
+use crate::svg_helper::{Fit, Refusal};
+
 /// The longest side of what is handed to the GPU.
-const MAX_SIDE: u32 = 4096;
+pub(crate) const MAX_SIDE: u32 = 4096;
 
 /// The most pixels a bitmap may have: 134 megapixels, room for the 100 and
 /// 108 megapixel photos of today's cameras. 512 MiB as RGBA.
@@ -35,7 +36,7 @@ const MAX_DECODED: u64 = 512 << 20;
 const MAX_SMOOTH_PIXELS: u64 = 24_000_000;
 
 /// The most text an SVG may have, decompressed, with its embedded SVGs.
-const MAX_SVG_TEXT: usize = 64 << 20;
+pub(crate) const MAX_SVG_TEXT: usize = 64 << 20;
 
 /// The most elements and text nodes in an SVG (`usvg` allows as many).
 const MAX_SVG_NODES: u32 = 1_000_000;
@@ -43,26 +44,23 @@ const MAX_SVG_NODES: u32 = 1_000_000;
 /// A stack on which drawings nested as deep as `usvg` allows (1024 groups)
 /// do not run out; only what is used of it takes memory. References that
 /// go round in a circle run out of any stack.
-pub(super) const DECODE_STACK: usize = 64 << 20;
+pub(crate) const DECODE_STACK: usize = 64 << 20;
 
 /// A decoded picture, straight BGRA as `gpui` wants it.
 #[derive(Debug)]
-pub(super) struct Decoded {
-    pub(super) bgra: Vec<u8>,
-    pub(super) width: u32,
-    pub(super) height: u32,
+pub(crate) struct Decoded {
+    pub(crate) bgra: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
-/// Decodes `bytes`; the error is for the user.
-pub(super) fn decode(bytes: Vec<u8>, svg_by_name: bool) -> Result<Decoded, String> {
-    if svg_by_name || bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
-        decode_svg(&bytes)
-    } else {
-        decode_bitmap(bytes)
-    }
+/// Whether these bytes are to be drawn by `svg_helper`.
+pub(super) fn is_svg(bytes: &[u8], svg_by_name: bool) -> bool {
+    svg_by_name || bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml")
 }
 
-fn decode_bitmap(bytes: Vec<u8>) -> Result<Decoded, String> {
+/// Decodes anything but an SVG; the error is for the user.
+pub(super) fn decode_bitmap(bytes: Vec<u8>) -> Result<Decoded, String> {
     use image::ImageDecoder as _;
 
     let cannot_decode = |e: image::ImageError| match e {
@@ -111,22 +109,33 @@ fn decode_bitmap(bytes: Vec<u8>) -> Result<Decoded, String> {
     })
 }
 
-fn decode_svg(bytes: &[u8]) -> Result<Decoded, String> {
+/// Draws an SVG. It may take any amount of memory and time, or end the
+/// process: call this through `svg_helper` only.
+pub(crate) fn decode_svg(bytes: &[u8], fit: Fit) -> Result<Decoded, Refusal> {
     let budget = Arc::new(AtomicUsize::new(MAX_SVG_TEXT));
     let tree = parse_svg(bytes, &budget)?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
     if w <= 0.0 || h <= 0.0 {
-        return Err("Empty SVG".to_string());
+        return Err(Refusal::Empty);
     }
-    let scale = (MAX_SIDE as f32 / w.max(h)).min(1.0);
-    let side = |side: f32| ((side * scale).ceil() as u32).max(1);
-    let (width, height) = (side(w), side(h));
-    let mut pixmap =
-        Pixmap::new(width, height).ok_or_else(|| "Image too large to show".to_string())?;
+    let (width, height, scale, dx, dy) = match fit {
+        Fit::Own => {
+            let scale = (MAX_SIDE as f32 / w.max(h)).min(1.0);
+            let side = |side: f32| ((side * scale).ceil() as u32).max(1);
+            (side(w), side(h), scale, 0.0, 0.0)
+        }
+        Fit::Square(side) => {
+            let px = side as f32;
+            let scale = px / w.max(h);
+            let (dx, dy) = ((px - w * scale) / 2.0, (px - h * scale) / 2.0);
+            (side, side, scale, dx, dy)
+        }
+    };
+    let mut pixmap = Pixmap::new(width, height).ok_or(Refusal::TooComplex)?;
     resvg::render(
         &tree,
-        Transform::from_scale(scale, scale),
+        Transform::from_scale(scale, scale).post_translate(dx, dy),
         &mut pixmap.as_mut(),
     );
     let mut bgra = pixmap.take();
@@ -150,7 +159,7 @@ fn decode_svg(bytes: &[u8]) -> Result<Decoded, String> {
 /// `usvg` options under which a drawing cannot reach outside its own file.
 /// The defaults read any path an `<image>` or `<feImage>` names. (Fonts
 /// and stylesheets are not loaded from files either way.)
-pub(crate) fn self_contained_svg_options() -> usvg::Options<'static> {
+fn self_contained_svg_options() -> usvg::Options<'static> {
     let mut options = usvg::Options::default();
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     options
@@ -158,9 +167,9 @@ pub(crate) fn self_contained_svg_options() -> usvg::Options<'static> {
 
 /// Parses an SVG or SVGZ. `budget` is what is left of [`MAX_SVG_TEXT`] for
 /// it and the SVGs embedded in it as data URIs.
-fn parse_svg(data: &[u8], budget: &Arc<AtomicUsize>) -> Result<usvg::Tree, String> {
+fn parse_svg(data: &[u8], budget: &Arc<AtomicUsize>) -> Result<usvg::Tree, Refusal> {
     let mut options = self_contained_svg_options();
-    let exceeded = Arc::new(std::sync::OnceLock::<String>::new());
+    let exceeded = Arc::new(std::sync::OnceLock::<Refusal>::new());
     options.image_href_resolver.resolve_data = {
         let (budget, exceeded) = (budget.clone(), exceeded.clone());
         Box::new(move |mime, data, _| {
@@ -177,40 +186,34 @@ fn parse_svg(data: &[u8], budget: &Arc<AtomicUsize>) -> Result<usvg::Tree, Strin
             options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
             match parse_svg_with(&data, &budget, &options) {
                 Ok(tree) => Some(usvg::ImageKind::SVG(tree)),
-                Err(SvgError::Invalid) => None,
-                Err(SvgError::TooLarge(message)) => {
-                    let _ = exceeded.set(message);
+                Err(Refusal::Invalid) => None,
+                Err(refusal) => {
+                    let _ = exceeded.set(refusal);
                     None
                 }
             }
         })
     };
-    let tree = parse_svg_with(data, budget, &options).map_err(|e| match e {
-        SvgError::Invalid => "Not a valid SVG".to_string(),
-        SvgError::TooLarge(message) => message,
-    })?;
+    let tree = parse_svg_with(data, budget, &options)?;
     match exceeded.get() {
-        Some(message) => Err(message.clone()),
+        Some(refusal) => Err(*refusal),
         None => Ok(tree),
     }
 }
 
-enum SvgError {
-    Invalid,
-    TooLarge(String),
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has begun to unpack and parse an SVG.
+    static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_svg_with(
     data: &[u8],
     budget: &AtomicUsize,
     options: &usvg::Options,
-) -> Result<usvg::Tree, SvgError> {
-    let too_large = || {
-        SvgError::TooLarge(format!(
-            "Image too large to show: the SVG has more than {} MiB of text",
-            MAX_SVG_TEXT >> 20
-        ))
-    };
+) -> Result<usvg::Tree, Refusal> {
+    #[cfg(test)]
+    PARSED.set(PARSED.get() + 1);
     let left = budget.load(Ordering::Relaxed);
     let inflated;
     let data = if data.starts_with(&[0x1f, 0x8b]) {
@@ -218,7 +221,7 @@ fn parse_svg_with(
         flate2::read::GzDecoder::new(data)
             .take(left as u64 + 1)
             .read_to_end(&mut text)
-            .map_err(|_| SvgError::Invalid)?;
+            .map_err(|_| Refusal::Invalid)?;
         inflated = text;
         inflated.as_slice()
     } else {
@@ -228,7 +231,7 @@ fn parse_svg_with(
     // A cut-off character at the limit must not read as "not valid".
     let spent = data.len().saturating_add(entity_expansion(data));
     if spent > left {
-        return Err(too_large());
+        return Err(Refusal::TooMuchText);
     }
     budget.store(left - spent, Ordering::Relaxed);
     let xml_options = roxmltree::ParsingOptions {
@@ -236,18 +239,14 @@ fn parse_svg_with(
         nodes_limit: MAX_SVG_NODES,
     };
     let doc =
-        roxmltree::Document::parse_with_options(text.map_err(|_| SvgError::Invalid)?, xml_options)
+        roxmltree::Document::parse_with_options(text.map_err(|_| Refusal::Invalid)?, xml_options)
             .map_err(|e| match e {
-                roxmltree::Error::NodesLimitReached => {
-                    SvgError::TooLarge("Image too complex to show".to_string())
-                }
-                _ => SvgError::Invalid,
-            })?;
+            roxmltree::Error::NodesLimitReached => Refusal::TooComplex,
+            _ => Refusal::Invalid,
+        })?;
     usvg::Tree::from_xmltree(&doc, options).map_err(|e| match e {
-        usvg::Error::ElementsLimitReached => {
-            SvgError::TooLarge("Image too complex to show".to_string())
-        }
-        _ => SvgError::Invalid,
+        usvg::Error::ElementsLimitReached => Refusal::TooComplex,
+        _ => Refusal::Invalid,
     })
 }
 
@@ -351,6 +350,11 @@ mod tests {
 
     use std::io::Write as _;
 
+    /// In this process: only for drawings known to do no harm.
+    fn draw(bytes: Vec<u8>) -> Result<Decoded, Refusal> {
+        decode_svg(&bytes, Fit::Own)
+    }
+
     fn gzip(data: impl Fn(&mut dyn std::io::Write)) -> Vec<u8> {
         let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         data(&mut out);
@@ -444,16 +448,16 @@ mod tests {
             ("png", png_header(22_000, 22_000)),
             ("gif", gif_header(22_000, 22_000)),
         ] {
-            let error = decode(bytes, false).unwrap_err();
+            let error = decode_bitmap(bytes).unwrap_err();
             assert_eq!(
                 error, "Image too large to show: 22000 \u{d7} 22000 pixels (484 megapixels)",
                 "{name}"
             );
         }
         // 100 megapixels are not "too large": this one is only cut short.
-        let error = decode(png_header(12_000, 9_000), false).unwrap_err();
+        let error = decode_bitmap(png_header(12_000, 9_000)).unwrap_err();
         assert!(error.starts_with("Can't decode image"), "{error}");
-        assert_eq!(decode(gif_header(30, 20), false).unwrap().width, 30);
+        assert_eq!(decode_bitmap(gif_header(30, 20)).unwrap().width, 30);
     }
 
     #[test]
@@ -463,7 +467,7 @@ mod tests {
             let gray = image::GrayImage::from_pixel(w, h, image::Luma([90]));
             let mut png = std::io::Cursor::new(Vec::new());
             gray.write_to(&mut png, image::ImageFormat::Png).unwrap();
-            let picture = decode(png.into_inner(), false).unwrap();
+            let picture = decode_bitmap(png.into_inner()).unwrap();
             assert_eq!((picture.width, picture.height), (4096, h * 4096 / w));
             assert_eq!(middle(&picture), [90, 90, 90, 255]);
         }
@@ -488,7 +492,7 @@ mod tests {
                  url('{path}') }}</style><text y='8' font-family='x'>x</text>"
             ),
         ] {
-            let picture = decode(svg(&body), true).unwrap();
+            let picture = draw(svg(&body)).unwrap();
             assert_eq!(middle(&picture)[3], 0, "drew {path} for {body}");
         }
     }
@@ -505,14 +509,14 @@ mod tests {
             ))
         };
         let blue = svg("<rect width='8' height='8' fill='#00f'/>");
-        let picture = decode(embed(blue), true).unwrap();
+        let picture = draw(embed(blue)).unwrap();
         assert_eq!(middle(&picture), [255, 0, 0, 255]);
 
         let nested = svg(&format!(
             "<image width='8' height='8' href='{}'/>",
             other.display()
         ));
-        let picture = decode(embed(nested), true).unwrap();
+        let picture = draw(embed(nested)).unwrap();
         assert_eq!(middle(&picture)[3], 0);
     }
 
@@ -520,22 +524,22 @@ mod tests {
     fn an_svgz_that_inflates_without_end_is_refused() {
         let bomb = svgz_bomb(200);
         assert!(bomb.len() < 2 << 20);
-        let error = decode(bomb, true).unwrap_err();
-        assert!(error.starts_with("Image too large to show"), "{error}");
+        let error = draw(bomb).unwrap_err();
+        assert_eq!(error, Refusal::TooMuchText);
 
         // The same hidden in an embedded image, in several pieces.
         let part = base64(&svgz_bomb(40));
         let image =
             format!("<image width='8' height='8' href='data:image/svg+xml;base64,{part}'/>");
-        let error = decode(svg(&image.repeat(3)), true).unwrap_err();
-        assert!(error.starts_with("Image too large to show"), "{error}");
+        let error = draw(svg(&image.repeat(3))).unwrap_err();
+        assert_eq!(error, Refusal::TooMuchText);
 
         // An ordinary one shows.
         let small = gzip(|out| {
             out.write_all(&svg("<rect width='8' height='8' fill='#0f0'/>"))
                 .unwrap();
         });
-        assert_eq!(middle(&decode(small, true).unwrap()), [0, 255, 0, 255]);
+        assert_eq!(middle(&draw(small).unwrap()), [0, 255, 0, 255]);
     }
 
     #[test]
@@ -547,8 +551,8 @@ mod tests {
         };
         let long = "x".repeat(1 << 20);
         let body = format!("<desc>{}</desc>", "&a;".repeat(1000));
-        let error = decode(with(&format!("<!ENTITY a '{long}'>"), &body), true).unwrap_err();
-        assert!(error.starts_with("Image too large to show"), "{error}");
+        let error = draw(with(&format!("<!ENTITY a '{long}'>"), &body)).unwrap_err();
+        assert_eq!(error, Refusal::TooMuchText);
 
         // The same where the last value holds what looks like its end.
         let tricks = format!(
@@ -557,17 +561,14 @@ mod tests {
             "&a;".repeat(200)
         );
         let body = format!("<desc>{}</desc>", "&b;".repeat(1000));
-        let error = decode(with(&tricks, &body), true).unwrap_err();
-        assert!(error.starts_with("Image too large to show"), "{error}");
+        let error = draw(with(&tricks, &body)).unwrap_err();
+        assert_eq!(error, Refusal::TooMuchText);
 
         // As drawing programs use them.
-        let picture = decode(
-            with(
-                "<!ENTITY red '#f00'>",
-                "<desc>a &amp; b</desc><rect width='8' height='8' fill='&red;'/>",
-            ),
-            true,
-        )
+        let picture = draw(with(
+            "<!ENTITY red '#f00'>",
+            "<desc>a &amp; b</desc><rect width='8' height='8' fill='&red;'/>",
+        ))
         .unwrap();
         assert_eq!(middle(&picture), [0, 0, 255, 255]);
     }
@@ -590,8 +591,8 @@ mod tests {
             )));
             // Before, the whole drawing counted as declared.
             assert!(entity_expansion(&data) < 600_000, "{later}");
-            let result = decode(data, true);
-            assert!(result.is_ok(), "{later}: {:?}", result.unwrap_err());
+            let result = draw(data);
+            assert!(result.is_ok(), "{later}: {:?}", result.err());
         }
     }
 
@@ -640,11 +641,8 @@ mod tests {
                     }),
                     "a poor test: {before} {id} {inside}"
                 );
-                let error = decode(data, true).unwrap_err();
-                assert!(
-                    error.starts_with("Image too large to show"),
-                    "{before} {id} {inside}: {error}"
-                );
+                let error = draw(data).unwrap_err();
+                assert_eq!(error, Refusal::TooMuchText, "{before} {id} {inside}");
             }
         }
     }
@@ -660,27 +658,19 @@ mod tests {
         ] {
             let mut data = format!("<!DOCTYPE svg [<!ENTITY a SYSTEM '{path}'>]>").into_bytes();
             data.extend(svg("&a;"));
-            assert_eq!(decode(data, true).unwrap_err(), "Not a valid SVG");
+            assert_eq!(draw(data).unwrap_err(), Refusal::Invalid);
         }
     }
 
     #[test]
     fn a_refused_embedded_image_is_not_unpacked_for_every_use_of_it() {
-        let image = |uses: usize| {
-            svg(&format!(
-                "<image id='i' width='8' height='8' href='data:image/svg+xml;base64,{}'/>{}",
-                base64(&svgz_bomb(80)),
-                "<use href='#i'/>".repeat(uses)
-            ))
-        };
-        let time = |bytes| {
-            let started = std::time::Instant::now();
-            let error = decode(bytes, true).unwrap_err();
-            assert!(error.starts_with("Image too large to show"), "{error}");
-            started.elapsed()
-        };
-        let once = time(image(0));
-        assert!(time(image(20)) < once * 6);
+        let image = svg(&format!(
+            "<image id='i' width='8' height='8' href='data:image/svg+xml;base64,{}'/>{}",
+            base64(&svgz_bomb(80)),
+            "<use href='#i'/>".repeat(20)
+        ));
+        assert_eq!(draw(image).unwrap_err(), Refusal::TooMuchText);
+        assert_eq!(PARSED.get(), 2, "the drawing, and the image in it once");
     }
 
     /// Peak memory of one file, in a process of its own:
@@ -697,7 +687,10 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let result = std::thread::Builder::new()
             .stack_size(DECODE_STACK)
-            .spawn(move || decode(bytes, svg))
+            .spawn(move || match svg {
+                true => draw(bytes).map_err(|e| e.message().to_string()),
+                false => decode_bitmap(bytes),
+            })
             .unwrap()
             .join()
             .unwrap();
