@@ -98,6 +98,7 @@ use duet_vfs::AsyncReadSeek;
 use duet_vfs::mount::{MountSource, Secret};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader};
 
+use crate::container::open_container;
 use crate::format::{ArchiveFormat, Probe};
 use crate::index::{FileMember, IndexBuilder, MemberMeta, RawKind, RawMember};
 use crate::io::RangeReader;
@@ -381,12 +382,12 @@ impl ZipFormat {
         out: &mut IndexBuilder<ZipLocator>,
     ) -> Result<()> {
         let size = src.size;
-        let mut r = src.fs.open_read(&src.path).await?;
+        let mut r = open_container(src).await?;
         let dir = self.find_directory(&mut r, size).await?;
         let limits = *out.limits();
         if dir.entries > limits.max_members {
             return Err(fatal(format!(
-                "the archive claims {} members, more than {} (archive limit max_members)",
+                "the archive claims {} members, more than {} (vfs.archive_max_members)",
                 dir.entries, limits.max_members
             )));
         }
@@ -788,7 +789,7 @@ impl Window {
             let want = len.max(WINDOW).min(src.size - off);
             let r = match &mut self.r {
                 Some(r) => r,
-                None => self.r.insert(src.fs.open_read(&src.path).await?),
+                None => self.r.insert(open_container(src).await?),
             };
             // `want` is at most `len` (bounded by the caller) or WINDOW.
             self.buf.resize(want as usize, 0);
@@ -1051,7 +1052,7 @@ impl ArchiveFormat for ZipFormat {
     }
 
     async fn revalidate(&self, src: &MountSource) -> Result<bool> {
-        let mut r = src.fs.open_read(&src.path).await?;
+        let mut r = open_container(src).await?;
         Ok(self.find_directory(&mut r, src.size).await.is_ok())
     }
 
@@ -1124,7 +1125,7 @@ impl ArchiveFormat for ZipFormat {
             })?),
             None => None,
         };
-        let mut r = src.fs.open_read(&src.path).await?;
+        let mut r = open_container(src).await?;
         let (local, start) = local_data_start(&mut r, loc).await?;
         if start
             .checked_add(loc.compressed_size)

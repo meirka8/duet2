@@ -42,7 +42,6 @@ use std::time::Duration;
 use duet_config::HotlistEntry;
 use duet_ops::{Job, JobState, Step};
 use duet_platform::mounts::{BackendState, DriveError, Drives, DrivesSnapshot, Volume, VolumeId};
-use duet_types::MountId;
 use duet_widgets::theme::TokenPalette;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
@@ -329,16 +328,13 @@ pub(crate) fn job_on_mounts(jobs: &[Job], mounts: &[PathBuf]) -> Option<Job> {
     if mounts.is_empty() {
         return None;
     }
-    let local = MountId::local();
     jobs.iter()
         .filter(|job| !matches!(job.state, JobState::Terminal { .. }))
         .find(|job| {
             job.plan.steps.iter().any(|step| {
                 step_paths(step).into_iter().any(|p| {
-                    p.mount() == &local
-                        && mounts
-                            .iter()
-                            .any(|mp| Path::new(p.inner().as_str()).starts_with(mp))
+                    duet_vfs::local::local_path(p)
+                        .is_ok_and(|p| mounts.iter().any(|mp| p.starts_with(mp)))
                 })
             })
         })

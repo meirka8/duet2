@@ -62,6 +62,8 @@ failpoints = ["duet-vfs/failpoints"]
 # crate is built with `failpoints`. A dev-dependency on the crate itself is
 # how a feature is switched on for test builds and nothing else.
 duet-ops = { path = ".", features = ["failpoints"] }
+# `MemFs`, standing in for a backend that serves archives.
+duet-vfs = { path = "../duet-vfs", features = ["test-backends"] }
 tempfile = "3.12"
 # `privileged::`'s writeback-ENOSPC case reads files back past the page
 # cache (`posix_fadvise(DONTNEED)`) to see what the device really kept.

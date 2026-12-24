@@ -75,7 +75,7 @@ impl SyncSource {
     /// that was indexed). Blocks: call from the blocking pool only.
     pub fn open(handle: &Handle, src: &MountSource) -> io::Result<Self> {
         let inner = handle
-            .block_on(src.fs.open_read(&src.path))
+            .block_on(crate::container::open_container(src))
             .map_err(vfs_to_io)?;
         Ok(SyncSource {
             inner,

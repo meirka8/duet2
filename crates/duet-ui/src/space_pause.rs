@@ -36,7 +36,7 @@
 
 use std::path::{Path, PathBuf};
 
-use duet_types::{MountId, VPath};
+use duet_types::VPath;
 use duet_widgets::layout::WindowExt as _;
 use duet_widgets::toast::Notification;
 use gpui::{App, Window};
@@ -172,11 +172,10 @@ impl SpacePause {
 /// for a local path, the address itself otherwise. Does blocking I/O
 /// (`stat` up the ancestor chain): call it off the UI thread.
 pub(crate) fn filesystem_label(path: &VPath) -> String {
-    if path.mount() == &MountId::local() {
-        let local = Path::new(path.inner().as_str());
-        if let Some(mount) = mount_point_of(local) {
-            return mount.display().to_string();
-        }
+    if let Ok(local) = duet_vfs::local::local_path(path)
+        && let Some(mount) = mount_point_of(&local)
+    {
+        return mount.display().to_string();
     }
     path.to_string()
 }

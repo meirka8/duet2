@@ -21,7 +21,7 @@
 //! called the one function that ever touches `dest_path`.
 
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -141,6 +141,103 @@ pub fn open_read(at: &Loc, p: &VPath) -> Result<LocalFile> {
         file,
         pending_seek: None,
     })
+}
+
+/// Opens `p` for reading if it is a regular file, `None` if it is anything
+/// else (`FileSystem::open_regular`). Never waits for the writer of a FIFO
+/// and never opens a device, whatever `p` becomes meanwhile: the entry is
+/// first held by an `O_PATH` descriptor, which opens nothing, and once that
+/// is known to be a regular file, that very file is opened through it (and
+/// compared: anything else behind the descriptor's name is refused).
+///
+/// The open itself is an ordinary blocking one: with `O_NONBLOCK` a file
+/// somebody holds a write lease on (Samba, for an oplock) fails with
+/// `EAGAIN` instead of waiting until the holder lets go.
+///
+/// Beneath a root a symlink is refused, as by [`open_read`].
+pub fn open_regular(at: &Loc, p: &VPath) -> Result<Option<LocalFile>> {
+    open_regular_via(at, p, "/proc/self/fd")
+}
+
+/// [`open_regular`], with the folder of this process's descriptors.
+pub(super) fn open_regular_via(at: &Loc, p: &VPath, fds: &str) -> Result<Option<LocalFile>> {
+    guard::assert_not_ui_thread();
+    let nofollow = if at.is_beneath() {
+        OFlags::NOFOLLOW
+    } else {
+        OFlags::empty()
+    };
+    let entry = fs::openat(
+        at.dirfd(),
+        at.name(),
+        OFlags::PATH | OFlags::CLOEXEC | nofollow,
+        RustixMode::empty(),
+    )
+    .map_err(|e| rustix_err("open", p, e))?;
+    let st = fs::fstat(&entry).map_err(|e| rustix_err("fstat", p, e))?;
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::RegularFile => {}
+        FileType::Symlink => return Err(super::beneath::refused_symlink(p)),
+        _ => return Ok(None),
+    }
+    let file = match fs::openat(
+        fs::CWD,
+        format!("{fds}/{}", entry.as_raw_fd()),
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        RustixMode::empty(),
+    ) {
+        Ok(fd) => fd,
+        // No `/proc` here (a bare chroot).
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+            return open_regular_by_name(at, p, nofollow);
+        }
+        Err(e) => return Err(rustix_err("open", p, e)),
+    };
+    // Something else mounted over `/proc` could lead anywhere.
+    let opened = fs::fstat(&file).map_err(|e| rustix_err("fstat", p, e))?;
+    if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino) {
+        return Err(Box::new(
+            VfsError::new(
+                ErrorKind::Fatal,
+                format!("refused: {fds} led to another file than the one asked for"),
+            )
+            .with_path(p.clone()),
+        ));
+    }
+    Ok(Some(LocalFile {
+        file: std::fs::File::from(file),
+        pending_seek: None,
+    }))
+}
+
+/// [`open_regular`] without `/proc`, for a `p` just seen to be a regular
+/// file: opens it by name once more, `O_NONBLOCK` in case it is a FIFO by
+/// now, and looks at what was opened. A file under a write lease is then
+/// `Retryable` (the attempt has asked the holder to let go).
+fn open_regular_by_name(at: &Loc, p: &VPath, nofollow: OFlags) -> Result<Option<LocalFile>> {
+    let fd = match fs::openat(
+        at.dirfd(),
+        at.name(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | nofollow,
+        RustixMode::empty(),
+    ) {
+        Ok(fd) => fd,
+        // A socket, or a device with nothing behind it, by now.
+        Err(rustix::io::Errno::NXIO | rustix::io::Errno::NODEV) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) if at.is_beneath() => {
+            return Err(super::beneath::refused_symlink(p));
+        }
+        Err(e) => return Err(rustix_err("open", p, e)),
+    };
+    let st = fs::fstat(&fd).map_err(|e| rustix_err("fstat", p, e))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Ok(None);
+    }
+    super::beneath::regular_file_blocking(&fd, p)?;
+    Ok(Some(LocalFile {
+        file: std::fs::File::from(fd),
+        pending_seek: None,
+    }))
 }
 
 /// The write handle `LocalFs::open_write` returns. See module doc comment
@@ -327,8 +424,12 @@ mod tests {
     async fn write_then_commit_publishes_atomically() {
         let dir = TempDir::new().unwrap();
         let target = vp(&dir, "out.txt");
-        let mut handle =
-            open_write(&Loc::by_path(&target), &target, WriteOpts::overwrite()).unwrap();
+        let mut handle = open_write(
+            &Loc::by_path(&target).unwrap(),
+            &target,
+            WriteOpts::overwrite(),
+        )
+        .unwrap();
         handle.write_all(b"hello world").await.unwrap();
         let outcome = Box::new(handle).commit().await.unwrap();
         assert!(outcome.atomic);
@@ -361,8 +462,12 @@ mod tests {
         std::fs::write(dir.path().join("out.txt"), b"ORIGINAL CONTENT").unwrap();
         let target = vp(&dir, "out.txt");
 
-        let mut handle =
-            open_write(&Loc::by_path(&target), &target, WriteOpts::overwrite()).unwrap();
+        let mut handle = open_write(
+            &Loc::by_path(&target).unwrap(),
+            &target,
+            WriteOpts::overwrite(),
+        )
+        .unwrap();
         handle
             .write_all(b"only some of the new bytes")
             .await
@@ -395,8 +500,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("out.txt"), b"ORIGINAL").unwrap();
         let target = vp(&dir, "out.txt");
-        let mut handle =
-            open_write(&Loc::by_path(&target), &target, WriteOpts::overwrite()).unwrap();
+        let mut handle = open_write(
+            &Loc::by_path(&target).unwrap(),
+            &target,
+            WriteOpts::overwrite(),
+        )
+        .unwrap();
         handle.write_all(b"discarded").await.unwrap();
         Box::new(handle).abort().await.unwrap();
 
@@ -418,7 +527,7 @@ mod tests {
         std::fs::write(dir.path().join("out.txt"), b"already here").unwrap();
         let target = vp(&dir, "out.txt");
         let err = expect_err(open_write(
-            &Loc::by_path(&target),
+            &Loc::by_path(&target).unwrap(),
             &target,
             WriteOpts::create_new(),
         ));
@@ -430,7 +539,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let target = vp(&dir, "missing.txt");
         let err = expect_err(open_write(
-            &Loc::by_path(&target),
+            &Loc::by_path(&target).unwrap(),
             &target,
             WriteOpts {
                 create: false,
@@ -444,7 +553,11 @@ mod tests {
     async fn open_read_reads_full_contents_and_seeks() {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("in.txt"), b"0123456789").unwrap();
-        let mut file = open_read(&Loc::by_path(&vp(&dir, "in.txt")), &vp(&dir, "in.txt")).unwrap();
+        let mut file = open_read(
+            &Loc::by_path(&vp(&dir, "in.txt")).unwrap(),
+            &vp(&dir, "in.txt"),
+        )
+        .unwrap();
         let mut buf = String::new();
         file.read_to_string(&mut buf).await.unwrap();
         assert_eq!(buf, "0123456789");
@@ -459,7 +572,10 @@ mod tests {
     async fn open_read_on_directory_is_conflict() {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join("d")).unwrap();
-        let err = expect_err(open_read(&Loc::by_path(&vp(&dir, "d")), &vp(&dir, "d")));
+        let err = expect_err(open_read(
+            &Loc::by_path(&vp(&dir, "d")).unwrap(),
+            &vp(&dir, "d"),
+        ));
         assert_eq!(err.kind(), ErrorKind::Conflict);
     }
 
@@ -467,7 +583,7 @@ mod tests {
     async fn open_read_missing_file_is_not_found() {
         let dir = TempDir::new().unwrap();
         let err = expect_err(open_read(
-            &Loc::by_path(&vp(&dir, "missing.txt")),
+            &Loc::by_path(&vp(&dir, "missing.txt")).unwrap(),
             &vp(&dir, "missing.txt"),
         ));
         assert_eq!(err.kind(), ErrorKind::NotFound);
