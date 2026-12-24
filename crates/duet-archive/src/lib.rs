@@ -17,7 +17,7 @@
 //! - [`ArchiveProvider`] and [`Formats`]: registration with the mount table
 //!   (`duet_vfs::MountTable`), which owns lifetime, nesting and spilling.
 //!
-//! Formats: [`ar`]. Writing into archives comes with T-6.1.10.
+//! Formats: [`ar`], [`zip`] (read). Writing into archives comes with T-6.1.10.
 //!
 //! No `gpui` here (ADR-002); parsing runs on the core runtime.
 
@@ -29,6 +29,7 @@ pub mod io;
 mod limits;
 pub mod member;
 mod registry;
+pub mod zip;
 
 pub use format::{ArchiveFormat, ArchiveProvider, ParseMode, Probe};
 pub use fs::ArchiveFs;
