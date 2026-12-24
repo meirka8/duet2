@@ -4,12 +4,16 @@
 
 use std::sync::Arc;
 
-use duet_types::{Result, VPath};
+use duet_types::{Caps, Result, VPath};
 use duet_vfs::{FileSystem, MountProvider, MountTable};
 use tokio::io::AsyncReadExt;
 
 use crate::format::{ArchiveFormat, ArchiveProvider, Probe};
 use crate::limits::ArchiveLimits;
+use crate::sfx;
+
+/// The scheme of the zip format, which alone can be at a program's end.
+const ZIP: &str = "zip";
 
 /// A format with its index type erased, for the registry.
 trait AnyFormat: Send + Sync {
@@ -103,17 +107,38 @@ impl Formats {
 
     /// Reads the head of `path` in `fs` and [`Self::detect`]s its format.
     /// Runs on the core runtime (it reads the file).
+    ///
+    /// A program (`MZ` or ELF) that no format claims by its content is also
+    /// checked for a zip archive at its end: a self-extracting archive.
+    /// That reads at most 64 KiB more, and is only done where a seek is
+    /// cheap (`Caps::RANDOM_READ | Caps::CHEAP_SEEK` for `path`): a program
+    /// in a compressed archive or on a stream would have to be read whole,
+    /// so it is not recognised there. The router knows the capabilities of
+    /// open mounts only: hold a lease on `path`'s when asking through it.
     pub async fn detect_at(
         &self,
         fs: &dyn FileSystem,
         path: &VPath,
     ) -> Result<Option<&'static str>> {
         let mut head = Vec::with_capacity(self.probe_len());
-        let r = fs.open_read(path).await?;
-        r.take(self.probe_len() as u64)
+        let io_err = |e| Box::new(duet_types::VfsError::from_io(e).with_path(path.clone()));
+        let mut r = fs.open_read(path).await?;
+        (&mut r)
+            .take(self.probe_len() as u64)
             .read_to_end(&mut head)
             .await
-            .map_err(|e| Box::new(duet_types::VfsError::from_io(e).with_path(path.clone())))?;
+            .map_err(io_err)?;
+        let seekable = Caps::RANDOM_READ | Caps::CHEAP_SEEK;
+        if sfx::is_program(&head)
+            // Not by the name: what a program is called says nothing about
+            // what is appended to it.
+            && self.detect(&head, None).is_none()
+            && self.formats.iter().any(|f| f.scheme() == ZIP)
+            && fs.caps_for(path).contains(seekable)
+            && sfx::zip_at_the_end(&mut r).await.map_err(io_err)?
+        {
+            return Ok(Some(ZIP));
+        }
         Ok(self.detect(&head, path.inner().file_name()))
     }
 

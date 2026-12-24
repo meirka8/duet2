@@ -24,6 +24,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use duet_types::VPath;
+use duet_vfs::local::local_path;
 
 use crate::file_table::FileTable;
 
@@ -58,7 +59,7 @@ impl FlatSource {
 pub(crate) fn check_beneath(root: &Path, targets: &[VPath]) -> Result<(), String> {
     let mut checked: HashSet<PathBuf> = HashSet::new();
     for target in targets {
-        let path = Path::new(target.inner().as_str());
+        let path = local_path(target).map_err(|e| format!("{target}: {}", e.message()))?;
         let outside = || {
             format!(
                 "\u{201c}{}\u{201d} is not inside the listed folder. Nothing was changed.",
@@ -138,11 +139,16 @@ fn relative_paths(root: &Path, targets: &[VPath]) -> Vec<String> {
     targets
         .iter()
         .map(|t| {
-            let path = Path::new(t.inner().as_str());
-            path.strip_prefix(root)
-                .unwrap_or(path)
-                .display()
-                .to_string()
+            // Only shown; a path of another mount is shown whole.
+            local_path(t).map_or_else(
+                |_| t.to_string(),
+                |path| {
+                    path.strip_prefix(root)
+                        .unwrap_or(&path)
+                        .display()
+                        .to_string()
+                },
+            )
         })
         .collect()
 }
@@ -231,6 +237,25 @@ mod tests {
         let target = vec![vpath(&elsewhere.path().join("x"))];
         assert!(check_beneath(root.path(), &target).is_err());
         assert!(check_beneath(root.path(), &[vpath(root.path())]).is_err());
+    }
+
+    /// `x` exists below the root under the very path the target has
+    /// inside the archive: only its mount tells them apart.
+    #[test]
+    fn a_target_inside_an_archive_is_refused_not_taken_for_the_local_path() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("x"), b"").unwrap();
+        let real = root.path().join("x");
+        let nested: VPath = format!("zip:file:///a.zip!{}", real.display())
+            .parse()
+            .unwrap();
+        assert_eq!(check_beneath(root.path(), &[vpath(&real)]), Ok(()));
+        let err = check_beneath(root.path(), std::slice::from_ref(&nested)).unwrap_err();
+        assert!(err.contains("not a local path"), "{err}");
+        assert_eq!(
+            single_name(root.path(), std::slice::from_ref(&nested)),
+            Some(nested.to_string())
+        );
     }
 
     #[test]

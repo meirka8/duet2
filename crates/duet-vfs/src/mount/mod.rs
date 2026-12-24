@@ -27,8 +27,8 @@ mod table;
 pub use blocking::{BlockingSource, Cancelled};
 pub use canon::{canonical_mount, canonical_path};
 pub use provider::{
-    CancelToken, MountOptions, MountProvider, MountSource, ParsedIndex, Secret, SecretSource,
-    TypedProvider,
+    CancelToken, MountOptions, MountProvider, MountSource, OpenPhase, OpenProgress,
+    OpenProgressSnapshot, ParsedIndex, Secret, SecretSource, TypedProvider,
 };
 pub use router::Vfs;
 pub use scratch::{ScratchFile, ScratchSpace};

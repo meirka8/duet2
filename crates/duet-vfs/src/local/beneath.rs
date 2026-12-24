@@ -59,7 +59,7 @@ use duet_types::{ErrorKind, Result, UnixPathBuf, VPath, VfsError};
 use rustix::fs::{self, CWD, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 
-use super::pathutil::{real_path, rustix_err};
+use super::pathutil::{local_path, rustix_err};
 
 /// Where one `LocalFs` call acts: an entry name relative to an open folder
 /// descriptor, or (unguarded) an absolute path.
@@ -72,11 +72,14 @@ pub struct Loc {
 
 impl Loc {
     /// `p` by its absolute path, as `LocalFs` resolves it without a guard.
-    pub fn by_path(p: &VPath) -> Loc {
-        Loc {
+    ///
+    /// # Errors
+    /// `Fatal` for a path in any mount but `file:` ([`local_path`]).
+    pub fn by_path(p: &VPath) -> Result<Loc> {
+        Ok(Loc {
             dir: None,
-            name: real_path(p),
-        }
+            name: local_path(p)?,
+        })
     }
 
     /// The descriptor the `*at` calls take: the folder, or `AT_FDCWD`.
@@ -178,15 +181,17 @@ impl Roots {
     }
 
     /// Where `p` is acted on: beneath the deepest root it is strictly
-    /// below, or by its path when it is below none (or is a root).
+    /// below, or by its path when it is below none (or is a root). A path
+    /// in another mount is refused, whatever the roots.
     pub fn resolve(&self, p: &VPath) -> Result<Loc> {
-        if self.0.is_empty() || *p.mount() != duet_types::MountId::local() {
-            return Ok(Loc::by_path(p));
+        super::pathutil::check_local(p)?;
+        if self.0.is_empty() {
+            return Loc::by_path(p);
         }
         // A root itself is the folder (or entry) the caller named: by its
         // path, even when it is below another root.
         if self.0.iter().any(|r| r.path == *p.inner()) {
-            return Ok(Loc::by_path(p));
+            return Loc::by_path(p);
         }
         let comps: Vec<&str> = p.inner().components().collect();
         let Some((root, depth)) = self
@@ -198,7 +203,7 @@ impl Roots {
             })
             .max_by_key(|(_, depth)| *depth)
         else {
-            return Ok(Loc::by_path(p));
+            return Loc::by_path(p);
         };
         let below = &comps[depth..];
         let (name, folders) = below.split_last().expect("strictly below the root");

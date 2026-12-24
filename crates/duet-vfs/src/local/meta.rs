@@ -218,7 +218,7 @@ fn chmod_entry(at: &super::beneath::Loc, p: &VPath, mode: u32) -> Result<()> {
 
 #[cfg(test)]
 pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
-    set_meta_at(&super::beneath::Loc::by_path(p), p, m)
+    set_meta_at(&super::beneath::Loc::by_path(p)?, p, m)
 }
 
 /// [`set_meta`] of `p` acted on where `at` says (by path, or beneath a
@@ -359,7 +359,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::local::pathutil::real_path;
+    use crate::local::pathutil::local_path;
     use rustix::fs::CWD;
 
     fn vp(dir: &TempDir, name: &str) -> VPath {
@@ -375,7 +375,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("f.txt"), b"content").unwrap();
         let target = vp(&dir, "f.txt");
-        let path = real_path(&target);
+        let path = local_path(&target).unwrap();
 
         let my_uid = rustix::process::getuid().as_raw();
         let my_gid = rustix::process::getgid().as_raw();
@@ -447,7 +447,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("f.txt"), b"content").unwrap();
         let target = vp(&dir, "f.txt");
-        let path = real_path(&target);
+        let path = local_path(&target).unwrap();
 
         let my_uid = rustix::process::getuid().as_raw();
         let my_gid = rustix::process::getgid().as_raw();
@@ -478,7 +478,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("f.txt"), b"content").unwrap();
         let target = vp(&dir, "f.txt");
-        let path = real_path(&target);
+        let path = local_path(&target).unwrap();
 
         let patch = MetaPatch {
             mode: Some(0o4750), // setuid + rwxr-x---
@@ -522,7 +522,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
         let target = vp(&dir, "f.txt");
-        let path = real_path(&target);
+        let path = local_path(&target).unwrap();
         let my_uid = rustix::process::getuid().as_raw();
         assert_ne!(
             my_uid, 0,
@@ -573,7 +573,7 @@ mod tests {
             },
         )
         .unwrap();
-        let path = real_path(&target);
+        let path = local_path(&target).unwrap();
         assert_eq!(
             get_xattr_raw(&path, "user.duet.test").unwrap().as_deref(),
             Some(b"ro".as_slice())
@@ -677,7 +677,7 @@ mod tests {
         }
         std::fs::write(dir.path().join("f"), b"x").unwrap();
         let target = vp(&dir, "f");
-        let path = real_path(&target);
+        let path = local_path(&target).unwrap();
         let acl = named_user_acl(rustix::process::getuid().as_raw(), 4);
         let result = set_meta(
             &target,
@@ -728,7 +728,7 @@ mod tests {
         };
         std::fs::write(dir.path().join("src"), b"x").unwrap();
         std::fs::write(dir.path().join("dst"), b"x").unwrap();
-        let src = real_path(&vp(&dir, "src"));
+        let src = local_path(&vp(&dir, "src")).unwrap();
         let acl = named_user_acl(rustix::process::getuid().as_raw(), 6);
 
         match fs::lsetxattr(&src, ACL_ACCESS_XATTR, &acl, XattrFlags::empty()) {
@@ -765,7 +765,7 @@ mod tests {
         );
         set_meta(&vp(&dir, "dst"), &patch).unwrap();
 
-        let dst = real_path(&vp(&dir, "dst"));
+        let dst = local_path(&vp(&dir, "dst")).unwrap();
         let mut dst_md = Metadata::minimal(duet_types::EntryKind::File);
         enrich(&mut dst_md, &dst, ListFields::all());
         assert_eq!(
@@ -787,7 +787,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("src"), b"x").unwrap();
         std::fs::write(dir.path().join("dst"), b"x").unwrap();
-        let src = real_path(&vp(&dir, "src"));
+        let src = local_path(&vp(&dir, "src")).unwrap();
         let mut src_md = Metadata::minimal(duet_types::EntryKind::File);
         enrich(&mut src_md, &src, ListFields::all());
         let Some(label) = src_md.selinux_label.clone() else {
@@ -809,7 +809,7 @@ mod tests {
         let mut dst_md = Metadata::minimal(duet_types::EntryKind::File);
         enrich(
             &mut dst_md,
-            &real_path(&vp(&dir, "dst")),
+            &local_path(&vp(&dir, "dst")).unwrap(),
             ListFields::SELINUX,
         );
         assert_eq!(dst_md.selinux_label, Some(label));

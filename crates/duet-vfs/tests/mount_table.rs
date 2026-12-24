@@ -925,6 +925,260 @@ async fn a_cancelled_open_fails_retryably_and_leaves_nothing_behind() {
     assert_eq!(w.zip.parses(), 0);
 }
 
+// ------------------------------------------------------------ retiring
+
+#[tokio::test]
+async fn a_retired_mount_and_its_replacement_coexist_and_each_goes_with_its_last_lease() {
+    let w = world();
+    w.remote.put("/a.zip", &toy(&[("f", b"old")]));
+    let f = vp("zip:sftp://host/a.zip!/f");
+    let id = f.mount().clone();
+    let old = w.table.mount(&id, "tab").await.unwrap();
+    assert!(w.table.is_current(&old).await.unwrap());
+
+    w.remote.put("/a.zip", &toy(&[("f", b"new!")]));
+    assert!(!w.table.is_current(&old).await.unwrap());
+    // Until it is retired, everyone still gets the old one.
+    assert_eq!(read(&w.vfs, &f).await, b"old");
+
+    assert!(w.table.retire(&id));
+    assert!(!w.table.retire(&id), "nothing of that id is live any more");
+    assert!(w.table.try_lease(&id, "call").is_none());
+    let new = w.table.mount(&id, "tab").await.unwrap();
+    assert_eq!(read(old.fs().as_ref(), &f).await, b"old");
+    assert_eq!(read(new.fs().as_ref(), &f).await, b"new!");
+    assert_eq!(
+        read(&w.vfs, &f).await,
+        b"new!",
+        "the router uses the new one"
+    );
+    assert!(w.table.is_current(&new).await.unwrap());
+    assert!(!w.table.is_current(&old).await.unwrap());
+
+    // A clone of an old lease is on the old mount, not on the new one.
+    let old2 = old.clone_as("viewer");
+    assert!(Arc::ptr_eq(old.fs(), old2.fs()));
+    let live = w.table.live();
+    assert_eq!(live.len(), 2);
+    assert_eq!((live[0].retired, live[0].leases), (true, 2));
+    assert_eq!((live[1].retired, live[1].leases), (false, 1));
+
+    drop(old);
+    assert_eq!(read(old2.fs().as_ref(), &f).await, b"old");
+    drop(old2);
+    let live = w.table.live();
+    assert_eq!(live.len(), 1, "only the retired one went");
+    assert!(!live[0].retired);
+    assert_eq!(live[0].leases, 1);
+    assert_eq!(w.table.cached_indexes(), 0, "a retired index is not cached");
+    drop(new);
+    assert!(w.table.live().is_empty());
+    assert_eq!(w.table.cached_indexes(), 1);
+    assert_eq!(w.zip.parses(), 2);
+}
+
+#[tokio::test]
+async fn the_replacement_may_go_before_the_retired_mount() {
+    let w = world();
+    w.remote.put("/a.zip", &toy(&[("f", b"old")]));
+    let f = vp("zip:sftp://host/a.zip!/f");
+    let old = w.table.mount(f.mount(), "tab").await.unwrap();
+    w.remote.put("/a.zip", &toy(&[("f", b"new!")]));
+    w.table.retire(f.mount());
+    let new = w.table.mount(f.mount(), "tab").await.unwrap();
+    drop(new);
+    assert_eq!(w.table.cached_indexes(), 1);
+    drop(old);
+    assert!(w.table.live().is_empty());
+    // The cached index is still the new one's.
+    assert_eq!(read(&w.vfs, &f).await, b"new!");
+    assert_eq!(w.zip.parses(), 2);
+}
+
+#[tokio::test]
+async fn retiring_a_container_retires_the_archives_inside_it() {
+    let w = world();
+    let outer = |text: &[u8]| toy(&[("inner.zip", &toy(&[("f", text)]))]);
+    w.remote.put("/o.zip", &outer(b"old"));
+    let f = vp("zip:zip:sftp://host/o.zip!/inner.zip!/f");
+    let outer_id = f.mount().parent().unwrap().mount().clone();
+    let old = w.table.mount(f.mount(), "tab").await.unwrap();
+    assert!(w.table.is_current(&old).await.unwrap());
+
+    w.remote.put("/o.zip", &outer(b"new!"));
+    assert!(
+        !w.table.is_current(&old).await.unwrap(),
+        "the change is one level out"
+    );
+    assert!(w.table.retire(&outer_id));
+    assert!(w.table.live().iter().all(|m| m.retired));
+
+    let new = w.table.mount(f.mount(), "tab").await.unwrap();
+    assert_eq!(read(new.fs().as_ref(), &f).await, b"new!");
+    assert_eq!(read(old.fs().as_ref(), &f).await, b"old");
+    assert_eq!(w.table.live().len(), 4);
+    drop(old);
+    let live = w.table.live();
+    assert_eq!(live.len(), 2, "the old child released the old parent");
+    assert!(live.iter().all(|m| !m.retired && m.leases == 1));
+    drop(new);
+    assert!(w.table.live().is_empty());
+}
+
+#[tokio::test]
+async fn retiring_leaves_other_archives_alone() {
+    let w = world();
+    for n in ["a", "ab"] {
+        w.remote.put(&format!("/{n}.zip"), &toy(&[("f", b"1")]));
+    }
+    let a = vp("zip:sftp://host/a.zip!/f");
+    let ab = vp("zip:sftp://host/ab.zip!/f");
+    read(&w.vfs, &a).await;
+    let held = w.table.mount(ab.mount(), "tab").await.unwrap();
+    // Not open, only cached: the cached index goes.
+    assert!(!w.table.retire(a.mount()));
+    assert_eq!(w.table.cached_indexes(), 0);
+    assert!(!w.table.live()[0].retired);
+    read(&w.vfs, &a).await;
+    assert_eq!(w.zip.parses(), 3, "a was parsed again");
+    drop(held);
+}
+
+/// Two tabs on one archive both notice the change; the second must not
+/// throw away what the first reopened (or they would do so for ever).
+#[tokio::test]
+async fn refresh_retires_a_changed_archive_once() {
+    let w = world();
+    let outer = |text: &[u8]| toy(&[("inner.zip", &toy(&[("f", text)]))]);
+    w.remote.put("/o.zip", &outer(b"old"));
+    let f = vp("zip:zip:sftp://host/o.zip!/inner.zip!/f");
+    let tab1 = w.table.mount(f.mount(), "tab").await.unwrap();
+    let tab2 = tab1.clone();
+    assert!(w.table.refresh(&tab1).await.unwrap());
+    assert!(!w.table.live()[0].retired);
+
+    w.remote.put("/o.zip", &outer(b"new!"));
+    assert!(!w.table.refresh(&tab1).await.unwrap());
+    let new1 = w.table.mount(f.mount(), "tab").await.unwrap();
+    assert!(!w.table.refresh(&tab2).await.unwrap());
+    let new2 = w.table.mount(f.mount(), "tab").await.unwrap();
+    assert!(Arc::ptr_eq(new1.fs(), new2.fs()), "tab 2 joined tab 1's");
+    assert!(w.table.refresh(&new1).await.unwrap());
+    assert_eq!(read(new2.fs().as_ref(), &f).await, b"new!");
+
+    // Deleted: an error, not "changed"; and the lease still reads.
+    w.remote
+        .remove(&vp("sftp://host/o.zip"), RemoveKind::File)
+        .await
+        .unwrap();
+    for r in [
+        w.table.refresh(&new1).await,
+        w.table.is_current(&new1).await,
+    ] {
+        assert_eq!(expect_err(r).kind(), ErrorKind::NotFound);
+    }
+    assert_eq!(read(new1.fs().as_ref(), &f).await, b"new!");
+}
+
+#[tokio::test]
+async fn a_root_lease_is_always_current() {
+    let w = world();
+    let root = w.table.mount(&sftp_root(), "tab").await.unwrap();
+    assert!(w.table.is_current(&root).await.unwrap());
+    assert!(!w.table.retire(&sftp_root()));
+    assert!(w.table.try_lease(&sftp_root(), "call").is_some());
+}
+
+#[tokio::test]
+async fn a_retired_mount_keeps_its_spill_copy_until_its_last_lease_goes() {
+    let w = world_with(|_| {}, MemFs::new().with_caps(Caps::empty()));
+    let (one, two) = (toy(&[("f", b"old")]), toy(&[("f", b"newer")]));
+    w.remote.put("/a.zip", &one);
+    let f = vp("zip:sftp://host/a.zip!/f");
+    let old = w.table.mount(f.mount(), "tab").await.unwrap();
+    w.remote.put("/a.zip", &two);
+    w.table.retire(f.mount());
+    let new = w.table.mount(f.mount(), "tab").await.unwrap();
+    let (one, two) = (one.len() as u64, two.len() as u64);
+    assert_eq!(w.table.spill_bytes(), one + two);
+    drop(old);
+    assert_eq!(w.table.spill_bytes(), two);
+    assert_eq!(read(new.fs().as_ref(), &f).await, b"newer");
+    drop(new);
+}
+
+/// Hands out readers only once told to, so an open can be held in the
+/// middle of its parse.
+struct Gated {
+    inner: Arc<ToyProvider>,
+    started: tokio::sync::Semaphore,
+    go: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl TypedProvider for Gated {
+    type Index = Members;
+
+    fn scheme(&self) -> &'static str {
+        "zip"
+    }
+
+    async fn open_index(&self, src: &MountSource) -> Result<Arc<Members>> {
+        let index = TypedProvider::open_index(self.inner.as_ref(), src).await?;
+        self.started.add_permits(1);
+        self.go.acquire().await.unwrap().forget();
+        Ok(index)
+    }
+
+    fn instantiate(&self, src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
+        assert!(src.options.progress.is_none(), "kept past the open");
+        TypedProvider::instantiate(self.inner.as_ref(), src, members)
+    }
+}
+
+/// An open that had already read the old container when it was retired
+/// must not become the live mount, nor serve those waiting behind it.
+#[tokio::test]
+async fn an_open_overtaken_by_retire_is_not_handed_to_anyone_else() {
+    let w = world();
+    let gated = Arc::new(Gated {
+        inner: ToyProvider::new("zip"),
+        started: tokio::sync::Semaphore::new(0),
+        go: tokio::sync::Semaphore::new(0),
+    });
+    w.table.register_provider(gated.clone()).unwrap();
+    w.remote.put("/a.zip", &toy(&[("f", b"old")]));
+    let f = vp("zip:sftp://host/a.zip!/f");
+    let spawn = |holder: &'static str| {
+        let (table, id) = (w.table.clone(), f.mount().clone());
+        tokio::spawn(async move {
+            let options = MountOptions {
+                progress: Some(duet_vfs::mount::OpenProgress::new()),
+                ..MountOptions::default()
+            };
+            table.mount_with(&id, holder, options).await.unwrap()
+        })
+    };
+    let first = spawn("first");
+    gated.started.acquire().await.unwrap().forget();
+    // On this single-threaded runtime the waiter runs up to the gate here.
+    let waiter = spawn("waiter");
+    tokio::task::yield_now().await;
+
+    w.remote.put("/a.zip", &toy(&[("f", b"new!")]));
+    assert!(!w.table.retire(f.mount()), "not open yet");
+    gated.go.add_permits(10);
+    let (first, waiter) = (first.await.unwrap(), waiter.await.unwrap());
+    let late = w.table.mount(f.mount(), "late").await.unwrap();
+    assert_eq!(read(first.fs().as_ref(), &f).await, b"old");
+    assert!(!w.table.is_current(&first).await.unwrap());
+    assert_eq!(read(waiter.fs().as_ref(), &f).await, b"new!");
+    assert!(Arc::ptr_eq(waiter.fs(), late.fs()));
+    assert_eq!(gated.inner.parses(), 2);
+    drop((first, waiter, late));
+    assert!(w.table.live().is_empty());
+}
+
 // ------------------------------------------------------------ path display
 
 mod display {

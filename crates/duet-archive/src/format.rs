@@ -275,6 +275,10 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
         self.format.revalidate(src).await
     }
 
+    fn hidden_members(&self, index: &Self::Index) -> u64 {
+        index.rejected_total()
+    }
+
     fn instantiate(
         &self,
         mut src: MountSource,
