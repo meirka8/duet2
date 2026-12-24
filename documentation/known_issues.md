@@ -621,28 +621,55 @@ keeps its source. What is left:
   and both replaced it, so the second replaced the first item's copy and
   a move removed both sources. Every replacing call of a job (overwrite,
   overwrite-if-older/-size, the remove-and-create of a link, symlink or
-  folder) now waits for the turn of its destination folder -- keyed by
-  the folder's identity alone, since which names a filesystem folds into
+  folder) now holds a replace turn across "check that what is there is not
+  the job's own, then replace it", and one twin replaces the user's file
+  while the other is refused. Since 2026-12-24 (second follow-up) the turn
+  is the replaced entry's own on a filesystem that keeps inode numbers and
+  swaps entries atomically (ext4, btrfs, xfs, f2fs, tmpfs): keyed by the
+  entry's identity, so two replaces of one entry under any names wait for
+  each other and replaces of different files run in parallel; a copy is
+  swapped in with `RENAME_EXCHANGE`, what came out is identified, and it
+  is swapped back and the step refused if it is the job's own, removed
+  otherwise. Elsewhere -- vfat and exFAT (they renumber an evicted inode;
+  exFAT has no exchange), NTFS, FUSE, overlayfs, network filesystems,
+  backends without inode numbers, and any destination on another device
+  than its folder -- the turn is the destination folder's (the filesystem
+  is asked about the folder, so a symlink at the destination that points
+  into tmpfs does not change it),
+  keyed by its identity alone, since which names a filesystem folds into
   one entry cannot be listed (case, Unicode normalisation, vfat and exFAT
-  dropping trailing dots, 8.3 aliases) -- and checks again under it that
-  what is in the way is not the job's own: one twin replaces the user's
-  file, the other is refused. Prompts are never held under it, and the
-  ordinary no-replace publish takes no lock. Not covered: another program
-  creating entries in the destination while the job runs.
+  dropping trailing dots, 8.3 aliases). Prompts are never held under a
+  turn, and the ordinary no-replace publish takes none. Not covered:
+  another program creating entries in the destination while the job runs.
 - **Overwrite-all re-copies of many files into one folder replace one at
-  a time.** Every overwriting publish into one destination folder waits
-  for the previous one; copies still stage in parallel, and a copy onto
-  an empty destination (no conflicts) is not affected. Measured on
-  10 000 × 4 KiB on tmpfs at concurrency 8 (`docs/perf-baseline.md`):
-  about +20–65% against `main` (measured +43–62% none, +17–31% batched, +51% per_file in two sessions), and about
-  the same with the files spread over 100 folders, because the plan
-  copies one folder's files before the next one's, so the copies in
-  flight share a folder. On a remote backend (later) each overwriting
-  publish into one folder costs a round trip in series. The follow-up
-  that restores parallel overwrites safely is `RENAME_EXCHANGE`: swap the
-  copy in, check what came out, swap back if it is the job's own; it
-  needs a fallback for backends without it (exFAT, remote ones) and its
-  own crash-safety rows. Not built.
+  a time -- on filesystems without exchange.** On vfat, exFAT, NTFS, FUSE,
+  overlayfs and network filesystems every overwriting publish into one
+  destination folder waits for the previous one; copies still stage in
+  parallel, and a copy onto an empty destination (no conflicts) is not
+  affected. Measured on 10 000 × 4 KiB on tmpfs at concurrency 8 with the
+  folder turn (`docs/perf-baseline.md`): about +20–65%, and the same with
+  the files spread over 100 folders, because the plan copies one folder's
+  files before the next one's. On a remote backend (later) each
+  overwriting publish into one folder costs a round trip in series. On
+  ext4, btrfs, xfs, f2fs and tmpfs overwrites run in parallel again
+  (`RENAME_EXCHANGE`, above): the same re-copy is 3–13% faster than
+  before #118 and 25–46% faster than with the folder turn.
+- **Overwrite by exchange: a file another program moves into the way.**
+  A copy that overwrites by `RENAME_EXCHANGE` leaves what it replaced
+  under its `.duet-partial-*` name for the instant before that entry is
+  identified. The job's own replaces cannot put one of its outputs there
+  (they wait for each other's turn), but another program that moves a
+  file the job wrote onto the destination in the instant before the swap
+  can; the job then swaps it back and refuses the step (anything else
+  that is not exactly the file checked under the turn -- another file, a
+  directory -- is swapped back too and the replace starts again). If the job is
+  also killed in the instant between the swap and the swap back,
+  recovery removes the partial and with it that file
+  (`docs/crash-safety.md`, `CopyFile` row 5c). Not reproduced outside the
+  test that forces it. The allowlist is what keeps vfat and exFAT out:
+  an inode renumbered inside the swap window defeats every check by
+  inode number (forced in a test, a move then lost a twin in 9 of 40
+  runs), so those filesystems keep the folder turn.
 - **A folder renumbered while a twin holds its replace turn.** The turn
   is keyed by the destination folder's identity and re-probed once held,
   but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)

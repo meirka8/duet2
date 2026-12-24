@@ -437,6 +437,7 @@ mod tests {
         let identity = crate::EntryIdentity {
             dev: Some(meta.dev()),
             ino: Some(meta.ino()),
+            is_dir: Some(true),
         };
         let recorded = Roots::new(&[crate::ConfineRoot {
             path: vp(&root),
