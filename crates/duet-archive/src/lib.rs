@@ -31,6 +31,7 @@ pub mod io;
 mod limits;
 pub mod member;
 mod registry;
+mod sfx;
 pub mod tar;
 pub mod zip;
 

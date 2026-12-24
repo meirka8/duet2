@@ -84,8 +84,9 @@ pub use parse::{MAX_EXTENSIONS, MAX_PAX, MAX_SPARSE_TOTAL};
 pub use spill::{RING_START, SpillConfig, TailRing};
 pub use stream::{POOL_MAX_MEMORY, POOL_SIZE};
 
+use crate::container::open_container;
 use crate::format::{ArchiveFormat, ParseMode, Probe};
-use crate::index::{ArchiveIndex, FileMember, IndexBuilder};
+use crate::index::{ArchiveIndex, FileMember, IndexBuilder, NodeId};
 use crate::io::RangeReader;
 use crate::registry::has_extension;
 use codec::{Decode, Recorder};
@@ -423,6 +424,20 @@ impl ArchiveFormat for TarFormat {
         "tar archive"
     }
 
+    fn locator_bytes(&self, index: &ArchiveIndex<TarData>) -> u64 {
+        let files = || (0..index.node_count() as NodeId).filter_map(|id| index.file(id));
+        let sparse: usize = files()
+            .filter_map(|f| f.data.sparse.as_deref())
+            .map(std::mem::size_of_val)
+            .sum();
+        // One seek index, shared by all members.
+        let seek = files().next().and_then(|f| f.data.seek.index());
+        let seek = seek.map_or(0, |s| {
+            s.window_bytes() + s.points.capacity() * size_of::<codec::Checkpoint>()
+        });
+        (sparse + seek) as u64
+    }
+
     fn probe_len(&self) -> usize {
         PROBE_LEN
     }
@@ -494,7 +509,7 @@ impl ArchiveFormat for TarFormat {
             ))
         })?;
         if index.codec == Codec::Plain && d.sparse.is_none() {
-            let inner = src.fs.open_read(&src.path).await?;
+            let inner = open_container(src).await?;
             let r = RangeReader::new(inner, d.offset, member.size)
                 .await
                 .map_err(|e| Box::new(VfsError::from_io(e)))?;

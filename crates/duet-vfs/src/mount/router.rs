@@ -32,8 +32,13 @@ const CALL: &str = "call";
 /// mount nobody else holds is therefore torn down when the last such use
 /// ends, and its index stays cached for the next.
 ///
-/// The executor and the UI switch from `LocalFs` to this in later Phase 6
-/// branches (B5, B10); nothing uses it in production yet.
+/// A call always goes to the current mount of its path. A holder of a lease
+/// on a retired one ([`MountTable::retire`]) that wants the version it has
+/// open asks [`MountLease::fs`].
+///
+/// Nothing in the application goes through this yet: the UI's listings
+/// switch to it with the archive panel PR (B5), the executor and the
+/// recovery after a crash with B10.
 ///
 /// # What is not a per-mount question
 ///
@@ -220,6 +225,18 @@ impl FileSystem for Vfs {
         }))
     }
 
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        let inner = self.on(&lease).open_regular(p).await?;
+        Ok(inner.map(|inner| {
+            Box::new(LeasedReader {
+                inner,
+                _lease: lease,
+            }) as Box<dyn AsyncReadSeek>
+        }))
+    }
+
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
@@ -400,53 +417,14 @@ impl FileSystem for Vfs {
 
 #[cfg(test)]
 mod tests {
-    /// The names of the `fn`s declared at the top level of the block that
-    /// follows `header` in `source` (4-space indent, as rustfmt writes).
-    fn methods_after(source: &str, header: &str) -> Vec<String> {
-        let start = source.find(header).expect("header present");
-        let body = &source[start..];
-        let end = body.find("\n}\n").expect("block closes");
-        body[..end]
-            .lines()
-            .filter_map(|line| {
-                let rest = line
-                    .strip_prefix("    async fn ")
-                    .or_else(|| line.strip_prefix("    fn "))?;
-                Some(rest.split(['(', '<']).next()?.trim().to_string())
-            })
-            .collect()
-    }
-
-    /// Every `FileSystem` method is overridden by the router (each one
-    /// forwards to the backend serving the path, or answers for the whole
-    /// router on purpose, as `caps` does). A provided
-    /// method left to its default answers for the router, not for the
-    /// backend serving the path: `pending_writeback_upper_bound` once fell
-    /// back that way to a figure that leaves out FUSE writeback pages, and
-    /// the on-disk progress figure could then read high.
+    /// Each method forwards to the backend serving the path, or answers
+    /// for the whole router on purpose, as `caps` does.
     #[test]
     fn the_router_overrides_every_file_system_method() {
-        let trait_methods = methods_after(include_str!("../fs.rs"), "pub trait FileSystem");
-        let forwarded = methods_after(include_str!("router.rs"), "impl FileSystem for Vfs {");
-        assert!(
-            trait_methods.len() > 10,
-            "parsed the trait: {trait_methods:?}"
-        );
-        // The router overrides everything, so the counts match too: a
-        // trait method the parser cannot see (`unsafe fn`, an attribute
-        // on the same line) still fails here.
-        assert_eq!(
-            trait_methods.len(),
-            forwarded.len(),
-            "trait {trait_methods:?} vs router {forwarded:?}"
-        );
-        let missing: Vec<_> = trait_methods
-            .iter()
-            .filter(|name| !forwarded.contains(name))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "not forwarded by the router: {missing:?}"
+        crate::overrides::assert_all_but(
+            include_str!("router.rs"),
+            "impl FileSystem for Vfs {",
+            &[],
         );
     }
 }

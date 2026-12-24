@@ -12,7 +12,7 @@ use duet_types::{ErrorKind, Result, VfsError};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Handle;
 
-use super::provider::{CancelToken, MountSource};
+use super::provider::{CancelToken, MountSource, OpenPhase, OpenProgress};
 use crate::AsyncReadSeek;
 
 thread_local! {
@@ -58,6 +58,13 @@ pub struct BlockingSource {
     cancel: CancelToken,
     /// Set when the `run` future is dropped before the parse finished.
     abandoned: Arc<AtomicBool>,
+    /// Told the furthest byte read (`MountOptions::progress`).
+    progress: Option<OpenProgress>,
+    /// Where the next read starts.
+    pos: u64,
+    /// The open counts as going on until `inner` is closed (so declared
+    /// after it).
+    _busy: Option<super::BusyGuard>,
 }
 
 /// Marks the parse abandoned unless `run` saw it finish.
@@ -102,7 +109,16 @@ impl BlockingSource {
         F: FnOnce(&mut BlockingSource) -> Result<T> + Send + 'static,
     {
         src.options.cancel.check()?;
-        let inner = src.fs.open_read(&src.path).await?;
+        // It was a regular file a moment ago; a FIFO is not waited for.
+        let inner = src.fs.open_regular(&src.path).await?.ok_or_else(|| {
+            Box::new(
+                VfsError::new(
+                    ErrorKind::Retryable,
+                    "the archive is no longer a regular file; open it again",
+                )
+                .with_path(src.path.clone()),
+            )
+        })?;
         let handle = Handle::current();
         let cancel = src.options.cancel.clone();
         let abandoned = Arc::new(AtomicBool::new(false));
@@ -110,11 +126,18 @@ impl BlockingSource {
             flag: abandoned.clone(),
             finished: false,
         };
+        let progress = src.options.progress.clone();
+        if let Some(p) = &progress {
+            p.begin(OpenPhase::Reading, src.size);
+        }
         let mut source = BlockingSource {
             inner,
             handle: handle.clone(),
             cancel: cancel.clone(),
             abandoned,
+            progress,
+            pos: 0,
+            _busy: src.options.busy.clone(),
         };
         let joined = handle
             .spawn_blocking(move || {
@@ -164,7 +187,12 @@ impl Read for BlockingSource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.check()?;
         let BlockingSource { inner, handle, .. } = self;
-        handle.block_on(inner.read(buf))
+        let n = handle.block_on(inner.read(buf))?;
+        self.pos += n as u64;
+        if let Some(p) = &self.progress {
+            p.reached(self.pos);
+        }
+        Ok(n)
     }
 }
 
@@ -172,7 +200,8 @@ impl Seek for BlockingSource {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.check()?;
         let BlockingSource { inner, handle, .. } = self;
-        handle.block_on(inner.seek(pos))
+        self.pos = handle.block_on(inner.seek(pos))?;
+        Ok(self.pos)
     }
 }
 
@@ -214,6 +243,40 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out, "6789");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn progress_is_the_furthest_byte_read_and_a_seek_alone_is_none() {
+        let progress = OpenProgress::new();
+        let options = MountOptions {
+            progress: Some(progress.clone()),
+            ..MountOptions::default()
+        };
+        assert_eq!(progress.get(), None);
+        let src = source(&[1u8; 100], options);
+        let seen = progress.clone();
+        BlockingSource::run(&src, move |r| {
+            let at = || seen.get().unwrap();
+            assert_eq!(
+                (at().phase, at().done, at().total),
+                (OpenPhase::Reading, 0, 100)
+            );
+            let mut ten = [0u8; 10];
+            r.read_exact(&mut ten).map_err(BlockingSource::io_error)?;
+            assert_eq!(at().done, 10);
+            r.seek(SeekFrom::Start(50))
+                .map_err(BlockingSource::io_error)?;
+            assert_eq!(at().done, 10, "nothing was read there yet");
+            r.read_exact(&mut ten).map_err(BlockingSource::io_error)?;
+            assert_eq!(at().done, 60);
+            r.seek(SeekFrom::Start(0))
+                .map_err(BlockingSource::io_error)?;
+            r.read_exact(&mut ten).map_err(BlockingSource::io_error)?;
+            assert_eq!(at().done, 60, "reading back is not going back");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -309,6 +372,9 @@ mod tests {
             handle: Handle::current(),
             cancel: CancelToken::new(),
             abandoned: Arc::new(AtomicBool::new(false)),
+            progress: None,
+            pos: 0,
+            _busy: None,
         };
         let e = s.read(&mut [0u8; 4]).unwrap_err();
         assert!(e.to_string().contains("outside"), "{e}");

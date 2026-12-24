@@ -1524,6 +1524,42 @@ No installable `.desktop` file ships yet (only the S-8 packaging spike's
 for docks to group the window by; the window's Wayland `app_id` is
 `duet`. Left for phase 11 packaging.
 
+## T-6.1.1: when an open archive counts as changed
+
+**Found during:** the safety audit and review of the B5 path guard
+(2026-12-24). An archive is taken for the file that was opened while its
+size, modification time, ctime, device and inode are the same.
+
+- **A chmod, a rename or a new hard link of an open archive makes its
+  member reads fail until it is reopened**, although the bytes are the
+  same: the kernel moves the ctime for these as it does for a write, and
+  without looking at it a rewrite that puts the old modification time back
+  would go unnoticed and members would return the wrong bytes. The error
+  is `Retryable` ("the archive changed since it was opened"); opening the
+  archive again reads its index anew. A job reading from the archive at
+  that moment fails for the members it has not opened yet.
+- **A rewrite in place at the same size within one tick of the
+  filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
+  second or two on filesystems with coarse timestamps). So does one that
+  restores the modification time where the backend has no ctime, or had
+  one that moved with every `stat` when the archive was opened. (That is
+  decided at the open, by several looks before the archive is read and
+  again after: a `chmod` in a tight loop, `cp -a` still setting extended
+  attributes, or two archives exchanged in a loop, at both of those moments,
+  makes it look so for as long as the archive stays open.)
+- **A folder on the way to the archive, or a symlink it was opened through,
+  that is swapped for another and back while a member is being opened goes
+  unnoticed**, and the member's bytes
+  then come from the other archive. The file is compared before and after
+  each open, which catches the archive itself being replaced or swapped
+  there and back, but both looks go by the path, and moving a folder or
+  a symlink does not touch the ctime of the file it leads to. Closing this needs handles that
+  can say which file they are of, a change to `AsyncReadSeek`.
+- **The table of contents of a very large archive is not kept once it is
+  closed**, so entering it again reads it again. Closed archives' indexes
+  share 256 MiB (`MountTableConfig::index_cache_bytes`, by estimate), which
+  an archive of about half a million members takes on its own.
+
 ## T-6.1.2: what the archive framework does not do yet
 
 **Found during:** T-6.1.2 (branch `feature/phase-6-archive-framework`,
@@ -1783,13 +1819,25 @@ listings add at planning; forward `confined` through the test wrappers.
   time it is opened, the whole member is read and checked before anything
   is shown, which takes time for a large one.
 - **Changes to an open archive inside an encrypted member can go
-  unnoticed.** The check above is made when the inner archive is opened. If
-  the outer file is changed after that, while the inner one is still open,
-  and its size stays the same and its modification time is put back (or a
-  remote server swaps the content), the changed bytes are shown and copied
-  as if they were genuine. For local files, a check of the inode change
-  time (ctime) that comes with the path guard change will catch this.
-  Remote files need a local copy or a second check first (T-7.1.1).
+  unnoticed, in fewer cases for local files.** The full check above is made
+  when the inner archive is opened. After that, the outer file's size,
+  times (ctime included), device and inode are compared each time a member
+  of the inner archive is opened. For a local file that catches a rewrite
+  that put the modification time back: opening the member fails until the
+  archive is reopened. Changed bytes are still shown and copied as if they
+  were genuine if a member was already being read when the file was
+  rewritten in place (a zip member's checksum usually catches that, `ar`
+  and plain tar have none), or if the rewrite kept the size and fell within one
+  tick of the filesystem's clock. The comparison is made before and after
+  the file is opened, so one that falls in between is caught too; what is
+  not is a folder above it, or a symlink to it, swapped away and back in
+  that moment (T-6.1.1, above).
+  Remote files have no ctime, so a rewrite there with the size and
+  modification time unchanged, or a server swapping the content, goes
+  unnoticed: they need a local copy or a second check first (T-7.1.1). The
+  listing itself never looks. An inner archive that was copied to the cache
+  folder (inside a deflated or ZipCrypto member) keeps showing the copy,
+  which was checked.
 - **Decrypted data can stay on the disk.** An archive inside a deflated or
   ZipCrypto member is copied, decrypted, to `$XDG_CACHE_HOME/duet/mounts`
   while it is open; a compressed tar keeps parts of its data there too. The
@@ -1874,21 +1922,23 @@ switch to the router (B5).
   under a budget shortfall.
 - **The archive changing under a live mount.** Every member read checks
   that the container is still the file that was indexed (size, mtime,
-  device, inode) and fails `Retryable` ("the archive changed since it was
+  ctime, device, inode) and fails `Retryable` ("the archive changed since it was
   opened") otherwise, for every format. Not detected: a rewrite at the
   same size and inode within one tick of the kernel's coarse timestamp
   clock (a few milliseconds) after the archive was indexed; a rewrite
   while a member stream is already reading; reads served wholly from a
   member spill or the tail ring, which return the indexed (original)
-  bytes without opening the container; and a rename-replace between the
-  check and the open (the check is a `stat` by path followed by an open by
-  path; closing that needs an `fstat` of the opened handle, i.e. a
-  handle-metadata API in `duet-vfs`). For the undetected cases compressed
+  bytes without opening the container; and a folder above the container, or
+  a symlink to it, swapped for another and back around the open (the check is a `stat` by
+  path before and after an open by path, which catches the container itself
+  being replaced in between; closing the rest needs an `fstat` of the
+  opened handle, i.e. a handle-metadata API in `duet-vfs`). For the
+  undetected cases compressed
   members are caught only by a codec check the read reaches (a gzip
   member's CRC is checked only when the read decodes the whole member
   from its start, zstd/xz/bzip2 checks at the end of each frame, block or
-  bzip2 block; plain tar and stored data have none). The check costs one
-  `stat` per member open (a round trip on a remote filesystem, T-7).
+  bzip2 block; plain tar and stored data have none). The check costs two
+  `stat`s per member open (round trips on a remote filesystem, T-7).
 - **Decoder memory.** Member reads charge their dictionary (xz, at most
   128 MiB a block) or window (zstd, at most 128 MiB) to a per-mount
   budget of 512 MiB before allocating it; reads beyond it wait (idle
@@ -1933,6 +1983,25 @@ switch to the router (B5).
   holes to data past 64 MiB is refused as a decompression bomb, like any
   other member (copying it out would write that many zeros). An archive
   may hold at most 1 000 000 sparse-map entries in all.
+
+## Images in the viewer: size limits (fix/viewer-image-limits)
+
+- Images over 134 megapixels, or over 512 MiB decoded (for example 16-bit RGB
+  above about 89 megapixels), are not shown. Some large TIFFs stored as a
+  single strip are refused below that. A 134-megapixel progressive JPEG can
+  take about 1.1 GB while it opens.
+- Pictures an SVG links to as separate files are not shown.
+- **A hostile SVG shown as an image can still end the program**, or take
+  all memory, or keep the viewer busy without end. F3 and quick view show
+  an SVG as text; only choosing Image mode (Ctrl+4) on it draws it. Three
+  masks that refer to one another in a circle, a few hundred bytes, exhaust
+  the stack of the SVG library. Only the size of an SVG's text (64 MiB
+  unpacked) and of the picture drawn (4096 pixels a side) are limited.
+  Until SVGs are drawn in a separate process, do not view SVGs from sources
+  you do not trust as images.
+- The icon-theme loader reads no files named in an SVG, but has no size
+  limits, and the same holds for a hostile SVG in an icon theme.
+- Opening a FIFO itself with F3 blocks the viewer thread.
 
 ## Panel that moves up by itself (fix/stale-rows-after-navigation)
 

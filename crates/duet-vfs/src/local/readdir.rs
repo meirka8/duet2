@@ -211,7 +211,7 @@ fn resolve_chunk(dir_fd: &OwnedFd, raw: Vec<RawEntry>, opts: ListOpts) -> Vec<Di
 /// the open failure per `FileSystem::read_dir`'s documented error buckets.
 #[cfg(test)]
 pub fn open_dir(p: &VPath) -> Result<OwnedFd> {
-    open_dir_at(&super::beneath::Loc::by_path(p), p)
+    open_dir_at(&super::beneath::Loc::by_path(p)?, p)
 }
 
 /// [`open_dir`] of `p` acted on where `at` says (by path, or beneath a

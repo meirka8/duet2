@@ -6,25 +6,43 @@
 //! A member read opens the container again by path, so if the file was
 //! rewritten after indexing -- even in place, at the same size -- those
 //! offsets would point into different bytes and the read would return
-//! them without error. [`ContainerIdentity`] (size, modification time,
-//! device, inode, taken when the index is built) is checked every time a
-//! format opens the container for a member: [`VerifyingFs`] wraps the
-//! source filesystem the framework hands to every format, so `ar`, zip and
-//! the tar family all get the check without doing anything. A mismatch is
+//! them without error. [`ContainerIdentity`] (size, modification and
+//! change times, device, inode, taken when the index is built) is checked
+//! every time a format opens the container for a member, before the open
+//! and again after it, so that what was opened is the file that was
+//! checked: [`VerifyingFs`] wraps the source filesystem the framework hands
+//! to every format, so `ar`, zip and the tar family all get the check
+//! without doing anything.
+//! A mismatch is
 //! `Retryable` ("the archive changed since it was opened"): re-opening the
 //! archive indexes the new file.
+//!
+//! The change time (ctime) is what tells a rewrite that put the old
+//! modification time back. The kernel also moves it for a `chmod`, a
+//! rename or a new hard link of the container, which leave the bytes
+//! alone: those too end the mount's reads until the archive is opened
+//! again. Where the backend has no ctime, or had one that moved with every
+//! `stat` both before and after the archive was parsed
+//! ([`duet_vfs::mount::ctime_drifts`]), the other fields decide.
 //!
 //! Limits: the check runs when the container is opened, so a rewrite while
 //! a member stream is already reading is caught only by the codec's own
 //! checks, if any. A rewrite within one tick of the filesystem's coarse
 //! timestamp clock (a few milliseconds on Linux), at the same size and
-//! inode, is not detected. A spill copy (private, never rewritten) is not
-//! checked.
+//! inode, is not detected. Both checks look at the path, not at the opened
+//! file (a handle has no way to say what it is of), so a *folder* on the way
+//! to the container that is swapped for another and back between the two
+//! goes unnoticed: that leaves the container's own ctime alone. The same
+//! goes for a symlink the container was opened through that is pointed
+//! elsewhere and back, and, where there is no ctime, for the container
+//! itself swapped there and back. A spill copy (private, never rewritten)
+//! is not checked.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
+use duet_vfs::mount::MountSource;
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, ConfineRoot, CopyOutcome, DeviceIdentity,
     DirEntry, FileSystem, ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle,
@@ -37,6 +55,9 @@ use futures_core::stream::BoxStream;
 pub struct ContainerIdentity {
     pub size: u64,
     pub modified: Option<Timestamp>,
+    /// Where the backend has one that means something
+    /// ([`Metadata::changed`]); without it the ctime is not compared.
+    pub changed: Option<Timestamp>,
     pub dev: Option<u64>,
     pub ino: Option<u64>,
 }
@@ -46,6 +67,7 @@ impl ContainerIdentity {
         ContainerIdentity {
             size: m.size,
             modified: m.modified,
+            changed: m.changed,
             dev: m.dev,
             ino: m.ino,
         }
@@ -62,8 +84,16 @@ pub(crate) fn changed(path: &VPath) -> Box<VfsError> {
     )
 }
 
-/// The container's filesystem, checking [`ContainerIdentity`] before every
-/// open of the container. Everything else is passed through.
+/// Opens `src`'s container for a parse or a member. It was a regular file
+/// when it was mounted; if it is anything else by now it changed, and in
+/// particular a FIFO is not waited for.
+pub(crate) async fn open_container(src: &MountSource) -> Result<Box<dyn AsyncReadSeek>> {
+    let r = src.fs.open_regular(&src.path).await?;
+    r.ok_or_else(|| changed(&crate::format::user_path(src)))
+}
+
+/// The container's filesystem, checking [`ContainerIdentity`] before and
+/// after every open of the container. Everything else is passed through.
 pub(crate) struct VerifyingFs {
     pub(crate) inner: Arc<dyn FileSystem>,
     pub(crate) path: VPath,
@@ -74,12 +104,30 @@ pub(crate) struct VerifyingFs {
 
 impl VerifyingFs {
     async fn verify(&self) -> Result<()> {
-        let now = self.inner.stat(&self.path, true).await?;
-        if ContainerIdentity::of(&now) != self.identity {
+        let mut now = ContainerIdentity::of(&self.inner.stat(&self.path, true).await?);
+        if self.identity.changed.is_none() {
+            now.changed = None;
+        }
+        if now != self.identity {
             tracing::warn!(container = %self.shown, "archive changed under a live mount");
             return Err(changed(&self.shown));
         }
         Ok(())
+    }
+
+    /// Awaits `open`, an open of `p`. If that is the container, the check
+    /// before it saves opening something else for nothing, and the one
+    /// after it is what vouches for the handle: a file renamed over the
+    /// container in between is still there, and one that is gone again, or
+    /// a rewrite, has moved the ctime.
+    async fn verified<T>(&self, p: &VPath, open: impl Future<Output = Result<T>>) -> Result<T> {
+        if p != &self.path {
+            return open.await;
+        }
+        self.verify().await?;
+        let opened = open.await?;
+        self.verify().await?;
+        Ok(opened)
     }
 }
 
@@ -129,10 +177,11 @@ impl FileSystem for VerifyingFs {
     }
 
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
-        if p == &self.path {
-            self.verify().await?;
-        }
-        self.inner.open_read(p).await
+        self.verified(p, self.inner.open_read(p)).await
+    }
+
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        self.verified(p, self.inner.open_regular(p)).await
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
@@ -281,5 +330,191 @@ mod tests {
         std::fs::write(&file, b"another").unwrap();
         let e = view.open_read(&path).await.err().expect("changed");
         assert_eq!(e.kind(), ErrorKind::Retryable);
+    }
+
+    /// The local filesystem, except that opening `at` first runs `before`
+    /// and then `after`: what another process may do between a check of
+    /// the path and the open, and right after the open.
+    #[derive(Clone)]
+    struct Meddled {
+        inner: Arc<dyn FileSystem>,
+        at: VPath,
+        before: Arc<dyn Fn() + Send + Sync>,
+        after: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl FileSystem for Meddled {
+        fn scheme(&self) -> &'static str {
+            self.inner.scheme()
+        }
+        fn caps(&self) -> Caps {
+            self.inner.caps()
+        }
+        fn confined(&self, roots: &[ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
+            let inner = self.inner.confined(roots)?;
+            Some(Arc::new(Meddled {
+                inner,
+                ..self.clone()
+            }))
+        }
+        fn read_dir(&self, p: &VPath, o: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
+            self.inner.read_dir(p, o)
+        }
+        async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
+            self.inner.stat(p, follow).await
+        }
+        async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
+            self.inner.volume_stats(p).await
+        }
+        async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
+            assert_eq!(p, &self.at);
+            (self.before)();
+            let r = self.inner.open_read(p).await;
+            (self.after)();
+            r
+        }
+        async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+            assert_eq!(p, &self.at);
+            (self.before)();
+            let r = self.inner.open_regular(p).await;
+            (self.after)();
+            r
+        }
+        async fn open_write(&self, _: &VPath, _: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
+            unreachable!()
+        }
+        async fn create_dir(&self, _: &VPath, _: Option<Mode>) -> Result<()> {
+            unreachable!()
+        }
+        async fn remove(&self, _: &VPath, _: RemoveKind) -> Result<()> {
+            unreachable!()
+        }
+        async fn rename(&self, _: &VPath, _: &VPath, _: RenameFlags) -> Result<()> {
+            unreachable!()
+        }
+        async fn link(&self, _: &VPath, _: &VPath) -> Result<()> {
+            unreachable!()
+        }
+        async fn symlink(&self, _: &str, _: &VPath) -> Result<()> {
+            unreachable!()
+        }
+        async fn set_meta(&self, _: &VPath, _: &MetaPatch) -> Result<()> {
+            unreachable!()
+        }
+        fn watch(&self, _: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
+            unreachable!()
+        }
+        async fn server_side_copy(
+            &self,
+            _: &VPath,
+            _: &VPath,
+            _: &(dyn Fn(u64) -> bool + Send + Sync),
+        ) -> Result<CopyOutcome> {
+            unreachable!()
+        }
+    }
+
+    /// A container replaced, or rewritten with its size and modification
+    /// time kept, between the check and the open is never handed out; nor
+    /// is another file that was only there while it was opened.
+    #[tokio::test]
+    async fn a_container_swapped_between_the_check_and_the_open_is_refused() {
+        use std::os::unix::fs::MetadataExt;
+        let ctime = |p: &std::path::Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        for how in ["renamed over", "rewritten", "there and back", "nothing"] {
+            for confined in [false, true] {
+                for regular in [false, true] {
+                    let what = format!("{how}, confined {confined}, regular {regular}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let file = dir.path().join("a.tar");
+                    let (other, away) = (dir.path().join("other"), dir.path().join("away"));
+                    std::fs::write(&file, b"one").unwrap();
+                    let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+                    let evil = |p: &std::path::Path| {
+                        std::fs::write(p, b"two").unwrap();
+                        let f = std::fs::File::options().write(true).open(p).unwrap();
+                        f.set_modified(mtime).unwrap();
+                    };
+                    evil(&other);
+                    let before: Arc<dyn Fn() + Send + Sync> = match how {
+                        "renamed over" => {
+                            let (file, other) = (file.clone(), other.clone());
+                            Arc::new(move || std::fs::rename(&other, &file).unwrap())
+                        }
+                        "rewritten" => {
+                            let file = file.clone();
+                            Arc::new(move || {
+                                let old = ctime(&file);
+                                while ctime(&file) == old {
+                                    std::fs::write(&file, b"two").unwrap();
+                                    let f = std::fs::File::options().write(true).open(&file);
+                                    f.unwrap().set_modified(mtime).unwrap();
+                                }
+                            })
+                        }
+                        "there and back" => {
+                            let (file, other, away) = (file.clone(), other.clone(), away.clone());
+                            Arc::new(move || {
+                                std::fs::rename(&file, &away).unwrap();
+                                std::fs::rename(&other, &file).unwrap();
+                            })
+                        }
+                        _ => Arc::new(|| {}),
+                    };
+                    let after: Arc<dyn Fn() + Send + Sync> = if how == "there and back" {
+                        let (file, away) = (file.clone(), away.clone());
+                        let old = ctime(&file);
+                        Arc::new(move || {
+                            std::fs::rename(&away, &file).unwrap();
+                            // Until the kernel's clock shows it.
+                            while ctime(&file) == old {
+                                std::fs::rename(&file, &away).unwrap();
+                                std::fs::rename(&away, &file).unwrap();
+                            }
+                        })
+                    } else {
+                        Arc::new(|| {})
+                    };
+                    let vpath = |p: &std::path::Path| {
+                        VPath::local(duet_types::UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+                    };
+                    let path = vpath(&file);
+                    let inner: Arc<dyn FileSystem> = Arc::new(Meddled {
+                        inner: Arc::new(duet_vfs::LocalFs),
+                        at: path.clone(),
+                        before,
+                        after,
+                    });
+                    let identity = ContainerIdentity::of(&inner.stat(&path, true).await.unwrap());
+                    let fs: Arc<dyn FileSystem> = Arc::new(VerifyingFs {
+                        inner,
+                        path: path.clone(),
+                        identity,
+                        shown: path.clone(),
+                    });
+                    let fs = if confined {
+                        fs.confined(&[vpath(dir.path()).into()]).unwrap()
+                    } else {
+                        fs
+                    };
+                    let opened = if regular {
+                        fs.open_regular(&path).await.map(|r| r.is_some())
+                    } else {
+                        fs.open_read(&path).await.map(|_| true)
+                    };
+                    if how == "nothing" {
+                        assert!(opened.unwrap(), "{what}");
+                    } else {
+                        let e = opened.expect_err(&what);
+                        assert_eq!(e.kind(), ErrorKind::Retryable, "{what}: {e}");
+                        assert_eq!(e.path(), Some(&path), "{what}");
+                    }
+                }
+            }
+        }
     }
 }

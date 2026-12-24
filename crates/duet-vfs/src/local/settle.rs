@@ -213,10 +213,10 @@ mod tests {
         for (name, content) in [("a", &b"x"[..]), ("b", b""), ("c", &[7u8; 10_000])] {
             let path = dir.path().join(name);
             std::fs::write(&path, content).unwrap();
-            still_reads_back(&Loc::by_path(&vp(&path))).unwrap();
+            still_reads_back(&Loc::by_path(&vp(&path)).unwrap()).unwrap();
         }
         assert_eq!(
-            still_reads_back(&Loc::by_path(&vp(&dir.path().join("gone")))),
+            still_reads_back(&Loc::by_path(&vp(&dir.path().join("gone"))).unwrap()),
             Err(Errno::NOENT)
         );
     }

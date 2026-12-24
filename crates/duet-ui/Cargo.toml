@@ -84,6 +84,9 @@ duet-platform = { path = "../duet-platform" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 resvg = { version = "0.45", default-features = false }
 usvg = { version = "0.45", default-features = false }
+# The viewer unpacks .svgz itself, to stop at a limit (`usvg` does not);
+# the version usvg already builds.
+flate2 = "1.1"
 # T-5.3.6 viewer: row splitting and search are `memchr`/`memmem` over
 # 1 MiB chunks (already in the graph through a dozen crates); text decoding
 # is `encoding_rs` (gpui-component's own dependency, same version). Neither
