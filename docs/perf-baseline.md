@@ -178,7 +178,7 @@ Same corpus, same machine, `origin/main` (3eb188b) and this tree built in releas
 
 No measurable regression: the concurrency-1 runs spread by ±15% between identical runs on this machine, the concurrency-8 ones by ±5%. The remaining cost is one bare `statx` per published file. A re-run's first conflict also identifies every entry the earlier run wrote (one bare `statx` each, once per run); `data_safety::same_name::a_rerun_into_a_folder_full_of_the_users_files_is_not_quadratic` bounds a 2 000-conflict re-run over 2 000 claimed files (1.4 s, with the copy itself).
 
-### Overwrite-all over an existing tree (same-name fix, fourth round)
+### Overwrite-all over an existing tree (same-name fix, fourth round -- superseded below)
 
 The replace path -- every file of a copy onto an existing tree under "overwrite all" -- takes a turn so that two names a filesystem folds into one entry never both replace a file that was there. A single per-job turn serialised those copies; the code review measured 10 000 × 4 KiB onto tmpfs over an existing tree at concurrency 8: none +64%, per_file +71%, batched +23%. The turn is now keyed by the destination folder's identity and the name's digits and punctuation (`executor::replace_turn`), which every folding of one name shares.
 
@@ -194,3 +194,26 @@ The replace path -- every file of a copy onto an existing tree under "overwrite 
 | per_file | no | 0.308 s | 0.312 s | 0.319 s (+4%) |
 
 Within the ±5% this machine spreads by between identical runs. The corpus's names differ in digits (`f00001` …); a folder of names that differ only in letters (`notes.txt`, `todo.txt`) shares turns and replaces those files one at a time.
+
+### Overwrite-all over an existing tree (same-name fix, fifth round): the price of a folder-wide turn
+
+The fourth round's name skeleton (digits and punctuation) was unsound: vfat and exFAT drop trailing dots (`notes.` is `notes`) and NFD maps U+037E to `;`, so twins got two turns and the safety audit lost files in 82-174 rounds of 200. Which names a filesystem folds together cannot be listed (vfat 8.3 aliases), so the turn is now keyed by the destination folder's identity alone: every overwriting publish into one folder waits for the previous one.
+
+Same harness (`COPY_BENCH_OVERWRITE=1`, destination populated by a first copy), 10 000 × 4 KiB, tmpfs, concurrency 8, median of 5 interleaved runs; `main` is `origin/main` 865a5c0. "one folder": all files in one folder; "100 folders": 100 × 100.
+
+| layout | durability | overwrite all | `main` | this tree |
+|---|---|---|---|---|
+| one folder | none | yes | 0.376 s | 0.537 s (+43%) |
+| one folder | batched | yes | 0.701 s | 0.822 s (+17%) |
+| one folder | per_file | yes | 0.390 s | 0.590 s (+51%) |
+| one folder | none | no (empty destination) | 0.308 s | 0.309 s (+0%) |
+| one folder | batched | no | 0.627 s | 0.645 s (+3%) |
+| one folder | per_file | no | 0.311 s | 0.328 s (+5%) |
+| 100 folders | none | yes | 0.367 s | 0.538 s (+47%) |
+| 100 folders | batched | yes | 0.597 s | 0.790 s (+32%) |
+| 100 folders | per_file | yes | 0.370 s | 0.607 s (+64%) |
+| 100 folders | none | no | 0.317 s | 0.320 s (+1%) |
+| 100 folders | batched | no | 0.588 s | 0.591 s (+1%) |
+| 100 folders | per_file | no | 0.314 s | 0.327 s (+4%) |
+
+Copies onto an empty destination are unaffected. Overwrite-all re-copies pay about +20-60%. Spreading the files over 100 folders does not help in this harness: the plan copies one folder's files before the next one's, so the eight copies in flight are almost always in one folder. A real-disk row was not measured (the disk was busy with other builds); there the replace calls are a smaller share of each file's cost. The follow-up that would restore parallel overwrites without the risk is `RENAME_EXCHANGE` (swap the copy in, check what came out, swap back if it is the job's own), with a fallback for backends that lack it (`known_issues.md`).

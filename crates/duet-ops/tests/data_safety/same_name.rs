@@ -51,11 +51,14 @@ use crate::sigkill_matrix::check_all_carried_over;
 pub const NOCASE: &str = "nocase";
 
 /// `LocalFs`, except that below every [`NOCASE`] folder names are stored
-/// and looked up in lower case and with `e` + combining acute composed to
-/// `é` -- a vfat stick, or an ext4 casefolding folder, as far as this
-/// suite needs one: `README.md` and `readme.md`, or NFC and NFD
-/// `café.txt`, name one entry there, and `stat` of either reports that
-/// entry's inode.
+/// and looked up folded -- lower case, trailing dots dropped (vfat,
+/// exFAT), the five canonical decompositions that end in ASCII applied
+/// (`;` for U+037E, `` ` `` for U+1FEF, `=`/`<`/`>` + U+0338 for
+/// U+2260/U+226E/U+226F), `e` + combining acute composed to `é` -- a vfat
+/// stick or an ext4 casefolding folder, as far as this suite needs one:
+/// `README.md` and `readme.md`, `notes.` and `notes`, `a\u{37e}b.txt` and
+/// `a;b.txt`, NFC and NFD `café.txt` name one entry there, and `stat` of
+/// either reports that entry's inode.
 #[derive(Default)]
 pub struct FoldCaseFs {
     /// `sync` of the [`NOCASE`] folder itself fails with `EIO`: a copy's
@@ -99,13 +102,33 @@ fn fold(path: &VPath) -> VPath {
     match text.find(&marker) {
         Some(at) => {
             let (head, tail) = text.split_at(at + marker.len());
+            let folded: Vec<String> = tail
+                .split('/')
+                .map(|component| {
+                    // vfat and exFAT drop trailing dots from every name.
+                    let trimmed = component.trim_end_matches('.');
+                    let component = if trimmed.is_empty() {
+                        component
+                    } else {
+                        trimmed
+                    };
+                    component
+                        .to_lowercase()
+                        // The canonical (NFD) decompositions that end in
+                        // ASCII, as a normalising casefold folder applies
+                        // them...
+                        .replace('\u{37e}', ";")
+                        .replace('\u{1fef}', "`")
+                        .replace('\u{2260}', "=\u{338}")
+                        .replace('\u{226e}', "<\u{338}")
+                        .replace('\u{226f}', ">\u{338}")
+                        // ...and NFC for the one this suite composes.
+                        .replace("e\u{301}", "\u{e9}")
+                })
+                .collect();
             VPath::new(
                 path.mount().clone(),
-                UnixPathBuf::new(&format!(
-                    "{head}{}",
-                    tail.to_lowercase().replace("e\u{301}", "\u{e9}")
-                ))
-                .unwrap(),
+                UnixPathBuf::new(&format!("{head}{}", folded.join("/"))).unwrap(),
             )
         }
         None => path.clone(),
@@ -1834,13 +1857,34 @@ fn twins_onto_a_file_that_was_there(
     fs: Arc<FoldCaseFs>,
     seed: u64,
 ) {
+    twins_named_onto_a_file_that_was_there(
+        kind,
+        durability,
+        fs,
+        seed,
+        ("README.md", "readme.md"),
+        "readme.md",
+    );
+}
+
+/// [`twins_onto_a_file_that_was_there`] for any pair of names that the
+/// folding filesystem makes one entry, the user's file already there
+/// under `users_name`.
+fn twins_named_onto_a_file_that_was_there(
+    kind: JobKind,
+    durability: Durability,
+    fs: Arc<FoldCaseFs>,
+    seed: u64,
+    (a_name, b_name): (&str, &str),
+    users_name: &str,
+) {
     let world = World::with_second_device();
-    let a = world.root.join("a/README.md");
-    let b = world.root.join("b/readme.md");
+    let a = world.root.join("a").join(a_name);
+    let b = world.root.join("b").join(b_name);
     write_file(&a, &pattern(seed, 3000));
     write_file(&b, &pattern(seed + 1, 4000));
     let dst = world.far().join(NOCASE).join("dst");
-    let users = dst.join("readme.md");
+    let users = dst.join(users_name);
     write_file(&users, &pattern(seed + 2, 500));
     let options = PlanOptions {
         default_conflict: ConflictPolicy::Overwrite,
@@ -2039,5 +2083,31 @@ fn a_rename_answered_exists_after_it_took_effect_is_recognised_as_done() {
         let after = world.capture();
         assert_holds(&after, &dst.join("readme.md"), &before, &a);
         check_no_content_lost(&before, &after, &[]).unwrap();
+    }
+}
+
+/// The audit's counter-examples to "folding only changes letters": vfat
+/// and exFAT drop trailing dots (`notes.` is `notes`), and a normalising
+/// casefold folder makes `a\u{37e}b.txt` (Greek question mark) `a;b.txt`.
+/// Both pairs meet a file of the user's under the folded name, 200 rounds
+/// each, copy and move: exactly one twin replaces it, nothing is lost.
+#[test]
+fn twins_that_differ_in_punctuation_meeting_a_file_that_was_there_replace_it_once() {
+    for (names, users) in [
+        (("notes.", "notes"), "notes"),
+        (("a\u{37e}b.txt", "a;b.txt"), "a;b.txt"),
+    ] {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            for seed in 0..200 {
+                twins_named_onto_a_file_that_was_there(
+                    kind,
+                    Durability::Batched,
+                    Arc::new(FoldCaseFs::default()),
+                    7000 + seed * 3,
+                    names,
+                    users,
+                );
+            }
+        }
     }
 }

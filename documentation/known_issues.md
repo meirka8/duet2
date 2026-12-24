@@ -621,20 +621,28 @@ keeps its source. What is left:
   and both replaced it, so the second replaced the first item's copy and
   a move removed both sources. Every replacing call of a job (overwrite,
   overwrite-if-older/-size, the remove-and-create of a link, symlink or
-  folder) now waits for a turn shared by every name the destination could
-  fold into one entry -- keyed by the destination folder's identity and
-  the name's digits and punctuation -- and checks again under it that
+  folder) now waits for the turn of its destination folder -- keyed by
+  the folder's identity alone, since which names a filesystem folds into
+  one entry cannot be listed (case, Unicode normalisation, vfat and exFAT
+  dropping trailing dots, 8.3 aliases) -- and checks again under it that
   what is in the way is not the job's own: one twin replaces the user's
   file, the other is refused. Prompts are never held under it, and the
   ordinary no-replace publish takes no lock. Not covered: another program
   creating entries in the destination while the job runs.
-- **Overwriting names that differ only in letters waits.** Under "overwrite
-  all", files of one folder whose names have the same digits and
-  punctuation (`notes.txt`, `todo.txt`) replace one at a time; names that
-  differ in a digit (`IMG_0001.jpg`, `IMG_0002.jpg`) replace in parallel.
-  Measured level with `main` on 10 000 numbered files
-  (`docs/perf-baseline.md`); on a remote backend (later), each overwriting
-  publish that shares a turn costs one round trip in series.
+- **Overwrite-all re-copies of many files into one folder replace one at
+  a time.** Every overwriting publish into one destination folder waits
+  for the previous one; copies still stage in parallel, and a copy onto
+  an empty destination (no conflicts) is not affected. Measured on
+  10 000 × 4 KiB on tmpfs at concurrency 8 (`docs/perf-baseline.md`):
+  +43% (none), +17% (batched), +51% (per_file) against `main`, and about
+  the same with the files spread over 100 folders, because the plan
+  copies one folder's files before the next one's, so the copies in
+  flight share a folder. On a remote backend (later) each overwriting
+  publish into one folder costs a round trip in series. The follow-up
+  that restores parallel overwrites safely is `RENAME_EXCHANGE`: swap the
+  copy in, check what came out, swap back if it is the job's own; it
+  needs a fallback for backends without it (exFAT, remote ones) and its
+  own crash-safety rows. Not built.
 - **Replacing a link, symlink or folder removes first.** Overwriting with a
   hard link, a symlink or a folder removes what is there and then creates
   the new entry -- two calls, so another program can create something in

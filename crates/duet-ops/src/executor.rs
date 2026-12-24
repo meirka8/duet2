@@ -143,10 +143,11 @@
 //! The overwrite path is the one place that needs a lock ([`replacing`]):
 //! two twins that both meet a file that was already there each see "not
 //! the job's" and would both replace it, the second replacing the first's
-//! copy. Every replacing call therefore waits for a turn shared by every
-//! name the destination could fold into one entry ([`replace_turn`]: the
-//! folder's identity and the name's [`replace_skeleton`]), and checks
-//! ownership again under it.
+//! copy. Every replacing call therefore waits for the turn of its
+//! destination folder ([`replace_turn`], keyed by the folder's identity
+//! alone -- which names a filesystem folds into one entry cannot be listed)
+//! and checks ownership again under it. Overwrites into one folder go one
+//! at a time; different folders replace in parallel.
 //!
 //! Alternate names chosen at execution time (`AutoRename`, `RenameTarget`)
 //! never take a name the plan gives another step, a claimed one or one
@@ -516,9 +517,8 @@ struct ClaimedIndex {
     by_key: HashMap<u64, Vec<u32>>,
 }
 
-/// A replace turn's key: the destination folder's identity and the
-/// name's [`replace_skeleton`].
-type ReplaceKey = ((u64, u64), u64);
+/// One destination folder's replace turn ([`OwnOutputs::replace_turns`]).
+type ReplaceTurn = Arc<tokio::sync::Mutex<()>>;
 
 /// What one `execute()` run has written where -- the memory behind "a job
 /// never overwrites its own output" (module doc comment). Constructed
@@ -544,16 +544,13 @@ struct OwnOutputs {
     /// it, two items that a filesystem folds onto one name, meeting a file
     /// that was already there, both found "not the job's" and both
     /// replaced it: the second replaced the first item's copy. Keyed by
-    /// the identity of the destination folder (so `Docs/` and `docs/` on a
-    /// filesystem that makes them one folder share it) and by the name's
-    /// [`replace_skeleton`], which every spelling of one name a filesystem
-    /// may fold together shares: twins always share a turn, and files of
-    /// one folder whose names differ in a digit or a punctuation mark
-    /// replace in parallel.
-    replace_turns: Mutex<HashMap<ReplaceKey, Arc<tokio::sync::Mutex<()>>>>,
-    /// The identity of each destination folder a replace has needed, by
-    /// its path as written: one bare probe per folder.
-    folder_ids: Mutex<HashMap<VPath, (u64, u64)>>,
+    /// the identity of the destination folder alone (so `Docs/` and
+    /// `docs/` on a filesystem that makes them one folder share it). Not
+    /// by name: which names a filesystem makes one entry cannot be listed
+    /// (case, Unicode normalisation, vfat's trailing dots and 8.3
+    /// aliases...), so every replace in one folder takes its turn, and
+    /// different folders replace in parallel.
+    replace_turns: Mutex<HashMap<(u64, u64), ReplaceTurn>>,
     /// Every entry this run created, by [`own_key`]: the step that
     /// created it at its planned destination. Inode numbers are not always
     /// stable (vfat and exFAT number an inode when it is loaded, so one
@@ -875,67 +872,80 @@ async fn replacing<F>(ctx: &ExecutorContext, dest: &VPath, replace: F) -> Result
 where
     F: std::future::Future<Output = Result<StepAttempt>>,
 {
-    let turn = replace_turn(ctx, dest).await;
-    let _turn = turn.lock().await;
+    let _turn = replace_turn(ctx, dest).await;
     if let Some(own) = owned_by_job(ctx, dest).await? {
         return Err(own_output_conflict(dest, &own));
     }
     replace.await
 }
 
-/// What two names that a filesystem may make one entry always have in
-/// common: their ASCII digits and ASCII punctuation, in order. Case folding
-/// changes letters only; Unicode normalisation (NFC/NFD) and full case
-/// folding (`ß`, `ς`, the Kelvin sign) change letters and non-ASCII
-/// characters only. So the skeleton drops every letter and every
-/// non-ASCII character -- coarse on purpose: names that share a skeleton
-/// merely wait for each other, while twins can never get two turns.
-fn replace_skeleton(name: &str) -> u64 {
+/// The key of a destination folder whose identity a backend cannot give:
+/// its path, case folded and with trailing dots stripped from every
+/// component (vfat and exFAT drop them), so that the spellings a folding
+/// filesystem makes one folder share a key. A fallback only: identity is
+/// what keys a folder wherever the backend reports one.
+fn folder_fallback_key(dir: &VPath) -> (u64, u64) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for c in name.chars() {
-        if c.is_ascii_digit() || c.is_ascii_punctuation() {
+    dir.mount().hash(&mut hasher);
+    for component in dir.inner().components() {
+        let trimmed = component.trim_end_matches('.');
+        let component = if trimmed.is_empty() {
+            component
+        } else {
+            trimmed
+        };
+        for c in component.chars().flat_map(char::to_lowercase) {
             c.hash(&mut hasher);
         }
+        '/'.hash(&mut hasher);
     }
-    hasher.finish()
+    (u64::MAX, hasher.finish())
 }
 
-/// The replace turn of `dest`: keyed by the identity of its folder (one
-/// bare probe per folder, cached; its case-folded path when the backend
-/// gives no identity) and by [`replace_skeleton`] of its name.
-async fn replace_turn(ctx: &ExecutorContext, dest: &VPath) -> Arc<tokio::sync::Mutex<()>> {
-    let folder = dest.parent();
-    let known = folder
-        .as_ref()
-        .and_then(|dir| ctx.own.folder_ids.lock().unwrap().get(dir).copied());
-    let key = match (known, &folder) {
-        (Some(id), _) => id,
-        (None, Some(dir)) => match ctx
-            .fs
-            .entry_identity(dir)
-            .await
-            .ok()
-            .as_ref()
-            .and_then(inode_of)
-        {
-            Some(id) => {
-                ctx.own.folder_ids.lock().unwrap().insert(dir.clone(), id);
-                id
-            }
-            None => (u64::MAX, own_key(dir)),
-        },
-        (None, None) => (u64::MAX, 0),
+/// The identity key of `dest`'s folder, probed now (one bare
+/// `entry_identity`): never cached, so a folder whose inode was renumbered
+/// during the job (vfat after an eviction) cannot leave two twins with two
+/// keys from two different moments.
+async fn folder_key(ctx: &ExecutorContext, dest: &VPath) -> (u64, u64) {
+    let Some(dir) = dest.parent() else {
+        return (u64::MAX, 0);
     };
-    let name = replace_skeleton(dest.inner().file_name().unwrap_or(""));
-    Arc::clone(
-        ctx.own
-            .replace_turns
-            .lock()
-            .unwrap()
-            .entry((key, name))
-            .or_default(),
-    )
+    match ctx
+        .fs
+        .entry_identity(&dir)
+        .await
+        .ok()
+        .as_ref()
+        .and_then(inode_of)
+    {
+        Some(id) => id,
+        None => folder_fallback_key(&dir),
+    }
+}
+
+/// Holds the replace turn of `dest`'s folder: keyed by the folder's
+/// identity alone. The identity is probed again once the turn is held, and
+/// a turn taken under a key that is no longer the folder's is let go and
+/// taken again under the current one.
+async fn replace_turn(ctx: &ExecutorContext, dest: &VPath) -> tokio::sync::OwnedMutexGuard<()> {
+    let mut key = folder_key(ctx, dest).await;
+    loop {
+        let turn = Arc::clone(
+            ctx.own
+                .replace_turns
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default(),
+        );
+        let held = turn.lock_owned().await;
+        let now = folder_key(ctx, dest).await;
+        if now == key {
+            return held;
+        }
+        key = now;
+    }
 }
 
 /// Records, in memory and durably in the journal
@@ -5156,28 +5166,6 @@ fn spawn_progress_sampler(
 
 #[cfg(test)]
 mod tests {
-    /// Every spelling of one name a filesystem may fold together shares a
-    /// replace turn.
-    #[test]
-    fn twins_share_a_replace_skeleton() {
-        for (a, b) in [
-            ("README.md", "readme.md"),
-            ("caf\u{e9}.txt", "cafe\u{301}.txt"),
-            ("\u{212a}.txt", "k.txt"),
-            ("stra\u{df}e-1.txt", "STRASSE-1.txt"),
-        ] {
-            assert_eq!(
-                super::replace_skeleton(a),
-                super::replace_skeleton(b),
-                "{a} / {b}"
-            );
-        }
-        assert_ne!(
-            super::replace_skeleton("f00001"),
-            super::replace_skeleton("f00002")
-        );
-    }
-
     use std::collections::{BTreeMap, VecDeque};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};

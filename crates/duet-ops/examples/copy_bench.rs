@@ -118,6 +118,7 @@ fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
         std::fs::create_dir_all(&state_dir).expect("state dir");
 
         let plan_start = Instant::now();
+        #[allow(clippy::needless_update)]
         let plan = plan_copy(
             fs.as_ref(),
             &[vpath(src)],
@@ -132,6 +133,9 @@ fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
                 } else {
                     PlanOptions::default().default_conflict
                 },
+                // Kept although every field is listed today, so that a new
+                // field does not break this harness.
+                ..PlanOptions::default()
             },
             &CancelToken::new(),
         )
