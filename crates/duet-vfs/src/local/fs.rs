@@ -360,7 +360,7 @@ impl FileSystem for Confined {
     async fn sync(&self, p: &VPath) -> Result<()> {
         super::guard::assert_not_ui_thread();
         let fd = open_for_sync(&self.roots.resolve(p)?, p, "openat(sync)")?;
-        rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))
+        super::settle::flush(&fd, p)
     }
 
     async fn sync_published(&self, p: &VPath) -> Result<()> {
@@ -385,7 +385,7 @@ impl FileSystem for Confined {
                 self.sync(p).await?;
             }
         }
-        rustix::fs::fsync(&dir).map_err(|e| super::pathutil::rustix_err("fsync", &parent, e))?;
+        super::settle::flush(&dir, &parent)?;
         super::settle::confirm(&dir, Some(&self.roots.resolve(p)?), p)
     }
 

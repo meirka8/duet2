@@ -60,6 +60,27 @@ pub(super) fn entry_is_only_a_name(f_type: i64) -> bool {
     )
 }
 
+/// `MSDOS_SUPER_MAGIC`: FAT12, FAT16 and FAT32.
+const FAT: i64 = 0x4d44;
+
+/// Flushes the open file or folder `fd`: `fsync`, and for a folder on FAT
+/// `syncfs` first.
+///
+/// There a folder's `fsync` leaves changed entries behind: after a rename
+/// it returns 0 with the old name still on the drive and part of the new
+/// one missing whenever the two are not in the same sector (seen on Linux
+/// 6.18). A copy just given its final name was then on the drive only
+/// under its scratch name, which recovery is entitled to delete. `syncfs`
+/// writes them all. exFAT's `fsync` does so itself.
+pub(super) fn flush(fd: &OwnedFd, p: &VPath) -> Result<()> {
+    let is_dir = rustix::fs::fstat(fd)
+        .is_ok_and(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir());
+    if is_dir && rustix::fs::fstatfs(fd).is_ok_and(|s| s.f_type == FAT) {
+        rustix::fs::syncfs(fd).map_err(|e| rustix_err("syncfs", p, e))?;
+    }
+    rustix::fs::fsync(fd).map_err(|e| rustix_err("fsync", p, e))
+}
+
 /// See the module doc comment. `dir` is an open folder on the filesystem
 /// that was flushed; `file` an entry in it whose content was too; `p` what
 /// an error names.

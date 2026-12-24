@@ -731,6 +731,38 @@ fn dm_error_a_flush_answered_from_a_failed_commit_is_not_believed() {
     }
 }
 
+/// A rename on FAT writes the new name into another sector than the old one
+/// was in, or not, depending on what else is in the folder. Whichever it
+/// is: once `LocalFs` calls the name durable, a stick pulled out has the
+/// file under that name and no other. (A folder's `fsync` alone left it
+/// under the scratch name.)
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_a_name_called_durable_on_a_stick_is_the_only_one_there() {
+    let fs = FlakeyFs::vfat(64);
+    for others in 0..10 {
+        let dir = fs.mnt.join(format!("d{others}"));
+        let staged = dir.join(".duet-partial-1391-1798140469389940969-0-f39.bin");
+        let published = dir.join("a rather long name, over several slots.bin");
+        let content = pattern(79, 64 * 1024);
+        write_file(&staged, &content);
+        for i in 0..others {
+            write_file(&dir.join(format!("P{i}")), b"");
+        }
+        assert!(Command::new("sync").status().unwrap().success());
+        std::fs::rename(&staged, &published).unwrap();
+        block_on(LocalFs.sync_published(&vp(&published))).unwrap();
+        fs.mode("error");
+        fs.remount();
+        assert_eq!(
+            std::fs::read(&published).ok().as_ref(),
+            Some(&content),
+            "with {others} other files in the folder"
+        );
+        assert!(!staged.exists(), "with {others} other files in the folder");
+    }
+}
+
 /// [`assert_every_file_survives`] for [`move_onto`]'s files on a
 /// filesystem without a journal: every one is whole at its source or at
 /// its destination. There, a file that was being written or flushed when
