@@ -429,6 +429,7 @@ impl Plan {
                 identity: r.identity.map(|(dev, ino)| EntryIdentity {
                     dev: Some(dev),
                     ino: Some(ino),
+                    is_dir: None,
                 }),
             })
             .collect()

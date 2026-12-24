@@ -684,6 +684,103 @@ fn copyfile_sigkill_after_completion_record_step_is_stable() {
     copy_rows_after_completion(CopyOpts::small);
 }
 
+/// Whether the filesystem a [`World`] lives on lets the executor replace
+/// by `RENAME_EXCHANGE`; the exchange rows have nothing to reach where it
+/// does not.
+fn worlds_exchange() -> bool {
+    let world = World::new();
+    let supported = block_on(LocalFs.exchange_replace_supported(&vp(&world.root)));
+    if !supported {
+        eprintln!("skipped: the test filesystem has no RENAME_EXCHANGE replace");
+    }
+    supported
+}
+
+/// An overwrite where the copy has been swapped in by `RENAME_EXCHANGE`:
+/// `dst/a.bin` holds the copy, the journal's partial name holds the file
+/// it replaced, and the kill lands before that file is looked at -- before
+/// it is removed, or swapped back had it been the job's own.
+#[test]
+fn copyfile_sigkill_after_exchange_before_removal_dest_is_new_partial_holds_the_replaced_file() {
+    if !worlds_exchange() {
+        return;
+    }
+    for backend in [Backend::Local, Backend::Buffered] {
+        row_then(
+            |w| scenarios::copy_file(w, CopyOpts::small().replacing()),
+            backend,
+            "copy.replace.exchanged@0",
+            |c| {
+                c.assert_status(0, "in-flight");
+                c.assert_content_of("dst/a.bin", "src/a.bin");
+                c.assert_unchanged("src/a.bin");
+                let report = c.report();
+                assert_eq!(report.orphaned_partials.len(), 1);
+                let (step, name) = &report.orphaned_partials[0];
+                assert_eq!(*step, 0);
+                let partial = c.path("dst").join(name);
+                assert_eq!(c.partials(), vec![partial.clone()]);
+                assert_eq!(
+                    std::fs::read(&partial).unwrap(),
+                    crate::harness::pattern(2, 1500),
+                    "the partial's name must hold the file the copy replaced"
+                );
+            },
+            inferred_done,
+        );
+    }
+}
+
+/// What the exchange took out was the job's own entry (another program
+/// linked the copy itself onto the destination first, [`Backend::
+/// Interloper`]), killed before it is identified: nothing of the job's is
+/// lost, and recovery takes the copy as done.
+#[test]
+fn copyfile_sigkill_after_exchange_of_the_jobs_own_entry_before_swap_back_nothing_is_lost() {
+    if !worlds_exchange() {
+        return;
+    }
+    row_then(
+        |w| scenarios::copy_file(w, CopyOpts::small().replacing()),
+        Backend::Interloper,
+        "copy.replace.exchanged@0",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_content_of("dst/a.bin", "src/a.bin");
+            c.assert_unchanged("src/a.bin");
+            let partials = c.partials();
+            assert_eq!(partials.len(), 1);
+            assert_eq!(
+                std::fs::read(&partials[0]).unwrap(),
+                std::fs::read(c.path("src/a.bin")).unwrap(),
+                "the partial is the copy itself"
+            );
+        },
+        inferred_done,
+    );
+}
+
+/// The same, killed once the entry has been swapped back and before the
+/// step's refusal is journaled.
+#[test]
+fn copyfile_sigkill_after_swap_back_before_completion_record_nothing_is_lost() {
+    if !worlds_exchange() {
+        return;
+    }
+    row_then(
+        |w| scenarios::copy_file(w, CopyOpts::small().replacing()),
+        Backend::Interloper,
+        "copy.replace.swapped_back@0",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_content_of("dst/a.bin", "src/a.bin");
+            c.assert_unchanged("src/a.bin");
+            assert_eq!(c.partials().len(), 1);
+        },
+        inferred_done,
+    );
+}
+
 // ----------------------------------------------------------------- Reflink
 
 fn reflink_opts() -> CopyOpts {

@@ -242,21 +242,23 @@ pub fn device_of(
     Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), mount_id))
 }
 
-/// The device and inode of `name` itself (a symlink is not followed), from
-/// a `statx` that asks for nothing else.
+/// The device and inode of `name` itself (a symlink is not followed), and
+/// whether it is a directory, from a `statx` that asks for nothing else.
 pub fn entry_identity(
     dir_fd: impl AsFd,
     name: impl rustix::path::Arg,
-) -> Result<(u64, Option<u64>), Errno> {
+) -> Result<(u64, Option<u64>, Option<bool>), Errno> {
     guard::assert_not_ui_thread();
     let st = fs::statx(
         dir_fd.as_fd(),
         name,
         AtFlags::STATX_DONT_SYNC | AtFlags::SYMLINK_NOFOLLOW,
-        fs::StatxFlags::INO,
+        fs::StatxFlags::INO | fs::StatxFlags::TYPE,
     )?;
     let ino = (st.stx_mask & fs::StatxFlags::INO.bits() != 0).then_some(st.stx_ino);
-    Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), ino))
+    let is_dir = (st.stx_mask & fs::StatxFlags::TYPE.bits() != 0)
+        .then(|| fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory);
+    Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), ino, is_dir))
 }
 
 #[cfg(test)]

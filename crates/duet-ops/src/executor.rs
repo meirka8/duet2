@@ -140,14 +140,28 @@
 //! ([`Plan::claimed`], filled in by `rerun::rebuild_subset`), identified
 //! once, on the first conflict, and then compared by inode and by key.
 //!
-//! The overwrite path is the one place that needs a lock ([`replacing`]):
+//! The overwrite path is the one place that needs a lock ([`replace_turn`]):
 //! two twins that both meet a file that was already there each see "not
 //! the job's" and would both replace it, the second replacing the first's
-//! copy. Every replacing call therefore waits for the turn of its
-//! destination folder ([`replace_turn`], keyed by the folder's identity
-//! alone -- which names a filesystem folds into one entry cannot be listed)
-//! and checks ownership again under it. Overwrites into one folder go one
-//! at a time; different folders replace in parallel.
+//! copy. Every replace therefore holds a turn across "check that what is
+//! at the destination is not the job's own, then replace it".
+//!
+//! Which turn depends on the destination's filesystem, asked once per
+//! device and run ([`FileSystem::exchange_replace_supported`]). Where
+//! entries keep their inode numbers and can be swapped atomically (ext4,
+//! btrfs, xfs, f2fs, tmpfs), it is the turn of the *entry* being replaced,
+//! keyed by its identity and probed again once held ([`EntryTurn`]): two
+//! replaces that overlap at one entry, under whatever names the filesystem
+//! folds onto it, see the same entry and wait for each other, and replaces
+//! of different entries -- every file of an "overwrite all" re-copy -- run
+//! in parallel. A copy is then published by `RENAME_EXCHANGE`
+//! ([`exchange_in`]): swapped in, what came out identified, and swapped
+//! back and refused if it is the job's own, removed otherwise. Elsewhere
+//! (vfat and exFAT renumber an evicted inode, exFAT has no exchange, a
+//! backend without inode numbers cannot name an entry) the turn is that
+//! of the destination folder, keyed by the folder's identity alone --
+//! which names a filesystem folds into one entry cannot be listed -- and
+//! overwrites into one folder go one at a time.
 //!
 //! Alternate names chosen at execution time (`AutoRename`, `RenameTarget`)
 //! never take a name the plan gives another step, a claimed one or one
@@ -540,7 +554,8 @@ struct OwnOutputs {
     /// must not take back what the other published.
     inodes: Mutex<HashMap<(u64, u64), u32>>,
     /// Held across "check that what is in the way is not the job's own,
-    /// then replace it" ([`replacing`]) -- the overwrite path only. Without
+    /// then replace it" ([`replace_turn`]) -- the overwrite path only, on
+    /// a filesystem without [`Self::entry_turns`]. Without
     /// it, two items that a filesystem folds onto one name, meeting a file
     /// that was already there, both found "not the job's" and both
     /// replaced it: the second replaced the first item's copy. Keyed by
@@ -551,6 +566,22 @@ struct OwnOutputs {
     /// aliases...), so every replace in one folder takes its turn, and
     /// different folders replace in parallel.
     replace_turns: Mutex<HashMap<(u64, u64), ReplaceTurn>>,
+    /// The same turn, on a filesystem whose entries keep their numbers and
+    /// can be swapped atomically ([`FileSystem::exchange_replace_supported`]),
+    /// keyed by the identity of the entry being replaced instead of its
+    /// folder ([`EntryTurn`]): two replaces of one entry -- under whatever
+    /// names -- meet there, replaces of different entries run in parallel.
+    /// An entry's turn leaves the map when its last holder lets go.
+    entry_turns: Mutex<HashMap<(u64, u64), ReplaceTurn>>,
+    /// Per device: whether replaces there take [`Self::entry_turns`]
+    /// (`true`) or [`Self::replace_turns`]. Asked once per device and run,
+    /// and the first answer stands for the run, so two replaces on one
+    /// filesystem never take turns of different kinds.
+    entry_turn_devices: Mutex<HashMap<u64, bool>>,
+    /// Devices where an exchange was refused without swapping anything (a
+    /// kernel older than the filesystem's support for it): their copies are
+    /// renamed over the entry instead, still under its turn.
+    no_exchange: Mutex<HashSet<u64>>,
     /// Every entry this run created, by [`own_key`]: the step that
     /// created it at its planned destination. Inode numbers are not always
     /// stable (vfat and exFAT number an inode when it is loaded, so one
@@ -783,12 +814,7 @@ where
     let at = match &identity {
         Identity::Before { at, .. } | Identity::After(at) => *at,
     };
-    let planned = ctx
-        .plan
-        .steps
-        .get(step_index as usize)
-        .and_then(Step::written_path)
-        == Some(at);
+    let planned = planned_at(ctx, step_index, at);
     match identity {
         Identity::Before { from, .. } => {
             let inode = inode_of(&ctx.fs.entry_identity(from).await?);
@@ -860,23 +886,175 @@ fn did_nothing(e: &VfsError) -> bool {
     )
 }
 
-/// Runs `replace` -- a call that replaces whatever is at `dest` (the
-/// overwrite path) -- holding the replace turn of `dest`'s folder, after checking again
-/// under it that what is at `dest` is not the job's own. Two items that a
-/// filesystem folds onto one name and that both meet a file that was
-/// already there are serialised here: the first replaces it (its
-/// `publishing` records the new entry), the second's re-check then finds
-/// the first's entry and is refused. Never held across a prompt; the
+/// Runs `replace` -- a call that removes whatever is at `dest` and creates
+/// this step's entry there (the overwrite path of a `CreateDir`, `Link` or
+/// `Symlink`) -- holding `dest`'s replace turn ([`replace_turn`]), after
+/// checking again under it that what is at `dest` is not the job's own.
+/// Two items that a filesystem folds onto one name and that both meet a
+/// file that was already there are serialised here: the first replaces it
+/// (its `publishing` records the new entry), the second's re-check then
+/// finds the first's entry and is refused. Never held across a prompt; the
 /// no-replace path, every first publish, takes no lock.
-async fn replacing<F>(ctx: &ExecutorContext, dest: &VPath, replace: F) -> Result<StepAttempt>
+///
+/// `replace` is told whether anything was there: when nothing was (it went
+/// away since the conflict), there is nothing to remove, and the create --
+/// which never replaces -- runs on its own.
+async fn replacing<F, Fut>(ctx: &ExecutorContext, dest: &VPath, replace: F) -> Result<StepAttempt>
 where
-    F: std::future::Future<Output = Result<StepAttempt>>,
+    F: FnOnce(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<StepAttempt>>,
 {
-    let _turn = replace_turn(ctx, dest).await;
-    if let Some(own) = owned_by_job(ctx, dest).await? {
+    let turn = replace_turn(ctx, dest).await?;
+    if let Some(own) = owned_under(ctx, dest, &turn).await? {
         return Err(own_output_conflict(dest, &own));
     }
-    replace.await
+    let occupied = !matches!(turn, Turn::Vacant);
+    let attempt = replace(occupied).await;
+    drop(turn);
+    attempt
+}
+
+/// The turn a replace of `dest` holds ([`replace_turn`]).
+enum Turn<'a> {
+    /// Nothing was at `dest` when it was looked at: there is nothing to
+    /// replace, and nothing to hold. Only a call that never replaces may
+    /// follow (a no-replace rename, a `mkdir`, a `link`).
+    Vacant,
+    /// The turn of `dest`'s folder.
+    Folder {
+        _held: tokio::sync::OwnedMutexGuard<()>,
+    },
+    /// The turn of the entry at `dest`, which was still there once it was
+    /// held.
+    Entry(EntryTurn<'a>),
+}
+
+/// The turn of one entry ([`OwnOutputs::entry_turns`]), held. Dropping
+/// it takes the entry's turn out of the map when no one else holds or
+/// waits for it; a waiter whose wait was cancelled may leave it there,
+/// for the next holder to take out.
+struct EntryTurn<'a> {
+    turns: &'a Mutex<HashMap<(u64, u64), ReplaceTurn>>,
+    /// The entry's `(dev, ino)`.
+    key: (u64, u64),
+    /// Whether it is a directory, as the probe under the turn saw it.
+    is_dir: Option<bool>,
+    turn: ReplaceTurn,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl<'a> EntryTurn<'a> {
+    async fn take(own: &'a OwnOutputs, key: (u64, u64)) -> EntryTurn<'a> {
+        let turn = Arc::clone(own.entry_turns.lock().unwrap().entry(key).or_default());
+        let mut taken = EntryTurn {
+            turns: &own.entry_turns,
+            key,
+            is_dir: None,
+            turn,
+            held: None,
+        };
+        taken.held = Some(Arc::clone(&taken.turn).lock_owned().await);
+        taken
+    }
+}
+
+impl Drop for EntryTurn<'_> {
+    fn drop(&mut self) {
+        self.held.take();
+        let mut turns = self.turns.lock().unwrap();
+        // The map's and this one's: nobody else holds it or waits for it
+        // (a waiter clones it from the map, under this same lock).
+        if Arc::strong_count(&self.turn) == 2 {
+            turns.remove(&self.key);
+        }
+    }
+}
+
+/// Takes the turn every replace of `dest` must hold across "check that
+/// what is there is not the job's own, then replace it".
+///
+/// On a filesystem that keeps an entry's number for as long as it exists
+/// and swaps entries atomically ([`FileSystem::exchange_replace_supported`];
+/// asked once per device and run), the turn is the entry's own: keyed by
+/// the identity of what is at `dest`, probed again once the turn is held
+/// and taken again under the current one if it changed. Two replaces that
+/// overlap at one entry, under whatever names a filesystem folds onto it,
+/// see the same entry and wait for each other: nothing at `dest` changes
+/// but by a replace holding the turn of what is there. Replaces of
+/// different entries -- every file of an "overwrite all" re-copy -- run in
+/// parallel.
+///
+/// Elsewhere (vfat and exFAT renumber an evicted inode, a backend without
+/// inode numbers cannot name an entry at all) it is the turn of `dest`'s
+/// folder ([`folder_turn`]), and overwrites into one folder go one at a
+/// time.
+async fn replace_turn<'a>(ctx: &'a ExecutorContext, dest: &VPath) -> Result<Turn<'a>> {
+    let mut seen = match ctx.fs.entry_identity(dest).await {
+        Ok(id) => id,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Turn::Vacant),
+        Err(e) => return Err(e),
+    };
+    loop {
+        let Some(inode) = inode_of(&seen) else {
+            return Ok(Turn::Folder {
+                _held: folder_turn(ctx, dest).await,
+            });
+        };
+        if !entry_turns_on(ctx, dest, inode.0).await {
+            return Ok(Turn::Folder {
+                _held: folder_turn(ctx, dest).await,
+            });
+        }
+        let mut turn = EntryTurn::take(&ctx.own, inode).await;
+        match ctx.fs.entry_identity(dest).await {
+            Ok(now) if inode_of(&now) == Some(inode) => {
+                turn.is_dir = now.is_dir;
+                return Ok(Turn::Entry(turn));
+            }
+            Ok(now) => seen = now,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Turn::Vacant),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether replaces on device `dev` take entry turns ([`replace_turn`]).
+///
+/// Asked of `dest`'s folder, never of `dest` (a symlink there would answer
+/// for the filesystem it points into), and only when the folder is on
+/// `dev` itself: an entry on another device than its folder (a mount
+/// point, or a folder that is a symlink) gets the folder turn.
+async fn entry_turns_on(ctx: &ExecutorContext, dest: &VPath, dev: u64) -> bool {
+    if let Some(&on) = ctx.own.entry_turn_devices.lock().unwrap().get(&dev) {
+        return on;
+    }
+    let on = match dest.parent() {
+        Some(dir) => {
+            matches!(ctx.fs.entry_identity(&dir).await, Ok(id) if id.dev == Some(dev))
+                && ctx.fs.exchange_replace_supported(&dir).await
+        }
+        None => false,
+    };
+    *ctx.own
+        .entry_turn_devices
+        .lock()
+        .unwrap()
+        .entry(dev)
+        .or_insert(on)
+}
+
+/// `Some(path)` when what `turn` found at `dest` is the job's own output
+/// ([`owned_by_job`]), checked under the turn.
+async fn owned_under(
+    ctx: &ExecutorContext,
+    dest: &VPath,
+    turn: &Turn<'_>,
+) -> Result<Option<VPath>> {
+    match turn {
+        Turn::Vacant => Ok(None),
+        Turn::Folder { .. } => owned_by_job(ctx, dest).await,
+        Turn::Entry(entry) => owned_given(ctx, dest, Some(entry.key)).await,
+    }
 }
 
 /// The key of a destination folder whose identity could not be probed (a
@@ -918,7 +1096,7 @@ async fn folder_key(ctx: &ExecutorContext, dest: &VPath) -> (u64, u64) {
 /// identity alone. The identity is probed again once the turn is held, and
 /// a turn taken under a key that is no longer the folder's is let go and
 /// taken again under the current one.
-async fn replace_turn(ctx: &ExecutorContext, dest: &VPath) -> tokio::sync::OwnedMutexGuard<()> {
+async fn folder_turn(ctx: &ExecutorContext, dest: &VPath) -> tokio::sync::OwnedMutexGuard<()> {
     let mut key = folder_key(ctx, dest).await;
     loop {
         let turn = Arc::clone(
@@ -997,6 +1175,16 @@ async fn owned_by_job(ctx: &ExecutorContext, dest: &VPath) -> Result<Option<VPat
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    owned_given(ctx, dest, dest_inode).await
+}
+
+/// [`owned_by_job`] for the entry at `dest` whose inode (`dest_inode`) the
+/// caller has just probed.
+async fn owned_given(
+    ctx: &ExecutorContext,
+    dest: &VPath,
+    dest_inode: Option<(u64, u64)>,
+) -> Result<Option<VPath>> {
     if dest_inode.is_some_and(|inode| ctx.own.owns_inode(inode)) {
         return Ok(Some(dest.clone()));
     }
@@ -1009,8 +1197,29 @@ async fn owned_by_job(ctx: &ExecutorContext, dest: &VPath) -> Result<Option<VPat
     if ctx.plan.claimed.is_empty() {
         return Ok(None);
     }
-    let claimed = ctx
-        .own
+    let claimed = claimed_index(ctx).await;
+    if dest_inode.is_some_and(|inode| claimed.inodes.contains(&inode)) {
+        return Ok(Some(dest.clone()));
+    }
+    let under_key: Vec<VPath> = claimed
+        .by_key
+        .get(&key)
+        .into_iter()
+        .flatten()
+        .map(|&i| ctx.plan.claimed[i as usize].clone())
+        .collect();
+    for candidate in under_key {
+        if same_entry(ctx, dest, dest_inode, &candidate).await? {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// [`OwnOutputs::claimed`], built on first use: one `entry_identity` per
+/// path earlier runs of the job wrote ([`Plan::claimed`]).
+async fn claimed_index(ctx: &ExecutorContext) -> &ClaimedIndex {
+    ctx.own
         .claimed
         .get_or_init(|| async {
             let mut index = ClaimedIndex {
@@ -1036,23 +1245,7 @@ async fn owned_by_job(ctx: &ExecutorContext, dest: &VPath) -> Result<Option<VPat
             }
             index
         })
-        .await;
-    if dest_inode.is_some_and(|inode| claimed.inodes.contains(&inode)) {
-        return Ok(Some(dest.clone()));
-    }
-    let under_key: Vec<VPath> = claimed
-        .by_key
-        .get(&key)
-        .into_iter()
-        .flatten()
-        .map(|&i| ctx.plan.claimed[i as usize].clone())
-        .collect();
-    for candidate in under_key {
-        if same_entry(ctx, dest, dest_inode, &candidate).await? {
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(None)
+        .await
 }
 
 /// The failure of a step whose destination is occupied by the job's own
@@ -3185,8 +3378,10 @@ async fn apply_create_dir_conflict_resolution(
             ))
         }
         ConflictPolicy::Overwrite => {
-            replacing(ctx, dest, async {
-                ctx.fs.remove(dest, RemoveKind::File).await?;
+            replacing(ctx, dest, |occupied| async move {
+                if occupied {
+                    ctx.fs.remove(dest, RemoveKind::File).await?;
+                }
                 publishing(
                     ctx,
                     step_index,
@@ -3247,6 +3442,14 @@ async fn rename_with_conflict_resolution(
     from: &VPath,
     dest: &VPath,
 ) -> Result<(StepAttempt, VPath)> {
+    // Whatever is there would be replaced, unasked: go straight to the
+    // replace path, which publishes with no-replace when nothing is. A
+    // no-replace rename that fails first would be one more call under the
+    // destination directory's lock, for every file of an "overwrite all".
+    if overwrites_unasked(ctx, pre_resolved, dest) {
+        let attempt = replace_rename(ctx, step_index, from, dest, from != source).await?;
+        return Ok((attempt, dest.clone()));
+    }
     match publishing(
         ctx,
         step_index,
@@ -3272,6 +3475,9 @@ async fn apply_rename_conflict_resolution(
     dest: &VPath,
 ) -> Result<(StepAttempt, VPath)> {
     let at_dest = |attempt: StepAttempt| (attempt, dest.clone());
+    // A copy's publish renames its staged `.duet-partial-*`; a `Rename`
+    // step renames the source itself.
+    let staged = from != source;
     match resolution.policy {
         ConflictPolicy::Skip => Ok(at_dest(skip_attempt(dest, "skip"))),
         ConflictPolicy::Abort => {
@@ -3281,14 +3487,14 @@ async fn apply_rename_conflict_resolution(
                 "abort -- user chose to stop the job at this conflict",
             )))
         }
-        ConflictPolicy::Overwrite => replace_rename(ctx, step_index, from, dest)
+        ConflictPolicy::Overwrite => replace_rename(ctx, step_index, from, dest, staged)
             .await
             .map(at_dest),
         ConflictPolicy::OverwriteIfOlder => {
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             match (dest_meta.modified, source_meta.modified) {
-                (Some(d), Some(s)) if d < s => replace_rename(ctx, step_index, from, dest)
+                (Some(d), Some(s)) if d < s => replace_rename(ctx, step_index, from, dest, staged)
                     .await
                     .map(at_dest),
                 _ => Ok(at_dest(skip_attempt(
@@ -3301,7 +3507,7 @@ async fn apply_rename_conflict_resolution(
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             if dest_meta.size != source_meta.size {
-                replace_rename(ctx, step_index, from, dest)
+                replace_rename(ctx, step_index, from, dest, staged)
                     .await
                     .map(at_dest)
             } else {
@@ -3322,27 +3528,299 @@ async fn apply_rename_conflict_resolution(
     }
 }
 
+/// How many times [`replace_rename`] looks again at a destination that
+/// changed under it before it gives up.
+const REPLACE_ROUNDS: usize = 16;
+
 /// Forces the destination to be replaced -- used once the resolved policy
 /// has already decided to overwrite unconditionally (`Overwrite`, or
 /// `OverwriteIfOlder`/`OverwriteIfDifferentSize` once their own comparison
 /// favoured it).
+///
+/// Under `dest`'s replace turn ([`replace_turn`]), once what is there is
+/// known not to be the job's own: a staged copy (`staged`: `from` is the
+/// step's `.duet-partial-*`) under an entry turn is swapped in
+/// ([`exchange_in`]); anything else -- a `Rename` step's source, or a copy
+/// under a folder turn -- is renamed over it. A destination that went
+/// away since the conflict gets a no-replace rename, which cannot destroy
+/// what someone else put there meanwhile; if that then meets an entry,
+/// the turn is taken again for it.
 async fn replace_rename(
     ctx: &ExecutorContext,
     step_index: u32,
     from: &VPath,
     dest: &VPath,
+    staged: bool,
 ) -> Result<StepAttempt> {
-    replacing(ctx, dest, async {
-        publishing(
+    for _ in 0..REPLACE_ROUNDS {
+        let turn = replace_turn(ctx, dest).await?;
+        if let Some(own) = owned_under(ctx, dest, &turn).await? {
+            return Err(own_output_conflict(dest, &own));
+        }
+        let flags = match &turn {
+            Turn::Vacant => RenameFlags::NO_REPLACE,
+            // Never a directory: swapped out, it would be removed as one.
+            // Renamed over, it fails as it always has.
+            Turn::Entry(entry)
+                if staged
+                    && entry.is_dir == Some(false)
+                    && !ctx.own.no_exchange.lock().unwrap().contains(&entry.key.0) =>
+            {
+                match exchange_in(ctx, step_index, from, dest, entry.key).await? {
+                    Some(attempt) => return Ok(attempt),
+                    // What came out was not what the turn was taken for:
+                    // it is back, look again.
+                    None => continue,
+                }
+            }
+            Turn::Entry(_) | Turn::Folder { .. } => RenameFlags::empty(),
+        };
+        match publishing(
             ctx,
             step_index,
             Identity::Before { from, at: dest },
-            ctx.fs.rename(from, dest, RenameFlags::empty()),
+            ctx.fs.rename(from, dest, flags),
         )
-        .await?;
-        Ok(StepAttempt::Done(StepOutcome::Succeeded))
-    })
-    .await
+        .await
+        {
+            Ok(()) => return Ok(StepAttempt::Done(StepOutcome::Succeeded)),
+            Err(e) if flags == RenameFlags::NO_REPLACE && e.kind() == ErrorKind::Conflict => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Box::new(
+        VfsError::new(
+            ErrorKind::Conflict,
+            format!("{dest} kept changing while it was being replaced; it was left as it is"),
+        )
+        .with_path(dest.clone()),
+    ))
+}
+
+/// Replaces the entry at `dest` (`occupant`: a file, checked not to be
+/// the job's own, its entry turn held by the caller) with the staged copy
+/// at `from` by swapping the two (`RENAME_EXCHANGE`): `dest` names the
+/// copy at once, and what came out is at `from`. That is identified before
+/// anything else happens to it, and removed only if it is exactly
+/// `occupant`, still a file and not the job's: the file the overwrite was
+/// for. One of the job's own outputs (which the turn should make
+/// impossible, but a program outside the job can still move one there) is
+/// swapped back and the step refused, exactly as if it had been there at
+/// the check. Anything else -- another entry, a directory another program
+/// put there, an inode renumbered since the check -- is swapped back too,
+/// and `None` asks the caller to look again from the start.
+///
+/// A swap that is refused without having happened with a `Fatal` error
+/// (above all a kernel older than the filesystem's support for it) is
+/// replaced by a rename over `dest`, on this device for the rest of the
+/// run: under the entry's turn that is as safe. One refused because `dest`
+/// went away answers `None`, as above.
+///
+/// The copy's inode is recorded as the job's before the swap, as
+/// [`publishing`] does for every rename. Whenever this returns an error,
+/// `from` holds the copy, which the caller removes; whenever `from` may
+/// hold anything else, it returns a failed attempt instead, which leaves
+/// `from` alone.
+async fn exchange_in(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    from: &VPath,
+    dest: &VPath,
+    occupant: (u64, u64),
+) -> Result<Option<StepAttempt>> {
+    let Some(mine) = inode_of(&ctx.fs.entry_identity(from).await?) else {
+        return rename_over(ctx, step_index, from, dest).await.map(Some);
+    };
+    ctx.own.record_inode(mine);
+    if let Err(e) = ctx.fs.rename(from, dest, RenameFlags::EXCHANGE).await {
+        match ctx.fs.entry_identity(from).await {
+            Ok(id) if inode_of(&id) == Some(mine) => {
+                // Nothing was swapped.
+                ctx.own.forget_inode(mine);
+                // `dest` went away since it was looked at: look again.
+                if e.kind() == ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                if e.kind() != ErrorKind::Fatal {
+                    return Err(e);
+                }
+                // Refused as unsupported (a kernel older than the
+                // filesystem's support for it, `EINVAL`) -- or any other
+                // error that does not say more (`Fatal`): this device
+                // renames over instead for the rest of the run, which costs
+                // only speed.
+                ctx.own.no_exchange.lock().unwrap().insert(mine.0);
+                return rename_over(ctx, step_index, from, dest).await.map(Some);
+            }
+            // Something else is at `from` now: the swap happened, and its
+            // answer was lost.
+            Ok(_) => {}
+            // Whether it swapped is unknown: the copy may be at `dest` (it
+            // stays the job's) and what was there at `from`, which must
+            // not be removed.
+            Err(probe) => {
+                return Ok(Some(left_at(
+                    step_index,
+                    dest,
+                    from,
+                    &format!("the swap failed ({e}) and its outcome could not be read: {probe}"),
+                )));
+            }
+        }
+    }
+    // T-10.2.1 crash point: the copy is at `dest`, what was there is at
+    // `from` and has not been looked at.
+    duet_vfs::failpoint::hit("copy.replace.exchanged", u64::from(step_index));
+    let out = match ctx.fs.entry_identity(from).await {
+        Ok(id) => id,
+        Err(e) => {
+            ctx.own
+                .record_path(step_index, dest, planned_at(ctx, step_index, dest));
+            return Ok(Some(left_at(
+                step_index,
+                dest,
+                from,
+                &format!("what it held could not be identified: {e}"),
+            )));
+        }
+    };
+    let own = match inode_of(&out) {
+        Some(inode) => {
+            ctx.own.owns_inode(inode)
+                || (!ctx.plan.claimed.is_empty()
+                    && claimed_index(ctx).await.inodes.contains(&inode))
+        }
+        None => true,
+    };
+    if own {
+        return swap_back(ctx, step_index, from, dest, mine, true)
+            .await
+            .map(Some);
+    }
+    if inode_of(&out) != Some(occupant) || out.is_dir != Some(false) {
+        return match swap_back(ctx, step_index, from, dest, mine, false).await? {
+            // Swapped back: look again.
+            StepAttempt::Done(StepOutcome::Succeeded) => Ok(None),
+            attempt => Ok(Some(attempt)),
+        };
+    }
+    ctx.own
+        .record_path(step_index, dest, planned_at(ctx, step_index, dest));
+    match ctx.fs.remove(from, RemoveKind::File).await {
+        Ok(()) => Ok(Some(StepAttempt::Done(StepOutcome::Succeeded))),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Ok(Some(StepAttempt::Done(StepOutcome::Succeeded)))
+        }
+        Err(e) => Ok(Some(left_at(
+            step_index,
+            dest,
+            from,
+            &format!("it could not be removed: {e}"),
+        ))),
+    }
+}
+
+/// [`exchange_in`] swapped out of `dest` something it must not remove:
+/// puts it back. One of the job's own outputs (`own`) refuses the step;
+/// anything else answers `Succeeded`, meaning "swapped back" (the caller
+/// looks again). If the swap back fails, the copy stays at `dest` and what
+/// came out at `from`, which the failed attempt leaves alone and names.
+async fn swap_back(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    from: &VPath,
+    dest: &VPath,
+    mine: (u64, u64),
+    own: bool,
+) -> Result<StepAttempt> {
+    // Swapped back only if the copy is at `from` again: what is at `dest`
+    // may have changed since (inode numbers that moved inside the window,
+    // or another program), and then it is not this step's to touch.
+    let swapped = match ctx.fs.rename(from, dest, RenameFlags::EXCHANGE).await {
+        Ok(()) => match ctx.fs.entry_identity(from).await {
+            Ok(id) if inode_of(&id) == Some(mine) => Ok(()),
+            Ok(_) => Err(Box::new(VfsError::new(
+                ErrorKind::Conflict,
+                "what came back is not this item's copy",
+            ))),
+            Err(e) => Err(e),
+        },
+        // Its answer may have been lost: the copy back at `from` says.
+        Err(e) => match ctx.fs.entry_identity(from).await {
+            Ok(id) if inode_of(&id) == Some(mine) => Ok(()),
+            _ => Err(e),
+        },
+    };
+    match swapped {
+        Ok(()) => {
+            // T-10.2.1 crash point: swapped back, the copy at `from` again.
+            duet_vfs::failpoint::hit("copy.replace.swapped_back", u64::from(step_index));
+            ctx.own.forget_inode(mine);
+            if own {
+                Err(own_output_conflict(dest, dest))
+            } else {
+                Ok(StepAttempt::Done(StepOutcome::Succeeded))
+            }
+        }
+        Err(e) => {
+            ctx.own
+                .record_path(step_index, dest, planned_at(ctx, step_index, dest));
+            Ok(left_at(
+                step_index,
+                dest,
+                from,
+                &if own {
+                    format!(
+                        "it is the job's own output from another item with the same name, and \
+                         putting it back failed: {e}"
+                    )
+                } else {
+                    format!("it changed after it was checked, and putting it back failed: {e}")
+                },
+            ))
+        }
+    }
+}
+
+/// Renames `from` over `dest`, the copy recorded as the job's own first.
+async fn rename_over(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    from: &VPath,
+    dest: &VPath,
+) -> Result<StepAttempt> {
+    publishing(
+        ctx,
+        step_index,
+        Identity::Before { from, at: dest },
+        ctx.fs.rename(from, dest, RenameFlags::empty()),
+    )
+    .await?;
+    Ok(StepAttempt::Done(StepOutcome::Succeeded))
+}
+
+/// The failed attempt of a copy that is at `dest` while what `dest` held
+/// before is left at `from` (`why`): reported, never retried, and `from`
+/// is not removed.
+fn left_at(step_index: u32, dest: &VPath, from: &VPath, why: &str) -> StepAttempt {
+    StepAttempt::Done(StepOutcome::Failed(StepFailure {
+        step_index,
+        path: Some(dest.clone()),
+        kind: ErrorKind::Fatal,
+        message: format!(
+            "{dest} now holds this item's copy; what it held before is left at {from}: {why}"
+        ),
+    }))
+}
+
+/// Whether `at` is `step_index`'s own planned destination (rather than an
+/// alternate a conflict answer chose).
+fn planned_at(ctx: &ExecutorContext, step_index: u32, at: &VPath) -> bool {
+    ctx.plan
+        .steps
+        .get(step_index as usize)
+        .and_then(Step::written_path)
+        == Some(at)
 }
 
 /// Renames `from` onto `alt` (an alternate, expected-to-be-free
@@ -3486,6 +3964,28 @@ async fn resolve_conflict(
         ));
     }
     Ok(resolution)
+}
+
+/// Whether [`choose_resolution`] would answer a conflict at `dest` with an
+/// unconditional `Overwrite` without asking anyone or looking at either
+/// file: the step's own policy, a sticky "overwrite all", or the job's
+/// default when there is no one to ask. Never for a name the planner
+/// chose (it goes to the next free one).
+fn overwrites_unasked(
+    ctx: &ExecutorContext,
+    pre_resolved: Option<ConflictPolicy>,
+    dest: &VPath,
+) -> bool {
+    if let Some(policy) = pre_resolved {
+        return policy == ConflictPolicy::Overwrite;
+    }
+    if ctx.own.planner_renamed(&ctx.plan, dest) {
+        return false;
+    }
+    match &*ctx.sticky_conflict.lock().unwrap() {
+        Some(sticky) => sticky.policy == ConflictPolicy::Overwrite,
+        None => ctx.resolver.is_none() && ctx.default_conflict == ConflictPolicy::Overwrite,
+    }
 }
 
 /// The tiers of [`resolve_conflict`], below its own-output check.
@@ -3656,8 +4156,10 @@ async fn replace_link(
     source: &VPath,
     dest: &VPath,
 ) -> Result<StepAttempt> {
-    replacing(ctx, dest, async {
-        ctx.fs.remove(dest, RemoveKind::File).await?;
+    replacing(ctx, dest, |occupied| async move {
+        if occupied {
+            ctx.fs.remove(dest, RemoveKind::File).await?;
+        }
         publishing(
             ctx,
             step_index,
@@ -3863,8 +4365,10 @@ async fn replace_symlink(
     target: &str,
     link_path: &VPath,
 ) -> Result<StepAttempt> {
-    replacing(ctx, link_path, async {
-        ctx.fs.remove(link_path, RemoveKind::File).await?;
+    replacing(ctx, link_path, |occupied| async move {
+        if occupied {
+            ctx.fs.remove(link_path, RemoveKind::File).await?;
+        }
         publishing(
             ctx,
             step_index,
