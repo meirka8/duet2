@@ -124,15 +124,21 @@
 //! racing for one name.
 //!
 //! [`OwnOutputs`] is the run's memory of it: the inode of every entry the
-//! run created, recorded by [`publishing`] in the same critical section as
-//! the call that created it -- so a conflict that call causes for a later
-//! step always finds it, whatever name folding made the two meet. An entry
-//! is "own" only if it exists: two steps planned onto one name with a file
-//! already there are not both refused, the first gets the ordinary policy.
-//! Across runs -- a resume or a re-run is a new `execute()` -- the plan
-//! carries what earlier runs wrote in the folders it writes into
-//! ([`Plan::claimed`], filled in by `rerun::rebuild_subset`), compared by
-//! path and by inode.
+//! run created (one bare `statx`, [`FileSystem::entry_identity`]) and its
+//! path under a case-folded key, both recorded by [`publishing`] -- for a
+//! rename (every copy is published by one) the inode *before* the call,
+//! since a rename keeps it. So a conflict that call causes for a later
+//! step always finds it, whatever name folding made the two meet, with no
+//! lock between the copies of a batch; and
+//! because vfat and exFAT renumber an inode that was evicted and loaded
+//! again, a conflict also compares, at that moment, the entries the run
+//! created under the same key (a backend without inode numbers refuses on
+//! the key alone). An entry is "own" only if it exists: two steps planned
+//! onto one name with a file already there are not both refused, the
+//! first gets the ordinary policy. Across runs -- a resume or a re-run is a
+//! new `execute()` -- the plan carries everything earlier runs wrote
+//! ([`Plan::claimed`], filled in by `rerun::rebuild_subset`), identified
+//! once, on the first conflict, and then compared by inode and by key.
 //!
 //! Alternate names chosen at execution time (`AutoRename`, `RenameTarget`)
 //! never take a name the plan gives another step, a claimed one or one
@@ -475,9 +481,9 @@ fn needs_durable_publish(plan: &Plan) -> bool {
 /// A path as [`OwnOutputs`] files it: a hash of its mount and its path
 /// with case folded, so that `README.md` and `readme.md` -- one entry on a
 /// filesystem that ignores case -- share a key. A key only answers "may
-/// these two names be one entry?"; an exact check (path or inode) always
-/// follows, and the inode set catches what no key can (Unicode
-/// normalisation, `ς`/`σ`). Eight bytes per step, however long the path.
+/// these two names be one entry?"; an exact check (path or inode) follows,
+/// and the inode set catches what no key can (Unicode normalisation,
+/// `ς`/`σ`). Eight bytes, however long the path.
 fn own_key(path: &VPath) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -488,28 +494,48 @@ fn own_key(path: &VPath) -> u64 {
     hasher.finish()
 }
 
+/// `(dev, ino)` of an [`duet_vfs::EntryIdentity`], when the backend gave
+/// both.
+fn inode_of(id: &duet_vfs::EntryIdentity) -> Option<(u64, u64)> {
+    Some((id.dev?, id.ino?))
+}
+
+/// What [`OwnOutputs::claimed`] holds once built: the plan's claimed paths
+/// ([`Plan::claimed`], what earlier runs of the job wrote) by key, and the
+/// inodes they had when this run first needed them.
+struct ClaimedIndex {
+    inodes: HashSet<(u64, u64)>,
+    by_key: HashMap<u64, Vec<u32>>,
+}
+
 /// What one `execute()` run has written where -- the memory behind "a job
 /// never overwrites its own output" (module doc comment). Constructed
 /// fresh per run, like the sticky conflict answer.
 ///
-/// On the path every step takes: one `lstat` of each entry a step creates,
-/// right after it, under `publishing`. The rest is built on the first
+/// On the path every step takes: one bare `statx` of each entry a step
+/// creates ([`FileSystem::entry_identity`]) and two small map inserts. The rest is built on the first
 /// conflict that needs it.
 #[derive(Default)]
 struct OwnOutputs {
     /// `(dev, ino)` of every entry this run created -- recorded by
-    /// [`publishing`] in the same critical section as the call that created
-    /// it, so a conflict that call causes for any later step always finds
-    /// it, under any name folding the destination applies. Kept for an
+    /// [`publishing`] before a rename or link (whose inode it keeps) and
+    /// right after a `mkdir` or `symlink` (barrier steps), so a conflict
+    /// that call causes for any later step always finds it, under any name
+    /// folding the destination applies. Kept for an
     /// attempt that published and then failed (its flush, say): what it
     /// published is still the job's.
     inodes: Mutex<HashSet<(u64, u64)>>,
-    /// Entries this run created whose inode it could not learn, by path:
-    /// protected against a later step of the run planned onto exactly
-    /// that path, not under another name a filesystem folds into it.
-    unidentified: Mutex<HashSet<VPath>>,
-    /// Held across "create the entry, record its inode" ([`publishing`]).
-    publishing: tokio::sync::Mutex<()>,
+    /// Every entry this run created, by [`own_key`]: the step that
+    /// created it at its planned destination. Inode numbers are not always
+    /// stable (vfat and exFAT number an inode when it is loaded, so one
+    /// evicted under memory pressure can come back with another), so a
+    /// conflict also compares, at that moment, the entries the run created
+    /// under the same key; and a backend with no inode numbers refuses on
+    /// the key alone.
+    published: Mutex<HashMap<u64, Vec<u32>>>,
+    /// The same, for entries created under another path than their step's
+    /// planned destination (an alternate a conflict answer chose).
+    published_elsewhere: Mutex<HashMap<u64, Vec<VPath>>>,
     /// Alternate names conflict answers (`AutoRename`, `RenameTarget`)
     /// chose this run, by step: recorded (and journaled,
     /// [`JournalRecord::Landed`]) before the entry is created, dropped if
@@ -519,26 +545,39 @@ struct OwnOutputs {
     /// alternate may take ([`OwnOutputs::reserved`]), and what the job's
     /// report hands a re-run.
     landed: Mutex<HashMap<u32, VPath>>,
+    /// Steps a `Landed` record was journaled for this run. One that then
+    /// succeeds at its planned destination after all journals a `Landed`
+    /// naming that destination, so a resume does not follow a stale one.
+    journaled_landing: Mutex<HashSet<u32>>,
     /// The key of every step's planned destination and every claimed path.
     /// Built on first use.
     planned_keys: std::sync::OnceLock<HashSet<u64>>,
     /// The destinations the planner chose by renaming ([`Plan::renamed`]).
     /// Built on first use.
     renamed: std::sync::OnceLock<HashSet<VPath>>,
-    /// [`Plan::claimed`] by folder. Built on first use.
-    claimed_by_dir: std::sync::OnceLock<HashMap<VPath, Vec<VPath>>>,
+    /// [`Plan::claimed`], indexed; built (one `entry_identity` per claimed
+    /// path) on the first conflict of the run.
+    claimed: tokio::sync::OnceCell<ClaimedIndex>,
 }
 
 impl OwnOutputs {
     fn record_alternate(&self, step_index: u32, path: &VPath) {
         self.landed.lock().unwrap().insert(step_index, path.clone());
+        self.journaled_landing.lock().unwrap().insert(step_index);
     }
 
     /// `step_index`'s attempt did not succeed: an alternate it chose is no
     /// longer reserved for it (if it published something there, that entry
-    /// is protected by its inode, and the journal still names it).
+    /// is recorded as the run's own anyway, and the journal still names it).
     fn forget_alternate(&self, step_index: u32) {
         self.landed.lock().unwrap().remove(&step_index);
+    }
+
+    /// `step_index` succeeded at its planned destination after an earlier
+    /// attempt journaled a `Landed` for it: the journal must be told.
+    fn landed_then_came_home(&self, step_index: u32) -> bool {
+        !self.landed.lock().unwrap().contains_key(&step_index)
+            && self.journaled_landing.lock().unwrap().remove(&step_index)
     }
 
     /// Every alternate landing of this run, for the job's report.
@@ -557,26 +596,56 @@ impl OwnOutputs {
         landings
     }
 
-    /// Records the entry this run just created at `at`: by inode, or by
-    /// path when `meta` has none (a backend without inode numbers).
-    fn record_entry(&self, at: &VPath, meta: &duet_types::Metadata) {
-        match (meta.dev, meta.ino) {
-            (Some(dev), Some(ino)) => {
-                self.inodes.lock().unwrap().insert((dev, ino));
-            }
-            _ => self.record_path(at),
+    /// Whether `inode` was new to the set.
+    fn record_inode(&self, inode: (u64, u64)) -> bool {
+        self.inodes.lock().unwrap().insert(inode)
+    }
+
+    fn forget_inode(&self, inode: (u64, u64)) {
+        self.inodes.lock().unwrap().remove(&inode);
+    }
+
+    /// Records, by key, the entry `step_index` just created at `at`
+    /// (`planned`: whether that is the step's own planned destination).
+    fn record_path(&self, step_index: u32, at: &VPath, planned: bool) {
+        let key = own_key(at);
+        if planned {
+            self.published
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .push(step_index);
+        } else {
+            self.published_elsewhere
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .push(at.clone());
         }
     }
 
-    fn record_path(&self, at: &VPath) {
-        self.unidentified.lock().unwrap().insert(at.clone());
+    /// The paths this run created entries at under `dest`'s key.
+    fn published_under(&self, plan: &Plan, key: u64) -> Vec<VPath> {
+        let mut paths: Vec<VPath> = self
+            .published
+            .lock()
+            .unwrap()
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| plan.steps.get(i as usize).and_then(Step::written_path))
+            .cloned()
+            .collect();
+        if let Some(elsewhere) = self.published_elsewhere.lock().unwrap().get(&key) {
+            paths.extend(elsewhere.iter().cloned());
+        }
+        paths
     }
 
-    fn owns_inode(&self, meta: &duet_types::Metadata) -> bool {
-        match (meta.dev, meta.ino) {
-            (Some(dev), Some(ino)) => self.inodes.lock().unwrap().contains(&(dev, ino)),
-            _ => false,
-        }
+    fn owns_inode(&self, inode: (u64, u64)) -> bool {
+        self.inodes.lock().unwrap().contains(&inode)
     }
 
     /// `path`, or where the output it names really is: when `path` is the
@@ -637,69 +706,85 @@ impl OwnOutputs {
             .get_or_init(|| plan.renamed.iter().map(|r| r.dest.clone()).collect())
             .contains(dest)
     }
-
-    /// The claimed paths ([`Plan::claimed`]) in `dest`'s folder.
-    fn claimed_siblings(&self, plan: &Plan, dest: &VPath) -> Vec<VPath> {
-        let Some(dir) = dest.parent() else {
-            return Vec::new();
-        };
-        self.claimed_by_dir
-            .get_or_init(|| {
-                let mut by_dir: HashMap<VPath, Vec<VPath>> = HashMap::new();
-                for path in &plan.claimed {
-                    if let Some(dir) = path.parent() {
-                        by_dir.entry(dir).or_default().push(path.clone());
-                    }
-                }
-                by_dir
-            })
-            .get(&dir)
-            .cloned()
-            .unwrap_or_default()
-    }
 }
 
 /// Which entry [`publishing`] records as the run's own, and how it learns
-/// its inode.
+/// its identity.
 enum Identity<'a> {
     /// The entry already exists under `from` and keeps its inode through
-    /// the call, which puts it at `at` (a rename; a hard link, whose new
-    /// name shares the inode): `lstat` `from` before -- a failure then fails
-    /// the step before anything is published.
+    /// the call, which puts it at `at` (a rename -- every copy is published
+    /// by one; a hard link, whose new name shares the inode): identify
+    /// `from` before. A failure then fails the step before anything is
+    /// published.
     Before { from: &'a VPath, at: &'a VPath },
     /// The call creates a new inode at this path (`mkdir`, `symlink`):
-    /// `lstat` it after. The entry exists by then, so a failure of that
-    /// `lstat` must not fail the step (a retry would meet its own entry);
-    /// the path is recorded instead ([`OwnOutputs::unidentified`]).
+    /// identify it after. The entry exists by then, so a failure must not
+    /// fail the step (a retry would meet its own entry); it is recorded by
+    /// path alone.
     After(&'a VPath),
 }
 
 /// Runs `create` -- the one call that makes a new entry (a `create_dir`, a
-/// `rename`, a `link`, a `symlink`) -- and, if it succeeds, records that
-/// entry as this run's own (its inode, or its path when the backend gives
-/// none), all while holding the run's publishing turn. A conflict another
-/// step's `create` then meets is noticed after that step's turn, so the
-/// entry is already recorded: two copies racing for one name, under any
-/// name folding, cannot both win.
-async fn publishing<F>(ctx: &ExecutorContext, identity: Identity<'_>, create: F) -> Result<()>
+/// `rename`, a `link`, a `symlink`) for `step_index` -- and records that
+/// entry as this run's own: its inode, and its path under its key.
+///
+/// For a rename or link the inode is known before the call and recorded
+/// *before* it (taken back if the call fails): whichever of two copies
+/// racing for one name renames second meets an entry whose inode is
+/// already recorded, under any name folding -- with no lock, so copies
+/// publish in parallel. The path is recorded after success only, so a
+/// copy that has not published yet never makes a file that was there look
+/// like the job's. A `mkdir` or `symlink` is identified after the call;
+/// those are barrier steps, never run alongside another step.
+///
+/// The identity comes from [`FileSystem::entry_identity`], one bare
+/// `statx` on `LocalFs`.
+async fn publishing<F>(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    identity: Identity<'_>,
+    create: F,
+) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
 {
-    let _turn = ctx.own.publishing.lock().await;
+    let at = match &identity {
+        Identity::Before { at, .. } | Identity::After(at) => *at,
+    };
+    let planned = ctx
+        .plan
+        .steps
+        .get(step_index as usize)
+        .and_then(Step::written_path)
+        == Some(at);
     match identity {
-        Identity::Before { from, at } => {
-            let meta = ctx.fs.stat(from, false).await?;
-            create.await?;
-            ctx.own.record_entry(at, &meta);
+        Identity::Before { from, .. } => {
+            let inode = inode_of(&ctx.fs.entry_identity(from).await?);
+            // Already the run's own (a hard link to one of its copies)
+            // stays so whatever this call does.
+            let new = inode.filter(|&inode| ctx.own.record_inode(inode));
+            if let Err(e) = create.await {
+                if let Some(inode) = new {
+                    ctx.own.forget_inode(inode);
+                }
+                return Err(e);
+            }
         }
         Identity::After(at) => {
             create.await?;
-            match ctx.fs.stat(at, false).await {
-                Ok(meta) => ctx.own.record_entry(at, &meta),
-                Err(_) => ctx.own.record_path(at),
+            if let Some(inode) = ctx
+                .fs
+                .entry_identity(at)
+                .await
+                .ok()
+                .as_ref()
+                .and_then(inode_of)
+            {
+                let _ = ctx.own.record_inode(inode);
             }
         }
     }
+    ctx.own.record_path(step_index, at, planned);
     Ok(())
 }
 
@@ -717,46 +802,104 @@ async fn land(ctx: &ExecutorContext, step_index: u32, alt: &VPath) -> Result<()>
         .await
 }
 
+/// Whether the entry at `candidate` is the entry `dest_id` names: by path,
+/// or by inode at this moment. A backend without inode numbers cannot say
+/// it is not, so a candidate under the same key counts.
+async fn same_entry(
+    ctx: &ExecutorContext,
+    dest: &VPath,
+    dest_inode: Option<(u64, u64)>,
+    candidate: &VPath,
+) -> Result<bool> {
+    if candidate == dest {
+        return Ok(true);
+    }
+    let Some(dest_inode) = dest_inode else {
+        return Ok(true);
+    };
+    match ctx.fs.entry_identity(candidate).await {
+        Ok(id) => Ok(inode_of(&id) == Some(dest_inode)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// `Some(path)` when the entry occupying `dest` is this job's own output,
 /// with the path it was written under. Called only on a conflict, before
 /// any policy is applied (see [`resolve_conflict`]).
 ///
-/// - Written by this run: its inode is in [`OwnOutputs::inodes`]. Exact
-///   under any folding, and only for entries that really exist -- a step
-///   that has not published yet makes nothing "own", so two steps planned
-///   onto one name with a file already there are not both refused: the
-///   first meets the file that was there and gets the ordinary policy.
-/// - Written by an earlier run of the job ([`Plan::claimed`]): `dest`
-///   itself is claimed, or a claimed entry of the same folder `lstat`s to
-///   the same inode (one entry under two names on this filesystem).
+/// - Created by this run: its inode is in [`OwnOutputs::inodes`] (exact
+///   under any folding); or an entry the run created under the same key
+///   is, at this moment, the same entry (an inode number that changed
+///   since, a backend without them).
+/// - Written by an earlier run of the job ([`Plan::claimed`]): its inode
+///   is one the claimed paths had when this run first looked, or a claimed
+///   path under the same key is the same entry now.
 ///
-/// An error stat-ing either side (other than "not found") is returned, so
-/// the step fails rather than overwrite on no evidence.
+/// Only entries that exist count: a step that has not published yet makes
+/// nothing "own". An error identifying either side (other than "not
+/// found") is returned, so the step fails rather than overwrite on no
+/// evidence.
 async fn owned_by_job(ctx: &ExecutorContext, dest: &VPath) -> Result<Option<VPath>> {
-    if ctx.own.unidentified.lock().unwrap().contains(dest) {
-        return Ok(Some(dest.clone()));
-    }
-    let dest_meta = match ctx.fs.stat(dest, false).await {
-        Ok(meta) => meta,
+    let dest_inode = match ctx.fs.entry_identity(dest).await {
+        Ok(id) => inode_of(&id),
         // Nothing at `dest` after all: nothing of the job's either.
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if ctx.own.owns_inode(&dest_meta) {
+    if dest_inode.is_some_and(|inode| ctx.own.owns_inode(inode)) {
         return Ok(Some(dest.clone()));
     }
-    let claimed = ctx.own.claimed_siblings(&ctx.plan, dest);
-    if claimed.contains(dest) {
-        return Ok(Some(dest.clone()));
+    let key = own_key(dest);
+    for candidate in ctx.own.published_under(&ctx.plan, key) {
+        if same_entry(ctx, dest, dest_inode, &candidate).await? {
+            return Ok(Some(candidate));
+        }
     }
-    for candidate in claimed {
-        match ctx.fs.stat(&candidate, false).await {
-            Ok(meta) if crate::planner::same_inode(&dest_meta, &meta) => {
-                return Ok(Some(candidate));
+    if ctx.plan.claimed.is_empty() {
+        return Ok(None);
+    }
+    let claimed = ctx
+        .own
+        .claimed
+        .get_or_init(|| async {
+            let mut index = ClaimedIndex {
+                inodes: HashSet::new(),
+                by_key: HashMap::new(),
+            };
+            for (i, path) in ctx.plan.claimed.iter().enumerate() {
+                index
+                    .by_key
+                    .entry(own_key(path))
+                    .or_default()
+                    .push(i as u32);
+                if let Some(inode) = ctx
+                    .fs
+                    .entry_identity(path)
+                    .await
+                    .ok()
+                    .as_ref()
+                    .and_then(inode_of)
+                {
+                    index.inodes.insert(inode);
+                }
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            index
+        })
+        .await;
+    if dest_inode.is_some_and(|inode| claimed.inodes.contains(&inode)) {
+        return Ok(Some(dest.clone()));
+    }
+    let under_key: Vec<VPath> = claimed
+        .by_key
+        .get(&key)
+        .into_iter()
+        .flatten()
+        .map(|&i| ctx.plan.claimed[i as usize].clone())
+        .collect();
+    for candidate in under_key {
+        if same_entry(ctx, dest, dest_inode, &candidate).await? {
+            return Ok(Some(candidate));
         }
     }
     Ok(None)
@@ -2712,6 +2855,21 @@ async fn dispatch(
     let attempt = dispatch_step(ctx, step_index, step, partial_name, lane).await;
     if !matches!(attempt, Ok(StepAttempt::Done(StepOutcome::Succeeded))) {
         ctx.own.forget_alternate(step_index);
+    } else if ctx.own.landed_then_came_home(step_index)
+        && let Some(planned) = step.written_path()
+    {
+        // An earlier attempt journaled an alternate and failed; this one
+        // published at the planned destination. Say so, or a resume would
+        // look for the step, and point its `SetMeta`, at the stale name
+        // (the last `Landed` of a step wins). A failure to journal it is
+        // the journal's, and surfaces with `JobFinished`.
+        let _ = ctx
+            .journal
+            .append(JournalRecord::Landed {
+                step_index,
+                dest: planned.clone(),
+            })
+            .await;
     }
     attempt
 }
@@ -2809,6 +2967,7 @@ async fn create_dir_step(
 ) -> Result<StepAttempt> {
     match publishing(
         ctx,
+        step_index,
         Identity::After(dest),
         ctx.fs.create_dir(dest, mode.map(Mode::new)),
     )
@@ -2865,6 +3024,7 @@ async fn apply_create_dir_conflict_resolution(
             ctx.fs.remove(dest, RemoveKind::File).await?;
             publishing(
                 ctx,
+                step_index,
                 Identity::After(dest),
                 ctx.fs.create_dir(dest, mode.map(Mode::new)),
             )
@@ -2876,6 +3036,7 @@ async fn apply_create_dir_conflict_resolution(
                 land(ctx, step_index, &alt).await?;
                 publishing(
                     ctx,
+                    step_index,
                     Identity::After(&alt),
                     ctx.fs.create_dir(&alt, mode.map(Mode::new)),
                 )
@@ -2889,6 +3050,7 @@ async fn apply_create_dir_conflict_resolution(
             land(ctx, step_index, &alt).await?;
             publishing(
                 ctx,
+                step_index,
                 Identity::After(&alt),
                 ctx.fs.create_dir(&alt, mode.map(Mode::new)),
             )
@@ -2920,6 +3082,7 @@ async fn rename_with_conflict_resolution(
 ) -> Result<(StepAttempt, VPath)> {
     match publishing(
         ctx,
+        step_index,
         Identity::Before { from, at: dest },
         ctx.fs.rename(from, dest, RenameFlags::NO_REPLACE),
     )
@@ -2951,12 +3114,16 @@ async fn apply_rename_conflict_resolution(
                 "abort -- user chose to stop the job at this conflict",
             )))
         }
-        ConflictPolicy::Overwrite => replace_rename(ctx, from, dest).await.map(at_dest),
+        ConflictPolicy::Overwrite => replace_rename(ctx, step_index, from, dest)
+            .await
+            .map(at_dest),
         ConflictPolicy::OverwriteIfOlder => {
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             match (dest_meta.modified, source_meta.modified) {
-                (Some(d), Some(s)) if d < s => replace_rename(ctx, from, dest).await.map(at_dest),
+                (Some(d), Some(s)) if d < s => replace_rename(ctx, step_index, from, dest)
+                    .await
+                    .map(at_dest),
                 _ => Ok(at_dest(skip_attempt(
                     dest,
                     "destination is not older than the source",
@@ -2967,7 +3134,9 @@ async fn apply_rename_conflict_resolution(
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             if dest_meta.size != source_meta.size {
-                replace_rename(ctx, from, dest).await.map(at_dest)
+                replace_rename(ctx, step_index, from, dest)
+                    .await
+                    .map(at_dest)
             } else {
                 Ok(at_dest(skip_attempt(
                     dest,
@@ -2990,9 +3159,15 @@ async fn apply_rename_conflict_resolution(
 /// has already decided to overwrite unconditionally (`Overwrite`, or
 /// `OverwriteIfOlder`/`OverwriteIfDifferentSize` once their own comparison
 /// favoured it).
-async fn replace_rename(ctx: &ExecutorContext, from: &VPath, dest: &VPath) -> Result<StepAttempt> {
+async fn replace_rename(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    from: &VPath,
+    dest: &VPath,
+) -> Result<StepAttempt> {
     publishing(
         ctx,
+        step_index,
         Identity::Before { from, at: dest },
         ctx.fs.rename(from, dest, RenameFlags::empty()),
     )
@@ -3014,6 +3189,7 @@ async fn rename_to_alternate(
     land(ctx, step_index, alt).await?;
     match publishing(
         ctx,
+        step_index,
         Identity::Before { from, at: alt },
         ctx.fs.rename(from, alt, RenameFlags::NO_REPLACE),
     )
@@ -3182,7 +3358,7 @@ async fn choose_resolution(
         let _waiting = ActiveGuard::new(&ctx.counters.awaiting_answer);
         // A resolver may block until a human answers. On the multi-thread
         // runtime, tell the scheduler first, so the tasks this worker holds
-        // -- a copy just woken for its publishing turn, say -- move on to
+        // -- a copy just woken for a publish slot, say -- move on to
         // another worker instead of waiting out the prompt with it.
         if tokio::runtime::Handle::current().runtime_flavor()
             == tokio::runtime::RuntimeFlavor::MultiThread
@@ -3231,6 +3407,7 @@ async fn link_step(
 ) -> Result<StepAttempt> {
     match publishing(
         ctx,
+        step_index,
         Identity::Before {
             from: source,
             at: dest,
@@ -3264,12 +3441,12 @@ async fn apply_link_conflict_resolution(
                 "abort -- user chose to stop the job at this conflict",
             ))
         }
-        ConflictPolicy::Overwrite => replace_link(ctx, source, dest).await,
+        ConflictPolicy::Overwrite => replace_link(ctx, step_index, source, dest).await,
         ConflictPolicy::OverwriteIfOlder => {
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             match (dest_meta.modified, source_meta.modified) {
-                (Some(d), Some(s)) if d < s => replace_link(ctx, source, dest).await,
+                (Some(d), Some(s)) if d < s => replace_link(ctx, step_index, source, dest).await,
                 _ => Ok(skip_attempt(
                     dest,
                     "destination is not older than the source",
@@ -3280,7 +3457,7 @@ async fn apply_link_conflict_resolution(
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             if dest_meta.size != source_meta.size {
-                replace_link(ctx, source, dest).await
+                replace_link(ctx, step_index, source, dest).await
             } else {
                 Ok(skip_attempt(
                     dest,
@@ -3303,10 +3480,16 @@ async fn apply_link_conflict_resolution(
 /// atomic "link-over-destination" primitive (unlike `rename`'s
 /// `RENAME_EXCHANGE`/plain-replace semantics), so this necessarily removes
 /// `dest` first, non-atomically, before linking.
-async fn replace_link(ctx: &ExecutorContext, source: &VPath, dest: &VPath) -> Result<StepAttempt> {
+async fn replace_link(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    source: &VPath,
+    dest: &VPath,
+) -> Result<StepAttempt> {
     ctx.fs.remove(dest, RemoveKind::File).await?;
     publishing(
         ctx,
+        step_index,
         Identity::Before {
             from: source,
             at: dest,
@@ -3331,6 +3514,7 @@ async fn link_to_alternate(
     land(ctx, step_index, alt).await?;
     match publishing(
         ctx,
+        step_index,
         Identity::Before {
             from: source,
             at: alt,
@@ -3400,6 +3584,7 @@ async fn symlink_step(
 ) -> Result<StepAttempt> {
     let attempt = match publishing(
         ctx,
+        step_index,
         Identity::After(link_path),
         ctx.fs.symlink(target, link_path),
     )
@@ -3466,7 +3651,7 @@ async fn apply_symlink_conflict_resolution(
                 "abort -- user chose to stop the job at this conflict",
             ))
         }
-        ConflictPolicy::Overwrite => replace_symlink(ctx, target, link_path).await,
+        ConflictPolicy::Overwrite => replace_symlink(ctx, step_index, target, link_path).await,
         // See this function's caller's doc comment for why these two
         // degrade instead of comparing.
         ConflictPolicy::OverwriteIfOlder | ConflictPolicy::OverwriteIfDifferentSize => {
@@ -3501,12 +3686,14 @@ async fn apply_symlink_conflict_resolution(
 /// read as authorising.
 async fn replace_symlink(
     ctx: &ExecutorContext,
+    step_index: u32,
     target: &str,
     link_path: &VPath,
 ) -> Result<StepAttempt> {
     ctx.fs.remove(link_path, RemoveKind::File).await?;
     publishing(
         ctx,
+        step_index,
         Identity::After(link_path),
         ctx.fs.symlink(target, link_path),
     )
@@ -3525,7 +3712,14 @@ async fn symlink_to_alternate(
     alt: &VPath,
 ) -> Result<StepAttempt> {
     land(ctx, step_index, alt).await?;
-    match publishing(ctx, Identity::After(alt), ctx.fs.symlink(target, alt)).await {
+    match publishing(
+        ctx,
+        step_index,
+        Identity::After(alt),
+        ctx.fs.symlink(target, alt),
+    )
+    .await
+    {
         Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
         Err(e) if e.kind() == ErrorKind::Conflict => {
             Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {

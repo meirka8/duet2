@@ -164,7 +164,7 @@ pub struct Plan {
     /// says, exactly as it never overwrites what the same run wrote (see
     /// `crate::executor`, "A job never overwrites its own output"). Filled
     /// in by `rerun::rebuild_subset`; empty for a fresh plan.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "claimed_paths")]
     pub claimed: Vec<VPath>,
     /// Where an earlier run of this plan put a step's output under another
     /// name than the step's own, because a conflict answer (`AutoRename`,
@@ -185,6 +185,74 @@ pub struct Landing {
     pub step_index: u32,
     /// Where its output went instead of its planned destination.
     pub dest: VPath,
+}
+
+/// [`Plan::claimed`] in a journal: the paths' text sorted and front-coded
+/// -- each entry is how many leading bytes it shares with the one before
+/// and the rest -- since a re-run of a big copy claims every file it
+/// already wrote, and those share long folder prefixes. A plain list of
+/// paths (what the first journals with the field wrote) loads too.
+mod claimed_paths {
+    use std::str::FromStr;
+
+    use duet_types::VPath;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct FrontCoded {
+        front_coded: Vec<(usize, String)>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        FrontCoded(FrontCoded),
+        Plain(Vec<VPath>),
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        paths: &[VPath],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut texts: Vec<String> = paths.iter().map(VPath::to_string).collect();
+        texts.sort_unstable();
+        let mut previous = "";
+        let mut front_coded = Vec::with_capacity(texts.len());
+        for text in &texts {
+            let mut shared = previous
+                .bytes()
+                .zip(text.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while !text.is_char_boundary(shared) {
+                shared -= 1;
+            }
+            front_coded.push((shared, text[shared..].to_string()));
+            previous = text;
+        }
+        FrontCoded { front_coded }.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<VPath>, D::Error> {
+        match Stored::deserialize(deserializer)? {
+            Stored::Plain(paths) => Ok(paths),
+            Stored::FrontCoded(FrontCoded { front_coded }) => {
+                let mut previous = String::new();
+                let mut paths = Vec::with_capacity(front_coded.len());
+                for (shared, rest) in front_coded {
+                    let head = previous
+                        .get(..shared)
+                        .ok_or_else(|| serde::de::Error::custom("bad front-coded path"))?;
+                    let text = format!("{head}{rest}");
+                    paths.push(VPath::from_str(&text).map_err(serde::de::Error::custom)?);
+                    previous = text;
+                }
+                Ok(paths)
+            }
+        }
+    }
 }
 
 /// One item the planner renamed because another item of the same job
@@ -372,6 +440,33 @@ mod tests {
         let round_tripped: Plan =
             serde_json::from_str(&serde_json::to_string(&with_all).unwrap()).unwrap();
         assert_eq!(round_tripped, with_all);
+    }
+
+    /// `claimed` is written front-coded, loads back as the same set of
+    /// paths, and a plain list of paths loads too.
+    #[test]
+    fn claimed_paths_are_front_coded_and_a_plain_list_still_loads() {
+        let mut plan = Plan::new(Vec::new(), PlanOptions::default());
+        plan.claimed = vec![
+            vpath("/home/u/dst/src/b.rs"),
+            vpath("/home/u/dst/src/a.rs"),
+            vpath("/home/u/dst/caf\u{e9}/x.txt"),
+            vpath("/home/u/dst/src (2)/a.rs"),
+        ];
+        let json = serde_json::to_string(&plan).unwrap();
+        assert!(json.contains("front_coded"), "{json}");
+        assert!(
+            !json.contains("/home/u/dst/src/b.rs"),
+            "prefixes are shared: {json}"
+        );
+        let back: Plan = serde_json::from_str(&json).unwrap();
+        let mut want = plan.claimed.clone();
+        want.sort_by_key(|p| p.to_string());
+        assert_eq!(back.claimed, want);
+
+        let plain = r#"{"steps":[],"totals":{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0},"options":{"default_conflict":"Skip","verify":false},"claimed":["file:///dst/a.bin"]}"#;
+        let plan: Plan = serde_json::from_str(plain).unwrap();
+        assert_eq!(plan.claimed, vec![vpath("/dst/a.bin")]);
     }
 
     #[test]

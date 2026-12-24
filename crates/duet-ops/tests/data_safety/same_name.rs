@@ -61,6 +61,23 @@ pub struct FoldCaseFs {
     /// `sync` of the [`NOCASE`] folder itself fails with `EIO`: a copy's
     /// directory entry cannot be made durable after its rename.
     pub fail_folder_sync: bool,
+    /// After this many successful renames, every inode number below a
+    /// [`NOCASE`] folder is reported shifted: what vfat and exFAT do to an
+    /// inode that was evicted from the cache and loaded again (`iunique`).
+    pub renumber_after_renames: Option<usize>,
+    renames: std::sync::atomic::AtomicUsize,
+}
+
+impl FoldCaseFs {
+    fn renumbered(&self, p: &VPath, mut meta: Metadata) -> Metadata {
+        let after = self.renumber_after_renames.unwrap_or(usize::MAX);
+        if self.renames.load(std::sync::atomic::Ordering::SeqCst) >= after
+            && p.inner().as_str().contains(&format!("/{NOCASE}/"))
+        {
+            meta.ino = meta.ino.map(|ino| ino + 1_000_000_000);
+        }
+        meta
+    }
 }
 
 fn fold(path: &VPath) -> VPath {
@@ -94,7 +111,7 @@ impl FileSystem for FoldCaseFs {
         LocalFs.read_dir(&fold(p), opts)
     }
     async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
-        LocalFs.stat(&fold(p), follow).await
+        Ok(self.renumbered(p, LocalFs.stat(&fold(p), follow).await?))
     }
     async fn volume_stats(&self, p: &VPath) -> VfsResult<VolumeStats> {
         LocalFs.volume_stats(&fold(p)).await
@@ -112,7 +129,10 @@ impl FileSystem for FoldCaseFs {
         LocalFs.remove(&fold(p), kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
-        LocalFs.rename(&fold(from), &fold(to), flags).await
+        LocalFs.rename(&fold(from), &fold(to), flags).await?;
+        self.renames
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
     async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
         LocalFs.link(&fold(source), &fold(dest)).await
@@ -155,6 +175,13 @@ impl FileSystem for FoldCaseFs {
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
         LocalFs.device_of(&fold(p)).await
+    }
+    async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
+        let meta = self.stat(p, false).await?;
+        Ok(duet_vfs::EntryIdentity {
+            dev: meta.dev,
+            ino: meta.ino,
+        })
     }
 }
 
@@ -998,6 +1025,8 @@ fn nfc_and_nfd_twins_on_a_normalising_folder_never_replace_each_other() {
         let fs: Arc<dyn FileSystem> = Arc::new(FoldCaseFs::default());
         let options = PlanOptions {
             default_conflict: ConflictPolicy::Overwrite,
+            // One copy at a time and published in order: `a` first.
+            durability: Durability::PerFile,
             ..PlanOptions::default()
         };
         let sources = [vp(&a), vp(&b)];
@@ -1045,6 +1074,7 @@ fn a_published_copy_whose_flush_failed_is_still_never_replaced() {
     std::fs::create_dir_all(&dst).unwrap();
     let fs: Arc<dyn FileSystem> = Arc::new(FoldCaseFs {
         fail_folder_sync: true,
+        ..FoldCaseFs::default()
     });
     let plan = block_on(plan_copy(
         &*fs,
@@ -1257,4 +1287,359 @@ fn a_planner_chosen_name_taken_meanwhile_is_never_overwritten() {
         assert!(b_arrived, "{context}: {:#?}", after.nodes);
         check_no_content_lost(&before, &after, &[]).unwrap();
     }
+}
+
+/// The safety audit's blocker: case-twin *folders* (`a/Docs`, `b/docs`)
+/// moved under "overwrite all" onto a filesystem that makes them one. The
+/// first run refuses `b`'s `x.txt`; "re-run failed" with "overwrite" must
+/// not replace `a`'s `x.txt`, whose source the move removed -- although
+/// the two paths differ in a *folder* name. On one device and across two.
+#[test]
+fn case_twin_folders_rerun_under_overwrite_never_replaces_the_first_items_files() {
+    for across in [false, true] {
+        let world = if across {
+            World::with_second_device()
+        } else {
+            World::new()
+        };
+        write_file(&world.root.join("a/Docs/x.txt"), &pattern(71, 3000));
+        write_file(&world.root.join("b/docs/x.txt"), &pattern(72, 4000));
+        let dst = if across {
+            world.far().join(NOCASE)
+        } else {
+            world.root.join(NOCASE)
+        };
+        std::fs::create_dir_all(&dst).unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(FoldCaseFs::default());
+        let plan = block_on(plan_move(
+            &*fs,
+            &[
+                vp(&world.root.join("a/Docs")),
+                vp(&world.root.join("b/docs")),
+            ],
+            &vp(&dst),
+            PlanOptions {
+                default_conflict: ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            },
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        let before = world.capture();
+        let report = run(
+            Arc::clone(&fs),
+            &world,
+            1,
+            JobKind::Move,
+            plan.clone(),
+            1,
+            None,
+        );
+        let context = format!("across {across}");
+        assert!(
+            report.errors.iter().any(|e| e.kind == ErrorKind::Conflict),
+            "{context}: {report:?}"
+        );
+        let stored = dst.join("docs/x.txt");
+        let a = world.root.join("a/Docs/x.txt");
+        let after = world.capture();
+        let a_survives = |tree: &Tree| {
+            let want = content(&before, &a);
+            tree.nodes.iter().any(|(path, _)| {
+                !path.starts_with(world.root.join("b")) && content(tree, path) == want
+            })
+        };
+        assert!(a_survives(&after), "{context}: {:#?}", after.nodes);
+        assert!(after.get(&a).is_none(), "{context}: a's file was moved");
+        assert_eq!(content(&after, &stored), content(&before, &a), "{context}");
+
+        let rerun = plan_from_report(&plan, &report);
+        let report = run(
+            Arc::clone(&fs),
+            &world,
+            2,
+            JobKind::Move,
+            rerun,
+            1,
+            Some(Scripted::new(vec![ConflictResolution::apply_to_all(
+                ConflictPolicy::Overwrite,
+            )])),
+        );
+        let finished = world.capture();
+        assert!(a_survives(&finished), "{context}: {report:?}");
+        check_no_content_lost(&before, &finished, &[]).unwrap();
+    }
+}
+
+/// vfat and exFAT number an inode when they load it: a file written early
+/// in a job, evicted under memory pressure and loaded again, has another
+/// number. The twin that meets it later must still be refused -- the job
+/// compares, at that moment, the entries it created under the same key.
+#[test]
+fn a_case_twin_is_refused_even_after_the_first_ones_inode_was_renumbered() {
+    let world = World::new();
+    let a = world.root.join("a/README.md");
+    let b = world.root.join("b/readme.md");
+    write_file(&a, &pattern(73, 7000));
+    write_file(&b, &pattern(74, 9000));
+    let dst = world.root.join(NOCASE);
+    std::fs::create_dir_all(&dst).unwrap();
+    let fs: Arc<dyn FileSystem> = Arc::new(FoldCaseFs {
+        renumber_after_renames: Some(1),
+        ..FoldCaseFs::default()
+    });
+    let plan = block_on(plan_move(
+        &*fs,
+        &[vp(&a), vp(&b)],
+        &vp(&dst),
+        PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        },
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    let before = world.capture();
+    let report = run(Arc::clone(&fs), &world, 1, JobKind::Move, plan, 1, None);
+    assert!(
+        report.errors.iter().any(|e| e.kind == ErrorKind::Conflict),
+        "{report:?}"
+    );
+    let after = world.capture();
+    assert_holds(&after, &dst.join("readme.md"), &before, &a);
+    assert_eq!(after.get(&b), before.get(&b), "b keeps its source");
+    check_no_content_lost(&before, &after, &[]).unwrap();
+}
+
+/// A re-run of a big copy into a folder full of the user's files, with
+/// "overwrite": every redone step meets a file of the user's, and every
+/// conflict must cost one identification of the destination, not one per
+/// file the first run wrote.
+#[test]
+fn a_rerun_into_a_folder_full_of_the_users_files_is_not_quadratic() {
+    const FILES: usize = 4000;
+    let world = World::new();
+    let src = world.root.join("src");
+    for i in 0..FILES {
+        write_file(&src.join(format!("f{i:05}")), &pattern(i as u64, 64));
+    }
+    let dst = world.root.join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &[vp(&src)],
+        &vp(&dst),
+        PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            durability: Durability::None,
+            ..PlanOptions::default()
+        },
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    let report = run(
+        Arc::new(LocalFs),
+        &world,
+        1,
+        JobKind::Copy,
+        plan.clone(),
+        4,
+        None,
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+    // Pretend every other copy failed, and the user put files of their own
+    // where those copies were.
+    let failed: Vec<duet_ops::StepFailure> = plan
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, step)| match step {
+            Step::CopyFile { dest, .. } if i % 2 == 0 => {
+                write_file(&real(dest), b"the user's own");
+                Some(duet_ops::StepFailure {
+                    step_index: i as u32,
+                    path: None,
+                    kind: ErrorKind::Fatal,
+                    message: String::new(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let redone = failed.len();
+    let rerun = plan_from_report(
+        &plan,
+        &duet_ops::JobReport {
+            errors: failed,
+            ..duet_ops::JobReport::default()
+        },
+    );
+    assert!(rerun.claimed.len() >= FILES / 2, "{}", rerun.claimed.len());
+    let started = std::time::Instant::now();
+    let report = run(Arc::new(LocalFs), &world, 2, JobKind::Copy, rerun, 4, None);
+    let took = started.elapsed();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.files_completed as usize, redone);
+    assert!(
+        took < std::time::Duration::from_secs(30),
+        "a re-run with {redone} conflicts took {took:?}"
+    );
+}
+
+/// A file system on which the first alternate a copy is published under
+/// fails (retryably), and the file that was in the way is gone by the next
+/// attempt -- so the retry publishes at the planned name.
+struct FirstAlternateFails {
+    obstacle: VPath,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl FileSystem for FirstAlternateFails {
+    fn scheme(&self) -> &'static str {
+        LocalFs.scheme()
+    }
+    fn caps(&self) -> Caps {
+        LocalFs.caps()
+    }
+    fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
+        LocalFs.read_dir(p, opts)
+    }
+    async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
+        LocalFs.stat(p, follow).await
+    }
+    async fn volume_stats(&self, p: &VPath) -> VfsResult<VolumeStats> {
+        LocalFs.volume_stats(p).await
+    }
+    async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
+        LocalFs.open_read(p).await
+    }
+    async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
+        LocalFs.open_write(p, o).await
+    }
+    async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
+        LocalFs.create_dir(p, mode).await
+    }
+    async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
+        LocalFs.remove(p, kind).await
+    }
+    async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
+        if to.inner().as_str().ends_with(" (2).bin")
+            && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            LocalFs.remove(&self.obstacle, RemoveKind::File).await?;
+            return Err(Box::new(VfsError::new(
+                ErrorKind::Retryable,
+                "injected transient failure",
+            )));
+        }
+        LocalFs.rename(from, to, flags).await
+    }
+    async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
+        LocalFs.link(source, dest).await
+    }
+    async fn symlink(&self, target: &str, link_path: &VPath) -> VfsResult<()> {
+        LocalFs.symlink(target, link_path).await
+    }
+    async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> VfsResult<()> {
+        LocalFs.set_meta(p, m).await
+    }
+    fn watch(&self, p: &VPath) -> VfsResult<BoxStream<'_, ChangeEvent>> {
+        LocalFs.watch(p)
+    }
+    async fn server_side_copy(
+        &self,
+        from: &VPath,
+        to: &VPath,
+        on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+    ) -> VfsResult<CopyOutcome> {
+        LocalFs.server_side_copy(from, to, on_progress).await
+    }
+    async fn sync(&self, p: &VPath) -> VfsResult<()> {
+        LocalFs.sync(p).await
+    }
+    async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        LocalFs.sync_fs(p).await
+    }
+    async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
+        LocalFs.device_of(p).await
+    }
+}
+
+/// The audit's stale `Landed`: attempt 1 journals an alternate and fails;
+/// attempt 2 publishes at the planned name. The journal must end with a
+/// `Landed` naming the planned destination, so a resume or re-run follows
+/// that, and a rebuilt `SetMeta` acts on the planned destination -- never
+/// on the stale alternate.
+#[test]
+fn a_later_attempt_at_the_planned_name_supersedes_a_stale_landed_record() {
+    let world = World::new();
+    let source = world.root.join("src/a.bin");
+    write_file(&source, &pattern(75, 3000));
+    let dst = world.root.join("dst");
+    write_file(&dst.join("a.bin"), &pattern(76, 100));
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &[vp(&source)],
+        &vp(&dst),
+        PlanOptions {
+            default_conflict: ConflictPolicy::AutoRename,
+            durability: Durability::PerFile,
+            ..PlanOptions::default()
+        },
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    let fs = Arc::new(FirstAlternateFails {
+        obstacle: vp(&dst.join("a.bin")),
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let before = world.capture();
+    let report = run(fs, &world, 1, JobKind::Copy, plan.clone(), 1, None);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(report.landed.is_empty(), "it came home: {report:?}");
+    let after = world.capture();
+    assert_eq!(after.get(&dst.join("a.bin")), before.get(&source));
+    assert!(after.get(&dst.join("a (2).bin")).is_none());
+
+    let landed: Vec<_> = crate::model::read_journal(&world.state, 1)
+        .into_iter()
+        .filter_map(|record| match record {
+            duet_ops::JournalRecord::Landed { dest, .. } => Some(real(&dest)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        landed,
+        vec![dst.join("a (2).bin"), dst.join("a.bin")],
+        "the stale alternate, then the planned name"
+    );
+    // What a resume would see: the last `Landed` wins, and a rebuilt
+    // `SetMeta` of the copy acts on the planned destination.
+    let mut journaled = plan.clone();
+    journaled.landed = vec![duet_ops::Landing {
+        step_index: 0,
+        dest: vp(&dst.join("a.bin")),
+    }];
+    let set_meta = journaled
+        .steps
+        .iter()
+        .position(|step| matches!(step, Step::SetMeta { .. }))
+        .unwrap() as u32;
+    let rebuilt = plan_from_report(
+        &journaled,
+        &duet_ops::JobReport {
+            errors: vec![duet_ops::StepFailure {
+                step_index: set_meta,
+                path: None,
+                kind: ErrorKind::Fatal,
+                message: String::new(),
+            }],
+            ..duet_ops::JobReport::default()
+        },
+    );
+    assert!(matches!(
+        &rebuilt.steps[0],
+        Step::SetMeta { target, .. } if real(target) == dst.join("a.bin")
+    ));
 }

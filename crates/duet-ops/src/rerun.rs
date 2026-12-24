@@ -279,36 +279,40 @@ pub(crate) fn rebuild_subset(
 /// already removed its source. They are:
 ///
 /// - every destination of a step *not* in `redo` (it succeeded, or a
-///   resume found it done, so its output is on disk) in the same folder as
-///   the destination of a step in `redo` -- the folder, not the name:
-///   which names a filesystem makes one entry (case, Unicode
-///   normalisation) is the filesystem's business, and the executor decides
-///   by inode whether a claimed sibling is the entry in the way;
+///   resume found it done, so its output is on disk). All of them, not
+///   only those in a redone step's folder: which names -- folder names
+///   included -- a filesystem makes one entry (`Docs/x.txt` and
+///   `docs/x.txt` on vfat; NFC and NFD on a casefolding ext4) is the
+///   filesystem's business, and the executor decides by inode which one
+///   is in the way;
 /// - every alternate name a conflict answer published a step's output
-///   under (`landed`), wherever it is;
+///   under (`landed`), wherever it is -- except a `Landed` that names the
+///   step's own planned destination (a later attempt came home);
 /// - `original`'s own claims.
+///
+/// In a journal they are written front-coded (`plan::claimed_paths`):
+/// a tree's paths share long prefixes.
 fn claimed_destinations(
     original: &Plan,
     redo: &BTreeSet<u32>,
     landed: &HashMap<u32, &VPath>,
 ) -> Vec<VPath> {
-    let redo_dirs: HashSet<VPath> = redo
-        .iter()
-        .filter_map(|&index| original.steps.get(index as usize))
-        .filter_map(Step::written_path)
-        .filter_map(VPath::parent)
-        .collect();
-    let mut seen: HashSet<&VPath> = HashSet::new();
-    let earlier_claims = original.claimed.iter().chain(landed.values().copied());
-    let siblings = original
+    let alternates = landed.iter().filter_map(|(&index, &dest)| {
+        let planned = original
+            .steps
+            .get(index as usize)
+            .and_then(Step::written_path);
+        (planned != Some(dest)).then_some(dest)
+    });
+    let finished = original
         .steps
         .iter()
         .enumerate()
         .filter(|(index, _)| !redo.contains(&(*index as u32)))
-        .filter_map(|(_, step)| step.written_path())
-        .filter(|path| path.parent().is_some_and(|dir| redo_dirs.contains(&dir)));
+        .filter_map(|(_, step)| step.written_path());
+    let mut seen: HashSet<&VPath> = HashSet::new();
     let mut claimed: Vec<VPath> = Vec::new();
-    for path in earlier_claims.chain(siblings) {
+    for path in original.claimed.iter().chain(alternates).chain(finished) {
         if seen.insert(path) {
             claimed.push(path.clone());
         }
