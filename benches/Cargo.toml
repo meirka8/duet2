@@ -28,6 +28,11 @@ criterion.workspace = true
 # `mask_select` bench: the panel's select-by-mask path (FR-SEL-03).
 duet-search = { path = "../crates/duet-search" }
 tempfile = "3.14"
+# `tar_seek` bench: T-6.1.4's random access into a 2 GB `.tar.zst`.
+duet-archive = { path = "../crates/duet-archive" }
+duet-vfs = { path = "../crates/duet-vfs" }
+tokio = { workspace = true, features = ["rt-multi-thread", "io-util"] }
+zstd = { version = "0.14", default-features = false }
 
 [[bench]]
 name = "entry_store"
@@ -43,4 +48,8 @@ harness = false
 
 [[bench]]
 name = "sort"
+harness = false
+
+[[bench]]
+name = "tar_seek"
 harness = false

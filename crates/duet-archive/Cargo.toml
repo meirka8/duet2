@@ -11,10 +11,18 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]
+# The tar family's codecs (T-6.1.4). The tar parser itself needs none.
+tar-gz = ["dep:libz-rs-sys", "dep:zlib-rs"]
+tar-bz2 = ["dep:bzip2"]
+tar-xz = ["dep:lzma-rust2", "dep:sha2"]
+tar-zstd = ["dep:zstd"]
+
 [dependencies]
-# No new third-party crates (T-6.1.2): the framework and the `ar` format
-# are built on what `duet-vfs` already uses. Format codecs (zip, tar, ...)
-# arrive with their own rows, feature-gated (design.md §7.5, NFR-09).
+# The framework and the `ar` format are built on what `duet-vfs` already
+# uses. Format codecs arrive with their own rows, feature-gated
+# (design.md §7.5, NFR-09).
 duet-types = { path = "../duet-types" }
 duet-vfs = { path = "../duet-vfs" }
 async-trait.workspace = true
@@ -22,9 +30,34 @@ tokio = { workspace = true, features = ["io-util"] }
 futures-core.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
+# T-6.1.4 codecs. gzip: zlib-rs's C API directly, not `flate2`, because
+# zran-style random access needs `inflatePrime` / `inflateSetDictionary`,
+# which `flate2` does not expose. Pure Rust.
+libz-rs-sys = { version = "0.6", optional = true, default-features = false, features = ["std", "rust-allocator"] }
+# Its safe CRC-32 (libz-rs-sys's core, already built).
+zlib-rs = { version = "0.6", optional = true, default-features = false, features = ["std", "rust-allocator"] }
+# bzip2 on `libbz2-rs-sys` (pure Rust, the crate's default backend).
+bzip2 = { version = "0.6", optional = true }
+# xz: the decoder only (the writer arrives with B13).
+lzma-rust2 = { version = "0.27", optional = true, default-features = false, features = ["std", "xz", "optimization"] }
+# zstd: libzstd; legacy (pre-v0.8) frame formats left out.
+zstd = { version = "0.14", optional = true, default-features = false }
+# SHA-256 xz block checks; the same version lzma-rust2 already builds.
+sha2 = { version = "0.11", optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util", "time"] }
 tempfile = "3.12"
 proptest.workspace = true
+# Test fixtures: compressors for the tar family's codecs, and the `tar`
+# crate as an independent writer to cross-check the parser against.
+flate2 = "1.1"
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
+zstd = { version = "0.14", default-features = false }
+tar = { version = "0.4", default-features = false }
 duet-vfs = { path = "../duet-vfs", features = ["test-backends", "conformance"] }
+
+[[test]]
+name = "tar"
+required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]

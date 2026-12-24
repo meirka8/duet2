@@ -61,7 +61,9 @@ impl Formats {
 
     /// Every built-in format.
     pub fn builtin() -> Self {
-        Self::empty().with(crate::ar::ArFormat)
+        Self::empty()
+            .with(crate::ar::ArFormat)
+            .with(crate::tar::TarFormat::default())
     }
 
     /// Adds `format` (later additions win ties in [`Self::detect`]).

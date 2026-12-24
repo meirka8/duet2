@@ -144,6 +144,8 @@ pub struct ArchiveIndex<L> {
     rejected_total: u64,
     members: u64,
     total_size: u64,
+    /// The container file this index was built from (`container.rs`).
+    container: Option<crate::container::ContainerIdentity>,
 }
 
 /// A node of an [`ArchiveIndex`].
@@ -267,6 +269,16 @@ impl<L> ArchiveIndex<L> {
     /// How many members were rejected in all.
     pub fn rejected_total(&self) -> u64 {
         self.rejected_total
+    }
+
+    /// The container this index was read from, if it was identified
+    /// (member reads check it is still the same file).
+    pub fn container(&self) -> Option<crate::container::ContainerIdentity> {
+        self.container
+    }
+
+    pub(crate) fn set_container(&mut self, id: Option<crate::container::ContainerIdentity>) {
+        self.container = id;
     }
 
     pub(crate) fn node(&self, id: NodeId) -> &Node<L> {
@@ -570,6 +582,7 @@ impl<L> IndexBuilder<L> {
                 rejected_total: 0,
                 members: 0,
                 total_size: 0,
+                container: None,
             },
             name_bytes: 0,
         }
@@ -1298,6 +1311,99 @@ mod tests {
         // Not following the last component returns the link itself.
         let l = idx.lookup(&p("/h0"), false).unwrap();
         assert_eq!(idx.kind(l), Symlink);
+    }
+
+    /// Safety-audit guard (T-6.1.2 final round): a chain longer than
+    /// `MAX_LINK_HOPS`, inserted bottom-first (the link next to the file
+    /// first) and top-first, so the resolver meets it from both ends.
+    /// `qk` is `60 - k` hops from the file: q20 is exactly 40.
+    #[test]
+    fn a_long_chain_resolves_up_to_forty_hops_in_either_insertion_order() {
+        for bottom_first in [true, false] {
+            let mut b = builder();
+            file(&mut b, "file", 9);
+            let order: Vec<usize> = if bottom_first {
+                (0..60).rev().collect()
+            } else {
+                (0..60).collect()
+            };
+            for k in order {
+                let target = if k == 59 {
+                    "file".to_string()
+                } else {
+                    format!("q{:02}", k + 1)
+                };
+                link(&mut b, &format!("q{k:02}"), &target);
+            }
+            let idx = b.finish().unwrap();
+            for k in 0..60 {
+                let got = idx.lookup(&p(&format!("/q{k:02}")), true);
+                if k >= 20 {
+                    let id = got.unwrap_or_else(|e| panic!("q{k:02} ({bottom_first}): {e:?}"));
+                    assert_eq!(idx.file(id).map(|f| *f.data), Some(9));
+                } else {
+                    assert_eq!(got, Err(LookupError::Loop), "q{k:02} ({bottom_first})");
+                }
+            }
+            assert_eq!(
+                idx.follow_link(idx.lookup(&p("/q19"), false).unwrap()),
+                Err(LookupError::Loop)
+            );
+        }
+    }
+
+    /// Safety-audit guard: two chains in series, `s00 -> … -> s20 -> r00 ->
+    /// … -> r19 -> dir`. `s01` is 40 hops from `dir` and resolves (also as
+    /// a directory component); `s00` is 41 and is a loop.
+    #[test]
+    fn two_chains_in_series_count_their_hops_together() {
+        for r_first in [true, false] {
+            let mut b = builder();
+            file(&mut b, "dir/f", 5);
+            let r_chain = |b: &mut IndexBuilder<u32>| {
+                for k in 0..20 {
+                    let t = if k == 19 {
+                        "dir".to_string()
+                    } else {
+                        format!("r{:02}", k + 1)
+                    };
+                    link(b, &format!("r{k:02}"), &t);
+                }
+            };
+            let s_chain = |b: &mut IndexBuilder<u32>| {
+                for k in 0..=20 {
+                    let t = if k == 20 {
+                        "r00".to_string()
+                    } else {
+                        format!("s{:02}", k + 1)
+                    };
+                    link(b, &format!("s{k:02}"), &t);
+                }
+            };
+            if r_first {
+                r_chain(&mut b);
+                s_chain(&mut b);
+            } else {
+                s_chain(&mut b);
+                r_chain(&mut b);
+            }
+            let idx = b.finish().unwrap();
+            let s01 = idx.lookup(&p("/s01"), true).unwrap();
+            assert_eq!(idx.kind(s01), EntryKind::Directory, "{r_first}");
+            let f = idx.lookup(&p("/s01/f"), true).unwrap();
+            assert_eq!(idx.file(f).map(|f| *f.data), Some(5));
+            assert_eq!(
+                idx.lookup(&p("/s00"), true),
+                Err(LookupError::Loop),
+                "{r_first}"
+            );
+            assert_eq!(
+                idx.lookup(&p("/s00/f"), true),
+                Err(LookupError::Loop),
+                "{r_first}"
+            );
+            assert!(idx.lookup(&p("/r00/f"), true).is_ok());
+        }
     }
 
     fn hwm_kib() -> u64 {
