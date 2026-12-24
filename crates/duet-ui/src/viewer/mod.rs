@@ -6,6 +6,7 @@
 //! Layout of the module:
 //! - `source.rs`, `text.rs`, `index.rs`, `search.rs`, `hex.rs`: the pure
 //!   engine (no gpui, no threads), unit-tested over in-memory bytes.
+//! - `image.rs`: decoding pictures within limits.
 //! - `worker.rs`: the one blocking task per open file that runs the
 //!   engine; the only code that reads the file.
 //! - this file: `ViewerState`, the gpui entity -- key handling, the
@@ -31,6 +32,7 @@
 //! hit and Shift+Enter the previous.
 
 pub(crate) mod hex;
+pub(crate) mod image;
 pub(crate) mod index;
 mod render;
 pub(crate) mod search;

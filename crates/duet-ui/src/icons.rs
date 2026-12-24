@@ -141,7 +141,9 @@ pub(crate) fn rasterise(path: &Path, px: u32) -> Option<Rasterised> {
         .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
     if is_svg {
         let bytes = std::fs::read(path).ok()?;
-        let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default()).ok()?;
+        let tree =
+            usvg::Tree::from_data(&bytes, &crate::viewer::image::self_contained_svg_options())
+                .ok()?;
         let size = tree.size();
         let (w, h) = (size.width(), size.height());
         if w <= 0.0 || h <= 0.0 {

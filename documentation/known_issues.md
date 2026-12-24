@@ -1895,3 +1895,18 @@ switch to the router (B5).
   holes to data past 64 MiB is refused as a decompression bomb, like any
   other member (copying it out would write that many zeros). An archive
   may hold at most 1 000 000 sparse-map entries in all.
+
+## Images in the viewer: size limits (fix/viewer-image-limits)
+
+- Images over 134 megapixels, or over 512 MiB decoded (for example 16-bit RGB
+  above about 89 megapixels), are not shown. Some large TIFFs stored as a
+  single strip are refused below that. A 134-megapixel progressive JPEG can
+  take about 800 MB while it opens.
+- Pictures an SVG links to as separate files are not shown. Very complex
+  drawings are shown at a lower resolution or refused.
+- An SVG made on purpose, with long chains of masks set up through a
+  stylesheet, can still exhaust the viewer's stack and end the program. One
+  with very many style rules can keep the viewer busy for a long time.
+- The icon-theme loader reads no files named in an SVG, but has no size
+  limits.
+- Opening a FIFO itself with F3 blocks the viewer thread.

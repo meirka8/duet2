@@ -151,6 +151,7 @@ pub(crate) fn spawn(path: PathBuf, replies: ReplySender, build_index: bool) -> W
     };
     let spawned = std::thread::Builder::new()
         .name("duet-viewer".to_string())
+        .stack_size(super::image::DECODE_STACK)
         .spawn(move || {
             serve(&path, rx, replies, stop, search_cancel, build_index);
         });
@@ -483,72 +484,23 @@ impl Worker {
 
     fn image(&mut self) -> std::io::Result<Reply> {
         const MAX_BYTES: u64 = 256 << 20;
-        const MAX_SIDE: u32 = 4096;
         if self.src.len() > MAX_BYTES {
             return Ok(Reply::Error("Image is larger than 256 MiB".to_string()));
         }
-        let bytes = std::fs::read(&self.path)?;
+        // Through the file already open, not by its path once more: another
+        // file may have taken its place.
+        let bytes = self.src.read(0, self.src.len() as usize)?;
         let is_svg = self
             .path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"))
-            || bytes.starts_with(b"<svg")
-            || bytes.starts_with(b"<?xml");
-        let (bgra, width, height) = if is_svg {
-            let Ok(tree) = usvg::Tree::from_data(&bytes, &usvg::Options::default()) else {
-                return Ok(Reply::Error("Not a valid SVG".to_string()));
-            };
-            let size = tree.size();
-            let (w, h) = (size.width(), size.height());
-            if w <= 0.0 || h <= 0.0 {
-                return Ok(Reply::Error("Empty SVG".to_string()));
-            }
-            let scale = (MAX_SIDE as f32 / w.max(h)).min(1.0);
-            let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
-            let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(pw.max(1), ph.max(1)) else {
-                return Ok(Reply::Error("SVG too large".to_string()));
-            };
-            resvg::render(
-                &tree,
-                resvg::tiny_skia::Transform::from_scale(scale, scale),
-                &mut pixmap.as_mut(),
-            );
-            let mut bgra = pixmap.take();
-            for pixel in bgra.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-                let alpha = pixel[3];
-                if alpha > 0 && alpha < 255 {
-                    let a = f32::from(alpha) / 255.0;
-                    for channel in &mut pixel[..3] {
-                        *channel = (f32::from(*channel) / a).min(255.0) as u8;
-                    }
-                }
-            }
-            (bgra, pw.max(1), ph.max(1))
-        } else {
-            let reader =
-                image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-            let decoded = match reader.decode() {
-                Ok(d) => d,
-                Err(e) => return Ok(Reply::Error(format!("Can't decode image: {e}"))),
-            };
-            let mut rgba = decoded.into_rgba8();
-            let (w, h) = (rgba.width(), rgba.height());
-            if w > MAX_SIDE || h > MAX_SIDE {
-                let scale = MAX_SIDE as f32 / w.max(h) as f32;
-                rgba = image::imageops::resize(
-                    &rgba,
-                    ((w as f32 * scale) as u32).max(1),
-                    ((h as f32 * scale) as u32).max(1),
-                    image::imageops::FilterType::Triangle,
-                );
-            }
-            let (w, h) = (rgba.width(), rgba.height());
-            let mut bgra = rgba.into_raw();
-            for pixel in bgra.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-            (bgra, w, h)
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+        let super::image::Decoded {
+            bgra,
+            width,
+            height,
+        } = match super::image::decode(bytes, is_svg) {
+            Ok(decoded) => decoded,
+            Err(message) => return Ok(Reply::Error(message)),
         };
         let Some(buffer) = image::ImageBuffer::from_raw(width, height, bgra) else {
             return Ok(Reply::Error("Image buffer mismatch".to_string()));
@@ -761,6 +713,53 @@ mod tests {
             Reply::Error(e) => panic!("{e}"),
             _ => panic!("expected an image"),
         }
+    }
+
+    /// An SVG naming a FIFO nobody writes to must not hang the viewer.
+    #[test]
+    fn an_svg_naming_a_fifo_does_not_hang() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.svg");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let path = dir.path().join("a.svg");
+        std::fs::write(
+            &path,
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>\
+                 <image href='{}' width='8' height='8'/></svg>",
+                fifo.display()
+            ),
+        )
+        .unwrap();
+        let (handle, mut rx) = open(&rt, &path);
+        assert!(matches!(recv(&rt, &mut rx, 10), Reply::Opened { .. }));
+        handle.send(Request::Image);
+        assert!(matches!(recv(&rt, &mut rx, 10), Reply::Image { .. }));
+    }
+
+    /// Nesting as deep as `usvg` allows must not run out of stack.
+    #[test]
+    fn a_deeply_nested_svg_does_not_overflow_the_stack() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.svg");
+        let depth = 1000;
+        std::fs::write(
+            &path,
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'>{}\
+                 <rect width='8' height='8'/>{}</svg>",
+                "<g opacity='0.9'>".repeat(depth),
+                "</g>".repeat(depth)
+            ),
+        )
+        .unwrap();
+        let (handle, mut rx) = open(&rt, &path);
+        assert!(matches!(recv(&rt, &mut rx, 10), Reply::Opened { .. }));
+        handle.send(Request::Image);
+        assert!(matches!(recv(&rt, &mut rx, 60), Reply::Image { .. }));
     }
 
     /// T-5.3.6 AC: "A 5 GB log opens in <= 300 ms and scrolls to the end

@@ -1824,6 +1824,7 @@ dependencies = [
  "duet-vfs",
  "duet-widgets",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "gpui",
  "image",
