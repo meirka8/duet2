@@ -998,12 +998,15 @@ pub(crate) fn spawn_delete_job(
                 match plan_delete(fs.as_ref(), &targets, mode, PlanOptions::default(), &cancel)
                     .await
                 {
-                    Ok(mut plan) => tokio::task::spawn_blocking(move || {
-                        crate::flat_source::confine_plan(flat.as_ref(), &mut plan);
-                        check_and_enqueue(&queue, permanent, plan, state_dir, &cancel, None)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("the delete task failed: {e}"))),
+                    Ok(mut plan) => {
+                        crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref())
+                            .await;
+                        tokio::task::spawn_blocking(move || {
+                            check_and_enqueue(&queue, permanent, plan, state_dir, &cancel, None)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("the delete task failed: {e}")))
+                    }
                     Err(PlannerError::Cancelled) => Ok(DeleteStart::Cancelled),
                     Err(err) => Err(describe_planner_error(&err)),
                 }

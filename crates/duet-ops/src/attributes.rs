@@ -130,11 +130,25 @@ pub async fn plan_attributes(
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(PlannerError::Vfs(e)),
         };
-        steps.push(Step::SetMeta {
-            target: target.clone(),
-            patch: patch.clone(),
-            depends_on: None,
-        });
+        // A selected symlink gets the patch without its mode: Linux has no
+        // `lchmod`, so a mode on it would go to whatever it points at
+        // (and a job's guard refuses that). Its times and owner apply to
+        // the link itself.
+        let patch = if meta.kind == EntryKind::Symlink {
+            MetaPatch {
+                mode: None,
+                ..patch.clone()
+            }
+        } else {
+            patch.clone()
+        };
+        if !patch.is_empty() {
+            steps.push(Step::SetMeta {
+                target: target.clone(),
+                patch,
+                depends_on: None,
+            });
+        }
         if recursive && meta.kind.is_dir() {
             queue.push_back(target.clone());
         }
@@ -179,7 +193,10 @@ pub async fn plan_attributes(
         }
     }
 
-    Ok(Plan::new(steps, PlanOptions::default()).with_roots(crate::plan::roots_of(targets, None)))
+    Ok(Plan::new(steps, PlanOptions::default())
+        .with_roots(crate::plan::roots_of(targets, None))
+        .with_recorded_roots(fs)
+        .await)
 }
 
 #[cfg(test)]

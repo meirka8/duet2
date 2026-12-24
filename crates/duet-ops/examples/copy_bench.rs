@@ -20,7 +20,8 @@
 //! Usage:
 //!   cargo run -p duet-ops --release --example copy_bench -- copy <src-file-or-dir> <dest-dir> [--verify] [--durability none|batched|per_file] [--no-syncfs] [--concurrency N]
 //!     (COPY_BENCH_STATE_DIR=<dir> puts the job's journal where production would, e.g. under $HOME;
-//!      COPY_BENCH_OVERWRITE=1 copies with "overwrite all", for a copy over an existing tree)
+//!      COPY_BENCH_OVERWRITE=1 copies with "overwrite all", for a copy over an existing tree;
+//!      COPY_BENCH_UNGUARDED=1 runs without the symlink-swap guard, for its cost)
 //!   cargo run -p duet-ops --release --example copy_bench -- journal <state-dir> <records>
 //!
 //! Results are recorded in `docs/perf-baseline.md`.
@@ -141,6 +142,14 @@ fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
         )
         .await
         .expect("plan_copy");
+        // `COPY_BENCH_UNGUARDED=1`: run without the symlink-swap guard (no
+        // roots: every path by its full path, as before the guard), for the
+        // guard's cost. `--no-syncfs` runs unguarded either way (`NoSyncFs`
+        // has no confined view).
+        let mut plan = plan;
+        if std::env::var_os("COPY_BENCH_UNGUARDED").is_some() {
+            plan.roots.clear();
+        }
         let plan_elapsed = plan_start.elapsed();
 
         let journal = Journal::open(JobId(1), &state_dir).expect("journal");

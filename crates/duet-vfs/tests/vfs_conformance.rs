@@ -77,7 +77,7 @@ impl Fixture {
         Fixture {
             fs: f
                 .fs
-                .confined(std::slice::from_ref(&f.root))
+                .confined(&[f.root.clone().into()])
                 .expect("LocalFs has a confined view"),
             ..f
         }
@@ -723,9 +723,9 @@ impl ReadOnlyBackend for Ro {
         // linked folder meaningful (and checks that rule).
         let fs = match self {
             Ro::Confined => {
-                let mut roots = vec![f.root.clone()];
+                let mut roots: Vec<duet_vfs::ConfineRoot> = vec![f.root.clone().into()];
                 roots.extend(tree.entries.iter().filter_map(|e| match e {
-                    TreeEntry::Symlink { path, .. } => Some(f.path(path)),
+                    TreeEntry::Symlink { path, .. } => Some(f.path(path).into()),
                     _ => None,
                 }));
                 duet_vfs::LocalFs.confined(&roots).expect("a confined view")

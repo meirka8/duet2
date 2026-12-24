@@ -1638,12 +1638,29 @@ flat listing, and the destination folder). The executor runs the job on
 | O_NOFOLLOW)` per folder) and acts on the name relative to it. A
 symlink or a non-folder in place of a folder on the way fails the step
 ("refused: a folder on the way to it is no longer a folder ...; nothing
-was done", `Fatal`, not retried). What it leaves open:
+was done", `Fatal`, not retried). Each root's folder is recorded at
+planning (`JobRoot::identity`, `(st_dev, st_ino)` with symlinks followed)
+and a root that resolves to another folder by the time a step runs fails
+it too. Below a root, a read (a copy's or a verify's source) or a mode
+change of an entry that is now a symlink is refused rather than followed
+(a job copies links as links and never reads or `chmod`s one). Resume's
+inspection of what already took effect runs under the same guard. What it
+leaves open:
 
-- **A root is opened by its path.** The user chose that folder; a root
-  that is itself replaced by a symlink is followed (the device guard
-  notices a destination that moved to another drive, not one that moved
-  on the same drive). With nested roots the deepest one applies, so a
+- **A root's path is followed as it is at planning.** A root that was a
+  symlink when the job was planned is followed to the folder it named
+  then, and must still lead there. Roots added after planning
+  (`Plan::list_sources_from` records its own; `plan_symlink` and
+  `plan_rename_in_place` have no filesystem to ask) are recorded when
+  the job starts, so a swap between that and planning goes unnoticed for
+  them. A re-run or resume keeps the identities from planning, so it is
+  refused too after a remount that changed the drive's device number
+  (btrfs subvolumes, a re-plugged stick): plan the operation again.
+- **The Attributes dialog no longer changes the mode of what a selected
+  symlink points at** (Linux has no `lchmod`); the link's times and owner
+  still apply to the link itself.
+- **A FIFO, device or socket swapped in for a listed file** fails the copy
+  at once ("no longer a regular file") rather than blocking it. With nested roots the deepest one applies, so a
   destination folder inside a flat listing's folder is trusted as a root
   for the sources below it too.
 - **Paste, drag and drop, and the F4 editor's save** of a flat listing's
@@ -1659,14 +1676,21 @@ was done", `Fatal`, not retried). What it leaves open:
   falling back to the unguarded one.
 - **Jobs from journals written before `Plan::roots`** resume and re-run
   unguarded.
+- **Cost:** each guarded call opens its root and the folder below it (two
+  `openat`s and an `fstat` more than by path); see `docs/perf-baseline.md`.
+  The router (not used in production yet) builds the backend's view once
+  per call.
+- **Fault-injection and crash tests** run through wrappers (`FaultFs`,
+  `BufferedOnly`, `DeviceFs`) that have no confined view, so they exercise
+  the unguarded path; `tests/data_safety/swap.rs` covers the guarded one.
 
 **Why deferred:** each needs something outside the VFS layer (the
 clipboard, the editor, raw-byte paths) or is a deliberate choice (roots
 by path).
 
 **To close this out:** carry the flat root through the clipboard and the
-editor; consider recording a root's identity (`dev`, `ino`) at plan time
-and refusing a root that changed.
+editor; record the roots `plan_symlink`/`plan_rename_in_place` and flat
+listings add at planning; forward `confined` through the test wrappers.
 
 ## T-6.1.3 (read): what the zip backend does not do yet
 

@@ -217,3 +217,26 @@ Same harness (`COPY_BENCH_OVERWRITE=1`, destination populated by a first copy), 
 | 100 folders | per_file | no | 0.314 s | 0.327 s (+4%) |
 
 Copies onto an empty destination are unaffected. Overwrite-all re-copies pay about +20-60%. Spreading the files over 100 folders does not help in this harness: the plan copies one folder's files before the next one's, so the eight copies in flight are almost always in one folder. A real-disk row was not measured (the disk was busy with other builds); there the replace calls are a smaller share of each file's cost. The follow-up that would restore parallel overwrites without the risk is `RENAME_EXCHANGE` (swap the copy in, check what came out, swap back if it is the job's own), with a fallback for backends that lack it (`known_issues.md`).
+
+## Measured 2026-12-24: the symlink swap guard (`FileSystem::confined`)
+
+Every guarded call opens its root by path, checks the root's recorded
+identity (`fstat`) and opens the folder below it with `openat2` before it
+acts: about three system calls more per call than by full path, a handful
+of calls per copied file. Measured with `copy_bench` (release), 20,000
+files of 64 bytes in 100 folders, source, destination and journal on
+tmpfs (the worst case: no disk time to hide the cost), concurrency 4,
+`COPY_BENCH_UNGUARDED=1` for the unguarded runs:
+
+| Durability | Guarded | Unguarded | Cost per file |
+|---|---|---|---|
+| `none` (3 runs each) | 1.09–1.12 s | 0.75–0.84 s | ~15 µs |
+| `batched`, the default (2 runs each) | 1.32–1.33 s | 1.01–1.02 s | ~15 µs |
+
+On a disk the flushes of the batched window and the journal dominate a
+small-file copy, so the guard's share is smaller than on tmpfs; it was not
+measured there (the workstation's disk was shared with other loads). Most
+of the cost is reopening the root by its full path on every call; keeping
+each root open for the job would remove it, but a paused job would then
+hold its drive busy, against the device guard's design (`duet_ops`'s
+`anchor` module). Large files are unaffected (a few calls per file).

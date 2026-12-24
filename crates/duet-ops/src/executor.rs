@@ -2006,10 +2006,12 @@ pub async fn execute(
     // reaches through it instead of redirecting it outside the tree. A
     // backend with no confined view, and a plan with no roots (journals
     // from before them), resolve by path as before.
-    let fs = match plan.roots.is_empty() {
-        true => fs,
-        false => fs.confined(&plan.root_paths()).unwrap_or(fs),
-    };
+    // A root not recorded at planning time (a rebuilt plan, a root added
+    // after planning) is recorded now: from here on it must stay the
+    // folder it is.
+    let mut plan = plan;
+    plan.record_root_identities(fs.as_ref()).await;
+    let fs = plan.confined(fs.as_ref()).unwrap_or(fs);
 
     let default_conflict = plan.options.default_conflict;
     let durable_publish =

@@ -132,7 +132,7 @@ where
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let outcome = match plan(Arc::clone(&fs)).await {
             Ok(mut plan) => Ok({
-                crate::flat_source::confine_plan(flat.as_ref(), &mut plan);
+                crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
                 queue.enqueue(
                     kind,
                     plan,

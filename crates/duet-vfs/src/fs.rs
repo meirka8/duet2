@@ -32,6 +32,27 @@ pub struct EntryIdentity {
     pub ino: Option<u64>,
 }
 
+/// One of the roots of [`FileSystem::confined`]: a folder a job's paths
+/// were listed from or write into, and, when known, the folder its path
+/// must still resolve to ([`EntryIdentity`] of the path with symlinks
+/// followed, recorded when the job was planned). A root whose path now
+/// resolves to another folder fails every call below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfineRoot {
+    pub path: VPath,
+    pub identity: Option<EntryIdentity>,
+}
+
+impl From<VPath> for ConfineRoot {
+    /// A root with no recorded identity: its path is trusted as it is.
+    fn from(path: VPath) -> Self {
+        ConfineRoot {
+            path,
+            identity: None,
+        }
+    }
+}
+
 /// A mounted filesystem backend: local disk, an archive opened as a
 /// directory, or a remote protocol (SFTP/FTP/WebDAV/S3/SMB).
 ///
@@ -115,14 +136,20 @@ pub trait FileSystem: Send + Sync {
     /// The last component of a path keeps the meaning it has here (a
     /// `remove` of a symlink removes the link, a `stat` with `follow`
     /// follows it), and a root is resolved by its path, symlinks and all:
-    /// it is the folder the user chose. A path that is a root, or is below
-    /// none, is resolved as by `self`. Roots of other backends are ignored.
+    /// it is the folder the user chose -- unless the root carries an
+    /// identity, in which case a root that now resolves to another folder
+    /// (replaced, or swapped for a symlink) fails every call below it too.
+    /// Below a root, a symlink in the last component of a read or of a mode
+    /// change is refused rather than followed: a job copies links as links
+    /// and never reads or `chmod`s one, so one there was swapped in. A path
+    /// that is a root, or is below none, is resolved as by `self`. Roots of
+    /// other backends are ignored.
     ///
     /// `None` (the provided body): the backend cannot resolve this way and
     /// the caller goes on with `self`. A backend with no symlinks, or one
     /// that resolves its own paths without following any (an archive),
     /// has nothing to add.
-    fn confined(&self, roots: &[VPath]) -> Option<std::sync::Arc<dyn FileSystem>> {
+    fn confined(&self, roots: &[ConfineRoot]) -> Option<std::sync::Arc<dyn FileSystem>> {
         let _ = roots;
         None
     }

@@ -152,6 +152,7 @@ pub async fn plan_mkdir(fs: &dyn FileSystem, dest: &VPath) -> Result<Plan, Plann
             vec![crate::JobRoot {
                 path: folder,
                 role: crate::AnchorRole::Destination,
+                identity: None,
             }]
         })
         .unwrap_or_default();
@@ -166,7 +167,10 @@ pub async fn plan_mkdir(fs: &dyn FileSystem, dest: &VPath) -> Result<Plan, Plann
             mode: None,
         })
         .collect();
-    Ok(Plan::new(steps, PlanOptions::default()).with_roots(roots))
+    Ok(Plan::new(steps, PlanOptions::default())
+        .with_roots(roots)
+        .with_recorded_roots(fs)
+        .await)
 }
 
 /// Builds the [`Plan`] for Shift+F6 "rename in place": `source` keeps its
@@ -237,6 +241,7 @@ pub fn plan_symlink(target: impl Into<String>, link_path: VPath) -> Plan {
             vec![crate::JobRoot {
                 path: folder,
                 role: crate::AnchorRole::Destination,
+                identity: None,
             }]
         })
         .unwrap_or_default();
@@ -295,7 +300,9 @@ pub async fn plan_hardlink(
     .with_roots(crate::plan::roots_of(
         std::slice::from_ref(source),
         dest.parent().as_ref(),
-    )))
+    ))
+    .with_recorded_roots(fs)
+    .await)
 }
 
 #[cfg(test)]

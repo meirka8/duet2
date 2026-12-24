@@ -348,13 +348,26 @@ fn accelerated_copy_with(
         ));
     }
 
+    // Beneath a root a source that is now a symlink is refused, not
+    // followed (see `rw::open_read`).
+    let nofollow = if src.is_beneath() {
+        OFlags::NOFOLLOW | OFlags::NONBLOCK
+    } else {
+        OFlags::empty()
+    };
     let src_fd = fs::openat(
         src.dirfd(),
         src.name(),
-        OFlags::RDONLY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::CLOEXEC | nofollow,
         Mode::empty(),
     )
-    .map_err(|e| rustix_err("openat(src)", from, e))?;
+    .map_err(|e| match e {
+        Errno::LOOP if src.is_beneath() => super::beneath::refused_symlink(from),
+        e => rustix_err("openat(src)", from, e),
+    })?;
+    if src.is_beneath() {
+        super::beneath::regular_file_blocking(&src_fd, from)?;
+    }
     let src_stat = fs::fstat(&src_fd).map_err(|e| rustix_err("fstat(src)", from, e))?;
     let size = u64::try_from(src_stat.st_size).unwrap_or(0);
 

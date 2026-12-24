@@ -231,10 +231,14 @@ async fn plan_trash_delete(
             roots.push(crate::JobRoot {
                 path: folder,
                 role: crate::AnchorRole::Destination,
+                identity: None,
             });
         }
     }
-    Ok(Plan::new(steps, options).with_roots(roots))
+    Ok(Plan::new(steps, options)
+        .with_roots(roots)
+        .with_recorded_roots(fs)
+        .await)
 }
 
 /// `std::path::Path` -> `VPath` for a path `duet_platform::trash` produced
@@ -281,7 +285,10 @@ async fn plan_permanent_delete(
             depends_on: None,
         });
     }
-    Ok(Plan::new(steps, options).with_roots(crate::plan::roots_of(targets, None)))
+    Ok(Plan::new(steps, options)
+        .with_roots(crate::plan::roots_of(targets, None))
+        .with_recorded_roots(fs)
+        .await)
 }
 
 /// Why a write-protected file the user chose to keep is not deleted: the

@@ -115,7 +115,14 @@ pub(crate) async fn check_flat(flat: Option<FlatSource>, targets: &[VPath]) -> R
 /// through a folder below it that has become a symlink since
 /// (`duet_ops::Plan::list_sources_from`). [`check_flat`] refuses the
 /// operation up front; this covers the time until the job's steps run.
-pub(crate) fn confine_plan(flat: Option<&FlatSource>, plan: &mut duet_ops::Plan) {
+/// The folder is recorded as it is now (`Plan::record_root_identities`),
+/// so a panel folder replaced while the job waits fails it too. Does I/O:
+/// call it on the core runtime.
+pub(crate) async fn confine_plan(
+    flat: Option<&FlatSource>,
+    plan: &mut duet_ops::Plan,
+    fs: &dyn duet_vfs::FileSystem,
+) {
     let Some(root) = flat
         .and_then(|flat| flat.root.to_str())
         .and_then(|root| duet_types::UnixPathBuf::new(root).ok())
@@ -123,6 +130,7 @@ pub(crate) fn confine_plan(flat: Option<&FlatSource>, plan: &mut duet_ops::Plan)
         return;
     };
     plan.list_sources_from(&VPath::local(root));
+    plan.record_root_identities(fs).await;
 }
 
 /// The relative paths of `targets` below `root`, in order.

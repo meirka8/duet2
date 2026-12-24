@@ -187,6 +187,35 @@ fn omit_timespec() -> Timespec {
 /// position -- exactly the kind of "tricky file" T-5.1.6's own AC
 /// (byte-identical `stat` comparison for a corpus of tricky files) exists
 /// to catch.
+/// `chmod` of the entry `at` names. Linux has no `lchmod`, so by path a
+/// symlink there is followed. Beneath a root (a job's change, which never
+/// aims a mode at a link) the entry is opened `O_PATH | O_NOFOLLOW` first,
+/// a link refused, and the mode set on what was opened, through
+/// `/proc/self/fd`: a link swapped in at the last moment cannot pass the
+/// change on to the file it points at.
+fn chmod_entry(at: &super::beneath::Loc, p: &VPath, mode: u32) -> Result<()> {
+    let mode = RustixMode::from_raw_mode(mode);
+    if !at.is_beneath() {
+        return fs::chmodat(at.dirfd(), at.name(), mode, AtFlags::empty())
+            .map_err(|e| rustix_err("chmodat", p, e));
+    }
+    use std::os::fd::AsRawFd;
+    let fd = fs::openat(
+        at.dirfd(),
+        at.name(),
+        fs::OFlags::PATH | fs::OFlags::NOFOLLOW | fs::OFlags::CLOEXEC,
+        RustixMode::empty(),
+    )
+    .map_err(|e| rustix_err("openat(O_PATH)", p, e))?;
+    let st = fs::fstat(&fd).map_err(|e| rustix_err("fstat", p, e))?;
+    if fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Symlink {
+        return Err(super::beneath::refused_symlink(p));
+    }
+    let proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    fs::chmodat(fs::CWD, proc.as_str(), mode, AtFlags::empty())
+        .map_err(|e| rustix_err("chmod", p, e))
+}
+
 #[cfg(test)]
 pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
     set_meta_at(&super::beneath::Loc::by_path(p), p, m)
@@ -224,13 +253,7 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
         } else {
             mode_bits
         };
-        fs::chmodat(
-            at.dirfd(),
-            at.name(),
-            RustixMode::from_raw_mode(first),
-            AtFlags::empty(),
-        )
-        .map_err(|e| rustix_err("chmodat", p, e))?;
+        chmod_entry(at, p, first)?;
     }
     // T-10.2.1 crash point: mode applied, nothing after it yet.
     crate::failpoint::hit("vfs.set_meta.phase_done", 1);
@@ -279,13 +302,7 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
 
     // 2b. The mode exactly as asked (see step 1).
     if let Some(mode_bits) = reapplied_mode {
-        fs::chmodat(
-            at.dirfd(),
-            at.name(),
-            RustixMode::from_raw_mode(mode_bits),
-            AtFlags::empty(),
-        )
-        .map_err(|e| rustix_err("chmodat", p, e))?;
+        chmod_entry(at, p, mode_bits)?;
     }
 
     // T-10.2.1 crash point: mode and xattrs applied, timestamps not yet.

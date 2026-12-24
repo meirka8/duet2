@@ -91,10 +91,29 @@ impl AsyncSeek for LocalFile {
 ///
 /// `at` says where `p` is acted on (by path, or beneath a job's root:
 /// `local::beneath`).
+///
+/// Beneath a root (a job's read) a symlink in the last component is not
+/// followed but refused: a job reads only regular files it listed as
+/// such (it copies a link as a link), so a link there was swapped in since
+/// and could point anywhere -- at a file only the user may read.
 pub fn open_read(at: &Loc, p: &VPath) -> Result<LocalFile> {
     guard::assert_not_ui_thread();
-    let st = fs::statat(at.dirfd(), at.name(), AtFlags::empty())
-        .map_err(|e| rustix_err("statat", p, e))?;
+    // Beneath a root also `O_NONBLOCK`, cleared once the open is known to
+    // be of a regular file: a FIFO swapped in for a listed file would
+    // otherwise block the open, and the job, until a writer came.
+    let (stat_flags, nofollow) = if at.is_beneath() {
+        (
+            AtFlags::SYMLINK_NOFOLLOW,
+            OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        )
+    } else {
+        (AtFlags::empty(), OFlags::empty())
+    };
+    let st =
+        fs::statat(at.dirfd(), at.name(), stat_flags).map_err(|e| rustix_err("statat", p, e))?;
+    if matches!(FileType::from_raw_mode(st.st_mode), FileType::Symlink) {
+        return Err(super::beneath::refused_symlink(p));
+    }
     if matches!(FileType::from_raw_mode(st.st_mode), FileType::Directory) {
         return Err(Box::new(
             VfsError::new(
@@ -107,10 +126,16 @@ pub fn open_read(at: &Loc, p: &VPath) -> Result<LocalFile> {
     let fd = fs::openat(
         at.dirfd(),
         at.name(),
-        OFlags::RDONLY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::CLOEXEC | nofollow,
         RustixMode::empty(),
     )
-    .map_err(|e| rustix_err("open", p, e))?;
+    .map_err(|e| match e {
+        rustix::io::Errno::LOOP if at.is_beneath() => super::beneath::refused_symlink(p),
+        e => rustix_err("open", p, e),
+    })?;
+    if at.is_beneath() {
+        super::beneath::regular_file_blocking(&fd, p)?;
+    }
     let file = std::fs::File::from(fd);
     Ok(LocalFile {
         file,

@@ -49,7 +49,7 @@ pub struct Vfs {
     table: MountTable,
     /// The roots of a [`FileSystem::confined`] view: every call is handed
     /// to the serving backend's own confined view of them.
-    confine: Option<Arc<[VPath]>>,
+    confine: Option<Arc<[crate::ConfineRoot]>>,
 }
 
 impl Vfs {
@@ -147,13 +147,18 @@ impl FileSystem for Vfs {
     /// The same router, with every call handed to the serving backend's
     /// confined view of `roots` (each backend sees all of them and keeps
     /// its own).
-    fn confined(&self, roots: &[VPath]) -> Option<Arc<dyn FileSystem>> {
+    fn confined(&self, roots: &[crate::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(Vfs {
             table: self.table.clone(),
             confine: Some(
                 roots
                     .iter()
-                    .filter_map(|r| canonical_path(r).ok())
+                    .filter_map(|r| {
+                        canonical_path(&r.path).ok().map(|path| crate::ConfineRoot {
+                            path,
+                            identity: r.identity,
+                        })
+                    })
                     .collect(),
             ),
         }))

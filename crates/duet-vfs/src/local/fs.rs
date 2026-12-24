@@ -66,7 +66,7 @@ impl FileSystem for LocalFs {
         UNCONFINED.caps()
     }
 
-    fn confined(&self, roots: &[VPath]) -> Option<Arc<dyn FileSystem>> {
+    fn confined(&self, roots: &[crate::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
         UNCONFINED.confined(roots)
     }
 
@@ -183,7 +183,7 @@ impl FileSystem for Confined {
     }
 
     /// A view with `roots` (in place of this one's).
-    fn confined(&self, roots: &[VPath]) -> Option<Arc<dyn FileSystem>> {
+    fn confined(&self, roots: &[crate::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(Confined {
             roots: Roots::new(roots),
         }))
@@ -371,10 +371,12 @@ impl FileSystem for Confined {
 
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
         super::guard::assert_not_ui_thread();
-        let at = self.roots.resolve(p)?;
+        // No descriptor to spare: the caller syncs by path, without this
+        // call resolving anything.
         let Some(slot) = HandleSlot::take() else {
             return Ok(None);
         };
+        let at = self.roots.resolve(p)?;
         match rustix::fs::openat(
             at.dirfd(),
             at.name(),
@@ -612,7 +614,7 @@ fn syncfs_is_trusted_on(f_type: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::Arc;
 
     use duet_types::UnixPathBuf;
@@ -698,7 +700,7 @@ mod tests {
     #[tokio::test]
     async fn a_confined_view_refuses_every_write_through_a_swapped_folder() {
         let (root, outside, at) = swapped_tree();
-        let fs = LocalFs.confined(&[root_of(&root)]).unwrap();
+        let fs = LocalFs.confined(&[root_of(&root).into()]).unwrap();
         let refused = |r: Result<()>| {
             let e = r.unwrap_err();
             assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
@@ -739,13 +741,83 @@ mod tests {
         assert_ne!(mode & 0o777, 0o600);
     }
 
+    /// Below a root, a read or a mode change of an entry that is now a
+    /// symlink is refused, not passed on to the file it points at (a job
+    /// never reads or `chmod`s a link); outside every root both follow it,
+    /// as `LocalFs` always has.
+    #[tokio::test]
+    async fn a_confined_read_or_chmod_of_a_symlink_is_refused() {
+        let root = TempDir::new().unwrap();
+        let secret = TempDir::new().unwrap();
+        std::fs::write(secret.path().join("key"), b"PRIVATE").unwrap();
+        std::fs::set_permissions(
+            secret.path().join("key"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(secret.path().join("key"), root.path().join("x")).unwrap();
+        let fs = LocalFs.confined(&[root_of(&root).into()]).unwrap();
+        let x = root_of(&root).join("x").unwrap();
+        let refused = |e: Box<VfsError>| {
+            assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
+            assert!(e.to_string().contains("symbolic link"), "{e}");
+        };
+        refused(fs.open_read(&x).await.err().unwrap());
+        refused(
+            fs.server_side_copy(&x, &root_of(&root).join("y").unwrap(), &|_| false)
+                .await
+                .unwrap_err(),
+        );
+        refused(
+            fs.set_meta(&x, &MetaPatch::default().with_mode(0o644))
+                .await
+                .unwrap_err(),
+        );
+        assert!(!root.path().join("y").exists());
+        let mode = std::fs::metadata(secret.path().join("key")).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // A regular file below the root still reads and changes mode.
+        std::fs::write(root.path().join("f"), b"ok").unwrap();
+        let f = root_of(&root).join("f").unwrap();
+        assert!(fs.open_read(&f).await.is_ok());
+        fs.set_meta(&f, &MetaPatch::default().with_mode(0o640))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(root.path().join("f")).unwrap().mode() & 0o777,
+            0o640
+        );
+    }
+
+    /// Below a root, a read of a FIFO (one swapped in for a listed file)
+    /// fails at once instead of blocking until a writer comes.
+    #[tokio::test]
+    async fn a_confined_read_of_a_fifo_fails_without_blocking() {
+        let root = TempDir::new().unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            root.path().join("x"),
+            RustixMode::from_raw_mode(0o644),
+        )
+        .unwrap();
+        let fs = LocalFs.confined(&[root_of(&root).into()]).unwrap();
+        let x = root_of(&root).join("x").unwrap();
+        let err = fs.open_read(&x).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::Fatal, "{err}");
+        let err = fs
+            .server_side_copy(&x, &root_of(&root).join("y").unwrap(), &|_| false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Fatal, "{err}");
+    }
+
     /// The guard changes nothing for an ordinary tree: the same calls
     /// succeed below the root, on the root itself, and outside every root.
     #[tokio::test]
     async fn a_confined_view_acts_normally_on_real_folders() {
         let root = TempDir::new().unwrap();
         let other = TempDir::new().unwrap();
-        let fs = LocalFs.confined(&[root_of(&root)]).unwrap();
+        let fs = LocalFs.confined(&[root_of(&root).into()]).unwrap();
         let r = root_of(&root);
         let d = r.join("d").unwrap();
         fs.create_dir(&d, None).await.unwrap();
@@ -809,7 +881,7 @@ mod tests {
         let target = root_of(&root).join("sub").unwrap().join("f").unwrap();
         for fs in [
             Arc::new(LocalFs) as Arc<dyn FileSystem>,
-            LocalFs.confined(&[root_of(&root)]).unwrap(),
+            LocalFs.confined(&[root_of(&root).into()]).unwrap(),
         ] {
             let mut w = fs
                 .open_write(&target, WriteOpts::overwrite())

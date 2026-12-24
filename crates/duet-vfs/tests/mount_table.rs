@@ -1046,7 +1046,7 @@ async fn the_routers_confined_view_refuses_a_swapped_folder_below_a_local_root()
     std::fs::create_dir(root.path().join("sub")).unwrap();
     std::fs::write(root.path().join("sub/x"), b"inside").unwrap();
     let local = |p: &std::path::Path| VPath::local(UnixPathBuf::new(p.to_str().unwrap()).unwrap());
-    let roots = [local(root.path()), vp("sftp://host/srv")];
+    let roots = [local(root.path()).into(), vp("sftp://host/srv").into()];
     let confined = w
         .vfs
         .confined(&roots)

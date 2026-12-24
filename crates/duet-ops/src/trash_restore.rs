@@ -151,6 +151,7 @@ pub async fn plan_trash_restore(
                 roots.push(crate::JobRoot {
                     path: parent,
                     role: crate::AnchorRole::Destination,
+                    identity: None,
                 });
             }
             roots.extend(mkdir_plan.roots);
@@ -176,7 +177,10 @@ pub async fn plan_trash_restore(
         });
     }
 
-    Ok(Plan::new(steps, options).with_roots(dedup_roots(roots)))
+    Ok(Plan::new(steps, options)
+        .with_roots(dedup_roots(roots))
+        .with_recorded_roots(fs)
+        .await)
 }
 
 /// Builds the [`Plan`] `trash.empty`/`trash.delete_selected` both run:
@@ -241,7 +245,10 @@ pub async fn plan_trash_purge(
         }
     }
 
-    Ok(Plan::new(steps, options).with_roots(dedup_roots(roots)))
+    Ok(Plan::new(steps, options)
+        .with_roots(dedup_roots(roots))
+        .with_recorded_roots(fs)
+        .await)
 }
 
 /// `roots` with each one kept once, in order.

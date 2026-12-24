@@ -93,8 +93,8 @@ impl Loc {
         &self.name
     }
 
-    /// `true` when the entry is named relative to an opened folder.
-    #[cfg(test)]
+    /// `true` when the entry is named relative to an opened folder: a job's
+    /// path below one of its roots.
     pub fn is_beneath(&self) -> bool {
         self.dir.is_some()
     }
@@ -138,22 +138,42 @@ impl Loc {
 
 /// The roots of a confined view, as local paths. Built once per view.
 #[derive(Debug, Clone, Default)]
-pub struct Roots(Vec<UnixPathBuf>);
+pub struct Roots(Vec<Root>);
+
+/// One root: its path and, when known, the folder it must still be
+/// (`st_dev`, `st_ino` of what the path resolves to).
+#[derive(Debug, Clone)]
+struct Root {
+    path: UnixPathBuf,
+    identity: Option<(u64, u64)>,
+}
 
 impl Roots {
     /// No roots: every path by its path (`LocalFs` itself).
     pub const EMPTY: Roots = Roots(Vec::new());
 
     /// The local roots among `roots` (others belong to other backends).
-    pub fn new(roots: &[VPath]) -> Roots {
+    pub fn new(roots: &[crate::ConfineRoot]) -> Roots {
         let local = duet_types::MountId::local();
-        let mut out: Vec<UnixPathBuf> = roots
+        let mut out: Vec<Root> = roots
             .iter()
-            .filter(|r| *r.mount() == local)
-            .map(|r| r.inner().clone())
+            .filter(|r| *r.path.mount() == local)
+            .map(|r| Root {
+                path: r.path.inner().clone(),
+                identity: r.identity.and_then(|id| id.dev.zip(id.ino)),
+            })
             .collect();
-        out.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        out.dedup();
+        out.sort_by(|a, b| (a.path.as_str(), a.identity).cmp(&(b.path.as_str(), b.identity)));
+        // One entry per path; an identity, when any of its entries has
+        // one, is kept.
+        out.dedup_by(|later, kept| {
+            if later.path == kept.path {
+                kept.identity = kept.identity.or(later.identity);
+                true
+            } else {
+                false
+            }
+        });
         Roots(out)
     }
 
@@ -163,12 +183,17 @@ impl Roots {
         if self.0.is_empty() || *p.mount() != duet_types::MountId::local() {
             return Ok(Loc::by_path(p));
         }
+        // A root itself is the folder (or entry) the caller named: by its
+        // path, even when it is below another root.
+        if self.0.iter().any(|r| r.path == *p.inner()) {
+            return Ok(Loc::by_path(p));
+        }
         let comps: Vec<&str> = p.inner().components().collect();
         let Some((root, depth)) = self
             .0
             .iter()
             .filter_map(|r| {
-                let rc: Vec<&str> = r.components().collect();
+                let rc: Vec<&str> = r.path.components().collect();
                 (rc.len() < comps.len() && comps[..rc.len()] == rc[..]).then_some((r, rc.len()))
             })
             .max_by_key(|(_, depth)| *depth)
@@ -185,18 +210,28 @@ impl Roots {
 /// sandbox; every later resolution walks instead.
 static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
 
-fn resolve_beneath(root: &UnixPathBuf, folders: &[&str], name: &str, p: &VPath) -> Result<Loc> {
+fn resolve_beneath(root: &Root, folders: &[&str], name: &str, p: &VPath) -> Result<Loc> {
     super::guard::assert_not_ui_thread();
     if folders.contains(&"..") || *name == *".." {
         return Err(refused(p, "the path climbs out of its folder (\"..\")"));
     }
     let root_fd = fs::openat(
         CWD,
-        root.as_str(),
+        root.path.as_str(),
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| rustix_err("openat(root)", p, e))?;
+    if let Some((dev, ino)) = root.identity {
+        let st = fs::fstat(&root_fd).map_err(|e| rustix_err("fstat(root)", p, e))?;
+        if (st.st_dev, st.st_ino) != (dev, ino) {
+            return Err(refused(
+                p,
+                "the folder the job works in has been replaced since the job \
+                 was planned",
+            ));
+        }
+    }
     let dir = if folders.is_empty() {
         root_fd
     } else {
@@ -280,6 +315,32 @@ fn folder_err(p: &VPath, e: Errno) -> Box<VfsError> {
     }
 }
 
+/// The error of a job's call refused because the entry it was to read or
+/// change is now a symbolic link (one the plan never named: a job plans
+/// links as links, and never reads or changes the mode of one).
+pub fn refused_symlink(p: &VPath) -> Box<VfsError> {
+    refused(
+        p,
+        "it is now a symbolic link (replaced since it was listed), so it \
+         was not followed",
+    )
+}
+
+/// For a job's read opened `O_NONBLOCK` (so a FIFO swapped in for a listed
+/// file cannot block it): refuses anything but a regular file, then makes
+/// the descriptor blocking again for the copy.
+pub fn regular_file_blocking(fd: &OwnedFd, p: &VPath) -> Result<()> {
+    let st = fs::fstat(fd).map_err(|e| rustix_err("fstat", p, e))?;
+    if fs::FileType::from_raw_mode(st.st_mode) != fs::FileType::RegularFile {
+        return Err(refused(
+            p,
+            "it is no longer a regular file (replaced since it was listed)",
+        ));
+    }
+    let flags = fs::fcntl_getfl(fd).map_err(|e| rustix_err("fcntl", p, e))?;
+    fs::fcntl_setfl(fd, flags - OFlags::NONBLOCK).map_err(|e| rustix_err("fcntl", p, e))
+}
+
 fn refused(p: &VPath, why: &str) -> Box<VfsError> {
     Box::new(
         VfsError::new(
@@ -303,7 +364,7 @@ mod tests {
     fn the_deepest_root_is_used_and_paths_below_none_go_by_path() {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("a/b/c")).unwrap();
-        let roots = Roots::new(&[vp(dir.path()), vp(&dir.path().join("a/b"))]);
+        let roots = Roots::new(&[vp(dir.path()).into(), vp(&dir.path().join("a/b")).into()]);
         let loc = roots.resolve(&vp(&dir.path().join("a/b/c/x"))).unwrap();
         assert!(loc.is_beneath());
         assert_eq!(loc.name(), Path::new("x"));
@@ -328,7 +389,10 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
         std::os::unix::fs::symlink(dir.path(), dir.path().join("rootlink")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", dir.path().join("real/last")).unwrap();
-        let roots = Roots::new(&[vp(dir.path()), vp(&dir.path().join("rootlink"))]);
+        let roots = Roots::new(&[
+            vp(dir.path()).into(),
+            vp(&dir.path().join("rootlink")).into(),
+        ]);
 
         let err = roots.resolve(&vp(&dir.path().join("sub/x"))).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Fatal);
@@ -347,7 +411,7 @@ mod tests {
     fn a_folder_replaced_by_a_file_or_a_dotdot_is_refused() {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("file"), b"x").unwrap();
-        let roots = Roots::new(&[vp(dir.path())]);
+        let roots = Roots::new(&[vp(dir.path()).into()]);
         let err = roots.resolve(&vp(&dir.path().join("file/x"))).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Fatal);
         let dotdot = VPath::local(
@@ -357,6 +421,35 @@ mod tests {
         // A missing folder is just missing.
         let err = roots.resolve(&vp(&dir.path().join("nope/x"))).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    /// A root with a recorded identity that now resolves to another
+    /// folder (here: swapped for a symlink to one) refuses every path
+    /// below it; the same root without an identity is followed.
+    #[test]
+    fn a_root_that_is_no_longer_the_folder_recorded_is_refused() {
+        use std::os::unix::fs::MetadataExt;
+        let base = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let meta = std::fs::metadata(&root).unwrap();
+        let identity = crate::EntryIdentity {
+            dev: Some(meta.dev()),
+            ino: Some(meta.ino()),
+        };
+        let recorded = Roots::new(&[crate::ConfineRoot {
+            path: vp(&root),
+            identity: Some(identity),
+        }]);
+        assert!(recorded.resolve(&vp(&root.join("x"))).unwrap().is_beneath());
+        std::fs::rename(&root, base.path().join("root.old")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &root).unwrap();
+        let err = recorded.resolve(&vp(&root.join("x"))).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Fatal);
+        assert!(err.to_string().contains("replaced"), "{err}");
+        let trusted = Roots::new(&[vp(&root).into()]);
+        assert!(trusted.resolve(&vp(&root.join("x"))).unwrap().is_beneath());
     }
 
     #[test]

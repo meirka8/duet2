@@ -548,7 +548,7 @@ impl CopyMoveDialogState {
             };
             let outcome = match plan_result {
                 Ok(mut plan) => Ok({
-                    crate::flat_source::confine_plan(flat.as_ref(), &mut plan);
+                    crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
                     queue.enqueue(
                         kind,
                         plan,

@@ -293,6 +293,209 @@ fn a_mkdir_does_not_create_folders_through_one_swapped_after_it_made_it() {
     assert_eq!(snapshot(empty.path()), vec![]);
 }
 
+/// A private file the job never named, and a symlink to it swapped in for
+/// a listed entry.
+fn private_file() -> (tempfile::TempDir, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let secret = home.path().join("secret");
+    write_file(&secret, b"PRIVATE-KEY");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (home, secret)
+}
+
+/// F5 of `src/sub/x`, `x` itself swapped for a symlink to a private file
+/// before the job runs: the copy is refused, and the private content never
+/// reaches the destination (where others may read it).
+#[test]
+fn a_copy_does_not_read_a_private_file_through_a_source_swapped_for_a_symlink() {
+    let run = |guarded: bool| {
+        let s = Swap::new();
+        let (home, secret) = private_file();
+        let mut plan = block_on(plan_copy(
+            &LocalFs,
+            &[s.v("src/sub/x")],
+            &s.v("dst"),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        if !guarded {
+            plan = unguarded(plan);
+        }
+        std::fs::remove_file(s.at("src/sub/x")).unwrap();
+        std::os::unix::fs::symlink(&secret, s.at("src/sub/x")).unwrap();
+        let report = s.run(Arc::new(LocalFs), JobKind::Copy, plan);
+        (s, home, report)
+    };
+    let (s, _home, report) = run(false);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(std::fs::read(s.at("dst/x")).unwrap(), b"PRIVATE-KEY");
+
+    let (s, _home, report) = run(true);
+    assert_refused(&report);
+    assert!(!s.at("dst/x").exists());
+}
+
+/// F5 of `src`: right after `dst/src/sub/x` is published, it is swapped
+/// for a symlink to a private file, before the job's `SetMeta` for it
+/// (which runs at the end of the job): the mode change is refused and the
+/// private file keeps its mode.
+#[test]
+fn a_metadata_step_does_not_chmod_a_private_file_through_an_entry_swapped_for_a_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+    let run = |guarded: bool| {
+        let s = Swap::new();
+        std::fs::set_permissions(s.at("src/sub/x"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let (home, secret) = private_file();
+        let mut plan = block_on(plan_copy(
+            &LocalFs,
+            &[s.v("src")],
+            &s.v("dst"),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        if !guarded {
+            plan = unguarded(plan);
+        }
+        let fs = SwapFs::new(
+            Trigger::Renamed(s.at("dst/src/sub/x")),
+            s.at("dst/src/sub/x"),
+            &secret,
+        );
+        let report = s.run(fs.clone(), JobKind::Copy, plan);
+        assert!(fs.swapped(), "the swap must have happened mid-job");
+        let mode = std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
+        (home, report, mode)
+    };
+    let (_home, report, mode) = run(false);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(mode, 0o644, "unguarded, the chmod follows the link");
+
+    let (_home, report, mode) = run(true);
+    assert_refused(&report);
+    assert_eq!(mode, 0o600);
+}
+
+/// An ordinary F8 of `src/sub/x` (not a flat listing: the root is `sub`
+/// itself), `sub` swapped for a symlink while the job waits: the root no
+/// longer resolves to the folder recorded at planning, and the delete is
+/// refused.
+#[test]
+fn a_delete_whose_own_folder_was_swapped_for_a_symlink_removes_nothing_outside() {
+    let plan_for = |s: &Swap| {
+        block_on(plan_delete(
+            &LocalFs,
+            &[s.v("src/sub/x")],
+            DeleteMode::Permanent,
+            PlanOptions::default(),
+            &CancelToken::new(),
+        ))
+        .unwrap()
+    };
+
+    let s = Swap::new();
+    let plan = plan_for(&s);
+    swap(&s.at("src/sub"), s.outside.path());
+    let report = s.run(
+        Arc::new(LocalFs),
+        JobKind::Delete { permanent: true },
+        unguarded(plan),
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(!s.outside.path().join("x").exists());
+
+    let s = Swap::new();
+    let plan = plan_for(&s);
+    assert!(
+        plan.roots.iter().all(|r| r.identity.is_some()),
+        "the planner records its roots: {:?}",
+        plan.roots
+    );
+    let before = snapshot(s.outside.path());
+    swap(&s.at("src/sub"), s.outside.path());
+    let report = s.run(Arc::new(LocalFs), JobKind::Delete { permanent: true }, plan);
+    assert_refused(&report);
+    assert_eq!(snapshot(s.outside.path()), before);
+    assert_eq!(std::fs::read(s.at("src/sub.swapped/x")).unwrap(), b"inside");
+}
+
+/// The same refused delete, then "re-run failed": the re-run is refused
+/// too -- it keeps the root's identity from planning, and does not take the
+/// swapped-in folder as the root.
+#[test]
+fn a_rerun_of_a_delete_refused_for_a_swapped_root_is_refused_too() {
+    let s = Swap::new();
+    let plan = block_on(plan_delete(
+        &LocalFs,
+        &[s.v("src/sub/x")],
+        DeleteMode::Permanent,
+        PlanOptions::default(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    swap(&s.at("src/sub"), s.outside.path());
+    let report = s.run(
+        Arc::new(LocalFs),
+        JobKind::Delete { permanent: true },
+        plan.clone(),
+    );
+    assert_refused(&report);
+    let rerun = duet_ops::plan_from_report(&plan, &report);
+    let report = run_job(
+        Arc::new(LocalFs),
+        &s.world.state,
+        crate::harness::RESUME_JOB,
+        JobKind::Delete { permanent: true },
+        rerun,
+        1,
+    );
+    assert_refused(&report);
+    assert_eq!(
+        std::fs::read(s.outside.path().join("x")).unwrap(),
+        b"outside"
+    );
+}
+
+/// F5 of `src/sub/x`, `x` replaced by a FIFO before the job runs: the
+/// copy fails at once (no writer ever comes), and the job does not hang.
+#[test]
+fn a_copy_of_a_source_swapped_for_a_fifo_fails_instead_of_hanging() {
+    {
+        let s = Swap::new();
+        let plan = block_on(plan_copy(
+            &LocalFs,
+            &[s.v("src/sub/x")],
+            &s.v("dst"),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        std::fs::remove_file(s.at("src/sub/x")).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            s.at("src/sub/x"),
+            rustix::fs::Mode::from(0o644),
+        )
+        .unwrap();
+        // `LocalFs` itself: the buffered fallback's read (`open_read`) is
+        // covered by `duet-vfs`'s own test of the same guard.
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = s.world.state.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_job(fs, &state, JOB, JobKind::Copy, plan, 1));
+        });
+        let report = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the job must not hang on a FIFO");
+        assert!(!report.errors.is_empty(), "{report:?}");
+        assert!(!s.at("dst/x").exists());
+    }
+}
+
 /// When [`SwapFs`] swaps its folder.
 #[derive(Debug, Clone)]
 enum Trigger {
@@ -301,6 +504,9 @@ enum Trigger {
     /// Right after the job starts writing a file into this folder (its
     /// staged copy, accelerated or buffered).
     Writing(PathBuf),
+    /// Right after the job renames something onto this path (a copy's
+    /// publish).
+    Renamed(PathBuf),
 }
 
 /// `LocalFs` (or its confined view) that swaps one folder for a symlink
@@ -369,7 +575,7 @@ impl FileSystem for SwapFs {
         self.inner.caps()
     }
     /// The same swap, over the inner backend's confined view.
-    fn confined(&self, roots: &[VPath]) -> Option<Arc<dyn FileSystem>> {
+    fn confined(&self, roots: &[duet_vfs::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(SwapFs {
             inner: self.inner.confined(roots)?,
             state: Arc::clone(&self.state),
@@ -401,7 +607,13 @@ impl FileSystem for SwapFs {
         self.inner.remove(p, kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
-        self.inner.rename(from, to, flags).await
+        let r = self.inner.rename(from, to, flags).await;
+        if let Trigger::Renamed(path) = &self.state.trigger
+            && Path::new(to.inner().as_str()) == path
+        {
+            self.fire();
+        }
+        r
     }
     async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
         self.inner.link(source, dest).await
