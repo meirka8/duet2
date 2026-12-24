@@ -572,6 +572,133 @@ Total Commander does. What this changes and what is left:
 **To close this out:** accept a file name in the F5/F6 destination for an
 in-place duplicate; add the into-its-own-subtree guard.
 
+## FR-OPS-04: items of the same name from a flat list are renamed, and the dialog does not say so yet
+
+**Found during:** UX review of the branch view (2026-12-24); it already
+affected `main` through Find Files' "feed to panel". F5/F6 from a list
+whose items come from different folders put every item into the one
+destination under its own name, so `a/mod.rs`, `b/mod.rs` and `c/mod.rs`
+all targeted `dst/mod.rs`. With "overwrite all" (Ctrl+2, or the setting)
+each replaced the one before, and a move removed each source after its
+copy: **one file survived out of three**. Under "ask", the prompt compared
+a file with one the same job had copied a moment earlier.
+
+**Now:** the planner gives the second and later items that want a taken
+name the next free `name (N).ext` -- `mod.rs`, `mod (2).rs`, `mod (3).rs`,
+the numbering Auto-rename uses -- skipping names another item of the job
+has and names already in the destination. Directories are renamed whole
+(`src`, `src (2)`), never merged; a file and a directory of the same name
+likewise. The job's report lists each renamed item ("…/b/mod.rs was copied
+as "mod (2).rs": another item in this job is also named "mod.rs"").
+Behind that, the executor never overwrites what the job itself wrote,
+whatever the policy: such a conflict fails that item and, in a move,
+keeps its source. What is left:
+
+- **The F5/F6 dialog does not warn before the job runs.** The plan carries
+  the renames (`Plan::renamed`, its length is the count) but the dialog
+  plans only when OK is pressed and shows nothing of it; the report's
+  `renamed` list is not shown by the job-report dialog yet either. UI work.
+- **Names a filesystem folds together are not renamed at plan time.**
+  `README.md` and `readme.md`, or NFC and NFD `café.txt`, are two names to
+  the planner. Onto a filesystem that makes them one entry (vfat, exFAT,
+  NTFS, an ext4/f2fs casefolding folder) the second item is refused --
+  compared by inode, so any folding is caught -- with "… was already
+  written by this job …" and stays in its source (a move) or is not
+  copied; nothing is lost. Rename one and carry it over again. The same
+  happens to two entries of one source folder that differ only in case.
+  The check does not trust inode numbers alone (vfat and exFAT give an
+  inode another number when it is evicted from the cache and loaded
+  again): entries the job created under a name that differs only in case
+  are compared again at the moment of the conflict, and on a backend
+  without inode numbers a name that differs only in case is refused
+  outright. An evicted-and-renumbered entry whose name differs in
+  something a case fold does not see (NFC/NFD on vfat, which does not
+  normalise anyway) is the one gap.
+
+  Covered as well: both twins meeting a file of the user's that was
+  already there under one of the names, with "overwrite". Before
+  2026-12-24 (and on `main` before this fix) both found "not the job's"
+  and both replaced it, so the second replaced the first item's copy and
+  a move removed both sources. Every replacing call of a job (overwrite,
+  overwrite-if-older/-size, the remove-and-create of a link, symlink or
+  folder) now waits for the turn of its destination folder -- keyed by
+  the folder's identity alone, since which names a filesystem folds into
+  one entry cannot be listed (case, Unicode normalisation, vfat and exFAT
+  dropping trailing dots, 8.3 aliases) -- and checks again under it that
+  what is in the way is not the job's own: one twin replaces the user's
+  file, the other is refused. Prompts are never held under it, and the
+  ordinary no-replace publish takes no lock. Not covered: another program
+  creating entries in the destination while the job runs.
+- **Overwrite-all re-copies of many files into one folder replace one at
+  a time.** Every overwriting publish into one destination folder waits
+  for the previous one; copies still stage in parallel, and a copy onto
+  an empty destination (no conflicts) is not affected. Measured on
+  10 000 × 4 KiB on tmpfs at concurrency 8 (`docs/perf-baseline.md`):
+  about +20–65% against `main` (measured +43–62% none, +17–31% batched, +51% per_file in two sessions), and about
+  the same with the files spread over 100 folders, because the plan
+  copies one folder's files before the next one's, so the copies in
+  flight share a folder. On a remote backend (later) each overwriting
+  publish into one folder costs a round trip in series. The follow-up
+  that restores parallel overwrites safely is `RENAME_EXCHANGE`: swap the
+  copy in, check what came out, swap back if it is the job's own; it
+  needs a fallback for backends without it (exFAT, remote ones) and its
+  own crash-safety rows. Not built.
+- **A folder renumbered while a twin holds its replace turn.** The turn
+  is keyed by the destination folder's identity and re-probed once held,
+  but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)
+  inside one twin's check-and-rename, a second twin probing the new number
+  takes a different turn. The folder was just looked up, so it is pinned
+  in the cache for that window; not reproduced. Where the identity cannot
+  be probed at all, the turn is one per mount.
+- **Replacing a link, symlink or folder removes first.** Overwriting with a
+  hard link, a symlink or a folder removes what is there and then creates
+  the new entry -- two calls, so another program can create something in
+  between (the create then fails and the step is reported failed), and a
+  crash in between leaves neither. A file copy's overwrite is a single
+  atomic rename. Making the other three atomic (create at a temporary
+  sibling, rename over) needs a journaled temporary name so recovery can
+  clean it up; not done.
+- **A failed rename whose effect is unknown keeps its entry protected.** A
+  rename (or hard link) that fails with an error that does not prove
+  nothing happened -- an I/O error, a timeout, a retryable error, as from
+  a remote backend whose reply was lost -- leaves the entry it may have
+  created recorded as the job's own: a later twin is refused rather than
+  allowed to replace it. Only a refusal (the name is taken, the source is
+  gone, no permission, another filesystem) takes it back.
+- **A merge into a directory the job created is still a merge.** A
+  `CreateDir` that finds a directory already there merges into it, the
+  job's own included (case-insensitive twins); every file that would then
+  collide inside it is refused as above.
+- **An item listed twice is copied once.** The same path selected twice
+  is one item.
+- **A name the planner chose that something else takes meanwhile.** The
+  item goes to the next free name instead (its copy or rename is
+  pre-resolved Auto-rename, whatever the job's policy). For a renamed
+  folder the auto-renamed folder is created, but its contents were
+  planned under the planner's name and fail there; in a move their
+  sources stay.
+- **An alternate journaled but never published is skipped.** After a
+  crash between the `Landed` record and the publish, the resumed copy
+  goes to the next number (`a (3).bin`), not to the alternate the first
+  attempt chose.
+- **One more round trip per published entry.** Each entry a job creates
+  is identified once (`FileSystem::entry_identity`: a bare `statx` on
+  `LocalFs`, `docs/perf-baseline.md`); a remote backend (later) pays one
+  more request per file for it. No lock is held: copies publish in
+  parallel as before.
+- **A re-run or resume claims everything the first run wrote.** The
+  rebuilt plan lists every destination the first run finished
+  (`Plan::claimed`, written front-coded in the journal: a few bytes per
+  file in a tree), and its first conflict identifies each of them once.
+- **Downgrading across this change.** A build from before the `Landed`
+  journal record reads a journal holding one followed by further records
+  as corrupt ("not a torn tail") and does not offer it for recovery. Only
+  a downgrade with an interrupted job pending is affected.
+
+**To close this out:** show the count in the F5/F6 dialog (plan before
+confirming, or after with a confirm step) and the renamed list in the job
+report.
+
 ## FR-OPS-07 / T-10.2.1: a plain copy's durability against power loss -- what remains
 
 **Closed 2026-12-17** (G3 audit item 7, the owner's option (c), branch
@@ -1536,3 +1663,103 @@ flat root carried through the clipboard.
 - **A member whose local header disagrees with the central directory**
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
+
+## T-6.1.4: what the tar family does not do yet
+
+**Found during:** T-6.1.4 (branch `feature/phase-6-tar-family`,
+2026-12-24, Phase 6 plan B7). Not visible in the app until the panels
+switch to the router (B5).
+
+- **Solid streams: what the spill cache covers, and what not.**
+  zstd frames, xz blocks and bzip2 streams are the only places those
+  decoders can restart, and `tar --zstd`/`zstd -T`, single-threaded `xz`
+  and plain `bzip2` write one of each, so such an archive has a single
+  checkpoint. Multi-frame zstd (`pzstd`, the seekable format), multi-block
+  xz (`xz -T0`, the default since xz 5.6; `pixz`), multi-stream bzip2
+  (`pbzip2`) and every gzip (zran-style checkpoints) are random access and
+  need no spill. For a solid stream, when the mount table has a spill
+  directory: the indexing pass keeps the **last 512 MiB** of the
+  decompressed stream (from 16 MiB on) in a private scratch file (the
+  tail ring), so members there read with no decompression; and a member
+  outside the ring of **1 MiB to 256 MiB** is spilled when it is read
+  *again* -- after a backward seek in a stream, or by a second stream --
+  as that read decodes it (at most **512 MiB and 128 files per mount**,
+  least recently used evicted); later reads and backward seeks in it come
+  from the spill. A plain forward read of every member (a copy-out)
+  spills nothing. **Still slow:** the first read of a member before the
+  ring decompresses from the start of the stream (forward reads reuse the
+  decoder, so reading in order stays O(n)), and so does the second (it
+  fills the spill); a member under 1 MiB or over 256 MiB outside the ring,
+  or one evicted, is decompressed again on each backward jump; with no
+  spill directory (`$XDG_CACHE_HOME` and `$HOME` unset) or no budget left,
+  nothing is spilled, and a spill whose write fails is dropped (reads go
+  on from the decoder). The caps are `TarFormat::spill`, not yet in
+  `settings.toml`.
+- **Cached tail rings can starve spill copies.** A ring (up to 512 MiB)
+  stays in the spill budget as long as its index is in the mount table's
+  index cache (8 entries), and the table's "make room" step only deletes
+  its own spill copies, not rings: with several large solid archives
+  browsed, a remote archive that must be copied locally can fail for want
+  of budget. Follow-up: let the index cache drop index-held scratch files
+  under a budget shortfall.
+- **The archive changing under a live mount.** Every member read checks
+  that the container is still the file that was indexed (size, mtime,
+  device, inode) and fails `Retryable` ("the archive changed since it was
+  opened") otherwise, for every format. Not detected: a rewrite at the
+  same size and inode within one tick of the kernel's coarse timestamp
+  clock (a few milliseconds) after the archive was indexed; a rewrite
+  while a member stream is already reading; reads served wholly from a
+  member spill or the tail ring, which return the indexed (original)
+  bytes without opening the container; and a rename-replace between the
+  check and the open (the check is a `stat` by path followed by an open by
+  path; closing that needs an `fstat` of the opened handle, i.e. a
+  handle-metadata API in `duet-vfs`). For the undetected cases compressed
+  members are caught only by a codec check the read reaches (a gzip
+  member's CRC is checked only when the read decodes the whole member
+  from its start, zstd/xz/bzip2 checks at the end of each frame, block or
+  bzip2 block; plain tar and stored data have none). The check costs one
+  `stat` per member open (a round trip on a remote filesystem, T-7).
+- **Decoder memory.** Member reads charge their dictionary (xz, at most
+  128 MiB a block) or window (zstd, at most 128 MiB) to a per-mount
+  budget of 512 MiB before allocating it; reads beyond it wait (idle
+  decoders are evicted first) and fail `Retryable` after 10 s. bzip2 and
+  gzip decoders (~4 MiB, ~50 KiB) are not counted. Decoders holding more
+  than 64 MiB are not kept idle.
+- **The seek index is kept in memory, not on disk.** It is part of the
+  archive's index, so the mount table's index cache keeps it across
+  teardown (re-entering an archive re-walks nothing), but a restart of
+  Duet indexes a compressed tar again.
+- **Indexing a compressed tar decompresses all of it once** (a tar has
+  no directory; its headers are between the members), on the blocking
+  pool, cancellable. A 2 GiB `.tar.zst` takes ~1.9 s, a 100k-member
+  100 MB `.tar.xz` ~0.7 s (release); the panel shows nothing until it is
+  done (progress reporting comes with B5).
+- **Checkpoint memory.** gzip checkpoints keep a 32 KiB window each,
+  at most 16 MiB of windows per archive (about 512; a 2 GiB `.tar.gz` has
+  one every ~4 MiB). Each archive keeps at most 8192 checkpoints.
+- **Absolute member names are refused, not stripped.** `tar -P`
+  archives (`/etc/passwd`) list without those members (GNU tar strips the
+  leading `/` on extraction instead). They are recorded as rejected.
+- **Hard links** become second names for the earlier file member (same
+  bytes). A hard link to a later member, to a directory or link, or to a
+  name that was rejected is left out (`BadLinkTarget`). A hard link to
+  `a` after `a` was replaced by a symlink or a directory still reads the
+  earlier *file*'s bytes (`tar x` would link the replacement). Hard-link
+  targets with a leading `/` are refused (GNU tar strips the `/`).
+- **Not supported:** multi-volume archives (`M` members are refused),
+  `.tar.Z` (LZW `compress`) and `.tar.lz`/`.tar.lzma`, xz blocks with more
+  than one pre-filter, zstd frames with windows over 128 MiB
+  (`zstd --long=31`), xz dictionaries over 128 MiB, legacy (pre-v0.8)
+  zstd frames.
+- **Global PAX headers** apply their times and ids only; a global
+  `path`, `linkpath` or `size` is ignored (it would rename or resize every
+  member).
+- **Probing:** a `.tar.bz2` is recognised by its extension only (a bzip2
+  block must be complete before anything decompresses), and a zstd file
+  whose window is over 8 MiB is recognised by its extension only (the
+  probe does not allocate more than that).
+- **Sparse members** (old GNU `S`, PAX 0.0/0.1/1.0) list with their real
+  size and read with zeros in the holes; a sparse file of more than 1000:1
+  holes to data past 64 MiB is refused as a decompression bomb, like any
+  other member (copying it out would write that many zeros). An archive
+  may hold at most 1 000 000 sparse-map entries in all.

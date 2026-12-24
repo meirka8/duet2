@@ -133,6 +133,21 @@ opt-level = 3
 [profile.dev.package.pathfinder_simd]
 opt-level = 3
 
+# The archive codecs (T-6.1.4): unoptimised, zlib-rs, libbz2-rs-sys and
+# lzma-rust2 decode 10-50x slower, which makes opening a .tar.xz in a dev
+# build (and the archive tests) needlessly slow. libzstd is C; `cc` takes
+# its optimisation level from the profile too.
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.libbz2-rs-sys]
+opt-level = 3
+[profile.dev.package.lzma-rust2]
+opt-level = 3
+[profile.dev.package.zstd-sys]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

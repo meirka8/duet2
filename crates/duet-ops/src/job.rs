@@ -162,6 +162,34 @@ pub struct JobReport {
     pub errors: Vec<StepFailure>,
     pub started_at: Option<Timestamp>,
     pub finished_at: Option<Timestamp>,
+    /// Items that were carried over under another name because another
+    /// item of the same job has the same one ([`crate::Plan::renamed`]):
+    /// one entry per such item whose step succeeded. Not a skip and not
+    /// an error -- the item is at its destination -- but the user has to
+    /// be told where. Absent from reports serialized before the field
+    /// existed.
+    #[serde(default)]
+    pub renamed: Vec<RenamedEntry>,
+    /// Steps whose output a conflict answer (`AutoRename`, `RenameTarget`)
+    /// put under another name than the planned one, by step index of the
+    /// plan that ran. What "re-run failed" needs so that the rebuilt job
+    /// neither overwrites those outputs nor applies their metadata to the
+    /// file that was at the planned name (`crate::plan_from_report`).
+    #[serde(default)]
+    pub landed: Vec<crate::plan::Landing>,
+}
+
+/// One item of a finished job that was carried over under another name
+/// than its own -- see [`JobReport::renamed`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenamedEntry {
+    /// The step that produced `dest`.
+    pub step_index: u32,
+    pub source: VPath,
+    pub dest: VPath,
+    /// What to show, e.g. "/p/b/mod.rs was copied as "mod (2).rs":
+    /// another item in this job is also named "mod.rs"".
+    pub reason: String,
 }
 
 /// One step a [`ConflictPolicy`](crate::ConflictPolicy) caused to be
@@ -189,4 +217,19 @@ pub struct StepFailure {
     pub path: Option<VPath>,
     pub kind: ErrorKind,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A report serialized before `renamed` and `landed` existed loads with
+    /// both empty.
+    #[test]
+    fn a_report_from_before_renamed_and_landed_loads_with_both_empty() {
+        let json = r#"{"files_completed":3,"bytes_completed":12,"skipped":[],"errors":[],"started_at":null,"finished_at":null}"#;
+        let report: JobReport = serde_json::from_str(json).expect("an old report still loads");
+        assert_eq!(report.files_completed, 3);
+        assert!(report.renamed.is_empty() && report.landed.is_empty());
+    }
 }

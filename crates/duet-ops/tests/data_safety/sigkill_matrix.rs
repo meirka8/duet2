@@ -296,8 +296,29 @@ fn row_then(
     at_crash: impl Fn(&Crashed<'_>),
     after_resume: impl Fn(&Option<Resumed>),
 ) {
+    row_in(
+        World::new,
+        setup,
+        backend,
+        failpoint,
+        at_crash,
+        after_resume,
+    );
+}
+
+/// [`row_then`], in a world `new_world` makes (one with a second device,
+/// for a cross-device move).
+#[track_caller]
+fn row_in(
+    new_world: fn() -> World,
+    setup: impl Fn(&World) -> Scenario,
+    backend: Backend,
+    failpoint: &str,
+    at_crash: impl Fn(&Crashed<'_>),
+    after_resume: impl Fn(&Option<Resumed>),
+) {
     for resume_it in [true, false] {
-        let world = World::new();
+        let world = new_world();
         let scenario = setup(&world);
         let before = world.capture();
         crash_at(&world, &scenario.spec(&world, backend), failpoint);
@@ -1686,4 +1707,307 @@ fn deviceguard_sigkill_after_the_stopped_job_is_reported_before_job_finished_res
     // `device_guard_row` checks: nothing published after the unmount, no
     // source removed, and a journal that recovery finishes.
     device_guard_row("journal.job_finished.before_write", |_| {});
+}
+
+// -- Items with the same name (not a step kind) ------------------------------
+
+/// The index of the step of `plan` that writes `name` in the destination.
+fn step_writing(plan: &duet_ops::Plan, name: &str) -> usize {
+    plan.steps
+        .iter()
+        .position(|step| match step {
+            Step::Rename { dest, .. }
+            | Step::CopyFile { dest, .. }
+            | Step::Reflink { dest, .. } => dest.inner().file_name() == Some(name),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("no step writes {name}: {:?}", plan.steps))
+}
+
+#[test]
+fn samename_sigkill_after_the_renamed_rename_before_its_completion_resume_keeps_all_three() {
+    use duet_ops::JobKind;
+    use scenarios::SameName;
+    let setup = |world: &World| scenarios::same_name(world, SameName::Files, JobKind::Move, false);
+    let probe = World::new();
+    let index = step_writing(&setup(&probe).plan, "mod (2).rs");
+    row_then(
+        setup,
+        Backend::Local,
+        &format!("step.after_effect@{index}"),
+        |c| {
+            c.assert_status(index, "in-flight");
+            c.assert_content_of("dst/mod (2).rs", "b/mod.rs");
+            c.assert_absent("b/mod.rs");
+            // The first item is where its own name put it, untouched by
+            // the second; the third has not moved.
+            c.assert_content_of("dst/mod.rs", "a/mod.rs");
+            c.assert_unchanged("c/mod.rs");
+            c.assert_absent("dst/mod (3).rs");
+        },
+        |resumed| {
+            let resumed = resumed.as_ref().expect("a dangling rename needs recovery");
+            assert!(
+                resumed.decision.already_applied.contains(&(index as u32)),
+                "recovery must recognise the renamed item's move as done: {:?}",
+                resumed.decision.already_applied
+            );
+        },
+    );
+}
+
+#[test]
+fn samename_sigkill_after_a_renamed_copy_is_published_across_devices_resume_removes_no_source_early()
+ {
+    use duet_ops::JobKind;
+    use scenarios::SameName;
+    let setup = |world: &World| scenarios::same_name(world, SameName::Files, JobKind::Move, true);
+    let probe = World::with_second_device();
+    let index = step_writing(&setup(&probe).plan, "mod (2).rs");
+    row_in(
+        World::with_second_device,
+        setup,
+        Backend::Local,
+        &format!("step.after_effect@{index}"),
+        |c| {
+            c.assert_status(index, "in-flight");
+            let far = c.world.far().join("dst");
+            let (len, hash) = match c.after.get(&far.join("mod (2).rs")) {
+                Some(Node::File { len, hash, .. }) => (*len, *hash),
+                other => panic!("the renamed copy must be published, found {other:?}"),
+            };
+            match c.before.get(&c.path("b/mod.rs")) {
+                Some(Node::File {
+                    len: l, hash: h, ..
+                }) => assert_eq!((*l, *h), (len, hash)),
+                other => panic!("b/mod.rs existed before the job: {other:?}"),
+            }
+            // No removal has run yet: every source is still there.
+            for source in ["a/mod.rs", "b/mod.rs", "c/mod.rs"] {
+                c.assert_unchanged(source);
+            }
+        },
+        |_| {},
+    );
+}
+
+/// `README.md` and `readme.md` moved onto a filesystem that ignores case:
+/// the job is killed once the first is in place. The resume is a new job;
+/// to it, the first item's entry is "a file that was there", which an
+/// "overwrite all" policy would replace -- after the move removed its
+/// source. The resumed plan claims it ([`duet_ops::Plan::claimed`]), so the
+/// second item is refused and both files survive.
+#[test]
+fn samename_sigkill_after_one_of_two_case_twins_is_moved_resume_does_not_overwrite_it() {
+    use duet_ops::{CancelToken, ConflictPolicy, JobKind, PlanOptions, plan_move};
+    use duet_types::ErrorKind;
+
+    use crate::harness::{pattern, write_file};
+    use crate::same_name::{FoldCaseFs, NOCASE};
+
+    let content = |tree: &Tree, path: &Path| match tree.get(path) {
+        Some(Node::File { len, hash, .. }) => Some((*len, *hash)),
+        _ => None,
+    };
+    for resume_it in [true, false] {
+        let world = World::new();
+        let a = world.root.join("a/README.md");
+        let b = world.root.join("b/readme.md");
+        write_file(&a, &pattern(60, 7000));
+        write_file(&b, &pattern(61, 9000));
+        let dst = world.root.join(NOCASE);
+        std::fs::create_dir_all(&dst).unwrap();
+        let plan = block_on(plan_move(
+            &FoldCaseFs::default(),
+            &[vp(&a), vp(&b)],
+            &vp(&dst),
+            PlanOptions {
+                default_conflict: ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            },
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        assert!(
+            plan.renamed.is_empty(),
+            "two names to the planner: {plan:?}"
+        );
+        let scenario = Scenario::planned(JobKind::Move, plan);
+        let before = world.capture();
+        crash_at(
+            &world,
+            &scenario.spec(&world, Backend::FoldCase),
+            "step.after_effect@0",
+        );
+
+        // The one entry the stick keeps for both names holds the first
+        // item; the second has not moved.
+        let stored = dst.join("readme.md");
+        let after = world.capture();
+        assert_eq!(content(&after, &stored), content(&before, &a));
+        assert!(after.get(&a).is_none(), "the first item has moved");
+        assert_eq!(after.get(&b), before.get(&b));
+        check_no_content_lost(&before, &after, &[]).unwrap();
+
+        let report = world.scan(JOB).expect("the killed job needs recovery");
+        if resume_it {
+            let resumed = resume(&world, Backend::FoldCase, &report);
+            assert!(
+                resumed.decision.already_applied.contains(&0),
+                "{:?}",
+                resumed.decision
+            );
+            assert!(
+                resumed
+                    .decision
+                    .plan
+                    .claimed
+                    .contains(&vp(&dst.join("README.md"))),
+                "the resumed plan must claim what the first run wrote: {:?}",
+                resumed.decision.plan
+            );
+            let job = resumed.report.expect("the second item was still to move");
+            assert!(
+                job.errors.iter().any(|e| e.kind == ErrorKind::Conflict),
+                "the second item must be refused, not moved over the first: {job:?}"
+            );
+        } else {
+            discard(&world, Backend::FoldCase, &report);
+        }
+        let finished = world.capture();
+        assert_eq!(content(&finished, &stored), content(&before, &a));
+        assert_eq!(
+            finished.get(&b),
+            before.get(&b),
+            "the refused item keeps its source"
+        );
+        assert!(finished.partials().is_empty(), "{:?}", finished.partials());
+        check_no_content_lost(&before, &finished, &[]).unwrap();
+        assert_nothing_left_to_recover(&world);
+    }
+}
+
+// -- Alternate names (journal record `Landed`) -------------------------------
+
+/// `src/a.bin` copied onto a destination where a different `a.bin` already
+/// is, with "auto-rename": the copy goes to an alternate name, journaled by
+/// a `Landed` record before it is published. Killed at `failpoint`, then
+/// resumed or discarded. Whatever happened, the file that was there keeps
+/// its content, mode and mtime, and the source's content exists exactly as
+/// it was; after a resume it exists once, under an `a (N).bin`, with the
+/// source's own mode and mtime.
+#[track_caller]
+fn landed_row(failpoint: &str, at_crash: impl Fn(&World, &Tree, &Tree)) {
+    use std::os::unix::fs::PermissionsExt;
+
+    use duet_ops::{CancelToken, ConflictPolicy, JobKind, PlanOptions, plan_copy};
+
+    use crate::harness::{pattern, set_mtime, write_file};
+
+    for resume_it in [true, false] {
+        let world = World::new();
+        let source = world.root.join("src/a.bin");
+        write_file(&source, &pattern(1, 4000));
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        set_mtime(&source, 1_600_000_000);
+        let dst = world.root.join("dst");
+        let existing = dst.join("a.bin");
+        write_file(&existing, &pattern(2, 2500));
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        set_mtime(&existing, 1_500_000_000);
+        let plan = block_on(plan_copy(
+            &LocalFs,
+            &[vp(&source)],
+            &vp(&dst),
+            PlanOptions {
+                default_conflict: ConflictPolicy::AutoRename,
+                ..PlanOptions::default()
+            },
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        let scenario = Scenario::planned(JobKind::Copy, plan);
+        let before = world.capture();
+        crash_at(&world, &scenario.spec(&world, Backend::Local), failpoint);
+        let after = world.capture();
+        assert_eq!(after.get(&existing), before.get(&existing));
+        check_no_content_lost(&before, &after, &[]).unwrap();
+        at_crash(&world, &before, &after);
+
+        let report = world.scan(JOB).expect("the killed job needs recovery");
+        if resume_it {
+            resume(&world, Backend::Local, &report);
+        } else {
+            discard(&world, Backend::Local, &report);
+        }
+        let finished = world.capture();
+        assert_eq!(
+            finished.get(&existing),
+            before.get(&existing),
+            "the file that was there must keep its content, mode and mtime"
+        );
+        assert!(finished.partials().is_empty(), "{:?}", finished.partials());
+        check_no_content_lost(&before, &finished, &[]).unwrap();
+        if resume_it {
+            let copies: Vec<_> = finished
+                .nodes
+                .iter()
+                .filter(|(path, node)| {
+                    path.parent() == Some(dst.as_path())
+                        && path != &&existing
+                        && Some(*node) == before.get(&source)
+                })
+                .collect();
+            assert_eq!(
+                copies.len(),
+                1,
+                "the source must arrive once, with its own mode and mtime: {:#?}",
+                finished.nodes
+            );
+        }
+        assert_nothing_left_to_recover(&world);
+    }
+}
+
+#[test]
+fn landed_sigkill_after_the_landed_record_before_the_alternate_is_published_resume_copies_once() {
+    landed_row("journal.landed.after_fsync@0", |world, _, after| {
+        let landed = &world.scan(JOB).unwrap().plan.landed;
+        assert_eq!(landed.len(), 1, "the Landed record is durable: {landed:?}");
+        assert!(
+            after.get(&real(&landed[0].dest)).is_none(),
+            "nothing is published under the alternate yet"
+        );
+    });
+}
+
+#[test]
+fn landed_sigkill_after_the_alternate_is_published_before_completion_resume_finds_it_there() {
+    landed_row("step.after_effect@0", |world, before, after| {
+        let landed = &world.scan(JOB).unwrap().plan.landed;
+        assert_eq!(landed.len(), 1, "{landed:?}");
+        let alternate = real(&landed[0].dest);
+        let content = |tree: &Tree, path: &Path| match tree.get(path) {
+            Some(Node::File { len, hash, .. }) => Some((*len, *hash)),
+            _ => None,
+        };
+        assert_eq!(
+            content(after, &alternate),
+            content(before, &world.root.join("src/a.bin")),
+            "the copy is complete under the alternate name"
+        );
+    });
+}
+
+#[test]
+fn landed_sigkill_after_the_renamed_copys_completion_before_its_setmeta_resume_leaves_the_file_that_was_there_alone()
+ {
+    landed_row("step.before_effect@1", |world, _, _| {
+        let report = world.scan(JOB).unwrap();
+        assert_eq!(report.plan.landed.len(), 1, "{:?}", report.plan.landed);
+        assert!(
+            report.incomplete_steps.contains(&1),
+            "the SetMeta is in flight: {report:?}"
+        );
+    });
 }

@@ -317,6 +317,12 @@ impl FileSystem for Vfs {
         let p = &p;
         lease.fs().device_of(p).await
     }
+
+    async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        lease.fs().entry_identity(p).await
+    }
 }
 
 #[cfg(test)]

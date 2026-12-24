@@ -893,3 +893,104 @@ pub fn storm(world: &World, kind: StormKind, count: usize) -> Scenario {
     scenario.deletable = deletable;
     scenario
 }
+
+/// Where a same-name fixture's items come from and go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameName {
+    /// `a/mod.rs`, `b/mod.rs`, `c/mod.rs`: what a Find Files result list
+    /// fed to a panel, or the branch view, hands F5/F6.
+    Files,
+    /// `a/src/`, `b/src/` (with a symlink inside) and a plain file `c/src`.
+    Folders,
+}
+
+/// F5/F6 of items with the same name from different folders into one,
+/// with "overwrite all" as the job's policy -- the case that used to keep
+/// one file out of three. `across_devices`: the destination is on the
+/// world's second device (a move then copies and removes). Every item must
+/// arrive, under its own name for the first and a numbered one for the
+/// rest, and nothing may be lost on the way.
+pub fn same_name(world: &World, shape: SameName, kind: JobKind, across_devices: bool) -> Scenario {
+    let root = &world.root;
+    let sources: Vec<PathBuf> = match shape {
+        SameName::Files => {
+            for (i, dir) in ["a", "b", "c"].iter().enumerate() {
+                write_file(
+                    &root.join(dir).join("mod.rs"),
+                    &pattern(50 + i as u64, 3000 + i * 4000),
+                );
+                set_mtime(&root.join(dir).join("mod.rs"), T0 + i as u64 * 60);
+            }
+            ["a", "b", "c"]
+                .iter()
+                .map(|dir| root.join(dir).join("mod.rs"))
+                .collect()
+        }
+        SameName::Folders => {
+            write_file(&root.join("a/src/x.rs"), &pattern(55, 900));
+            write_file(&root.join("a/src/y.rs"), &pattern(56, 1900));
+            write_file(&root.join("b/src/x.rs"), &pattern(57, 2900));
+            write_file(&root.join("b/src/sub/z.rs"), &pattern(58, 3900));
+            std::os::unix::fs::symlink("x.rs", root.join("b/src/link")).unwrap();
+            write_file(&root.join("c/src"), &pattern(59, 4900));
+            for dir in ["a/src", "b/src/sub", "b/src"] {
+                set_mtime(&root.join(dir), T0 - 3600);
+            }
+            ["a/src", "b/src", "c/src"]
+                .iter()
+                .map(|path| root.join(path))
+                .collect()
+        }
+    };
+    let dst = if across_devices {
+        world.far().join("dst")
+    } else {
+        root.join("dst")
+    };
+    std::fs::create_dir_all(&dst).unwrap();
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let vsources: Vec<_> = sources.iter().map(|source| vp(source)).collect();
+    let plan = match kind {
+        JobKind::Copy => block_on(plan_copy(
+            &LocalFs,
+            &vsources,
+            &vp(&dst),
+            options,
+            &CancelToken::new(),
+        )),
+        JobKind::Move => block_on(plan_move(
+            &LocalFs,
+            &vsources,
+            &vp(&dst),
+            options,
+            &CancelToken::new(),
+        )),
+        other => panic!("a same-name fixture is a copy or a move, not {other:?}"),
+    }
+    .expect("plan the same-name fixture");
+    assert_eq!(
+        plan.renamed.len(),
+        2,
+        "two of three items renamed: {plan:?}"
+    );
+    let names: &[&str] = match shape {
+        SameName::Files => &["mod.rs", "mod (2).rs", "mod (3).rs"],
+        SameName::Folders => &["src", "src (2)", "src (3)"],
+    };
+    let mut scenario = Scenario::planned(kind, plan);
+    scenario.carried = sources
+        .iter()
+        .zip(names)
+        .map(|(source, name)| {
+            if kind == JobKind::Move {
+                Carried::moved(source, &dst.join(name))
+            } else {
+                Carried::copied(source, &dst.join(name))
+            }
+        })
+        .collect();
+    scenario
+}

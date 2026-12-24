@@ -700,6 +700,9 @@ impl MountTable {
         spill: Option<&SpillFile>,
         options: &MountOptions,
     ) -> Result<MountSource> {
+        let mut options = options.clone();
+        options.scratch = super::scratch::ScratchSpace::of(self.inner.spill.clone());
+        let options = &options;
         Ok(match spill {
             Some(file) => {
                 let (fs, path) = file.source();

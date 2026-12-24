@@ -666,6 +666,57 @@ impl SpillArea {
         Ok(guard)
     }
 
+    /// This instance's directory, its path, and a fresh file number
+    /// (scratch files, `scratch.rs`). Blocking.
+    pub(crate) fn instance_for_scratch(&self) -> Result<(Arc<OwnedFd>, PathBuf, u64)> {
+        let inst = self.instance()?;
+        let k = inst.next.fetch_add(1, Ordering::Relaxed);
+        Ok((inst.dir.clone(), inst.dir_path.clone(), k))
+    }
+
+    /// Reserves `size` more bytes for a scratch file, for good (until
+    /// [`Self::release_bytes`]). Blocking.
+    pub(crate) fn reserve_bytes_blocking(
+        self: &Arc<Self>,
+        size: u64,
+    ) -> Result<std::result::Result<(), Shortfall>> {
+        Ok(self.reserve_blocking(size)?.map(|mut r| {
+            // Both shares stay taken: the budget share until
+            // `release_bytes`, the in-flight share (bytes promised but not
+            // on disk yet, which free space does not show) until
+            // `written_bytes` says they were written.
+            r.used = 0;
+            r.in_flight = 0;
+        }))
+    }
+
+    /// Gives back `size` bytes of budget and `unwritten` in-flight bytes
+    /// taken by [`Self::reserve_bytes_blocking`].
+    pub(crate) fn release_bytes(&self, size: u64, unwritten: u64) {
+        self.acct.release(size, unwritten);
+    }
+
+    /// `size` reserved scratch bytes are now on disk (free space shows
+    /// them): no longer in flight.
+    pub(crate) fn written_bytes(&self, size: u64) {
+        self.acct.release(0, size);
+    }
+
+    /// Test hook: `(total, available)` bytes of the cache volume.
+    #[cfg(test)]
+    pub(crate) fn set_disk(&self, total: u64, available: u64) {
+        *self.disk.lock().unwrap() = Some((total, available));
+    }
+
+    /// Queues a removal for the table's next reap (a drop on the UI
+    /// thread, which does no I/O).
+    pub(crate) fn defer_removal(&self, dir: Arc<OwnedFd>, name: String) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((dir, name));
+    }
+
     /// Removes this instance's directory and lock file. Called at shutdown;
     /// anything still open there is gone afterwards. Blocking.
     pub(crate) fn remove_instance(&self) {

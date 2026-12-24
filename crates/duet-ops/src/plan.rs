@@ -13,6 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use duet_types::VPath;
+
 use crate::anchor::DeviceAnchor;
 use crate::conflict::ConflictPolicy;
 use crate::step::Step;
@@ -143,6 +145,149 @@ pub struct Plan {
     /// existed.
     #[serde(default)]
     pub anchors: Vec<DeviceAnchor>,
+    /// The items the planner gave another name because an earlier item of
+    /// the same job wanted the same one: a copy or move from a flat list
+    /// (search results, the branch view) whose items come from different
+    /// folders, all into one (see `crate::planner`, "Items with the same
+    /// name"). Each entry's `dest` is already the destination of the steps
+    /// for that item, so a resume or a re-run, which run steps out of this
+    /// plan, uses the same name. `renamed.len()` is the count a dialog
+    /// shows; the job's report lists each entry whose item was carried
+    /// over ([`crate::JobReport::renamed`]). Empty in journals written
+    /// before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed: Vec<SameNameRename>,
+    /// Destinations written by an earlier run of this job -- the steps a
+    /// resume found done or a re-run did not redo -- that share a name
+    /// (compared without case) with a destination this plan writes. The
+    /// executor never overwrites one of them, whatever the conflict policy
+    /// says, exactly as it never overwrites what the same run wrote (see
+    /// `crate::executor`, "A job never overwrites its own output"). Filled
+    /// in by `rerun::rebuild_subset`; empty for a fresh plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "claimed_paths")]
+    pub claimed: Vec<VPath>,
+    /// Where an earlier run of this plan put a step's output under another
+    /// name than the step's own, because a conflict answer (`AutoRename`,
+    /// `RenameTarget`) chose one: read back from the journal's
+    /// [`crate::JournalRecord::Landed`] records by the recovery scan. A
+    /// resume checks such a step at its alternate, and points the steps
+    /// that follow it (its `SetMeta`, `Verify`, a `Link` to it) there.
+    /// Empty for a fresh plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landed: Vec<Landing>,
+}
+
+/// A step's output published under an alternate name -- see
+/// [`Plan::landed`] and [`crate::JobReport::landed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landing {
+    /// The step, by its index in the plan it belongs to.
+    pub step_index: u32,
+    /// Where its output went instead of its planned destination.
+    pub dest: VPath,
+}
+
+/// [`Plan::claimed`] in a journal: the paths' text sorted and front-coded
+/// -- each entry is how many leading bytes it shares with the one before
+/// and the rest -- since a re-run of a big copy claims every file it
+/// already wrote, and those share long folder prefixes. A plain list of
+/// paths (what the first journals with the field wrote) loads too. The
+/// paths come back sorted, not in the order they were claimed (nothing
+/// depends on that order). Reading is bounded: an entry that shares more
+/// than the previous path has, splits a character, or rebuilds a path
+/// longer than [`MAX_CLAIMED_PATH`] fails the record -- a damaged or
+/// tampered journal cannot make a reader build huge strings.
+mod claimed_paths {
+    use std::str::FromStr;
+
+    use duet_types::VPath;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// The longest path text a front-coded entry may rebuild: `PATH_MAX`
+    /// (4096) for each of a few levels of nesting (an archive in an
+    /// archive), plus its URL scheme.
+    pub(super) const MAX_CLAIMED_PATH: usize = 8 * 4096;
+
+    #[derive(Serialize, Deserialize)]
+    struct FrontCoded {
+        front_coded: Vec<(usize, String)>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        FrontCoded(FrontCoded),
+        Plain(Vec<VPath>),
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        paths: &[VPath],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut texts: Vec<String> = paths.iter().map(VPath::to_string).collect();
+        texts.sort_unstable();
+        let mut previous = "";
+        let mut front_coded = Vec::with_capacity(texts.len());
+        for text in &texts {
+            let mut shared = previous
+                .bytes()
+                .zip(text.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while !text.is_char_boundary(shared) {
+                shared -= 1;
+            }
+            front_coded.push((shared, text[shared..].to_string()));
+            previous = text;
+        }
+        FrontCoded { front_coded }.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<VPath>, D::Error> {
+        match Stored::deserialize(deserializer)? {
+            Stored::Plain(paths) => Ok(paths),
+            Stored::FrontCoded(FrontCoded { front_coded }) => {
+                let mut previous = String::new();
+                let mut paths = Vec::with_capacity(front_coded.len());
+                for (shared, rest) in front_coded {
+                    let head = previous.get(..shared).ok_or_else(|| {
+                        serde::de::Error::custom(
+                            "front-coded path shares more than the previous one has, or \
+                             splits a character",
+                        )
+                    })?;
+                    if shared + rest.len() > MAX_CLAIMED_PATH {
+                        return Err(serde::de::Error::custom(format!(
+                            "front-coded path longer than {MAX_CLAIMED_PATH} bytes"
+                        )));
+                    }
+                    let text = format!("{head}{rest}");
+                    paths.push(VPath::from_str(&text).map_err(serde::de::Error::custom)?);
+                    previous = text;
+                }
+                Ok(paths)
+            }
+        }
+    }
+}
+
+/// One item the planner renamed because another item of the same job
+/// wanted the same name -- see [`Plan::renamed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SameNameRename {
+    /// The item as the user selected it.
+    pub source: VPath,
+    /// The name it would have had: the destination folder joined with its
+    /// own name, which an earlier item of the job takes.
+    pub requested: VPath,
+    /// Where it goes instead (`mod (2).rs`, the `AutoRename` numbering).
+    pub dest: VPath,
+    /// The sentence the job's report shows for it, e.g. "/p/b/mod.rs was
+    /// copied as "mod (2).rs": another item in this job is also named
+    /// "mod.rs"".
+    pub note: String,
 }
 
 impl Plan {
@@ -157,7 +302,17 @@ impl Plan {
             totals,
             options,
             anchors: Vec::new(),
+            renamed: Vec::new(),
+            claimed: Vec::new(),
+            landed: Vec::new(),
         }
+    }
+
+    /// The same plan, listing the items its planner renamed (see
+    /// [`Plan::renamed`]).
+    pub fn with_renamed(mut self, renamed: Vec<SameNameRename>) -> Self {
+        self.renamed = renamed;
+        self
     }
 
     /// The same plan, guarded by `anchors` (see [`Plan::anchors`]).
@@ -277,6 +432,93 @@ mod tests {
         let json = r#"{"steps":[],"totals":{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0},"options":{"default_conflict":"Skip","verify":false}}"#;
         let plan: Plan = serde_json::from_str(json).expect("an old journal's plan still loads");
         assert_eq!(plan.options.durability, Durability::Batched);
+    }
+
+    /// A plan journaled before items of the same name were renamed, earlier
+    /// runs claimed and alternate landings recorded loads with all three
+    /// empty -- and a plan that has none writes none of the three fields.
+    #[test]
+    fn a_plan_journaled_before_renamed_claimed_and_landed_existed_loads_empty() {
+        let json = r#"{"steps":[],"totals":{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0},"options":{"default_conflict":"Skip","verify":false,"durability":"Batched"},"anchors":[]}"#;
+        let plan: Plan = serde_json::from_str(json).expect("an old journal's plan still loads");
+        assert!(plan.renamed.is_empty() && plan.claimed.is_empty() && plan.landed.is_empty());
+        let written = serde_json::to_string(&plan).unwrap();
+        assert!(
+            !written.contains("renamed")
+                && !written.contains("claimed")
+                && !written.contains("landed"),
+            "{written}"
+        );
+        let mut with_all = plan.clone();
+        with_all.claimed = vec![vpath("/dst/a.bin")];
+        with_all.landed = vec![Landing {
+            step_index: 0,
+            dest: vpath("/dst/a (2).bin"),
+        }];
+        let round_tripped: Plan =
+            serde_json::from_str(&serde_json::to_string(&with_all).unwrap()).unwrap();
+        assert_eq!(round_tripped, with_all);
+    }
+
+    /// `claimed` is written front-coded, loads back as the same set of
+    /// paths, and a plain list of paths loads too.
+    #[test]
+    fn claimed_paths_are_front_coded_and_a_plain_list_still_loads() {
+        let mut plan = Plan::new(Vec::new(), PlanOptions::default());
+        plan.claimed = vec![
+            vpath("/home/u/dst/src/b.rs"),
+            vpath("/home/u/dst/src/a.rs"),
+            vpath("/home/u/dst/caf\u{e9}/x.txt"),
+            vpath("/home/u/dst/src (2)/a.rs"),
+        ];
+        let json = serde_json::to_string(&plan).unwrap();
+        assert!(json.contains("front_coded"), "{json}");
+        assert!(
+            !json.contains("/home/u/dst/src/b.rs"),
+            "prefixes are shared: {json}"
+        );
+        let back: Plan = serde_json::from_str(&json).unwrap();
+        let mut want = plan.claimed.clone();
+        want.sort_by_key(|p| p.to_string());
+        assert_eq!(back.claimed, want);
+
+        let plain = r#"{"steps":[],"totals":{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0},"options":{"default_conflict":"Skip","verify":false},"claimed":["file:///dst/a.bin"]}"#;
+        let plan: Plan = serde_json::from_str(plain).unwrap();
+        assert_eq!(plan.claimed, vec![vpath("/dst/a.bin")]);
+    }
+
+    /// A damaged or tampered `claimed` fails to load instead of building
+    /// something unbounded or nonsensical.
+    #[test]
+    fn malformed_front_coded_claims_are_refused() {
+        let with = |claimed: &str| {
+            format!(
+                r#"{{"steps":[],"totals":{{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0}},"options":{{"default_conflict":"Skip","verify":false}},"claimed":{claimed}}}"#
+            )
+        };
+        // Shares more than the previous path has.
+        assert!(
+            serde_json::from_str::<Plan>(&with(r#"{"front_coded":[[0,"file:///a"],[99,"b"]]}"#))
+                .is_err()
+        );
+        // Splits a character of the previous path ("é" is two bytes).
+        assert!(
+            serde_json::from_str::<Plan>(&with(r#"{"front_coded":[[0,"file:///café"],[12,"x"]]}"#))
+                .is_err()
+        );
+        // Grows a path past the cap: a long one, then one more byte on it.
+        let long = "a".repeat(claimed_paths::MAX_CLAIMED_PATH - "file:///".len());
+        let entries = [
+            format!("[0,\"file:///{long}\"]"),
+            format!("[{},\"a\"]", claimed_paths::MAX_CLAIMED_PATH),
+        ];
+        let json = with(&format!(r#"{{"front_coded":[{}]}}"#, entries.join(",")));
+        assert!(serde_json::from_str::<Plan>(&json).is_err());
+        // A well-formed one still loads.
+        let plan: Plan =
+            serde_json::from_str(&with(r#"{"front_coded":[[0,"file:///dst/a"],[12,"b"]]}"#))
+                .unwrap();
+        assert_eq!(plan.claimed, vec![vpath("/dst/a"), vpath("/dst/b")]);
     }
 
     #[test]

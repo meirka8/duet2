@@ -99,8 +99,8 @@ use futures_util::StreamExt;
 use crate::anchor::AnchorBuilder;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{
-    CancelToken, Carry, HardlinkGraph, PlannerError, metadata_to_patch, non_regular_step,
-    refuse_same_file,
+    CancelToken, Carry, HardlinkGraph, PlannerError, TopLevel, metadata_to_patch, non_regular_step,
+    top_level_destinations,
 };
 use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
@@ -112,6 +112,8 @@ struct CrossDeviceEntry {
     source: VPath,
     dest: VPath,
     meta: Metadata,
+    /// See `planner::TopLevel::conflict`.
+    conflict: Option<crate::conflict::ConflictPolicy>,
 }
 
 /// One directory still to descend into during the cross-device subtree
@@ -183,19 +185,22 @@ pub async fn plan_move(
 
     // Phase 1: same-device vs cross-device, per top-level source.
     let mut cross_device: Vec<CrossDeviceEntry> = Vec::new();
-    for source in sources {
+    // Items of the same name are renamed apart here, before anything is
+    // planned for them -- see `crate::planner`'s "Items with the same
+    // name": a move of `a/mod.rs` and `b/mod.rs` must not end with one file.
+    let (top_level, renamed) =
+        top_level_destinations(fs, sources, dest_dir, "moved", cancel).await?;
+    for TopLevel {
+        source,
+        dest,
+        meta,
+        conflict,
+    } in top_level
+    {
+        let source = &source;
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
-        let name = source
-            .inner()
-            .file_name()
-            .ok_or_else(|| PlannerError::NoFileName(source.clone()))?;
-        let dest = dest_dir
-            .join(name)
-            .map_err(|_| PlannerError::NoFileName(source.clone()))?;
-        let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
-        refuse_same_file(fs, source, &meta, &dest).await?;
         anchors.source(fs, source, &meta).await;
 
         // Whatever kind of entry this is: a rename carries a symlink (as
@@ -206,7 +211,7 @@ pub async fn plan_move(
             steps.push(Step::Rename {
                 source: source.clone(),
                 dest,
-                conflict: None,
+                conflict,
                 depends_on: None,
             });
         } else {
@@ -214,6 +219,7 @@ pub async fn plan_move(
                 source: source.clone(),
                 dest,
                 meta,
+                conflict,
             });
         }
     }
@@ -277,7 +283,7 @@ pub async fn plan_move(
                         source: entry.source.clone(),
                         dest: entry.dest.clone(),
                         size: entry.meta.size,
-                        conflict: None,
+                        conflict: entry.conflict,
                     });
                     let copy_step = (steps.len() - 1) as u32;
                     hardlinks.insert(&entry.meta, entry.dest.clone(), copy_step);
@@ -481,7 +487,9 @@ pub async fn plan_move(
         });
     }
 
-    Ok(Plan::new(steps, options).with_anchors(anchors.finish()))
+    Ok(Plan::new(steps, options)
+        .with_anchors(anchors.finish())
+        .with_renamed(renamed))
 }
 
 #[cfg(test)]

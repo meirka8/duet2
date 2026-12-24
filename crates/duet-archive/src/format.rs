@@ -16,6 +16,7 @@ use duet_types::{Caps, ErrorKind, Result, VPath, VfsError};
 use duet_vfs::mount::{BlockingSource, MountSource};
 use duet_vfs::{AsyncReadSeek, FileSystem, TypedProvider};
 
+use crate::container::{ContainerIdentity, VerifyingFs};
 use crate::fs::ArchiveFs;
 use crate::index::{ArchiveIndex, FileMember, IndexBuilder};
 use crate::limits::ArchiveLimits;
@@ -236,6 +237,15 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
         src.options.cancel.check()?;
         let describe = self.format.describe();
         let shown = user_path(src);
+        // What member reads will check the container against. Taken before
+        // parsing: a change during the parse is a change after it too. A
+        // spill copy is private and never rewritten.
+        let identity = if src.spilled {
+            None
+        } else {
+            let meta = src.fs.stat(&src.path, true).await?;
+            Some(ContainerIdentity::of(&meta))
+        };
         let mut builder = IndexBuilder::new(self.limits, self.format.name_options(), src.size);
         match self.format.parse_mode() {
             ParseMode::Async => self
@@ -254,9 +264,10 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
                 .map_err(|e| in_archive(describe, &shown, e))?;
             }
         }
-        let index = builder
+        let mut index = builder
             .finish()
             .map_err(|e| in_archive(describe, &shown, e))?;
+        index.set_container(identity);
         Ok(Arc::new(index))
     }
 
@@ -266,9 +277,19 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
 
     fn instantiate(
         &self,
-        src: MountSource,
+        mut src: MountSource,
         index: Arc<Self::Index>,
     ) -> Result<Arc<dyn FileSystem>> {
+        // Every format reopens the container through `src.fs` for member
+        // reads: wrapped, each reopen checks it is still the indexed file.
+        if let (false, Some(identity)) = (src.spilled, index.container()) {
+            src.fs = Arc::new(VerifyingFs {
+                inner: src.fs.clone(),
+                path: src.path.clone(),
+                identity,
+                shown: user_path(&src),
+            });
+        }
         let state = self
             .format
             .mount_state(&src, &index)

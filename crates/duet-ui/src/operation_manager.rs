@@ -1601,6 +1601,9 @@ mod tests {
             },
             options: PlanOptions::default(),
             anchors: Vec::new(),
+            renamed: Vec::new(),
+            claimed: Vec::new(),
+            landed: Vec::new(),
         }
     }
 

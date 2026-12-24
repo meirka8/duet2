@@ -239,3 +239,65 @@ fn move_through_a_second_path_to_the_same_directory_is_refused() {
     }
     compare(&before, &world.capture()).unwrap();
 }
+
+// -- An answer that puts the copy under another name ------------------------
+//
+// `AutoRename` writes the copy next to the file that was there. The steps
+// planned after the copy -- its metadata, its verification -- name the
+// planned destination, which is that other file: they must follow the copy
+// to where it went, or the source's mode and timestamps are stamped onto a
+// file the job was told to leave alone, and a verification compares the
+// source with it.
+
+#[test]
+fn auto_rename_leaves_the_file_that_was_there_exactly_as_it_was() {
+    for (kind, verify) in [
+        (JobKind::Copy, false),
+        (JobKind::Copy, true),
+        (JobKind::Move, true),
+    ] {
+        let world = World::with_second_device();
+        let dst = world.far().join("dst");
+        occupied_destination(&world, &dst);
+        let source = world.root.join("src/a.bin");
+        let options = PlanOptions {
+            default_conflict: duet_ops::ConflictPolicy::AutoRename,
+            verify,
+            ..PlanOptions::default()
+        };
+        let sources = [vp(&source)];
+        let plan = block_on(async {
+            if kind == JobKind::Move {
+                plan_move(&LocalFs, &sources, &vp(&dst), options, &CancelToken::new()).await
+            } else {
+                plan_copy(&LocalFs, &sources, &vp(&dst), options, &CancelToken::new()).await
+            }
+        })
+        .unwrap();
+        let before = world.capture();
+        let report = run_job(Backend::Local.fs(), &world.state, JOB, kind, plan, 4);
+        let context = format!("{kind:?} verify {verify}");
+        assert!(
+            report.errors.is_empty() && report.skipped.is_empty(),
+            "{context}: {report:?}"
+        );
+        let after = world.capture();
+        assert_eq!(
+            after.get(&dst.join("a.bin")),
+            before.get(&dst.join("a.bin")),
+            "{context}: the file that was there must keep its content, mode and mtime"
+        );
+        // The copy got the source's content, mode and mtime, under the new
+        // name.
+        assert_eq!(
+            after.get(&dst.join("a (2).bin")),
+            before.get(&source),
+            "{context}: the copy carries the source's content and metadata"
+        );
+        assert_eq!(
+            after.get(&source).is_none(),
+            kind == JobKind::Move,
+            "{context}"
+        );
+    }
+}

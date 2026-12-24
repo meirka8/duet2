@@ -21,6 +21,17 @@ pub struct DeviceIdentity {
     pub mount_id: Option<u64>,
 }
 
+/// What [`FileSystem::entry_identity`] reports: which entry a path names,
+/// the path itself and not what a symlink there points at -- `st_dev` and
+/// `st_ino`. Two paths with the same identity are one entry (two hard
+/// links, or two names a filesystem folds together). `None` in either
+/// field: the backend cannot say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EntryIdentity {
+    pub dev: Option<u64>,
+    pub ino: Option<u64>,
+}
+
 /// A mounted filesystem backend: local disk, an archive opened as a
 /// directory, or a remote protocol (SFTP/FTP/WebDAV/S3/SMB).
 ///
@@ -503,6 +514,24 @@ pub trait FileSystem: Send + Sync {
         Ok(DeviceIdentity {
             dev: self.stat(p, true).await?.dev,
             mount_id: None,
+        })
+    }
+
+    /// Which entry `p` itself is (a symlink is not followed) -- for a
+    /// caller that needs to tell whether two names are one entry, on every
+    /// file a job publishes (`duet_ops` records each one so that it never
+    /// overwrites its own output). Meant to be much cheaper than
+    /// [`Self::stat`]: `LocalFs` answers it with one bare `statx`, no
+    /// extended attributes, ACL or SELinux label. The provided
+    /// implementation takes both fields from `stat(p, false)`.
+    ///
+    /// # Errors
+    /// As for [`Self::stat`]; `NotFound` when `p` does not exist.
+    async fn entry_identity(&self, p: &VPath) -> Result<EntryIdentity> {
+        let meta = self.stat(p, false).await?;
+        Ok(EntryIdentity {
+            dev: meta.dev,
+            ino: meta.ino,
         })
     }
 }

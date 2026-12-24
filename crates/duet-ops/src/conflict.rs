@@ -24,6 +24,24 @@
 use duet_types::{Metadata, VPath};
 use serde::{Deserialize, Serialize};
 
+/// The `n`th engine-chosen alternative of `name`: `stem (n).ext`, or
+/// `name (n)` when it has no extension (`mod.rs` -> `mod (2).rs`, `src` ->
+/// `src (2)`, `.bashrc` -> `.bashrc (2)`). The one numbering scheme of the
+/// crate: [`ConflictPolicy::AutoRename`] at execution time and the
+/// planners' renaming of two items of one job that want the same name
+/// (`crate::planner`, "Items with the same name") both use it.
+pub(crate) fn numbered_name(name: &str, n: u32) -> String {
+    let std_name = std::path::Path::new(name);
+    let stem = std_name
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    match std_name.extension().and_then(|e| e.to_str()) {
+        Some(ext) => format!("{stem} ({n}).{ext}"),
+        None => format!("{stem} ({n})"),
+    }
+}
+
 /// A conflict resolution policy — what to do when a `Step`'s destination
 /// already exists. See the module doc comment for how this reconciles
 /// design.md §9.3's TC-set prose with FR-OPS-04's canonical requirement
