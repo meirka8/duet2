@@ -1910,3 +1910,10 @@ switch to the router (B5).
 - The icon-theme loader reads no files named in an SVG, but has no size
   limits.
 - Opening a FIFO itself with F3 blocks the viewer thread.
+
+## Panel that moves up by itself (fix/stale-rows-after-navigation)
+
+When the shown folder is deleted, the panel moves to the nearest folder that
+exists, with the cursor on `..`. If that folder has an entry with the deleted
+folder's name (for example a file replaced it), the cursor goes onto that
+entry, so a file key pressed at that moment acts on it.

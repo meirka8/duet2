@@ -569,6 +569,18 @@ pub struct FileTableDelegate {
     /// state, so a change that leaves the state as it was still counts.
     user_moved_cursor: bool,
     user_changed_selection: bool,
+    /// The rows of the folder just left, for the Brief and Thumbnails
+    /// views to go on painting until the new ones arrive (Full shows the
+    /// table's loading view). Paint only: see [`Self::leave_listing`].
+    left_rows: Option<Box<FileTableDelegate>>,
+    /// Which listing the rows are from: a new number whenever they are
+    /// replaced by another listing (not by a live refresh of the same
+    /// one). An open row menu remembers it ([`MenuListing`]).
+    listing_epoch: u64,
+    /// The panel moved by itself (its folder vanished): the next listing
+    /// starts with the cursor on no file -- see
+    /// [`FileTable::directory_gone`].
+    park_cursor: bool,
 }
 
 /// One size walk Space started (FR-SEL-02).
@@ -654,6 +666,9 @@ impl FileTableDelegate {
             next_dir_size_request: 0,
             user_moved_cursor: false,
             user_changed_selection: false,
+            left_rows: None,
+            listing_epoch: 0,
+            park_cursor: false,
         };
         delegate.rebuild_row_text();
         delegate.set_cursor_row(Some(0));
@@ -832,7 +847,82 @@ impl FileTableDelegate {
     /// there's no previous row position that would still mean anything
     /// against an entirely new entry set.
     pub fn set_model(&mut self, model: DirectoryModel) {
+        self.listing_epoch += 1;
         self.set_model_carrying(model, HashSet::new(), HashMap::new());
+    }
+
+    /// The panel now shows another folder, whose rows are not here yet:
+    /// takes the old rows away at once, so that no command can pair one of
+    /// them with the new folder -- `old name` in `new folder` may well be
+    /// a real, different file. Everything that acts on rows (the cursor
+    /// entry, the selection, every name lookup) reads the model, and until
+    /// the new listing arrives the model is empty.
+    ///
+    /// The old rows are kept aside for painting only, in a delegate of
+    /// their own with no cursor and no handlers.
+    pub(crate) fn leave_listing(&mut self) {
+        if !self.model.order().is_empty() {
+            let mut left = Box::new(Self::new(DirectoryModel::new()));
+            std::mem::swap(&mut left.model, &mut self.model);
+            left.row_text = std::mem::take(&mut self.row_text);
+            left.cached_generation = self.cached_generation;
+            left.icon_tables = self.icon_tables.clone();
+            left.icon_slots = std::mem::take(&mut self.icon_slots);
+            left.icon_by_key = std::mem::take(&mut self.icon_by_key);
+            left.has_parent_row = self.has_parent_row;
+            left.cursor_row = None;
+            left.panel_active = false;
+            self.left_rows = Some(left);
+        }
+        let left = self.left_rows.take();
+        let mut model = DirectoryModel::new();
+        let sort = left.as_ref().map_or(&self.model, |left| &left.model);
+        model.set_sort_options(sort.sort_options());
+        self.park_cursor = false;
+        self.set_model(model);
+        self.set_has_parent_row(false);
+        self.left_rows = left;
+        self.loading = true;
+    }
+
+    /// Whether the panel's folder has not been listed yet: there are no
+    /// rows to act on.
+    pub(crate) fn awaiting_listing(&self) -> bool {
+        self.loading && self.model.entries().is_empty()
+    }
+
+    /// The folder [`Self::leave_listing`] was called for cannot be listed:
+    /// no rows, but a way out (`..`).
+    fn listing_unavailable(&mut self, has_parent: bool) {
+        self.left_rows = None;
+        self.loading = false;
+        self.set_has_parent_row(has_parent);
+        self.cursor_on_parent = has_parent;
+    }
+
+    /// See the `park_cursor` field.
+    fn park_next_cursor(&mut self) {
+        self.park_cursor = true;
+    }
+
+    /// What the Brief and Thumbnails views paint: the rows, or while the
+    /// next folder is being read the ones left behind.
+    // An `if let` would keep the borrow for the `self` branch too (the
+    // conditional-return case the borrow checker rejects).
+    #[allow(clippy::unnecessary_unwrap)]
+    fn painted(&mut self) -> &mut Self {
+        if self.left_rows.is_some() {
+            return self.left_rows.as_mut().expect("just checked");
+        }
+        self
+    }
+
+    /// How many rows [`Self::painted`] has.
+    pub(crate) fn painted_rows_count(&self) -> usize {
+        self.left_rows
+            .as_deref()
+            .unwrap_or(self)
+            .display_rows_count()
     }
 
     /// [`Self::set_model`], with the partial-size marks and the size walks
@@ -844,6 +934,7 @@ impl FileTableDelegate {
         partial: HashSet<u32>,
         pending: HashMap<u32, PendingDirSize>,
     ) {
+        self.left_rows = None;
         self.model = model;
         // Pending and partial sizes were for the old listing's ids; their
         // walks are of no use any more.
@@ -863,8 +954,11 @@ impl FileTableDelegate {
         // its own ".." row instead of row 0, since `set_has_parent_row`
         // (called right after this, once the new directory's parent-ness
         // is known) only clears it when there's no parent row to be on.
-        self.cursor_on_parent = false;
-        self.set_cursor_row(Some(0));
+        // Unless the panel got here by itself: then on ".." and on no
+        // file (`cursor_row` too: Insert on ".." acts on that one).
+        let parked = std::mem::take(&mut self.park_cursor);
+        self.cursor_on_parent = parked;
+        self.set_cursor_row((!parked).then_some(0));
         self.range_anchor = None;
     }
 
@@ -1068,6 +1162,14 @@ impl FileTableDelegate {
     pub(crate) fn display_row_name(&self, row: usize) -> Option<String> {
         let ix = *self.model.order().get(self.model_row(row)?)?;
         Some(self.model.entries().name(EntryId::new(ix)).to_string())
+    }
+
+    /// Whether the listing has a directory named `name`.
+    pub(crate) fn has_directory(&self, name: &str) -> bool {
+        self.model_row_of(name).is_some_and(|row| {
+            let id = EntryId::new(self.model.order()[row]);
+            self.model.entries().kind(id) == EntryKind::Directory
+        })
     }
 
     /// The display row of the entry named `name`.
@@ -1439,7 +1541,7 @@ impl FileTableDelegate {
     /// own rendering, mid-paint) -- neither is obtainable from a plain
     /// `#[test]`. This method needs neither.
     fn prepare_context_menu_row(&mut self, row_ix: usize) -> bool {
-        if self.model_row(row_ix).is_none() {
+        if !self.prepare_keyboard_menu_row(row_ix) {
             return false;
         }
         // A right-click is as much a "mouse click" as a left one --
@@ -1458,9 +1560,11 @@ impl FileTableDelegate {
     /// The keyboard counterpart of [`Self::prepare_context_menu_row`]:
     /// the menu opens on the cursor row as it is, so nothing moves and
     /// nothing is selected (Norton mode's select-on-right-click is a
-    /// mouse convention). `false` for the ".." row, which has no menu.
+    /// mouse convention). `false` for the ".." row, which has no menu, and
+    /// for a row that is gone (clicked just as the panel left its folder).
     fn prepare_keyboard_menu_row(&self, row_ix: usize) -> bool {
-        self.model_row(row_ix).is_some()
+        self.model_row(row_ix)
+            .is_some_and(|row| row < self.model.order().len())
     }
 
     /// Whether the cursor row is a selected entry (never the ".." row).
@@ -1536,7 +1640,8 @@ impl FileTableDelegate {
             return None;
         }
         self.range_anchor = None;
-        let current = self.display_row().unwrap_or(0) as i64;
+        // With no cursor yet, Down goes to the first row.
+        let current = self.display_row().map_or(-1, |row| row as i64);
         let target = (current + delta).clamp(0, len as i64 - 1) as usize;
         self.set_display_cursor(Some(target));
         self.display_row()
@@ -2937,7 +3042,7 @@ impl TableDelegate for FileTableDelegate {
         if self.has_parent_row && row_ix == 0 {
             self.clear_quick_search();
             self.move_cursor_to(row_ix);
-            return self.directory_menu_items(menu);
+            return self.directory_menu_items(menu, cx);
         }
         menu
     }
@@ -2957,7 +3062,7 @@ impl FileTableDelegate {
         if self.prepare_keyboard_menu_row(row_ix) {
             self.row_menu_items(menu, window, cx)
         } else {
-            self.directory_menu_items(menu)
+            self.directory_menu_items(menu, cx)
         }
     }
 
@@ -2965,15 +3070,23 @@ impl FileTableDelegate {
     /// commands that already work, each dispatched from this table as if
     /// typed in it -- Paste here (Ctrl+V), New Folder (F7), Add to
     /// Hotlist (Ctrl+Shift+D), Reread (Ctrl+R).
-    fn directory_menu_items(&self, menu: PopupMenu) -> PopupMenu {
+    fn directory_menu_items(
+        &self,
+        menu: PopupMenu,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let listing = MenuListing::of(self, cx);
         let menu = match &self.table_focus {
             Some(handle) => menu.action_context(handle.clone()),
             None => menu,
         };
         let item = |label: &'static str, action: fn() -> Box<dyn gpui::Action>| {
             let focus = self.table_focus.clone();
+            let listing = listing.clone();
             PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                dispatch_from_table(focus.as_ref(), action(), window, cx);
+                if listing.is_shown(window, cx) {
+                    dispatch_from_table(focus.as_ref(), action(), window, cx);
+                }
             })
         };
         menu.item(item("Paste", || Box::new(crate::workspace::PasteFiles)))
@@ -3010,6 +3123,7 @@ impl FileTableDelegate {
         // the launch and its notices -- with this table focused first,
         // so the workspace reads the targets from the panel the menu was
         // opened on (the ones counted in the labels below).
+        let listing = MenuListing::of(self, cx);
         let target_count = self.open_targets_info().len();
         let menu = if target_count > 0 {
             let (open, open_with) = if target_count > 1 {
@@ -3022,7 +3136,11 @@ impl FileTableDelegate {
             };
             let focus = self.table_focus.clone();
             let focus_with = focus.clone();
+            let (listing, listing_with) = (listing.clone(), listing.clone());
             menu.item(PopupMenuItem::new(open).on_click(move |_, window, cx| {
+                if !listing.is_shown(window, cx) {
+                    return;
+                }
                 dispatch_from_table(
                     focus.as_ref(),
                     Box::new(crate::workspace::OpenDefault),
@@ -3032,6 +3150,9 @@ impl FileTableDelegate {
             }))
             .item(
                 PopupMenuItem::new(open_with).on_click(move |_, window, cx| {
+                    if !listing_with.is_shown(window, cx) {
+                        return;
+                    }
                     dispatch_from_table(
                         focus_with.as_ref(),
                         Box::new(crate::workspace::OpenWith),
@@ -3047,44 +3168,88 @@ impl FileTableDelegate {
         let is_selected = self.cursor_is_selected();
 
         let entity = cx.entity();
-        let with_delegate = move |cx: &mut App, f: fn(&mut FileTableDelegate)| {
-            let entity = entity.clone();
-            entity.update(cx, |state, cx| {
-                f(state.delegate_mut());
-                cx.notify();
-            });
-        };
+        let with_delegate =
+            move |window: &mut Window, cx: &mut App, f: fn(&mut FileTableDelegate)| {
+                if !listing.is_shown(window, cx) {
+                    return;
+                }
+                let entity = entity.clone();
+                entity.update(cx, |state, cx| {
+                    f(state.delegate_mut());
+                    cx.notify();
+                });
+            };
 
         menu.item(
             PopupMenuItem::new("Toggle Selection")
                 .checked(is_selected)
                 .on_click({
                     let with_delegate = with_delegate.clone();
-                    move |_, _, cx| with_delegate(cx, FileTableDelegate::toggle_cursor_selection)
+                    move |_, window, cx| {
+                        with_delegate(window, cx, FileTableDelegate::toggle_cursor_selection)
+                    }
                 }),
         )
         .separator()
         .item(PopupMenuItem::new("Select All").on_click({
             let with_delegate = with_delegate.clone();
-            move |_, _, cx| with_delegate(cx, FileTableDelegate::select_all)
+            move |_, window, cx| with_delegate(window, cx, FileTableDelegate::select_all)
         }))
         .item(PopupMenuItem::new("Deselect All").on_click({
             let with_delegate = with_delegate.clone();
-            move |_, _, cx| with_delegate(cx, FileTableDelegate::deselect_all)
+            move |_, window, cx| with_delegate(window, cx, FileTableDelegate::deselect_all)
         }))
         .item(PopupMenuItem::new("Invert Selection").on_click({
             let with_delegate = with_delegate.clone();
-            move |_, _, cx| with_delegate(cx, FileTableDelegate::invert_selection)
+            move |_, window, cx| with_delegate(window, cx, FileTableDelegate::invert_selection)
         }))
         .item(PopupMenuItem::new("Select Same Extension").on_click({
             let with_delegate = with_delegate.clone();
-            move |_, _, cx| with_delegate(cx, FileTableDelegate::select_same_extension)
+            move |_, window, cx| with_delegate(window, cx, FileTableDelegate::select_same_extension)
         }))
-        .item(
-            PopupMenuItem::new("Select Same Name").on_click({
-                move |_, _, cx| with_delegate(cx, FileTableDelegate::select_same_name)
-            }),
-        )
+        .item(PopupMenuItem::new("Select Same Name").on_click({
+            move |_, window, cx| with_delegate(window, cx, FileTableDelegate::select_same_name)
+        }))
+    }
+}
+
+/// The listing a menu was opened on. The panel can leave it while the menu
+/// is open (its folder is deleted, a drive goes away), and the commands
+/// look their files up only when they run: they would then act on whatever
+/// the panel shows by that time.
+#[derive(Clone)]
+pub(crate) struct MenuListing {
+    state: WeakEntity<TableState<FileTableDelegate>>,
+    epoch: u64,
+}
+
+impl MenuListing {
+    pub(crate) fn of(
+        delegate: &FileTableDelegate,
+        cx: &Context<TableState<FileTableDelegate>>,
+    ) -> Self {
+        Self {
+            state: cx.weak_entity(),
+            epoch: delegate.listing_epoch,
+        }
+    }
+
+    /// Whether the table still shows it; says so if not.
+    pub(crate) fn is_shown(&self, window: &mut Window, cx: &mut App) -> bool {
+        let shown = self
+            .state
+            .upgrade()
+            .is_some_and(|state| state.read(cx).delegate().listing_epoch == self.epoch);
+        if !shown {
+            window.push_notification(
+                Notification::info(
+                    "The panel moved to another listing while the menu was open; \
+                     nothing was done.",
+                ),
+                cx,
+            );
+        }
+        shown
     }
 }
 
@@ -3657,6 +3822,9 @@ pub struct FileTable {
     dir_size_queue: Option<DirSizeQueue>,
     /// T-3.2.5: following changes other programs make to `current_dir`.
     live: LiveState,
+    /// `current_dir` could not be listed, so there are no rows: the
+    /// footer's word on it, until a listing succeeds.
+    unlisted: Option<&'static str>,
 }
 
 /// A tab's live refresh (T-3.2.5, `panels.auto_refresh`): see
@@ -4336,6 +4504,7 @@ impl FileTable {
                 window: Some(window.window_handle()),
                 ..LiveState::default()
             },
+            unlisted: None,
         };
         this.set_view_mode(initial_view, cx);
         this
@@ -4570,12 +4739,12 @@ impl FileTable {
     }
 
     fn brief_geometry(&self, cx: &App) -> BriefGeometry {
-        let count = self.state.read(cx).delegate().display_rows_count();
+        let count = self.state.read(cx).delegate().painted_rows_count();
         BriefGeometry::new(count, f32::from(self.viewport.height))
     }
 
     fn grid_geometry(&self, cx: &App) -> GridGeometry {
-        let count = self.state.read(cx).delegate().display_rows_count();
+        let count = self.state.read(cx).delegate().painted_rows_count();
         GridGeometry::new(count, f32::from(self.viewport.width))
     }
 
@@ -4669,7 +4838,8 @@ impl FileTable {
 
     fn render_brief(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.scroll_grid_to_cursor(cx);
-        let count = self.state.read(cx).delegate().display_rows_count();
+        let count = self.state.read(cx).delegate().painted_rows_count();
+        let inert = self.state.read(cx).delegate().left_rows.is_some();
         let geometry = self.brief_geometry(cx);
         let viewport_w = f32::from(self.viewport.width);
         let offset_x = f32::from(self.brief_scroll.offset().x);
@@ -4688,7 +4858,7 @@ impl FileTable {
                                 (ix < count).then(|| {
                                     (
                                         ix,
-                                        state.delegate_mut().list_cell(
+                                        state.delegate_mut().painted().list_cell(
                                             ix,
                                             CellStyle::Brief,
                                             window,
@@ -4710,11 +4880,10 @@ impl FileTable {
                             .w(px(columns.start as f32 * BRIEF_COLUMN_WIDTH)),
                     );
                 }
-                row.children(
-                    cells
-                        .into_iter()
-                        .map(|(ix, cell)| attach_cell_handlers(cell, ix, &this, &state)),
-                )
+                row.children(cells.into_iter().map(|(ix, cell)| match inert {
+                    true => cell.into_any_element(),
+                    false => attach_cell_handlers(cell, ix, &this, &state),
+                }))
                 .into_any_element()
             })
             .collect();
@@ -4740,7 +4909,8 @@ impl FileTable {
 
     fn render_thumbnails(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.scroll_grid_to_cursor(cx);
-        let count = self.state.read(cx).delegate().display_rows_count();
+        let count = self.state.read(cx).delegate().painted_rows_count();
+        let inert = self.state.read(cx).delegate().left_rows.is_some();
         let grid = self.grid_geometry(cx);
         let this = cx.weak_entity();
         let state = self.state.clone();
@@ -4759,7 +4929,7 @@ impl FileTable {
                                         (ix < count).then(|| {
                                             (
                                                 ix,
-                                                state.delegate_mut().list_cell(
+                                                state.delegate_mut().painted().list_cell(
                                                     ix,
                                                     CellStyle::Thumbnail,
                                                     window,
@@ -4775,10 +4945,13 @@ impl FileTable {
                 cells
                     .into_iter()
                     .map(|row| {
-                        h_flex().h(px(THUMB_CELL_HEIGHT)).w_full().children(
-                            row.into_iter()
-                                .map(|(ix, cell)| attach_cell_handlers(cell, ix, &this, &state)),
-                        )
+                        h_flex()
+                            .h(px(THUMB_CELL_HEIGHT))
+                            .w_full()
+                            .children(row.into_iter().map(|(ix, cell)| match inert {
+                                true => cell.into_any_element(),
+                                false => attach_cell_handlers(cell, ix, &this, &state),
+                            }))
                     })
                     .collect::<Vec<_>>()
             },
@@ -5459,6 +5632,9 @@ impl FileTable {
     /// comment for why raw keystroke capture is even safe to add without
     /// double-handling any of this view's already-bound actions.
     fn push_quick_search_char(&mut self, c: char, cx: &mut Context<Self>) {
+        if self.state.read(cx).delegate().awaiting_listing() {
+            return; // no rows to search yet
+        }
         let generation = self.state.update(cx, |state, _cx| {
             let default_mode = state.delegate().quick_search_default_mode();
             let delegate = state.delegate_mut();
@@ -5543,6 +5719,9 @@ impl FileTable {
     /// between `Jump`/`Filter` otherwise -- the query buffer carries over
     /// either way, immediately re-applied under the new mode.
     fn toggle_quick_filter(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).delegate().awaiting_listing() {
+            return; // no rows to filter yet
+        }
         let generation = self.state.update(cx, |state, _cx| {
             let delegate = state.delegate_mut();
             match delegate.quick_search.as_mut() {
@@ -5919,6 +6098,12 @@ impl FileTable {
     fn listing_loaded(&mut self, dir: PathBuf, snap: ListingSnap, cx: &mut Context<Self>) {
         let current = dir == self.current_dir;
         self.live.listing = Some((dir, snap));
+        if current && self.unlisted.take().is_some() {
+            // It can be read after all: follow it again.
+            self.live.denied = None;
+            self.restart_live_watch(cx);
+            return;
+        }
         let replaced = matches!(
             (snap.dir_id, self.live.watched_id),
             (Some(listed), Some(watched)) if listed != watched
@@ -6025,6 +6210,50 @@ impl FileTable {
         .detach();
     }
 
+    /// Listing `dir`, which this tab shows, failed. With rows of `dir` to
+    /// keep, see [`Self::listing_failed`]; without (it was being opened, or
+    /// failed before), there is nothing to show but the reason.
+    fn load_failed(&mut self, dir: &Path, failure: ListFailure, cx: &mut Context<Self>) {
+        let unlisted = self.unlisted.is_some() || self.state.read(cx).delegate().awaiting_listing();
+        if failure == ListFailure::Gone || !unlisted || self.current_dir != dir {
+            self.listing_failed(dir, failure, cx);
+            return;
+        }
+        let name = display_name(dir);
+        let message = if failure == ListFailure::Denied {
+            format!(
+                "\u{201c}{name}\u{201d} cannot be read: you do not have permission to list \
+                 this folder."
+            )
+        } else {
+            format!("\u{201c}{name}\u{201d} cannot be read: listing this folder failed.")
+        };
+        self.show_unlisted(dir, message, cx);
+    }
+
+    /// Leaves the panel at `dir` with no rows but `..`, saying why.
+    fn show_unlisted(&mut self, dir: &Path, message: String, cx: &mut Context<Self>) {
+        self.unlisted = Some("This folder cannot be read. F2 tries again");
+        self.state.update(cx, |state, cx| {
+            state
+                .delegate_mut()
+                .listing_unavailable(dir.parent().is_some());
+            state.refresh(cx);
+            cx.notify();
+        });
+        self.stop_following(dir, cx);
+        self.live_notice(message, true, cx);
+    }
+
+    /// The footer's word on a folder whose rows are not here: still being
+    /// read, or unreadable.
+    pub(crate) fn no_rows_text(&self, cx: &App) -> Option<&'static str> {
+        if self.state.read(cx).delegate().awaiting_listing() {
+            return Some("Reading this folder\u{2026}");
+        }
+        self.unlisted
+    }
+
     /// `dir`, which this tab shows, could not be listed or watched.
     fn listing_failed(&mut self, dir: &Path, failure: ListFailure, cx: &mut Context<Self>) {
         if self.current_dir != dir {
@@ -6037,6 +6266,11 @@ impl FileTable {
                     return;
                 }
                 self.stop_following(dir, cx);
+                if self.state.read(cx).delegate().awaiting_listing() {
+                    // Only the watch failed so far; the listing on its way
+                    // decides what the panel shows and says.
+                    return;
+                }
                 let name = display_name(dir);
                 self.live_notice(
                     format!(
@@ -6056,6 +6290,9 @@ impl FileTable {
     /// replaced: walk up, off the UI thread, to the nearest ancestor that
     /// can be listed and show it, with the cursor on the vanished child's
     /// name if an entry of that name is there, and say so in a notice.
+    /// Otherwise the cursor is on `..`, on no file: a key pressed for a
+    /// file of the vanished directory just as the panel moves must not
+    /// reach whatever happens to be first in the ancestor.
     fn directory_gone(&mut self, cx: &mut Context<Self>) {
         if self.live.relocating.as_deref() == Some(self.current_dir.as_path()) {
             return;
@@ -6084,6 +6321,12 @@ impl FileTable {
                 let Some(target) = found else {
                     // Not even `/` can be listed: keep what is shown and
                     // stop following it, as for an unreadable directory.
+                    if this.state.read(cx).delegate().awaiting_listing() {
+                        let name = display_name(&gone);
+                        let message = format!("\u{201c}{name}\u{201d} can\u{2019}t be reached.");
+                        this.show_unlisted(&gone, message, cx);
+                        return;
+                    }
                     this.stop_following(&gone, cx);
                     let message = format!(
                         "\u{201c}{}\u{201d} can\u{2019}t be reached; the panel shows it as it \
@@ -6123,6 +6366,8 @@ impl FileTable {
                     cx.emit(FileTableEvent::LockRootMoved(target.clone()));
                 }
                 this.navigate_in_place(target, false, child, cx);
+                this.state
+                    .update(cx, |state, _| state.delegate_mut().park_next_cursor());
                 this.live_notice(message, false, cx);
             });
         })
@@ -6301,6 +6546,7 @@ impl FileTable {
         self.history_back.push(self.current_dir.clone());
         self.history_forward.clear();
         self.current_dir = root.clone();
+        self.unlisted = None;
         self.fed = Some(FedListing {
             label,
             kind: FedKind::Search,
@@ -6457,6 +6703,7 @@ impl FileTable {
             self.history_forward.clear();
         }
         self.current_dir = dir.clone();
+        self.unlisted = None;
         self.live.denied = None;
         self.live.listing = None;
         self.live.pending_ready = None;
@@ -6468,7 +6715,7 @@ impl FileTable {
         let (generation, sort_options) = self.state.update(cx, |state, cx| {
             let generation = state.delegate_mut().bump_nav_generation();
             let sort_options = state.delegate().model().sort_options();
-            state.delegate_mut().set_loading(true);
+            state.delegate_mut().leave_listing();
             cx.notify();
             (generation, sort_options)
         });
@@ -7136,7 +7383,7 @@ fn spawn_directory_load(
                 );
                 let _ = this.update(cx, |this, cx| {
                     if this.state.read(cx).delegate().nav_generation() == generation {
-                        this.listing_failed(&dir, err.failure, cx);
+                        this.load_failed(&dir, err.failure, cx);
                     }
                 });
                 return;
@@ -7146,6 +7393,11 @@ fn spawn_directory_load(
                     target: "duet_ui::file_table",
                     "directory-load task was dropped before completing"
                 );
+                let _ = this.update(cx, |this, cx| {
+                    if this.state.read(cx).delegate().nav_generation() == generation {
+                        this.load_failed(&dir, ListFailure::Other, cx);
+                    }
+                });
                 return;
             }
         };
@@ -7270,6 +7522,8 @@ fn spawn_listing(
 ) -> tokio::sync::oneshot::Receiver<Listing> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
+        #[cfg(test)]
+        listing_gate::pass(&dir).await;
         let seq = crate::live_refresh::next_seq();
         let (dir_mtime, dir_id) = dir_stamp(&dir);
         let result = list_directory(dir).await.map(|entries| {
@@ -7284,6 +7538,47 @@ fn spawn_listing(
         let _ = tx.send(result);
     });
     rx
+}
+
+/// Holds back the listing of a folder, so a test can act in the window
+/// between a navigation and the arrival of the new rows.
+#[cfg(test)]
+pub(crate) mod listing_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::Semaphore;
+
+    static HELD: Mutex<Vec<(PathBuf, Arc<Semaphore>)>> = Mutex::new(Vec::new());
+
+    /// Listings of the folder wait until this is dropped.
+    pub(crate) struct Held(Arc<Semaphore>);
+
+    pub(crate) fn hold(dir: &Path) -> Held {
+        let gate = Arc::new(Semaphore::new(0));
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        held.push((dir.to_path_buf(), gate.clone()));
+        Held(gate)
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            held.retain(|(_, gate)| !Arc::ptr_eq(gate, &self.0));
+            self.0.close();
+        }
+    }
+
+    pub(super) async fn pass(dir: &Path) {
+        let gate = {
+            let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            held.iter().find(|(d, _)| d == dir).map(|(_, g)| g.clone())
+        };
+        if let Some(gate) = gate {
+            // No permits are ever added: this ends when the gate closes.
+            let _ = gate.acquire().await;
+        }
+    }
 }
 
 /// How the free-space figure follows a directory under constant change:
@@ -7331,7 +7626,7 @@ fn spawn_reread(
                 );
                 let _ = this.update(cx, |this, cx| {
                     if this.state.read(cx).delegate().nav_generation() == generation {
-                        this.listing_failed(&dir, err.failure, cx);
+                        this.load_failed(&dir, err.failure, cx);
                     }
                 });
                 None
