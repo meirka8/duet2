@@ -17549,6 +17549,69 @@ mod tests {
         });
     }
 
+    fn two_text_files() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_numbered(dir.path(), "a.txt", 3);
+        write_numbered(dir.path(), "b.txt", 3);
+        dir
+    }
+
+    /// Image mode chosen for one file is not carried to the next, which
+    /// would hand every file passed to an image decoder.
+    #[gpui::test]
+    fn image_mode_ends_with_the_file_in_the_viewer(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = two_text_files();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(crate::workspace::ViewFile);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.viewer.is_some())
+            });
+            let viewer = workspace.read_with(vcx, |ws, _| ws.viewer.clone().unwrap());
+            let mode = |vcx: &mut VisualTestContext| viewer.read_with(vcx, |v, _| v.mode());
+            wait_until(vcx, |vcx| mode(vcx) == Some(crate::viewer::Mode::Text));
+            viewer.update(vcx, |v, cx| v.set_mode(crate::viewer::Mode::Image, cx));
+            vcx.dispatch_action(crate::viewer::ViewerNextFile);
+            assert_ne!(mode(vcx), Some(crate::viewer::Mode::Image));
+            wait_until(vcx, |vcx| mode(vcx) == Some(crate::viewer::Mode::Text));
+
+            // Hex, which decodes nothing, does stay.
+            viewer.update(vcx, |v, cx| v.set_mode(crate::viewer::Mode::Hex, cx));
+            vcx.dispatch_action(crate::viewer::ViewerPrevFile);
+            wait_until(vcx, |vcx| {
+                viewer.read_with(vcx, |v, _| v.encoding().is_some())
+            });
+            assert_eq!(mode(vcx), Some(crate::viewer::Mode::Hex));
+        });
+    }
+
+    #[gpui::test]
+    fn image_mode_ends_with_the_file_in_the_quick_view(cx: &mut TestAppContext) {
+        use crate::viewer::Mode;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = two_text_files();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(QuickViewToggle);
+            let viewer = quick_view_viewer(&workspace, vcx);
+            let file = |name: &str| QuickTarget::File(dir.path().join(name));
+            let mode = |vcx: &mut VisualTestContext| viewer.read_with(vcx, |v, _| v.mode());
+            for between in [None, Some(QuickTarget::Nothing)] {
+                viewer.update(vcx, |v, cx| v.show(file("a.txt"), cx));
+                wait_until(vcx, |vcx| mode(vcx) == Some(Mode::Text));
+                viewer.update(vcx, |v, cx| v.set_mode(Mode::Image, cx));
+                // The same file again keeps it.
+                viewer.update(vcx, |v, cx| v.show(file("a.txt"), cx));
+                assert_eq!(mode(vcx), Some(Mode::Image));
+                if let Some(between) = between {
+                    viewer.update(vcx, |v, cx| v.show(between, cx));
+                }
+                viewer.update(vcx, |v, cx| v.show(file("b.txt"), cx));
+                assert_ne!(mode(vcx), Some(Mode::Image));
+                wait_until(vcx, |vcx| mode(vcx) == Some(Mode::Text));
+            }
+        });
+    }
+
     // -- Ctrl+Q quick view (T-5.3.8) ---------------------------------------
 
     fn quick_view_viewer(

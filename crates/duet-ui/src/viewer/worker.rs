@@ -739,7 +739,7 @@ mod tests {
         assert!(matches!(recv(&rt, &mut rx, 10), Reply::Image { .. }));
     }
 
-    /// Nesting as deep as `usvg` allows must not run out of stack.
+    /// Plain nesting, near the most `usvg` allows, does not run out of stack.
     #[test]
     fn a_deeply_nested_svg_does_not_overflow_the_stack() {
         let rt = runtime();

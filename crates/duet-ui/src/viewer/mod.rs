@@ -41,7 +41,7 @@ pub(crate) mod text;
 pub(crate) mod worker;
 
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_widgets::input::{InputEvent, InputState};
@@ -193,6 +193,8 @@ pub(crate) struct ViewerState {
     /// The user picked a mode; auto-detection no longer overrides it on
     /// the next file.
     mode_forced: bool,
+    /// The file last opened: Image mode is forced for that one only.
+    opened: Option<PathBuf>,
     encoding_override: Option<TextEncoding>,
     wrap: bool,
     h_offset: usize,
@@ -291,6 +293,7 @@ impl ViewerState {
             mime: None,
             mode: None,
             mode_forced: false,
+            opened: None,
             encoding_override: None,
             wrap: false,
             h_offset: 0,
@@ -367,7 +370,18 @@ impl ViewerState {
         }
     }
 
+    /// Text and hex mode stay as chosen from one file to the next. Image
+    /// mode does not: it would hand every file passed -- in quick view,
+    /// every one the cursor reaches -- to an image decoder.
+    fn end_forced_image(&mut self, next: Option<&Path>) {
+        if self.mode == Some(Mode::Image) && self.opened.as_deref() != next {
+            self.mode_forced = false;
+        }
+        self.opened = next.map(Path::to_path_buf);
+    }
+
     fn clear_file(&mut self, _cx: &mut Context<Self>) {
+        self.end_forced_image(None);
         self.worker = None;
         self.files.clear();
         self.file_ix = 0;
@@ -434,6 +448,7 @@ impl ViewerState {
         let Some(path) = self.path() else {
             return;
         };
+        self.end_forced_image(Some(&path));
         self.worker = None;
         self.len = 0;
         self.detected = None;
@@ -740,7 +755,7 @@ impl ViewerState {
         }
     }
 
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode_forced = true;
         if self.mode == Some(mode) {
             return;

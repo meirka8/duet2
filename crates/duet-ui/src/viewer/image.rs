@@ -2,14 +2,16 @@
 //! Decoding a picture for the viewer, from a file that nobody vouches for:
 //! F3 -- and the quick view, by merely moving the cursor -- opens whatever
 //! is in the folder. A small file can ask for gigabytes of memory or name
-//! other files to read, so everything is checked before it is spent.
+//! other files to read.
 //!
-//! What the limits come to: a bitmap costs its file, its decoded pixels
-//! (at most [`MAX_DECODED`]) and what the decoder keeps besides; an SVG
-//! its text and tree (text at most [`MAX_SVG_TEXT`]) and at most
-//! [`MAX_SVG_PIXELS`] of drawing surfaces.
+//! A bitmap is measured before it is decoded: it costs its file, its
+//! decoded pixels (at most [`MAX_DECODED`]) and what the decoder keeps
+//! besides. Of an SVG only the text ([`MAX_SVG_TEXT`]) and the canvas
+//! ([`MAX_SIDE`]) are limited. What `usvg` and `resvg` make of that text
+//! is not, and cannot be told from it: a small one written for the purpose
+//! can take any amount of memory or time, or run out of stack, which ends
+//! the program (see `known_issues.md`).
 
-use std::collections::HashMap;
 use std::io::Read as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,32 +40,10 @@ const MAX_SVG_TEXT: usize = 64 << 20;
 /// The most elements and text nodes in an SVG (`usvg` allows as many).
 const MAX_SVG_NODES: u32 = 1_000_000;
 
-/// The most pixels of drawing surfaces (canvas, and a layer for each
-/// nested opacity, mask, clip or filter) alive at once: 512 MiB. A drawing
-/// that needs more is drawn smaller.
-const MAX_SVG_PIXELS: f64 = (1u64 << 27) as f64;
-
-/// The most pixels an SVG may paint in total, a matter of time rather than
-/// memory: some 250 times over the largest canvas.
-const MAX_SVG_WORK: f64 = (1u64 << 32) as f64;
-
-/// The most elements drawn, counting one again for each use of it.
-const MAX_SVG_VISITS: u32 = 5_000_000;
-
-/// The most memory an SVG's tree may take, by [`Expansion`]'s estimate.
-const MAX_SVG_TREE: f64 = (512u64 << 20) as f64;
-
-/// How deep an SVG may nest, following references: `usvg` and `resvg`
-/// recurse, and the stack of the viewer's thread is sized for this.
-const MAX_SVG_DEPTH: u32 = 1100;
-
-/// The stack [`decode`] needs for that; only what is used of it takes
-/// memory.
+/// A stack on which drawings nested as deep as `usvg` allows (1024 groups)
+/// do not run out; only what is used of it takes memory. References that
+/// go round in a circle run out of any stack.
 pub(super) const DECODE_STACK: usize = 64 << 20;
-
-/// An SVG that would have to be drawn smaller than this to stay within the
-/// limits is refused instead.
-const MIN_SVG_SIDE: f32 = 256.0;
 
 /// A decoded picture, straight BGRA as `gpui` wants it.
 #[derive(Debug)]
@@ -139,21 +119,9 @@ fn decode_svg(bytes: &[u8]) -> Result<Decoded, String> {
     if w <= 0.0 || h <= 0.0 {
         return Err("Empty SVG".to_string());
     }
-    let mut scale = (MAX_SIDE as f32 / w.max(h)).min(1.0);
-    let side = |side: f32, scale: f32| ((side * scale).ceil() as u32).max(1);
-    let cost = SvgCost::of(&tree, scale, side(w, scale), side(h, scale));
-    let too_complex = || "Image too complex to show".to_string();
-    if cost.visits > MAX_SVG_VISITS {
-        return Err(too_complex());
-    }
-    let over = (cost.live / MAX_SVG_PIXELS).max(cost.work / MAX_SVG_WORK);
-    if over > 1.0 {
-        scale /= over.sqrt() as f32;
-        if w.max(h) * scale < MIN_SVG_SIDE {
-            return Err(too_complex());
-        }
-    }
-    let (width, height) = (side(w, scale), side(h, scale));
+    let scale = (MAX_SIDE as f32 / w.max(h)).min(1.0);
+    let side = |side: f32| ((side * scale).ceil() as u32).max(1);
+    let (width, height) = (side(w), side(h));
     let mut pixmap =
         Pixmap::new(width, height).ok_or_else(|| "Image too large to show".to_string())?;
     resvg::render(
@@ -271,9 +239,6 @@ fn parse_svg_with(
                 }
                 _ => SvgError::Invalid,
             })?;
-    if !Expansion::is_acceptable(&doc) {
-        return Err(SvgError::TooLarge("Image too complex to show".to_string()));
-    }
     usvg::Tree::from_xmltree(&doc, options).map_err(|e| match e {
         usvg::Error::ElementsLimitReached => {
             SvgError::TooLarge("Image too complex to show".to_string())
@@ -287,14 +252,19 @@ fn parse_svg_with(
 fn entity_expansion(data: &[u8]) -> usize {
     use memchr::memmem;
 
-    let (Some(start), Some(end)) = (
-        memmem::find(data, b"<!ENTITY"),
-        memmem::rfind(data, b"<!ENTITY"),
-    ) else {
+    let Some(start) = memmem::find(data, b"<!ENTITY") else {
         return 0;
     };
-    let end = end + memchr::memchr(b'>', &data[end..]).unwrap_or(data.len() - end);
-    let declared = &data[start..end];
+    // The declarations end with the document type's `]>`: the last one in
+    // the file, or before it (`]]>` ends a CDATA section, never these). A
+    // value may hold anything that looks like an end earlier on.
+    let end = memchr::memrchr_iter(b']', data)
+        .find(|&at| {
+            data[at + 1..].trim_ascii_start().starts_with(b">")
+                && at.checked_sub(1).is_none_or(|before| data[before] != b']')
+        })
+        .unwrap_or(data.len());
+    let declared = data.get(start..end).unwrap_or(&data[start..]);
     let own_references = |text: &[u8]| {
         memchr::memchr_iter(b'&', text)
             .filter(|&at| {
@@ -311,323 +281,6 @@ fn entity_expansion(data: &[u8]) -> usize {
         .len()
         .saturating_mul(own_references(data))
         .saturating_mul(nested)
-}
-
-/// What an element comes to once `usvg` has replaced references by copies.
-#[derive(Clone, Copy, Default)]
-struct Expanded {
-    /// Bytes, roughly.
-    size: f64,
-    /// Vertices of the paths in it, each of which gets the mid-marker.
-    vertices: f64,
-    /// Paths in it, each of which gets the start and end markers.
-    paths: f64,
-    height: u32,
-}
-
-/// Works out [`Expanded`] for a document before `usvg` allocates it: a
-/// marker is copied to every vertex of a path and a `<use>` copies its
-/// target, so 80 KB of text can become gigabytes; and a long chain of
-/// masks naming one another would run out of stack, which ends the
-/// program. References made from a stylesheet are counted for markers
-/// only, as if they applied to every path.
-struct Expansion<'a, 'input> {
-    ids: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
-    /// `None` while it is being worked out: a reference back to it is a
-    /// loop, which `usvg` cuts.
-    known: HashMap<roxmltree::NodeId, Option<Expanded>>,
-}
-
-/// The document nests deeper than [`MAX_SVG_DEPTH`].
-struct TooDeep;
-
-impl<'a, 'input> Expansion<'a, 'input> {
-    fn is_acceptable(doc: &'a roxmltree::Document<'input>) -> bool {
-        let mut this = Self {
-            ids: doc
-                .descendants()
-                .filter_map(|node| Some((node.attribute("id")?, node)))
-                .collect(),
-            known: HashMap::new(),
-        };
-        let Ok(mut root) = this.element(doc.root_element(), 0) else {
-            return false;
-        };
-        for style in doc.descendants().filter(|n| n.has_tag_name("style")) {
-            for part in style.children().filter_map(|n| n.text()) {
-                if this.markers_in(part, &mut root, 0).is_err() {
-                    return false;
-                }
-            }
-        }
-        root.size <= MAX_SVG_TREE
-    }
-
-    fn element(
-        &mut self,
-        node: roxmltree::Node<'a, 'input>,
-        depth: u32,
-    ) -> Result<Expanded, TooDeep> {
-        if depth > MAX_SVG_DEPTH {
-            return Err(TooDeep);
-        }
-        match self.known.get(&node.id()) {
-            Some(known) => return Ok(known.unwrap_or_default()),
-            None => self.known.insert(node.id(), None),
-        };
-        let mut sum = Expanded {
-            size: 256.0,
-            ..Expanded::default()
-        };
-        for child in node.children() {
-            if child.is_element() {
-                let child = self.element(child, depth + 1)?;
-                sum.size += child.size;
-                sum.vertices += child.vertices;
-                sum.paths += child.paths;
-                sum.height = sum.height.max(child.height);
-            } else {
-                sum.size += child.text().map_or(0, str::len) as f64;
-            }
-        }
-        let tag = node.tag_name().name();
-        if matches!(
-            tag,
-            "path" | "polyline" | "polygon" | "line" | "rect" | "circle" | "ellipse"
-        ) {
-            sum.paths += 1.0;
-            sum.vertices += 8.0;
-        }
-        for attribute in node.attributes() {
-            let (name, value) = (attribute.name(), attribute.value());
-            sum.size += value.len() as f64;
-            match name {
-                "d" | "points" => sum.vertices += vertices(value),
-                "href" => {
-                    if let Some(target) = value.trim().strip_prefix('#').and_then(|id| self.id(id))
-                    {
-                        let target = self.element(target, depth + 1)?;
-                        sum.height = sum.height.max(target.height);
-                        if tag == "use" {
-                            sum.size += target.size;
-                            sum.vertices += target.vertices;
-                            sum.paths += target.paths;
-                        }
-                    }
-                }
-                _ => {
-                    for id in references(value) {
-                        if let Some(target) = self.id(id) {
-                            let target = self.element(target, depth + 1)?;
-                            sum.height = sum.height.max(target.height);
-                        }
-                    }
-                }
-            }
-        }
-        // Now that the vertices are counted.
-        for attribute in node.attributes() {
-            match attribute.name() {
-                "style" => self.markers_in(attribute.value(), &mut sum, depth)?,
-                name @ ("marker" | "marker-start" | "marker-mid" | "marker-end") => {
-                    self.marker(name, attribute.value(), &mut sum, depth)?;
-                }
-                _ => {}
-            }
-        }
-        sum.height += 1;
-        if sum.height > MAX_SVG_DEPTH {
-            return Err(TooDeep);
-        }
-        self.known.insert(node.id(), Some(sum));
-        Ok(sum)
-    }
-
-    fn id(&self, id: &str) -> Option<roxmltree::Node<'a, 'input>> {
-        self.ids.get(id).copied()
-    }
-
-    /// Adds the markers a piece of CSS gives to the paths of `of`.
-    fn markers_in(&mut self, css: &str, of: &mut Expanded, depth: u32) -> Result<(), TooDeep> {
-        for declaration in css.split(['{', '}', ';']) {
-            if let Some((name, value)) = declaration.split_once(':') {
-                let name = name.trim();
-                if name.starts_with("marker") {
-                    self.marker(name, value, of, depth)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn marker(
-        &mut self,
-        name: &str,
-        value: &str,
-        of: &mut Expanded,
-        depth: u32,
-    ) -> Result<(), TooDeep> {
-        let copies = match name {
-            "marker-start" | "marker-end" => of.paths,
-            _ => of.vertices,
-        };
-        for id in references(value) {
-            if let Some(target) = self.id(id) {
-                of.size += copies * self.element(target, depth + 1)?.size;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The ids named as `url(#id)`.
-fn references(value: &str) -> impl Iterator<Item = &str> {
-    value.split("url(").skip(1).filter_map(|rest| {
-        let rest = rest.trim_start().trim_start_matches(['"', '\'']);
-        let id = rest.trim_start().strip_prefix('#')?;
-        Some(id.split([')', '"', '\'', ' ']).next().unwrap_or(id))
-    })
-}
-
-/// About how many vertices path data has: one for two numbers, and one for
-/// each command (`h` and `v` take a single number).
-fn vertices(data: &str) -> f64 {
-    let (mut commands, mut numbers) = (0u32, 0u32);
-    let mut in_number = false;
-    for byte in data.bytes() {
-        let digit = byte.is_ascii_digit() || byte == b'.';
-        numbers += u32::from(digit && !in_number);
-        commands += u32::from(byte.is_ascii_alphabetic());
-        in_number = digit;
-    }
-    f64::from(commands) + f64::from(numbers) / 2.0
-}
-
-/// What drawing an SVG takes, in pixels, following how `resvg` allocates:
-/// every isolated group (opacity, blending, mask, clip, filter) draws into
-/// a layer of its own, as large as its content but at most 25 canvases.
-struct SvgCost {
-    /// Surfaces alive at once, at the worst moment.
-    live: f64,
-    /// Everything painted.
-    work: f64,
-    visits: u32,
-    largest_layer: f64,
-}
-
-impl SvgCost {
-    fn of(tree: &usvg::Tree, scale: f32, width: u32, height: u32) -> Self {
-        let canvas = f64::from(width) * f64::from(height);
-        let mut cost = Self {
-            live: 0.0,
-            work: 0.0,
-            visits: 0,
-            largest_layer: canvas * 25.0,
-        };
-        cost.live = canvas + cost.group(tree.root(), Transform::from_scale(scale, scale), canvas);
-        cost
-    }
-
-    /// Adds `group` drawn onto a surface of `target` pixels; returns the
-    /// surfaces needed on top of that one.
-    fn group(&mut self, group: &usvg::Group, transform: Transform, target: f64) -> f64 {
-        self.visits += 1;
-        if self.visits > MAX_SVG_VISITS {
-            return 0.0;
-        }
-        let transform = transform.pre_concat(group.transform());
-        if !group.should_isolate() {
-            return self.children(group, transform, target);
-        }
-        let layer = area(group.layer_bounding_box().to_rect(), transform).min(self.largest_layer);
-        self.work += layer;
-        let mut most = self.children(group, transform, layer);
-        for filter in group.filters() {
-            // Every step keeps its result; a blur has two buffers besides.
-            let kept = layer * (filter.primitives().len() + 2) as f64;
-            self.work += kept;
-            for primitive in filter.primitives() {
-                if let usvg::filter::Kind::Image(image) = primitive.kind() {
-                    let inner = self.group(image.root(), transform, layer);
-                    most = most.max(kept + inner);
-                }
-            }
-            most = most.max(kept);
-        }
-        let mut clip = group.clip_path();
-        let mut surfaces = 0.0;
-        while let Some(path) = clip {
-            surfaces += layer;
-            self.work += layer;
-            let inner = self.group(path.root(), transform.pre_concat(path.transform()), layer);
-            most = most.max(surfaces + inner);
-            clip = path.clip_path();
-        }
-        let mut mask = group.mask();
-        let mut surfaces = 0.0;
-        while let Some(of) = mask {
-            // The mask's pixels and a coverage mask (a quarter of that).
-            surfaces += layer * 1.25;
-            self.work += layer;
-            let inner = self.group(of.root(), transform, layer);
-            most = most.max(surfaces + inner);
-            mask = of.mask();
-        }
-        layer + most
-    }
-
-    fn children(&mut self, group: &usvg::Group, transform: Transform, target: f64) -> f64 {
-        let mut most: f64 = 0.0;
-        for node in group.children() {
-            self.visits += 1;
-            if self.visits > MAX_SVG_VISITS {
-                break;
-            }
-            let inner = match node {
-                usvg::Node::Group(group) => self.group(group, transform, target),
-                usvg::Node::Path(path) => {
-                    self.work += area(path.stroke_bounding_box(), transform).min(target);
-                    let fill = path.fill().map(|fill| fill.paint());
-                    let stroke = path.stroke().map(|stroke| stroke.paint());
-                    [fill, stroke]
-                        .into_iter()
-                        .flatten()
-                        .map(|paint| self.paint(paint, transform))
-                        .fold(0.0, f64::max)
-                }
-                usvg::Node::Image(image) => match image.kind() {
-                    usvg::ImageKind::SVG(tree) => {
-                        self.work += target;
-                        target + self.group(tree.root(), transform, target)
-                    }
-                    _ => 0.0,
-                },
-                usvg::Node::Text(text) => self.group(text.flattened(), transform, target),
-            };
-            most = most.max(inner);
-        }
-        most
-    }
-
-    fn paint(&mut self, paint: &usvg::Paint, transform: Transform) -> f64 {
-        let usvg::Paint::Pattern(pattern) = paint else {
-            return 0.0;
-        };
-        // One tile, at the size it is drawn. Not limited by `resvg`.
-        let (sx, sy) = transform.pre_concat(pattern.transform()).get_scale();
-        let scale = Transform::from_scale(sx, sy);
-        let tile = area(pattern.rect().to_rect(), scale);
-        self.work += tile;
-        tile + self.group(pattern.root(), scale, tile)
-    }
-}
-
-/// The pixels `rect` covers once drawn, with the margin `resvg` adds.
-fn area(rect: usvg::Rect, transform: Transform) -> f64 {
-    let Some(rect) = rect.transform(transform) else {
-        return 0.0;
-    };
-    (f64::from(rect.width()) + 4.0) * (f64::from(rect.height()) + 4.0)
 }
 
 #[cfg(test)]
@@ -679,15 +332,6 @@ mod tests {
              width='8' height='8'>{body}</svg>"
         )
         .into_bytes()
-    }
-
-    fn on_the_viewer_stack(svg: Vec<u8>) -> Result<u32, String> {
-        std::thread::Builder::new()
-            .stack_size(DECODE_STACK)
-            .spawn(move || decode(svg, true).map(|picture| picture.width))
-            .unwrap()
-            .join()
-            .unwrap()
     }
 
     /// The colour in the middle, BGRA.
@@ -844,6 +488,16 @@ mod tests {
         let error = decode(with(&format!("<!ENTITY a '{long}'>"), &body), true).unwrap_err();
         assert!(error.starts_with("Image too large to show"), "{error}");
 
+        // The same where the last value holds what looks like its end.
+        let tricks = format!(
+            "<!ENTITY a '{}'><!ENTITY b '&gt;>{}'>",
+            "x".repeat(10_000),
+            "&a;".repeat(200)
+        );
+        let body = format!("<desc>{}</desc>", "&b;".repeat(1000));
+        let error = decode(with(&tricks, &body), true).unwrap_err();
+        assert!(error.starts_with("Image too large to show"), "{error}");
+
         // As drawing programs use them.
         let picture = decode(
             with(
@@ -854,85 +508,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(middle(&picture), [0, 0, 255, 255]);
-    }
-
-    /// Every nested opacity needs a layer as large as the canvas -- larger,
-    /// where the content sticks out.
-    #[test]
-    fn an_svg_with_many_layers_is_drawn_smaller() {
-        let nested = |depth: usize| {
-            format!(
-                "<svg xmlns='http://www.w3.org/2000/svg' width='4096' height='4096'>{}\
-                 <rect x='-9999' y='-9999' width='30000' height='30000' fill='#f00'/>{}</svg>",
-                "<g opacity='0.999'>".repeat(depth),
-                "</g>".repeat(depth)
-            )
-            .into_bytes()
-        };
-        let full = decode(nested(0), true).unwrap();
-        assert_eq!(full.width, 4096);
-        let smaller = decode(nested(4), true).unwrap();
-        assert!((500..1200).contains(&smaller.width), "{}", smaller.width);
-        assert_eq!(middle(&smaller)[2], 255);
-        let refused = on_the_viewer_stack(nested(900)).unwrap_err();
-        assert_eq!(refused, "Image too complex to show");
-    }
-
-    /// Copies made of markers and `<use>` targets, and chains of masks:
-    /// refused by their estimate, in no time and little memory.
-    #[test]
-    fn an_svg_that_grows_by_references_is_refused() {
-        let many = "<path d='M1 1L2 2L3 1z'/>".repeat(200);
-        let line = format!("d='M0 0 {}'", "1 1 ".repeat(20_000));
-        let chain = |length: usize| {
-            let masks: String = (0..length)
-                .map(|i| {
-                    format!(
-                        "<mask id='m{i}'><rect width='8' height='8' fill='#fff' \
-                         mask='url(#m{})'/></mask>",
-                        i + 1
-                    )
-                })
-                .collect();
-            format!("{masks}<rect width='8' height='8' mask='url(#m0)'/>")
-        };
-        for (what, body) in [
-            (
-                "marker attribute",
-                format!("<marker id='a'>{many}</marker><path marker-mid='url(#a)' {line}/>"),
-            ),
-            (
-                "marker on a group, by CSS",
-                format!(
-                    "<style>.x {{ marker: url(\"#a\") }}</style><marker id='a'>{many}</marker>\
-                     <g class='x'><path {line}/></g>"
-                ),
-            ),
-            (
-                "use of a large path",
-                format!(
-                    "<defs><path id='a' {line}/></defs>{}",
-                    "<use href='#a'/>".repeat(9000)
-                ),
-            ),
-            ("chain of masks", chain(30_000)),
-        ] {
-            let error = on_the_viewer_stack(svg(&body)).unwrap_err();
-            assert_eq!(error, "Image too complex to show", "{what}");
-        }
-        // The longest chain let through fits the stack.
-        on_the_viewer_stack(svg(&chain(500))).unwrap();
-        // Loops are no growth, and arrow heads are fine.
-        let picture = decode(
-            svg(
-                "<marker id='a'><path d='M0 0L9 5L0 9z' marker-end='url(#a)'/></marker>\
-                 <g id='g'><use href='#g'/><path stroke='#000' d='M0 0L8 8' marker-end='url(#a)'/>\
-                 </g><rect width='8' height='8' fill='#00f'/>",
-            ),
-            true,
-        )
-        .unwrap();
-        assert_eq!(middle(&picture), [255, 0, 0, 255]);
     }
 
     /// Peak memory of one file, in a process of its own:

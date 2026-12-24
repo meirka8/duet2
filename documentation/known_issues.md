@@ -1902,13 +1902,17 @@ switch to the router (B5).
   above about 89 megapixels), are not shown. Some large TIFFs stored as a
   single strip are refused below that. A 134-megapixel progressive JPEG can
   take about 800 MB while it opens.
-- Pictures an SVG links to as separate files are not shown. Very complex
-  drawings are shown at a lower resolution or refused.
-- An SVG made on purpose, with long chains of masks set up through a
-  stylesheet, can still exhaust the viewer's stack and end the program. One
-  with very many style rules can keep the viewer busy for a long time.
+- Pictures an SVG links to as separate files are not shown.
+- **A hostile SVG shown as an image can still end the program**, or take
+  all memory, or keep the viewer busy without end. F3 and quick view show
+  an SVG as text; only choosing Image mode (Ctrl+4) on it draws it. Three
+  masks that refer to one another in a circle, a few hundred bytes, exhaust
+  the stack of the SVG library. Only the size of an SVG's text (64 MiB
+  unpacked) and of the picture drawn (4096 pixels a side) are limited.
+  Until SVGs are drawn in a separate process, do not view SVGs from sources
+  you do not trust as images.
 - The icon-theme loader reads no files named in an SVG, but has no size
-  limits.
+  limits, and the same holds for a hostile SVG in an icon theme.
 - Opening a FIFO itself with F3 blocks the viewer thread.
 
 ## Panel that moves up by itself (fix/stale-rows-after-navigation)
