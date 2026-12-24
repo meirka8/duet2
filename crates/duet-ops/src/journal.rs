@@ -81,7 +81,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use duet_types::{ErrorKind, Result, Timestamp, VfsError};
+use duet_types::{ErrorKind, Result, Timestamp, VPath, VfsError};
 use serde::{Deserialize, Serialize};
 
 use crate::job::{JobId, JobKind, JobOutcome, StepFailure};
@@ -138,6 +138,19 @@ pub enum JournalRecord {
         step_index: u32,
         outcome: StepOutcome,
     },
+    /// `step_index` is about to publish its output under `dest` instead of
+    /// its planned destination: a conflict answer (`AutoRename`,
+    /// `RenameTarget`) chose that name. Appended, and `fsync`'d, before the
+    /// entry is created, so after a crash the name is known: the recovery
+    /// scan folds these into [`Plan::landed`] of the reported plan, and a
+    /// resume or re-run never overwrites what is there, checks the step at
+    /// that name, and points the steps that follow it there
+    /// (`docs/crash-safety.md`, "Alternate names"). A `Landed` with no
+    /// entry behind it (a crash before the publish) is harmless: nothing
+    /// is there to protect or to find. Not paired with anything; the
+    /// step's own `Intent`/`Completion` say whether it finished. Last one
+    /// for a step wins.
+    Landed { step_index: u32, dest: VPath },
     /// The job reached a terminal state; no further records follow for
     /// this job id (the journal file itself is retained for audit/undo
     /// history per FR-OPS-14, not deleted).
@@ -599,6 +612,7 @@ impl JournalReader {
         // says it is.
         let mut succeeded: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
         let mut last_outcome = None;
+        let mut landed: Vec<crate::plan::Landing> = Vec::new();
 
         for record in &records[1..] {
             match record {
@@ -615,6 +629,14 @@ impl JournalReader {
                 } => {
                     completed.insert(*step_index);
                     succeeded.insert(*step_index, matches!(outcome, StepOutcome::Succeeded));
+                }
+                JournalRecord::Landed { step_index, dest } => {
+                    landed
+                        .retain(|landing: &crate::plan::Landing| landing.step_index != *step_index);
+                    landed.push(crate::plan::Landing {
+                        step_index: *step_index,
+                        dest: dest.clone(),
+                    });
                 }
                 JournalRecord::JobFinished { outcome, .. } => {
                     last_outcome = Some(*outcome);
@@ -650,10 +672,13 @@ impl JournalReader {
             .collect();
         unsuccessful_steps.sort_unstable();
 
+        let mut plan = plan.clone();
+        landed.sort_by_key(|landing| landing.step_index);
+        plan.landed = landed;
         Ok(Some(RecoveryReport {
             job_id: *job_id,
             kind: *kind,
-            plan: plan.clone(),
+            plan,
             incomplete_steps,
             orphaned_partials,
             unsuccessful_steps,
@@ -702,6 +727,44 @@ mod tests {
             outcome: JobOutcome::Cancelled,
             finished_at: Timestamp::EPOCH,
         }
+    }
+
+    /// A `Landed` record is folded into the reported plan's
+    /// `Plan::landed` (the last one per step wins); a journal without one
+    /// -- every journal written before the record existed -- reports none.
+    #[test]
+    fn landed_records_are_folded_into_the_reported_plan() {
+        let dir = TempDir::new().unwrap();
+        let mut journal = Journal::open(JobId(3), dir.path()).unwrap();
+        journal.append(&started(3)).unwrap();
+        for dest in [test_vpath(2), test_vpath(3)] {
+            journal
+                .append(&JournalRecord::Landed {
+                    step_index: 0,
+                    dest,
+                })
+                .unwrap();
+        }
+        let mut other = Journal::open(JobId(4), dir.path()).unwrap();
+        other.append(&started(4)).unwrap();
+        let reports = JournalReader::scan(dir.path()).unwrap();
+        let landed = |job: u64| {
+            reports
+                .iter()
+                .find(|report| report.job_id == JobId(job))
+                .unwrap()
+                .plan
+                .landed
+                .clone()
+        };
+        assert_eq!(
+            landed(3),
+            vec![crate::plan::Landing {
+                step_index: 0,
+                dest: test_vpath(3),
+            }]
+        );
+        assert!(landed(4).is_empty());
     }
 
     /// T-10.2.1: a kill that lands inside the `write(2)` of a batch leaves

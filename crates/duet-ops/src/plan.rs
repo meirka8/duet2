@@ -13,6 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use duet_types::VPath;
+
 use crate::anchor::DeviceAnchor;
 use crate::conflict::ConflictPolicy;
 use crate::step::Step;
@@ -143,6 +145,63 @@ pub struct Plan {
     /// existed.
     #[serde(default)]
     pub anchors: Vec<DeviceAnchor>,
+    /// The items the planner gave another name because an earlier item of
+    /// the same job wanted the same one: a copy or move from a flat list
+    /// (search results, the branch view) whose items come from different
+    /// folders, all into one (see `crate::planner`, "Items with the same
+    /// name"). Each entry's `dest` is already the destination of the steps
+    /// for that item, so a resume or a re-run, which run steps out of this
+    /// plan, uses the same name. `renamed.len()` is the count a dialog
+    /// shows; the job's report lists each entry whose item was carried
+    /// over ([`crate::JobReport::renamed`]). Empty in journals written
+    /// before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed: Vec<SameNameRename>,
+    /// Destinations written by an earlier run of this job -- the steps a
+    /// resume found done or a re-run did not redo -- that share a name
+    /// (compared without case) with a destination this plan writes. The
+    /// executor never overwrites one of them, whatever the conflict policy
+    /// says, exactly as it never overwrites what the same run wrote (see
+    /// `crate::executor`, "A job never overwrites its own output"). Filled
+    /// in by `rerun::rebuild_subset`; empty for a fresh plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claimed: Vec<VPath>,
+    /// Where an earlier run of this plan put a step's output under another
+    /// name than the step's own, because a conflict answer (`AutoRename`,
+    /// `RenameTarget`) chose one: read back from the journal's
+    /// [`crate::JournalRecord::Landed`] records by the recovery scan. A
+    /// resume checks such a step at its alternate, and points the steps
+    /// that follow it (its `SetMeta`, `Verify`, a `Link` to it) there.
+    /// Empty for a fresh plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landed: Vec<Landing>,
+}
+
+/// A step's output published under an alternate name -- see
+/// [`Plan::landed`] and [`crate::JobReport::landed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landing {
+    /// The step, by its index in the plan it belongs to.
+    pub step_index: u32,
+    /// Where its output went instead of its planned destination.
+    pub dest: VPath,
+}
+
+/// One item the planner renamed because another item of the same job
+/// wanted the same name -- see [`Plan::renamed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SameNameRename {
+    /// The item as the user selected it.
+    pub source: VPath,
+    /// The name it would have had: the destination folder joined with its
+    /// own name, which an earlier item of the job takes.
+    pub requested: VPath,
+    /// Where it goes instead (`mod (2).rs`, the `AutoRename` numbering).
+    pub dest: VPath,
+    /// The sentence the job's report shows for it, e.g. "/p/b/mod.rs was
+    /// copied as "mod (2).rs": another item in this job is also named
+    /// "mod.rs"".
+    pub note: String,
 }
 
 impl Plan {
@@ -157,7 +216,17 @@ impl Plan {
             totals,
             options,
             anchors: Vec::new(),
+            renamed: Vec::new(),
+            claimed: Vec::new(),
+            landed: Vec::new(),
         }
+    }
+
+    /// The same plan, listing the items its planner renamed (see
+    /// [`Plan::renamed`]).
+    pub fn with_renamed(mut self, renamed: Vec<SameNameRename>) -> Self {
+        self.renamed = renamed;
+        self
     }
 
     /// The same plan, guarded by `anchors` (see [`Plan::anchors`]).
@@ -277,6 +346,32 @@ mod tests {
         let json = r#"{"steps":[],"totals":{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0},"options":{"default_conflict":"Skip","verify":false}}"#;
         let plan: Plan = serde_json::from_str(json).expect("an old journal's plan still loads");
         assert_eq!(plan.options.durability, Durability::Batched);
+    }
+
+    /// A plan journaled before items of the same name were renamed, earlier
+    /// runs claimed and alternate landings recorded loads with all three
+    /// empty -- and a plan that has none writes none of the three fields.
+    #[test]
+    fn a_plan_journaled_before_renamed_claimed_and_landed_existed_loads_empty() {
+        let json = r#"{"steps":[],"totals":{"dirs":0,"files":0,"bytes":0,"hardlinks_preserved":0},"options":{"default_conflict":"Skip","verify":false,"durability":"Batched"},"anchors":[]}"#;
+        let plan: Plan = serde_json::from_str(json).expect("an old journal's plan still loads");
+        assert!(plan.renamed.is_empty() && plan.claimed.is_empty() && plan.landed.is_empty());
+        let written = serde_json::to_string(&plan).unwrap();
+        assert!(
+            !written.contains("renamed")
+                && !written.contains("claimed")
+                && !written.contains("landed"),
+            "{written}"
+        );
+        let mut with_all = plan.clone();
+        with_all.claimed = vec![vpath("/dst/a.bin")];
+        with_all.landed = vec![Landing {
+            step_index: 0,
+            dest: vpath("/dst/a (2).bin"),
+        }];
+        let round_tripped: Plan =
+            serde_json::from_str(&serde_json::to_string(&with_all).unwrap()).unwrap();
+        assert_eq!(round_tripped, with_all);
     }
 
     #[test]

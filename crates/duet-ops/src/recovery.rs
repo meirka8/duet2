@@ -93,7 +93,7 @@ use crate::step::Step;
 /// discard), but it's a safe no-op rather than a panic if they do.
 pub fn plan_from_recovery(report: &RecoveryReport) -> Plan {
     let redo: std::collections::BTreeSet<u32> = report.incomplete_steps.iter().copied().collect();
-    crate::rerun::rebuild_subset(&report.plan, redo)
+    crate::rerun::rebuild_subset(&report.plan, redo, &[])
 }
 
 /// What [`prepare_resume`] decided about an interrupted job.
@@ -142,7 +142,19 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
         let Some(step) = report.plan.steps.get(index as usize) else {
             continue;
         };
-        if already_took_effect(fs, step).await {
+        // A step the journal says was published under an alternate name
+        // (`Plan::landed`) is looked for there.
+        let at_alternate = report
+            .plan
+            .landed
+            .iter()
+            .rfind(|landing| landing.step_index == index)
+            .map(|landing| {
+                let mut step = step.clone();
+                step.set_written_path(landing.dest.clone());
+                step
+            });
+        if already_took_effect(fs, at_alternate.as_ref().unwrap_or(step)).await {
             already_applied.push(index);
         } else {
             redo.insert(index);
@@ -209,7 +221,7 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
 
     let redo_list: Vec<u32> = redo.iter().copied().collect();
     Ok(ResumePlan {
-        plan: crate::rerun::rebuild_subset(&report.plan, redo),
+        plan: crate::rerun::rebuild_subset(&report.plan, redo, &[]),
         redo: redo_list,
         already_applied,
     })

@@ -27,6 +27,10 @@
 //! - [`privileged`] -- the cases that need root: a loop-device filesystem
 //!   and `dm-flakey`. `#[ignore]`d in an ordinary run and run by CI's
 //!   `data-safety (privileged)` job; see that module.
+//! - [`same_name`] -- items of the same name from different folders (a
+//!   flat list: search results, the branch view) carried into one: each
+//!   arrives under a name of its own, and a job never overwrites what it
+//!   wrote itself.
 //! - [`unmount`] -- a drive unmounted under a job: the device guard stops
 //!   it, and nothing lands on the filesystem underneath the mount point.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
@@ -43,6 +47,7 @@ mod harness;
 mod model;
 mod permissions;
 mod privileged;
+mod same_name;
 mod scenarios;
 mod sigkill_matrix;
 mod sigkill_sweep;
