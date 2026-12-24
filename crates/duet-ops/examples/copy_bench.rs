@@ -19,7 +19,8 @@
 //!
 //! Usage:
 //!   cargo run -p duet-ops --release --example copy_bench -- copy <src-file-or-dir> <dest-dir> [--verify] [--durability none|batched|per_file] [--no-syncfs] [--concurrency N]
-//!     (COPY_BENCH_STATE_DIR=<dir> puts the job's journal where production would, e.g. under $HOME)
+//!     (COPY_BENCH_STATE_DIR=<dir> puts the job's journal where production would, e.g. under $HOME;
+//!      COPY_BENCH_OVERWRITE=1 copies with "overwrite all", for a copy over an existing tree)
 //!   cargo run -p duet-ops --release --example copy_bench -- journal <state-dir> <records>
 //!
 //! Results are recorded in `docs/perf-baseline.md`.
@@ -124,7 +125,13 @@ fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
             PlanOptions {
                 verify,
                 durability,
-                ..PlanOptions::default()
+                // `COPY_BENCH_OVERWRITE=1`: copy over an existing tree with
+                // "overwrite all" (every file then takes the replace path).
+                default_conflict: if std::env::var_os("COPY_BENCH_OVERWRITE").is_some() {
+                    duet_ops::ConflictPolicy::Overwrite
+                } else {
+                    PlanOptions::default().default_conflict
+                },
             },
             &CancelToken::new(),
         )

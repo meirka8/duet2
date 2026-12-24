@@ -74,6 +74,11 @@ pub struct FoldCaseFs {
     /// `EIO`, as a remote rename whose reply was lost.
     pub lose_first_reply: bool,
     lost: std::sync::atomic::AtomicBool,
+    /// The first rename into a [`NOCASE`] folder happens and then reports
+    /// "already exists", as NFS answers a retransmitted rename whose first
+    /// try did it.
+    pub retransmit_first_rename: bool,
+    retransmitted: std::sync::atomic::AtomicBool,
 }
 
 impl FoldCaseFs {
@@ -145,6 +150,18 @@ impl FileSystem for FoldCaseFs {
         LocalFs.rename(&fold(from), &fold(to), flags).await?;
         self.renames
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.retransmit_first_rename
+            && to.inner().as_str().contains(&format!("/{NOCASE}/"))
+            && !to.inner().as_str().contains(".duet-partial")
+            && !self
+                .retransmitted
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Box::new(VfsError::new(
+                ErrorKind::Conflict,
+                "exists (answer to a retransmitted rename)",
+            )));
+        }
         if self.lose_first_reply
             && to.inner().as_str().contains(&format!("/{NOCASE}/"))
             && !to.inner().as_str().contains(".duet-partial")
@@ -346,6 +363,30 @@ fn run(
         )
         .await
     })
+}
+
+/// Of two twins `a` and `b` (sources) planned to `a_dest` and another
+/// name, which one won and which was refused -- read from the one
+/// `Conflict` failure in `report`. Copies of a batch start as tasks of
+/// their own, so either may publish first.
+#[track_caller]
+fn winner_and_loser<'p>(
+    report: &duet_ops::JobReport,
+    a: &'p Path,
+    a_dest: &Path,
+    b: &'p Path,
+) -> (&'p Path, &'p Path) {
+    let refused: Vec<_> = report
+        .errors
+        .iter()
+        .filter(|e| e.kind == ErrorKind::Conflict)
+        .collect();
+    assert_eq!(refused.len(), 1, "exactly one twin is refused: {report:?}");
+    if real(refused[0].path.as_ref().expect("a refusal names its path")) == a_dest {
+        (b, a)
+    } else {
+        (a, b)
+    }
 }
 
 fn content(tree: &Tree, path: &Path) -> Option<(u64, [u8; 32])> {
@@ -1065,18 +1106,13 @@ fn nfc_and_nfd_twins_on_a_normalising_folder_never_replace_each_other() {
         let before = world.capture();
         let report = run(Arc::clone(&fs), &world, 1, kind, plan, 1, None);
         let context = format!("{kind:?}");
-        let refused: Vec<_> = report
-            .errors
-            .iter()
-            .filter(|e| e.kind == ErrorKind::Conflict)
-            .collect();
-        assert_eq!(refused.len(), 1, "{context}: {report:?}");
+        let (winner, loser) = winner_and_loser(&report, &a, &dst.join("caf\u{e9}.txt"), &b);
         let after = world.capture();
-        assert_holds(&after, &dst.join("caf\u{e9}.txt"), &before, &a);
+        assert_holds(&after, &dst.join("caf\u{e9}.txt"), &before, winner);
         assert_eq!(
-            after.get(&b),
-            before.get(&b),
-            "{context}: b keeps its source"
+            after.get(loser),
+            before.get(loser),
+            "{context}: the refused twin keeps its source"
         );
         check_no_content_lost(&before, &after, &[]).unwrap();
     }
@@ -1111,7 +1147,8 @@ fn a_published_copy_whose_flush_failed_is_still_never_replaced() {
     ))
     .unwrap();
     let before = world.capture();
-    // One copy at a time: `a` publishes (and fails its flush) first.
+    // Whichever copy publishes first fails its flush; the other twin must
+    // be refused, so the protected content is the first one's.
     let report = run(Arc::clone(&fs), &world, 1, JobKind::Copy, plan, 1, None);
     assert!(
         report
@@ -1120,8 +1157,10 @@ fn a_published_copy_whose_flush_failed_is_still_never_replaced() {
             .any(|e| e.kind == ErrorKind::Conflict && e.message.contains("already written")),
         "{report:?}"
     );
+    let (winner, loser) = winner_and_loser(&report, &a, &dst.join("README.md"), &b);
     let after = world.capture();
-    assert_holds(&after, &dst.join("readme.md"), &before, &a);
+    assert_holds(&after, &dst.join("readme.md"), &before, winner);
+    assert_eq!(after.get(loser), before.get(loser));
     check_no_content_lost(&before, &after, &[]).unwrap();
 }
 
@@ -1916,12 +1955,12 @@ fn a_rename_whose_reply_was_lost_still_protects_what_it_published() {
     .unwrap();
     let before = world.capture();
     let report = run(fs, &world, 1, JobKind::Copy, plan, 1, None);
-    assert!(
-        report.errors.iter().any(|e| e.kind == ErrorKind::Conflict),
-        "the second twin must be refused: {report:?}"
-    );
+    // The first rename into the folder -- whichever twin's it was -- took
+    // effect and reported EIO; the other twin is refused.
+    let (winner, loser) = winner_and_loser(&report, &a, &dst.join("README.md"), &b);
     let after = world.capture();
-    assert_holds(&after, &dst.join("readme.md"), &before, &a);
+    assert_holds(&after, &dst.join("readme.md"), &before, winner);
+    assert_eq!(after.get(loser), before.get(loser));
 }
 
 /// Two hard links of one file, moved on one device under case-twin names:
@@ -1963,4 +2002,42 @@ fn hard_linked_twins_share_an_inode_and_the_refused_one_takes_nothing_back() {
     assert_holds(&after, &dst.join("readme.md"), &before, &a);
     assert_eq!(after.get(&c), before.get(&c), "c keeps its source");
     check_no_content_lost(&before, &after, &[]).unwrap();
+}
+
+/// NFS answers a retransmitted rename whose first try did it with "already
+/// exists". The job looks before believing it: its own entry is at the
+/// destination and gone from the source, so the step is done -- not
+/// failed, and not taken back as "nothing happened".
+#[test]
+fn a_rename_answered_exists_after_it_took_effect_is_recognised_as_done() {
+    for kind in [JobKind::Copy, JobKind::Move] {
+        let world = World::new();
+        let a = world.root.join("a/README.md");
+        write_file(&a, &pattern(81, 3000));
+        let dst = world.root.join(NOCASE);
+        std::fs::create_dir_all(&dst).unwrap();
+        let fs = Arc::new(FoldCaseFs {
+            retransmit_first_rename: true,
+            ..FoldCaseFs::default()
+        });
+        let sources = [vp(&a)];
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let plan = block_on(async {
+            if kind == JobKind::Move {
+                plan_move(&*fs, &sources, &vp(&dst), options, &CancelToken::new()).await
+            } else {
+                plan_copy(&*fs, &sources, &vp(&dst), options, &CancelToken::new()).await
+            }
+        })
+        .unwrap();
+        let before = world.capture();
+        let report = run(fs, &world, 1, kind, plan, 1, None);
+        assert!(report.errors.is_empty(), "{kind:?}: {report:?}");
+        let after = world.capture();
+        assert_holds(&after, &dst.join("readme.md"), &before, &a);
+        check_no_content_lost(&before, &after, &[]).unwrap();
+    }
 }

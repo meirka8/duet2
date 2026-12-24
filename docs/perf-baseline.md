@@ -177,3 +177,20 @@ Same corpus, same machine, `origin/main` (3eb188b) and this tree built in releas
 | per_file | 8 | 0.309 s | 0.318 s | +2.9% |
 
 No measurable regression: the concurrency-1 runs spread by ±15% between identical runs on this machine, the concurrency-8 ones by ±5%. The remaining cost is one bare `statx` per published file. A re-run's first conflict also identifies every entry the earlier run wrote (one bare `statx` each, once per run); `data_safety::same_name::a_rerun_into_a_folder_full_of_the_users_files_is_not_quadratic` bounds a 2 000-conflict re-run over 2 000 claimed files (1.4 s, with the copy itself).
+
+### Overwrite-all over an existing tree (same-name fix, fourth round)
+
+The replace path -- every file of a copy onto an existing tree under "overwrite all" -- takes a turn so that two names a filesystem folds into one entry never both replace a file that was there. A single per-job turn serialised those copies; the code review measured 10 000 × 4 KiB onto tmpfs over an existing tree at concurrency 8: none +64%, per_file +71%, batched +23%. The turn is now keyed by the destination folder's identity and the name's digits and punctuation (`executor::replace_turn`), which every folding of one name shares.
+
+`copy_bench copy` with `COPY_BENCH_OVERWRITE=1` (destination populated by a first copy), concurrency 8, tmpfs, median of 6 interleaved runs; `main` is `origin/main` 865a5c0, "per job" is 7138abb, "per folder + name" is this tree:
+
+| durability | overwrite all | `main` | per job | per folder + name |
+|---|---|---|---|---|
+| none | yes | 0.356 s | 0.522 s (+47%) | 0.374 s (+5%) |
+| batched | yes | 0.652 s | 0.790 s (+21%) | 0.675 s (+3%) |
+| per_file | yes | 0.359 s | 0.599 s (+67%) | 0.374 s (+4%) |
+| none | no (empty destination) | 0.304 s | 0.306 s | 0.317 s (+4%) |
+| batched | no | 0.605 s | 0.630 s | 0.631 s (+4%) |
+| per_file | no | 0.308 s | 0.312 s | 0.319 s (+4%) |
+
+Within the ±5% this machine spreads by between identical runs. The corpus's names differ in digits (`f00001` …); a folder of names that differ only in letters (`notes.txt`, `todo.txt`) shares turns and replaces those files one at a time.

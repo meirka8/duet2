@@ -621,11 +621,28 @@ keeps its source. What is left:
   and both replaced it, so the second replaced the first item's copy and
   a move removed both sources. Every replacing call of a job (overwrite,
   overwrite-if-older/-size, the remove-and-create of a link, symlink or
-  folder) now runs one at a time under a per-job lock, after checking
-  again that what is in the way is not the job's own: one twin replaces
-  the user's file, the other is refused. Prompts are never held under it,
-  and the ordinary no-replace publish takes no lock. Not covered: another
-  program creating entries in the destination while the job runs.
+  folder) now waits for a turn shared by every name the destination could
+  fold into one entry -- keyed by the destination folder's identity and
+  the name's digits and punctuation -- and checks again under it that
+  what is in the way is not the job's own: one twin replaces the user's
+  file, the other is refused. Prompts are never held under it, and the
+  ordinary no-replace publish takes no lock. Not covered: another program
+  creating entries in the destination while the job runs.
+- **Overwriting names that differ only in letters waits.** Under "overwrite
+  all", files of one folder whose names have the same digits and
+  punctuation (`notes.txt`, `todo.txt`) replace one at a time; names that
+  differ in a digit (`IMG_0001.jpg`, `IMG_0002.jpg`) replace in parallel.
+  Measured level with `main` on 10 000 numbered files
+  (`docs/perf-baseline.md`); on a remote backend (later), each overwriting
+  publish that shares a turn costs one round trip in series.
+- **Replacing a link, symlink or folder removes first.** Overwriting with a
+  hard link, a symlink or a folder removes what is there and then creates
+  the new entry -- two calls, so another program can create something in
+  between (the create then fails and the step is reported failed), and a
+  crash in between leaves neither. A file copy's overwrite is a single
+  atomic rename. Making the other three atomic (create at a temporary
+  sibling, rename over) needs a journaled temporary name so recovery can
+  clean it up; not done.
 - **A failed rename whose effect is unknown keeps its entry protected.** A
   rename (or hard link) that fails with an error that does not prove
   nothing happened -- an I/O error, a timeout, a retryable error, as from
