@@ -1062,3 +1062,63 @@ proptest::proptest! {
         });
     }
 }
+
+/// T-6.1.4 review (container identity): a mounted zip rewritten in place
+/// at the same size (one byte flipped at 3/4, inside the member data) must
+/// not read as wrong bytes: every member read checks the container is
+/// still the indexed file. The mtime is moved on by 2 s, as the kernel's
+/// coarse timestamp clock could otherwise leave it unchanged within one
+/// test.
+#[tokio::test]
+async fn a_zip_changed_after_mounting_fails_retryable_not_wrong_bytes() {
+    use std::os::unix::fs::FileExt;
+    let stored: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    let deflated: Vec<u8> = (0..60_000u32).map(|i| (i * 7 % 253) as u8).collect();
+    let w = World::plain();
+    let file = w.dir.path().join("t.zip");
+    std::fs::write(
+        &file,
+        zip(&[
+            M::file("stored.bin", &stored),
+            M::file("deflated.bin", &deflated).deflated(),
+        ]),
+    )
+    .unwrap();
+    let container = VPath::local(UnixPathBuf::from_os_lossy(file.as_os_str()).unwrap());
+    let root = nested("zip", container);
+    let _tab = w.table.mount(root.mount(), "tab").await.unwrap();
+    // A read before the change, so both member kinds were opened once.
+    for (name, want) in [("stored.bin", &stored), ("deflated.bin", &deflated)] {
+        let mut r = w.vfs.open_read(&root.join(name).unwrap()).await.unwrap();
+        let mut v = Vec::new();
+        r.read_to_end(&mut v).await.unwrap();
+        assert!(&v == want, "{name}");
+    }
+    let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    let len = f.metadata().unwrap().len();
+    let at = len * 3 / 4;
+    let mut b = [0u8; 1];
+    std::fs::File::open(&file)
+        .unwrap()
+        .read_exact_at(&mut b, at)
+        .unwrap();
+    f.write_all_at(&[b[0] ^ 0x5a], at).unwrap();
+    let m = f.metadata().unwrap().modified().unwrap();
+    f.set_modified(m + std::time::Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), len, "same size");
+    for name in ["stored.bin", "deflated.bin"] {
+        let err = w
+            .vfs
+            .open_read(&root.join(name).unwrap())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name}: read the changed archive"));
+        assert_eq!(err.kind(), ErrorKind::Retryable, "{name}: {err}");
+        assert!(
+            err.to_string()
+                .contains("the archive changed since it was opened"),
+            "{name}: {err}"
+        );
+    }
+}

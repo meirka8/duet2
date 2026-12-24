@@ -22,6 +22,12 @@
 /// grew the process by ~590 MiB, a lower bound. Formats with larger
 /// locators add to it (a 32-byte zip locator: ~50 MB at 2M files). Lower
 /// the limits to lower that ceiling.
+///
+/// Format-specific tables have fixed caps of their own on top: the tar
+/// family keeps at most 1 000 000 sparse-map entries per archive (24 bytes
+/// each, 24 MB; `tar::MAX_SPARSE_TOTAL`), at most 16 MiB of gzip
+/// checkpoint windows and 8192 checkpoints, and decoder memory is
+/// budgeted per mount (`tar::TarFormat::decoder_memory`, 512 MiB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchiveLimits {
     /// Members (files, directories, links, and the format's own special

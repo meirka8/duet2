@@ -1434,3 +1434,103 @@ panels switch to the router (B5); until then none of this is visible.
 - **A member whose local header disagrees with the central directory**
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
+
+## T-6.1.4: what the tar family does not do yet
+
+**Found during:** T-6.1.4 (branch `feature/phase-6-tar-family`,
+2026-12-24, Phase 6 plan B7). Not visible in the app until the panels
+switch to the router (B5).
+
+- **Solid streams: what the spill cache covers, and what not.**
+  zstd frames, xz blocks and bzip2 streams are the only places those
+  decoders can restart, and `tar --zstd`/`zstd -T`, single-threaded `xz`
+  and plain `bzip2` write one of each, so such an archive has a single
+  checkpoint. Multi-frame zstd (`pzstd`, the seekable format), multi-block
+  xz (`xz -T0`, the default since xz 5.6; `pixz`), multi-stream bzip2
+  (`pbzip2`) and every gzip (zran-style checkpoints) are random access and
+  need no spill. For a solid stream, when the mount table has a spill
+  directory: the indexing pass keeps the **last 512 MiB** of the
+  decompressed stream (from 16 MiB on) in a private scratch file (the
+  tail ring), so members there read with no decompression; and a member
+  outside the ring of **1 MiB to 256 MiB** is spilled when it is read
+  *again* -- after a backward seek in a stream, or by a second stream --
+  as that read decodes it (at most **512 MiB and 128 files per mount**,
+  least recently used evicted); later reads and backward seeks in it come
+  from the spill. A plain forward read of every member (a copy-out)
+  spills nothing. **Still slow:** the first read of a member before the
+  ring decompresses from the start of the stream (forward reads reuse the
+  decoder, so reading in order stays O(n)), and so does the second (it
+  fills the spill); a member under 1 MiB or over 256 MiB outside the ring,
+  or one evicted, is decompressed again on each backward jump; with no
+  spill directory (`$XDG_CACHE_HOME` and `$HOME` unset) or no budget left,
+  nothing is spilled, and a spill whose write fails is dropped (reads go
+  on from the decoder). The caps are `TarFormat::spill`, not yet in
+  `settings.toml`.
+- **Cached tail rings can starve spill copies.** A ring (up to 512 MiB)
+  stays in the spill budget as long as its index is in the mount table's
+  index cache (8 entries), and the table's "make room" step only deletes
+  its own spill copies, not rings: with several large solid archives
+  browsed, a remote archive that must be copied locally can fail for want
+  of budget. Follow-up: let the index cache drop index-held scratch files
+  under a budget shortfall.
+- **The archive changing under a live mount.** Every member read checks
+  that the container is still the file that was indexed (size, mtime,
+  device, inode) and fails `Retryable` ("the archive changed since it was
+  opened") otherwise, for every format. Not detected: a rewrite at the
+  same size and inode within one tick of the kernel's coarse timestamp
+  clock (a few milliseconds) after the archive was indexed; a rewrite
+  while a member stream is already reading; reads served wholly from a
+  member spill or the tail ring, which return the indexed (original)
+  bytes without opening the container; and a rename-replace between the
+  check and the open (the check is a `stat` by path followed by an open by
+  path; closing that needs an `fstat` of the opened handle, i.e. a
+  handle-metadata API in `duet-vfs`). For the undetected cases compressed
+  members are caught only by a codec check the read reaches (a gzip
+  member's CRC is checked only when the read decodes the whole member
+  from its start, zstd/xz/bzip2 checks at the end of each frame, block or
+  bzip2 block; plain tar and stored data have none). The check costs one
+  `stat` per member open (a round trip on a remote filesystem, T-7).
+- **Decoder memory.** Member reads charge their dictionary (xz, at most
+  128 MiB a block) or window (zstd, at most 128 MiB) to a per-mount
+  budget of 512 MiB before allocating it; reads beyond it wait (idle
+  decoders are evicted first) and fail `Retryable` after 10 s. bzip2 and
+  gzip decoders (~4 MiB, ~50 KiB) are not counted. Decoders holding more
+  than 64 MiB are not kept idle.
+- **The seek index is kept in memory, not on disk.** It is part of the
+  archive's index, so the mount table's index cache keeps it across
+  teardown (re-entering an archive re-walks nothing), but a restart of
+  Duet indexes a compressed tar again.
+- **Indexing a compressed tar decompresses all of it once** (a tar has
+  no directory; its headers are between the members), on the blocking
+  pool, cancellable. A 2 GiB `.tar.zst` takes ~1.9 s, a 100k-member
+  100 MB `.tar.xz` ~0.7 s (release); the panel shows nothing until it is
+  done (progress reporting comes with B5).
+- **Checkpoint memory.** gzip checkpoints keep a 32 KiB window each,
+  at most 16 MiB of windows per archive (about 512; a 2 GiB `.tar.gz` has
+  one every ~4 MiB). Each archive keeps at most 8192 checkpoints.
+- **Absolute member names are refused, not stripped.** `tar -P`
+  archives (`/etc/passwd`) list without those members (GNU tar strips the
+  leading `/` on extraction instead). They are recorded as rejected.
+- **Hard links** become second names for the earlier file member (same
+  bytes). A hard link to a later member, to a directory or link, or to a
+  name that was rejected is left out (`BadLinkTarget`). A hard link to
+  `a` after `a` was replaced by a symlink or a directory still reads the
+  earlier *file*'s bytes (`tar x` would link the replacement). Hard-link
+  targets with a leading `/` are refused (GNU tar strips the `/`).
+- **Not supported:** multi-volume archives (`M` members are refused),
+  `.tar.Z` (LZW `compress`) and `.tar.lz`/`.tar.lzma`, xz blocks with more
+  than one pre-filter, zstd frames with windows over 128 MiB
+  (`zstd --long=31`), xz dictionaries over 128 MiB, legacy (pre-v0.8)
+  zstd frames.
+- **Global PAX headers** apply their times and ids only; a global
+  `path`, `linkpath` or `size` is ignored (it would rename or resize every
+  member).
+- **Probing:** a `.tar.bz2` is recognised by its extension only (a bzip2
+  block must be complete before anything decompresses), and a zstd file
+  whose window is over 8 MiB is recognised by its extension only (the
+  probe does not allocate more than that).
+- **Sparse members** (old GNU `S`, PAX 0.0/0.1/1.0) list with their real
+  size and read with zeros in the holes; a sparse file of more than 1000:1
+  holes to data past 64 MiB is refused as a decompression bomb, like any
+  other member (copying it out would write that many zeros). An archive
+  may hold at most 1 000 000 sparse-map entries in all.
