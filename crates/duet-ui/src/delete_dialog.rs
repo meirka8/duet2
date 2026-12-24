@@ -106,6 +106,7 @@ use gpui::{
 
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::dialog_job::report_job_outcome;
+use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
 use crate::workspace::{NoticeLevel, Workspace};
 
 // This dialog's own three actions. Enter/Escape are the same
@@ -205,6 +206,8 @@ pub(crate) struct DeleteDialogState {
     /// The cancel token of the request running on the core runtime, if
     /// any. Cancelled by [`Self::cancel`] and when the dialog is dropped.
     in_flight: Option<CancelToken>,
+    /// T-6.1.13: the flat listing the targets come from, if any.
+    flat: Option<FlatSource>,
 }
 
 impl Drop for DeleteDialogState {
@@ -307,7 +310,41 @@ impl DeleteDialogState {
             state_dir,
             write_protected: None,
             in_flight: None,
+            flat: None,
         }
+    }
+
+    /// T-6.1.13: the targets come from this flat listing -- see
+    /// `crate::flat_source`. The title then names a single target by its
+    /// path, and lists where several come from.
+    pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
+        self.flat = flat;
+    }
+
+    /// The headline: a flat listing's single target is named by its path.
+    fn headline(&self) -> String {
+        match self
+            .flat
+            .as_ref()
+            .and_then(|flat| single_name(&flat.root, &self.targets))
+        {
+            Some(name) if self.permanent => format!("Delete \u{201c}{name}\u{201d} permanently?"),
+            Some(name) => format!("Move \u{201c}{name}\u{201d} to trash?"),
+            None => delete_title(self.targets.len(), self.permanent),
+        }
+    }
+
+    /// Where a flat listing's targets come from, and whether it is still
+    /// listing (see `crate::flat_source::scope_lines`).
+    pub(crate) fn scope_lines(&self) -> Vec<String> {
+        let Some(flat) = &self.flat else {
+            return Vec::new();
+        };
+        let mut lines = scope_lines(&flat.root, &self.targets);
+        if flat.still_listing {
+            lines.push(STILL_LISTING.to_string());
+        }
+        lines
     }
 
     /// Switches the dialog to the write-protected prompt, Skip focused.
@@ -340,6 +377,12 @@ impl DeleteDialogState {
         &self.targets
     }
 
+    /// A request (planning, enqueueing) is running.
+    #[cfg(test)]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn permanent(&self) -> bool {
         self.permanent
@@ -357,7 +400,7 @@ impl DeleteDialogState {
 
     #[cfg(test)]
     pub(crate) fn title_text(&self) -> String {
-        delete_title(self.targets.len(), self.permanent)
+        self.headline()
     }
 
     /// The files the write-protected prompt is asking about, or `None`
@@ -451,6 +494,7 @@ impl DeleteDialogState {
             self.queue.clone(),
             state_dir,
             cancel.clone(),
+            self.flat.clone(),
         );
         self.await_request(rx, cancel, cx);
     }
@@ -847,7 +891,8 @@ impl Render for DeleteDialogState {
                     this.move_write_protected_focus(false, cx)
                 }));
         }
-        let title = delete_title(self.targets.len(), self.permanent);
+        let title = self.headline();
+        let scope = self.scope_lines();
         let mode_line = if self.permanent_forced {
             "Permanent delete (Shift+Del) \u{2014} the trash is bypassed.".to_string()
         } else {
@@ -865,6 +910,13 @@ impl Render for DeleteDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .children(scope.into_iter().map(|line| {
+                div()
+                    .text_size(px(11.))
+                    .min_w(px(0.))
+                    .text_color(tokens.color.statusbar_fg)
+                    .child(line)
+            }))
             .child(
                 div()
                     .text_size(px(11.))
@@ -924,9 +976,15 @@ pub(crate) fn spawn_delete_job(
     queue: Arc<QueueManager>,
     state_dir: PathBuf,
     cancel: CancelToken,
+    flat: Option<FlatSource>,
 ) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
+        // T-6.1.13: a flat listing's folders are checked first.
+        if let Err(message) = check_flat(flat, &targets).await {
+            let _ = tx.send(Err(message));
+            return;
+        }
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let outcome = match resolve_delete_mode(permanent).await {
             Ok(mode) => {

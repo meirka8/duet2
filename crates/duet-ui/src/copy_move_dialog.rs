@@ -128,7 +128,10 @@ use gpui::{
     div, px,
 };
 
+use gpui::prelude::FluentBuilder as _;
+
 use crate::file_table::{FileTableDelegate, local_vpath};
+use crate::flat_source::{FlatSource, STILL_LISTING, check_flat};
 use crate::workspace::Workspace;
 
 // This dialog's own options -- see the module doc comment's "Catching
@@ -303,6 +306,9 @@ pub(crate) struct CopyMoveDialogState {
     /// [`ConflictChoice::Ask`]. See the module doc comment's "What this
     /// dialog deliberately does not do" section.
     conflict_resolver: Arc<dyn ConflictResolver>,
+    /// T-6.1.13: set when the sources come from a flat listing (a branch
+    /// view or fed search results) -- see `crate::flat_source`.
+    flat: Option<FlatSource>,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
     /// as this view exists -- dropped (and the subscription cancelled)
     /// when `Workspace` sets `copy_move_dialog` back to `None`.
@@ -346,8 +352,16 @@ impl CopyMoveDialogState {
             queue,
             state_dir,
             conflict_resolver,
+            flat: None,
             _subscriptions,
         }
+    }
+
+    /// T-6.1.13: the sources come from this flat listing: the folders
+    /// between it and each source are checked before planning, and the
+    /// dialog says when the listing is not complete yet.
+    pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
+        self.flat = flat;
     }
 
     /// Test-only: exposes `kind`/`sources`/`destination`'s live text so
@@ -512,9 +526,14 @@ impl CopyMoveDialogState {
         let queue = self.queue.clone();
         let workspace = self.workspace.clone();
         let this_entity = cx.entity();
+        let flat = self.flat.clone();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
+            if let Err(message) = check_flat(flat, &sources).await {
+                let _ = tx.send(Err(message));
+                return;
+            }
             let cancel = CancelToken::new();
             let plan_result = match kind {
                 JobKind::Copy => {
@@ -608,6 +627,17 @@ impl Render for CopyMoveDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .when(
+                self.flat.as_ref().is_some_and(|f| f.still_listing),
+                |this| {
+                    this.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(tokens.color.warning_fg)
+                            .child(STILL_LISTING),
+                    )
+                },
+            )
             .child(Input::new(&self.destination))
             .child(
                 div()

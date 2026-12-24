@@ -92,6 +92,8 @@ use crate::view_mode::{
     THUMB_CELL_WIDTH, THUMB_ICON_PX, ViewMode,
 };
 
+mod branch;
+
 /// `RowText::icon` for a row with no icon (icons disabled).
 const ICON_NONE: u32 = u32::MAX;
 /// `RowText::icon` for a row whose icon couldn't be assigned yet because
@@ -951,6 +953,82 @@ impl FileTableDelegate {
         }
         // After the cursor: moving it ends a range session.
         self.range_anchor = anchor_name.and_then(|name| self.model_row_of(&name));
+    }
+
+    /// T-6.1.13: adds a streamed batch to the listing without disturbing
+    /// what is already there -- [`DirectoryModel::extend_sorted`] merges it
+    /// into the order, and the cached row text is merged the same way, in
+    /// place from the back, so only the new rows are formatted. The
+    /// cursor, the Shift range anchor and a quick-search match stay on
+    /// their entries (their rows move); the selection is by id and is not
+    /// touched. An active quick filter applies to the new entries too.
+    /// Returns the id of the first new entry, and the new row (in
+    /// `model.order()`) of entry `track`, if it is visible.
+    pub(crate) fn append_streamed<'a>(
+        &mut self,
+        batch: impl IntoIterator<Item = (&'a str, &'a duet_types::Metadata)>,
+        track: Option<u32>,
+    ) -> (u32, Option<usize>) {
+        // The row text must describe the current order before the merge.
+        self.rebuild_row_text();
+        let order = self.model.order();
+        let anchor_ix = self.range_anchor.and_then(|row| order.get(row).copied());
+        let jump_ix = self
+            .quick_search
+            .as_ref()
+            .and_then(|s| s.jump_match.as_ref())
+            .and_then(|m| order.get(m.model_row).copied());
+        let old_len = self.row_text.len();
+        let start = self.model.extend_sorted(batch);
+        let want_ext = self.layout.contains(ColumnKind::Extension);
+        let want_attrs = self.layout.contains(ColumnKind::Attributes);
+        let new_len = self.model.order().len();
+        self.row_text.resize_with(new_len, RowText::default);
+        // Backwards: an old row only ever moves down, so its new slot is
+        // at or after its old one and is read before it is overwritten.
+        let mut old = old_len;
+        let cursor_ix = self.model.cursor().map(EntryId::index);
+        let (mut cursor_row, mut anchor_row, mut jump_row, mut track_row) =
+            (None, None, None, None);
+        for row in (0..new_len).rev() {
+            let ix = self.model.order()[row];
+            if ix >= start {
+                let text = self.make_row_text(ix, want_ext, want_attrs);
+                self.row_text[row] = text;
+            } else {
+                old -= 1;
+                if old != row {
+                    self.row_text.swap(old, row);
+                }
+            }
+            if Some(ix) == cursor_ix {
+                cursor_row = Some(row);
+            }
+            if Some(ix) == anchor_ix {
+                anchor_row = Some(row);
+            }
+            if Some(ix) == jump_ix {
+                jump_row = Some(row);
+            }
+            if Some(ix) == track {
+                track_row = Some(row);
+            }
+        }
+        self.cached_generation = self.model.generation();
+        self.cursor_row = cursor_row;
+        if self.cursor_row.is_none() && !self.cursor_on_parent {
+            self.set_cursor_row(Some(0));
+        }
+        self.range_anchor = anchor_row;
+        if let Some(session) = self.quick_search.as_mut() {
+            if let (Some(m), Some(row)) = (session.jump_match.as_mut(), jump_row) {
+                m.model_row = row;
+            }
+            if session.filter_match_count.is_some() {
+                session.filter_match_count = Some(new_len);
+            }
+        }
+        (start, track_row)
     }
 
     /// The row in `model.order()` of the entry named `name`.
@@ -1854,72 +1932,81 @@ impl FileTableDelegate {
         let want_ext = self.layout.contains(ColumnKind::Extension);
         let want_attrs = self.layout.contains(ColumnKind::Attributes);
         self.icons_unresolved = false;
-        for &ix in self.model.order() {
-            let id = EntryId::new(ix);
-            let entries = self.model.entries();
-            let kind = entries.kind(id);
-
-            let name = SharedString::new(entries.name(id));
-            let icon = match &self.icon_tables {
-                // The base name: a fed search result is named by its
-                // relative path (T-5.3.7), and `a.d/Makefile` is a Makefile.
-                Some(tables) => icon_slot_for(
-                    tables,
-                    &mut self.icon_by_key,
-                    &mut self.icon_slots,
-                    base_name(entries.name(id)),
-                    kind,
-                ),
-                None => ICON_NONE,
-            };
-            if icon == ICON_UNRESOLVED {
-                self.icons_unresolved = true;
-            }
-
-            self.scratch.clear();
-            write_entry_size(
-                &mut self.scratch,
-                kind,
-                entries.size(id),
-                self.model.dir_size(id),
-                self.dir_size_partial.contains(&ix),
-                self.dir_size_pending.contains_key(&ix),
-            );
-            let size = SharedString::new(self.scratch.as_str());
-            if kind == EntryKind::Directory {
-                self.dirs_in_view += 1;
-                self.total_bytes_in_view += self.model.dir_size(id).unwrap_or(0);
-            } else {
-                self.files_in_view += 1;
-                self.total_bytes_in_view += entries.size(id);
-            }
-
-            self.scratch.clear();
-            write_date(&mut self.scratch, entries.mtime_secs(id));
-            let modified = SharedString::new(self.scratch.as_str());
-
-            let ext = match extension_of(entries.name(id)) {
-                e if want_ext && !e.is_empty() => SharedString::new(e),
-                _ => SharedString::default(),
-            };
-            let attrs = if want_attrs {
-                self.scratch.clear();
-                write_mode(&mut self.scratch, entries.mode(id), kind);
-                SharedString::new(self.scratch.as_str())
-            } else {
-                SharedString::default()
-            };
-
-            self.row_text.push(RowText {
-                name,
-                size,
-                modified,
-                ext,
-                attrs,
-                icon,
-            });
+        for row in 0..self.model.order().len() {
+            let ix = self.model.order()[row];
+            let text = self.make_row_text(ix, want_ext, want_attrs);
+            self.row_text.push(text);
         }
         self.cached_generation = self.model.generation();
+    }
+
+    /// One row's cached text for entry `ix`, counted into the in-view
+    /// totals -- the per-entry half of [`Self::rebuild_row_text`], also
+    /// what [`Self::append_streamed`] builds the new rows with.
+    fn make_row_text(&mut self, ix: u32, want_ext: bool, want_attrs: bool) -> RowText {
+        let id = EntryId::new(ix);
+        let entries = self.model.entries();
+        let kind = entries.kind(id);
+
+        let name = SharedString::new(entries.name(id));
+        let icon = match &self.icon_tables {
+            // The base name: a fed search result is named by its
+            // relative path (T-5.3.7), and `a.d/Makefile` is a Makefile.
+            Some(tables) => icon_slot_for(
+                tables,
+                &mut self.icon_by_key,
+                &mut self.icon_slots,
+                base_name(entries.name(id)),
+                kind,
+            ),
+            None => ICON_NONE,
+        };
+        if icon == ICON_UNRESOLVED {
+            self.icons_unresolved = true;
+        }
+
+        self.scratch.clear();
+        write_entry_size(
+            &mut self.scratch,
+            kind,
+            entries.size(id),
+            self.model.dir_size(id),
+            self.dir_size_partial.contains(&ix),
+            self.dir_size_pending.contains_key(&ix),
+        );
+        let size = SharedString::new(self.scratch.as_str());
+        if kind == EntryKind::Directory {
+            self.dirs_in_view += 1;
+            self.total_bytes_in_view += self.model.dir_size(id).unwrap_or(0);
+        } else {
+            self.files_in_view += 1;
+            self.total_bytes_in_view += entries.size(id);
+        }
+
+        self.scratch.clear();
+        write_date(&mut self.scratch, entries.mtime_secs(id));
+        let modified = SharedString::new(self.scratch.as_str());
+
+        let ext = match extension_of(entries.name(id)) {
+            e if want_ext && !e.is_empty() => SharedString::new(e),
+            _ => SharedString::default(),
+        };
+        let attrs = if want_attrs {
+            self.scratch.clear();
+            write_mode(&mut self.scratch, entries.mode(id), kind);
+            SharedString::new(self.scratch.as_str())
+        } else {
+            SharedString::default()
+        };
+
+        RowText {
+            name,
+            size,
+            modified,
+            ext,
+            attrs,
+            icon,
+        }
     }
 
     /// Space on a directory (FR-SEL-02), called right after Space toggled
@@ -3302,6 +3389,11 @@ actions!(
     [QuickSearchCancel, QuickFilterToggle, Reread]
 );
 
+// T-6.1.13 (FR-NAV-10): `panel.branch_view`, TC's Ctrl+B (cm_ShowBranch,
+// `docs/keymap-tc.csv`): every file below the current directory in one
+// listing -- see `file_table/branch.rs`.
+actions!(duet_file_table, [ToggleBranchView]);
+
 // `menu.context` (`docs/keymap-tc.csv`: Shift+F10, the Windows-standard
 // equivalent of the Menu/Application key): the row context menu, opened
 // from the keyboard on the cursor row. gpui's Linux backend names the
@@ -3402,6 +3494,7 @@ pub fn bind_file_table_keys(cx: &mut App) {
         KeyBinding::new("f2", Reread, Some(SELECTION_KEYS)),
         KeyBinding::new("ctrl-r", Reread, Some(SELECTION_KEYS)),
         KeyBinding::new("ctrl-p", QuickFilterToggle, Some(SELECTION_KEYS)),
+        KeyBinding::new("ctrl-b", ToggleBranchView, Some(SELECTION_KEYS)),
         // T-4.2.5 view modes (`view.mode_*` in docs/keymap-tc.csv; Ctrl+3
         // is TC's Wide view, which FR-NAV-04 doesn't list -- Thumbnails
         // takes the slot, see task.md's deviation note) and the tree
@@ -3507,6 +3600,16 @@ pub struct FileTable {
     /// T-5.3.7: set while this tab shows a fed search result set instead
     /// of `current_dir`'s own listing -- see [`FedListing`].
     fed: Option<FedListing>,
+    /// T-6.1.13: the branch view's walk, while this tab shows one (with
+    /// `fed` set to [`FedKind::Branch`]). Dropping it stops the walk.
+    branch: Option<branch::BranchWalk>,
+    /// `navigation.branch_view_show_hidden` (FR-NAV-10).
+    branch_show_hidden: bool,
+    /// `navigation.branch_view_cross_filesystems`: whether the walk
+    /// enters mount points.
+    branch_cross_filesystems: bool,
+    /// `navigation.branch_view_max_entries`: where a branch view stops.
+    branch_max_entries: u64,
     /// FR-SEL-02: this panel's directory-size worker, started by the
     /// first Space on a directory. One per panel, walking one directory at
     /// a time in the order Space asked for them, as TC does. The walks in
@@ -3591,11 +3694,25 @@ struct LiveState {
 /// - `..`/Backspace return to `current_dir`'s own listing rather than its
 ///   parent (Total Commander's behaviour), and any other navigation leaves
 ///   the fed listing the ordinary way ([`FileTable::navigate_to`]).
+///
+/// T-6.1.13's branch view (Ctrl+B) is a fed listing too, of every file
+/// below `current_dir`, streamed in by a walk ([`FedKind::Branch`]); see
+/// `file_table/branch.rs`.
 #[derive(Debug, Clone)]
 pub(crate) struct FedListing {
     /// What the panel header says the listing is, e.g. `*.rs` or
-    /// `*.rs containing "todo"`.
+    /// `*.rs containing "todo"`. Empty for a branch view.
     pub(crate) label: String,
+    pub(crate) kind: FedKind,
+}
+
+/// What a [`FedListing`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FedKind {
+    /// Search results fed to the panel (T-5.3.7).
+    Search,
+    /// The branch view (T-6.1.13): every file below `current_dir`.
+    Branch,
 }
 
 /// `dir` is where the locked tab's navigation attempt was headed;
@@ -3839,6 +3956,13 @@ pub(crate) struct FileTableSettings {
     /// `panels.remember_view_per_tab`: whether a restored tab keeps the
     /// mode it was closed in.
     pub(crate) remember_view_per_tab: bool,
+    /// T-6.1.13: `navigation.branch_view_show_hidden`, whether the branch
+    /// view lists dot-files and descends into dot-directories.
+    pub(crate) branch_show_hidden: bool,
+    /// T-6.1.13: `navigation.branch_view_cross_filesystems`.
+    pub(crate) branch_cross_filesystems: bool,
+    /// T-6.1.13: `navigation.branch_view_max_entries`.
+    pub(crate) branch_max_entries: u64,
     /// T-3.2.5: `panels.auto_refresh`, whether the visible tab follows
     /// changes other programs make to its directory.
     pub(crate) auto_refresh: bool,
@@ -4166,6 +4290,10 @@ impl FileTable {
             grid_scrolled_cursor: None,
             cut_sync: (u64::MAX, PathBuf::new(), false),
             fed: None,
+            branch: None,
+            branch_show_hidden: settings.branch_show_hidden,
+            branch_cross_filesystems: settings.branch_cross_filesystems,
+            branch_max_entries: settings.branch_max_entries,
             dir_size_queue: None,
             live: LiveState {
                 enabled: settings.auto_refresh,
@@ -5057,7 +5185,8 @@ impl FileTable {
     fn escape(&mut self, cx: &mut Context<Self>) {
         if self.state.read(cx).delegate().quick_search.is_some() {
             self.exit_quick_search(cx);
-        } else {
+        } else if !self.stop_branch_walk(cx) {
+            // T-6.1.13: Esc first stops a branch view still listing.
             self.cancel_dir_sizes(cx);
         }
     }
@@ -5565,6 +5694,10 @@ impl FileTable {
         // The fresh listing shows whatever the watcher had reported.
         self.live.throttle.clear();
         self.live.changes.clear();
+        if self.is_branch_view() {
+            self.reread_branch_view(keep_selection, cx);
+            return;
+        }
         if self.fed.is_some() {
             self.reread_fed_listing(keep_selection, cx);
             return;
@@ -6131,7 +6264,11 @@ impl FileTable {
         self.history_back.push(self.current_dir.clone());
         self.history_forward.clear();
         self.current_dir = root.clone();
-        self.fed = Some(FedListing { label });
+        self.fed = Some(FedListing {
+            label,
+            kind: FedKind::Search,
+        });
+        self.branch = None;
         // A fed listing is not `root`'s own: nothing to watch.
         self.restart_live_watch(cx);
         cx.emit(FileTableEvent::DirectoryChanged);
@@ -6266,8 +6403,10 @@ impl FileTable {
         select_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        // T-5.3.7: any navigation replaces a fed listing with a real one.
+        // T-5.3.7: any navigation replaces a fed listing with a real one;
+        // T-6.1.13: dropping a branch view's walk stops it.
         self.fed = None;
+        self.branch = None;
         self.cancel_dir_sizes(cx);
         // A quick-search session's `JumpMatch`/filter both refer to
         // *this* listing -- navigating away invalidates them outright
@@ -6445,6 +6584,12 @@ impl FileTable {
     /// task's own AC). A no-op already at the root (`Path::parent()`
     /// returns `None`).
     fn navigate_to_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // T-6.1.13: `..` in a branch view is Ctrl+B: back to the folder's
+        // own listing, the history untouched, the cursor on the folder.
+        if self.is_branch_view() {
+            self.toggle_branch_view(cx);
+            return;
+        }
         // T-5.3.7: `..` in a fed listing leads back to the search root's
         // own listing (see `FedListing`).
         if self.fed.is_some() {
@@ -6740,6 +6885,9 @@ impl Render for FileTable {
             }))
             .on_action(cx.listener(|this, _: &QuickFilterToggle, _window, cx| {
                 this.toggle_quick_filter(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBranchView, _window, cx| {
+                this.toggle_branch_view(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenContextMenu, window, cx| {
                 this.open_context_menu(window, cx);

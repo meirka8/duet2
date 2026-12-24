@@ -224,6 +224,7 @@ impl MkdirDialogState {
             self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
+            None,
             move |fs| async move { plan_mkdir(fs.as_ref(), &dest).await },
         );
         let workspace = self.workspace.clone();

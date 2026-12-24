@@ -71,6 +71,7 @@ use gpui::{
 
 use crate::dialog_job::{focus_at_end, report_job_outcome, spawn_plan_and_enqueue};
 use crate::file_table::local_vpath;
+use crate::flat_source::FlatSource;
 use crate::workspace::{NoticeLevel, Workspace};
 
 /// Which of the two link commands opened this dialog. Fixed at open time
@@ -122,10 +123,18 @@ pub(crate) struct LinkDialogState {
     queue: Arc<QueueManager>,
     state_dir: Option<PathBuf>,
     conflict_resolver: Arc<dyn ConflictResolver>,
+    /// T-6.1.13: the flat listing the target comes from, if any: its
+    /// folders are checked before planning (`crate::flat_source`).
+    flat: Option<FlatSource>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl LinkDialogState {
+    /// T-6.1.13: see the `flat` field.
+    pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
+        self.flat = flat;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         kind: LinkKind,
@@ -159,6 +168,7 @@ impl LinkDialogState {
             queue,
             state_dir,
             conflict_resolver,
+            flat: None,
             _subscriptions,
         }
     }
@@ -269,6 +279,7 @@ impl LinkDialogState {
             self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
+            self.flat.clone().map(|flat| (flat, vec![source.clone()])),
             move |fs| async move {
                 match kind {
                     // See the module doc comment: a plain absolute path,
