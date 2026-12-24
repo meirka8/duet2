@@ -396,8 +396,11 @@ was first run, and each is now pinned by the test named:
 | 18 | On FAT, `fsync` of a folder returns 0 and leaves changed entries unwritten. After the rename of a copy whose old and new names are in different sectors, the drive had it only under its scratch name -- also after everything defect 16 added. | **Data loss when a FAT stick is pulled out during a move:** the source removed, the copy under a `.duet-partial-*` name that recovery deletes. | `privileged::dm_error_a_name_called_durable_on_a_stick_is_the_only_one_there` |
 | 19 | Asked whether a file is durable under its name, `LocalFs` flushed whatever folder had that path by then and did not look whether the file was in it. | **Data loss when another program swaps the destination folder during a move:** the source removed for a copy that is not there. (Review of the fix for 15-18.) | `duet-vfs`'s `local::settle::tests::an_entry_that_is_not_in_the_folder_is_not_confirmed`, `mover::tests::a_copy_replaced_before_it_was_flushed_...` |
 | 20 | A resume believed the journal's `Succeeded` for a copy, and removed the source on it. A version with defect 15 could write that for a rename the device then lost. | **Data loss when a move interrupted under an older version is resumed.** A copy or link a pending removal stands on is now looked at, compared and flushed, or made again. | `mover::tests::a_resumed_move_does_not_take_a_journaled_copy_at_its_word` |
-| 21 | A resume made a copy again wherever it did not find it whole, and with an "overwrite" policy that replaced what the user had put there or changed since the crash; the source then went too. | **Data loss when a copy is edited between a crash and the resume of a job that overwrites.** Nothing is made again over something else any more ("Resuming replaces nothing", below). (Safety audit of the fix for 20, which had made it likelier.) | `mover::tests::a_resumed_move_never_overwrites_a_copy_changed_since`, `recovery::tests::what_a_resume_makes_again_can_replace_nothing` |
+| 21 | A resume made a copy again wherever it did not find it whole, and with an "overwrite" policy that replaced what the user had put there or changed since the crash; the source then went too. | **Data loss when a copy is edited between a crash and the resume of a job that overwrites.** Nothing is made again over something else any more ("Resuming replaces nothing that is there", below). (Safety audit of the fix for 20, which had made it likelier.) | `mover::tests::a_resumed_move_never_overwrites_a_copy_changed_since`, `recovery::tests::what_a_resume_makes_again_can_replace_nothing` |
 | 22 | A resume took a hard link for done when both destination names were one file, without comparing that file with the source about to go. | **Data loss when the copy was damaged, or the source changed, between a crash and the resume.** The entry a pending removal is about to remove is compared with what is at the destination, whatever kind of step made it. | `mover::tests::a_resumed_move_compares_a_hard_linked_file_before_it_removes_it`, `mover::tests::a_resumed_move_keeps_a_symlink_pointed_elsewhere_since` |
+| 23 | A resume made a hard link again that was done and gone since, without comparing the copy it links to with the source about to go. | **Data loss when, between a crash and the resume, the link is deleted and the other name of the file is edited or damaged:** the last copy of the original was removed. (Safety audit of the fix for 21 and 22.) | `mover::tests::a_resumed_move_compares_a_hard_linked_file_before_it_removes_it` |
+| 24 | A resume of a cancelled move dropped the removals the job had not reached. | No loss: the files were copied, the sources stayed, and nothing was said. (Review of the fix for 21 and 22.) | `mover::tests::a_cancelled_move_that_is_resumed_removes_its_sources` |
+| 25 | A resume took "cannot look" for "changed": with the drive not mounted, or under another device number after a reboot, every finished copy became a skip and the journal was closed. | No loss, but the job could not be resumed any more. The folders of the job are looked at before anything is decided. (Same review.) | `recovery::tests::a_resume_decides_nothing_while_a_folder_of_the_job_is_away`, `recovery::tests::a_resume_knows_its_folders_under_another_device_number`, `mover::tests::a_resumed_move_says_when_it_could_not_compare` |
 
 ### What recovery does with a row's journal state
 
@@ -424,9 +427,19 @@ where it now does:
   fail". A step held back because its prerequisite was *skipped* is
   journaled as skipped but not listed in the job's report: one skipped
   file is one skip.)
-- **Resuming replaces nothing.** A step the journal has a record of is run
-  again only when nothing is at its destination, or exactly what the step
-  makes. Anything else stays, and so does the source, whatever the job's
+- **Nothing is decided while a folder of the job is away.** Before anything
+  is touched, each folder the job writes into, and at least one its sources
+  are in, has to be there and be the one recorded when the job was planned
+  (`Plan::roots`), and a drive that was mounted has to be mounted. If not,
+  `prepare_resume` returns `ResumeError::Away` and the journal stays open.
+  Device numbers change across a reboot or a re-plug; a folder with another
+  one counts as the same only with the same inode number *and* the same
+  time of birth (`JobRoot::born`), which no program can set. Where that is
+  not known (a journal from before the field, a filesystem without birth
+  times, the root folder of a FAT drive) the resume is refused.
+- **Resuming replaces nothing that is there when it looks.** A step the
+  journal has a record of is run again only when nothing is at its
+  destination, or exactly what the step makes. Anything else stays, and so does the source, whatever the job's
   conflict policy: the step becomes a `Skip` whose reason is in the job's
   report. That policy was an answer about what was there when the job was
   started, and a resume cannot tell that from what was changed since. So
@@ -434,11 +447,17 @@ where it now does:
   `Reflink` 2-4) is reported, not finished; steps without a record go by
   the policy as before. Nor can it tell a damaged copy of its own, which a
   pulled-out FAT stick can leave under a final name, empty or not, from
-  somebody's work: both files are kept and the reason says so.
+  somebody's work: both files are kept and the reason says so. What
+  appears between that look and the step itself is not replaced by a copy
+  or a rename (they run with the policy "skip"); a hard link or a symlink
+  has no policy of its own and goes by the job's, so under "overwrite" it
+  still replaces a file put there in that moment.
 - **A pending removal is compared with what it stands on**: the very entry
   to be removed with the copy, the hard link or the symlink at the
-  destination, by content or link text. A hard link still to be made is
-  compared through the copy it will be a name of.
+  destination, by content or link text. A hard link still to be made, or
+  made again because it is gone, is compared through the copy it will be a
+  name of. When one of the two cannot be read, both stay, and the reason
+  says that they could not be compared.
 - **Orphaned partials are removed by a resume**, not only by a discard:
   the resumed copy stages through a fresh name.
 

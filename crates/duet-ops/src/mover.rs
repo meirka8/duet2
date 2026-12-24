@@ -1302,7 +1302,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resumed_move_compares_a_hard_linked_file_before_it_removes_it() {
         for verify in [false, true] {
-            for link in ["done", "in flight", "failed and gone"] {
+            for link in ["done", "done and gone", "in flight", "failed and gone"] {
                 for changed in [None, Some("copy"), Some("source")] {
                     let src = TempDir::new().unwrap();
                     let dst = TempDir::new().unwrap();
@@ -1327,7 +1327,7 @@ mod tests {
                         .position(|step| step.kind() == StepKind::Remove)
                         .unwrap() as u32;
                     std::fs::write(to("f"), b"content").unwrap();
-                    if link != "failed and gone" {
+                    if !link.ends_with("gone") {
                         std::fs::hard_link(to("f"), to("g")).unwrap();
                     }
                     std::fs::remove_file(from("f")).unwrap();
@@ -1341,7 +1341,7 @@ mod tests {
                         report.not_started_steps =
                             (first_removal + 1..report.plan.steps.len() as u32).collect();
                         match link {
-                            "done" => {}
+                            "done" | "done and gone" => {}
                             "in flight" => report.incomplete_steps = vec![1],
                             _ => report.unsuccessful_steps = vec![1],
                         }
@@ -1361,6 +1361,130 @@ mod tests {
                     assert_eq!(report.skipped.len(), changed.iter().count(), "{context}");
                 }
             }
+        }
+    }
+
+    /// A job that was cancelled left a copy and a link in flight and never
+    /// reached their removals: resumed, it is a move all the same. A link is
+    /// still compared with what it is made to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_move_that_is_resumed_removes_its_sources() {
+        for edited in [false, true] {
+            let src = TempDir::new().unwrap();
+            let dst = TempDir::new().unwrap();
+            let state = TempDir::new().unwrap();
+            let from = |name: &str| src.path().join(name);
+            let to = |name: &str| dst.path().join(name);
+            std::fs::write(from("f"), b"content").unwrap();
+            std::fs::hard_link(from("f"), from("g")).unwrap();
+            std::fs::write(from("h"), b"another").unwrap();
+            let fs: Arc<dyn FileSystem> = Arc::new(FakeDeviceFs::new(dst.path()));
+            let plan = plan(
+                &fs,
+                &["f", "g", "h"].map(|name| vpath_for(&from(name))),
+                dst.path(),
+            )
+            .await;
+            let step_for = |kind: StepKind, name: &str| {
+                let found = plan.steps.iter().position(|step| {
+                    let path = match step {
+                        Step::Remove { target, .. } => Some(target),
+                        _ => step.written_path(),
+                    };
+                    step.kind() == kind && path.is_some_and(|p| p.inner().file_name() == Some(name))
+                });
+                found.unwrap() as u32
+            };
+            // `f` was moved; the link `g` and the copy `h` were in flight.
+            let content: &[u8] = if edited { b"edited since" } else { b"content" };
+            std::fs::write(to("f"), content).unwrap();
+            std::fs::remove_file(from("f")).unwrap();
+            let in_flight = vec![
+                step_for(StepKind::Link, "g"),
+                step_for(StepKind::CopyFile, "h"),
+            ];
+            let never_reached = vec![
+                step_for(StepKind::Remove, "g"),
+                step_for(StepKind::Remove, "h"),
+            ];
+            let report = resume_overwriting(fs, plan.clone(), state.path(), |report| {
+                report.incomplete_steps = in_flight;
+                report.not_started_steps = never_reached;
+                report.last_outcome = Some(crate::JobOutcome::Cancelled);
+            })
+            .await;
+            assert!(report.errors.is_empty(), "{report:?}");
+            assert_eq!(std::fs::read(to("h")).unwrap(), b"another");
+            assert!(!from("h").exists(), "{report:?}");
+            assert_eq!(std::fs::read(to("f")).unwrap(), content);
+            assert_eq!(from("g").exists(), edited, "{report:?}");
+            assert_eq!(report.skipped.len(), usize::from(edited), "{report:?}");
+        }
+    }
+
+    /// A copy that went under another name and was edited is reported by
+    /// that name, not as the file whose name was taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_move_names_an_edited_copy_where_it_landed() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let from = src.path().join("f");
+        let landed = dst.path().join("f (2)");
+        std::fs::write(&from, b"content").unwrap();
+        std::fs::write(dst.path().join("f"), b"theirs").unwrap();
+        std::fs::write(&landed, b"edited since").unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(FakeDeviceFs::new(dst.path()));
+        let mut plan = plan(&fs, &[vpath_for(&from)], dst.path()).await;
+        plan.landed.push(crate::Landing {
+            step_index: 0,
+            dest: vpath_for(&landed),
+        });
+        let report = resume_overwriting(fs, plan, state.path(), |report| {
+            report.not_started_steps = (1..report.plan.steps.len() as u32).collect();
+        })
+        .await;
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(report.skipped[0].path, vpath_for(&landed));
+        assert_eq!(
+            report.skipped[0].reason,
+            "changed since it was moved; the source was kept"
+        );
+        assert_eq!(std::fs::read(&from).unwrap(), b"content");
+        assert_eq!(std::fs::read(&landed).unwrap(), b"edited since");
+    }
+
+    /// A finished copy that cannot be read is not called changed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_move_says_when_it_could_not_compare() {
+        for journaled in ["done", "in flight"] {
+            let src = TempDir::new().unwrap();
+            let dst = TempDir::new().unwrap();
+            let state = TempDir::new().unwrap();
+            let (from, to) = (src.path().join("f"), dst.path().join("f"));
+            std::fs::write(&from, b"content").unwrap();
+            let mut fake = FakeDeviceFs::new(dst.path());
+            fake.fail_read_containing =
+                Some((to.to_str().unwrap().to_string(), ErrorKind::Permission));
+            let fs: Arc<dyn FileSystem> = Arc::new(fake);
+            let plan = plan(&fs, &[vpath_for(&from)], dst.path()).await;
+            std::fs::write(&to, b"content").unwrap();
+            let report = resume_overwriting(fs, plan, state.path(), |report| {
+                report.not_started_steps = (1..report.plan.steps.len() as u32).collect();
+                if journaled == "in flight" {
+                    report.incomplete_steps = vec![0];
+                }
+            })
+            .await;
+            assert_eq!(report.skipped.len(), 1, "{report:?}");
+            let reason = &report.skipped[0].reason;
+            assert!(
+                reason.starts_with("could not be compared with the original (")
+                    && reason.ends_with("nothing was changed and the source was kept"),
+                "{reason}"
+            );
+            assert_eq!(std::fs::read(&from).unwrap(), b"content");
+            assert_eq!(std::fs::read(&to).unwrap(), b"content");
         }
     }
 

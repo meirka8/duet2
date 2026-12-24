@@ -152,6 +152,7 @@ pub async fn plan_trash_restore(
                     path: parent,
                     role: crate::AnchorRole::Destination,
                     identity: None,
+                    born: None,
                 });
             }
             roots.extend(mkdir_plan.roots);

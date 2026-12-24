@@ -161,7 +161,7 @@ pub use plan::{Durability, JobRoot, Landing, Plan, PlanOptions, PlanTotals, Same
 pub use planner::{CancelToken, PlannerError, plan_copy};
 pub use queue::{QueueError, QueueManager, QueueMove};
 pub use recovery::{
-    ResumePlan, discard_orphaned_partials, orphaned_partial_path, plan_from_recovery,
+    ResumeError, ResumePlan, discard_orphaned_partials, orphaned_partial_path, plan_from_recovery,
     prepare_resume,
 };
 pub use rerun::plan_from_report;

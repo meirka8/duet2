@@ -884,7 +884,7 @@ compares that.)
 **Found during:** the safety audit of the resumed move, 2026-12-24. A
 resume never replaces what it finds at the destination of a step the
 interrupted job had begun or finished
-(`docs/crash-safety.md`, "Resuming replaces nothing").
+(`docs/crash-safety.md`, "Resuming replaces nothing that is there").
 
 - **An "overwrite" caught in the middle is not finished.** The few files
   that were being copied over existing ones at the moment of the crash are
@@ -895,6 +895,16 @@ interrupted job had begun or finished
   It cannot be told from a file the user put there, so both it and the
   source are kept; the user deletes the damaged one and moves the file
   again.
+- **After a reboot some jobs cannot be resumed.** If the drive got another
+  device number, its folder is recognised by inode number and time of
+  birth. A journal from before 2026-12-24, a filesystem that keeps no birth
+  times, and the root folder of a FAT drive give nothing to recognise it
+  by: the resume is refused, nothing is changed, and the job stays in the
+  list until the drive has its old number again or the job is discarded
+  (the files are then copied or moved anew).
+- **A hard link or symlink can still replace a file**, when the job
+  overwrites and somebody puts the file there between the resume's check
+  and the moment the link is made. Copies and renames cannot.
 - **What changes after the comparison is not noticed**: a source edited,
   or a copy deleted, between the resume and the removal of that source --
   or before a *second* resume, whose removals no longer say which copy they

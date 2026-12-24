@@ -136,7 +136,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{
-    ConflictResolver, JobId, Journal, QueueManager, RecoveryReport, Step,
+    AnchorRole, ConflictResolver, JobId, Journal, QueueManager, RecoveryReport, ResumeError, Step,
     discard_orphaned_partials, prepare_resume,
 };
 use duet_types::VPath;
@@ -293,6 +293,11 @@ impl RecoveryDialogState {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
+        self.busy
+    }
+
     fn toggle_inspect(&mut self, cx: &mut Context<Self>) {
         self.inspecting = !self.inspecting;
         cx.notify();
@@ -338,13 +343,14 @@ impl RecoveryDialogState {
             // resumed copies stage through fresh names, so nothing else
             // ever would), leaves out the steps whose effect already made
             // it to disk before the crash, and re-gates anything that
-            // depended on a step the journal recorded as failed. A partial
-            // that cannot be removed aborts before anything is enqueued or
-            // resolved, exactly as it does for discard.
+            // depended on a step the journal recorded as failed. A folder
+            // of the job that is away, or a partial that cannot be removed,
+            // aborts before anything is enqueued or resolved: the job stays
+            // in the list.
             let resume = match prepare_resume(&*fs, &report).await {
                 Ok(resume) => resume,
                 Err(e) => {
-                    let _ = tx.send(Err(e));
+                    let _ = tx.send(Err(not_resumed(&e)));
                     return;
                 }
             };
@@ -366,7 +372,8 @@ impl RecoveryDialogState {
                 format!("resumed as job #{}", new_job_id.0)
             };
             let resolved = Journal::open(job_id, &state_dir)
-                .and_then(|journal| journal.resolve(&report, &reason));
+                .and_then(|journal| journal.resolve(&report, &reason))
+                .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
         });
 
@@ -404,11 +411,12 @@ impl RecoveryDialogState {
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
             if let Err(e) = discard_orphaned_partials(&*fs, &report).await {
-                let _ = tx.send(Err(e));
+                let _ = tx.send(Err(not_resolved(&e)));
                 return;
             }
             let resolved = Journal::open(job_id, &state_dir)
-                .and_then(|journal| journal.resolve(&report, "discarded at startup recovery"));
+                .and_then(|journal| journal.resolve(&report, "discarded at startup recovery"))
+                .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
         });
 
@@ -429,7 +437,7 @@ impl RecoveryDialogState {
     fn finish_action(
         &mut self,
         job_id: JobId,
-        rx: tokio::sync::oneshot::Receiver<duet_types::Result<()>>,
+        rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -442,18 +450,10 @@ impl RecoveryDialogState {
                     this.busy = false;
                     match outcome {
                         Ok(Ok(())) => this.retire(job_id, window, cx),
-                        Ok(Err(err)) => {
+                        Ok(Err(problem)) => {
                             cx.notify();
                             let _ = workspace.update(cx, |workspace, cx| {
-                                workspace.push_pending_notice(
-                                    NoticeLevel::Error,
-                                    format!(
-                                        "The operation ran, but its journal couldn't be marked \
-                                         resolved ({err}) \u{2014} it may reappear at the next \
-                                         launch."
-                                    ),
-                                    cx,
-                                );
+                                workspace.push_pending_notice(NoticeLevel::Error, problem, cx);
                             });
                         }
                         Err(_) => {
@@ -723,6 +723,33 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
         .children(step_lines)
 }
 
+/// What the user is told when a resume was refused and nothing was run.
+fn not_resumed(error: &ResumeError) -> String {
+    match error {
+        ResumeError::Away { role, error } => {
+            let folder = match role {
+                AnchorRole::Destination => "The destination folder",
+                AnchorRole::Source => "The folder the files come from",
+            };
+            format!(
+                "{folder} isn't there or isn't the same one ({error}). Is the drive connected? \
+                 Nothing was changed; you can resume later."
+            )
+        }
+        ResumeError::Partial(error) => format!(
+            "The job wasn't resumed: a partial file it left couldn't be removed ({error}). You \
+             can try again later."
+        ),
+    }
+}
+
+fn not_resolved(error: &duet_types::VfsError) -> String {
+    format!(
+        "The operation ran, but its journal couldn't be marked resolved ({error}) \u{2014} it \
+         may reappear at the next launch."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use duet_ops::{JobId, JobKind, Plan, PlanOptions};
@@ -732,6 +759,33 @@ mod tests {
 
     fn vpath(p: &str) -> VPath {
         VPath::new(MountId::local(), UnixPathBuf::new(p).unwrap())
+    }
+
+    #[test]
+    fn a_refused_resume_names_the_folder_and_says_nothing_was_changed() {
+        for (role, folder) in [
+            (
+                AnchorRole::Destination,
+                "The destination folder isn't there",
+            ),
+            (
+                AnchorRole::Source,
+                "The folder the files come from isn't there",
+            ),
+        ] {
+            let error = duet_types::VfsError::new(duet_types::ErrorKind::NotFound, "/mnt/stick: x");
+            let error = ResumeError::Away {
+                role,
+                error: Box::new(error),
+            };
+            let text = not_resumed(&error);
+            assert!(text.starts_with(folder), "{text}");
+            assert!(text.contains("/mnt/stick"), "{text}");
+            assert!(
+                text.ends_with("Nothing was changed; you can resume later."),
+                "{text}"
+            );
+        }
     }
 
     fn create_dir(path: &str) -> Step {
