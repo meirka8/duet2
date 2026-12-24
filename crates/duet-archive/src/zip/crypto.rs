@@ -35,7 +35,16 @@
 //! An archive *inside* an encrypted member is read by jumping about in it.
 //! The mount table therefore reads such a member through once before it
 //! parses it (`ArchiveFormat::is_encrypted` becomes
-//! `ContentTraits::checked_at_end`), on every open of the nested mount.
+//! `ContentTraits::checked_at_end`), on every open of the nested mount: for
+//! a large member that is a full read before anything is shown.
+//!
+//! That check holds for the moment it is made. Bytes changed afterwards,
+//! while the nested archive is open, are served as genuine if the container
+//! still looks the same: same size with the modification time put back, or
+//! a remote server that swaps the content. The ctime check that comes with
+//! the path guard change will cover local files. A remote backend must
+//! spill the container or verify again before nested archives open from it
+//! (a requirement of T-7.1.1).
 //!
 //! # What reaches the disk
 //!
@@ -45,9 +54,11 @@
 //! member keeps parts of its decompressed stream in scratch files there.
 //! Those files are mode 0600 in a 0700 directory, have no name (unlinked
 //! while still empty) and are closed with the nested mount's last lease,
-//! or by the kernel if Duet dies. Their blocks are not overwritten: freed
-//! space on an unencrypted disk can hold the plaintext until it is reused.
-//! Swap and hibernation can hold it, and keys, too.
+//! or by the kernel if Duet dies. (On NFS the client keeps such a file under
+//! a `.nfs*` name until it is closed.) The nested mount's index goes with
+//! its last lease too. The files' blocks are not overwritten: freed space on
+//! an unencrypted disk can hold the plaintext until it is reused. Swap and
+//! hibernation can hold it, and keys, too.
 //!
 //! # Secrets in memory
 //!

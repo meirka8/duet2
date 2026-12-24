@@ -536,3 +536,46 @@ async fn no_single_byte_change_yields_other_data() {
         }
     }
 }
+
+/// One changed byte in the directory of an archive with several members:
+/// no member reads as another one, also when the change makes its entry
+/// point at another member's data.
+#[tokio::test]
+async fn no_directory_change_yields_another_members_data() {
+    // Two members alike in all but name and contents: AE-2 has no CRC-32,
+    // and one password opens both, so the data alone does not tell.
+    let (a, b) = (vec![b'a'; 58], vec![b'b'; 58]);
+    let c = b"weak cipher".to_vec();
+    let good = zip(&[
+        M::file("a", &a).aes(2),
+        M::file("b", &b).aes(2),
+        M::file("c", &c).deflated().zipcrypto(),
+    ]);
+    // `b`'s header is one bit away from `a`'s.
+    let second = good
+        .windows(5)
+        .skip(4)
+        .position(|w| w[..4] == *b"PK\x03\x04");
+    assert_eq!(second.map(|n| n + 4), Some(0x80));
+    assert_eq!(good[0x80 + 30], b'b');
+    let directory = good
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("a directory");
+    for at in directory..good.len() {
+        for flip in [0x01, 0x80] {
+            let mut bad = good.clone();
+            bad[at] ^= flip;
+            let o = Opened::unlocked(&bad);
+            for (name, want) in [("a", &a), ("b", &b), ("c", &c)] {
+                let Ok(mut r) = o.open(name).await else {
+                    continue;
+                };
+                let mut got = Vec::new();
+                if r.read_to_end(&mut got).await.is_ok() {
+                    assert!(got == *want, "{name}: byte {at} ^ {flip:#x}");
+                }
+            }
+        }
+    }
+}

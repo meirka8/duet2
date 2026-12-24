@@ -423,6 +423,10 @@ fn a_lease_dropped_on_the_ui_thread_defers_its_teardown_to_the_next_reap() {
         .unwrap();
     assert!(w.table.live()[0].spilled);
     assert!(w.table.spill_bytes() > 0);
+    // The lease's own reference counts too: a filesystem may hold the
+    // copy open by itself, and whichever reference goes last closes it.
+    let fs = Arc::downgrade(lease.fs());
+    let held = fs.strong_count();
 
     std::thread::scope(|s| {
         s.spawn(move || {
@@ -435,7 +439,9 @@ fn a_lease_dropped_on_the_ui_thread_defers_its_teardown_to_the_next_reap() {
         w.table.spill_bytes() > 0,
         "closing the copy waits for a non-UI thread"
     );
+    assert_eq!(fs.strong_count(), held, "nothing dropped on the UI thread");
     w.table.reap();
+    assert_eq!(fs.strong_count(), 0);
     assert_eq!(w.table.spill_bytes(), 0);
 }
 

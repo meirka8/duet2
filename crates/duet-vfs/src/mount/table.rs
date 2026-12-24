@@ -87,7 +87,7 @@ struct LiveEntry {
     /// entry drops it, which may in turn tear the parent down.
     _parent: Option<MountLease>,
     spill: Option<Arc<SpillFile>>,
-    /// Decrypted content: `spill` goes with the last lease.
+    /// Decrypted content: `spill` and `index` go with the last lease.
     confidential: bool,
     index: ParsedIndex,
     fingerprint: Fingerprint,
@@ -111,6 +111,9 @@ struct CachedIndex {
 struct Remains {
     entries: Vec<LiveEntry>,
     cached: Vec<CachedIndex>,
+    /// The last lease's own reference: it may be the one that closes the
+    /// spill copy.
+    fs: Option<Arc<dyn FileSystem>>,
 }
 
 #[derive(Default)]
@@ -193,14 +196,16 @@ impl Inner {
         Some(MountLease {
             inner: self.clone(),
             id: id.clone(),
-            fs,
+            fs: Some(fs),
             lease_id,
             holder,
             counted: true,
         })
     }
 
-    fn release(&self, id: &MountId, lease_id: u64) {
+    /// `fs` is the lease's own reference. While the entry is live it holds
+    /// another one, so dropping `fs` under the lock closes nothing.
+    fn release(&self, id: &MountId, lease_id: u64, fs: Option<Arc<dyn FileSystem>>) {
         let mut remains = Remains::default();
         {
             let mut st = self.lock();
@@ -214,10 +219,14 @@ impl Inner {
             #[cfg(not(debug_assertions))]
             let _ = lease_id;
             if entry.refs > 0 {
+                drop(fs);
                 return;
             }
+            remains.fs = fs;
             let entry = st.live.remove(id).expect("checked above");
-            if self.config.index_cache > 0 {
+            // An index of decrypted content is content too: names, and for
+            // a compressed tar pieces of the data.
+            if self.config.index_cache > 0 && !entry.confidential {
                 if let Some(pos) = st.cache.iter().position(|(cid, _)| cid == id)
                     && let Some((_, old)) = st.cache.remove(pos)
                 {
@@ -229,7 +238,7 @@ impl Inner {
                         index: entry.index.clone(),
                         fingerprint: entry.fingerprint,
                         spilled: entry.spill.is_some(),
-                        spill: entry.spill.clone().filter(|_| !entry.confidential),
+                        spill: entry.spill.clone(),
                     },
                 ));
                 st.trim_cache(self.config.index_cache, &mut remains);
@@ -250,7 +259,7 @@ impl Inner {
 /// scheme, reference-counted through [`MountLease`]s, and torn down when
 /// the last lease is dropped. The parsed index of a torn-down mount stays
 /// in a small LRU, so entering the same unchanged archive again skips
-/// parsing it.
+/// parsing it (not if it came from decrypted content).
 ///
 /// Leases are held by whoever uses a mount for longer than one call: a
 /// tab showing a directory in it, a job reading from it, the viewer, and
@@ -418,7 +427,7 @@ impl MountTable {
         Ok(MountLease {
             inner: self.inner.clone(),
             id: id.clone(),
-            fs,
+            fs: Some(fs),
             lease_id: 0,
             holder,
             counted: false,
@@ -641,7 +650,7 @@ impl MountTable {
         Ok(MountLease {
             inner: self.inner.clone(),
             id: id.clone(),
-            fs,
+            fs: Some(fs),
             lease_id,
             holder,
             counted: true,
@@ -891,7 +900,8 @@ fn root_display(id: &MountId) -> String {
 pub struct MountLease {
     inner: Arc<Inner>,
     id: MountId,
-    fs: Arc<dyn FileSystem>,
+    /// `None` only while dropping.
+    fs: Option<Arc<dyn FileSystem>>,
     lease_id: u64,
     holder: &'static str,
     counted: bool,
@@ -911,7 +921,7 @@ impl MountLease {
     /// spill file may already be gone. Keep the lease for as long as the
     /// filesystem is used, and do not clone the `Arc` out of it.
     pub fn fs(&self) -> &Arc<dyn FileSystem> {
-        &self.fs
+        self.fs.as_ref().expect("a lease has its filesystem")
     }
 
     /// The label this lease was taken with.
@@ -947,7 +957,7 @@ impl Clone for MountLease {
 impl Drop for MountLease {
     fn drop(&mut self) {
         if self.counted {
-            self.inner.release(&self.id, self.lease_id);
+            self.inner.release(&self.id, self.lease_id, self.fs.take());
         }
     }
 }

@@ -26,7 +26,19 @@ fn truncated() -> io::Error {
     )
 }
 
+/// Moving the inner reader. A seek is only noted; the next read does it,
+/// because a caller may have dropped a read that `inner` has not finished,
+/// and `inner` (`tokio::fs::File`) refuses to seek until that is waited for.
+enum Moving {
+    /// Waiting for whatever `inner` was doing.
+    Settle,
+    /// The seek to this position within the range was started.
+    Seek(u64),
+}
+
 /// `len` bytes of `inner` starting at `base`, as a seekable stream.
+///
+/// A seek never fails for the container's sake: the next read reports it.
 pub struct RangeReader {
     inner: Box<dyn AsyncReadSeek>,
     base: u64,
@@ -35,10 +47,8 @@ pub struct RangeReader {
     pos: u64,
     /// Where `inner` is relative to `base`, if known.
     inner_pos: Option<u64>,
-    /// A seek in progress: the range position it ends at.
-    seeking: Option<u64>,
-    /// `poll_read` started a seek to `pos` and waits for it.
-    repositioning: bool,
+    /// How far `poll_read` got in moving `inner` to `pos`.
+    moving: Moving,
     /// See [`RangeReader::failure_flag`].
     failed: Option<Arc<AtomicBool>>,
 }
@@ -56,8 +66,7 @@ impl RangeReader {
             len,
             pos: 0,
             inner_pos: Some(0),
-            seeking: None,
-            repositioning: false,
+            moving: Moving::Settle,
             failed: None,
         })
     }
@@ -110,23 +119,23 @@ impl RangeReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.seeking.is_some() {
-            return Poll::Ready(Err(io::Error::other("read during an unfinished seek")));
-        }
         if this.pos >= this.len || buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if this.inner_pos != Some(this.pos) {
-            // The last seek was past the end, or an earlier read failed:
-            // reposition before reading.
-            if !this.repositioning {
-                Pin::new(&mut this.inner).start_seek(io::SeekFrom::Start(this.base + this.pos))?;
-                this.repositioning = true;
-            }
+        while this.inner_pos != Some(this.pos) {
             let done = ready!(Pin::new(&mut this.inner).poll_complete(cx));
-            this.repositioning = false;
-            done?;
-            this.inner_pos = Some(this.pos);
+            match std::mem::replace(&mut this.moving, Moving::Settle) {
+                Moving::Seek(to) if to == this.pos => {
+                    done?;
+                    this.inner_pos = Some(to);
+                }
+                // An abandoned operation ended, however it did.
+                _ => {
+                    Pin::new(&mut this.inner)
+                        .start_seek(io::SeekFrom::Start(this.base + this.pos))?;
+                    this.moving = Moving::Seek(this.pos);
+                }
+            }
         }
         let want = usize::try_from(this.len - this.pos)
             .unwrap_or(usize::MAX)
@@ -168,30 +177,13 @@ impl AsyncSeek for RangeReader {
                 "seek to a negative or overflowing position",
             )
         })?;
-        if target >= this.len {
-            // At or past the end: nothing to read, so `inner` need not
-            // move; `poll_read` returns 0 from here.
-            this.pos = target;
-            this.seeking = None;
-            return Ok(());
-        }
-        Pin::new(&mut this.inner).start_seek(io::SeekFrom::Start(this.base + target))?;
+        this.pos = target;
         this.inner_pos = None;
-        this.repositioning = false;
-        this.seeking = Some(target);
         Ok(())
     }
 
-    fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
-        let this = self.get_mut();
-        if let Some(target) = this.seeking {
-            let done = ready!(Pin::new(&mut this.inner).poll_complete(cx));
-            this.seeking = None;
-            this.note(done)?;
-            this.pos = target;
-            this.inner_pos = Some(target);
-        }
-        Poll::Ready(Ok(this.pos))
+    fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Poll::Ready(Ok(self.pos))
     }
 }
 

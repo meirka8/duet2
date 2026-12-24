@@ -263,22 +263,25 @@ impl AsyncRead for StoredMember {
 }
 
 impl AsyncSeek for StoredMember {
+    /// Also ends a catch-up whose caller gave up on it. `pos` is still
+    /// where that caller was, and what was hashed so far stays hashed: a
+    /// run from the first byte, continued when a later read needs it.
+    /// `verified` is only set by a run that got to the end.
     fn start_seek(self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
         let this = self.get_mut();
-        if !matches!(this.phase, Phase::Normal) {
-            return Err(io::Error::other("seek during an unfinished read"));
-        }
-        Pin::new(&mut this.inner).start_seek(position)
+        let target = seek_target(position, this.pos, this.inner.len())?;
+        Pin::new(&mut this.inner).start_seek(io::SeekFrom::Start(target))?;
+        this.phase = Phase::Normal;
+        this.pos = target;
+        Ok(())
     }
 
     fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
         let this = self.get_mut();
-        if !matches!(this.phase, Phase::Normal) {
-            return Poll::Ready(Ok(this.pos));
+        if matches!(this.phase, Phase::Normal) {
+            ready!(Pin::new(&mut this.inner).poll_complete(cx))?;
         }
-        let pos = ready!(Pin::new(&mut this.inner).poll_complete(cx))?;
-        this.pos = pos;
-        Poll::Ready(Ok(pos))
+        Poll::Ready(Ok(this.pos))
     }
 }
 

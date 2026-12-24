@@ -9,7 +9,7 @@ mod zip_crypto_support;
 mod zip_support;
 
 use std::io::{ErrorKind as IoKind, SeekFrom};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
@@ -109,9 +109,9 @@ async fn a_tampered_archive_inside_an_aes_member_never_opens() {
 }
 
 /// The outer archive is changed after the inner one was indexed and left:
-/// the cached index must not stand in for the check.
+/// nothing kept from the first visit may stand in for the check.
 #[tokio::test]
-async fn a_cached_index_does_not_skip_the_check() {
+async fn a_changed_container_is_checked_again() {
     // Times with nanoseconds are what make a cached index reusable; zip's
     // come from an NTFS field.
     let mut ntfs = vec![0u8; 4];
@@ -127,7 +127,7 @@ async fn a_cached_index_does_not_skip_the_check() {
         let o = Opened::unlocked(&outer);
         let note = deep(&o, kind, "note");
         drop(o.w.table.mount(note.mount(), "tab").await.unwrap());
-        assert_eq!(o.w.table.cached_indexes(), 2, "{kind}");
+        assert_eq!(o.w.table.cached_indexes(), 1, "{kind}: the outer one");
         let bad = malleate(&outer, &good, &inner(kind, EVIL));
         o.w.remote.put("/a/t.zip", &bad);
         let e = o.w.table.mount(note.mount(), "tab").await.expect_err(kind);
@@ -364,6 +364,122 @@ async fn decrypted_copies_have_no_name_and_do_not_outlive_the_mount() {
     drop(o.w.table.mount(note.mount(), "tab").await.unwrap());
     assert!(o.w.table.spill_bytes() > 0);
     assert_eq!(left_on_disk(&o), Vec::<std::path::PathBuf>::new());
+}
+
+/// An index holds member names, and for a compressed tar pieces of the
+/// decrypted data itself.
+#[tokio::test]
+async fn no_index_of_decrypted_content_outlives_the_mount() {
+    use std::io::Write;
+    let gz = |data: &[u8]| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    };
+    let tgz = gz(&inner("tar", GOOD));
+    let o = Opened::unlocked(&zip(&[
+        M::file("c.tar.gz", &tgz).aes(2),
+        M::file("z.zip", zip(&[M::file("in.tar.gz", &tgz)])).zipcrypto(),
+        M::file("plain.tar.gz", &tgz),
+    ]));
+    let deeper = nested("zip", o.at("z.zip")).join("in.tar.gz").unwrap();
+    // The outer archive's own index holds nothing decrypted: it stays.
+    for (container, left) in [
+        (o.at("c.tar.gz"), 1),
+        (deeper, 1),
+        (o.at("plain.tar.gz"), 2),
+    ] {
+        let note = nested("tar", container).join("note").unwrap();
+        let mut v = Vec::new();
+        let mut r = o.w.vfs.open_read(&note).await.unwrap();
+        r.read_to_end(&mut v).await.unwrap();
+        assert_eq!(v, GOOD);
+        drop(r);
+        assert_eq!(o.w.table.live().len(), 0);
+        assert_eq!(o.w.table.cached_indexes(), left, "{note:?}");
+    }
+}
+
+// ------------------------------------------------------------ abandoned reads
+
+type Reader = Box<dyn duet_vfs::AsyncReadSeek>;
+
+/// `x` with a read reaching its end left waiting for the container
+/// halfway through the bytes it skipped, then dropped.
+async fn abandoned(z: &[u8], len: u64, plain: bool) -> (Opened, duet_vfs::MountLease, Reader) {
+    let (o, live, tab) = opened_live(z).await;
+    let mut r = o.open("x").await.unwrap();
+    r.seek(SeekFrom::End(-4)).await.unwrap();
+    let mut b = [0u8; 64];
+    if plain {
+        // Hands out its last bytes first; the read after them checks.
+        r.read_exact(&mut b[..4]).await.unwrap();
+    }
+    live.lock().unwrap().stall = Some(data_range(z, "x").start as u64 + len / 2);
+    let mut cx = Context::from_waker(Waker::noop());
+    match Pin::new(&mut r).poll_read(&mut cx, &mut ReadBuf::new(&mut b)) {
+        Poll::Pending => {}
+        // Damaged data may not even decompress; that error stays.
+        Poll::Ready(r) => assert!(r.is_err(), "answered without the data"),
+    }
+    live.lock().unwrap().stall = None;
+    (o, tab, r)
+}
+
+#[tokio::test]
+async fn a_seek_after_an_abandoned_read_works_and_proves_nothing() {
+    let d = noise(300_000);
+    let len = d.len() as u64;
+    for (what, m) in [
+        ("stored AES", M::file("x", &d).aes(2)),
+        ("stored ZipCrypto", M::file("x", &d).zipcrypto()),
+        ("stored plain", M::file("x", &d)),
+        ("deflated AES", M::file("x", &d).deflated().aes(2)),
+        (
+            "deflated ZipCrypto",
+            M::file("x", &d).deflated().zipcrypto(),
+        ),
+        ("deflated plain", M::file("x", &d).deflated()),
+    ] {
+        let good = zip(&[m]);
+        let mut four = [0u8; 4];
+
+        // Relative to where the caller is, not to where the check was.
+        let (_o, _tab, mut r) = abandoned(&good, len, what == "stored plain").await;
+        let at = r.stream_position().await.unwrap();
+        assert!(at >= len - 4, "{what}: at {at}");
+        assert_eq!(
+            r.seek(SeekFrom::Current(-10)).await.unwrap(),
+            at - 10,
+            "{what}"
+        );
+        r.read_exact(&mut four).await.unwrap();
+        assert_eq!(four, d[at as usize - 10..][..4], "{what}");
+        // A seek that is refused changes nothing.
+        assert!(r.seek(SeekFrom::Current(-(1 << 40))).await.is_err());
+        assert_eq!(r.stream_position().await.unwrap(), at - 6, "{what}");
+        for _ in 0..2 {
+            let mut v = Vec::new();
+            r.seek(SeekFrom::Start(0)).await.unwrap();
+            r.read_to_end(&mut v).await.unwrap();
+            assert!(v == d, "{what}: a full pass");
+        }
+
+        // Damaged behind and ahead of where the check had got to.
+        for at in [100, 299_000] {
+            let mut bad = good.clone();
+            bad[data_range(&good, "x").start + at] ^= 1;
+            for from in [0, 10, len / 2 + 5, len - 1] {
+                let (_o, _tab, mut r) = abandoned(&bad, len, what == "stored plain").await;
+                r.seek(SeekFrom::Start(from)).await.unwrap();
+                let mut v = Vec::new();
+                assert!(
+                    r.read_to_end(&mut v).await.is_err(),
+                    "{what}: byte {at} changed, read from {from}"
+                );
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------ sources

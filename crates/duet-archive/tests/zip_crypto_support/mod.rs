@@ -151,6 +151,8 @@ pub struct Live {
     /// From this container offset on: an error of this kind, or (`None`)
     /// the end of the file.
     pub fault: Option<(u64, Option<io::ErrorKind>)>,
+    /// Reads from this container offset on do not come back.
+    pub stall: Option<u64>,
 }
 
 /// A `MemFs` whose readers see changes made after they were opened, while
@@ -164,6 +166,9 @@ pub struct LiveFs {
 struct LiveReader {
     live: Arc<Mutex<Live>>,
     pos: u64,
+    /// A read was left unfinished: as with `tokio::fs::File`, no seek may
+    /// start before `poll_complete` was called.
+    busy: bool,
 }
 
 impl AsyncRead for LiveReader {
@@ -174,7 +179,15 @@ impl AsyncRead for LiveReader {
     ) -> Poll<io::Result<()>> {
         let live = self.live.clone();
         let live = live.lock().unwrap();
+        if live.stall.is_some_and(|at| self.pos >= at) {
+            self.busy = true;
+            return Poll::Pending;
+        }
+        self.busy = false;
         let mut end = live.bytes.len() as u64;
+        if let Some(at) = live.stall {
+            end = end.min(at);
+        }
         if let Some((at, kind)) = live.fault {
             if self.pos >= at {
                 return Poll::Ready(match kind {
@@ -194,6 +207,9 @@ impl AsyncRead for LiveReader {
 
 impl AsyncSeek for LiveReader {
     fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
+        if self.busy {
+            return Err(io::Error::other("other file operation is pending"));
+        }
         let len = self.live.lock().unwrap().bytes.len() as u64;
         self.pos = match position {
             SeekFrom::Start(n) => n,
@@ -203,7 +219,8 @@ impl AsyncSeek for LiveReader {
         Ok(())
     }
 
-    fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+    fn poll_complete(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        self.busy = false;
         Poll::Ready(Ok(self.pos))
     }
 }
@@ -214,6 +231,7 @@ pub async fn opened_live(bytes: &[u8]) -> (Opened, Arc<Mutex<Live>>, duet_vfs::M
     let live = Arc::new(Mutex::new(Live {
         bytes: bytes.to_vec(),
         fault: None,
+        stall: None,
     }));
     o.w.table.register_root(
         sftp_root(),
@@ -247,6 +265,7 @@ impl FileSystem for LiveFs {
         Ok(Box::new(LiveReader {
             live: self.live.clone(),
             pos: 0,
+            busy: false,
         }))
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
