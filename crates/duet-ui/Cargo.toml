@@ -129,3 +129,5 @@ duet-bench = { path = "../../benches" }
 # async-fn-in-trait), so this dev-only dependency reaches the same version
 # `duet-vfs`/`duet-ops` already pin via the workspace.
 async-trait.workspace = true
+# `svg_helper`: a reply with open files attached.
+rustix = { workspace = true, features = ["net"] }

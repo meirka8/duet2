@@ -1904,13 +1904,31 @@ switch to the router (B5).
   take about 1.1 GB while it opens.
 - Pictures an SVG links to as separate files are not shown.
 - SVGs are drawn by a second Duet process (`duet-svg-helper` in a process
-  list) that ends with the drawing. A drawing that needs more than 1 GiB of
-  memory or 10 seconds, or has more than 64 MiB of text unpacked, is not
-  shown; the message says so. F3 and quick view still show an SVG as text;
-  Image mode (Ctrl+4) draws it.
-- SVG icons of the icon theme are drawn the same way, all by one process that
-  ends when none was needed for 5 seconds. An icon that fails or takes longer
-  than 2 seconds is left blank; icons waiting behind it appear later.
+  list) that ends with the drawing. A drawing that needs more than 768 MiB of
+  address space (about 300 of which the process itself takes) or 10 seconds,
+  or has more than 64 MiB of text unpacked, is not shown; the message says
+  so. A very large SVG with many nested filters can be refused although it is
+  harmless. F3 and quick view still show an SVG as text; Image mode (Ctrl+4)
+  draws it.
+- SVG icons of the icon theme are drawn the same way, all by one process, one
+  after the other. An icon that fails or takes longer than 2 seconds is left
+  blank. If the process had drawn other icons before, the icon is tried again
+  in a new one. The icons behind it wait: about 4 seconds for the first
+  hostile icon and 2 for each one directly after it. An icon that took too
+  long, or whose process did not start, is tried once more 10 seconds later,
+  with the same wait.
+- Up to three such processes run at once (F3, quick view and the icons). If
+  the system runs out of memory, the kernel is asked to end them before
+  Duet. That does not always save Duet: systemd by default stops everything
+  that runs in the same scope or service when one process of it is ended for
+  lack of memory (`OOMPolicy=stop`), and Duet is in the same one.
+- The limits are against drawings that crash, hang or fill the memory. The
+  process cannot open files or connections or start others (the last does not
+  hold if Duet runs as root). It is no full sandbox: a drawing that took
+  control of the process through a bug could still send signals to Duet and
+  the user's other programs, and read or change Duet's memory where the
+  kernel allows that (Yama's `ptrace_scope` set to 0). seccomp or Landlock
+  would prevent it and is not done yet.
 - The process starts from `/proc/self/exe`. Without `/proc`, or if Duet is
   started through the dynamic loader (`ld-linux-x86-64.so.2 duet`), no SVG is
   drawn.

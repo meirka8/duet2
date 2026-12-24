@@ -309,6 +309,8 @@ fn build_synthetic_model(scale: CorpusScale, seed: u64) -> (DirectoryModel, Dura
 }
 
 fn main() {
+    // The icons' SVGs are drawn by this program, started again.
+    duet_ui::svg_helper::run_if_requested();
     // T-4.2.6: the real app rasterises icons on its Tokio runtime; the
     // benchmark installs the same cache so the per-row icon slot (one
     // `Arc` clone per visible Name cell) is part of what it measures.

@@ -22,6 +22,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,11 @@ use crate::viewer::image::{DECODE_STACK, Decoded, MAX_SIDE, MAX_SVG_TEXT, decode
 /// Asks for the helper; the parent's process id follows.
 const ARGUMENT: &str = "--svg-helper=";
 
-/// The most address space the child may use.
-const MEMORY: u64 = 1 << 30;
+/// The most address space the child may use. It starts with up to 300 MiB in
+/// a debug build (the program itself, the stack, the allocator's reserve). On
+/// a canvas of [`MAX_SIDE`] a shadow or a blurred mask takes that to 750; none
+/// of the 90,000 SVGs of a desktop went over 430.
+const MEMORY: u64 = 768 << 20;
 
 /// The most processor time, in seconds, a child may use in its life.
 const CPU_SECONDS: u64 = 10;
@@ -99,15 +103,32 @@ impl Refusal {
 
 // -- the child --------------------------------------------------------------
 
-/// If this process was started to draw SVGs, does that and exits. Call it
-/// before anything else in `main`.
+/// If this process was started to draw SVGs, does that and exits.
+///
+/// Every program that shows icons or the viewer (Duet, but also a benchmark
+/// that installs `IconCache`) must call this before anything else in `main`:
+/// it starts itself again to draw an SVG, and would open another window
+/// instead. Without this call no SVG is drawn ([`ready`]).
 pub fn run_if_requested() {
-    let Some(argument) = std::env::args_os().nth(1) else {
-        return;
-    };
-    if let Some(parent) = argument.to_str().and_then(|a| a.strip_prefix(ARGUMENT)) {
+    let argument = std::env::args_os().nth(1);
+    let parent = argument
+        .as_ref()
+        .and_then(|a| a.to_str()?.strip_prefix(ARGUMENT));
+    if let Some(parent) = parent {
         run(parent.parse().ok());
     }
+    READY.store(true, Ordering::Relaxed);
+}
+
+/// [`run_if_requested`] has been called.
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether this program, started again, would be the helper.
+fn ready() -> io::Result<()> {
+    if READY.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    Err(io::Error::other("run_if_requested was not called in main"))
 }
 
 fn run(parent: Option<i32>) -> ! {
@@ -115,11 +136,32 @@ fn run(parent: Option<i32>) -> ! {
         // Deep nesting needs more stack than a main thread has.
         std::thread::Builder::new()
             .stack_size(DECODE_STACK)
-            .spawn(move || serve(stream))?
+            .spawn(move || {
+                // Needed no more: now it can start neither a thread nor a
+                // process, which would live on when this one is killed.
+                // (The limit does not apply to root.)
+                limit(Resource::Nproc, 0, 0)?;
+                serve(stream)
+            })?
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("drawing panicked")))
     });
     std::process::exit(if served.is_ok() { 0 } else { 1 });
+}
+
+fn limit(resource: Resource, soft: u64, hard: u64) -> io::Result<()> {
+    // Duet may have been started under a lower one, which stays.
+    let most = rustix::process::getrlimit(resource)
+        .maximum
+        .unwrap_or(u64::MAX);
+    rustix::process::setrlimit(
+        resource,
+        Rlimit {
+            current: Some(soft.min(most)),
+            maximum: Some(hard.min(most)),
+        },
+    )?;
+    Ok(())
 }
 
 /// Limits this process for the rest of its life and returns the socket to
@@ -134,6 +176,10 @@ fn confine(parent: Option<i32>) -> io::Result<UnixStream> {
     }
     rustix::thread::set_no_new_privs(true)?;
 
+    // If the system runs out of memory, this is to go first, not Duet. It
+    // may fail: it helps, but nothing relies on it.
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+
     // Whatever some library of the parent left open without CLOEXEC.
     let listed = std::fs::read_dir("/proc/self/fd")?
         .map(|entry| Ok(entry?.path()))
@@ -145,23 +191,15 @@ fn confine(parent: Option<i32>) -> io::Result<UnixStream> {
             && path.symlink_metadata().is_ok()
         {
             // SAFETY: open, as just seen, and this early in `main`, on the
-            // only thread, nothing owns a descriptor.
+            // only thread, nothing owns a descriptor. (Not so in the tests:
+            // there the harness has started this thread and waits for it.
+            // It has no descriptor above 2 that it uses again before this
+            // process exits.)
             unsafe { rustix::io::close(fd) };
         }
     }
     let stream = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
 
-    let limit = |resource, soft: u64, hard: u64| {
-        // Duet may have been started under a lower one, which stays.
-        let most = process::getrlimit(resource).maximum.unwrap_or(u64::MAX);
-        process::setrlimit(
-            resource,
-            Rlimit {
-                current: Some(soft.min(most)),
-                maximum: Some(hard.min(most)),
-            },
-        )
-    };
     // No crash report either: a pipe in `core_pattern` ignores the limit.
     process::set_dumpable_behavior(process::DumpableBehavior::NotDumpable)?;
     limit(Resource::Core, 0, 0)?;
@@ -193,7 +231,13 @@ fn serve(mut stream: UnixStream) -> io::Result<()> {
             0 => Fit::Own,
             side => Fit::Square(side),
         };
-        let (status, picture) = match decode_svg(&svg, fit) {
+        let drawn = decode_svg(&svg, fit);
+        #[cfg(test)]
+        let drawn = match svg == tests::START_SOMETHING {
+            true => Err(tests::start_something()),
+            false => drawn,
+        };
+        let (status, picture) = match drawn {
             Ok(picture) => (0, picture),
             Err(refusal) => {
                 let known = Refusal::ON_THE_WIRE.iter().position(|r| *r == refusal);
@@ -269,6 +313,9 @@ impl Drop for Helper {
 
 impl Helper {
     pub(crate) fn start() -> io::Result<Self> {
+        // The tests have their own way, see `command`.
+        #[cfg(not(test))]
+        ready()?;
         Self::start_as(command())
     }
 
@@ -283,6 +330,8 @@ impl Helper {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        #[cfg(test)]
+        tests::started(&child);
         Ok(Self {
             child,
             stream,
@@ -417,87 +466,132 @@ impl Helper {
 
 /// Draws one SVG for the viewer in a child of its own.
 pub(crate) fn draw(svg: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Decoded, Refusal> {
-    let mut helper = Helper::start().map_err(|e| {
+    or_refuse(Helper::start())?.draw(svg, Fit::Own, TIME, cancelled)
+}
+
+fn or_refuse(started: io::Result<Helper>) -> Result<Helper, Refusal> {
+    started.map_err(|e| {
         tracing::error!(target: "duet_ui::svg", error = %e, "the SVG helper failed to start");
         Refusal::Failed
-    })?;
-    helper.draw(svg, Fit::Own, TIME, cancelled)
+    })
 }
 
 struct IconJob {
     svg: Vec<u8>,
     side: u32,
-    reply: mpsc::Sender<Option<Decoded>>,
+    reply: mpsc::Sender<Result<Decoded, Refusal>>,
 }
 
-/// Draws an icon-theme SVG. All icons go through one child, one after the
-/// other, which is kept for a few seconds.
-pub(crate) fn draw_icon(svg: Vec<u8>, side: u32) -> Option<Decoded> {
-    static JOBS: OnceLock<Mutex<mpsc::Sender<IconJob>>> = OnceLock::new();
-    let jobs = JOBS.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("duet-icons".to_string())
-            .spawn(move || draw_icons(&rx));
-        if let Err(e) = spawned {
-            tracing::error!(target: "duet_ui::svg", error = %e, "icon thread failed to start");
+/// Draws the SVGs of the icon theme. All go through one child, one after
+/// the other, which is kept for a few seconds.
+pub(crate) struct IconDrawer {
+    /// To the thread that has the child, started with the first icon.
+    jobs: OnceLock<Mutex<mpsc::Sender<IconJob>>>,
+    quit: AtomicBool,
+}
+
+pub(crate) static ICONS: IconDrawer = IconDrawer::new();
+
+/// Dropping this gives up the icons being drawn and waiting. Tokio's runtime
+/// waits for them when it is dropped, so this has to go before it.
+pub(crate) struct QuitIcons(pub(crate) &'static IconDrawer);
+
+impl Drop for QuitIcons {
+    fn drop(&mut self) {
+        self.0.quit.store(true, Ordering::Relaxed);
+    }
+}
+
+impl IconDrawer {
+    const fn new() -> Self {
+        Self {
+            jobs: OnceLock::new(),
+            quit: AtomicBool::new(false),
         }
-        Mutex::new(tx)
-    });
-    let (reply, answer) = mpsc::channel();
-    let job = IconJob { svg, side, reply };
-    jobs.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .send(job)
-        .ok()?;
-    answer.recv().ok()?
-}
+    }
 
-fn draw_icons(jobs: &mpsc::Receiver<IconJob>) {
-    let mut helper: Option<Helper> = None;
-    loop {
-        let job = if helper.is_some() {
-            match jobs.recv_timeout(ICON_IDLE) {
-                Ok(job) => job,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    helper = None;
-                    continue;
+    fn quitting(&self) -> bool {
+        self.quit.load(Ordering::Relaxed)
+    }
+
+    /// Blocks until the icon is drawn or refused.
+    pub(crate) fn draw(&'static self, svg: Vec<u8>, side: u32) -> Result<Decoded, Refusal> {
+        let jobs = self.jobs.get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("duet-icons".to_string())
+                .spawn(move || self.serve(&rx));
+            if let Err(e) = spawned {
+                tracing::error!(target: "duet_ui::svg", error = %e, "icon thread failed to start");
+            }
+            Mutex::new(tx)
+        });
+        let (reply, answer) = mpsc::channel();
+        let job = IconJob { svg, side, reply };
+        let sent = jobs.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+        // Errors if the thread has ended, and dropped the job.
+        sent.map_err(|_| Refusal::Cancelled)?;
+        answer.recv().unwrap_or(Err(Refusal::Cancelled))
+    }
+
+    fn serve(&self, jobs: &mpsc::Receiver<IconJob>) {
+        let mut helper: Option<Helper> = None;
+        loop {
+            let job = if helper.is_some() {
+                match jobs.recv_timeout(ICON_IDLE) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        helper = None;
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            match jobs.recv() {
-                Ok(job) => job,
-                Err(_) => return,
-            }
-        };
-        let picture = loop {
-            let used = helper.is_some();
-            let mut current = match helper.take().map_or_else(Helper::start, Ok) {
-                Ok(helper) => helper,
-                Err(e) => {
-                    tracing::error!(target: "duet_ui::svg", error = %e, "the SVG helper failed to start");
-                    break None;
+            } else {
+                match jobs.recv() {
+                    Ok(job) => job,
+                    Err(_) => return,
                 }
             };
-            let result = current.draw(&job.svg, Fit::Square(job.side), ICON_TIME, &|| false);
+            let result = self.draw_one(&job, &mut helper);
+            if self.quitting() {
+                // Drops the jobs still waiting, and whoever waits for them
+                // goes on.
+                return;
+            }
+            let _ = job.reply.send(result);
+        }
+    }
+
+    /// Draws with `helper` or a new one, and leaves there the one that is
+    /// good for the next icon.
+    fn draw_one(&self, job: &IconJob, helper: &mut Option<Helper>) -> Result<Decoded, Refusal> {
+        while !self.quitting() {
+            let used = helper.is_some();
+            let mut current = match helper.take() {
+                Some(helper) => helper,
+                None => or_refuse(Helper::start())?,
+            };
+            let fit = Fit::Square(job.side);
+            let result = current.draw(&job.svg, fit, ICON_TIME, &|| self.quitting());
             if current.in_step {
-                helper = Some(current);
-                break result.ok();
+                *helper = Some(current);
+                return result;
             }
             // One that was not new may have been worn out by the icons
             // before this one: try again with another.
             if !used {
-                break None;
+                return result;
             }
-        };
-        let _ = job.reply.send(picture);
+        }
+        Err(Refusal::Cancelled)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    use std::thread::ThreadId;
 
     /// Not a test: what [`command`] starts here instead of `main`.
     #[test]
@@ -507,21 +601,63 @@ pub(crate) mod tests {
         }
     }
 
-    /// The processes this one started and has not reaped, dead or alive.
-    /// (`cargo nextest` gives every test a process of its own.)
-    pub(crate) fn children() -> Vec<i32> {
-        let us = std::process::id().to_string();
-        std::fs::read_dir("/proc")
+    /// Every child so far and the thread that started it.
+    static STARTED: Mutex<Vec<(ThreadId, u32)>> = Mutex::new(Vec::new());
+
+    pub(super) fn started(child: &Child) {
+        STARTED
+            .lock()
             .unwrap()
-            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
-            .filter(|pid| {
-                std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-                    // pid (name) state parent ...
-                    let after = stat.rsplit(')').next().unwrap_or_default();
-                    after.split_whitespace().nth(1) == Some(us.as_str())
-                })
+            .push((std::thread::current().id(), child.id()));
+    }
+
+    /// The children `thread` started and has not reaped, dead or alive.
+    /// (Not all of this process: under `cargo test` others run in it.)
+    pub(crate) fn children_of(thread: ThreadId) -> Vec<u32> {
+        let us = std::process::id().to_string();
+        let started = STARTED.lock().unwrap().clone();
+        started
+            .into_iter()
+            .filter(|(by, pid)| {
+                *by == thread
+                    && std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                        // pid (name) state parent ...
+                        let after = stat.rsplit(')').next().unwrap_or_default();
+                        after.split_whitespace().nth(1) == Some(us.as_str())
+                    })
             })
+            .map(|(_, pid)| pid)
             .collect()
+    }
+
+    fn children() -> Vec<u32> {
+        children_of(std::thread::current().id())
+    }
+
+    /// As [`draw`], where the helper's program is missing.
+    pub(crate) fn draw_without_a_helper(
+        svg: &[u8],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Decoded, Refusal> {
+        let missing = Command::new("/nonexistent/duet");
+        or_refuse(Helper::start_as(missing))?.draw(svg, Fit::Own, TIME, cancelled)
+    }
+
+    #[test]
+    fn a_helper_that_does_not_start_is_a_refusal() {
+        assert_eq!(
+            draw_without_a_helper(&svg(8, ""), NEVER).unwrap_err(),
+            Refusal::Failed
+        );
+    }
+
+    /// A program that forgot to call it must not start itself over and
+    /// over.
+    #[test]
+    fn nothing_is_started_before_main_has_asked() {
+        assert!(ready().is_err());
+        run_if_requested();
+        assert!(ready().is_ok());
     }
 
     pub(crate) fn svg(side: u32, body: &str) -> Vec<u8> {
@@ -543,7 +679,7 @@ pub(crate) mod tests {
         svg(8, &format!("{noise}{}", rect("filter='url(#f)'")))
     }
 
-    const NOBODY: [i32; 0] = [];
+    const NOBODY: [u32; 0] = [];
     const NEVER: &dyn Fn() -> bool = &|| false;
 
     fn draw_within(bytes: &[u8], seconds: u64) -> Result<Decoded, Refusal> {
@@ -807,11 +943,13 @@ pub(crate) mod tests {
         let proc = |file: &str| {
             std::fs::read_to_string(format!("/proc/{}/{file}", helper.child.id())).unwrap()
         };
+        assert_eq!(proc("oom_score_adj").trim(), "1000");
         let limits = proc("limits");
         for (name, value) in [
-            ("Max address space", "1073741824"),
+            ("Max address space", "805306368"),
             ("Max cpu time", "10"),
             ("Max open files", "0"),
+            ("Max processes", "0"),
             ("Max core file size", "0"),
         ] {
             let line = limits.lines().find(|l| l.starts_with(name)).unwrap();
@@ -850,24 +988,120 @@ pub(crate) mod tests {
         panic!("the child is still there");
     }
 
+    /// An icon drawer of the test's own, and what it has started.
+    fn icon_drawer() -> (&'static IconDrawer, impl Fn() -> Vec<u32>) {
+        let drawer: &'static IconDrawer = Box::leak(Box::new(IconDrawer::new()));
+        let (tx, jobs) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .spawn(move || drawer.serve(&jobs))
+            .unwrap();
+        assert!(drawer.jobs.set(Mutex::new(tx)).is_ok());
+        (drawer, move || children_of(thread.thread().id()))
+    }
+
     #[test]
     fn a_hostile_icon_costs_only_itself() {
+        let (icons, children) = icon_drawer();
         let good = || svg(8, &rect("fill='#f00'"));
-        assert!(draw_icon(good(), 16).is_some());
+        assert!(icons.draw(good(), 16).is_ok());
         let first = children();
-        assert!(draw_icon(good(), 16).is_some());
+        assert_eq!(first.len(), 1);
+        assert!(icons.draw(good(), 16).is_ok());
         assert_eq!(children(), first, "one child for all icons");
-        assert!(draw_icon(circle("mask", "mask"), 16).is_none());
-        let picture = draw_icon(good(), 16).unwrap();
+        assert_eq!(
+            icons.draw(circle("mask", "mask"), 16).unwrap_err(),
+            Refusal::TooComplex
+        );
+        let picture = icons.draw(good(), 16).unwrap();
         assert_eq!(picture.bgra[..4], [0, 0, 255, 255]);
 
         // The next icon finds the child dead through no fault of its own.
-        let dead = rustix::process::Pid::from_raw(children()[0]).unwrap();
+        let dead = rustix::process::Pid::from_raw(children()[0] as i32).unwrap();
         rustix::process::kill_process(dead, Signal::KILL).unwrap();
-        assert!(draw_icon(good(), 16).is_some());
+        assert!(icons.draw(good(), 16).is_ok());
 
-        std::thread::sleep(ICON_IDLE + Duration::from_secs(1));
-        assert_eq!(children(), NOBODY, "an idle child is let go");
+        // An idle child is let go.
+        let started = Instant::now();
+        while children() != NOBODY {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// As at the end of `workspace::run`.
+    #[test]
+    fn quitting_does_not_wait_for_icons() {
+        let (icons, children) = icon_drawer();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let quit = QuitIcons(icons);
+        for _ in 0..5 {
+            runtime.spawn_blocking(|| icons.draw(endless(), 16));
+        }
+        while children().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        drop(quit);
+        drop(runtime);
+        // Any one of them would take longer than that.
+        assert!(started.elapsed() < ICON_TIME, "{:?}", started.elapsed());
+        assert_eq!(children(), NOBODY);
+    }
+
+    /// The child may answer with open files attached, to use up the
+    /// parent's.
+    #[test]
+    fn files_sent_along_with_a_reply_are_not_kept() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+
+        let (mut ours, sent) = io::pipe().unwrap();
+        let (stream, theirs) = UnixStream::pair().unwrap();
+        let mut helper = Helper {
+            child: Command::new("sleep").arg("60").spawn().unwrap(),
+            stream,
+            in_step: true,
+        };
+        let sender = std::thread::spawn(move || {
+            (&theirs).read_exact(&mut [0; 16 + 3]).unwrap();
+            for part in [&b"DPIX\0\0\0\0\x02\0\0\0\x01\0\0\0"[..], b"ABCD", b"EFGH"] {
+                let files = [sent.as_fd(); 3];
+                let mut space =
+                    [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+                let mut control = SendAncillaryBuffer::new(&mut space);
+                assert!(control.push(SendAncillaryMessage::ScmRights(&files)));
+                let data = [io::IoSlice::new(part)];
+                sendmsg(&theirs, &data, &mut control, SendFlags::empty()).unwrap();
+            }
+        });
+        let picture = helper.draw(b"svg", Fit::Own, TIME, NEVER).unwrap();
+        assert_eq!(picture.bgra, b"ABCDEFGH");
+        sender.join().unwrap();
+        // The end of the file: nobody has the other side open any more.
+        assert_eq!(ours.read(&mut [0]).unwrap(), 0);
+    }
+
+    /// Asks [`serve`] for [`start_something`] instead of a drawing.
+    pub(super) const START_SOMETHING: &[u8] = b"start something";
+
+    /// A thread is as good as a process here: the kernel makes both the
+    /// same way, under the same limit.
+    pub(super) fn start_something() -> Refusal {
+        match std::thread::Builder::new().spawn(|| {}) {
+            Ok(_) => Refusal::Empty,
+            Err(_) => Refusal::TooComplex,
+        }
+    }
+
+    #[test]
+    fn the_child_cannot_start_another() {
+        if rustix::process::getuid().is_root() {
+            return; // The limit does not apply.
+        }
+        let mut helper = Helper::start().unwrap();
+        let mut answer = |bytes: &[u8]| helper.draw(bytes, Fit::Own, TIME, NEVER);
+        assert!(answer(&svg(8, "")).is_ok());
+        assert_eq!(answer(START_SOMETHING).unwrap_err(), Refusal::TooComplex);
+        assert!(answer(&svg(8, "")).is_ok());
     }
 
     /// Every SVG under a folder, drawn here and by a helper:

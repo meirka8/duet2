@@ -774,6 +774,8 @@ impl ViewerState {
         let offset = self.current_offset();
         self.mode = Some(mode);
         self.h_offset = 0;
+        // Such as why there is no picture.
+        self.status = None;
         match mode {
             Mode::Text => {
                 self.top = Position {
