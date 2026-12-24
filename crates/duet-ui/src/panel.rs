@@ -399,11 +399,13 @@ impl Panel {
                 FileTableEvent::DirectoryChanged | FileTableEvent::ViewModeChanged => cx.notify(),
                 // FR-NAV-03: the tab's locked directory vanished and the
                 // walk up moved it (`FileTable::directory_gone`).
-                FileTableEvent::LockRootMoved(base) => {
-                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.table == table)
+                FileTableEvent::LockRootMoved => {
+                    let base = table.read(cx).lock_root().cloned();
+                    if let Some(base) = base
+                        && let Some(tab) = this.tabs.iter_mut().find(|t| t.table == table)
                         && let TabLock::DirChangesAllowed { base: old } = &mut tab.lock
                     {
-                        *old = base.clone().into();
+                        *old = base;
                     }
                     cx.notify();
                 }
@@ -856,6 +858,11 @@ impl Panel {
     /// panel's body, and reads path/footer/volume-stats text from.
     pub fn active_table(&self) -> &Entity<FileTable> {
         &self.tabs[self.active].table
+    }
+
+    /// Every tab's table, shown or hidden.
+    pub(crate) fn tables(&self) -> impl Iterator<Item = &Entity<FileTable>> {
+        self.tabs.iter().map(|tab| &tab.table)
     }
 
     /// The active tab's real keyboard focus target -- `workspace.rs` uses

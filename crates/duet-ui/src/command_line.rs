@@ -257,12 +257,6 @@ pub(crate) fn resolve_cd_target(
     Some(out)
 }
 
-/// Whether a `cd` target is the same whatever folder it is typed in: none
-/// (home), `~`, `~/x` or an absolute path.
-fn cd_is_absolute(arg: Option<&str>) -> bool {
-    arg.is_none_or(|arg| arg == "~" || arg.starts_with("~/") || arg.starts_with('/'))
-}
-
 /// Splits a line into the text before the token being completed and the
 /// token itself: the last whitespace-separated word, or an empty token
 /// when the line ends in whitespace. Returns `(head, token, is_first)`.
@@ -958,14 +952,10 @@ impl CommandLineState {
         let cd = parse_cd(&line);
         // A command needs a folder on disk to run in. Inside an archive
         // there is none, and running it in the archive's own folder could
-        // hit a different file of the same name: only a `cd` that does not
-        // depend on where the panel is goes ahead. The line stays typed.
+        // hit a different file of the same name: only `cd` goes ahead. The
+        // line stays typed.
         let cwd = location.local_dir().map(Path::to_path_buf);
-        if cwd.is_none()
-            && !cd
-                .as_ref()
-                .is_some_and(|arg| cd_is_absolute(arg.as_deref()))
-        {
+        if cwd.is_none() && cd.is_none() {
             let _ = self.workspace.update(cx, |ws, cx| {
                 ws.require_local(side, LocalAction::RunCommand, window, cx)
             });
@@ -979,12 +969,11 @@ impl CommandLineState {
 
         if let Some(arg) = cd {
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            // Without a folder the target is absolute, so `/` is not used.
-            let base = cwd.as_deref().unwrap_or(Path::new("/"));
-            match resolve_cd_target(arg.as_deref(), base, home.as_deref()) {
+            let base = location.typed_base();
+            match resolve_cd_target(arg.as_deref(), &base, home.as_deref()) {
                 Some(target) => {
                     let _ = self.workspace.update(cx, |ws, cx| {
-                        ws.navigate_panel_to_path(side, target, window, cx);
+                        ws.go_to_typed_path(side, target, window, cx);
                     });
                 }
                 None => self.push_notice("cd: no home directory", cx),

@@ -41,6 +41,7 @@ crates/duet-ops/src/plan.rs|2|component comparison (the mount is compared too)
 crates/duet-ui/src/delete_dialog.rs|1|shown: the last component
 crates/duet-ui/src/job_report_dialog.rs|2|shown
 crates/duet-ui/src/link_dialog.rs|2|shown
+crates/duet-ui/src/location.rs|2|shown, or typed back into the path bar: the whole path through the archive
 crates/duet-ui/src/recovery_dialog.rs|1|shown
 crates/duet-platform/src/clipboard.rs|1|file: URIs other programs put on the clipboard
 '

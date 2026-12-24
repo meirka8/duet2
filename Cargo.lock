@@ -1796,6 +1796,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
+ "duet-archive",
  "duet-bench",
  "duet-commands",
  "duet-config",
@@ -1808,6 +1809,7 @@ dependencies = [
  "duet-vfs",
  "duet-widgets",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "gpui",
  "image",

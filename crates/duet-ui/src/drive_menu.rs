@@ -341,6 +341,16 @@ pub(crate) fn job_on_mounts(jobs: &[Job], mounts: &[PathBuf]) -> Option<Job> {
         .cloned()
 }
 
+/// Those of `files` that are under one of `mounts`, whatever symlinks their
+/// paths go through. Blocking.
+pub(crate) fn files_on_mounts(files: Vec<PathBuf>, mounts: &[PathBuf]) -> Vec<PathBuf> {
+    let on = |path: &Path| mounts.iter().any(|mount| path.starts_with(mount));
+    files
+        .into_iter()
+        .filter(|file| on(file) || std::fs::canonicalize(file).is_ok_and(|real| on(&real)))
+        .collect()
+}
+
 /// The refusal when the queue check itself failed: refused, not waved
 /// through.
 pub(crate) fn queue_check_failed(action: DriveAction, label: &str) -> String {

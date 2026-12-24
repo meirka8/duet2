@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use duet_types::{MountId, VPath};
+use duet_vfs::local::local_path;
 use duet_widgets::layout::WindowExt as _;
 use duet_widgets::toast::Notification;
 use gpui::{App, Window};
@@ -100,6 +101,43 @@ impl PanelLocation {
         }
     }
 
+    /// Where `..` leads and the entry to put the cursor on there: one level
+    /// up, and from the root of an archive out of it, to the folder that
+    /// holds the archive. `None` at `/`.
+    pub(crate) fn up(&self) -> Option<(PanelLocation, Option<String>)> {
+        if let Some(parent) = self.parent() {
+            return Some((parent, self.file_name().map(Cow::into_owned)));
+        }
+        let PanelLocation::Virtual(at) = self else {
+            return None;
+        };
+        let container = at.mount().parent()?;
+        let name = container.inner().file_name().map(str::to_string);
+        let folder = container.parent()?;
+        Some(match local_path(&folder) {
+            Ok(dir) => (PanelLocation::Local(dir), name),
+            Err(_) => (PanelLocation::Virtual(folder), name),
+        })
+    }
+
+    /// The file on disk this place is in: the (outermost) archive. `None`
+    /// for a folder on disk and on a remote machine.
+    pub(crate) fn container_on_disk(&self) -> Option<PathBuf> {
+        match self {
+            PanelLocation::Local(_) => None,
+            PanelLocation::Virtual(at) => container_on_disk(at),
+        }
+    }
+
+    /// The folder on disk whose drive this place is on. Only to find the
+    /// drive or to watch: an action on files must ask [`Self::local_dir`].
+    pub(crate) fn folder_on_disk(&self) -> Option<PathBuf> {
+        match self {
+            PanelLocation::Local(dir) => Some(dir.clone()),
+            PanelLocation::Virtual(at) => container_on_disk(at)?.parent().map(Path::to_path_buf),
+        }
+    }
+
     /// The last component as the listing one level up names it, unescaped.
     /// `None` at `/` and at the root of an archive.
     pub(crate) fn file_name(&self) -> Option<Cow<'_, str>> {
@@ -115,6 +153,16 @@ impl PanelLocation {
         match self {
             PanelLocation::Local(dir) => dir.to_string_lossy().into_owned(),
             PanelLocation::Virtual(at) => virtual_text(at),
+        }
+    }
+
+    /// What a relative path typed here is relative to. Inside an archive it
+    /// leads through the archive's file, so it names nothing a system call
+    /// could find: only `crate::archives` can follow it.
+    pub(crate) fn typed_base(&self) -> PathBuf {
+        match self {
+            PanelLocation::Local(dir) => dir.clone(),
+            PanelLocation::Virtual(at) => PathBuf::from(virtual_text(at)),
         }
     }
 
@@ -153,15 +201,13 @@ impl PanelLocation {
             PanelLocation::Local(dir) => return (dir, cursor),
             PanelLocation::Virtual(at) => at,
         };
-        let mut container = &at;
-        while let Some(parent) = container.mount().parent() {
-            container = parent;
-        }
-        let Some(archive) = local_path(container) else {
+        let Some(archive) = container_on_disk(&at) else {
             // On a remote machine: nothing on disk to come back to.
             return (PathBuf::from("/"), None);
         };
-        let name = container.inner().file_name().map(str::to_string);
+        let name = archive
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
         match archive.parent() {
             Some(folder) => (folder.to_path_buf(), name),
             None => (archive, None),
@@ -211,11 +257,11 @@ fn virtual_segments(at: &VPath) -> Vec<(String, PanelLocation)> {
     }
     let mut segments = match here.mount().parent() {
         Some(container) => match local_path(container) {
-            Some(archive) => local_segments(&archive)
+            Ok(archive) => local_segments(&archive)
                 .into_iter()
                 .map(|(label, target)| (escape_for_display(&label), target))
                 .collect(),
-            None => virtual_segments(container),
+            Err(_) => virtual_segments(container),
         },
         None => vec![(
             escape_for_display(&here.to_string()),
@@ -231,14 +277,14 @@ fn virtual_segments(at: &VPath) -> Vec<(String, PanelLocation)> {
     segments
 }
 
-/// `vpath` as a path on disk, or `None` when it is not on the local
-/// filesystem: the mount decides, never the look of the inner path.
-fn local_path(vpath: &VPath) -> Option<PathBuf> {
-    (*vpath.mount() == MountId::local()).then(|| {
-        let mut path = PathBuf::from("/");
-        path.extend(vpath.inner().components());
-        path
-    })
+/// The file on disk `at` is in, however many archives deep; `None` when
+/// that is not on this machine.
+pub(crate) fn container_on_disk(at: &VPath) -> Option<PathBuf> {
+    let mut container = at.mount().parent()?;
+    while let Some(outer) = container.mount().parent() {
+        container = outer;
+    }
+    local_path(container).ok()
 }
 
 /// `/home/u/a.zip/docs` for `docs` inside `/home/u/a.zip`; the URI for a
@@ -300,13 +346,10 @@ pub(crate) enum LocalAction {
     CutFilesToClipboard,
     Paste,
     Open,
-    View,
     RunCommand,
     InsertName,
     Search,
     TreeView,
-    Bookmark,
-    UnmountDrive,
 }
 
 impl LocalAction {
@@ -329,7 +372,6 @@ impl LocalAction {
             Self::LinkTo => "Links can\u{2019}t point into an archive.",
             Self::LinkInto => "Links can\u{2019}t be created in an archive.",
             Self::Attributes => "Attributes can\u{2019}t be changed in an archive.",
-            Self::View => "Viewing files in archives isn\u{2019}t available yet.",
             Self::RunCommand => "Commands can\u{2019}t run inside an archive.",
             Self::InsertName => {
                 "Names from an archive can\u{2019}t be used in the command line: commands \
@@ -337,8 +379,6 @@ impl LocalAction {
             }
             Self::Search => "Searching in archives isn\u{2019}t available yet.",
             Self::TreeView => "The tree view isn\u{2019}t available in an archive.",
-            Self::Bookmark => "Folders in archives can\u{2019}t be bookmarked yet.",
-            Self::UnmountDrive => "Leave the archive before unmounting or ejecting its drive.",
         }
     }
 }
@@ -398,6 +438,29 @@ mod tests {
             assert!(step.unwrap().is_virtual());
         }
         assert_eq!(hosts.parent().unwrap().parent(), None, "the archive's root");
+        assert_eq!(hosts.folder_on_disk(), Some("/".into()));
+        assert_eq!(hosts.container_on_disk(), Some("/a.zip".into()));
+    }
+
+    #[test]
+    fn up_leaves_an_archive_onto_the_archive() {
+        let on = |name: &str| Some(name.to_string());
+        let docs = at("zip:zip:file:///u/a.zip!/in/b.zip!/docs");
+        let (inner_root, cursor) = docs.up().unwrap();
+        assert_eq!(cursor, on("docs"));
+        assert_eq!(inner_root, at("zip:zip:file:///u/a.zip!/in/b.zip!/"));
+        let (outer, cursor) = inner_root.up().unwrap();
+        assert_eq!(
+            (&outer, cursor),
+            (&at("zip:file:///u/a.zip!/in"), on("b.zip"))
+        );
+        let (outer_root, cursor) = outer.up().unwrap();
+        assert_eq!(cursor, on("in"));
+        let expected = (PanelLocation::Local("/u".into()), on("a.zip"));
+        assert_eq!(outer_root.up(), Some(expected));
+        assert_eq!(PanelLocation::Local("/".into()).up(), None);
+        assert_eq!(docs.folder_on_disk(), Some("/u".into()));
+        assert_eq!(docs.container_on_disk(), Some("/u/a.zip".into()));
     }
 
     #[test]

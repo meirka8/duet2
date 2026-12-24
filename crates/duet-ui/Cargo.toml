@@ -29,6 +29,8 @@ gpui = "0.2.2"
 duet-widgets = { path = "../duet-widgets" }
 duet-types = { path = "../duet-types" }
 duet-vfs = { path = "../duet-vfs" }
+# T-6.1.1: opening archives as folders (`src/archives.rs`).
+duet-archive = { path = "../duet-archive" }
 # T-4.2.1: `FileTable` (`src/file_table.rs`) renders a real
 # `duet_index::DirectoryModel`/`EntryStore` -- the Phase 3 SoA panel model,
 # not a parallel structure invented for the UI layer. `duet-index` stays
@@ -124,3 +126,6 @@ duet-bench = { path = "../../benches" }
 # async-fn-in-trait), so this dev-only dependency reaches the same version
 # `duet-vfs`/`duet-ops` already pin via the workspace.
 async-trait.workspace = true
+# T-6.1.1: the archives the panel tests open (`src/workspace/tests/
+# archives.rs`), gzip and the zip CRC. Already in the graph (duet-archive).
+flate2 = "1.1"

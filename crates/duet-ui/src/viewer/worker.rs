@@ -19,7 +19,6 @@
 //! honour it exactly as the command line's reader threads do.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -29,7 +28,7 @@ use gpui::RenderImage;
 use super::hex::{self, HexLayout, HexRow};
 use super::index::{self, LineIndex};
 use super::search::{self, SearchSpec};
-use super::source::{ByteSource, FileSource};
+use super::source::{ByteSource, FileSource, StopSignal, ViewFile, read_error_text};
 use super::text::{self, Detected, HEAD_BYTES, Page, Pager, Position, TextEncoding, Walker};
 
 /// Where a text page should start.
@@ -117,6 +116,8 @@ pub(crate) enum Reply {
 pub(crate) struct WorkerHandle {
     requests: mpsc::Sender<Request>,
     stop: Arc<AtomicBool>,
+    /// Dropping it ends a read of a slow archive ([`StopSignal`]).
+    _reading: tokio::sync::watch::Sender<()>,
     /// Set to abandon the search in flight (Esc).
     pub(crate) search_cancel: Arc<AtomicBool>,
 }
@@ -136,23 +137,25 @@ impl Drop for WorkerHandle {
 
 pub(crate) type ReplySender = tokio::sync::mpsc::UnboundedSender<Reply>;
 
-/// Opens `path` on its own thread and serves requests until the handle
+/// Opens `file` on its own thread and serves requests until the handle
 /// is dropped. `build_index`: scan the file for line numbers in the
 /// background (the F3 viewer); the quick view passes `false` so a large
 /// file under the cursor costs one page, not a full read.
-pub(crate) fn spawn(path: PathBuf, replies: ReplySender, build_index: bool) -> WorkerHandle {
+pub(crate) fn spawn(file: ViewFile, replies: ReplySender, build_index: bool) -> WorkerHandle {
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let search_cancel = Arc::new(AtomicBool::new(false));
+    let (reading, stopped) = tokio::sync::watch::channel(());
     let handle = WorkerHandle {
         requests: tx,
         stop: stop.clone(),
+        _reading: reading,
         search_cancel: search_cancel.clone(),
     };
     let spawned = std::thread::Builder::new()
         .name("duet-viewer".to_string())
         .spawn(move || {
-            serve(&path, rx, replies, stop, search_cancel, build_index);
+            serve(file, stopped, rx, replies, stop, search_cancel, build_index);
         });
     if let Err(e) = spawned {
         tracing::error!(target: "duet_ui::viewer", error = %e, "viewer thread failed to start");
@@ -161,7 +164,8 @@ pub(crate) fn spawn(path: PathBuf, replies: ReplySender, build_index: bool) -> W
 }
 
 struct Worker {
-    path: PathBuf,
+    /// The file's name, for its extension.
+    name: String,
     src: FileSource,
     detected: Detected,
     index: Option<Arc<Mutex<LineIndex>>>,
@@ -170,25 +174,25 @@ struct Worker {
 }
 
 fn serve(
-    path: &Path,
+    file: ViewFile,
+    stopped: StopSignal,
     rx: mpsc::Receiver<Request>,
     replies: ReplySender,
     stop: Arc<AtomicBool>,
     search_cancel: Arc<AtomicBool>,
     build_index: bool,
 ) {
-    let src = match FileSource::open(path) {
+    let mut src = match FileSource::open(&file, &stopped) {
         Ok(src) => src,
         Err(e) => {
-            let _ = replies.send(Reply::Error(format!("Can't open: {e}")));
+            let _ = replies.send(Reply::Error(read_error_text(&e)));
             return;
         }
     };
-    let mut src = src;
     let head = match src.read(0, HEAD_BYTES) {
         Ok(h) => h,
         Err(e) => {
-            let _ = replies.send(Reply::Error(format!("Can't read: {e}")));
+            let _ = replies.send(Reply::Error(read_error_text(&e)));
             return;
         }
     };
@@ -211,14 +215,15 @@ fn serve(
     let index = (build_index && !detected.binary && !is_image).then(|| {
         let index = Arc::new(Mutex::new(LineIndex::new(detected.bom, len)));
         let builder_index = index.clone();
-        let builder_path = path.to_path_buf();
+        let builder_file = file.clone();
+        let builder_stopped = stopped.clone();
         let builder_replies = replies.clone();
         let builder_stop = stop.clone();
         let enc = detected.encoding;
         let builder = std::thread::Builder::new()
             .name("duet-viewer-index".to_string())
             .spawn(move || {
-                let Ok(mut src) = FileSource::open(&builder_path) else {
+                let Ok(mut src) = FileSource::open(&builder_file, &builder_stopped) else {
                     return;
                 };
                 let mut last_report = Instant::now();
@@ -249,7 +254,7 @@ fn serve(
     });
 
     let mut worker = Worker {
-        path: path.to_path_buf(),
+        name: file.name(),
         src,
         detected,
         index,
@@ -324,7 +329,7 @@ impl Worker {
                 encoding,
             } => self.search(&query, from, backward, fold_case, encoding),
         };
-        result.unwrap_or_else(|e| Reply::Error(e.to_string()))
+        result.unwrap_or_else(|e| Reply::Error(read_error_text(&e)))
     }
 
     fn text_page(
@@ -487,9 +492,8 @@ impl Worker {
         if self.src.len() > MAX_BYTES {
             return Ok(Reply::Error("Image is larger than 256 MiB".to_string()));
         }
-        let bytes = std::fs::read(&self.path)?;
-        let is_svg = self
-            .path
+        let bytes = self.src.read(0, self.src.len() as usize)?;
+        let is_svg = std::path::Path::new(&self.name)
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"))
             || bytes.starts_with(b"<svg")
@@ -566,6 +570,7 @@ impl Worker {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -581,7 +586,7 @@ mod tests {
     fn open(rt: &tokio::runtime::Runtime, path: &Path) -> (WorkerHandle, UnboundedReceiver<Reply>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let _ = rt;
-        let handle = spawn(path.to_path_buf(), tx, true);
+        let handle = spawn(ViewFile::Local(path.to_path_buf()), tx, true);
         (handle, rx)
     }
 

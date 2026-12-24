@@ -45,8 +45,10 @@
 //!
 //! `~` and `~/...` expand to `$HOME`; a relative path is taken relative to
 //! the panel's current directory; `.`/`..` are folded lexically
-//! ([`expand_path`]). The result is checked to be a directory off the UI
-//! thread before the panel is told to navigate; anything else keeps the
+//! ([`expand_path`]). The result is looked up off the UI thread before the
+//! panel is told to navigate: a folder, or a path that leads through an
+//! archive (`/home/u/a.zip/docs`), which is opened first
+//! (`Workspace::open_typed_path`; Esc stops that). Anything else keeps the
 //! bar open with a notice, because `FileTable`'s own directory load only
 //! logs a failed listing (it has to tolerate a directory vanishing under a
 //! live panel) and would otherwise leave the user staring at an unchanged
@@ -115,8 +117,9 @@ pub(crate) fn scroll_hint_window(window_start: usize, selected: usize, visible: 
     }
 }
 
+use crate::archives::OpenError;
 use crate::location::PanelLocation;
-use crate::workspace::{PanelSide, Workspace};
+use crate::workspace::{PanelSide, Workspace, not_a_folder};
 
 /// Breadcrumb click handler: called with the clicked segment's target.
 pub(crate) type SegmentHandler = Rc<dyn Fn(&PanelLocation, &mut Window, &mut App)>;
@@ -276,12 +279,6 @@ pub(crate) fn split_parent_prefix(text: &str) -> Option<(PathBuf, String)> {
     Some((parent.to_path_buf(), prefix.to_string()))
 }
 
-/// A relative path was typed while the panel is inside an archive.
-struct RelativeInArchive;
-
-/// What the path bar shows for [`RelativeInArchive`].
-const RELATIVE_IN_ARCHIVE: &str = "Type a full path: relative paths don\u{2019}t work in archives.";
-
 /// A path bar in its *editing* face, owned by `Workspace` while open
 /// (`Workspace::path_bar`), one at a time -- opening it on the other panel
 /// closes this one first.
@@ -312,6 +309,9 @@ pub(crate) struct PathBarState {
     /// hint -- so a `Change` matching this value is ours and must not
     /// clear the hint the way a real edit does.
     programmatic_value: Option<String>,
+    /// `Enter` was pressed and the panel is on its way: Esc stops it, which
+    /// matters for an archive that takes long to open.
+    awaiting: bool,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     _subscription: Subscription,
@@ -345,6 +345,7 @@ impl PathBarState {
             window_start: 0,
             error: None,
             programmatic_value: None,
+            awaiting: false,
             workspace,
             tokio_handle,
             _subscription: subscription,
@@ -463,70 +464,59 @@ impl PathBarState {
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
-        let _ = workspace.update(cx, |workspace, cx| workspace.close_path_bar(window, cx));
-    }
-
-    /// What [`expand_path`] resolves `typed` against: the panel's folder.
-    /// An archive is no folder on disk, so there only an entry that does
-    /// not depend on it (absolute, `~`, empty) resolves, and `Err` refuses
-    /// a relative one.
-    fn expand_base(&self, typed: &str) -> Result<&Path, RelativeInArchive> {
-        let typed = typed.trim();
-        match self.current.local_dir() {
-            Some(dir) => Ok(dir),
-            None if typed.is_empty()
-                || typed == "~"
-                || typed.starts_with("~/")
-                || typed.starts_with('/') =>
-            {
-                Ok(Path::new("/"))
+        let (side, opening) = (self.side, self.awaiting);
+        let _ = workspace.update(cx, |workspace, cx| {
+            if opening {
+                workspace.cancel_opening(side, cx);
             }
-            None => Err(RelativeInArchive),
-        }
+            workspace.close_path_bar(window, cx);
+        });
     }
 
     /// `Enter`: resolve what was typed ([`expand_path`]), check off the UI
     /// thread that it is a directory, then navigate the panel and close --
     /// or keep the bar open with a notice saying why not.
-    pub(crate) fn confirm(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.value(cx);
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let Ok(base) = self.expand_base(&typed) else {
-            self.error = Some(RELATIVE_IN_ARCHIVE.to_string());
-            cx.notify();
-            return;
-        };
-        let Some(target) = expand_path(&typed, base, home.as_deref()) else {
-            self.cancel(_window, cx);
+        let base = self.current.typed_base();
+        let Some(target) = expand_path(&typed, &base, home.as_deref()) else {
+            self.cancel(window, cx);
             return;
         };
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-        let probe = target.clone();
-        self.tokio_handle.spawn(async move {
-            let is_dir = std::fs::metadata(&probe)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
-            let _ = tx.send(is_dir);
-        });
         let side = self.side;
         let workspace = self.workspace.clone();
         let this = cx.entity().downgrade();
-        cx.spawn_in(_window, async move |_, cx| {
-            let is_dir = rx.await.unwrap_or(false);
-            let _ = this.update_in(cx, |this, window, cx| {
-                if is_dir {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.navigate_panel_to_path(side, target.clone(), window, cx);
-                        workspace.close_path_bar(window, cx);
-                    });
-                } else {
-                    this.error = Some(format!("Not a directory: {}", target.display()));
-                    cx.notify();
-                }
+        let after = {
+            let (workspace, target) = (workspace.clone(), target.clone());
+            Box::new(
+                move |result: Result<(), OpenError>, window: &mut Window, cx: &mut App| {
+                    // A bar closed or opened anew since is left alone.
+                    let Some(bar) = this.upgrade() else {
+                        return;
+                    };
+                    match result {
+                        Ok(()) => {
+                            let _ = workspace.update(cx, |workspace, cx| {
+                                workspace.close_path_bar(window, cx);
+                            });
+                        }
+                        Err(err) => bar.update(cx, |bar, cx| {
+                            bar.awaiting = false;
+                            bar.error = not_a_folder(&err, &target);
+                            cx.notify();
+                        }),
+                    }
+                },
+            )
+        };
+        self.awaiting = true;
+        cx.defer_in(window, move |_, window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.open_typed_path(side, target, after, window, cx);
             });
-        })
-        .detach();
+        });
     }
 
     /// `Tab`: see the module doc comment's "Completion" section. With a
@@ -540,10 +530,8 @@ impl PathBarState {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         // Complete against the expanded form, so `~/Doc<Tab>` works, but
         // keep `~` in what the user sees only if nothing was completed.
-        let Ok(base) = self.expand_base(&typed) else {
-            return;
-        };
-        let Some(expanded) = expand_path(&typed, base, home.as_deref()) else {
+        let base = self.current.typed_base();
+        let Some(expanded) = expand_path(&typed, &base, home.as_deref()) else {
             return;
         };
         let expanded_text = if typed.ends_with('/') && expanded.as_os_str() != "/" {

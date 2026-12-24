@@ -42,14 +42,17 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use duet_vfs::MountLease;
 use duet_widgets::input::{InputEvent, InputState};
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, KeyBinding, Pixels, RenderImage,
     Size, Subscription, WeakEntity, Window, actions, px,
 };
 
+use crate::location::{PanelLocation, escape_for_display};
 use crate::workspace::{PanelSide, Workspace, yield_once};
 use hex::{BINARY_WIDTH, HEX_WIDTHS, HexLayout, HexRow};
+use source::ViewFile;
 use text::{Detected, Page, Position, TextEncoding};
 use worker::{Anchor, Reply, Request, WorkerHandle};
 
@@ -160,11 +163,58 @@ pub(crate) struct HexView {
     pub(crate) row_count: u64,
 }
 
-/// What the quick view should show for the cursor entry.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// Where a viewer's files are: a panel's location and, inside an archive,
+/// what reads them there.
+#[derive(Clone)]
+pub(crate) struct ViewPlace {
+    pub(crate) location: PanelLocation,
+    pub(crate) archive: Option<(MountLease, tokio::runtime::Handle)>,
+}
+
+impl ViewPlace {
+    /// The file `name` here; `None` for a name that leads nowhere below.
+    fn file(&self, name: &str) -> Option<ViewFile> {
+        Some(match self.location.join(name)? {
+            PanelLocation::Local(path) => ViewFile::Local(path),
+            PanelLocation::Virtual(at) => {
+                let (lease, runtime) = self.archive.clone()?;
+                ViewFile::Archived { at, lease, runtime }
+            }
+        })
+    }
+
+    /// Which opening of the archive reads here: after the archive changed
+    /// and was opened again, the same file is another one.
+    fn opening(&self) -> Option<*const ()> {
+        self.archive
+            .as_ref()
+            .map(|(lease, _)| Arc::as_ptr(lease.fs()).cast::<()>())
+    }
+}
+
+/// The file `name` in `place`.
+#[derive(Clone)]
+pub(crate) struct ViewTarget {
+    pub(crate) place: ViewPlace,
+    pub(crate) name: String,
+}
+
+impl PartialEq for ViewTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.place.location == other.place.location
+            && self.place.opening() == other.place.opening()
+    }
+}
+
+/// What the quick view should show for the cursor entry. One at a time, so
+/// its size does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum QuickTarget {
-    File(PathBuf),
-    Directory(PathBuf),
+    File(ViewTarget),
+    /// Its name, ready to show.
+    Directory(String),
     Nothing,
 }
 
@@ -173,7 +223,7 @@ pub(crate) struct ViewerState {
     embedded: bool,
     /// Shown instead of a page: a directory under the cursor, or none.
     placeholder: Option<String>,
-    dir: PathBuf,
+    place: ViewPlace,
     /// Regular files of the panel in display order; Ctrl+PgDn/PgUp walk
     /// them.
     files: Vec<String>,
@@ -219,9 +269,9 @@ pub(crate) struct ViewerState {
 }
 
 impl ViewerState {
-    /// The F3 viewer on `files[file_ix]` in `dir`.
+    /// The F3 viewer on `files[file_ix]` in `place`.
     pub(crate) fn new(
-        dir: PathBuf,
+        place: ViewPlace,
         files: Vec<String>,
         file_ix: usize,
         side: PanelSide,
@@ -229,7 +279,7 @@ impl ViewerState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::build(dir, files, file_ix, side, workspace, false, window, cx);
+        let mut this = Self::build(place, files, file_ix, side, workspace, false, window, cx);
         this.open_current(cx);
         this
     }
@@ -243,7 +293,10 @@ impl ViewerState {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self::build(
-            PathBuf::new(),
+            ViewPlace {
+                location: PathBuf::new().into(),
+                archive: None,
+            },
             Vec::new(),
             0,
             side,
@@ -258,7 +311,7 @@ impl ViewerState {
 
     #[allow(clippy::too_many_arguments)] // every argument is a distinct piece of panel context
     fn build(
-        dir: PathBuf,
+        place: ViewPlace,
         files: Vec<String>,
         file_ix: usize,
         side: PanelSide,
@@ -277,7 +330,7 @@ impl ViewerState {
         Self {
             embedded,
             placeholder: None,
-            dir,
+            place,
             files,
             file_ix,
             side,
@@ -321,12 +374,24 @@ impl ViewerState {
         }
     }
 
-    pub(crate) fn path(&self) -> Option<PathBuf> {
-        self.files.get(self.file_ix).map(|name| self.dir.join(name))
+    pub(crate) fn file(&self) -> Option<ViewFile> {
+        self.place.file(self.files.get(self.file_ix)?)
     }
 
-    pub(crate) fn file_name(&self) -> &str {
-        self.files.get(self.file_ix).map_or("", String::as_str)
+    /// The archive file on disk that what is shown is in.
+    pub(crate) fn archive_file(&self) -> Option<PathBuf> {
+        self.place.archive.as_ref()?;
+        self.place.location.container_on_disk()
+    }
+
+    /// The file's name, ready to show.
+    pub(crate) fn file_name(&self) -> String {
+        let name = self.files.get(self.file_ix).map_or("", String::as_str);
+        if self.place.location.is_virtual() {
+            escape_for_display(name)
+        } else {
+            name.to_string()
+        }
     }
 
     #[cfg(test)]
@@ -338,22 +403,15 @@ impl ViewerState {
     /// file reopens the worker; a directory or nothing shows a label.
     pub(crate) fn show(&mut self, target: QuickTarget, cx: &mut Context<Self>) {
         match target {
-            QuickTarget::File(path) => {
-                let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                    return;
-                };
-                self.dir = parent.to_path_buf();
-                self.files = vec![name.to_string_lossy().into_owned()];
+            QuickTarget::File(target) => {
+                self.place = target.place;
+                self.files = vec![target.name];
                 self.file_ix = 0;
                 self.placeholder = None;
                 self.open_current(cx);
             }
-            QuickTarget::Directory(path) => {
+            QuickTarget::Directory(name) => {
                 self.clear_file(cx);
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
                 self.placeholder = Some(format!("{name}/\ndirectory"));
                 cx.notify();
             }
@@ -367,6 +425,7 @@ impl ViewerState {
 
     fn clear_file(&mut self, _cx: &mut Context<Self>) {
         self.worker = None;
+        self.place.archive = None;
         self.files.clear();
         self.file_ix = 0;
         self.len = 0;
@@ -400,6 +459,11 @@ impl ViewerState {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_image(&self) -> bool {
+        self.image.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn status(&self) -> Option<&str> {
         self.status.as_deref()
     }
@@ -429,7 +493,7 @@ impl ViewerState {
     /// (Re)opens the current file: a fresh worker, state reset, the
     /// first page requested once the head has been sniffed.
     fn open_current(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.path() else {
+        let Some(file) = self.file() else {
             return;
         };
         self.worker = None;
@@ -454,7 +518,7 @@ impl ViewerState {
         self.search_progress = None;
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Reply>();
-        let handle = worker::spawn(path, tx, !self.embedded);
+        let handle = worker::spawn(file, tx, !self.embedded);
         self.worker = Some(handle);
         cx.spawn(async move |this, cx| {
             while let Some(reply) = rx.recv().await {

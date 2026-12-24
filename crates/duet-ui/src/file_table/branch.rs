@@ -48,9 +48,11 @@ use std::time::Duration;
 use duet_index::DirectoryModel;
 use duet_types::{EntryId, VPath};
 use duet_vfs::walk::{SkipReason, WalkEntry, WalkEvent, WalkOptions, WalkSummary};
-use duet_vfs::{ListFields, LocalFs};
+use duet_vfs::{FileSystem, ListFields, LocalFs, MountLease};
 use gpui::{Context, ScrollStrategy};
 use tokio::sync::{mpsc, oneshot};
+
+use crate::location::PanelLocation;
 
 use super::{FedKind, FedListing, FileTable, ViewMode, local_vpath};
 
@@ -208,7 +210,7 @@ impl FileTable {
                 .cursor_entry_name()
                 .and_then(|name| name.split('/').next().map(str::to_string));
             let dir = self.location.clone();
-            self.navigate_in_place(dir, false, back, cx);
+            self.navigate_in_place(dir, super::History::Keep, back, cx);
             return;
         }
         self.start_branch_view(HashSet::new(), None, Vec::new(), cx);
@@ -332,9 +334,15 @@ impl FileTable {
         cursor_fallback: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        // The walk reads folders on disk; inside an archive there is none.
-        let Some(root) = self.local_dir().map(std::path::Path::to_path_buf) else {
-            return;
+        // What is walked, and through which filesystem: an archive's own
+        // tree through the lease that keeps it open.
+        let (root, tree) = match (self.location(), self.mount()) {
+            (PanelLocation::Local(dir), _) => (local_vpath(dir), Tree::Disk),
+            (PanelLocation::Virtual(at), Some(lease)) => {
+                (Ok(at.clone()), Tree::Archive(lease.clone()))
+            }
+            // Still being opened.
+            (PanelLocation::Virtual(_), None) => return,
         };
         self.cancel_dir_sizes(cx);
         self.exit_quick_search(cx);
@@ -403,10 +411,10 @@ impl FileTable {
             skip_hidden,
             one_filesystem: !self.branch_cross_filesystems,
         };
-        match local_vpath(&root) {
+        match root {
             Ok(vroot) => {
                 self.tokio_handle.spawn(run_branch_walk(
-                    vroot, options, stop_rx, chunk_tx, summary, walked,
+                    tree, vroot, options, stop_rx, chunk_tx, summary, walked,
                 ));
             }
             Err(err) => {
@@ -716,6 +724,12 @@ async fn hand_over(
     }
 }
 
+/// What a branch view walks.
+enum Tree {
+    Disk,
+    Archive(MountLease),
+}
+
 /// Takes at most [`APPLY_CAP`] entries (and every skip count) off
 /// `pending`.
 fn cut(pending: &mut BranchChunk) -> BranchChunk {
@@ -735,6 +749,7 @@ fn cut(pending: &mut BranchChunk) -> BranchChunk {
 /// task) is dropped -- which drops the walk's receiver and so stops the
 /// walk too.
 async fn run_branch_walk(
+    tree: Tree,
     root: VPath,
     options: WalkOptions,
     mut stop: oneshot::Receiver<()>,
@@ -744,7 +759,11 @@ async fn run_branch_walk(
 ) {
     let (tx, mut rx) = mpsc::channel(WALK_QUEUE);
     let walker = tokio::spawn(async move {
-        let result = duet_vfs::walk::walk(&LocalFs, &root, options, tx).await;
+        let fs: &dyn FileSystem = match &tree {
+            Tree::Disk => &LocalFs,
+            Tree::Archive(lease) => lease.fs().as_ref(),
+        };
+        let result = duet_vfs::walk::walk(fs, &root, options, tx).await;
         if let Ok(summary) = &result {
             *summary_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(*summary);
         }

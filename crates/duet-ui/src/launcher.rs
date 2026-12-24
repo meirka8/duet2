@@ -509,6 +509,33 @@ pub(crate) fn open_default_many(
     (labels, errors)
 }
 
+/// Whether `[associations.overrides]` names a command for `path`. Reads
+/// files: on the Tokio runtime.
+pub(crate) fn is_overridden(
+    source: TablesSource,
+    overrides: &BTreeMap<String, String>,
+    path: &Path,
+) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    override_for(overrides, &source.resolve().mime_of(path), &name).is_some()
+}
+
+/// Whether nothing would open `target`: no override, no associated
+/// application, and it is no program. Reads files: on the Tokio runtime.
+pub(crate) fn is_unassociated(
+    source: TablesSource,
+    overrides: &BTreeMap<String, String>,
+    target: &OpenTarget,
+) -> bool {
+    resolve_one(
+        &source.resolve(),
+        overrides,
+        &target.path,
+        target.executable,
+    )
+    .is_err()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
