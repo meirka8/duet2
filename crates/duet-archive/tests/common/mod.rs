@@ -211,6 +211,7 @@ pub fn source(fs: MemFs, inner: &str, id_scheme: &str) -> MountSource {
         path,
         size,
         spilled: false,
+        confidential: false,
         options: MountOptions::default(),
     }
 }

@@ -4,21 +4,24 @@
 //! 3.8.11 (AE-1 for the larger members, AE-2 for the small ones) and
 //! Info-ZIP 3.0 (ZipCrypto checked by time, data descriptors) in
 //! `tests/fixtures/zip/encrypted/`; wrong passwords, tampering, truncation,
-//! seeks, the session password cache, and no password in any output.
+//! seeks and the session password cache. `zip_crypto_trust.rs` has nested
+//! archives, changing and failing containers; `zip_secrecy.rs` the logs.
 
 mod common;
+mod zip_crypto_support;
 mod zip_support;
 
-use std::io::{SeekFrom, Write};
+use std::io::SeekFrom;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use common::*;
 use duet_archive::zip::WrongPasswordOrDamaged;
-use duet_types::{Caps, ErrorKind, MountId, VPath, VfsError};
-use duet_vfs::mount::{PasswordCache, Secret, SecretSource};
+use duet_types::{Caps, ErrorKind, MountId};
+use duet_vfs::mount::{Secret, SecretSource};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use zip_crypto_support::*;
 use zip_support::*;
 
 mod zip_aes {
@@ -50,102 +53,6 @@ const ZIPCRYPTO: [&str; 4] = [
 
 fn all() -> impl Iterator<Item = &'static str> {
     AES.into_iter().chain(ZIPCRYPTO)
-}
-
-fn fixture(name: &str) -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/zip/encrypted")
-        .join(name);
-    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-}
-
-fn big_text() -> Vec<u8> {
-    b"compressible line\n".repeat(2000)
-}
-
-/// The larger member of a fixture, and its CRC-32 (of `mid.bin`, as
-/// Info-ZIP recorded it).
-fn large(fixture: &str) -> &'static str {
-    if fixture.contains("stored") {
-        "mid.bin"
-    } else {
-        "big.txt"
-    }
-}
-
-/// One archive in a world with a password cache.
-struct Opened {
-    w: World,
-    cache: PasswordCache,
-    root: VPath,
-}
-
-impl Opened {
-    fn new(bytes: &[u8]) -> Opened {
-        let w = World::plain();
-        let cache = PasswordCache::new();
-        w.table.set_secret_source(Some(Arc::new(cache.clone())));
-        w.remote.put("/a/t.zip", bytes);
-        Opened {
-            w,
-            cache,
-            root: nested("zip", vp("sftp://host/a/t.zip")),
-        }
-    }
-
-    fn unlocked(bytes: &[u8]) -> Opened {
-        let o = Self::new(bytes);
-        o.password(PASSWORD);
-        o
-    }
-
-    fn password(&self, p: &str) {
-        self.cache
-            .set(self.root.mount(), Secret::from_slice(p.as_bytes()))
-            .unwrap();
-    }
-
-    fn at(&self, name: &str) -> VPath {
-        self.root.join(name).unwrap()
-    }
-
-    async fn open(&self, name: &str) -> duet_types::Result<Box<dyn duet_vfs::AsyncReadSeek>> {
-        self.w.vfs.open_read(&self.at(name)).await
-    }
-
-    async fn open_err(&self, name: &str) -> Box<VfsError> {
-        self.open(name).await.err().expect("must not open")
-    }
-
-    async fn read(&self, name: &str) -> std::io::Result<Vec<u8>> {
-        let mut r = self
-            .open(name)
-            .await
-            .unwrap_or_else(|e| panic!("opening {name}: {e}"));
-        let mut v = Vec::new();
-        r.read_to_end(&mut v).await?;
-        Ok(v)
-    }
-}
-
-/// Where `name`'s data (encryption header included) is in `zip`.
-fn data_range(zip: &[u8], name: &str) -> std::ops::Range<usize> {
-    let le16 = |at: usize| usize::from(u16::from_le_bytes([zip[at], zip[at + 1]]));
-    let le32 = |at: usize| le16(at) | le16(at + 2) << 16;
-    let mut at = zip
-        .windows(4)
-        .position(|w| w == b"PK\x01\x02")
-        .expect("a directory");
-    loop {
-        assert_eq!(&zip[at..at + 4], b"PK\x01\x02", "no member {name}");
-        let n = le16(at + 28);
-        if &zip[at + 46..at + 46 + n] == name.as_bytes() {
-            let (csize, local) = (le32(at + 20), le32(at + 42));
-            let start = local + 30 + le16(local + 26) + le16(local + 28);
-            return start..start + csize;
-        }
-        at += 46 + n + le16(at + 30) + le16(at + 32);
-    }
 }
 
 // ------------------------------------------------------------ reading
@@ -237,15 +144,27 @@ async fn an_archive_inside_an_encrypted_member_opens_with_the_outer_password() {
 
 #[tokio::test]
 async fn seeks_agree_with_a_sequential_read() {
-    for f in all() {
-        let o = Opened::unlocked(&fixture(f));
-        let name = large(f);
+    let mut archives: Vec<(&str, Vec<u8>, &str)> =
+        all().map(|f| (f, fixture(f), large(f))).collect();
+    // Past the bytes one poll may skip, and the 16-bit block counter.
+    let d: Vec<u8> = (0..700_000u32)
+        .flat_map(|i| (i * 7).to_le_bytes())
+        .collect();
+    for (what, m) in [
+        ("2.8 MB AES", M::file("big", &d).aes(2)),
+        ("2.8 MB ZipCrypto", M::file("big", &d).zipcrypto()),
+        ("2.8 MB deflated AES", M::file("big", &d).deflated().aes(1)),
+    ] {
+        archives.push((what, zip(&[m]), "big"));
+    }
+    for (f, bytes, name) in archives {
+        let o = Opened::unlocked(&bytes);
         let want = o.read(name).await.unwrap();
         let len = want.len() as u64;
         let mut r = o.open(name).await.unwrap();
         // A fixed pseudo-random walk, past the end now and then.
         let mut x = 0x2545_f491_4f6c_dd1du64;
-        for i in 0..200 {
+        for i in 0..if len > 1 << 20 { 30 } else { 200 } {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
@@ -396,40 +315,53 @@ async fn a_source_that_never_gives_up_is_cut_off() {
 
 // ------------------------------------------------------------ hostile
 
-/// Every way of reading `name` to its end fails.
-async fn never_looks_complete(bytes: &[u8], name: &str, size: usize, what: &str) {
-    let o = Opened::unlocked(bytes);
-    let mut r = match o.open(name).await {
-        // The salt or the verifier.
-        Err(e) => {
-            assert_eq!(e.kind(), ErrorKind::BadPassword, "{what}: {e}");
-            return;
-        }
-        Ok(r) => r,
-    };
-    let e = r.read_to_end(&mut Vec::new()).await.unwrap_err();
-    assert!(WrongPasswordOrDamaged::is(&e), "{what}: {e}");
-    assert!(!o.cache.contains(o.root.mount()), "{what}");
-    if size > 0 {
-        // A reader that takes exactly the declared size.
-        let o = Opened::unlocked(bytes);
-        let mut r = o.open(name).await.unwrap();
-        let e = r.read_exact(&mut vec![0u8; size]).await.unwrap_err();
+/// Every way of reading `name` (one of `size` bytes) to its end fails.
+async fn never_looks_complete(o: &Opened, name: &str, size: usize, what: &str) {
+    for way in 0..3 {
+        // The last failure dropped it.
+        o.password(PASSWORD);
+        let mut r = match o.open(name).await {
+            // The salt or the verifier.
+            Err(e) => {
+                assert_eq!(e.kind(), ErrorKind::BadPassword, "{what}: {e}");
+                return;
+            }
+            Ok(r) => r,
+        };
+        let e = match way {
+            0 => r.read_to_end(&mut Vec::new()).await.unwrap_err(),
+            // A reader that takes exactly the declared size.
+            1 if size > 0 => r.read_exact(&mut vec![0u8; size]).await.unwrap_err(),
+            1 => continue,
+            // One that seeks to the last byte.
+            _ => {
+                r.seek(SeekFrom::Start(size.saturating_sub(1) as u64))
+                    .await
+                    .unwrap();
+                r.read(&mut [0u8; 1]).await.unwrap_err()
+            }
+        };
         assert!(WrongPasswordOrDamaged::is(&e), "{what}: {e}");
+        assert!(!o.cache.contains(o.root.mount()), "{what}");
     }
-    // One that seeks to the last byte.
-    let o = Opened::unlocked(bytes);
-    let mut r = o.open(name).await.unwrap();
-    r.seek(SeekFrom::Start(size.saturating_sub(1) as u64))
-        .await
-        .unwrap();
-    assert!(r.read_to_end(&mut Vec::new()).await.is_err(), "{what}");
 }
 
 #[tokio::test]
-async fn tampered_aes_members_never_look_complete() {
-    for f in AES {
+async fn tampered_7zip_members_never_look_complete() {
+    tampered_members_never_look_complete(&AES[..6]).await;
+}
+
+#[tokio::test]
+async fn tampered_libarchive_members_never_look_complete() {
+    tampered_members_never_look_complete(&AES[6..]).await;
+}
+
+async fn tampered_members_never_look_complete(fixtures: &[&str]) {
+    for &f in fixtures {
         let good = fixture(f);
+        // One archive per fixture: a copy of a member for every byte
+        // changed in it.
+        let mut copies = Vec::new();
         for (name, size) in [
             ("small.txt", 10),
             ("empty.txt", 0),
@@ -439,13 +371,35 @@ async fn tampered_aes_members_never_look_complete() {
                 // libarchive leaves empty members unencrypted.
                 continue;
             }
-            let range = data_range(&good, name);
-            let step = (range.len() / 60).max(1);
-            // Every byte of a small member: salt, verifier, data, code.
-            for at in range.clone().step_by(step).chain([range.end - 1]) {
-                let mut bad = good.clone();
-                bad[at] ^= 0x10;
-                never_looks_complete(&bad, name, size, &format!("{f} {name} byte {at}")).await;
+            if name != large(f) && f.starts_with("7z") && !f.contains("stored") {
+                // 7-Zip stores the small ones whatever it is asked: the
+                // same members as in the `_stored` archive.
+                continue;
+            }
+            let m = member_of(&good, name);
+            let len = m.payload.as_ref().unwrap().len();
+            // Every byte of a small member: salt, verifier, data, code. Of
+            // a large one, some of each and the whole code.
+            let step = if len < 60 { 1 } else { len / 15 };
+            for at in (0..len - 10).step_by(step).chain(len - 10..len) {
+                let mut m = m.clone();
+                m.name = format!("{name}-{at}").into_bytes();
+                m.payload.as_mut().unwrap()[at] ^= 0x10;
+                copies.push((m, size));
+            }
+            // And one as it was, so a copy is known to read.
+            copies.push((m, size));
+        }
+        let members: Vec<M> = copies.iter().map(|(m, _)| m.clone()).collect();
+        let o = Opened::unlocked(&zip(&members));
+        let _tab = o.w.table.mount(o.root.mount(), "tab").await.unwrap();
+        for (m, size) in &copies {
+            let name = std::str::from_utf8(&m.name).unwrap();
+            if name.contains('-') {
+                never_looks_complete(&o, name, *size, &format!("{f} {name}")).await;
+            } else {
+                o.password(PASSWORD);
+                assert_eq!(o.read(name).await.unwrap().len(), *size);
             }
         }
     }
@@ -490,7 +444,7 @@ async fn bytes_after_the_compressed_stream_are_authenticated_too() {
     let mut bad = good.clone();
     let at = data_range(&good, "x").end - 11;
     bad[at] ^= 1;
-    never_looks_complete(&bad, "x", 7, "junk").await;
+    never_looks_complete(&Opened::unlocked(&bad), "x", 7, "junk").await;
 }
 
 #[tokio::test]
@@ -554,105 +508,31 @@ async fn members_no_password_can_open_are_refused_without_asking() {
 /// that still reads to its end reads as it was written.
 #[tokio::test]
 async fn no_single_byte_change_yields_other_data() {
-    let good = zip(&[
-        M::file("s", b"stored contents").aes(2),
-        M::file("d", b"deflated deflated deflated")
-            .deflated()
-            .aes(1),
-        M::file("z", b"weak cipher").zipcrypto(),
-    ]);
-    for at in 0..good.len() {
-        for flip in [0x01, 0x80] {
-            let mut bad = good.clone();
-            bad[at] ^= flip;
-            let o = Opened::unlocked(&bad);
-            if o.w.table.mount(o.root.mount(), "tab").await.is_err() {
-                continue;
-            }
-            for (name, want) in [
-                ("s", &b"stored contents"[..]),
-                ("d", b"deflated deflated deflated"),
-                ("z", b"weak cipher"),
-            ] {
-                o.password(PASSWORD);
-                let Ok(mut r) = o.open(name).await else {
+    let (s, d, z) = (
+        &b"stored contents"[..],
+        &b"deflated deflated deflated"[..],
+        &b"weak cipher"[..],
+    );
+    // One member each: a changed byte then costs one key derivation.
+    for (want, m) in [
+        (s, M::file("x", s).aes(2)),
+        (d, M::file("x", d).deflated().aes(1)),
+        (z, M::file("x", z).zipcrypto()),
+    ] {
+        let good = zip(&[m]);
+        for at in 0..good.len() {
+            for flip in [0x01, 0x80] {
+                let mut bad = good.clone();
+                bad[at] ^= flip;
+                let o = Opened::unlocked(&bad);
+                let Ok(mut r) = o.open("x").await else {
                     continue;
                 };
                 let mut got = Vec::new();
                 if r.read_to_end(&mut got).await.is_ok() {
-                    assert_eq!(got, want, "{name}, byte {at} ^ {flip:#x}");
+                    assert_eq!(got, want, "byte {at} ^ {flip:#x}");
                 }
             }
         }
-    }
-}
-
-// ------------------------------------------------------------ secrecy
-
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Log {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[test]
-fn no_password_in_logs_debug_output_or_errors() {
-    let log = Log::default();
-    let sink = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
-        .with_writer(move || sink.clone())
-        .finish();
-    let mut shown = String::new();
-    // Current-thread runtime, so everything logs through `subscriber`.
-    tracing::subscriber::with_default(subscriber, || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            for f in ["7z_aes256_stored.zip", "7z_zipcrypto_stored.zip"] {
-                let mut z = fixture(f);
-                let at = data_range(&z, "mid.bin").end - 20;
-                z[at] ^= 1;
-                let o = Opened::new(&z);
-                o.password("hunter2-wrong");
-                let e = o.open_err("small.txt").await;
-                shown += &format!("{e} {e:?}");
-                o.password(PASSWORD);
-                o.read("small.txt").await.unwrap();
-                shown += &format!("{:?} {:?}", o.cache, o.w.table);
-                let options = duet_vfs::mount::MountOptions {
-                    secrets: Some(Arc::new(o.cache.clone())),
-                    ..Default::default()
-                };
-                shown += &format!("{options:?} {:?}", Secret::from_slice(b"hunter2-wrong"));
-                let e = o.read("mid.bin").await.unwrap_err();
-                shown += &format!("{e} {e:?}");
-            }
-        });
-    });
-    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    assert!(log.contains("password dropped"), "the log was captured");
-    for text in [&log, &shown] {
-        assert!(!text.contains("hunter2"), "{text}");
-        // As a byte list, too.
-        assert!(!text.contains("104, 117, 110, 116"), "{text}");
-        // "wrong password or damaged" is the message, not the secret.
-        let rest = text
-            .replace("wrong password or damaged", "")
-            .replace("password dropped", "")
-            .replace("PasswordCache", "")
-            .replace("BadPassword", "")
-            .replace("the password is wrong", "")
-            .replace("the password does not open", "");
-        assert!(!rest.contains(PASSWORD), "{rest}");
     }
 }

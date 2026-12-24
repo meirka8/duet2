@@ -6,8 +6,10 @@
 //!   sees them, whatever protects them.
 //! - [`AesReader`]: AES in counter mode, so a seek costs nothing. It
 //!   authenticates the *ciphertext* as it passes, in order; the member
-//!   stream above reads every byte before it reports an end, then calls
-//!   [`Body::finish`], which compares the code (in constant time).
+//!   stream above reads every byte before it hands out the last one or
+//!   reports an end, then calls [`Body::finish`], which compares the code
+//!   (in constant time). A pass that starts over at the first byte is
+//!   authenticated anew.
 //! - [`ZipCryptoReader`]: each byte's key depends on all plaintext before
 //!   it, so a forward seek decrypts and discards, a backward one starts
 //!   over. No authentication: only the member's CRC-32.
@@ -15,7 +17,8 @@
 //!   be right once the data checks out (ZipCrypto's quick check passes 1
 //!   wrong password in 256, AES's 1 in 65 536), so any corruption found
 //!   while reading is reported as [`WrongPasswordOrDamaged`] and the
-//!   password dropped from the source it came from.
+//!   password dropped from the source it came from. An error of the
+//!   container itself (I/O, cut short) is passed on and costs nothing.
 //!
 //! # What the formats do not protect
 //!
@@ -23,12 +26,36 @@
 //! goes unnoticed by the code itself, and is caught, if at all, by the
 //! size and CRC checks. Names and sizes are readable without a password.
 //!
+//! A reader that stops or seeks before the end has seen data nobody has
+//! vouched for yet. After a check, a seek that does not go back to the
+//! first byte reads the container again without a new one; the framework's
+//! check that the container is the indexed file (`VerifyingFs`) is made
+//! when a member is opened.
+//!
+//! An archive *inside* an encrypted member is read by jumping about in it.
+//! The mount table therefore reads such a member through once before it
+//! parses it (`ArchiveFormat::is_encrypted` becomes
+//! `ContentTraits::checked_at_end`), on every open of the nested mount.
+//!
+//! # What reaches the disk
+//!
+//! Reading a member writes nothing. An archive inside an encrypted member
+//! that cannot seek cheaply (deflated, or ZipCrypto) is copied, decrypted,
+//! to the mount table's spill area; a compressed tar inside an encrypted
+//! member keeps parts of its decompressed stream in scratch files there.
+//! Those files are mode 0600 in a 0700 directory, have no name (unlinked
+//! while still empty) and are closed with the nested mount's last lease,
+//! or by the kernel if Duet dies. Their blocks are not overwritten: freed
+//! space on an unencrypted disk can hold the plaintext until it is reused.
+//! Swap and hibernation can hold it, and keys, too.
+//!
 //! # Secrets in memory
 //!
 //! The derived AES keys, the key schedule, the key stream buffer and the
-//! ZipCrypto state are wiped on drop. Not wiped, because the digest 0.10
-//! generation has no support for it: the HMAC state (enough to forge a
-//! code, not to decrypt) and what PBKDF2 leaves on the stack.
+//! ZipCrypto state live on the heap and are wiped on drop; the box moves,
+//! not the keys. Not wiped, because the digest 0.10 generation has no
+//! support for it: the HMAC state (enough to forge a code, not to decrypt)
+//! and what PBKDF2 and the key expansion leave on the stack.
 //!
 //! [`StoredMember`]: super::stream::StoredMember
 
@@ -36,12 +63,13 @@ use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use aes::{Aes128, Aes192, Aes256};
 use ctr::Ctr128LE;
 use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use duet_types::MountId;
+use duet_types::{MountId, VfsError};
 use duet_vfs::AsyncReadSeek;
 use duet_vfs::mount::SecretSource;
 use hmac::{Hmac, Mac};
@@ -66,6 +94,19 @@ impl WrongPasswordOrDamaged {
     /// Whether a read failed for this reason.
     pub fn is(e: &io::Error) -> bool {
         e.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+
+    /// Whether an operation failed because a read inside it did: opening
+    /// an archive nested in an encrypted member, for one.
+    pub fn caused(e: &VfsError) -> bool {
+        let mut cause = std::error::Error::source(e);
+        while let Some(c) = cause {
+            if c.is::<Self>() || c.downcast_ref::<io::Error>().is_some_and(Self::is) {
+                return true;
+            }
+            cause = c.source();
+        }
+        false
     }
 }
 
@@ -166,6 +207,7 @@ impl AesCtr {
 /// authenticator.
 pub(crate) struct AesKeys {
     cipher: AesCtr,
+    /// Nothing authenticated yet: every pass starts from a clone.
     mac: Hmac<Sha1>,
 }
 
@@ -177,7 +219,7 @@ impl AesKeys {
         password: &[u8],
         salt: &[u8],
         verifier: [u8; AES_VERIFIER],
-    ) -> Option<Self> {
+    ) -> Option<Box<Self>> {
         let k = strength.key_len();
         // Encryption key, authentication key, verifier.
         let mut out = Zeroizing::new([0u8; 2 * 32 + AES_VERIFIER]);
@@ -186,10 +228,10 @@ impl AesKeys {
         if out[2 * k..] != verifier {
             return None;
         }
-        Some(AesKeys {
+        Some(Box::new(AesKeys {
             cipher: AesCtr::new(strength, &out[..k])?,
             mac: Hmac::new_from_slice(&out[k..2 * k]).ok()?,
-        })
+        }))
     }
 }
 
@@ -197,7 +239,9 @@ impl AesKeys {
 pub(crate) struct AesReader {
     /// The ciphertext alone: no salt, verifier or code.
     raw: RangeReader,
-    keys: AesKeys,
+    keys: Box<AesKeys>,
+    /// The authenticator of this pass.
+    mac: Hmac<Sha1>,
     code: [u8; AES_CODE],
     /// Ciphertext bytes authenticated so far, contiguously from 0.
     seen: u64,
@@ -215,8 +259,7 @@ impl AesReader {
             ));
         }
         // Constant time (`hmac` compares through `subtle`).
-        self.keys
-            .mac
+        self.mac
             .clone()
             .verify_truncated_left(&self.code)
             .map_err(|_| {
@@ -244,13 +287,20 @@ impl AsyncRead for AesReader {
         if data.is_empty() {
             return Poll::Ready(Ok(()));
         }
+        if at == 0 && this.seen > 0 {
+            // From the top: what is read now is authenticated, not what
+            // was read last time.
+            this.mac = this.keys.mac.clone();
+            this.seen = 0;
+            this.verified = false;
+        }
         // The part of this read that continues what was authenticated.
         if let Some(fresh) = this
             .seen
             .checked_sub(at)
             .and_then(|skip| data.get(usize::try_from(skip).ok()?..))
         {
-            this.keys.mac.update(fresh);
+            this.mac.update(fresh);
             this.seen += fresh.len() as u64;
         }
         if let Err(e) = this.keys.cipher.apply(at, data) {
@@ -292,11 +342,15 @@ fn crc_byte(crc: u32, b: u8) -> u32 {
 
 /// The cipher's state.
 #[derive(Clone)]
-pub(crate) struct ZipCryptoKeys(Zeroizing<[u32; 3]>);
+pub(crate) struct ZipCryptoKeys(Box<Zeroizing<[u32; 3]>>);
 
 impl ZipCryptoKeys {
     fn new(password: &[u8]) -> Self {
-        let mut k = ZipCryptoKeys(Zeroizing::new([0x1234_5678, 0x2345_6789, 0x3456_7890]));
+        let mut k = ZipCryptoKeys(Box::new(Zeroizing::new([
+            0x1234_5678,
+            0x2345_6789,
+            0x3456_7890,
+        ])));
         for &b in password {
             k.update(b);
         }
@@ -304,7 +358,7 @@ impl ZipCryptoKeys {
     }
 
     fn update(&mut self, plain: u8) {
-        let [k0, k1, k2] = &mut *self.0;
+        let [k0, k1, k2] = &mut **self.0;
         *k0 = crc_byte(*k0, plain);
         *k1 = k1
             .wrapping_add(*k0 & 0xff)
@@ -412,9 +466,10 @@ pub(crate) enum Body {
 impl Body {
     /// `raw` is the ciphertext alone, `code` the authentication code after
     /// it.
-    pub(crate) fn aes(raw: RangeReader, keys: AesKeys, code: [u8; AES_CODE]) -> Self {
+    pub(crate) fn aes(raw: RangeReader, keys: Box<AesKeys>, code: [u8; AES_CODE]) -> Self {
         Body::Aes(Box::new(AesReader {
             raw,
+            mac: keys.mac.clone(),
             keys,
             code,
             seen: 0,
@@ -440,6 +495,12 @@ impl Body {
             Body::Aes(r) => r.raw.len(),
             Body::ZipCrypto(r) => r.raw.len(),
         }
+    }
+
+    /// Whether the member is decrypted: nothing that touches its last byte
+    /// is handed out before the check.
+    pub(crate) fn is_encrypted(&self) -> bool {
+        !matches!(self, Body::Plain(_))
     }
 
     /// Whether [`Self::finish`] needs every byte to have been read.
@@ -503,11 +564,13 @@ pub(crate) struct UsedSecret {
 }
 
 /// A decrypted member: corruption becomes [`WrongPasswordOrDamaged`] and
-/// drops the password. Errors of the container's own I/O pass unchanged.
+/// drops the password. Errors of the container itself pass unchanged.
 pub(crate) struct EncryptedMember {
     pub(crate) inner: Box<dyn AsyncReadSeek>,
     /// Taken when reported.
     pub(crate) used: Option<UsedSecret>,
+    /// The container's reader failed ([`RangeReader::failure_flag`]).
+    pub(crate) container_failed: Arc<AtomicBool>,
 }
 
 impl AsyncRead for EncryptedMember {
@@ -518,10 +581,11 @@ impl AsyncRead for EncryptedMember {
     ) -> Poll<io::Result<()>> {
         let r = ready!(Pin::new(&mut self.inner).poll_read(cx, buf));
         Poll::Ready(r.map_err(|e| {
-            if !matches!(
+            let corrupt = matches!(
                 e.kind(),
                 io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-            ) {
+            );
+            if !corrupt || self.container_failed.load(Ordering::Relaxed) {
                 return e;
             }
             if let Some(u) = self.used.take() {

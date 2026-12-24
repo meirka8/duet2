@@ -24,6 +24,7 @@ mod scratch;
 mod secrets;
 mod spill;
 mod table;
+mod verify;
 
 pub use blocking::{BlockingSource, Cancelled};
 pub use canon::{canonical_mount, canonical_path};

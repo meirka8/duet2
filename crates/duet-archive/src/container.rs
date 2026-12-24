@@ -96,6 +96,10 @@ impl FileSystem for VerifyingFs {
         self.inner.caps_for(p)
     }
 
+    fn content_traits(&self, p: &VPath) -> duet_vfs::ContentTraits {
+        self.inner.content_traits(p)
+    }
+
     fn read_locality(&self, p: &VPath) -> Option<u64> {
         self.inner.read_locality(p)
     }

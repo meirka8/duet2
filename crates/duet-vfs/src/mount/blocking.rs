@@ -196,6 +196,7 @@ mod tests {
             path: VPath::local(UnixPathBuf::new("/c").unwrap()),
             size: data.len() as u64,
             spilled: false,
+            confidential: false,
             options,
         }
     }

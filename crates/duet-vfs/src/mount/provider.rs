@@ -195,6 +195,9 @@ pub struct MountSource {
     /// the container into its spill directory first; [`Self::fs`] and
     /// [`Self::path`] then name that local copy.
     pub spilled: bool,
+    /// The container is encrypted content, or is inside an archive that is
+    /// (`ContentTraits::confidential`); so is everything in it.
+    pub confidential: bool,
     /// Secrets and cancellation for this open.
     pub options: MountOptions,
 }
@@ -207,6 +210,7 @@ impl fmt::Debug for MountSource {
             .field("path", &self.path)
             .field("size", &self.size)
             .field("spilled", &self.spilled)
+            .field("confidential", &self.confidential)
             .field("options", &self.options)
             .finish()
     }

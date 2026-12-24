@@ -160,6 +160,14 @@ pub trait ArchiveFormat: Send + Sync + 'static {
         self.member_caps(parent)
     }
 
+    /// Whether a member is stored encrypted. Its stream then only vouches
+    /// for what it returned when it was read to its end
+    /// (`duet_vfs::ContentTraits`).
+    fn is_encrypted(&self, data: &Self::Locator) -> bool {
+        let _ = data;
+        false
+    }
+
     /// A stream of one file member's bytes, exactly `member.size` long.
     async fn open_member(
         &self,

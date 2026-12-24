@@ -3,7 +3,11 @@
 //!
 //! - [`StoredMember`]: a stored member, a [`RangeReader`] with a CRC-32
 //!   check whenever a read reaches the end (bytes skipped by a seek are
-//!   hashed then); the read returning the last byte carries the verdict.
+//!   hashed then). Read in order, the read returning the last byte carries
+//!   the verdict. After a seek, a *plain* member returns its last bytes and
+//!   the read after them, the one that would report the end, checks; an
+//!   encrypted one checks before it returns any of a read that could touch
+//!   the last byte. Starting over at the first byte starts a new check.
 //! - [`InflatingMember`]: a deflate or deflate64 member, decompressed as it
 //!   is read. It applies the [`crate::io::SizeGuard`] rules itself (more
 //!   output than declared is an error at the first extra byte, less is a
@@ -64,19 +68,19 @@ pub(super) fn seek_target(position: io::SeekFrom, current: u64, len: u64) -> io:
 
 enum Phase {
     Normal,
-    /// At the end with bytes never hashed (the caller seeked): rewinding
-    /// to the first unhashed byte.
+    /// At (or, encrypted, about to read) the end with bytes never hashed
+    /// (the caller seeked): going back to the first unhashed byte.
     CatchupSeek,
     /// Hashing the rest of the member.
     CatchupRead,
-    /// Back to where the caller was (at or past the end).
+    /// Back to where the caller was.
     Restore,
 }
 
 /// A stored member. Its CRC-32 is checked whenever a read reaches the end
-/// (the read returning the last byte, or a read at or past the end): bytes
-/// the caller skipped with a seek are read and hashed then. A mismatch,
-/// and any other error, is returned by that read and every later one.
+/// (see the module docs for which read that is): bytes the caller skipped
+/// with a seek are read and hashed then. A mismatch, and any other error,
+/// is returned by that read and every later one.
 pub(crate) struct StoredMember {
     inner: Body,
     expected: Option<u32>,
@@ -113,6 +117,19 @@ impl StoredMember {
         e
     }
 
+    /// Goes over everything not hashed yet, then back to where the caller
+    /// is.
+    fn catch_up(&mut self) -> io::Result<()> {
+        self.resume = self.pos;
+        match Pin::new(&mut self.inner).start_seek(io::SeekFrom::Start(self.hashed)) {
+            Ok(()) => {
+                self.phase = Phase::CatchupSeek;
+                Ok(())
+            }
+            Err(e) => Err(self.fail(e)),
+        }
+    }
+
     fn verify(&mut self) -> io::Result<()> {
         // All `len` bytes were hashed, so `inner` has seen them all.
         if let Err(e) = self.inner.finish() {
@@ -147,6 +164,21 @@ impl AsyncRead for StoredMember {
                     if buf.remaining() == 0 {
                         return Poll::Ready(Ok(()));
                     }
+                    if this.pos == 0 && this.hashed > 0 {
+                        // From the top: a new check of what is read now.
+                        this.hasher = crc32fast::Hasher::new();
+                        this.hashed = 0;
+                        this.verified = false;
+                    }
+                    if this.inner.is_encrypted()
+                        && !this.verified
+                        && this.pos != this.hashed
+                        && this.pos < len
+                        && buf.remaining() as u64 >= len - this.pos
+                    {
+                        this.catch_up()?;
+                        continue;
+                    }
                     let before = buf.filled().len();
                     if let Err(e) = ready!(Pin::new(&mut this.inner).poll_read(cx, buf)) {
                         return Poll::Ready(Err(this.fail(e)));
@@ -175,13 +207,7 @@ impl AsyncRead for StoredMember {
                         // An empty member.
                         return Poll::Ready(this.verify());
                     }
-                    this.resume = this.pos;
-                    if let Err(e) =
-                        Pin::new(&mut this.inner).start_seek(io::SeekFrom::Start(this.hashed))
-                    {
-                        return Poll::Ready(Err(this.fail(e)));
-                    }
-                    this.phase = Phase::CatchupSeek;
+                    this.catch_up()?;
                 }
                 Phase::CatchupSeek => {
                     if let Err(e) = ready!(Pin::new(&mut this.inner).poll_complete(cx)) {
@@ -226,8 +252,10 @@ impl AsyncRead for StoredMember {
                     }
                     this.phase = Phase::Normal;
                     this.pos = this.resume;
-                    // At or past the end: the end, now checked.
-                    return Poll::Ready(Ok(()));
+                    if this.pos >= len {
+                        // The end, now checked.
+                        return Poll::Ready(Ok(()));
+                    }
                 }
             }
         }
@@ -397,14 +425,19 @@ impl InflatingMember {
 
     /// Decompresses into `out` (at most what is left of the declared size,
     /// so the codec never writes past it); `Ready(0)` only at the declared
-    /// end.
+    /// end. Yields if a lot of input gives no output.
     fn poll_decode(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<io::Result<usize>> {
         let left = self.size - self.produced;
         let want = usize::try_from(left).unwrap_or(usize::MAX).min(out.len());
         if want == 0 {
             return Poll::Ready(Ok(0));
         }
+        let mut taken = 0u64;
         loop {
+            if taken >= SKIP_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             if self.ended {
                 return Poll::Ready(Err(truncated()));
             }
@@ -412,6 +445,7 @@ impl InflatingMember {
             let input = &self.input[self.in_pos..self.in_len];
             let (consumed, written, ended) = self.codec.run(input, &mut out[..want])?;
             self.in_pos += consumed;
+            taken += consumed as u64;
             self.ended = ended;
             if written > 0 {
                 self.hasher.update(&out[..written]);
@@ -433,14 +467,20 @@ impl InflatingMember {
     }
 
     /// At the declared end: the stream must end here, and the
-    /// authentication code and the CRC match.
+    /// authentication code and the CRC match. Yields every so often.
     fn poll_verify(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut probe = [0u8; 1];
+        let mut taken = 0u64;
         while !self.ended {
+            if taken >= SKIP_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             let have = ready!(self.poll_input(cx))?;
             let input = &self.input[self.in_pos..self.in_len];
             let (consumed, written, ended) = self.codec.run(input, &mut probe)?;
             self.in_pos += consumed;
+            taken += consumed as u64;
             self.ended = ended;
             if written > 0 {
                 return Poll::Ready(Err(invalid(format!(
@@ -456,7 +496,12 @@ impl InflatingMember {
         if self.raw.is_authenticated() {
             // Whatever follows the compressed stream is authenticated too.
             while ready!(self.poll_input(cx))? {
+                taken += (self.in_len - self.in_pos) as u64;
                 self.in_pos = self.in_len;
+                if taken >= SKIP_PER_POLL {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
             }
             self.raw.finish()?;
         }

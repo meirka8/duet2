@@ -36,8 +36,12 @@
 //! Stored members are a byte range of the container (`RANDOM_READ |
 //! CHEAP_SEEK` when the container has them); deflate and deflate64 members
 //! decompress as they are read and seek by re-decompressing (`RANDOM_READ`
-//! only). Both check the CRC-32 before the last byte is handed out, and a decompressed
-//! stream that is longer or shorter than the directory says fails. Other
+//! only). Both check the CRC-32 before the end is reported, and a decompressed
+//! stream that is longer or shorter than the directory says fails. The
+//! last byte itself comes checked from a compressed member, and from a
+//! stored one read in order; a caller that seeks near the end of a plain
+//! stored member gets its last bytes unchecked, and the verdict with the
+//! next read, the one that would report the end. Other
 //! methods (bzip2, LZMA, zstd, xz, PPMd, implode...) are listed and fail to
 //! open with "compression method ... is not supported".
 //!
@@ -52,8 +56,11 @@
 //! - the check passes and the data then turns out corrupt: the *read*
 //!   fails with [`WrongPasswordOrDamaged`] and the password is dropped.
 //!
-//! An AES member's authentication code is verified before its last byte is
-//! handed out or its end reported. Stored AES members seek for free;
+//! What a read that touches an encrypted member's last byte returns was
+//! checked first (AES: the authentication code; ZipCrypto: the CRC-32),
+//! also after a seek, which then costs a pass over the member. An archive
+//! inside such a member is checked in full before it is parsed. An error
+//! of the container itself is passed on and leaves the password alone. Stored AES members seek for free;
 //! ZipCrypto ones decrypt from the start. What no password can help with is
 //! `Fatal` without asking: PKWARE strong encryption, an AES field that is
 //! missing or has an unknown key size, an unsupported compression method,
@@ -963,8 +970,7 @@ impl Cipher {
             }
             Cipher::Aes(s) => {
                 let (salt, verifier) = head.split_at_checked(s.salt_len())?;
-                AesKeys::derive(s, password, salt, verifier.try_into().ok()?)
-                    .map(|k| Keys::Aes(Box::new(k)))
+                AesKeys::derive(s, password, salt, verifier.try_into().ok()?).map(Keys::Aes)
             }
         }
     }
@@ -1167,13 +1173,14 @@ impl ArchiveFormat for ZipFormat {
                 serial: s.serial(),
             });
         drop(secret);
-        let raw = RangeReader::new(r, start + head.len() as u64, len)
+        let mut raw = RangeReader::new(r, start + head.len() as u64, len)
             .await
             .map_err(io_err)?;
+        let container_failed = raw.failure_flag();
         let body = match keys {
             Keys::None => Body::Plain(raw),
             Keys::ZipCrypto(k) => Body::zipcrypto(raw, k),
-            Keys::Aes(k) => Body::aes(raw, *k, code),
+            Keys::Aes(k) => Body::aes(raw, k, code),
         };
         let expected = (!loc.is_ae2()).then_some(loc.crc32);
         let stream: Box<dyn AsyncReadSeek> = match codec {
@@ -1185,8 +1192,13 @@ impl ArchiveFormat for ZipFormat {
             Some(used) => Box::new(EncryptedMember {
                 inner: stream,
                 used: Some(used),
+                container_failed,
             }),
         })
+    }
+
+    fn is_encrypted(&self, data: &ZipLocator) -> bool {
+        data.encryption.is_some()
     }
 
     fn locality(&self, data: &ZipLocator) -> Option<u64> {
@@ -1213,6 +1225,32 @@ mod tests {
         assert_eq!(z.probe(b"PK\x05\x06", Some("x")), Probe::Magic);
         assert_eq!(z.probe(b"MZ\x90\x00", Some("setup.zip")), Probe::Extension);
         assert_eq!(z.probe(b"MZ\x90\x00", Some("setup.exe")), Probe::No);
+    }
+
+    #[test]
+    fn the_room_does_not_reach_into_the_flags() {
+        for flags in [0, RF_AE2, RF_ENCRYPTED, RF_DESCRIPTOR, !ROOM_MASK] {
+            let mut l = ZipLocator {
+                header_offset: 0,
+                compressed_size: 0,
+                crc32: 0,
+                method: 0,
+                encryption: None,
+                name_crc: 0,
+                room_flags: flags | ROOM_MASK,
+            };
+            for (set, get) in [
+                (u64::MAX, u64::from(ROOM_MASK)),
+                (0, 0),
+                (131_070, 131_070),
+                (u64::MAX, u64::from(ROOM_MASK)),
+            ] {
+                l.set_room(set);
+                assert_eq!(l.room(), get);
+                assert_eq!(l.room_flags & !ROOM_MASK, flags);
+                assert_eq!(l.is_ae2(), flags & RF_AE2 != 0);
+            }
+        }
     }
 
     #[test]

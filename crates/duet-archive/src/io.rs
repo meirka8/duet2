@@ -11,6 +11,8 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
@@ -37,6 +39,8 @@ pub struct RangeReader {
     seeking: Option<u64>,
     /// `poll_read` started a seek to `pos` and waits for it.
     repositioning: bool,
+    /// See [`RangeReader::failure_flag`].
+    failed: Option<Arc<AtomicBool>>,
 }
 
 impl RangeReader {
@@ -54,11 +58,28 @@ impl RangeReader {
             inner_pos: Some(0),
             seeking: None,
             repositioning: false,
+            failed: None,
         })
     }
 
     pub fn len(&self) -> u64 {
         self.len
+    }
+
+    /// A flag set once this reader returns an error: the container failed
+    /// or is cut short, whatever a layer above makes of it. For a layer
+    /// that must tell that from data that decodes wrongly.
+    pub(crate) fn failure_flag(&mut self) -> Arc<AtomicBool> {
+        self.failed.get_or_insert_default().clone()
+    }
+
+    fn note<T>(&self, r: io::Result<T>) -> io::Result<T> {
+        if r.is_err()
+            && let Some(f) = &self.failed
+        {
+            f.store(true, Ordering::Relaxed);
+        }
+        r
     }
 
     /// The position the next read starts at.
@@ -73,6 +94,17 @@ impl RangeReader {
 
 impl AsyncRead for RangeReader {
     fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let r = ready!(self.as_mut().poll_range(cx, buf));
+        Poll::Ready(self.note(r))
+    }
+}
+
+impl RangeReader {
+    fn poll_range(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
@@ -155,7 +187,7 @@ impl AsyncSeek for RangeReader {
         if let Some(target) = this.seeking {
             let done = ready!(Pin::new(&mut this.inner).poll_complete(cx));
             this.seeking = None;
-            done?;
+            this.note(done)?;
             this.pos = target;
             this.inner_pos = Some(target);
         }

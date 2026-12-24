@@ -412,7 +412,7 @@ async fn leak_report_names_the_holders_of_open_mounts() {
 }
 
 #[test]
-fn a_lease_dropped_on_the_ui_thread_defers_its_io_to_the_next_reap() {
+fn a_lease_dropped_on_the_ui_thread_defers_its_teardown_to_the_next_reap() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -422,14 +422,7 @@ fn a_lease_dropped_on_the_ui_thread_defers_its_io_to_the_next_reap() {
         .block_on(w.table.mount(vp("zip:sftp://host/a.zip!/").mount(), "tab"))
         .unwrap();
     assert!(w.table.live()[0].spilled);
-    let spill_root = w.table.spill_root().unwrap().to_path_buf();
-    let spill_files = || {
-        walk(&spill_root)
-            .into_iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-            .count()
-    };
-    assert_eq!(spill_files(), 1);
+    assert!(w.table.spill_bytes() > 0);
 
     std::thread::scope(|s| {
         s.spawn(move || {
@@ -438,9 +431,12 @@ fn a_lease_dropped_on_the_ui_thread_defers_its_io_to_the_next_reap() {
         });
     });
     assert!(w.table.live().is_empty(), "torn down at once");
-    assert_eq!(spill_files(), 1, "file removal waits for a non-UI thread");
+    assert!(
+        w.table.spill_bytes() > 0,
+        "closing the copy waits for a non-UI thread"
+    );
     w.table.reap();
-    assert_eq!(spill_files(), 0);
+    assert_eq!(w.table.spill_bytes(), 0);
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -531,23 +527,20 @@ async fn a_parent_without_random_read_is_spilled_locally() {
     assert!(w.table.live()[0].spilled);
     assert_eq!(read(lease.fs().as_ref(), &p).await, b"spilled");
     let root = w.table.spill_root().unwrap().to_path_buf();
-    let files = walk(&root);
-    let spill: Vec<_> = files
-        .iter()
-        .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-        .collect();
-    assert_eq!(spill.len(), 1);
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(spill[0]).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "spill files are private");
+    let size = w.table.spill_bytes();
+    assert!(size > 0);
+    // Its mode is checked where it is made (`spill.rs`).
+    assert!(
+        !walk(&root)
+            .iter()
+            .any(|p| p.extension().is_some_and(|e| e == "bin")),
+        "the copy has no name, even while it is in use"
+    );
 
     drop(lease);
     assert_eq!(
-        walk(&root)
-            .iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-            .count(),
-        1,
+        w.table.spill_bytes(),
+        size,
         "the cached index keeps its spill file"
     );
     // Re-entering reuses both.
@@ -831,12 +824,6 @@ async fn spills_stay_within_the_budget_and_cached_copies_make_room() {
         size,
         "a's cached copy was dropped for b"
     );
-    let root = w.table.spill_root().unwrap().to_path_buf();
-    let on_disk = walk(&root)
-        .iter()
-        .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-        .count();
-    assert_eq!(on_disk, 1, "a's copy was unlinked before b's was reserved");
     drop(held_b);
     // a's index is still cached: re-entering re-spills without re-parsing.
     let before = w.zip.parses();
