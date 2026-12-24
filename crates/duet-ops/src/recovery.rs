@@ -70,7 +70,7 @@
 
 use std::collections::BTreeSet;
 
-use duet_types::{ErrorKind, MountId, Result, VPath};
+use duet_types::{ErrorKind, Result, VPath};
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
 use tokio::io::AsyncReadExt;
@@ -296,8 +296,7 @@ pub async fn discard_orphaned_partials(fs: &dyn FileSystem, report: &RecoveryRep
 /// clean up: `fs` is the local backend and `path` is not local. Any other
 /// backend (the mount router) is asked, and its error keeps the journal.
 fn out_of_reach(fs: &dyn FileSystem, path: &VPath) -> bool {
-    let local = MountId::local();
-    fs.scheme() == local.scheme().as_str() && *path.mount() != local
+    fs.scheme() == "file" && !path.mount().is_local()
 }
 
 async fn remove_if_present(fs: &dyn FileSystem, path: &VPath) -> Result<()> {
@@ -498,7 +497,7 @@ pub fn orphaned_partial_path(
 
 #[cfg(test)]
 mod tests {
-    use duet_types::UnixPathBuf;
+    use duet_types::{MountId, UnixPathBuf};
 
     use super::*;
     use crate::conflict::ConflictPolicy;

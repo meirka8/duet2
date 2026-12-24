@@ -10,11 +10,13 @@ mod zip_support;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::*;
 use duet_archive::Formats;
-use duet_types::{Caps, ErrorKind, Result, UnixPathBuf, VPath, VfsError};
+use duet_types::{Caps, ErrorKind, Result, Timestamp, UnixPathBuf, VPath, VfsError};
 use duet_vfs::memfs::MemFs;
 use duet_vfs::mount::{MountOptions, OpenPhase, OpenProgress};
 use duet_vfs::{FileSystem, LocalFs};
@@ -441,4 +443,334 @@ async fn a_lease_on_a_replaced_container_that_was_copied_still_reads() {
     assert!(!w.table.refresh(&old).await.unwrap());
     assert!(read_all(&**old.fs(), &a).await.unwrap() == [b'x'; 3000]);
     assert!(read_all(&*w.vfs, &a).await.unwrap() == [b'y'; 3000]);
+}
+
+// ------------------------------------------------- archives in archives
+
+/// `levels` tars around a tar of `names[0]` (all x) and `names[1]` (all y).
+/// Every inner container carries the same sub-second mtime whatever is in
+/// it, and has nothing else to tell two versions apart by.
+fn onion(names: [&str; 2], levels: usize) -> Vec<u8> {
+    let mut t = TarW::new();
+    t.file(names[0], &[b'x'; 3000])
+        .file(names[1], &[b'y'; 3000]);
+    let mut bytes = t.finish();
+    for _ in 0..levels {
+        let mut outer = TarW::new();
+        outer.pax(&[("mtime", b"1700000000.123456789")]);
+        outer.file("inner.tar", &bytes);
+        bytes = outer.finish();
+    }
+    bytes
+}
+
+/// `a` in the innermost tar of an [`onion`] in `file`.
+fn core(file: &Path, levels: usize) -> VPath {
+    let mut root = nested("tar", local(file));
+    for _ in 0..levels {
+        root = nested("tar", root.join("inner.tar").unwrap());
+    }
+    root.join("a").unwrap()
+}
+
+/// The indexes kept of the inner archives go with the outer one's: the old
+/// one would return the bytes of "b" for "a".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_inner_index_is_not_reused_after_the_outer_archive_changed() {
+    for levels in [1, 2, 3] {
+        let w = World::plain();
+        let file = w.dir.path().join("o.tar");
+        let (one, two) = (onion(["a", "b"], levels), onion(["b", "a"], levels));
+        assert_eq!(one.len(), two.len());
+        std::fs::write(&file, &one).unwrap();
+        let a = core(&file, levels);
+        assert!(read_all(&*w.vfs, &a).await.unwrap() == [b'x'; 3000]);
+        assert_eq!(w.table.cached_indexes(), levels + 1);
+        change(&file, Change::InPlace, &two);
+        // The outer ones are parsed first, one at a time, by whoever looks
+        // at them; the inner one is still to be found out.
+        let outer = core(&file, 0).mount().clone();
+        drop(w.table.mount(&outer, "tab").await.unwrap());
+        assert!(
+            read_all(&*w.vfs, &a).await.unwrap() == [b'y'; 3000],
+            "{levels} level(s) deep: the old index was used"
+        );
+    }
+}
+
+/// Entering an unchanged inner archive again still parses nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_inner_indexes_are_reused_while_nothing_changed() {
+    let w = World::plain();
+    let file = w.dir.path().join("o.tar");
+    std::fs::write(&file, onion(["a", "b"], 2)).unwrap();
+    let a = core(&file, 2);
+    let mut first = None;
+    for _ in 0..3 {
+        let progress = OpenProgress::new();
+        let options = MountOptions {
+            progress: Some(progress.clone()),
+            ..MountOptions::default()
+        };
+        let lease = w.table.mount_with(a.mount(), "tab", options).await.unwrap();
+        assert!(read_all(&**lease.fs(), &a).await.unwrap() == [b'x'; 3000]);
+        let read = progress.get().is_some();
+        assert_eq!(read, first.is_none(), "parsed once, then never");
+        first = Some(());
+    }
+}
+
+/// An inner archive that is open while the outer one is rewritten reads
+/// nothing wrong either: it fails until it is opened again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_on_an_inner_archive_fails_its_reads_once_the_outer_one_changed() {
+    for levels in [1, 2] {
+        let w = World::plain();
+        let file = w.dir.path().join("o.tar");
+        std::fs::write(&file, onion(["a", "b"], levels)).unwrap();
+        let a = core(&file, levels);
+        let old = w.table.mount(a.mount(), "tab").await.unwrap();
+        assert!(read_all(&**old.fs(), &a).await.unwrap() == [b'x'; 3000]);
+        change(&file, Change::InPlace, &onion(["b", "a"], levels));
+        // Through the lease, and through the router (the same live mount).
+        for fs in [old.fs(), &w.vfs] {
+            let e = read_all(&**fs, &a).await.expect_err("an old reader");
+            assert_eq!(e.kind(), ErrorKind::Retryable, "{e}");
+        }
+        assert!(!w.table.refresh(&old).await.unwrap());
+        assert!(read_all(&*w.vfs, &a).await.unwrap() == [b'y'; 3000]);
+        drop(old);
+        assert!(read_all(&*w.vfs, &a).await.unwrap() == [b'y'; 3000]);
+    }
+}
+
+// ------------------------------------------- a ctime that means nothing
+
+fn drifting() -> World {
+    let mem = MemFs::new().with_ctime(|n| Timestamp::new(1_700_000_000 + n as i64, 1));
+    World::new(mem, duet_archive::ArchiveLimits::DEFAULT)
+}
+
+/// On a backend whose ctime moves with every `stat` an archive opens,
+/// reads and stays current; a real change is still noticed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ctime_that_moves_with_every_stat_is_not_a_change() {
+    for scheme in ["ar", "tar"] {
+        let (one, two) = two_versions(scheme);
+        let w = drifting();
+        w.remote.put("/c", &one);
+        let a = nested(scheme, vp("sftp://host/c")).join("a").unwrap();
+        let tab = w.table.mount(a.mount(), "tab").await.unwrap();
+        for _ in 0..5 {
+            assert!(read_all(&**tab.fs(), &a).await.unwrap() == [b'x'; 3000]);
+            assert!(w.table.is_current(&tab).await.unwrap(), "{scheme}");
+            assert!(w.table.refresh(&tab).await.unwrap(), "{scheme}");
+        }
+        w.remote.put("/c", &two);
+        let e = read_all(&**tab.fs(), &a).await.expect_err("changed");
+        assert_eq!(e.kind(), ErrorKind::Retryable);
+        assert!(!w.table.refresh(&tab).await.unwrap());
+        let tab = w.table.mount(a.mount(), "tab").await.unwrap();
+        assert!(read_all(&**tab.fs(), &a).await.unwrap() == [b'y'; 3000]);
+        assert!(w.table.refresh(&tab).await.unwrap());
+    }
+}
+
+/// What `cp -p` does after it put the mtime back -- owner, mode -- moves
+/// the ctime again, twice. That is no drift: the change is seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ctime_that_moves_a_little_longer_is_still_a_change() {
+    let (bytes, _) = two_versions("tar");
+    let moves = Arc::new(AtomicU64::new(u64::MAX));
+    let from = moves.clone();
+    let mem = MemFs::new().with_ctime(move |n| {
+        let from = from.load(Ordering::SeqCst);
+        Timestamp::new(1_700_000_000 + n.saturating_sub(from).min(3) as i64, 1)
+    });
+    let w = World::new(mem, duet_archive::ArchiveLimits::DEFAULT);
+    w.remote.put("/c", &bytes);
+    let a = nested("tar", vp("sftp://host/c")).join("a").unwrap();
+    let tab = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert!(w.table.is_current(&tab).await.unwrap());
+    // From the next `stat` on: moved, moved, moved, and then still.
+    let next = w.remote.stats();
+    moves.store(next - 1, Ordering::SeqCst);
+    assert!(!w.table.is_current(&tab).await.unwrap());
+}
+
+// ------------------------------------------------- mounting, and a FIFO
+
+/// Mounting and reading while the path keeps changing between the archive
+/// and a FIFO nobody writes to: it fails, but never waits.
+#[test]
+fn mounting_never_waits_for_a_fifo_swapped_in() {
+    let mut plain = TarW::new();
+    plain.file("a", &[b'x'; 3000]);
+    let plain = plain.finish();
+    let archives = [
+        ("ar", ar_gnu(&[(b"a", &[b'x'; 3000])])),
+        ("tar", compress(Comp::Gz, &plain)),
+        ("tar", plain),
+    ];
+    for (scheme, bytes) in archives {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::write(at("x"), bytes).unwrap();
+        mkfifo(&at("other"));
+        let a = nested(scheme, local(&at("x"))).join("a").unwrap();
+        let reader = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let (mut opened, mut refused) = (0, 0);
+                while opened < 500 || refused < 500 {
+                    let w = World::plain();
+                    match w.table.mount(a.mount(), "tab").await {
+                        Ok(tab) => {
+                            opened += 1;
+                            for _ in 0..4 {
+                                if let Ok(v) = read_all(&**tab.fs(), &a).await {
+                                    assert!(v == [b'x'; 3000]);
+                                }
+                            }
+                        }
+                        Err(_) => refused += 1,
+                    }
+                }
+            });
+        });
+        let start = std::time::Instant::now();
+        while !reader.is_finished() {
+            exchange(&at("x"), &at("other"));
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{scheme}: an open waits for the FIFO"
+            );
+        }
+        reader.join().unwrap();
+    }
+}
+
+/// Swaps two names, with no moment at which either is missing.
+fn exchange(a: &Path, b: &Path) {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).unwrap();
+}
+
+// ------------------------------------------------------------ index size
+
+/// What every format says its index takes, against what its members need
+/// at the very least, and the cache's budget with real archives.
+#[tokio::test]
+async fn a_large_index_is_not_kept_after_the_last_lease() {
+    let table = |bytes: u64| {
+        let w = World::plain();
+        let table = duet_vfs::MountTable::new(duet_vfs::MountTableConfig {
+            index_cache_bytes: bytes,
+            spill_root: None,
+            ..Default::default()
+        });
+        table.register_root(sftp_root(), Arc::new(w.remote.clone()));
+        duet_archive::register_builtin(&table, duet_archive::ArchiveLimits::DEFAULT).unwrap();
+        (w, table)
+    };
+    let names: Vec<String> = (0..5000).map(|i| format!("dir/member-{i:05}")).collect();
+    let mut tar = TarW::new();
+    let mut ar = b"!<arch>\n".to_vec();
+    for n in &names {
+        tar.file(n, b"");
+        ar.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                &n[4..],
+                0,
+                0,
+                0,
+                644,
+                0
+            )
+            .bytes(),
+        );
+    }
+    let tar = tar.finish();
+    let members: Vec<M> = names.iter().map(|n| M::file(n, "")).collect();
+    for (scheme, large) in [
+        ("zip", zip_with(&members, &Opts::default())),
+        ("tar", tar.clone()),
+        ("tar", compress(Comp::Gz, &tar)),
+        ("ar", ar),
+    ] {
+        // A node and a name each: 100 bytes are the least.
+        let (w, all) = table(u64::MAX);
+        w.remote.put("/large", &large);
+        let id = nested(scheme, vp("sftp://host/large")).mount().clone();
+        drop(all.mount(&id, "tab").await.unwrap());
+        let size = all.cached_index_bytes();
+        assert!((500_000..3_000_000).contains(&size), "{scheme}: {size}");
+
+        let (w, tight) = table(size - 1);
+        w.remote.put("/large", &large);
+        w.remote
+            .put("/small", &zip_with(&[M::file("a", "x")], &Opts::default()));
+        let small = nested("zip", vp("sftp://host/small")).mount().clone();
+        drop(tight.mount(&small, "tab").await.unwrap());
+        drop(tight.mount(&id, "tab").await.unwrap());
+        assert_eq!(tight.cached_indexes(), 1, "{scheme}");
+        assert!(tight.cached_index_bytes() < 2000, "{scheme}");
+    }
+}
+
+/// The seek index of a compressed tar and the maps of sparse members count
+/// too, though the tree does not hold them itself.
+#[tokio::test]
+async fn gzip_windows_count_towards_the_size_of_an_index() {
+    let w = World::plain();
+    let mut tar = TarW::new();
+    tar.file("big", &pattern(24 << 20, 5));
+    let plain = tar.finish();
+    w.remote.put("/plain", &plain);
+    w.remote.put("/gz", &compress(Comp::Gz, &plain));
+    let mut sizes = Vec::new();
+    for name in ["plain", "gz"] {
+        let before = w.table.cached_index_bytes();
+        let id = nested("tar", vp(&format!("sftp://host/{name}")));
+        drop(w.table.mount(id.mount(), "tab").await.unwrap());
+        sizes.push(w.table.cached_index_bytes() - before);
+    }
+    assert!(sizes[1] > sizes[0] + 32 * 1024, "{sizes:?}");
+}
+
+/// Member reads after the opener's token was cancelled, in every format.
+#[tokio::test]
+async fn members_open_after_a_late_cancel() {
+    let w = World::plain();
+    let mut tar = TarW::new();
+    tar.file("f", b"data");
+    let tar = tar.finish();
+    for (scheme, bytes) in [
+        ("zip", zip_with(&[M::file("f", "data")], &Opts::default())),
+        ("tar", tar.clone()),
+        ("tar", compress(Comp::Gz, &tar)),
+        ("tar", compress(Comp::Zst, &tar)),
+        (
+            "ar",
+            format!(
+                "!<arch>\n{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\ndata",
+                "f", 0, 0, 0, 644, 4
+            )
+            .into_bytes(),
+        ),
+    ] {
+        w.remote.put("/x", &bytes);
+        let root = nested(scheme, vp("sftp://host/x"));
+        let options = MountOptions::default();
+        let token = options.cancel.clone();
+        let lease = w.table.mount_with(root.mount(), "tab", options).await;
+        let lease = lease.unwrap();
+        token.cancel();
+        let mut data = Vec::new();
+        let f = root.join("f").unwrap();
+        let mut r = lease.fs().open_read(&f).await.unwrap();
+        r.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"data", "{scheme}");
+    }
 }

@@ -186,7 +186,10 @@ pub struct MountOptions {
     /// Where an encrypted container's provider gets its password. `None`:
     /// an encrypted container fails with `ErrorKind::NeedsPassword`.
     pub secrets: Option<Arc<dyn SecretSource>>,
-    /// Cancels the open (parse and spill).
+    /// Cancels the open (parse and spill). Not kept once the mount is open:
+    /// a cancel that comes too late leaves the mount as good as any, for
+    /// its opener and for everyone sharing it, so there is no call for
+    /// retiring it.
     pub cancel: CancelToken,
     /// Told how far the open has come. Not kept once the mount is open.
     pub progress: Option<OpenProgress>,
@@ -195,6 +198,9 @@ pub struct MountOptions {
     /// `None` when the table has none (no cache directory), and whatever
     /// the caller put here is replaced.
     pub scratch: Option<super::scratch::ScratchSpace>,
+    /// Counts this open in [`super::MountTable::busy`]. Filled in by the
+    /// mount table; whatever the caller put here is replaced.
+    pub busy: Option<super::BusyGuard>,
 }
 
 impl fmt::Debug for MountOptions {
@@ -277,6 +283,9 @@ pub trait MountProvider: Send + Sync {
     /// See [`TypedProvider::hidden_members`]. 0 for a foreign index.
     fn hidden_members(&self, index: &ParsedIndex) -> u64;
 
+    /// See [`TypedProvider::index_bytes`]. 0 for a foreign index.
+    fn index_bytes(&self, index: &ParsedIndex) -> u64;
+
     /// Builds the filesystem that serves `src` from `index`.
     fn instantiate(&self, src: MountSource, index: ParsedIndex) -> Result<Arc<dyn FileSystem>>;
 }
@@ -324,10 +333,15 @@ pub trait TypedProvider: Send + Sync {
     /// show, because their names are unsafe or they were superseded by
     /// another member of the same name. The mount's leases report it
     /// ([`super::MountLease::hidden_members`]) so the UI can say so.
-    fn hidden_members(&self, index: &Self::Index) -> u64 {
-        let _ = index;
-        0
-    }
+    /// No default: a format that drops members must not forget to say so.
+    fn hidden_members(&self, index: &Self::Index) -> u64;
+
+    /// Roughly how much memory `index` takes, heap included. The table
+    /// keeps the indexes of torn-down mounts only within a budget
+    /// ([`super::MountTableConfig::index_cache_bytes`]). Asked once per
+    /// parse. No default: an index that forgets to say is one the budget
+    /// does not see.
+    fn index_bytes(&self, index: &Self::Index) -> u64;
 
     /// Builds the filesystem serving `src` from `index`. Should be cheap.
     fn instantiate(&self, src: MountSource, index: Arc<Self::Index>)
@@ -371,6 +385,12 @@ impl<T: TypedProvider> MountProvider for T {
         index
             .downcast_ref::<T::Index>()
             .map_or(0, |typed| TypedProvider::hidden_members(self, typed))
+    }
+
+    fn index_bytes(&self, index: &ParsedIndex) -> u64 {
+        index
+            .downcast_ref::<T::Index>()
+            .map_or(0, |typed| TypedProvider::index_bytes(self, typed))
     }
 
     fn instantiate(&self, src: MountSource, index: ParsedIndex) -> Result<Arc<dyn FileSystem>> {

@@ -18,7 +18,8 @@
 //! modification time back. The kernel also moves it for a `chmod`, a
 //! rename or a new hard link of the container, which leave the bytes
 //! alone: those too end the mount's reads until the archive is opened
-//! again. Where the backend has no ctime the other fields decide.
+//! again. Where the backend has no ctime, or one that moves with every
+//! `stat` ([`ctime_drifts`]), the other fields decide.
 //!
 //! Limits: the check runs when the container is opened, so a rewrite while
 //! a member stream is already reading is caught only by the codec's own
@@ -31,6 +32,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
+use duet_vfs::mount::{MountSource, ctime_drifts};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
     Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
@@ -70,6 +72,14 @@ pub(crate) fn changed(path: &VPath) -> Box<VfsError> {
     )
 }
 
+/// Opens `src`'s container for a parse or a member. It was a regular file
+/// when it was mounted; if it is anything else by now it changed, and in
+/// particular a FIFO is not waited for.
+pub(crate) async fn open_container(src: &MountSource) -> Result<Box<dyn AsyncReadSeek>> {
+    let r = src.fs.open_regular(&src.path).await?;
+    r.ok_or_else(|| changed(&crate::format::user_path(src)))
+}
+
 /// The container's filesystem, checking [`ContainerIdentity`] before every
 /// open of the container. Everything else is passed through.
 pub(crate) struct VerifyingFs {
@@ -83,7 +93,14 @@ pub(crate) struct VerifyingFs {
 impl VerifyingFs {
     async fn verify(&self) -> Result<()> {
         let now = self.inner.stat(&self.path, true).await?;
-        if ContainerIdentity::of(&now) != self.identity {
+        let seen = ContainerIdentity::of(&now);
+        let but_for_ctime = ContainerIdentity {
+            changed: self.identity.changed,
+            ..seen
+        } == self.identity;
+        if seen != self.identity
+            && !(but_for_ctime && ctime_drifts(self.inner.as_ref(), &self.path, &now).await?)
+        {
             tracing::warn!(container = %self.shown, "archive changed under a live mount");
             return Err(changed(&self.shown));
         }

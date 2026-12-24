@@ -33,6 +33,8 @@ pub mod local;
 #[cfg(any(test, feature = "test-backends"))]
 pub mod memfs;
 pub mod mount;
+#[cfg(test)]
+mod overrides;
 pub mod remote;
 pub mod walk;
 

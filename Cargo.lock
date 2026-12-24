@@ -1645,6 +1645,7 @@ dependencies = [
  "libz-rs-sys",
  "lzma-rust2",
  "proptest",
+ "rustix 1.1.6",
  "sha2 0.11.0",
  "tar",
  "tempfile",

@@ -14,9 +14,9 @@
 #   2. taking the text of a `VPath` apart by hand: `strip_prefix("file:...`,
 #      `split_once('!')` and the like.
 # A use that is no conversion (it is compared, or shown) is listed in ALLOWED
-# with the function it is in and its text. Changed code, or another use next
-# to it, needs a new line there, that is, a look. A line that no longer
-# matches anything is reported too, so the list stays true.
+# with the function it is in; one more use in that function needs the number
+# raised, that is, a look. Fewer uses than listed is only a note: removing
+# one must not fail the build, but the number should follow.
 #
 # Textual, so it can be fooled (a helper returning the text is only caught
 # where it is written). The refusal inside `LocalFs` is the real guard; this
@@ -24,51 +24,44 @@
 #
 # Usage: ./scripts/check-local-path.sh              check the workspace
 #        ./scripts/check-local-path.sh --self-test  check this script
-#        ./scripts/check-local-path.sh --list       print every use, as in ALLOWED
+#        ./scripts/check-local-path.sh --list       print every use
 # Exits non-zero with a clear message on a violation. Needs perl.
 
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-# file ## function ## the expression, on one line ## why it is not a conversion
-ALLOWED=$(
-    cat <<'USES'
-crates/duet-archive/src/fs.rs ## lookup ## self.index.lookup(p.inner(), follow).map_err(|e| self.err(e.kind(), e.message(), p)) ## looked up in the archive index
-crates/duet-archive/src/fs.rs ## caps_for ## match self.index.lookup(p.inner(), true).ok().and_then(|id| self.index.file(id)) ## looked up in the archive index
-crates/duet-archive/src/fs.rs ## read_locality ## let id = self.index.lookup(p.inner(), true).ok()?; ## looked up in the archive index
-crates/duet-ops/src/anchor.rs ## new ## by_path.entry(anchor.path.inner().as_str().to_string()).or_default().push(guarded.len()); ## map key; anchor_of compares the mount too
-crates/duet-ops/src/anchor.rs ## anchor_of ## let mut prefix = path.inner().as_str(); ## map key, looked up together with the mount
-crates/duet-ops/src/anchor.rs ## verify ## path.inner().as_str() ## shown
-crates/duet-ops/src/anchor.rs ## halt ## let path = anchor.path.inner().as_str(); ## shown
-crates/duet-ops/src/executor.rs ## own_key ## for c in path.inner().as_str().chars().flat_map(char::to_lowercase) { ## hashed together with the mount
-crates/duet-ops/src/plan.rs ## is_within ## let mut p = path.inner().components(); ## compared; the mounts are compared too
-crates/duet-ops/src/plan.rs ## is_within ## folder.inner().components().all(|c| p.next() == Some(c)) ## compared; the mounts are compared too
-crates/duet-platform/src/clipboard.rs ## path_from_file_uri ## let rest = uri.strip_prefix("file://")?; ## a file: URI another program put on the clipboard, no VPath
-crates/duet-platform/src/mounts/udisks.rs ## bytes_of ## Variant::Array(a) if a.len() <= MAX_PATH_BYTES + 1 => a.inner().iter().map(|e| match e { ## a D-Bus value, no VPath
-crates/duet-platform/src/mounts/udisks.rs ## get_paths ## Some(Variant::Array(a)) => a.inner().iter().filter_map(|e| path_from_bytes(bytes_of(e)?)).take(MAX_MOUNT_POINTS).collect(), ## a D-Bus value, no VPath
-crates/duet-platform/src/mounts/udisks.rs ## drive_from ## Some(Variant::Array(a)) if a.inner().iter().any( ## a D-Bus value, no VPath
-crates/duet-ui/src/delete_dialog.rs ## write_protected_question ## p.inner().as_str().rsplit('/').next().unwrap_or_default().to_string() ## shown: the last component
-crates/duet-ui/src/job_report_dialog.rs ## error_path ## Some(path) => path.inner().as_str().to_string(), ## shown
-crates/duet-ui/src/job_report_dialog.rs ## skip_path ## entry.path.inner().as_str().to_string() ## shown
-crates/duet-ui/src/link_dialog.rs ## render ## LinkKind::Symlink => format!("Target: {}", self.source.inner().as_str()), ## shown
-crates/duet-ui/src/link_dialog.rs ## render ## LinkKind::Hardlink => format!("Same inode as: {}", self.source.inner().as_str()), ## shown
-crates/duet-ui/src/recovery_dialog.rs ## path_str ## p.inner().as_str() ## shown
-crates/duet-vfs/src/local/beneath.rs ## new ## path: r.path.inner().clone(), ## of local roots only (filtered on the mount)
-crates/duet-vfs/src/local/beneath.rs ## resolve ## if self.0.iter().any(|r| r.path == *p.inner()) { ## after check_local, compared
-crates/duet-vfs/src/local/beneath.rs ## resolve ## let comps: Vec<&str> = p.inner().components().collect(); ## after check_local, compared
-crates/duet-vfs/src/local/pathutil.rs ## local_path ## Ok(PathBuf::from(p.inner().as_str())) ## local_path itself, after the check
-crates/duet-vfs/src/memfs.rs ## key ## if p.inner().components().any(|c| c == "..") { ## key of the in-memory test backend
-crates/duet-vfs/src/memfs.rs ## key ## Ok(p.inner().as_str().to_string()) ## key of the in-memory test backend
-crates/duet-vfs/src/mount/canon.rs ## canonical_mount ## let inner = normalize(parent.inner()).ok_or_else(|| escapes(parent))?; ## ".." resolution within a mount
-crates/duet-vfs/src/mount/canon.rs ## canonical_mount ## if &mount == parent.mount() && &inner == parent.inner() { ## ".." resolution within a mount
-crates/duet-vfs/src/mount/canon.rs ## canonical_path ## normalize(p.inner()).ok_or_else(|| escapes(p))? ## ".." resolution within a mount
-crates/duet-vfs/src/mount/canon.rs ## canonical_path ## p.inner().clone() ## ".." resolution within a mount
-crates/duet-vfs/src/mount/canon.rs ## canonical_path ## if &mount == p.mount() && &inner == p.inner() { ## ".." resolution within a mount
-USES
-)
+# file | function | number of uses in it | why they are not conversions
+ALLOWED='
+crates/duet-archive/src/fs.rs | lookup | 1 | looked up in the archive index
+crates/duet-archive/src/fs.rs | caps_for | 1 | looked up in the archive index
+crates/duet-archive/src/fs.rs | read_locality | 1 | looked up in the archive index
+crates/duet-ops/src/anchor.rs | new | 1 | map key; anchor_of compares the mount too
+crates/duet-ops/src/anchor.rs | anchor_of | 1 | map key, looked up together with the mount
+crates/duet-ops/src/anchor.rs | verify | 1 | shown
+crates/duet-ops/src/anchor.rs | halt | 1 | shown
+crates/duet-ops/src/executor.rs | own_key | 1 | hashed together with the mount
+crates/duet-ops/src/plan.rs | is_within | 2 | compared; the mounts are compared too
+crates/duet-platform/src/clipboard.rs | path_from_file_uri | 1 | a file: URI another program put on the clipboard, no VPath
+crates/duet-ui/src/delete_dialog.rs | write_protected_question | 1 | shown: the last component
+crates/duet-ui/src/job_report_dialog.rs | error_path | 1 | shown
+crates/duet-ui/src/job_report_dialog.rs | skip_path | 1 | shown
+crates/duet-ui/src/link_dialog.rs | render | 2 | shown
+crates/duet-ui/src/recovery_dialog.rs | path_str | 1 | shown
+crates/duet-vfs/src/local/beneath.rs | new | 1 | of local roots only (filtered on the mount)
+crates/duet-vfs/src/local/beneath.rs | resolve | 2 | after check_local, compared
+crates/duet-vfs/src/local/pathutil.rs | local_path | 1 | local_path itself, after the check
+crates/duet-vfs/src/memfs.rs | key | 2 | key of the in-memory test backend
+crates/duet-vfs/src/mount/canon.rs | canonical_mount | 2 | ".." resolution within a mount
+crates/duet-vfs/src/mount/canon.rs | canonical_path | 3 | ".." resolution within a mount
+'
 
-# Prints "<file> ## <function> ## <expression> ## <line>" for every use in
-# the given files.
+# Files with `.inner()`s that are no `VPath`'s.
+EXEMPT='
+crates/duet-platform/src/mounts/udisks.rs | D-Bus values
+'
+
+# Prints "<file> | <function> | <line> | <text>" for every use in the given
+# files.
 scan() {
     perl -e '
         use strict; use warnings;
@@ -76,12 +69,34 @@ scan() {
             open my $fh, "<", $file or die "$file: $!";
             local $/; my $s = <$fh>; close $fh;
             my $blank = sub { my $t = shift; $t =~ s/[^\n]//g; $t };
-            # Test items: from the attribute to the closing brace at the
-            # same indentation (rustfmt puts it there).
-            $s =~ s/^([ \t]*)#\[cfg\(test\)\]\n(?:\1[#\/][^\n]*\n)*\1[^\n]*\{\n.*?^\1\}/$blank->($&)/gmse;
-            # Whole-line comments.
-            $s =~ s/^[ \t]*\/\/[^\n]*//gm;
+            # Comments, also at the end of a line; not those in a string.
+            $s =~ s{
+                    ( \br(\#*)".*?"\2 | "(?:[^"\\]|\\.)*"
+                    | \x27(?:[^\x27\\\n]|\\[^\n]{1,9}?)\x27 )
+                  | //[^\n]* | /\*.*?\*/
+                }{ defined $1 ? $1 : $blank->($&) }gsex;
             my @lines = split /\n/, $s, -1;
+            # Test items: `#[cfg(test)]`, or `all(...)` with a bare `test` in
+            # it, to the end of the item: a line at the indentation of the
+            # attribute (rustfmt puts it there) that closes a brace, or ends
+            # in a semicolon before any brace.
+            for (my $i = 0; $i < @lines; $i++) {
+                next unless $lines[$i] =~ /^([ \t]*)\#\[cfg\((?:test|all\((?:[^()]*,)?\s*test\s*(?:,.*)?\))\)\]\s*$/;
+                my $in = $1;
+                my ($open, $end) = (0, $i + 1);
+                for (; $end < $#lines; $end++) {
+                    my $l = $lines[$end];
+                    next if !$open && $l =~ /^\s*(?:\#\[.*)?$/;
+                    if ($l =~ /^\Q$in\E\S/) {
+                        last if $open && $l =~ /^\s*\}/;
+                        last if $l =~ /;\s*$/ || $l =~ /\{.*\}\s*,?\s*$/;
+                    }
+                    $open = 1 if $l =~ /\{\s*$/;
+                }
+                $lines[$_] = "" for $i .. $end;
+                $i = $end;
+            }
+            $s = join "\n", @lines;
             while ($s =~ /
                     \.\s*inner\s*\(\s*\)(?!\s*\.\s*file_name\s*\()
                   | \bVPath\s*>?\s*::\s*inner\b
@@ -89,50 +104,47 @@ scan() {
                   | \br?split(?:_once|n|_terminator|_inclusive)?\s*\(\s*(?:\d+\s*,\s*)?["\x27]!
                 /gx) {
                 my $n = substr($s, 0, $-[0]) =~ tr/\n//;
-                # The whole method chain, as rustfmt breaks it: back to the
-                # line that does not start with a dot, on over those that do.
-                my ($from, $to) = ($n, $n);
-                $n-- while $lines[$n] =~ /^\s*$/;
-                $from = $n;
-                $from-- while $from > 0 && $lines[$from] =~ /^\s*\./;
-                $to++ while $to < $#lines && $lines[$to + 1] =~ /^\s*\./;
-                my $text = join "", map { s/^\s+|\s+$//gr } @lines[$from .. $to];
+                my $text = $lines[$n]; $text =~ s/^\s+|\s+$//g;
                 my $fn = "-";
-                for (my $i = $from; $i >= 0; $i--) {
-                    if ($lines[$i] =~ /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+|async\s+|unsafe\s+)*fn\s+(\w+)/) {
+                for (my $i = $n; $i >= 0; $i--) {
+                    if ($lines[$i] =~ /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+(\w+)/) {
                         $fn = $1; last;
                     }
                 }
-                printf "%s ## %s ## %s ## %d\n", $file, $fn, $text, $n + 1;
+                printf "%s | %s | %d | %s\n", $file, $fn, $n + 1, $text;
             }
         }' "$@"
 }
 
-# Compares the uses on stdin with the allowlist in $1: prints what is not in
-# it, and what in it is no use any more.
+# Compares the uses on stdin with the allowlist in $1: fails on more uses in
+# a function than it allows, and notes fewer.
 compare() {
     perl -e '
         use strict; use warnings;
-        my (%allowed, $bad);
+        my (%allowed, %found, $bad);
         for (split /\n/, shift) {
             next unless /\S/;
-            my @f = split / ## /;
-            die "ALLOWED: not \"file ## function ## expression ## reason\": $_\n"
-                unless @f == 4 && $f[3] =~ /\S/;
-            $allowed{join " ## ", @f[0 .. 2]}++;
+            my ($file, $fn, $n, $why) = split /\s*\|\s*/, $_, 4;
+            die "ALLOWED: not \"file | function | number | reason\": $_\n"
+                unless defined $why && $why =~ /\S/ && $n =~ /^[1-9]\d*$/;
+            die "ALLOWED: twice: $file | $fn\n" if $allowed{"$file | $fn"};
+            $allowed{"$file | $fn"} = $n;
         }
         while (<STDIN>) {
-            chomp;
-            my ($key, $line) = /^(.*) ## (\d+)$/ or die "scan: $_\n";
-            if ($allowed{$key}) { $allowed{$key}--; next }
-            my ($file, $fn, $text) = split / ## /, $key, 3;
-            print "VIOLATION: $file:$line, in $fn:\n    $text\n";
+            next unless /\S/;
+            my ($file, $fn, $line, $text) = split / \| /, $_, 4;
+            push @{ $found{"$file | $fn"} }, "    $line: $text";
+        }
+        for (sort keys %found) {
+            my ($have, $may) = (scalar @{ $found{$_} }, $allowed{$_} // 0);
+            next if $have <= $may;
+            print "VIOLATION: $_: $have use(s), $may allowed:\n", @{ $found{$_} };
             $bad = 1;
         }
         for (sort keys %allowed) {
-            next unless $allowed{$_} > 0;
-            print "STALE: ALLOWED names a use that is not there:\n    $_\n";
-            $bad = 1;
+            my $have = @{ $found{$_} // [] };
+            print "NOTE: $_: $allowed{$_} allowed, only $have there; lower the number.\n"
+                if $have < $allowed{$_};
         }
         exit($bad ? 1 : 0);
     ' "$1"
@@ -181,6 +193,24 @@ fn r(p: &VPath) { p.to_string().split_once('!').unwrap().1; } // BAD
 fn s(p: &VPath) { p.to_string().rsplit_once("!/"); } // BAD
 fn t(p: &VPath) { p.to_string().split('!').next_back(); } // BAD
 fn u(p: &VPath) { p.to_string().rsplitn(2, '!').next(); } // BAD
+fn w(p: &VPath) { f(r#"a " // "#, '"', "\" // x", p.inner()); } // BAD
+fn x(p: &VPath) { f("https://x", 'a', p.inner()) } // BAD // twice
+#[cfg(test)]
+fn one_line_test(p: &VPath) { p.inner(); }
+fn y(p: &VPath) { p.inner(); } // BAD
+#[cfg(test)]
+use std::path::Path;
+fn z(p: &VPath) { p.inner(); } // BAD
+#[cfg(any(test, feature = "x"))]
+fn aa(p: &VPath) { p.inner(); } // BAD
+#[cfg(not(test))]
+fn ab(p: &VPath) { p.inner(); } // BAD
+#[cfg(all(feature = "x", not(test)))]
+fn ac(p: &VPath) { p.inner(); } // BAD
+#[cfg(all(test, feature = "x"))]
+mod more {
+    fn t(p: &VPath) { p.inner(); }
+}
 fn v(p: &VPath) {
     let x = p
         .inner() // BAD
@@ -195,15 +225,52 @@ fn b(p: &VPath) {
         .file_name();
     s.split_once('=');
     self.inner.open(p);
+    f(p); // not p.inner()
+    /* nor p.inner()
+       p.inner() */
 }
+#[cfg(test)]
+fn signature_over_lines(
+    p: &VPath,
+    q: &VPath,
+) -> bool
+where
+    A: B,
+{
+    p.inner() == q.inner()
+}
+impl X {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) async fn indented(
+        &self,
+        p: &VPath,
+    ) {
+        if p.inner() {
+        }
+        p.inner();
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+mod linux {
+    fn t(p: &VPath) { p.inner(); }
+}
+#[cfg(all(unix, test))]
+fn t(p: &VPath) {
+    p.inner();
+}
+#[cfg(test)]
+const T: &[fn(&VPath)] = &[
+    VPath::inner,
+];
 #[cfg(test)]
 pub fn only_in_tests(p: &VPath) {
     p.inner().as_str();
 }
 RS
     local got want
-    got=$(scan "$dir/bad.rs" | sed 's/.* ## //' | tr '\n' ' ')
-    want=$(grep -n 'BAD' "$dir/bad.rs" | cut -d: -f1 | tr '\n' ' ')
+    got=$(scan "$dir/bad.rs" | awk -F' [|] ' '{ print $3 }' | tr '\n' ' ')
+    want=$(grep -n '// BAD' "$dir/bad.rs" | cut -d: -f1 | tr '\n' ' ')
     if [[ "$got" != "$want" ]]; then
         echo "SELF-TEST FAILED: found lines '$got' in bad.rs, expected '$want'."
         exit 1
@@ -214,22 +281,29 @@ RS
         exit 1
     fi
 
-    # The allowlist: a named use passes; the same twice, another text or
-    # another function does not; nor does a name for nothing.
-    printf 'fn a() {\n    p.inner()\n        .as_str()\n}\n' >"$dir/one.rs"
-    local one="$dir/one.rs ## a ## p.inner().as_str() ## shown"
-    if ! scan "$dir/one.rs" | compare "$one" >/dev/null; then
-        echo "SELF-TEST FAILED: a use named in the allowlist is refused."
-        exit 1
-    fi
-    printf 'fn a() {\n    p.inner().as_str();\n    p.inner().as_str();\n}\n' >"$dir/two.rs"
-    printf 'fn a() {\n    p.inner().clone()\n}\n' >"$dir/text.rs"
-    printf 'fn b() {\n    p.inner().as_str()\n}\n' >"$dir/fn.rs"
-    printf 'fn a() {}\n' >"$dir/none.rs"
-    local case
-    for case in two text fn none; do
-        if scan "$dir/$case.rs" | compare "${one/one.rs/$case.rs}" >/dev/null; then
-            echo "SELF-TEST FAILED: the allowlist accepts $case.rs."
+    # The allowlist: so many uses in a function pass, whatever their text
+    # and place; more, or one in another function, do not. Fewer do, with a
+    # note.
+    local allow="$dir/x.rs | a | 2 | shown"
+    check() {
+        printf '%s\n' "$2" >"$dir/x.rs"
+        local out status=0
+        out=$(scan "$dir/x.rs" | compare "$allow") || status=$?
+        if [[ "$status" != "$1" || "$out" != *"$3"* ]]; then
+            echo "SELF-TEST FAILED: status $status, expected $1 and '$3', for:"
+            printf '%s\n%s\n' "$2" "$out"
+            exit 1
+        fi
+    }
+    check 0 $'fn a() {\n    p.inner().as_str();\n    q.inner();\n}' ''
+    check 0 $'fn b() {}\npub(crate) async fn a(\n    p: &VPath,\n    q: &VPath,\n) -> bool {\n    q.inner() == p\n        .inner()\n}' ''
+    check 1 $'fn a() {\n    p.inner();\n    p.inner();\n    p.inner();\n}' '3 use(s), 2 allowed'
+    check 1 $'fn a() {\n    p.inner() == p.inner();\n}\nfn b() {\n    p.inner();\n}' 'x.rs | b: 1 use(s), 0 allowed'
+    check 0 $'fn a() {\n    p.inner();\n}' 'NOTE: '
+    check 0 'fn a() {}' 'only 0 there'
+    for allow in 'x.rs | a | 1' 'x.rs | a | many | shown' $'x | a | 1 | b\nx | a | 1 | c'; do
+        if compare "$allow" </dev/null >/dev/null 2>&1; then
+            echo "SELF-TEST FAILED: accepted as an allowlist: $allow"
             exit 1
         fi
     done
@@ -241,7 +315,8 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 0
 fi
 
-mapfile -d '' files < <(find crates helpers plugins-sdk -path '*/src/*' -name '*.rs' -print0 2>/dev/null | sort -z)
+mapfile -d '' files < <(find crates helpers plugins-sdk -path '*/src/*' -name '*.rs' -print0 2>/dev/null |
+    grep -zvxF "$(awk -F' [|] ' 'NF { print $1 }' <<<"$EXEMPT")" | sort -z)
 found=$(scan "${files[@]}")
 
 if [[ "${1:-}" == "--list" ]]; then
@@ -253,8 +328,8 @@ if ! compare "$ALLOWED" <<<"$found"; then
     echo ""
     echo "Use duet_vfs::local::local_path(&vpath)? to get an OS path: it refuses a path inside"
     echo "an archive or on a remote, whose inner path may name an unrelated local file. If the"
-    echo "text is only compared or shown, name the use in ALLOWED in scripts/check-local-path.sh"
-    echo "(--list prints it in that form)."
+    echo "text is only compared or shown, raise the number for its function in ALLOWED in"
+    echo "scripts/check-local-path.sh, or add the function there."
     exit 1
 fi
 

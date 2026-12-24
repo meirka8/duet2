@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use duet_ops::{
     CancelToken, ConflictPolicy, JobId, JobKind, Journal, JournalRecord, Plan, PlanOptions,
-    PlannerError, RemoveMode, Step, VerifyAlgorithm, plan_copy, plan_move, prepare_resume,
+    PlannerError, RemoveMode, Step, StepFailure, StepOutcome, VerifyAlgorithm, plan_copy,
+    plan_move, prepare_resume,
 };
 use duet_types::{ErrorKind, MetaPatch, MountId, Scheme, Timestamp, UnixPathBuf, VPath};
 use duet_vfs::LocalFs;
@@ -347,5 +348,86 @@ fn copying_or_moving_into_an_archive_is_refused_at_planning() {
                 other => panic!("planned: {other:?}"),
             }
         }
+    }
+}
+
+/// A move across devices (copy, then remove the source) killed with both
+/// copies under way, one of them into an archive. Resumed, the local one is
+/// finished; the other is refused, and so its source is not removed.
+#[test]
+fn resuming_a_move_keeps_the_source_whose_copy_into_an_archive_is_refused() {
+    let d = Decoys::new();
+    let copy = |source: &str, dest: VPath| Step::CopyFile {
+        source: vp(&d.at(source)),
+        dest,
+        size: std::fs::metadata(d.at(source)).unwrap().len(),
+        conflict: Some(ConflictPolicy::Overwrite),
+    };
+    let remove = |source: &str, copy: u32| Step::Remove {
+        target: vp(&d.at(source)),
+        mode: RemoveMode::File,
+        depends_on: Some(copy),
+    };
+    let steps = vec![
+        copy("mine/file", inside(&d.at("decoy/file"))),
+        copy("mine/other", vp(&d.at("mine/moved"))),
+        remove("mine/file", 0),
+        remove("mine/other", 1),
+    ];
+    // Killed during the copies; or later, the first having failed and its
+    // removal somehow under way.
+    for failed in [false, true] {
+        write_file(&d.at("mine/other"), b"another of mine");
+        let _ = std::fs::remove_file(d.at("mine/moved"));
+        write_file(&d.at("mine").join(PARTIAL), b"half");
+        let decoys = snapshot(&d.at("decoy"));
+        let mut records = vec![JournalRecord::JobStarted {
+            job_id: JobId(JOB),
+            started_at: Timestamp::EPOCH,
+            plan: Plan::new(steps.clone(), PlanOptions::default()),
+            kind: JobKind::Move,
+        }];
+        for i in [0, 1] {
+            records.push(JournalRecord::Intent {
+                step_index: i,
+                step: steps[i as usize].clone(),
+                partial_name: Some(PARTIAL.to_string()),
+            });
+        }
+        if failed {
+            records.push(JournalRecord::Completion {
+                step_index: 0,
+                outcome: StepOutcome::Failed(StepFailure {
+                    step_index: 0,
+                    path: None,
+                    kind: ErrorKind::Fatal,
+                    message: "not a local path; nothing was done".into(),
+                }),
+            });
+            records.push(JournalRecord::Intent {
+                step_index: 2,
+                step: steps[2].clone(),
+                partial_name: None,
+            });
+        }
+        let _ = std::fs::remove_dir_all(&d.world.state);
+        std::fs::create_dir(&d.world.state).unwrap();
+        Journal::open(JobId(JOB), &d.world.state)
+            .unwrap()
+            .append_batch(&records)
+            .unwrap();
+
+        let report = d.world.scan(JOB).expect("the move was interrupted");
+        let run = resume(&d.world, Backend::Local, &report).report.unwrap();
+        assert_eq!(run.errors.len(), 1, "only the refused copy: {run:?}");
+        assert_eq!(std::fs::read(d.at("mine/file")).unwrap(), b"mine");
+        assert_eq!(
+            std::fs::read(d.at("mine/moved")).unwrap(),
+            b"another of mine"
+        );
+        assert!(!d.at("mine/other").exists(), "the other was moved");
+        assert!(!d.at("mine").join(PARTIAL).exists());
+        assert_eq!(snapshot(&d.at("decoy")), decoys);
+        assert_nothing_left_to_recover(&d.world);
     }
 }

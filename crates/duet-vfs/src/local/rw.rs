@@ -21,7 +21,7 @@
 //! called the one function that ever touches `dest_path`.
 
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -144,27 +144,65 @@ pub fn open_read(at: &Loc, p: &VPath) -> Result<LocalFile> {
 }
 
 /// Opens `p` for reading if it is a regular file, `None` if it is anything
-/// else (`FileSystem::open_regular`). Never blocks, whatever `p` becomes
-/// between the checks: a FIFO opened `O_NONBLOCK` does not wait for a
-/// writer, and what was opened is looked at before anything is read. The
-/// first check is there because opening a device can have effects of its
-/// own (a tape rewinds).
+/// else (`FileSystem::open_regular`). Never waits for the writer of a FIFO
+/// and never opens a device, whatever `p` becomes meanwhile: the entry is
+/// first held by an `O_PATH` descriptor, which opens nothing, and once that
+/// is known to be a regular file, that very file is opened through it.
+///
+/// The open itself is an ordinary blocking one: with `O_NONBLOCK` a file
+/// somebody holds a write lease on (Samba, for an oplock) fails with
+/// `EAGAIN` instead of waiting until the holder lets go.
 ///
 /// Beneath a root a symlink is refused, as by [`open_read`].
 pub fn open_regular(at: &Loc, p: &VPath) -> Result<Option<LocalFile>> {
+    open_regular_via(at, p, "/proc/self/fd")
+}
+
+/// [`open_regular`], with the folder of this process's descriptors.
+pub(super) fn open_regular_via(at: &Loc, p: &VPath, fds: &str) -> Result<Option<LocalFile>> {
     guard::assert_not_ui_thread();
-    let (stat_flags, nofollow) = if at.is_beneath() {
-        (AtFlags::SYMLINK_NOFOLLOW, OFlags::NOFOLLOW)
+    let nofollow = if at.is_beneath() {
+        OFlags::NOFOLLOW
     } else {
-        (AtFlags::empty(), OFlags::empty())
+        OFlags::empty()
     };
-    let st =
-        fs::statat(at.dirfd(), at.name(), stat_flags).map_err(|e| rustix_err("statat", p, e))?;
+    let entry = fs::openat(
+        at.dirfd(),
+        at.name(),
+        OFlags::PATH | OFlags::CLOEXEC | nofollow,
+        RustixMode::empty(),
+    )
+    .map_err(|e| rustix_err("open", p, e))?;
+    let st = fs::fstat(&entry).map_err(|e| rustix_err("fstat", p, e))?;
     match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => {}
         FileType::Symlink => return Err(super::beneath::refused_symlink(p)),
         _ => return Ok(None),
     }
+    let file = match fs::openat(
+        fs::CWD,
+        format!("{fds}/{}", entry.as_raw_fd()),
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        RustixMode::empty(),
+    ) {
+        Ok(fd) => fd,
+        // No `/proc` here (a bare chroot).
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+            return open_regular_by_name(at, p, nofollow);
+        }
+        Err(e) => return Err(rustix_err("open", p, e)),
+    };
+    Ok(Some(LocalFile {
+        file: std::fs::File::from(file),
+        pending_seek: None,
+    }))
+}
+
+/// [`open_regular`] without `/proc`, for a `p` just seen to be a regular
+/// file: opens it by name once more, `O_NONBLOCK` in case it is a FIFO by
+/// now, and looks at what was opened. A file under a write lease is then
+/// `Retryable` (the attempt has asked the holder to let go).
+fn open_regular_by_name(at: &Loc, p: &VPath, nofollow: OFlags) -> Result<Option<LocalFile>> {
     let fd = match fs::openat(
         at.dirfd(),
         at.name(),

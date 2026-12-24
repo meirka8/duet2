@@ -1459,6 +1459,30 @@ No installable `.desktop` file ships yet (only the S-8 packaging spike's
 for docks to group the window by; the window's Wayland `app_id` is
 `duet`. Left for phase 11 packaging.
 
+## T-6.1.1: when an open archive counts as changed
+
+**Found during:** the safety audit and review of the B5 path guard
+(2026-12-24). An archive is taken for the file that was opened while its
+size, modification time, ctime, device and inode are the same.
+
+- **A chmod, a rename or a new hard link of an open archive makes its
+  member reads fail until it is reopened**, although the bytes are the
+  same: the kernel moves the ctime for these as it does for a write, and
+  without looking at it a rewrite that puts the old modification time back
+  would go unnoticed and members would return the wrong bytes. The error
+  is `Retryable` ("the archive changed since it was opened"); opening the
+  archive again reads its index anew. A job reading from the archive at
+  that moment fails for the members it has not opened yet.
+- **A rewrite in place at the same size within one tick of the
+  filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
+  second or two on filesystems with coarse timestamps). So does one that
+  restores the modification time where the backend has no ctime, or one
+  that moves with every `stat`.
+- **The table of contents of a very large archive is not kept once it is
+  closed**, so entering it again reads it again. Closed archives' indexes
+  share 256 MiB (`MountTableConfig::index_cache_bytes`, by estimate), which
+  an archive of about half a million members takes on its own.
+
 ## T-6.1.2: what the archive framework does not do yet
 
 **Found during:** T-6.1.2 (branch `feature/phase-6-archive-framework`,
@@ -1783,7 +1807,7 @@ switch to the router (B5).
   under a budget shortfall.
 - **The archive changing under a live mount.** Every member read checks
   that the container is still the file that was indexed (size, mtime,
-  device, inode) and fails `Retryable` ("the archive changed since it was
+  ctime, device, inode) and fails `Retryable` ("the archive changed since it was
   opened") otherwise, for every format. Not detected: a rewrite at the
   same size and inode within one tick of the kernel's coarse timestamp
   clock (a few milliseconds) after the archive was indexed; a rewrite
