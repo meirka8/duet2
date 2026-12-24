@@ -32,6 +32,7 @@ mod limits;
 pub mod member;
 mod registry;
 mod sfx;
+mod solid;
 pub mod tar;
 pub mod zip;
 

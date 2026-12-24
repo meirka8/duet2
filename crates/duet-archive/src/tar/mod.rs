@@ -56,7 +56,6 @@
 mod codec;
 mod header;
 mod parse;
-mod spill;
 mod stream;
 
 #[cfg(feature = "tar-bz2")]
@@ -78,20 +77,21 @@ use duet_vfs::mount::{BlockingSource, MountSource};
 use tokio::runtime::Handle;
 
 pub use codec::{Checkpoint, Codec, Restart, SeekIndex, SeekShared};
-pub use codec::{MOUNT_DECODER_MEMORY, MemBudget};
 pub use header::{Chunk, MAX_SPARSE_ENTRIES};
 pub use parse::{MAX_EXTENSIONS, MAX_PAX, MAX_SPARSE_TOTAL};
-pub use spill::{RING_START, SpillConfig, TailRing};
 pub use stream::{POOL_MAX_MEMORY, POOL_SIZE};
+
+pub use crate::solid::budget::{MOUNT_DECODER_MEMORY, MemBudget};
+pub use crate::solid::spill::{RING_START, SpillConfig, TailRing};
 
 use crate::container::open_container;
 use crate::format::{ArchiveFormat, ParseMode, Probe};
 use crate::index::{ArchiveIndex, FileMember, IndexBuilder, NodeId};
 use crate::io::RangeReader;
 use crate::registry::has_extension;
+use crate::solid::spill::{MemberSpills, RingWriter};
 use codec::{Decode, Recorder};
 use parse::{TarInput, Walk};
-use spill::{MemberSpills, RingWriter};
 use stream::{Ctx, Layout, MemberStream, Pool};
 
 /// Every file name extension the family uses.
@@ -121,7 +121,7 @@ impl std::fmt::Debug for TarData {
 }
 
 /// A mount's decoder pool, decoder memory budget and member spills (see
-/// `stream.rs`, `spill.rs`): built empty (no I/O), filled by member reads.
+/// `stream.rs`, `solid/spill.rs`): built empty (no I/O), filled by member reads.
 pub struct TarState {
     pool: Arc<Pool>,
     budget: Arc<MemBudget>,
