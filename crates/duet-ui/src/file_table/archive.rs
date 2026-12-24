@@ -708,7 +708,7 @@ impl FileTable {
                         if (asked || !this.archive_stale)
                             && let Some(name) = this.archive_name()
                         {
-                            tracing::info!(target: "duet_ui::file_table", "{err:?}");
+                            tracing::info!(target: "duet_ui::file_table", err = ?err.log_text(), "archive not read again");
                             let message = format!(
                                 "\u{201c}{name}\u{201d} changed and can\u{2019}t be read now; \
                                  the panel shows it as it was. F2 tries again."
@@ -782,7 +782,7 @@ impl FileTable {
         if self.is_branch_view() {
             if moved {
                 // Nothing of the old folder's walk is restored in this one.
-                self.start_branch_view(HashSet::new(), None, Vec::new(), cx);
+                self.start_branch_view(branch::Restore::default(), cx);
             } else {
                 self.reread_branch_view(keep_selection && !replaced, cx);
             }
@@ -796,6 +796,7 @@ impl FileTable {
             show_listing(&state, entries, has_parent, sort, generation, cx);
         } else {
             let reread = RereadKind {
+                dir: PathBuf::new(),
                 changed: None,
                 keep_selection,
                 live: false,

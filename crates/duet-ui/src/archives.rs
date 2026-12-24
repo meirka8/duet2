@@ -156,6 +156,15 @@ impl From<Box<VfsError>> for OpenError {
 }
 
 impl OpenError {
+    /// For the log, to be written with `?`: it can hold a path as an
+    /// archive has it.
+    pub(crate) fn log_text(&self) -> String {
+        match self {
+            OpenError::Failed(err) => err.to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+
     /// The notice for `name`, a file or path as the user knows it: one
     /// whole message per case, ready to become Fluent messages (T-9.1.14).
     /// `None` when there is nothing to say (the user cancelled).
@@ -334,7 +343,7 @@ impl Archives {
         table.register_root(MountId::local(), Arc::new(LocalFs));
         let formats = Formats::builtin();
         if let Err(err) = formats.register_all(&table, limits) {
-            tracing::error!(target: "duet_ui::archives", "archive formats not registered: {err}");
+            tracing::error!(target: "duet_ui::archives", err = ?err.to_string(), "archive formats not registered");
         }
         Archives {
             vfs: Vfs::new(table),
@@ -365,7 +374,7 @@ impl Archives {
             Ok(0) => {}
             Ok(n) => tracing::info!(target: "duet_ui::archives", "removed {n} stale temporary copies"),
             Err(err) => {
-                tracing::warn!(target: "duet_ui::archives", "stale temporary copies not removed: {err}");
+                tracing::warn!(target: "duet_ui::archives", err = ?err.to_string(), "stale temporary copies not removed");
             }
         });
     }
@@ -443,7 +452,7 @@ impl Archives {
             Err(OpenError::Failed(err))
                 if err.kind() == ErrorKind::Fatal && !self.begins_like_one(file).await =>
             {
-                tracing::info!(target: "duet_ui::archives", "not an archive: {err}");
+                tracing::info!(target: "duet_ui::archives", err = ?err.to_string(), "not an archive");
                 Err(OpenError::NotAnArchive)
             }
             result => result,

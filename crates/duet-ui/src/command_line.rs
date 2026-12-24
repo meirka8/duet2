@@ -757,7 +757,7 @@ impl CommandLineState {
     }
 
     /// Whether keyboard focus is in the command line (either field).
-    fn has_focus(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.input.read(cx).focus_handle(cx).is_focused(window)
             || self
                 .answer

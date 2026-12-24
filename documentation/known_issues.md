@@ -1321,16 +1321,43 @@ does not do:
   settings; changing it takes effect at the next start. With it off the
   footer says "auto-refresh off".
 
-## T-3.2.5: the cursor takes the place of a file another program deleted
+## T-3.2.5: when the file under the cursor is deleted by another program
 
-When the file the cursor is on is deleted by another program, the cursor
-stays on its row, which is then another file, as after a delete in Duet.
-A folder emptied and filled again in two steps leaves the cursor on a file
-nobody pointed at, and F8 with `confirm_delete = "never"` deletes that
-one. Two ignored tests in `workspace/tests/fast_keys.rs`
-(`f8_after_files_were_replaced_...`, `f8_while_files_are_replaced_...`)
-show it. A folder that is itself replaced is not affected: there the cursor
-goes to `..`.
+The cursor stays on its row, which is then another file, as after a delete
+in Duet. F8 and Shift+F8 without a selection ask there and name the file,
+even with `confirm_delete = "never"`, until the user moves the cursor or
+marks something; if the lost file comes back before that, the cursor goes
+back to it. After the user's own delete or move there is no question. What
+that leaves:
+
+- **A job that failed or was cancelled part of the way asks once more than
+  needed.** Its files do not count as removed by the user, not even those it
+  did remove, unless the panel saw them go while the job was still running.
+- **Search results do not get a lost file back.** A reread only drops
+  entries from them, so the cursor cannot return.
+- **Only delete asks.** F5, F6, Shift+F6 and Ctrl+A open a dialog that names
+  the file in any case; Ctrl+X takes the file under the cursor without one.
+
+## T-5.2.6: what the delete question does and does not notice
+
+If a file is replaced by another of its name while its delete dialog is
+open, Enter does not delete the new one but asks again. Compared are the
+file's device, inode, kind and time of creation; a file that is only written
+to is still the one asked about. On a filesystem that keeps no time of
+creation, its modification time and size are compared instead, so a file
+that is being written to is asked about again. What is left:
+
+- A file replaced after Enter, between that check and the delete, goes.
+- With `confirm_delete = "never"` there is no question, and what is deleted
+  is what has the name when the job runs, even if the panel has not shown
+  the new file yet.
+- F5, F6 and the other dialogs act on whatever has the name on Enter.
+- Of a selected folder only the folder itself is compared, not its contents.
+- A name that differs from another only in a kind of space (U+00A0 or U+202F
+  for an ordinary one) inside it looks the same; macOS writes such spaces in
+  the names of its screenshots. The same goes for look-alike letters of
+  different scripts, for a joiner in Arabic script where the letters would
+  not join anyway, and for variants of Chinese characters the font lacks.
 
 ## FR-CFG-04: `theme_follow_system = false` has no effect
 

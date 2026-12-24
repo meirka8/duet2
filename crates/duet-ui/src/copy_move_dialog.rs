@@ -130,8 +130,10 @@ use gpui::{
 
 use gpui::prelude::FluentBuilder as _;
 
+use crate::delete_dialog::whole_name_line;
 use crate::file_table::{FileTableDelegate, local_vpath};
-use crate::flat_source::{FlatSource, STILL_LISTING, check_flat};
+use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
+use crate::location::name_for_title;
 use crate::workspace::Workspace;
 
 // This dialog's own options -- see the module doc comment's "Catching
@@ -598,19 +600,35 @@ impl CopyMoveDialogState {
     }
 }
 
+impl CopyMoveDialogState {
+    /// A single source's name, in a flat listing its path.
+    fn single_name(&self) -> Option<String> {
+        match (&self.flat, self.sources.as_slice()) {
+            (Some(flat), sources) => single_name(&flat.root, sources),
+            (None, [only]) => only.inner().file_name().map(str::to_string),
+            (None, _) => None,
+        }
+    }
+
+    /// The question: a single source by name, as in the delete dialog;
+    /// several are counted.
+    pub(crate) fn headline(&self) -> String {
+        let name = self.single_name().map(|name| name_for_title(&name).0);
+        let count = self.sources.len();
+        match (self.kind, name) {
+            (JobKind::Move, Some(name)) => format!("Move \u{201c}{name}\u{201d} to:"),
+            (JobKind::Move, None) => format!("Move {count} items to:"),
+            (_, Some(name)) => format!("Copy \u{201c}{name}\u{201d} to:"),
+            (_, None) => format!("Copy {count} items to:"),
+        }
+    }
+}
+
 impl Render for CopyMoveDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
-        let verb = match self.kind {
-            JobKind::Copy => "Copy",
-            JobKind::Move => "Move",
-            _ => "Operate on",
-        };
-        let title = format!(
-            "{verb} {} item{} to:",
-            self.sources.len(),
-            if self.sources.len() == 1 { "" } else { "s" }
-        );
+        let title = self.headline();
+        let whole_name = self.single_name().and_then(|name| name_for_title(&name).1);
         let conflict_label = self.conflict_choice.label();
         let conflict_color = if self.conflict_choice.overwrites_unasked() {
             tokens.color.warning_fg
@@ -628,6 +646,7 @@ impl Render for CopyMoveDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .children(whole_name.map(whole_name_line))
             .when(
                 self.flat.as_ref().is_some_and(|f| f.still_listing),
                 |this| {

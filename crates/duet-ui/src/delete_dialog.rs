@@ -88,6 +88,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use duet_ops::{
     CancelToken, DeleteMode, JobId, JobKind, Plan, PlanOptions, PlannerError, QueueManager,
@@ -103,11 +104,12 @@ use gpui::{
     KeyBinding, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
     WeakEntity, Window, actions, div, px,
 };
+use tokio::sync::watch;
 
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::dialog_job::report_job_outcome;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
-use crate::location::{escape_for_display, shorten_middle};
+use crate::location::{escape_for_display, name_for_title};
 use crate::workspace::{NoticeLevel, Workspace};
 
 // This dialog's own three actions. Enter/Escape are the same
@@ -209,7 +211,20 @@ pub(crate) struct DeleteDialogState {
     in_flight: Option<CancelToken>,
     /// T-6.1.13: the flat listing the targets come from, if any.
     flat: Option<FlatSource>,
+    /// See [`Self::set_slid_from`].
+    slid_from: Option<String>,
+    /// What the targets were when the question was asked.
+    seen: Seen,
+    /// Targets that turned out to be something else on Enter.
+    replaced: Vec<VPath>,
+    /// See [`Self::hold_enter`].
+    enter_held_until: Option<Instant>,
 }
+
+/// A question that comes later than this after its key was not waited for.
+pub(crate) const LATE: Duration = Duration::from_millis(100);
+/// How long a late question takes no Enter.
+const ENTER_HELD: Duration = Duration::from_millis(300);
 
 impl Drop for DeleteDialogState {
     /// A dialog closed by any route (Esc, a click outside it, the
@@ -267,6 +282,8 @@ pub(crate) enum DeleteStart {
         paths: Vec<VPath>,
         permanent: bool,
     },
+    /// Nothing enqueued: these are not the files the user was asked about.
+    Replaced(Vec<VPath>),
     /// The request was cancelled; nothing enqueued.
     Cancelled,
 }
@@ -299,6 +316,7 @@ impl DeleteDialogState {
         // live `Window`, so focus can be taken immediately here rather
         // than deferred to the next render.
         window.focus(&focus_handle);
+        let seen = look_at(&tokio_handle, targets.clone());
         Self {
             targets,
             permanent,
@@ -313,6 +331,10 @@ impl DeleteDialogState {
             write_protected: None,
             in_flight: None,
             flat: None,
+            slid_from: None,
+            seen,
+            replaced: Vec::new(),
+            enter_held_until: None,
         }
     }
 
@@ -323,26 +345,84 @@ impl DeleteDialogState {
         self.flat = flat;
     }
 
-    /// The headline: a single target by its name, in a flat listing by its
-    /// path; several are counted.
-    fn headline(&self) -> String {
-        let name = match (&self.flat, self.targets.as_slice()) {
+    /// The question came late: an Enter on its way was meant for something
+    /// else, and is not taken for the answer for a moment.
+    pub(crate) fn hold_enter(&mut self, cx: &App) {
+        self.enter_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+    }
+
+    /// [`Self::hold_enter`] for the answer to a key pressed at `since`, if
+    /// it took a while.
+    pub(crate) fn hold_enter_if_late(&mut self, since: Instant, cx: &App) {
+        if cx.background_executor().now() >= since + LATE {
+            self.hold_enter(cx);
+        }
+    }
+
+    /// What to delete, as asked about.
+    fn request(&self, permanent: bool) -> DeleteRequest {
+        DeleteRequest {
+            targets: self.targets.clone(),
+            permanent,
+            flat: self.flat.clone(),
+            seen: Some(self.seen.clone()),
+        }
+    }
+
+    /// Some targets are not what the user was asked about any more: the
+    /// dialog says so and asks again, about what is there now.
+    fn ask_about_replaced(&mut self, replaced: Vec<VPath>, cx: &mut Context<Self>) {
+        self.replaced = replaced;
+        self.write_protected = None;
+        self.seen = look_at(&self.tokio_handle, self.targets.clone());
+        cx.notify();
+    }
+
+    /// FR-SEL-04: the file the cursor slid from onto the one asked about.
+    pub(crate) fn set_slid_from(&mut self, slid_from: Option<String>) {
+        self.slid_from = slid_from;
+    }
+
+    /// A single target's name, in a flat listing its path.
+    fn single_name(&self) -> Option<String> {
+        match (&self.flat, self.targets.as_slice()) {
             (Some(flat), targets) => single_name(&flat.root, targets),
             (None, [only]) => only.inner().file_name().map(str::to_string),
             (None, _) => None,
-        };
-        delete_title(name.as_deref(), self.targets.len(), self.permanent)
+        }
+    }
+
+    /// The headline: a single target by its name, in a flat listing by its
+    /// path; several are counted.
+    fn headline(&self) -> String {
+        delete_title(
+            self.single_name().as_deref(),
+            self.targets.len(),
+            self.permanent,
+        )
+    }
+
+    /// The whole name when the headline has it shortened.
+    pub(crate) fn whole_name(&self) -> Option<String> {
+        name_for_title(&self.single_name()?).1
     }
 
     /// Where a flat listing's targets come from, and whether it is still
-    /// listing (see `crate::flat_source::scope_lines`).
+    /// listing (see `crate::flat_source::scope_lines`); and why the user is
+    /// asked at all, when that is because the cursor's file is gone.
     pub(crate) fn scope_lines(&self) -> Vec<String> {
-        let Some(flat) = &self.flat else {
-            return Vec::new();
-        };
-        let mut lines = scope_lines(&flat.root, &self.targets);
-        if flat.still_listing {
-            lines.push(STILL_LISTING.to_string());
+        let mut lines = Vec::new();
+        if let Some(flat) = &self.flat {
+            lines = scope_lines(&flat.root, &self.targets);
+            if flat.still_listing {
+                lines.push(STILL_LISTING.to_string());
+            }
+        }
+        if let Some(lost) = &self.slid_from {
+            lines.push(format!(
+                "The cursor was on \u{201c}{}\u{201d}, which is no longer there.",
+                name_for_title(lost).0
+            ));
         }
         lines
     }
@@ -396,6 +476,17 @@ impl DeleteDialogState {
     #[cfg(test)]
     pub(crate) fn warning_text(&self) -> Option<String> {
         non_empty_warning(&self.non_empty_dir_names)
+    }
+
+    /// Whether it is known what the targets are.
+    #[cfg(test)]
+    pub(crate) fn has_looked(&self) -> bool {
+        self.seen.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replaced_text(&self) -> Option<String> {
+        replaced_line(&self.replaced)
     }
 
     #[cfg(test)]
@@ -467,6 +558,11 @@ impl DeleteDialogState {
         if self.planning_in_progress {
             return;
         }
+        if let Some(until) = self.enter_held_until
+            && cx.background_executor().now() < until
+        {
+            return;
+        }
         if let Some(prompt) = &self.write_protected {
             let choice = prompt.focused;
             self.answer_write_protected(choice, window, cx);
@@ -484,15 +580,18 @@ impl DeleteDialogState {
             return;
         };
 
+        let targets = self.targets.clone();
+        let _ = self.workspace.update(cx, |workspace, cx| {
+            workspace.delete_confirmed(&targets, cx);
+        });
+
         let cancel = CancelToken::new();
         let rx = spawn_delete_job(
             &self.tokio_handle,
-            self.targets.clone(),
-            self.permanent,
+            self.request(self.permanent),
             self.queue.clone(),
             state_dir,
             cancel.clone(),
-            self.flat.clone(),
         );
         self.await_request(rx, cancel, cx);
     }
@@ -509,6 +608,7 @@ impl DeleteDialogState {
     ) {
         self.planning_in_progress = true;
         self.in_flight = Some(cancel);
+        let since = cx.background_executor().now();
         cx.notify();
         let workspace = self.workspace.clone();
         // Weak, so that a closed dialog is dropped (and its request
@@ -524,6 +624,16 @@ impl DeleteDialogState {
                         this.planning_in_progress = false;
                         this.in_flight = None;
                         this.ask_about_write_protected(*plan, paths, permanent, cx);
+                        this.hold_enter_if_late(since, cx);
+                    });
+                    return;
+                }
+                Ok(Ok(DeleteStart::Replaced(paths))) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.planning_in_progress = false;
+                        this.in_flight = None;
+                        this.ask_about_replaced(paths, cx);
+                        this.hold_enter_if_late(since, cx);
                     });
                     return;
                 }
@@ -591,10 +701,11 @@ impl DeleteDialogState {
             WriteProtectedAnswer::DeleteToo(asked)
         };
         let cancel = CancelToken::new();
+        let request = self.request(permanent);
         let rx = spawn_answer(
             &self.tokio_handle,
             self.queue.clone(),
-            permanent,
+            request,
             plan,
             state_dir,
             cancel.clone(),
@@ -678,24 +789,141 @@ pub(crate) fn check_and_enqueue(
 fn spawn_answer(
     tokio_handle: &tokio::runtime::Handle,
     queue: Arc<QueueManager>,
-    permanent: bool,
+    request: DeleteRequest,
     plan: Plan,
     state_dir: PathBuf,
     cancel: CancelToken,
     answer: WriteProtectedAnswer,
 ) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio_handle.spawn_blocking(move || {
-        let _ = tx.send(check_and_enqueue(
-            &queue,
-            permanent,
-            plan,
-            state_dir,
-            &cancel,
-            Some(answer),
-        ));
+    tokio_handle.spawn(async move {
+        let replaced = replaced_targets(&request).await;
+        if !replaced.is_empty() {
+            let _ = tx.send(Ok(DeleteStart::Replaced(replaced)));
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = tx.send(check_and_enqueue(
+                &queue,
+                request.permanent,
+                plan,
+                state_dir,
+                &cancel,
+                Some(answer),
+            ));
+        })
+        .await;
     });
     rx
+}
+
+/// What a delete is asked to do.
+pub(crate) struct DeleteRequest {
+    pub(crate) targets: Vec<VPath>,
+    pub(crate) permanent: bool,
+    /// T-6.1.13: the flat listing the targets come from, if any.
+    pub(crate) flat: Option<FlatSource>,
+    /// What they were when the user was asked, if they were.
+    pub(crate) seen: Option<Seen>,
+}
+
+/// Which file a path led to. A name says little: a file can be deleted and
+/// another made in its place, even with the number (inode) of the old one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Identity {
+    device: u64,
+    inode: u64,
+    kind: std::fs::FileType,
+    /// When the file was made, where the filesystem says.
+    born: Option<SystemTime>,
+    written: Option<SystemTime>,
+    size: u64,
+}
+
+impl Identity {
+    /// Blocking.
+    fn of(path: &VPath) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(duet_vfs::local::local_path(path).ok()?).ok()?;
+        Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            kind: meta.file_type(),
+            born: meta.created().ok(),
+            written: meta.modified().ok(),
+            size: meta.len(),
+        })
+    }
+
+    /// Whether it is the same file, which may have been written to since:
+    /// a log that grows is not asked about again and again. Only where the
+    /// filesystem does not say when a file was made does its content count.
+    fn is_the_file(&self, other: &Self) -> bool {
+        (self.device, self.inode, self.kind) == (other.device, other.inode, other.kind)
+            && match (self.born, other.born) {
+                (Some(then), Some(now)) => then == now,
+                _ => (self.written, self.size) == (other.written, other.size),
+            }
+    }
+}
+
+/// What the targets of a question were, in their order, once known.
+pub(crate) type Seen = watch::Receiver<Option<Arc<Vec<Option<Identity>>>>>;
+
+/// Looks at `targets` on the core runtime.
+fn look_at(tokio_handle: &tokio::runtime::Handle, targets: Vec<VPath>) -> Seen {
+    let (tx, rx) = watch::channel(None);
+    tokio_handle.spawn_blocking(move || {
+        let _ = tx.send(Some(Arc::new(targets.iter().map(Identity::of).collect())));
+    });
+    rx
+}
+
+/// The targets that are there and are not what they were when the user was
+/// asked. One that is gone is left for the plan to report.
+async fn replaced_targets(request: &DeleteRequest) -> Vec<VPath> {
+    let Some(mut seen) = request.seen.clone() else {
+        return Vec::new();
+    };
+    let Some(before) = seen
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|s| s.clone())
+    else {
+        return Vec::new();
+    };
+    let targets = request.targets.clone();
+    let look = move || -> Vec<VPath> {
+        let was = |(path, then): &(VPath, &Option<Identity>)| match (then, Identity::of(path)) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(then), Some(now)) => then.is_the_file(&now),
+        };
+        let pairs = targets.into_iter().zip(before.iter());
+        pairs
+            .filter(|pair| !was(pair))
+            .map(|(path, _)| path)
+            .collect()
+    };
+    tokio::task::spawn_blocking(look).await.unwrap_or_default()
+}
+
+/// What the dialog says about targets that were replaced while it was open.
+fn replaced_line(replaced: &[VPath]) -> Option<String> {
+    match replaced {
+        [] => None,
+        [only] => Some(format!(
+            "\u{201c}{}\u{201d} was replaced by another file while this question was open. \
+             Enter now goes for the new one.",
+            name_for_title(only.inner().file_name().unwrap_or_default()).0
+        )),
+        many => Some(format!(
+            "{} of the files were replaced by others while this question was open. Enter now \
+             goes for the new ones.",
+            many.len()
+        )),
+    }
 }
 
 impl Focusable for DeleteDialogState {
@@ -708,11 +936,8 @@ impl Focusable for DeleteDialogState {
 /// them. A free function so it's unit-testable without a GPUI harness, same
 /// reasoning as `conflict_dialog::hash_line`.
 fn delete_title(name: Option<&str>, count: usize, permanent: bool) -> String {
-    /// Characters of a name shown: about two lines of the dialog.
-    const NAME: usize = 56;
     if let Some(name) = name {
-        let name = escape_for_display(name);
-        let name = shorten_middle(&name, NAME);
+        let (name, _) = name_for_title(name);
         return if permanent {
             format!("Delete \u{201c}{name}\u{201d} permanently?")
         } else {
@@ -737,13 +962,17 @@ fn non_empty_warning(names: &[String]) -> Option<String> {
     match names {
         [] => None,
         [only] => Some(format!(
-            "Warning: \u{201c}{only}\u{201d} is not empty \u{2014} its whole contents go too."
+            "Warning: \u{201c}{}\u{201d} is not empty \u{2014} its whole contents go too.",
+            escape_for_display(only)
         )),
         many => Some(format!(
             "Warning: {} of the selected directories are not empty ({}) \u{2014} their whole \
              contents go too.",
             many.len(),
-            many.join(", ")
+            many.iter()
+                .map(|name| escape_for_display(name))
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
     }
 }
@@ -754,12 +983,8 @@ fn non_empty_warning(names: &[String]) -> Option<String> {
 fn write_protected_question(paths: &[VPath]) -> (String, String) {
     const LISTED: usize = 5;
     let name = |p: &VPath| {
-        p.inner()
-            .as_str()
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_string()
+        let name = p.inner().as_str().rsplit('/').next().unwrap_or_default();
+        escape_for_display(name).into_owned()
     };
     match paths {
         [only] => (
@@ -907,7 +1132,11 @@ impl Render for DeleteDialogState {
             let current = if self.permanent { "Permanent" } else { "Trash" };
             format!("Mode: {current} \u{2014} Trash / Permanent (Ctrl+T)")
         };
-        let warning = non_empty_warning(&self.non_empty_dir_names);
+        let whole_name = self.whole_name();
+        let warnings = [
+            replaced_line(&self.replaced),
+            non_empty_warning(&self.non_empty_dir_names),
+        ];
 
         div()
             .id("delete-dialog")
@@ -918,6 +1147,7 @@ impl Render for DeleteDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .children(whole_name.map(whole_name_line))
             .children(scope.into_iter().map(|line| {
                 // "Still listing" is a warning, as in the F5/F6 dialog.
                 let color = if line == STILL_LISTING {
@@ -937,20 +1167,18 @@ impl Render for DeleteDialogState {
                     .text_color(tokens.color.statusbar_fg)
                     .child(mode_line),
             )
-            .when_some(warning, |this, warning| {
-                this.child(
-                    div()
-                        .text_size(px(11.))
-                        // `min_w(0)` for the same reason
-                        // `conflict_dialog.rs`'s metadata columns carry it:
-                        // a long, unbroken directory name would otherwise
-                        // widen this flex child past the card instead of
-                        // wrapping inside it.
-                        .min_w(px(0.))
-                        .text_color(tokens.color.error)
-                        .child(warning),
-                )
-            })
+            .children(warnings.into_iter().flatten().map(|warning| {
+                div()
+                    .text_size(px(11.))
+                    // `min_w(0)` for the same reason
+                    // `conflict_dialog.rs`'s metadata columns carry it:
+                    // a long, unbroken directory name would otherwise
+                    // widen this flex child past the card instead of
+                    // wrapping inside it.
+                    .min_w(px(0.))
+                    .text_color(tokens.color.error)
+                    .child(warning)
+            }))
             .child(
                 div()
                     .text_size(px(11.))
@@ -963,6 +1191,18 @@ impl Render for DeleteDialogState {
             .on_action(cx.listener(|this, _: &ConfirmDelete, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &CancelDelete, window, cx| this.cancel(window, cx)))
     }
+}
+
+/// The whole of a name the title has shortened, below it. A path can be
+/// very long: it scrolls rather than push the rest off the dialog.
+pub(crate) fn whole_name_line(name: String) -> impl IntoElement {
+    div()
+        .id("whole-name")
+        .text_size(px(11.))
+        .min_w(px(0.))
+        .max_h(px(120.))
+        .overflow_y_scroll()
+        .child(name)
 }
 
 /// The plan-and-enqueue half of a delete, off the UI thread -- shared by
@@ -985,15 +1225,24 @@ impl Render for DeleteDialogState {
 /// itself.
 pub(crate) fn spawn_delete_job(
     tokio_handle: &tokio::runtime::Handle,
-    targets: Vec<VPath>,
-    permanent: bool,
+    request: DeleteRequest,
     queue: Arc<QueueManager>,
     state_dir: PathBuf,
     cancel: CancelToken,
-    flat: Option<FlatSource>,
 ) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
+        let replaced = replaced_targets(&request).await;
+        if !replaced.is_empty() {
+            let _ = tx.send(Ok(DeleteStart::Replaced(replaced)));
+            return;
+        }
+        let DeleteRequest {
+            targets,
+            permanent,
+            flat,
+            ..
+        } = request;
         // T-6.1.13: a flat listing's folders are checked first.
         if let Err(message) = check_flat(flat.clone(), &targets).await {
             let _ = tx.send(Err(message));
@@ -1123,6 +1372,47 @@ mod tests {
         // Characters, not bytes.
         let title = delete_title(Some(&"\u{65e5}".repeat(200)), 1, false);
         assert!(title.chars().count() < 90, "{title}");
+    }
+
+    /// A log that grows is the file it was; another one of its name is not,
+    /// even if it got the old one's inode number.
+    #[test]
+    fn a_file_written_to_is_the_same_and_one_made_anew_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let at = crate::file_table::local_vpath(&path).unwrap();
+        std::fs::write(&path, "a").unwrap();
+        let first = Identity::of(&at).unwrap();
+        std::fs::write(&path, "a and more").unwrap();
+        let grown = Identity::of(&at).unwrap();
+        if first.born.is_some() {
+            assert!(first.is_the_file(&grown));
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, "a").unwrap();
+        assert!(!first.is_the_file(&Identity::of(&at).unwrap()));
+
+        // Without a time of birth, what was written tells them apart.
+        let unborn = |of: Identity, size| Identity {
+            born: None,
+            size,
+            ..of
+        };
+        assert!(unborn(first, 1).is_the_file(&unborn(first, 1)));
+        assert!(!unborn(first, 1).is_the_file(&unborn(first, 2)));
+    }
+
+    /// Two long names with the same title are told apart below it.
+    #[test]
+    fn a_shortened_name_is_shown_whole_as_well() {
+        let name = |middle: &str| format!("{}{middle}{}", "a".repeat(60), "z".repeat(60));
+        let (one, two) = (name("1"), name("2"));
+        let title = |name: &str| delete_title(Some(name), 1, true);
+        assert_eq!(title(&one), title(&two));
+        assert_eq!(name_for_title(&one).1, Some(one));
+        assert_eq!(name_for_title(&two).1, Some(two));
+        assert_eq!(name_for_title("short"), ("short".to_string(), None));
     }
 
     #[test]

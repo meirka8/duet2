@@ -33,7 +33,7 @@ const FILE_KEYS: &[&str] = &[
 ];
 
 /// The files under `root`, by path, with their contents.
-fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -100,7 +100,7 @@ fn take_open_dialog(
 
 /// Presses every file key while the listing is held back, and returns
 /// what each one picked up. Must be nothing.
-fn press_file_keys(
+pub(super) fn press_file_keys(
     workspace: &Entity<Workspace>,
     vcx: &mut VisualTestContext,
     table: &Entity<FileTable>,
@@ -1423,5 +1423,47 @@ fn a_listing_of_the_old_archive_does_not_replace_the_new_one(cx: &mut TestAppCon
         }
         assert_eq!(table_names(vcx, &table), ["a.txt", "b.txt", "in"]);
         assert_eq!(cursor_of(vcx, &table).as_deref(), Some("in"));
+    });
+}
+
+/// The archive shown becomes a folder of its name, with the same names in
+/// it, or is cut short, as by a copy over it that fails: F8, while the
+/// panel finds out and after, deletes nothing.
+#[gpui::test]
+fn f8_as_an_archive_becomes_a_folder_or_is_cut_short_hits_nothing(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        for how in ["folder", "cut short"] {
+            let (_root, dir, file) = box_beside_same_names();
+            focus_left_panel(&workspace, vcx);
+            let table = left_in(&workspace, vcx, &file);
+            table.update(vcx, |t, cx| t.move_cursor_to(usize::MAX, cx));
+            let names = table_names(vcx, &table);
+            if how == "folder" {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+                for name in &names {
+                    std::fs::write(file.join(name), "real").unwrap();
+                }
+            } else {
+                let bytes = std::fs::read(&file).unwrap();
+                std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+            }
+            let before = tree(&dir);
+            for key in ["f8", "f2", "f8", "shift-f8"] {
+                vcx.simulate_keystrokes(key);
+            }
+            for _ in 0..20 {
+                wait_until(vcx, |vcx| {
+                    table.read_with(vcx, |t, cx| !t.state().read(cx).delegate().loading(cx))
+                });
+                vcx.simulate_keystrokes("f8");
+                std::thread::sleep(Duration::from_millis(20));
+                vcx.background_executor
+                    .advance_clock(Duration::from_millis(100));
+            }
+            assert_eq!(tree(&dir), before, "{how}");
+            // It shows the archive as it was, where nothing can be deleted.
+            assert!(table.read_with(vcx, |t, _| t.location().is_virtual()));
+        }
     });
 }

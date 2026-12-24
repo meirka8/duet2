@@ -41,18 +41,20 @@
 //! is not worth what it costs; F2 rereads.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use duet_index::DirectoryModel;
-use duet_types::{EntryId, VPath};
+use duet_types::{EntryId, Timestamp, VPath};
 use duet_vfs::walk::{SkipReason, WalkEntry, WalkEvent, WalkOptions, WalkSummary};
 use duet_vfs::{FileSystem, ListFields, LocalFs, MountLease};
 use gpui::{Context, ScrollStrategy};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::location::PanelLocation;
+use crate::own_removals::OwnRemovals;
 
 use super::{FedKind, FedListing, FileTable, NextCursor, ViewMode, local_vpath};
 
@@ -133,6 +135,21 @@ struct Left {
     selection: u64,
 }
 
+/// What a reread of a branch view puts back.
+#[derive(Default)]
+pub(super) struct Restore {
+    /// See [`BranchWalk::restore_selected`].
+    selected: HashSet<String>,
+    /// See [`BranchWalk::restore_cursor`].
+    cursor: Option<String>,
+    /// See [`BranchWalk::cursor_fallback`].
+    fallback: Vec<String>,
+    /// See [`BranchWalk::shown_since`].
+    shown_since: Option<Timestamp>,
+    /// See [`super::FileTableDelegate::slid_from`].
+    slid_from: Option<String>,
+}
+
 /// A running (or finished) branch-view walk. Dropping it stops the walk.
 pub(crate) struct BranchWalk {
     /// Never sent: dropping it is the stop signal.
@@ -154,6 +171,8 @@ pub(crate) struct BranchWalk {
     restore_cursor: Option<String>,
     /// The cursor entry's neighbours, nearest first, for when it is gone.
     cursor_fallback: Vec<String>,
+    /// When the listing that had `restore_cursor` was read.
+    shown_since: Option<Timestamp>,
     /// The user has not moved the cursor or scrolled yet.
     pristine: bool,
     /// See [`Left`].
@@ -213,7 +232,7 @@ impl FileTable {
             self.navigate_in_place(dir, super::History::Keep, NextCursor::named(back), cx);
             return;
         }
-        self.start_branch_view(HashSet::new(), None, Vec::new(), cx);
+        self.start_branch_view(Restore::default(), cx);
     }
 
     /// Esc in a branch view still listing: stops the walk and keeps what
@@ -228,7 +247,11 @@ impl FileTable {
         branch.stop = None;
         branch.end = Some(BranchEnd::Stopped);
         branch.restore_selected.clear();
-        branch.restore_cursor = None;
+        if let Some(name) = branch.restore_cursor.take() {
+            // The cursor is on whatever was listed first.
+            self.state
+                .update(cx, |state, _| state.delegate_mut().slide_from(name));
+        }
         cx.notify();
         true
     }
@@ -288,9 +311,10 @@ impl FileTable {
                 std::mem::take(&mut b.restore_selected),
                 b.restore_cursor.take(),
                 std::mem::take(&mut b.cursor_fallback),
+                b.shown_since,
             )
         });
-        let (mut selected, mut cursor, mut fallback) = {
+        let (mut selected, mut cursor, mut fallback, mut shown_since, slid_from) = {
             let delegate = self.state.read(cx).delegate();
             let selected = if keep_selection {
                 delegate.selected_names()
@@ -316,27 +340,42 @@ impl FileTable {
                     }
                 }
             }
-            (selected, delegate.cursor_entry_name(), fallback)
+            (
+                selected,
+                delegate.cursor_entry_name(),
+                fallback,
+                Some(delegate.listed_since),
+                delegate.slid_from().map(str::to_string),
+            )
         };
-        if let Some((pending_selected, pending_cursor, pending_fallback)) = pending {
+        if let Some((pending_selected, pending_cursor, pending_fallback, pending_since)) = pending {
             if keep_selection {
                 selected.extend(pending_selected);
             }
             if pending_cursor.is_some() {
                 cursor = pending_cursor;
                 fallback = pending_fallback;
+                shown_since = pending_since;
             }
         }
-        self.start_branch_view(selected, cursor, fallback, cx);
+        let restore = Restore {
+            selected,
+            cursor,
+            fallback,
+            shown_since,
+            slid_from,
+        };
+        self.start_branch_view(restore, cx);
     }
 
-    pub(super) fn start_branch_view(
-        &mut self,
-        restore_selected: HashSet<String>,
-        restore_cursor: Option<String>,
-        cursor_fallback: Vec<String>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn start_branch_view(&mut self, restore: Restore, cx: &mut Context<Self>) {
+        let Restore {
+            selected: restore_selected,
+            cursor: restore_cursor,
+            fallback: cursor_fallback,
+            shown_since,
+            slid_from,
+        } = restore;
         // What is walked, and through which filesystem: an archive's own
         // tree through the lease that keeps it open.
         let (root, tree) = match (self.location(), self.mount()) {
@@ -382,6 +421,7 @@ impl FileTable {
             if on_parent {
                 delegate.move_cursor_to(0);
             }
+            delegate.slid_from = slid_from;
             delegate.set_loading(false);
             state.scroll_to_row(0, cx);
             state.refresh(cx);
@@ -414,6 +454,7 @@ impl FileTable {
             restore_selected,
             restore_cursor,
             cursor_fallback,
+            shown_since,
             pristine: true,
             left: Some(left),
             summary: summary.clone(),
@@ -433,7 +474,7 @@ impl FileTable {
                 ));
             }
             Err(err) => {
-                tracing::warn!(target: "duet_ui::file_table", "branch view: {err}");
+                tracing::warn!(target: "duet_ui::file_table", err = ?err.to_string(), "branch view not started");
                 drop(chunk_tx);
                 if let Some(branch) = self.branch.as_mut() {
                     branch.end = Some(BranchEnd::Failed);
@@ -494,7 +535,9 @@ impl FileTable {
         } else {
             Vec::new()
         };
+        let shown_since = branch.shown_since;
         let entries = chunk.entries;
+        let root = self.local_dir().map(Path::to_path_buf).unwrap_or_default();
         let (cursor_placed, left) = self.state.update(cx, |state, cx| {
             let visible = state.visible_range().rows().clone();
             let delegate = state.delegate_mut();
@@ -518,19 +561,36 @@ impl FileTable {
             // A reread's cursor entry, when it comes back -- or, once the
             // walk is over without it, its nearest surviving neighbour.
             let mut placed = None;
-            if let Some(name) = restore_cursor.as_deref()
-                && entries.iter().any(|e| e.path == name)
+            let listed = |name: &str| entries.iter().any(|e| e.path == name);
+            let slid_from = delegate.slid_from().map(str::to_string);
+            if let Some(lost) = slid_from.as_deref().filter(|lost| listed(lost))
+                && delegate.select_row_by_name(lost)
+            {
+                // Back where the user had left it.
+                placed = slid_from;
+            } else if let Some(name) = restore_cursor.as_deref().filter(|name| listed(name))
                 && delegate.select_row_by_name(name)
             {
                 placed = Some(name.to_string());
-            }
-            if placed.is_none() && restore_cursor.is_some() && ending {
-                for name in &fallback {
-                    if delegate.select_row_by_name(name) {
-                        placed = Some(name.clone());
-                        break;
-                    }
-                }
+                delegate.slid_from = slid_from;
+            } else if let Some(gone) = restore_cursor.clone().filter(|_| ending) {
+                let own = shown_since
+                    .map(|since| OwnRemovals::since(since, &root, cx))
+                    .unwrap_or_default();
+                placed = fallback
+                    .iter()
+                    .find(|name| delegate.select_row_by_name(name))
+                    .cloned();
+                delegate.slid_from = if own.has(&gone) {
+                    // As in a plain folder: the next file the user's job
+                    // leaves is where they expect the cursor.
+                    let expected = fallback.iter().find(|name| !own.has(name));
+                    expected
+                        .filter(|next| placed.as_ref() != Some(next))
+                        .cloned()
+                } else {
+                    slid_from.or(Some(gone))
+                };
             }
             let cursor_after = delegate.display_row();
             let parent = delegate.parent_offset();
@@ -834,7 +894,7 @@ async fn run_branch_walk(
     let ok = match walker.await {
         Ok(Ok(_)) => true,
         Ok(Err(err)) => {
-            tracing::warn!(target: "duet_ui::file_table", "branch view walk failed: {err}");
+            tracing::warn!(target: "duet_ui::file_table", err = ?err.to_string(), "branch view walk failed");
             false
         }
         Err(_) => false,

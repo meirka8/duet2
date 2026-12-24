@@ -815,7 +815,10 @@ impl Render for AttributesDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let title = match &self.single_name {
-            Some(name) => format!("Change attributes of \u{201c}{name}\u{201d}:"),
+            Some(name) => format!(
+                "Change attributes of \u{201c}{}\u{201d}:",
+                crate::location::escape_for_display(name)
+            ),
             None => format!(
                 "Change attributes of {} item{}:",
                 self.targets.len(),

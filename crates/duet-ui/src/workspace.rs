@@ -52,7 +52,7 @@ use crate::conflict_dialog::{
     ConflictDialogState, ConflictRequest, InteractiveConflictResolver, bind_conflict_dialog_keys,
 };
 use crate::copy_move_dialog::{ConflictChoice, CopyMoveDialogState, bind_copy_move_dialog_keys};
-use crate::delete_dialog::{DeleteDialogState, bind_delete_dialog_keys};
+use crate::delete_dialog::{DeleteDialogState, DeleteStart, bind_delete_dialog_keys};
 use crate::drive_menu::{
     DriveAction, DriveBackend, DriveMenu, DriveMenuEvent, bind_drive_menu_keys,
 };
@@ -1321,6 +1321,9 @@ pub struct Workspace {
     delete_dialog: Option<Entity<DeleteDialogState>>,
     /// A file key was pressed and what its dialog needs is being read.
     preparing_dialog: Option<PreparingDialog>,
+    /// Deletes Esc can still stop. They hold up no key: the next F8 need
+    /// not wait for the last one's plan.
+    starting_deletes: Vec<StartingDelete>,
     /// How many were prepared: tells one [`PreparingDialog`] from the next.
     dialogs_prepared: u64,
     /// Saved by `open_delete_dialog`, restored and cleared by
@@ -1603,18 +1606,61 @@ pub(crate) enum NoticeLevel {
 struct ShownThen {
     table: gpui::WeakEntity<FileTable>,
     listing: file_table::MenuListing,
+    since: std::time::Instant,
+    /// What the user was at: the panel, the keyboard's place, the entry
+    /// under the cursor and what the key was for.
+    side: PanelSide,
+    focused: Option<FocusHandle>,
+    cursor: Option<String>,
+    names: std::collections::HashSet<String>,
 }
 
 impl ShownThen {
-    fn of(table: &Entity<FileTable>, cx: &mut App) -> Self {
+    fn of(workspace: &Workspace, table: &Entity<FileTable>, window: &Window, cx: &mut App) -> Self {
         let state = table.read(cx).state().clone();
         let listing = state.update(cx, |state, cx| {
             file_table::MenuListing::of(state.delegate(), cx)
         });
+        let (cursor, names) = Self::pointed_at(table, cx);
         Self {
             table: table.downgrade(),
             listing,
+            since: cx.background_executor().now(),
+            side: workspace.focused_panel_side(window, cx),
+            focused: window.focused(cx),
+            cursor,
+            names,
         }
+    }
+
+    fn pointed_at(
+        table: &Entity<FileTable>,
+        cx: &App,
+    ) -> (Option<String>, std::collections::HashSet<String>) {
+        let delegate = table.read(cx).state().read(cx).delegate();
+        let names = crate::copy_move_dialog::resolve_source_names(delegate);
+        (delegate.cursor_entry_name(), names.into_iter().collect())
+    }
+
+    /// Whether the user is still where they pressed the key. If not, a
+    /// dialog opening now would come in the way of what they do, and take
+    /// an Enter meant for something else.
+    fn is_untouched(&self, workspace: &Workspace, window: &Window, cx: &App) -> bool {
+        let Some(table) = self.table.upgrade() else {
+            return false;
+        };
+        // The palette, when the command came from there, has given the
+        // keyboard back to the panel by now.
+        let same_place =
+            window.focused(cx) == self.focused || table.focus_handle(cx).is_focused(window);
+        same_place
+            && workspace.focused_panel_side(window, cx) == self.side
+            && Self::pointed_at(&table, cx) == (self.cursor.clone(), self.names.clone())
+    }
+
+    /// Whether the user has had the time to go on to something else.
+    fn is_late(&self, cx: &App) -> bool {
+        cx.background_executor().now() >= self.since + crate::delete_dialog::LATE
     }
 
     /// Whether a panel of `workspace` shows it still.
@@ -1633,9 +1679,16 @@ struct PreparingDialog {
     shown: ShownThen,
     /// What is being read, for the notice: a name, unless there are several.
     what: Option<String>,
-    since: std::time::Instant,
     /// When a key was last told to wait for it.
     told: Option<std::time::Instant>,
+}
+
+/// A delete without a confirmation that is not in the queue yet: it is
+/// being planned, and may still have to ask about write-protected files.
+struct StartingDelete {
+    seq: u64,
+    shown: ShownThen,
+    cancel: duet_ops::CancelToken,
 }
 
 /// A read that takes longer than this has a refused key say why.
@@ -1955,6 +2008,7 @@ impl Workspace {
             queue_events_tx,
             tokio_handle.clone(),
         ));
+        crate::own_removals::register(&queue, cx);
 
         // T-5.2.5: the startup interrupted-operation recovery scan
         // (FR-OPS-07), run by `StartupConfig::load` before the window
@@ -2179,6 +2233,7 @@ impl Workspace {
             #[cfg(test)]
             told: Vec::new(),
             preparing_dialog: None,
+            starting_deletes: Vec::new(),
             dialogs_prepared: 0,
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
@@ -3940,7 +3995,7 @@ impl Workspace {
             return false;
         }
         let now = cx.background_executor().now();
-        let slow = now.saturating_duration_since(preparing.since) >= PREPARING_IS_SLOW;
+        let slow = now.saturating_duration_since(preparing.shown.since) >= PREPARING_IS_SLOW;
         let last = preparing.told;
         if slow {
             preparing.told = Some(now);
@@ -3966,53 +4021,80 @@ impl Workspace {
         true
     }
 
-    /// [`Self::file_key_refused`] for a key that opens a dialog (or the
-    /// viewer). One that may go ahead takes the place of whatever was still
-    /// being prepared, for the other panel or for a listing that is gone:
-    /// that one never opens, so two are never open together.
-    fn dialog_key_refused(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let refused = self.file_key_refused(window, cx);
-        if !refused {
-            self.preparing_dialog = None;
-        }
-        refused
+    /// A dialog (or the viewer) opens now, or is about to be prepared: it
+    /// takes the place of one still being prepared, for the other panel or
+    /// for a listing that is gone, so that two are never open together. The
+    /// user is told: they may take that one for done.
+    fn replace_prepared(&mut self, cx: &mut Context<Self>) {
+        let Some(preparing) = self.preparing_dialog.take() else {
+            return;
+        };
+        let message = match preparing.what {
+            Some(name) => format!(
+                "The dialog for \u{201c}{}\u{201d} was given up; nothing was done.",
+                crate::location::escape_for_display(&name)
+            ),
+            None => "The dialog for the selected folders was given up; nothing was done.".into(),
+        };
+        self.push_pending_notice(NoticeLevel::Warning, message, cx);
     }
 
-    /// Esc: the dialog being prepared does not open. Whether there was one.
-    fn give_up_preparing(&mut self) -> bool {
-        self.preparing_dialog.take().is_some()
+    /// Esc: the dialog being prepared does not open, or the deletes about
+    /// to start do not. Whether there was one for what a panel still
+    /// shows; any other opens nothing anyway, and the key is not for it.
+    fn give_up_preparing(&mut self, cx: &App) -> bool {
+        let shown = self
+            .preparing_dialog
+            .as_ref()
+            .is_some_and(|preparing| preparing.shown.is_shown(self, cx));
+        if shown {
+            self.preparing_dialog = None;
+            return true;
+        }
+        let starting = std::mem::take(&mut self.starting_deletes);
+        let (stop, go_on): (Vec<_>, Vec<_>) = starting
+            .into_iter()
+            .partition(|delete| delete.shown.is_shown(self, cx));
+        self.starting_deletes = go_on;
+        for delete in &stop {
+            delete.cancel.cancel();
+        }
+        !stop.is_empty()
     }
 
     /// What a dialog for `shown` needs is about to be read off the UI
     /// thread, from `what`; [`Self::prepared_dialog_may_open`] takes the
     /// number.
-    fn prepare_dialog(&mut self, shown: ShownThen, what: Option<String>, cx: &App) -> u64 {
+    fn prepare_dialog(
+        &mut self,
+        shown: ShownThen,
+        what: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.replace_prepared(cx);
         self.dialogs_prepared += 1;
         let seq = self.dialogs_prepared;
         self.preparing_dialog = Some(PreparingDialog {
             seq,
             shown,
             what,
-            since: cx.background_executor().now(),
             told: None,
         });
         seq
     }
 
-    /// What dialog `seq` needs is there. It opens only if it is still
-    /// wanted, over what it was asked for, and over no other dialog.
-    fn prepared_dialog_may_open(&mut self, seq: u64, cx: &mut Context<Self>) -> bool {
+    /// What dialog `seq` needs is there: what it was asked for, if that is
+    /// still wanted and shown, and no other dialog is open.
+    fn take_prepared(&mut self, seq: u64, cx: &mut Context<Self>) -> Option<ShownThen> {
         // Given up, or another took its place.
-        let Some(preparing) = self.preparing_dialog.take_if(|p| p.seq == seq) else {
-            return false;
-        };
+        let preparing = self.preparing_dialog.take_if(|p| p.seq == seq)?;
         if !preparing.shown.is_shown(self, cx) {
             self.push_pending_notice(
                 NoticeLevel::Warning,
                 "The listing changed before the dialog could open; nothing was done.",
                 cx,
             );
-            return false;
+            return None;
         }
         if self.a_dialog_is_open() {
             // One that no key asked for: a conflict, a job's report.
@@ -4021,9 +4103,29 @@ impl Workspace {
                 "Another dialog opened first; nothing was done.",
                 cx,
             );
-            return false;
+            return None;
         }
-        true
+        Some(preparing.shown)
+    }
+
+    /// Whether a dialog for `shown` may open now: not when the user has
+    /// gone on to something else, which is said.
+    fn dialog_still_fits(
+        &mut self,
+        shown: &ShownThen,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let fits = shown.is_untouched(self, window, cx);
+        if !fits {
+            self.push_pending_notice(
+                NoticeLevel::Warning,
+                "The cursor, the marks or the active panel changed before the dialog could \
+                 open; nothing was done.",
+                cx,
+            );
+        }
+        fits
     }
 
     /// F5 (`CopyDialog`) / F6 (`MoveDialog`), T-5.2.1: resolves what to
@@ -4043,7 +4145,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -4125,6 +4227,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state
         });
+        self.replace_prepared(cx);
         self.copy_move_dialog = Some(state);
         cx.notify();
     }
@@ -4188,7 +4291,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -4202,7 +4305,7 @@ impl Workspace {
         };
         let source_table = source_panel.read(cx).active_table().clone();
         let flat = crate::flat_source::FlatSource::of(source_table.read(cx));
-        let (names, dir_names) = {
+        let (names, dir_names, slid_from) = {
             let table_state = source_table.read(cx).state().read(cx);
             let delegate = table_state.delegate();
             let names = crate::copy_move_dialog::resolve_source_names(delegate);
@@ -4215,7 +4318,13 @@ impl Workspace {
                 .filter(|(id, _)| model.entries().kind(*id) == duet_types::EntryKind::Directory)
                 .map(|(_, name)| name.to_string())
                 .collect();
-            (names, dir_names)
+            // Without a selection, the file under the cursor is meant --
+            // which the user did not choose if the cursor slid there.
+            let slid_from = delegate
+                .slid_from()
+                .filter(|_| delegate.selected_names().is_empty())
+                .map(str::to_string);
+            (names, dir_names, slid_from)
         };
         if names.is_empty() {
             Self::notice_nothing_to_act_on(&source_table, "Nothing selected.", window, cx);
@@ -4238,12 +4347,14 @@ impl Workspace {
             return;
         }
 
-        let shown = ShownThen::of(&source_table, cx);
+        let shown = ShownThen::of(self, &source_table, window, cx);
         let permanent = permanent_forced || self.delete_default_permanent;
         // T-6.1.13: while a branch view is still listing, the row under the
         // cursor can change from one batch to the next -- always confirm,
-        // naming what goes, whatever `confirm_delete` says.
-        let policy = if flat.as_ref().is_some_and(|f| f.still_listing) {
+        // naming what goes, whatever `confirm_delete` says. FR-SEL-04: so
+        // does a cursor on a file the user did not put it on.
+        let still_listing = flat.as_ref().is_some_and(|f| f.still_listing);
+        let policy = if still_listing || slid_from.is_some() {
             "always".to_string()
         } else {
             self.confirm_delete.clone()
@@ -4279,6 +4390,7 @@ impl Workspace {
                     permanent_forced,
                     Vec::new(),
                     flat,
+                    slid_from,
                     window,
                     cx,
                 );
@@ -4308,10 +4420,9 @@ impl Workspace {
                 // silently swallowed delete request.
                 let non_empty = rx.await.unwrap_or_default();
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
-                    let may_open = this.prepared_dialog_may_open(seq, cx);
-                    if !may_open {
+                    let Some(shown) = this.take_prepared(seq, cx) else {
                         return;
-                    }
+                    };
                     if non_empty.is_empty() && policy == "non_empty_dirs" {
                         this.start_delete_job(
                             targets,
@@ -4322,16 +4433,22 @@ impl Workspace {
                             window,
                             cx,
                         );
-                    } else {
+                    } else if this.dialog_still_fits(&shown, window, cx) {
                         this.show_delete_dialog(
                             targets,
                             permanent,
                             permanent_forced,
                             non_empty,
                             flat,
+                            slid_from,
                             window,
                             cx,
                         );
+                        if shown.is_late(cx)
+                            && let Some(dialog) = this.delete_dialog.clone()
+                        {
+                            dialog.update(cx, |dialog, cx| dialog.hold_enter(cx));
+                        }
                     }
                 });
             })
@@ -4353,6 +4470,7 @@ impl Workspace {
         permanent_forced: bool,
         non_empty_dir_names: Vec<String>,
         flat: Option<crate::flat_source::FlatSource>,
+        slid_from: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4378,8 +4496,10 @@ impl Workspace {
                 cx,
             );
             state.set_flat_source(flat);
+            state.set_slid_from(slid_from);
             state
         });
+        self.replace_prepared(cx);
         self.delete_dialog = Some(state);
         cx.notify();
     }
@@ -4409,21 +4529,50 @@ impl Workspace {
             self.push_pending_notice(NoticeLevel::Error, crate::dialog_job::NO_STATE_DIR, cx);
             return;
         };
+        let cancel = duet_ops::CancelToken::new();
+        self.dialogs_prepared += 1;
+        let seq = self.dialogs_prepared;
+        self.starting_deletes.push(StartingDelete {
+            seq,
+            shown: shown.clone(),
+            cancel: cancel.clone(),
+        });
         let rx = crate::delete_dialog::spawn_delete_job(
             &self.tokio_handle,
-            targets.clone(),
-            permanent,
+            crate::delete_dialog::DeleteRequest {
+                targets: targets.clone(),
+                permanent,
+                flat: flat.clone(),
+                // Nobody was asked about them.
+                seen: None,
+            },
             self.queue.clone(),
             state_dir,
-            // Nothing to cancel it from: no dialog is open on this path.
-            duet_ops::CancelToken::new(),
-            flat.clone(),
+            cancel,
         );
         let workspace = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let outcome = match rx.await {
-                    Ok(Ok(crate::delete_dialog::DeleteStart::WriteProtected {
+                let started = rx.await;
+                let given_up = workspace
+                    .update(cx, |this: &mut Workspace, cx| {
+                        let before = this.starting_deletes.len();
+                        this.starting_deletes.retain(|delete| delete.seq != seq);
+                        let given_up = this.starting_deletes.len() == before;
+                        // Esc can come after the job had started.
+                        if given_up && !matches!(started, Ok(Ok(DeleteStart::Enqueued(_)))) {
+                            this.push_pending_notice(
+                                NoticeLevel::Warning,
+                                "The delete was given up; nothing was deleted.",
+                                cx,
+                            );
+                        }
+                        given_up
+                    })
+                    .unwrap_or(true);
+                let outcome = match started {
+                    Ok(Ok(DeleteStart::WriteProtected { .. })) if given_up => return,
+                    Ok(Ok(DeleteStart::WriteProtected {
                         plan,
                         paths,
                         permanent,
@@ -4439,6 +4588,12 @@ impl Workspace {
                                     "Nothing was deleted: the selection includes \
                                      write-protected files, and the listing has changed.",
                                 )
+                            } else if !shown.is_untouched(this, window, cx) {
+                                Some(
+                                    "Nothing was deleted: the selection includes \
+                                     write-protected files, and the cursor, the marks or the \
+                                     active panel changed before the question could open.",
+                                )
                             } else {
                                 None
                             };
@@ -4452,25 +4607,36 @@ impl Workspace {
                                 permanent_forced,
                                 Vec::new(),
                                 flat,
+                                None,
                                 window,
                                 cx,
                             );
                             if let Some(dialog) = this.delete_dialog.clone() {
                                 dialog.update(cx, |dialog, cx| {
                                     dialog.ask_about_write_protected(*plan, paths, permanent, cx);
+                                    dialog.hold_enter_if_late(shown.since, cx);
                                 });
                             }
                         });
                         return;
                     }
-                    Ok(Ok(crate::delete_dialog::DeleteStart::Cancelled)) => return,
-                    Ok(Ok(crate::delete_dialog::DeleteStart::Enqueued(job))) => Ok(Ok(job)),
+                    Ok(Ok(DeleteStart::Cancelled | DeleteStart::Replaced(_))) => return,
+                    Ok(Ok(DeleteStart::Enqueued(job))) => Ok(Ok(job)),
                     Ok(Err(message)) => Ok(Err(message)),
                     Err(e) => Err(e),
                 };
                 let _ = crate::dialog_job::report_job_outcome(outcome, &workspace, cx);
             })
             .detach();
+    }
+
+    /// Enter in the delete confirmation: see
+    /// [`FileTable::accept_cursor_on`].
+    pub(crate) fn delete_confirmed(&mut self, targets: &[VPath], cx: &mut Context<Self>) {
+        for panel in [self.left_panel.clone(), self.right_panel.clone()] {
+            let table = panel.read(cx).active_table().clone();
+            table.update(cx, |table, cx| table.accept_cursor_on(targets, cx));
+        }
     }
 
     /// Closes the delete confirmation (Escape, or a click outside it) and
@@ -4541,7 +4707,7 @@ impl Workspace {
     /// different feature). The viewer also gets the listing's file names,
     /// so Ctrl+PgDn/PgUp can walk them without coming back here.
     fn open_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewer.is_some() || self.dialog_key_refused(window, cx) {
+        if self.viewer.is_some() || self.file_key_refused(window, cx) {
             return;
         }
         let side = self.focused_panel_side(window, cx);
@@ -4572,6 +4738,7 @@ impl Workspace {
             cx.new(|cx| ViewerState::new(place, files, file_ix, side, workspace, window, cx));
         let handle = state.read(cx).focus_handle(cx);
         window.focus(&handle);
+        self.replace_prepared(cx);
         self.viewer = Some(state);
         cx.notify();
     }
@@ -4755,7 +4922,7 @@ impl Workspace {
     /// "reopening shouldn't stack a second one" convention every sibling
     /// overlay follows).
     fn open_mkdir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -4786,6 +4953,7 @@ impl Workspace {
                 cx,
             )
         });
+        self.replace_prepared(cx);
         self.mkdir_dialog = Some(state);
         cx.notify();
     }
@@ -4799,7 +4967,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
         let panel = match self.focused_panel_side(window, cx) {
@@ -4813,6 +4981,7 @@ impl Workspace {
         let state = cx.new(|cx| {
             MaskDialogState::new(mode, include_dirs, history, target, workspace, window, cx)
         });
+        self.replace_prepared(cx);
         self.mask_dialog = Some(state);
         cx.notify();
     }
@@ -4878,7 +5047,7 @@ impl Workspace {
     /// no-op with an explanatory toast if there is no cursor entry to
     /// rename, and silently if the dialog is already open.
     fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -4922,6 +5091,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state
         });
+        self.replace_prepared(cx);
         self.rename_dialog = Some(state);
         cx.notify();
     }
@@ -4951,7 +5121,7 @@ impl Workspace {
     /// comment for both the unverified-by-TC keybindings and the disclosed
     /// "one entry, not a selection" scope boundary.
     fn open_link_dialog(&mut self, kind: LinkKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -5006,6 +5176,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state
         });
+        self.replace_prepared(cx);
         self.link_dialog = Some(state);
         cx.notify();
     }
@@ -5055,7 +5226,7 @@ impl Workspace {
     /// `AttributesDialogState::new`), so that path skips the `stat` and
     /// shows the dialog synchronously.
     fn open_attributes_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -5121,7 +5292,7 @@ impl Workspace {
         }
 
         let target = targets[0].clone();
-        let shown = ShownThen::of(&source_table, cx);
+        let shown = ShownThen::of(self, &source_table, window, cx);
         let seq = self.prepare_dialog(shown, single_name.clone(), cx);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
@@ -5149,7 +5320,10 @@ impl Workspace {
                 // silently swallowed Ctrl+A.
                 let prefill = rx.await.unwrap_or(None);
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
-                    if !this.prepared_dialog_may_open(seq, cx) {
+                    let Some(shown) = this.take_prepared(seq, cx) else {
+                        return;
+                    };
+                    if !this.dialog_still_fits(&shown, window, cx) {
                         return;
                     }
                     this.show_attributes_dialog(
@@ -5210,6 +5384,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state
         });
+        self.replace_prepared(cx);
         self.attributes_dialog = Some(state);
         cx.notify();
     }
@@ -5255,7 +5430,7 @@ impl Workspace {
     /// again on a failed scan); a result that arrives after the user
     /// closed the dialog is dropped.
     fn open_trash_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
         let xdg_data_home = match duet_config::paths::xdg_data_home() {
@@ -5339,6 +5514,7 @@ impl Workspace {
                 cx,
             )
         });
+        self.replace_prepared(cx);
         self.trash_dialog = Some(state.clone());
         cx.notify();
         state
@@ -5361,7 +5537,7 @@ impl Workspace {
     /// everything else as the last search left it. A no-op if it is
     /// already open. See `crate::search_dialog`.
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
         let side = self.focused_panel_side(window, cx);
@@ -5373,6 +5549,7 @@ impl Workspace {
         let memory = self.search_memory.clone();
         let workspace = cx.entity().downgrade();
         let state = cx.new(|cx| SearchDialogState::new(memory, base, workspace, window, cx));
+        self.replace_prepared(cx);
         self.search_dialog = Some(state);
         cx.notify();
     }
@@ -6662,7 +6839,17 @@ impl Render for Workspace {
             // Before the panel's own Esc: one press gives up one thing.
             .capture_action(
                 cx.listener(|this, _: &file_table::QuickSearchCancel, _window, cx| {
-                    if this.give_up_preparing() {
+                    if this.give_up_preparing(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            // The command line has an Esc of its own.
+            .capture_action(
+                cx.listener(|this, _: &duet_widgets::input::Escape, window, cx| {
+                    if this.command_line.read(cx).has_focus(window, cx)
+                        && this.give_up_preparing(cx)
+                    {
                         cx.stop_propagation();
                     }
                 }),
@@ -7880,7 +8067,8 @@ fn scan_startup_recovery_reports(dir: &Path) -> (Vec<RecoveryReport>, Option<Str
         Err(err) => {
             tracing::warn!(
                 target: "duet_ui::workspace",
-                "startup recovery scan failed ({dir:?}): {err}"
+                err = ?err.to_string(),
+                "startup recovery scan failed ({dir:?})"
             );
             (
                 Vec::new(),
@@ -8294,6 +8482,8 @@ mod tests {
 
     use super::*;
 
+    mod cursor_nobody_placed;
+    mod delete_question;
     mod fast_keys;
     mod path_bar_leaves;
     mod stale_rows;

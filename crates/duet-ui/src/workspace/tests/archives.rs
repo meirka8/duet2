@@ -1858,3 +1858,43 @@ fn closing_waits_for_an_opening_in_progress() {
         opening.await.unwrap();
     });
 }
+
+/// An archive inside a compressed one is read through a copy in the cache
+/// folder.
+#[gpui::test]
+fn an_archive_in_a_tar_gz_opens_through_the_cache_folder(cx: &mut TestAppContext) {
+    let cache = tempfile::tempdir().unwrap();
+    with_workspace(cx, |workspace, vcx| {
+        workspace.update(vcx, |ws, cx| {
+            let config = duet_vfs::MountTableConfig {
+                spill_root: Some(cache.path().join("mounts")),
+                ..duet_vfs::MountTableConfig::default()
+            };
+            let limits = duet_archive::ArchiveLimits::DEFAULT;
+            cx.set_global(Archives::new(config, limits, ws.tokio_handle.clone()));
+        });
+        let inner = zip(&[("docs/note.txt", b"first\nsecond"), ("top.txt", b"top")]);
+        let inner_len = inner.len() as u64;
+        let (_dir, dir) = folder(&[("outer.tar.gz", tar_gz(&[("inner.zip", &inner)]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "outer.tar.gz", "enter");
+        let outer = dir.join("outer.tar.gz");
+        wait_at(vcx, &table, &outer);
+        press_on(vcx, &table, "inner.zip", "enter");
+        let inner = outer.join("inner.zip");
+        wait_at(vcx, &table, &inner);
+        assert_eq!(names(vcx, &table), ["docs", "top.txt"]);
+        let copied = archives(&workspace, vcx).table().spill_bytes();
+        assert_eq!(copied, inner_len, "through the cache folder");
+        press_on(vcx, &table, "docs", "enter");
+        wait_at(vcx, &table, &inner.join("docs"));
+        press_on(vcx, &table, "note.txt", "f3");
+        wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["first", "second"]);
+        vcx.simulate_keystrokes("escape");
+        for place in [&inner, &outer, &dir] {
+            vcx.simulate_keystrokes("backspace");
+            wait_at(vcx, &table, place);
+        }
+        wait_all_closed(&workspace, vcx);
+    });
+}

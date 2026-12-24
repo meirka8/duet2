@@ -369,6 +369,15 @@ impl Render for ViewerState {
                     this.close(window, cx);
                 }
             }))
+            .on_action(cx.listener(
+                |this, _: &crate::file_table::QuickSearchCancel, window, cx| {
+                    if this.bar != Bar::None {
+                        this.close_bar(window, cx);
+                    } else {
+                        this.close(window, cx);
+                    }
+                },
+            ))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.bar != Bar::None {
                     this.close_bar(window, cx);
