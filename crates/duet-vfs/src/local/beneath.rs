@@ -293,7 +293,8 @@ fn walk_folders(root: &OwnedFd, folders: &[&str]) -> std::result::Result<OwnedFd
     }
     match cur {
         Some(fd) => Ok(fd),
-        None => rustix::io::dup(root),
+        // Not `dup`, which a program started meanwhile would inherit.
+        None => rustix::io::fcntl_dupfd_cloexec(root, 0),
     }
 }
 
@@ -362,6 +363,24 @@ mod tests {
 
     fn vp(p: &Path) -> VPath {
         VPath::local(UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+    }
+
+    /// Programs Duet starts must not inherit a folder of a job.
+    #[test]
+    fn no_folder_is_left_open_for_programs_started_meanwhile() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let root = fs::open(
+            dir.path(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        for folders in [&[][..], &["a"]] {
+            let fd = walk_for_test(&root, folders).unwrap();
+            let flags = rustix::io::fcntl_getfd(&fd).unwrap();
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{folders:?}");
+        }
     }
 
     #[test]

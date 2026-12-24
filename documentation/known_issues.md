@@ -2013,3 +2013,51 @@ listings add at planning; forward `confined` through the test wrappers.
   holes to data past 64 MiB is refused as a decompression bomb, like any
   other member (copying it out would write that many zeros). An archive
   may hold at most 1 000 000 sparse-map entries in all.
+
+## Images in the viewer: size limits (fix/viewer-image-limits)
+
+- Images over 134 megapixels, or over 512 MiB decoded (for example 16-bit RGB
+  above about 89 megapixels), are not shown. Some large TIFFs stored as a
+  single strip are refused below that. A 134-megapixel progressive JPEG can
+  take about 1.1 GB while it opens.
+- Pictures an SVG links to as separate files are not shown.
+- SVGs are drawn by a second Duet process (`duet-svg-helper` in a process
+  list) that ends with the drawing. A drawing that needs more than 1 GiB of
+  address space (about 300 of which the process itself takes) or 10 seconds,
+  or has more than 64 MiB of text unpacked, is not shown; the message says
+  so. A very large SVG with several filters or many transparent groups inside
+  each other can be refused although it is
+  harmless. F3 and quick view still show an SVG as text; Image mode (Ctrl+4)
+  draws it.
+- SVG icons of the icon theme are drawn the same way, all by one process, one
+  after the other. An icon that fails or takes longer than 2 seconds is left
+  blank. If the process had drawn other icons before, the icon is tried again
+  in a new one. The icons behind it wait: about 4 seconds for the first
+  hostile icon and 2 for each one directly after it. An icon that took too
+  long, or whose process did not start, is tried once more 10 seconds later,
+  with the same wait.
+- Up to three such processes run at once (F3, quick view and the icons). If
+  the system runs out of memory and the kernel ends one of them, Duet can be
+  stopped too: systemd by default stops everything that runs in the same
+  scope or service when one process of it is ended for lack of memory
+  (`OOMPolicy=stop`), and Duet is in the same one.
+- The limits are against drawings that crash, hang or fill the memory. The
+  process cannot open files or connections or start others (the last does not
+  hold if Duet runs as root). It is no full sandbox: a drawing that took
+  control of the process through a bug could still send signals to Duet and
+  the user's other programs, and read or change Duet's memory where the
+  kernel allows that (Yama's `ptrace_scope` set to 0). seccomp or Landlock
+  would prevent it and is not done yet.
+- The process starts from `/proc/self/exe`. Without `/proc`, or if Duet is
+  started through the dynamic loader (`ld-linux-x86-64.so.2 duet`), no SVG is
+  drawn.
+- Bitmaps (PNG, JPEG and others) are still decoded in Duet itself, and
+  opening one cannot be broken off.
+- Opening a FIFO itself with F3 blocks the viewer thread.
+
+## Panel that moves up by itself (fix/stale-rows-after-navigation)
+
+When the shown folder is deleted, the panel moves to the nearest folder that
+exists, with the cursor on `..`. If that folder has an entry with the deleted
+folder's name (for example a file replaced it), the cursor goes onto that
+entry, so a file key pressed at that moment acts on it.

@@ -6,6 +6,7 @@
 //! Layout of the module:
 //! - `source.rs`, `text.rs`, `index.rs`, `search.rs`, `hex.rs`: the pure
 //!   engine (no gpui, no threads), unit-tested over in-memory bytes.
+//! - `image.rs`: decoding pictures within limits.
 //! - `worker.rs`: the one blocking task per open file that runs the
 //!   engine; the only code that reads the file.
 //! - this file: `ViewerState`, the gpui entity -- key handling, the
@@ -31,6 +32,7 @@
 //! hit and Shift+Enter the previous.
 
 pub(crate) mod hex;
+pub(crate) mod image;
 pub(crate) mod index;
 mod render;
 pub(crate) mod search;
@@ -46,7 +48,7 @@ use duet_vfs::MountLease;
 use duet_widgets::input::{InputEvent, InputState};
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, KeyBinding, Pixels, RenderImage,
-    Size, Subscription, WeakEntity, Window, actions, px,
+    Size, Subscription, Task, WeakEntity, Window, actions, px,
 };
 
 use crate::location::{PanelLocation, escape_for_display};
@@ -233,6 +235,8 @@ pub(crate) struct ViewerState {
     focus_handle: FocusHandle,
 
     worker: Option<WorkerHandle>,
+    /// Hands on what `worker` answers.
+    replies: Option<Task<()>>,
     len: u64,
     detected: Option<Detected>,
     mime: Option<&'static str>,
@@ -241,6 +245,8 @@ pub(crate) struct ViewerState {
     /// The user picked a mode; auto-detection no longer overrides it on
     /// the next file.
     mode_forced: bool,
+    /// The file last opened: Image mode is forced for that one only.
+    opened: Option<ViewTarget>,
     encoding_override: Option<TextEncoding>,
     wrap: bool,
     h_offset: usize,
@@ -337,11 +343,13 @@ impl ViewerState {
             workspace,
             focus_handle: cx.focus_handle(),
             worker: None,
+            replies: None,
             len: 0,
             detected: None,
             mime: None,
             mode: None,
             mode_forced: false,
+            opened: None,
             encoding_override: None,
             wrap: false,
             h_offset: 0,
@@ -423,9 +431,21 @@ impl ViewerState {
         }
     }
 
+    /// Text and hex mode stay as chosen from one file to the next. Image
+    /// mode does not: it would hand every file passed -- in quick view,
+    /// every one the cursor reaches -- to an image decoder.
+    fn end_forced_image(&mut self, next: Option<ViewTarget>) {
+        if self.mode == Some(Mode::Image) && self.opened != next {
+            self.mode_forced = false;
+        }
+        self.opened = next;
+    }
+
     fn clear_file(&mut self, _cx: &mut Context<Self>) {
+        self.end_forced_image(None);
         self.worker = None;
         self.place.archive = None;
+        self.replies = None;
         self.files.clear();
         self.file_ix = 0;
         self.len = 0;
@@ -459,11 +479,6 @@ impl ViewerState {
     }
 
     #[cfg(test)]
-    pub(crate) fn has_image(&self) -> bool {
-        self.image.is_some()
-    }
-
-    #[cfg(test)]
     pub(crate) fn status(&self) -> Option<&str> {
         self.status.as_deref()
     }
@@ -471,6 +486,11 @@ impl ViewerState {
     #[cfg(test)]
     pub(crate) fn highlight(&self) -> Option<Range<u64>> {
         self.highlight.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_image(&self) -> bool {
+        self.image.is_some()
     }
 
     #[cfg(test)]
@@ -496,6 +516,11 @@ impl ViewerState {
         let Some(file) = self.file() else {
             return;
         };
+        let target = self.files.get(self.file_ix).map(|name| ViewTarget {
+            place: self.place.clone(),
+            name: name.clone(),
+        });
+        self.end_forced_image(target);
         self.worker = None;
         self.len = 0;
         self.detected = None;
@@ -520,7 +545,9 @@ impl ViewerState {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Reply>();
         let handle = worker::spawn(file, tx, !self.embedded);
         self.worker = Some(handle);
-        cx.spawn(async move |this, cx| {
+        // Replacing the task also drops what the previous file's worker has
+        // sent and nobody has seen yet.
+        self.replies = Some(cx.spawn(async move |this, cx| {
             while let Some(reply) = rx.recv().await {
                 if this
                     .update(cx, |this, cx| this.on_reply(reply, cx))
@@ -530,8 +557,7 @@ impl ViewerState {
                 }
                 yield_once().await;
             }
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -802,7 +828,7 @@ impl ViewerState {
         }
     }
 
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode_forced = true;
         if self.mode == Some(mode) {
             return;
@@ -811,6 +837,8 @@ impl ViewerState {
         let offset = self.current_offset();
         self.mode = Some(mode);
         self.h_offset = 0;
+        // Such as why there is no picture.
+        self.status = None;
         match mode {
             Mode::Text => {
                 self.top = Position {
