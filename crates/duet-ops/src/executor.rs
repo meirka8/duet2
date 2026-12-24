@@ -11347,7 +11347,10 @@ mod tests {
         let parked = loop {
             assert!(Instant::now() < deadline, "the copies never all parked");
             let snapshot = next().await;
-            if snapshot.files_awaiting_sync == FILES as u32 && snapshot.finishing_ms.is_some() {
+            if snapshot.files_awaiting_sync == FILES as u32
+                && snapshot.finishing_ms.is_some()
+                && snapshot.bytes_on_disk.is_some()
+            {
                 break snapshot;
             }
         };
