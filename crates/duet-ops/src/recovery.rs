@@ -164,23 +164,10 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
     let mut redo: BTreeSet<u32> = BTreeSet::new();
     let mut already_applied: Vec<u32> = Vec::new();
     for &index in &report.incomplete_steps {
-        let Some(step) = report.plan.steps.get(index as usize) else {
+        let Some(step) = where_it_landed(&report.plan, index) else {
             continue;
         };
-        // A step the journal says was published under an alternate name
-        // (`Plan::landed`) is looked for there.
-        let at_alternate = report
-            .plan
-            .landed
-            .iter()
-            .rfind(|landing| landing.step_index == index)
-            .map(|landing| {
-                let mut step = step.clone();
-                step.set_written_path(landing.dest.clone());
-                step
-            });
-        let step = at_alternate.as_ref().unwrap_or(step);
-        if already_took_effect(fs, step).await && (!removes_sources || is_durable(step).await) {
+        if already_took_effect(fs, &step).await && (!removes_sources || is_durable(&step).await) {
             already_applied.push(index);
         } else {
             redo.insert(index);
@@ -234,6 +221,44 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
             && redo.insert(dependency)
         {
             frontier.push(dependency);
+        }
+    }
+
+    // A removal still to come stands on a copy or link that is not redone.
+    // One the journal calls done is not taken at its word: a version before
+    // 2026-12-24 could journal success for a rename that was then thrown
+    // away with the device. What is not there, whole and flushed, is made
+    // again, and the removal keeps its gate.
+    let mut vouched: BTreeSet<u32> = already_applied.iter().copied().collect();
+    for index in redo.clone() {
+        let Some(Step::Remove {
+            depends_on: Some(gate),
+            ..
+        }) = report.plan.steps.get(index as usize)
+        else {
+            continue;
+        };
+        let mut producer = *gate;
+        while let Some(Step::Verify {
+            depends_on: Some(verified),
+            ..
+        }) = report.plan.steps.get(producer as usize)
+            && *verified < producer
+        {
+            producer = *verified;
+        }
+        if redo.contains(&producer) || !vouched.insert(producer) {
+            continue;
+        }
+        let Some(step) = where_it_landed(&report.plan, producer) else {
+            continue;
+        };
+        let copies = matches!(
+            step,
+            Step::CopyFile { .. } | Step::Reflink { .. } | Step::Link { .. } | Step::Symlink { .. }
+        );
+        if copies && !(already_took_effect(fs, &step).await && is_durable(&step).await) {
+            redo.insert(producer);
         }
     }
 
@@ -362,6 +387,34 @@ pub(crate) async fn remove_staging_siblings(
         remove_if_present(fs, &path).await?;
     }
     Ok(())
+}
+
+/// Step `index`, with its paths where the journal says they are: an output
+/// published under an alternate name ([`Plan::landed`]) is looked for
+/// there, its own and the one it follows.
+fn where_it_landed(plan: &Plan, index: u32) -> Option<Step> {
+    let landed = |index: u32| {
+        plan.landed
+            .iter()
+            .rfind(|landing| landing.step_index == index)
+            .map(|landing| landing.dest.clone())
+    };
+    let mut step = plan.steps.get(index as usize)?.clone();
+    if let Some(producer) = step.depends_on()
+        && let Some(alternate) = landed(producer)
+        && let planned = plan
+            .steps
+            .get(producer as usize)
+            .and_then(Step::written_path)
+        && let Some(path) = step.followed_path_mut()
+        && planned == Some(path)
+    {
+        *path = alternate;
+    }
+    if let Some(alternate) = landed(index) {
+        step.set_written_path(alternate);
+    }
+    Some(step)
 }
 
 /// Whether `step`'s effect is already fully on disk -- the "recovery

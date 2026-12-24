@@ -555,6 +555,15 @@ mod tests {
         fail_symlink: Option<ErrorKind>,
         /// Optional: `sync` fails for any path containing this substring.
         fail_sync_containing: Option<String>,
+        /// Optional: the first `sync` of exactly this path fails with this
+        /// classification; later ones, and `confirm_flushed`, succeed.
+        fail_first_sync_of: Option<(String, ErrorKind)>,
+        failed_first: std::sync::atomic::AtomicBool,
+        /// Another program replaces each file just after it got its final
+        /// name, on a filesystem whose inode numbers are stable.
+        replaced_after_rename: bool,
+        /// `sync_published` flushes the folder only, as on `ext4`.
+        entry_is_only_a_name: bool,
         /// Optional: once this many copies were renamed into place, the
         /// device under `foreign_prefix` is gone, and the kernel reports it
         /// as `ext4` does: the first `sync` after it fails, every later one
@@ -578,6 +587,10 @@ mod tests {
                 fail_read_containing: None,
                 fail_symlink: None,
                 fail_sync_containing: None,
+                fail_first_sync_of: None,
+                failed_first: Default::default(),
+                replaced_after_rename: false,
+                entry_is_only_a_name: false,
                 dies_after_renames: None,
                 renames: Default::default(),
                 reported: Default::default(),
@@ -652,6 +665,11 @@ mod tests {
         async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
             self.inner.rename(from, to, flags).await?;
             self.note("rename", to);
+            if self.replaced_after_rename {
+                let to = Path::new(to.inner().as_str());
+                std::fs::write(to.with_extension("theirs"), b"theirs").unwrap();
+                std::fs::rename(to.with_extension("theirs"), to).unwrap();
+            }
             let count = 1 + self
                 .renames
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -683,6 +701,16 @@ mod tests {
                     VfsError::new(ErrorKind::Fatal, "injected fsync failure").with_path(p.clone()),
                 ));
             }
+            if let Some((path, kind)) = &self.fail_first_sync_of
+                && p.inner().as_str() == path
+                && !self
+                    .failed_first
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Box::new(
+                    VfsError::new(*kind, "injected first failure").with_path(p.clone()),
+                ));
+            }
             if self.is_gone(p)
                 && !self
                     .reported
@@ -693,6 +721,16 @@ mod tests {
                 ));
             }
             self.inner.sync(p).await
+        }
+        async fn exchange_replace_supported(&self, _: &VPath) -> bool {
+            self.replaced_after_rename
+        }
+        async fn sync_published(&self, p: &VPath) -> Result<()> {
+            if !self.entry_is_only_a_name && !self.stat(p, false).await?.kind.is_symlink() {
+                self.sync(p).await?;
+            }
+            self.sync(&p.parent().unwrap()).await?;
+            self.confirm_flushed(p).await
         }
         async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
             self.note("confirm", p);
@@ -1008,6 +1046,177 @@ mod tests {
         run(fs, 33, plan, state.path()).await;
         for name in ["a", "b", "c"] {
             assert!(src.path().join("sub").join(name).exists(), "{name}");
+        }
+    }
+
+    /// The kernel reports a folder's failed flush once. The flushes after
+    /// it succeed, and so does every other question: only remembering the
+    /// failure keeps the sources of the files that come later. A folder
+    /// that merely may not be read (it was there before the job) stops
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_that_failed_once_stays_failed_and_an_unreadable_one_does_not_count() {
+        for (kind, kept) in [(ErrorKind::Fatal, true), (ErrorKind::Permission, false)] {
+            let src = TempDir::new().unwrap();
+            std::fs::create_dir(src.path().join("sub")).unwrap();
+            for name in ["a", "b", "c"] {
+                std::fs::write(src.path().join("sub").join(name), name).unwrap();
+            }
+            let dst = TempDir::new().unwrap();
+            let state = TempDir::new().unwrap();
+            let top = dst.path().join(src.path().file_name().unwrap());
+            let mut fake = FakeDeviceFs::new(dst.path());
+            fake.fail_first_sync_of = Some((top.to_str().unwrap().to_string(), kind));
+            let fs: Arc<dyn FileSystem> = Arc::new(fake);
+            let plan = plan(&fs, &[vpath_for(src.path())], dst.path()).await;
+            let report = run(fs, 35, plan, state.path()).await;
+            assert_eq!(!report.errors.is_empty(), kept, "{:?}", report.errors);
+            for name in ["a", "b", "c"] {
+                let source = src.path().join("sub").join(name);
+                assert_eq!(source.exists(), kept, "{kind:?}: {name}");
+            }
+        }
+    }
+
+    /// Flushing somebody else's file says nothing about the copy it took
+    /// the place of.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_replaced_before_it_was_flushed_does_not_cost_its_source() {
+        let src = TempDir::new().unwrap();
+        std::fs::write(src.path().join("f"), b"content").unwrap();
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut fake = FakeDeviceFs::new(dst.path());
+        fake.replaced_after_rename = true;
+        let fs: Arc<dyn FileSystem> = Arc::new(fake);
+        let plan = plan(&fs, &[vpath_for(&src.path().join("f"))], dst.path()).await;
+        let report = run(fs, 38, plan, state.path()).await;
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].message.contains("another entry is there"));
+        assert_eq!(std::fs::read(src.path().join("f")).unwrap(), b"content");
+    }
+
+    /// A copy, a hard link and a symlink that a conflict answer put under
+    /// another name are flushed under *that* name before their sources go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alternate_names_are_what_is_flushed_before_a_source_is_removed() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        std::fs::write(src.path().join("a"), b"shared").unwrap();
+        std::fs::hard_link(src.path().join("a"), src.path().join("b")).unwrap();
+        std::os::unix::fs::symlink("nowhere", src.path().join("c")).unwrap();
+        let names = ["a", "b", "c"];
+        for name in names {
+            std::fs::write(dst.path().join(name), b"theirs").unwrap();
+        }
+        let fake = Arc::new(FakeDeviceFs::new(dst.path()));
+        let fs: Arc<dyn FileSystem> = fake.clone();
+        let plan = plan_move(
+            &*fs,
+            &names.map(|name| vpath_for(&src.path().join(name))),
+            &vpath_for(dst.path()),
+            PlanOptions {
+                default_conflict: crate::ConflictPolicy::AutoRename,
+                ..PlanOptions::default()
+            },
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        let report = run(fs, 36, plan.clone(), state.path()).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.landed.len(), 3, "{report:?}");
+        let calls = fake.calls.lock().unwrap().clone();
+        for name in names {
+            assert_eq!(std::fs::read(dst.path().join(name)).unwrap(), b"theirs");
+            let planned = vpath_for(&dst.path().join(name));
+            let landing = report
+                .landed
+                .iter()
+                .find(|l| plan.steps[l.step_index as usize].written_path() == Some(&planned))
+                .unwrap();
+            let confirmed = format!("confirm {}", landing.dest.inner().as_str());
+            let removed = format!("remove {}", src.path().join(name).display());
+            let at = |call: &str| calls.iter().position(|c| c == call);
+            assert!(
+                at(&confirmed).is_some_and(|at_confirmed| Some(at_confirmed) < at(&removed)),
+                "{confirmed} before {removed}: {calls:#?}"
+            );
+        }
+    }
+
+    /// The journal says a copy was made and it is not there, or not whole
+    /// (a version that journaled success for a rename the device then
+    /// lost): a resume copies it again and keeps the gate on the removal,
+    /// through a `Verify` too. One that is there is flushed, content and
+    /// name, and not copied again -- found under its alternate name as well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_move_does_not_take_a_journaled_copy_at_its_word() {
+        for verify in [false, true] {
+            for found in [None, Some("cont"), Some("content"), Some("alternate")] {
+                let src = TempDir::new().unwrap();
+                std::fs::write(src.path().join("f"), b"content").unwrap();
+                let dst = TempDir::new().unwrap();
+                let mut fake = FakeDeviceFs::new(dst.path());
+                fake.entry_is_only_a_name = true;
+                let fake = Arc::new(fake);
+                let fs: Arc<dyn FileSystem> = fake.clone();
+                let mut plan = plan_move(
+                    &*fs,
+                    &[vpath_for(&src.path().join("f"))],
+                    &vpath_for(dst.path()),
+                    PlanOptions {
+                        verify,
+                        ..PlanOptions::default()
+                    },
+                    &CancelToken::new(),
+                )
+                .await
+                .unwrap();
+                let mut there = dst.path().join("f");
+                match found {
+                    Some("alternate") => {
+                        std::fs::write(&there, b"theirs!").unwrap();
+                        there = dst.path().join("f (2)");
+                        std::fs::write(&there, b"content").unwrap();
+                        plan.landed.push(crate::plan::Landing {
+                            step_index: 0,
+                            dest: vpath_for(&there),
+                        });
+                    }
+                    Some(content) => std::fs::write(&there, content).unwrap(),
+                    None => {}
+                }
+                let done = 1 + u32::from(verify);
+                let report = crate::journal::RecoveryReport {
+                    job_id: JobId(37),
+                    kind: JobKind::Move,
+                    not_started_steps: (done..plan.steps.len() as u32).collect(),
+                    plan,
+                    incomplete_steps: Vec::new(),
+                    orphaned_partials: Vec::new(),
+                    unsuccessful_steps: Vec::new(),
+                    last_outcome: None,
+                };
+                let resume = crate::recovery::prepare_resume(&*fs, &report)
+                    .await
+                    .unwrap();
+                let whole = matches!(found, Some("content" | "alternate"));
+                let context = format!("verify {verify}, found {found:?}: {:?}", resume.plan.steps);
+                assert_eq!(resume.redo.contains(&0), !whole, "{context}");
+                let gated = resume
+                    .plan
+                    .steps
+                    .iter()
+                    .filter(|step| step.kind() == StepKind::Remove)
+                    .all(|step| step.depends_on().is_some());
+                assert_eq!(gated, !whole, "{context}");
+                if whole {
+                    let content = format!("sync {}", there.display());
+                    assert!(fake.calls.lock().unwrap().contains(&content), "{context}");
+                }
+            }
         }
     }
 

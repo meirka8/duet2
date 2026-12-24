@@ -394,6 +394,8 @@ was first run, and each is now pinned by the test named:
 | 16 | A move flushed the file before its rename and the folder after it, which is not enough on FAT: the size and first block are in the directory entry and a rename writes them back empty; and a new folder's own entry was never flushed. | **Data loss when a FAT memory stick is pulled out during a move** (every run of the test). | `privileged::dm_error_memory_stick_disappearing_mid_move_loses_no_file`, `mover::tests::cross_device_move_flushes_the_whole_way_down_before_removing_a_source` |
 | 17 | A hard link's entry was not flushed before the removal of the name it stands for; and a resume took the gate off a removal whose copy it found complete but nobody had flushed. | A name, or after a crash *and* then a power cut a file, could be lost. | `mover::tests::cross_device_move_flushes_the_whole_way_down_...`, `mover::tests::a_resumed_move_flushes_a_copy_it_finds_done_before_ungating_the_removal` |
 | 18 | On FAT, `fsync` of a folder returns 0 and leaves changed entries unwritten. After the rename of a copy whose old and new names are in different sectors, the drive had it only under its scratch name -- also after everything defect 16 added. | **Data loss when a FAT stick is pulled out during a move:** the source removed, the copy under a `.duet-partial-*` name that recovery deletes. | `privileged::dm_error_a_name_called_durable_on_a_stick_is_the_only_one_there` |
+| 19 | Asked whether a file is durable under its name, `LocalFs` flushed whatever folder had that path by then and did not look whether the file was in it. | **Data loss when another program swaps the destination folder during a move:** the source removed for a copy that is not there. (Review of the fix for 15-18.) | `duet-vfs`'s `local::settle::tests::an_entry_that_is_not_in_the_folder_is_not_confirmed`, `mover::tests::a_copy_replaced_before_it_was_flushed_...` |
+| 20 | A resume believed the journal's `Succeeded` for a copy, and removed the source on it. A version with defect 15 could write that for a rename the device then lost. | **Data loss when a move interrupted under an older version is resumed.** A copy or link a pending removal stands on is now looked at, compared and flushed, or made again. | `mover::tests::a_resumed_move_does_not_take_a_journaled_copy_at_its_word` |
 
 ### What recovery does with a row's journal state
 
@@ -464,8 +466,9 @@ there:
      answer.
 
   Any "no" fails the step, and the removal gated on it does not run. A
-  resume asks the same (1-5) of a copy or link it finds done before it
-  takes the gate off the removal. The batched window below asks 5 after
+  resume asks the same (1-5) of a copy or link it finds done, or that the
+  journal calls done, before it takes the gate off the removal; it reads
+  both files to compare them, so resuming a large move takes a while. The batched window below asks 5 after
   each flush.
 - **A plain copy is durable before it is reported done** (G3 audit item 7,
   `PlanOptions::durability`, default `Batched`). Its content is flushed

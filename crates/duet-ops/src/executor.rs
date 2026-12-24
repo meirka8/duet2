@@ -1124,6 +1124,21 @@ async fn folder_turn(ctx: &ExecutorContext, dest: &VPath) -> tokio::sync::OwnedM
 /// before the source it was made from may be removed. See
 /// [`crate::durability::settle`].
 async fn make_published_durable(ctx: &ExecutorContext, published: &VPath) -> Result<()> {
+    // What is there now is what this run put there -- asked where an entry
+    // keeps its number while it exists.
+    if let Ok(id) = ctx.fs.entry_identity(published).await
+        && let Some(inode) = inode_of(&id)
+        && !ctx.own.owns_inode(inode)
+        && entry_turns_on(ctx, published, inode.0).await
+    {
+        return Err(Box::new(
+            VfsError::new(
+                ErrorKind::Fatal,
+                "another entry is there now, not the one this job wrote",
+            )
+            .with_path(published.clone()),
+        ));
+    }
     settle(&*ctx.fs, &ctx.plan, &ctx.folders, published).await
 }
 

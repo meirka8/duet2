@@ -73,12 +73,26 @@ const FAT: i64 = 0x4d44;
 /// under its scratch name, which recovery is entitled to delete. `syncfs`
 /// writes them all. exFAT's `fsync` does so itself.
 pub(super) fn flush(fd: &OwnedFd, p: &VPath) -> Result<()> {
-    let is_dir = rustix::fs::fstat(fd)
-        .is_ok_and(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir());
-    if is_dir && rustix::fs::fstatfs(fd).is_ok_and(|s| s.f_type == FAT) {
+    let st = rustix::fs::fstat(fd).map_err(|e| rustix_err("fstat", p, e))?;
+    let is_dir = rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir();
+    if is_dir
+        && rustix::fs::fstatfs(fd)
+            .map_err(|e| rustix_err("fstatfs", p, e))?
+            .f_type
+            == FAT
+    {
         rustix::fs::syncfs(fd).map_err(|e| rustix_err("syncfs", p, e))?;
     }
     rustix::fs::fsync(fd).map_err(|e| rustix_err("fsync", p, e))
+}
+
+/// What `p`'s own name is, not followed, in its open folder `dir`.
+pub(super) fn entry_in(dir: &OwnedFd, p: &VPath) -> Result<rustix::fs::Stat> {
+    let name = p.inner().file_name().ok_or_else(|| {
+        Box::new(VfsError::new(ErrorKind::Fatal, "the path names no entry").with_path(p.clone()))
+    })?;
+    rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| rustix_err("statat", p, e))
 }
 
 /// See the module doc comment. `dir` is an open folder on the filesystem
@@ -203,6 +217,24 @@ mod tests {
             }
             LocalFs.confirm_flushed(&vp(dir.path())).await.unwrap();
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
+        }
+    }
+
+    /// The folder was renamed away and an empty one put in its place: its
+    /// flush says nothing about the file.
+    #[tokio::test]
+    async fn an_entry_that_is_not_in_the_folder_is_not_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/f"), b"content").unwrap();
+        std::fs::rename(dir.path().join("sub"), dir.path().join("away")).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let confined = LocalFs.confined(&[vp(dir.path()).into()]).unwrap();
+        let p = vp(&dir.path().join("sub/f"));
+        for fs in [&LocalFs as &dyn FileSystem, confined.as_ref()] {
+            for answer in [fs.sync_published(&p).await, fs.confirm_flushed(&p).await] {
+                assert_eq!(answer.unwrap_err().kind(), ErrorKind::NotFound);
+            }
         }
     }
 

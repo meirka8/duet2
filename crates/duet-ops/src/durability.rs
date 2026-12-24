@@ -951,7 +951,7 @@ pub(crate) async fn settle(
     folders: &Folders,
     published: &VPath,
 ) -> Result<()> {
-    for folder in folders_above(plan, published) {
+    for folder in folders_above(fs, plan, published).await? {
         // Held across the flush: whoever comes second waits for the first
         // one's answer instead of asking the kernel again.
         let mut known = folders.0.lock().await;
@@ -972,29 +972,36 @@ pub(crate) async fn settle(
 }
 
 /// The folders above `published` and below the job's destination folder,
-/// outermost first. None when the plan does not say what its destination
-/// is (a journal from before [`crate::Plan::roots`]).
-fn folders_above(plan: &crate::plan::Plan, published: &VPath) -> Vec<VPath> {
-    let Some(root) = plan
+/// outermost first. When `published` is below none -- the plan does not
+/// say (a journal from before [`crate::Plan::roots`]), or a conflict
+/// answer put it elsewhere -- every folder above it on its filesystem.
+async fn folders_above(
+    fs: &dyn FileSystem,
+    plan: &crate::plan::Plan,
+    published: &VPath,
+) -> Result<Vec<VPath>> {
+    let root = plan
         .roots
         .iter()
         .filter(|root| root.role == crate::anchor::AnchorRole::Destination)
         .map(|root| &root.path)
-        .find(|root| crate::plan::is_within(published, root))
-    else {
-        return Vec::new();
-    };
+        .find(|root| crate::plan::is_within(published, root));
     let mut above = Vec::new();
     let mut next = published.parent();
     while let Some(folder) = next {
-        if folder == *root || !crate::plan::is_within(&folder, root) {
+        next = folder.parent();
+        let done = match (root, &next) {
+            (Some(root), _) => folder == *root || !crate::plan::is_within(&folder, root),
+            (None, Some(parent)) => fs.device_of(&folder).await? != fs.device_of(parent).await?,
+            (None, None) => true,
+        };
+        if done {
             break;
         }
-        next = folder.parent();
         above.push(folder);
     }
     above.reverse();
-    above
+    Ok(above)
 }
 
 async fn settle_folder(fs: &dyn FileSystem, folder: &VPath) -> Result<()> {
@@ -1058,6 +1065,8 @@ mod tests {
         handle_syncs: Arc<AtomicUsize>,
         /// Every flush succeeds, and none of it can be believed.
         lying: bool,
+        /// Every path `sync`'d.
+        synced: Mutex<Vec<VPath>>,
     }
 
     struct CountingHandle {
@@ -1147,6 +1156,7 @@ mod tests {
         }
         async fn sync(&self, p: &VPath) -> Result<()> {
             self.sync_calls.fetch_add(1, Ordering::SeqCst);
+            self.synced.lock().unwrap().push(p.clone());
             match self.fail {
                 Some(kind) => Err(Box::new(
                     VfsError::new(kind, "flush failed").with_path(p.clone()),
@@ -1525,6 +1535,41 @@ mod tests {
             members[0].park(data(0), 1, None).await.unwrap_err().kind(),
             ErrorKind::Fatal
         );
+    }
+
+    /// `/b` is a drive of its own ([`device`]). A plan that names no
+    /// destination above a file (an old journal, an alternate name
+    /// elsewhere) has every folder up to the mount point flushed; one that
+    /// does, those below it, and never a mount point's entry in the drive
+    /// above.
+    #[tokio::test]
+    async fn the_folders_above_are_flushed_up_to_the_root_or_the_mount_point() {
+        let flushed = async |root: Option<&str>, published: &str| {
+            let mut plan = crate::Plan::new(Vec::new(), crate::PlanOptions::default());
+            plan.roots = root
+                .map(|root| crate::plan::roots_of(&[], Some(&vp(root))))
+                .unwrap_or_default();
+            let fs = CountingFs::default();
+            settle(&fs, &plan, &Folders::default(), &vp(published))
+                .await
+                .unwrap();
+            let synced = fs.synced.lock().unwrap().clone();
+            let synced: Vec<String> = synced
+                .iter()
+                .map(|p| p.inner().as_str().to_string())
+                .collect();
+            synced.join(" ")
+        };
+        // Each folder and the one it is in; then the entry and its folder.
+        let to_the_mount = "/b/x /b /b/x/y /b/x /b/x/y/f /b/x/y";
+        assert_eq!(flushed(None, "/b/x/y/f").await, to_the_mount);
+        assert_eq!(flushed(Some("/a/dest"), "/b/x/y/f").await, to_the_mount);
+        assert_eq!(
+            flushed(Some("/b/x"), "/b/x/y/f").await,
+            "/b/x/y /b/x /b/x/y/f /b/x/y"
+        );
+        // The job's destination is above the mount point.
+        assert_eq!(flushed(Some("/"), "/b/x/f").await, "/b/x /b /b/x/f /b/x");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
