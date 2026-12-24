@@ -798,6 +798,11 @@ impl FileTable {
                 keep_selection,
                 live: false,
             };
+            let replaced = if replaced {
+                Replaced::Archive
+            } else {
+                Replaced::No
+            };
             swap_listing(
                 &state, entries, &reread, replaced, has_parent, generation, cx,
             );

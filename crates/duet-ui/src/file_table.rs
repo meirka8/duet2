@@ -1006,6 +1006,11 @@ impl FileTableDelegate {
         sort: SortOptions,
         has_parent: bool,
     ) {
+        // An empty folder leaves the cursor nowhere; the first file to
+        // appear in it must not get it.
+        if self.has_parent_row && !self.awaiting_listing() && self.model.entries().is_empty() {
+            self.cursor_on_parent = true;
+        }
         let cursor_name = self.cursor_entry_name();
         let cursor_row = self.display_row();
         let no_cursor = cursor_row.is_none() && !self.model.order().is_empty();
@@ -5766,10 +5771,7 @@ impl FileTable {
     /// keyboard alone (`None`) to handle -- see `MouseMode`'s own doc
     /// comment. Clicking the synthetic ".." row only ever moves the
     /// cursor onto it, regardless of modifiers: there's no entry there to
-    /// select, and (per `cursor_row`/`cursor_on_parent`'s own doc
-    /// comments) blindly running the ordinary selection methods while
-    /// sitting on it would silently act on whatever real entry the cursor
-    /// last meaningfully pointed at instead.
+    /// select (`cursor_row` is `None` while the cursor is on it).
     fn handle_left_click(&mut self, row_ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
         // FR-NAV-13's exit list explicitly includes "mouse click".
         self.exit_quick_search(cx);
@@ -8227,6 +8229,11 @@ fn spawn_reread(
                         .is_some_and(|(at, shown)| *at == dir && shown.replaced_by(&listed))
                 })
                 .unwrap_or(false);
+            let replaced = if replaced {
+                Replaced::Folder
+            } else {
+                Replaced::No
+            };
             cx.update(|cx| {
                 swap_listing(
                     &state, entries, &reread, replaced, has_parent, generation, cx,
@@ -8247,6 +8254,14 @@ fn spawn_reread(
     .detach();
 }
 
+/// Whether a reread found something else under the name that was shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replaced {
+    No,
+    Folder,
+    Archive,
+}
+
 /// Swaps a fresh listing of the place shown in with
 /// [`FileTableDelegate::apply_live_listing`] -- see [`spawn_reread`].
 /// `replaced`: it is another folder, or another archive, under the same
@@ -8255,7 +8270,7 @@ fn swap_listing(
     state: &Entity<TableState<FileTableDelegate>>,
     entries: Vec<DirEntry>,
     reread: &RereadKind,
-    replaced: bool,
+    replaced: Replaced,
     has_parent: bool,
     generation: u64,
     cx: &mut App,
@@ -8276,13 +8291,21 @@ fn swap_listing(
         delegate.apply_live_listing(
             entries,
             reread.changed.as_ref(),
-            reread.keep_selection && !replaced,
+            reread.keep_selection && replaced == Replaced::No,
             sort,
             has_parent,
         );
-        if replaced {
+        if replaced != Replaced::No {
+            // Another folder or archive under the same name: nothing
+            // marked, no range and no open menu carries over. In a folder
+            // the cursor is not left on a file nobody pointed at either;
+            // in an archive, where nothing can be changed, it keeps its
+            // name.
             delegate.range_anchor = None;
             delegate.listing_epoch += 1;
+            if replaced == Replaced::Folder {
+                delegate.move_cursor_to(0);
+            }
         }
         delegate.set_loading(false);
         let cursor_after = delegate.display_row();
@@ -8715,8 +8738,7 @@ mod tests {
         assert_eq!(
             delegate.cursor_dir_name(),
             None,
-            "must not report a directory name while parked on the pseudo-row, even \
-             though cursor_row still points at a real directory underneath it"
+            "must not report a directory name while parked on the pseudo-row"
         );
     }
 

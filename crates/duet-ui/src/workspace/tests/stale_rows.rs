@@ -515,6 +515,39 @@ fn on_the_parent_row_after_a_reread_no_key_marks_a_file(cx: &mut TestAppContext)
     });
 }
 
+/// Opening the quick filter on `..` and cancelling it leaves the cursor
+/// there; a typed query still goes to its first match.
+#[gpui::test]
+fn cancelling_the_quick_filter_stays_on_the_parent_row(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let (_root, sub, _) = same_names_everywhere();
+        focus_left_panel_at(&workspace, vcx, &sub);
+        let table = left_active_table(&workspace, vcx);
+        table.update(vcx, |t, cx| {
+            t.with_selection(cx, |d| {
+                d.move_cursor_to(0);
+            })
+        });
+
+        vcx.simulate_keystrokes("ctrl-p");
+        table.read_with(vcx, |t, cx| {
+            let state = t.state().read(cx);
+            assert!(state.delegate().quick_search_mode().is_some());
+            assert!(state.delegate().cursor_on_parent(), "filter open");
+        });
+        vcx.simulate_keystrokes("escape insert");
+        assert_eq!(selected_names_of(vcx, &table), Vec::<String>::new());
+
+        table.update(vcx, |t, cx| {
+            t.with_selection(cx, |d| {
+                d.move_cursor_to(0);
+            })
+        });
+        vcx.simulate_keystrokes("ctrl-p a");
+        assert_eq!(cursor_of(vcx, &table).as_deref(), Some("a.txt"));
+    });
+}
+
 /// The same for F2 in a branch view, which lists from scratch.
 #[gpui::test]
 fn a_branch_view_reread_keeps_the_cursor_on_the_parent_row(cx: &mut TestAppContext) {
@@ -565,6 +598,66 @@ fn a_mask_dialog_does_not_outlive_its_listing(cx: &mut TestAppContext) {
             vcx.run_until_parked();
             assert_eq!(selected_names_of(vcx, &table).len(), selected, "{key}");
         }
+    });
+}
+
+/// Another folder took the shown one's place under the same name: the
+/// cursor is not left on one of its files, whatever they are called.
+#[gpui::test]
+fn a_folder_replaced_by_another_of_its_name_parks_the_cursor(cx: &mut TestAppContext) {
+    let settings = "schema_version = 1\n\n[panels]\nauto_refresh = false\n\n\
+                    [operations]\nconfirm_delete = \"never\"\n";
+    for names in [["a.txt", "b.txt", "c.txt"], ["k.txt", "l.txt", "m.txt"]] {
+        with_configured_workspace(cx, Some(settings), |workspace, vcx, _| {
+            let root = tempfile::tempdir().unwrap();
+            let sub = root.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            for name in ["a.txt", "b.txt"] {
+                std::fs::write(sub.join(name), "old").unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, &sub);
+            let table = left_active_table(&workspace, vcx);
+            table.update(vcx, |t, cx| {
+                t.with_selection(cx, |d| {
+                    d.move_cursor_to(2);
+                })
+            });
+            assert_eq!(cursor_of(vcx, &table).as_deref(), Some("b.txt"));
+
+            std::fs::rename(&sub, root.path().join("sub.old")).unwrap();
+            std::fs::create_dir(&sub).unwrap();
+            for name in names {
+                std::fs::write(sub.join(name), "new").unwrap();
+            }
+            table.update(vcx, |t, cx| t.reread_current_dir(true, cx));
+            wait_until(vcx, |vcx| table_names(vcx, &table) == names);
+            table.read_with(vcx, |t, cx| {
+                assert!(t.state().read(cx).delegate().cursor_on_parent());
+            });
+            vcx.simulate_keystrokes("shift-f8");
+            vcx.run_until_parked();
+            for name in names {
+                assert!(sub.join(name).exists(), "{name}");
+            }
+        });
+    }
+}
+
+/// A file appearing in an empty folder does not get the cursor.
+#[gpui::test]
+fn a_file_appearing_in_an_empty_folder_does_not_get_the_cursor(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let root = tempfile::tempdir().unwrap();
+        let empty = root.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        focus_left_panel_at(&workspace, vcx, &empty);
+        let table = left_active_table(&workspace, vcx);
+        std::fs::write(empty.join("fresh"), "").unwrap();
+        table.update(vcx, |t, cx| t.reread_current_dir(true, cx));
+        wait_until(vcx, |vcx| table_names(vcx, &table) == ["fresh"]);
+        assert_eq!(cursor_of(vcx, &table), None);
+        vcx.simulate_keystrokes("insert");
+        assert_eq!(selected_names_of(vcx, &table), Vec::<String>::new());
     });
 }
 

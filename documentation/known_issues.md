@@ -1235,6 +1235,16 @@ one that can no longer be read keeps
 its listing, says so once and stops being watched. What live refresh
 does not do:
 
+- **A replaced folder is not always noticed.** If another folder takes
+  the shown one's place under the same name, a reread drops the marks and
+  puts the cursor on `..`. A branch view or a results tab keeps its marks
+  by path instead. A swap in the instant between identifying the folder
+  and listing it goes unnoticed, and so does a replacement with the same
+  modification time and an identical listing, until F2 or a finished job.
+- **Keys typed ahead reach the parent folder.** After the panel moves up
+  by itself, a single file key does nothing, but a movement key followed
+  by a file key acts on the entry it moved to. With delete confirmation
+  on, the dialog names that entry.
 - **It rereads the whole directory, not a diff, and not within 100 ms
   of every change.** `DirectoryModel::apply_diff` (T-3.2.7) is not
   built, so each refresh lists the directory again and rebuilds the
