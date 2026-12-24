@@ -562,18 +562,19 @@ impl Panel {
     /// locked-tab behaviour: the locked tab itself never moves). Inherits
     /// the locked tab's current sort (it *is* `self.active` at the moment
     /// its own navigation attempt triggered this -- the user was
-    /// interacting with it), same "carry sort forward, start fresh on
-    /// cursor position" split as `new_tab`.
+    /// interacting with it), as `new_tab` does.
     fn open_redirected_tab(
         &mut self,
         location: PanelLocation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.active_table().read(cx);
         let restore = TabRestore {
-            cursor_name: None,
-            sort: self.active_table().read(cx).sort_state(cx),
-            view: self.active_table().read(cx).view_mode(),
+            // Up from the locked tab: the entry on the way back to it.
+            cursor_name: from.location().child_towards(&location),
+            sort: from.sort_state(cx),
+            view: from.view_mode(),
         };
         let ix = self.add_tab_entry(location, TabLock::Unlocked, restore, window, cx);
         self.activate(ix, window, cx);

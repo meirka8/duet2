@@ -52,7 +52,7 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 /// `root/a.txt`, `root/sub/a.txt`, `root/other/a.txt`: the same name with
 /// different contents, plus a `z-last.txt` in each to delete on purpose.
-fn same_names_everywhere() -> (tempfile::TempDir, PathBuf, PathBuf) {
+pub(super) fn same_names_everywhere() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let (sub, other) = (root.path().join("sub"), root.path().join("other"));
     for dir in [root.path(), &sub, &other] {
@@ -207,7 +207,7 @@ fn check_leaving(
     assert_eq!(carried, Vec::<String>::new(), "selection carried over");
 }
 
-fn with_no_confirmation(
+pub(super) fn with_no_confirmation(
     cx: &mut TestAppContext,
     f: impl FnOnce(Entity<Workspace>, &mut VisualTestContext),
 ) {
@@ -862,7 +862,7 @@ fn table_names_len(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> us
 
 /// `root/a.txt`, `root/z-last.txt` and `root/box.zip` with an `a.txt` of its
 /// own, in it and in a folder in it.
-fn box_beside_same_names() -> (tempfile::TempDir, PathBuf, PathBuf) {
+pub(super) fn box_beside_same_names() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().canonicalize().unwrap();
     for name in ["a.txt", "z-last.txt"] {
@@ -879,7 +879,7 @@ fn box_beside_same_names() -> (tempfile::TempDir, PathBuf, PathBuf) {
 }
 
 /// The left panel in `place`, a folder of an archive (as typed).
-fn left_in(
+pub(super) fn left_in(
     workspace: &Entity<Workspace>,
     vcx: &mut VisualTestContext,
     place: &Path,
@@ -1110,7 +1110,7 @@ fn a_reopened_archive_never_shows_old_rows_at_a_new_place(cx: &mut TestAppContex
     });
 }
 
-fn on_parent_row(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> bool {
+pub(super) fn on_parent_row(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> bool {
     table.read_with(vcx, |t, cx| {
         t.state().read(cx).delegate().cursor_on_parent() && t.cursor_file_name(cx).is_none()
     })

@@ -581,13 +581,16 @@ pub struct FileTableDelegate {
 }
 
 /// See [`FileTableDelegate::next_cursor`].
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum NextCursor {
     #[default]
     First,
-    /// This entry, if it is there: the folder just left (T-4.3.1), a
-    /// restored session's cursor (T-4.3.7).
-    Named(String),
+    /// The first of these entries that is there: the folder just left
+    /// (T-4.3.1), what the cursor was on when the tab was last here. `..` when none is: the first
+    /// entry is not what the user came back for.
+    Named(Vec<String>),
+    /// A restored tab's entry, else the first one: opening a tab afresh.
+    Restored(String),
     /// `..`, on no entry: the panel moved by itself -- see
     /// [`FileTable::directory_gone`].
     Parent,
@@ -595,7 +598,11 @@ enum NextCursor {
 
 impl NextCursor {
     fn named(name: Option<String>) -> Self {
-        name.map_or(Self::First, Self::Named)
+        name.map_or(Self::First, |name| Self::Named(vec![name]))
+    }
+
+    fn restored(name: Option<String>) -> Self {
+        name.map_or(Self::First, Self::Restored)
     }
 }
 
@@ -968,12 +975,13 @@ impl FileTableDelegate {
         // is known) only clears it when there's no parent row to be on.
         // Unless the navigation wanted it elsewhere.
         let next = std::mem::take(&mut self.next_cursor);
-        self.cursor_on_parent = matches!(next, NextCursor::Parent);
-        let row = match next {
+        let row = match &next {
             NextCursor::First => Some(0),
-            NextCursor::Named(name) => self.model_row_of(&name).or(Some(0)),
+            NextCursor::Named(names) => names.iter().find_map(|name| self.model_row_of(name)),
+            NextCursor::Restored(name) => self.model_row_of(name).or(Some(0)),
             NextCursor::Parent => None,
         };
+        self.cursor_on_parent = row.is_none();
         self.set_cursor_row(row);
         self.range_anchor = None;
     }
@@ -1065,6 +1073,7 @@ impl FileTableDelegate {
         }
         model.set_sort_options(sort);
         model.select_many(keep);
+        self.keep_quick_filter(&mut model);
         self.set_model_carrying(model, partial, pending);
         self.set_has_parent_row(has_parent);
         let found = cursor_name.is_some_and(|name| self.select_row_by_name(&name));
@@ -1076,6 +1085,7 @@ impl FileTableDelegate {
         }
         // After the cursor: moving it ends a range session.
         self.range_anchor = anchor_name.and_then(|name| self.model_row_of(&name));
+        self.refresh_quick_search();
     }
 
     /// T-6.1.13: adds a streamed batch to the listing without disturbing
@@ -1446,19 +1456,7 @@ impl FileTableDelegate {
     /// apply_quick_search` scrolls to whatever this returns).
     fn apply_quick_search_jump(&mut self, query: &str) -> Option<usize> {
         let anchor_row = self.cursor_row.unwrap_or(0);
-        let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut buf = Vec::new();
-
-        let mut matched: Vec<(usize, u32)> = self
-            .model
-            .ordered_names()
-            .enumerate()
-            .filter_map(|(row, (_, name))| {
-                let score = pattern.score(Utf32Str::new(name, &mut buf), &mut matcher)?;
-                Some((row, score))
-            })
-            .collect();
+        let mut matched = self.jump_matches(query);
         matched.sort_by(|a, b| {
             b.1.cmp(&a.1).then_with(|| {
                 let da = (a.0 as i64 - anchor_row as i64).unsigned_abs();
@@ -1466,42 +1464,94 @@ impl FileTableDelegate {
                 da.cmp(&db)
             })
         });
-
-        let winner = matched.first().map(|&(winner_row, _)| {
-            let total = matched.len();
-            let ordinal = matched.iter().filter(|&&(row, _)| row < winner_row).count() + 1;
-            let winner_name = self
-                .model
-                .entries()
-                .name(EntryId::new(self.model.order()[winner_row]))
-                .to_string();
-            let mut indices = Vec::new();
-            pattern.indices(
-                Utf32Str::new(&winner_name, &mut buf),
-                &mut matcher,
-                &mut indices,
-            );
-            indices.sort_unstable();
-            indices.dedup();
-            (
-                winner_row,
-                JumpMatch {
-                    ordinal,
-                    total,
-                    model_row: winner_row,
-                    indices,
-                },
-            )
-        });
-
+        let winner = matched.first().map(|&(row, _)| row);
+        let found = winner.map(|row| self.jump_match_at(query, row, &matched));
         if let Some(session) = self.quick_search.as_mut() {
-            session.jump_match = winner.as_ref().map(|(_, m)| m.clone());
+            session.jump_match = found;
         }
-        winner.map(|(winner_row, _)| {
+        winner.map(|winner_row| {
             let display_row = winner_row + self.parent_offset();
             self.move_cursor_to(display_row);
             display_row
         })
+    }
+
+    /// Every visible row `query` matches, in listing order, with its score.
+    fn jump_matches(&self, query: &str) -> Vec<(usize, u32)> {
+        let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let mut buf = Vec::new();
+        self.model
+            .ordered_names()
+            .enumerate()
+            .filter_map(|(row, (_, name))| {
+                let score = pattern.score(Utf32Str::new(name, &mut buf), &mut matcher)?;
+                Some((row, score))
+            })
+            .collect()
+    }
+
+    /// What the footer and the row at `row`, one of `matched`, show.
+    fn jump_match_at(&self, query: &str, row: usize, matched: &[(usize, u32)]) -> JumpMatch {
+        let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let mut buf = Vec::new();
+        let id = EntryId::new(self.model.order()[row]);
+        let name = self.model.entries().name(id);
+        let mut indices = Vec::new();
+        pattern.indices(Utf32Str::new(name, &mut buf), &mut matcher, &mut indices);
+        indices.sort_unstable();
+        indices.dedup();
+        JumpMatch {
+            ordinal: matched.iter().filter(|&&(other, _)| other < row).count() + 1,
+            total: matched.len(),
+            model_row: row,
+            indices,
+        }
+    }
+
+    /// The filter of `Filter` mode.
+    fn quick_filter(query: &str) -> FilterSpec {
+        FilterSpec {
+            show_hidden: true,
+            quick_filter: Some(query.into()),
+            mask: None,
+        }
+    }
+
+    /// A quick filter in effect stays so in `model`, a fresh reading of the
+    /// folder shown. [`Self::refresh_quick_search`] once it is.
+    fn keep_quick_filter(&self, model: &mut DirectoryModel) {
+        if let Some(session) = &self.quick_search
+            && session.mode == QuickSearchMode::Filter
+        {
+            model.set_filter(Some(Self::quick_filter(&session.query)));
+        }
+    }
+
+    /// The rows were read again: what the search shows is about them. The
+    /// cursor stays where it is.
+    fn refresh_quick_search(&mut self) {
+        let Some((mode, query)) = self
+            .quick_search
+            .as_ref()
+            .map(|s| (s.mode, s.query.clone()))
+        else {
+            return;
+        };
+        let found = match (mode, self.cursor_row) {
+            (QuickSearchMode::Jump, Some(row)) => {
+                let matched = self.jump_matches(&query);
+                let here = matched.iter().any(|&(other, _)| other == row);
+                here.then(|| self.jump_match_at(&query, row, &matched))
+            }
+            _ => None,
+        };
+        let count = self.model.order().len();
+        if let Some(session) = self.quick_search.as_mut() {
+            session.jump_match = found;
+            session.filter_match_count = (mode == QuickSearchMode::Filter).then_some(count);
+        }
     }
 
     /// `Filter` mode's per-keystroke work (FR-NAV-07): narrows
@@ -1529,14 +1579,13 @@ impl FileTableDelegate {
     /// view, same as `apply_quick_search_jump`.
     fn apply_quick_search_filter(&mut self, query: &str) -> Option<usize> {
         self.user_moved_cursor = true;
-        self.model.set_filter(Some(FilterSpec {
-            show_hidden: true,
-            quick_filter: Some(query.into()),
-            mask: None,
-        }));
+        self.model.set_filter(Some(Self::quick_filter(query)));
         self.rebuild_row_text();
         self.sync_cursor_row_from_model();
-        if self.cursor_row.is_none() && !self.model.order().is_empty() {
+        // `..` is never filtered out, so an empty query leaves it alone:
+        // opening and cancelling the filter must not aim at a file.
+        let stays_on_parent = self.cursor_on_parent && query.is_empty();
+        if self.cursor_row.is_none() && !stays_on_parent && !self.model.order().is_empty() {
             self.cursor_on_parent = false;
             self.set_cursor_row(Some(0));
         }
@@ -3788,8 +3837,8 @@ pub struct FileTable {
     /// on every ordinary navigation (entering a directory, going to the
     /// parent/root/home); `history_back`/`history_forward` themselves move
     /// between the two stacks without disturbing either past that.
-    history_back: Vec<PanelLocation>,
-    history_forward: Vec<PanelLocation>,
+    history_back: Vec<Visited>,
+    history_forward: Vec<Visited>,
     /// The archive this tab stands in, kept open while it does (and only
     /// then). `None` on disk, and while a new tab opens its archive.
     mount: Option<duet_vfs::MountLease>,
@@ -3800,6 +3849,8 @@ pub struct FileTable {
     opening_seq: u64,
     /// What the archive the tab is in was on disk when it was opened.
     archive_stamp: ArchiveStamp,
+    /// When [`Self::tell_still_reading`] was last asked.
+    told_reading: Option<Instant>,
     /// The archive's file changed and could not be read again: the listing
     /// is of the old version.
     archive_stale: bool,
@@ -3936,6 +3987,8 @@ struct LiveState {
     /// The last notice live refresh showed.
     #[cfg(test)]
     last_notice: Option<String>,
+    #[cfg(test)]
+    last_kind: Option<Notice>,
 }
 
 /// T-5.3.7's "feed to panel": a tab showing search results. Each entry is
@@ -3970,6 +4023,14 @@ pub(crate) enum FedKind {
     Search,
     /// The branch view (T-6.1.13): every file below `location`.
     Branch,
+}
+
+/// A place in a tab's history.
+#[derive(Debug, Clone)]
+struct Visited {
+    place: PanelLocation,
+    /// The entry the cursor was on when the tab left it.
+    cursor: Option<String>,
 }
 
 /// What a navigation does to the tab's history.
@@ -4449,7 +4510,7 @@ impl FileTable {
         delegate.set_quick_search_default_mode(settings.quick_search_default_mode);
         let focus_handle = cx.focus_handle();
         delegate.set_table_focus(focus_handle.clone());
-        delegate.next_cursor = NextCursor::named(restore.cursor_name.clone());
+        delegate.next_cursor = NextCursor::restored(restore.cursor_name.clone());
         let state = cx.new(|cx| TableState::new(delegate, window, cx));
         // T-4.2.4: follow the shared layout. `apply_layout` is a no-op for
         // the echo of this table's own publish (same layout already
@@ -4553,6 +4614,7 @@ impl FileTable {
             opening: None,
             opening_seq: 0,
             archive_stamp: ArchiveStamp::default(),
+            told_reading: None,
             archive_stale: false,
             locked_navigation: None,
             lock_root: None,
@@ -4586,7 +4648,7 @@ impl FileTable {
                 archive::Trip {
                     to: crate::archives::Destination::Place(at),
                     history: History::Keep,
-                    select: first.0,
+                    next_cursor: NextCursor::restored(first.0),
                     on_failure: archive::OnFailure::Beside(this.location.clone()),
                     after: None,
                     in_place: true,
@@ -4668,7 +4730,7 @@ impl FileTable {
             let _ = weak.update(app, |this, cx| {
                 let back = this.list_mode;
                 this.set_view_mode(back, cx);
-                this.navigate_to(path.into(), History::Push, None, window, cx);
+                this.navigate_to(path.into(), History::Push, NextCursor::First, window, cx);
             });
         });
         let tokio_handle = self.tokio_handle.clone();
@@ -5368,6 +5430,9 @@ impl FileTable {
     /// that had to skip unreadable subdirectories shows "≥ size" and says
     /// so.
     fn toggle_selection_and_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tell_still_reading(window, cx) {
+            return;
+        }
         let dir = self.local_dir().map(Path::to_path_buf);
         let target = self.state.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
@@ -5953,7 +6018,7 @@ impl FileTable {
     /// `history`: see [`History`]; it changes only when the tab really
     /// goes there.
     ///
-    /// `select_name`: see `spawn_directory_load`'s doc comment.
+    /// `next_cursor`: see [`NextCursor`].
     ///
     /// The new listing sorts by whatever this tab's *current* sort is
     /// (read back out of the live model via `sort_options()`), not a
@@ -5982,7 +6047,7 @@ impl FileTable {
     /// etc., is `FileTable`'s own `on_action` wiring), but `workspace.rs`'s
     /// hotlist overlay is a sibling module and needs to reach into
     /// whichever panel currently has focus. Thin passthrough: same
-    /// `History::Push`/no `select_name` a plain "go to this
+    /// `History::Push`/`NextCursor::First` a plain "go to this
     /// directory" gesture already uses (matching `navigate_to_home`'s own
     /// call), same locked-tab redirect and quick-search invalidation
     /// `navigate_to` itself already handles for every other caller.
@@ -5992,7 +6057,7 @@ impl FileTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.navigate_to(dir.into(), History::Push, None, window, cx);
+        self.navigate_to(dir.into(), History::Push, NextCursor::First, window, cx);
     }
 
     /// T-5.3.7's "go to file": opens `dir` with the cursor on `name` once
@@ -6005,7 +6070,13 @@ impl FileTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.navigate_to(dir.into(), History::Push, Some(name), window, cx);
+        self.navigate_to(
+            dir.into(),
+            History::Push,
+            NextCursor::named(Some(name)),
+            window,
+            cx,
+        );
     }
 
     /// Re-lists this table's own `location` in place -- no history
@@ -6142,6 +6213,11 @@ impl FileTable {
     }
 
     /// The last notice live refresh showed (T-3.2.5).
+    #[cfg(test)]
+    pub(crate) fn last_notice_kind_for_test(&self) -> Option<Notice> {
+        self.live.last_kind
+    }
+
     #[cfg(test)]
     pub(crate) fn last_live_notice(&self) -> Option<&str> {
         self.live.last_notice.as_deref()
@@ -6412,7 +6488,7 @@ impl FileTable {
     fn show_unlisted(&mut self, dir: &Path, message: String, cx: &mut Context<Self>) {
         self.clear_unlisted(dir.parent().is_some(), cx);
         self.stop_following(dir, cx);
-        self.live_notice(message, true, cx);
+        self.live_notice(message, Notice::Error, cx);
     }
 
     /// No rows but `..`, and the footer says so.
@@ -6457,7 +6533,7 @@ impl FileTable {
                         "\u{201c}{name}\u{201d} can no longer be read; the panel shows it as it \
                          was and stops following its changes."
                     ),
-                    true,
+                    Notice::Error,
                     cx,
                 );
                 cx.notify();
@@ -6515,7 +6591,7 @@ impl FileTable {
                          was and stopped following it.",
                         gone.display()
                     );
-                    this.live_notice(message, true, cx);
+                    this.live_notice(message, Notice::Error, cx);
                     return;
                 };
                 // FR-NAV-03: a tab locked with directory changes allowed
@@ -6543,7 +6619,7 @@ impl FileTable {
                     cx.emit(FileTableEvent::LockRootMoved);
                 }
                 this.navigate_in_place(target.into(), History::Keep, NextCursor::Parent, cx);
-                this.live_notice(message, false, cx);
+                this.live_notice(message, Notice::Info, cx);
             });
         })
         .detach();
@@ -6587,25 +6663,62 @@ impl FileTable {
     }
 
     /// Shows `message` as a non-modal notice in this tab's window.
-    fn live_notice(&mut self, message: String, warning: bool, cx: &mut Context<Self>) {
+    fn live_notice(&mut self, message: String, kind: Notice, cx: &mut Context<Self>) {
         tracing::info!(target: "duet_ui::file_table", "{message}");
         self.record_notice(&message);
+        #[cfg(test)]
+        {
+            self.live.last_kind = Some(kind);
+        }
         let Some(window) = self.live.window else {
             return;
         };
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
-                let notification = if warning {
-                    toast::warning(message)
-                } else {
-                    toast::info(message)
+                // One live-refresh notice at a time: a newer one replaces it
+                // rather than stacking. An error, which stays until it is
+                // dismissed, gives way only to the next error.
+                let notification = match kind {
+                    Notice::Info => toast::info(message).id::<LiveRefreshNotice>(),
+                    Notice::Warning => toast::warning(message).id::<LiveRefreshNotice>(),
+                    Notice::Error => toast::error(message).id::<LiveErrorNotice>(),
                 };
-                // One live-refresh notice at a time: a newer one replaces
-                // it rather than stacking.
-                let notification = notification.id::<LiveRefreshNotice>();
                 window.push_notification(notification, cx);
             });
         });
+    }
+
+    /// Whether the panel's folder is still being read; then a key that
+    /// needs an entry does nothing, and this says so. Once per key: a key
+    /// held down does not say it over and over.
+    pub(crate) fn tell_still_reading(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.state.read(cx).delegate().awaiting_listing() {
+            return false;
+        }
+        let now = cx.background_executor().now();
+        let last = self.told_reading.replace(now);
+        if last.is_none_or(|last| now.saturating_duration_since(last) > KEY_HELD) {
+            let message = "Still reading this folder; nothing was done.";
+            self.record_notice(message);
+            window.push_notification(toast::info(message).id::<StillReadingNotice>(), cx);
+        }
+        true
+    }
+
+    /// [`Self::with_selection`] for a key, which needs the rows.
+    fn select_by_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut FileTableDelegate),
+    ) {
+        if !self.tell_still_reading(window, cx) {
+            self.with_selection(cx, f);
+        }
     }
 
     /// Something changed in `location`: reread now or later, per the
@@ -6731,13 +6844,19 @@ impl FileTable {
         entries: Vec<(String, duet_types::Metadata)>,
         cx: &mut Context<Self>,
     ) {
+        // As `navigate_in_place` does: an archive being opened no longer
+        // takes the tab, and one it was in is closed.
+        self.forget_opening(cx);
+        self.mount = None;
+        self.archive_stale = false;
         self.cancel_dir_sizes(cx);
         self.exit_quick_search(cx);
         if self.view_mode == ViewMode::Tree {
             let back = self.list_mode;
             self.set_view_mode(back, cx);
         }
-        self.history_back.push(self.location.clone());
+        let from = self.leaving(cx);
+        self.history_back.push(from);
         self.history_forward.clear();
         self.location = root.clone().into();
         self.unlisted = None;
@@ -6840,6 +6959,7 @@ impl FileTable {
                 }
                 model.set_sort_options(sort);
                 model.select_many(keep);
+                delegate.keep_quick_filter(&mut model);
                 delegate.set_model(model);
                 delegate.set_has_parent_row(true);
                 let (cursor_name, cursor_row) = cursor;
@@ -6847,6 +6967,7 @@ impl FileTable {
                 if !found && let Some(row) = cursor_row {
                     delegate.move_cursor_to(row);
                 }
+                delegate.refresh_quick_search();
                 delegate.set_loading(false);
                 if let Some(row) = delegate.display_row() {
                     state.scroll_to_row(row, cx);
@@ -6862,7 +6983,7 @@ impl FileTable {
         &mut self,
         location: PanelLocation,
         history: History,
-        select_name: Option<String>,
+        next_cursor: NextCursor,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6880,7 +7001,7 @@ impl FileTable {
                 archive::Trip {
                     to: crate::archives::Destination::Place(at.clone()),
                     history,
-                    select: select_name,
+                    next_cursor,
                     on_failure,
                     after: None,
                     in_place: false,
@@ -6894,7 +7015,7 @@ impl FileTable {
             handler(location, window, cx);
             return;
         }
-        self.navigate_in_place(location, history, NextCursor::named(select_name), cx);
+        self.navigate_in_place(location, history, next_cursor, cx);
     }
 
     /// [`Self::navigate_to`] without the locked-tab redirect: also what
@@ -6947,6 +7068,13 @@ impl FileTable {
         next_cursor: NextCursor,
         cx: &mut Context<Self>,
     ) -> (u64, (SortColumn, bool)) {
+        // Up to a folder on the way here (a breadcrumb, Ctrl+\, `cd ..`):
+        // onto the entry that leads back, as with Backspace.
+        let next_cursor = match next_cursor {
+            NextCursor::First => NextCursor::named(self.location.child_towards(&location)),
+            next => next,
+        };
+        let from = self.leaving(cx);
         // T-5.3.7: any navigation replaces a fed listing with a real one;
         // T-6.1.13: dropping a branch view's walk stops it.
         self.fed = None;
@@ -6959,7 +7087,6 @@ impl FileTable {
         // Ctrl+\/Alt+Home/Alt+Left/Alt+Right too, not just this call
         // site).
         self.exit_quick_search(cx);
-        let from = self.location.clone();
         match history {
             History::Push => {
                 self.history_back.push(from);
@@ -7017,7 +7144,10 @@ impl FileTable {
             };
             let back = self.list_mode;
             self.set_view_mode(back, cx);
-            self.navigate_to(path.into(), History::Push, None, window, cx);
+            self.navigate_to(path.into(), History::Push, NextCursor::First, window, cx);
+            return;
+        }
+        if self.tell_still_reading(window, cx) {
             return;
         }
         if self.state.read(cx).delegate().cursor_on_parent() {
@@ -7029,7 +7159,7 @@ impl FileTable {
             let Some(target) = self.location.join(&name) else {
                 return;
             };
-            self.navigate_to(target, History::Push, None, window, cx);
+            self.navigate_to(target, History::Push, NextCursor::First, window, cx);
         } else {
             self.open_cursor_file(window, cx);
         }
@@ -7186,13 +7316,19 @@ impl FileTable {
         // own listing (see `FedListing`).
         if self.fed.is_some() {
             let root = self.location.clone();
-            self.navigate_to(root, History::Push, None, window, cx);
+            self.navigate_to(root, History::Push, NextCursor::First, window, cx);
             return;
         }
         let Some((parent, child_name)) = self.location.up() else {
             return;
         };
-        self.navigate_to(parent, History::Push, child_name, window, cx);
+        self.navigate_to(
+            parent,
+            History::Push,
+            NextCursor::named(child_name),
+            window,
+            cx,
+        );
     }
 
     /// Ctrl+\ (`nav.root`): jumps to `/`. "Root of the *active drive*"
@@ -7217,7 +7353,7 @@ impl FileTable {
             .lock_root
             .clone()
             .unwrap_or_else(|| PathBuf::from("/").into());
-        self.navigate_to(root, History::Push, None, window, cx);
+        self.navigate_to(root, History::Push, NextCursor::First, window, cx);
     }
 
     /// `nav.home`: jumps to `$HOME`, a no-op if it isn't set. Bound to
@@ -7231,7 +7367,13 @@ impl FileTable {
     /// navigation capabilities, unlike that one.
     fn navigate_to_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(home) = std::env::var_os("HOME") {
-            self.navigate_to(PathBuf::from(home).into(), History::Push, None, window, cx);
+            self.navigate_to(
+                PathBuf::from(home).into(),
+                History::Push,
+                NextCursor::First,
+                window,
+                cx,
+            );
         }
     }
 
@@ -7241,7 +7383,8 @@ impl FileTable {
         let Some(prev) = self.history_back.last().cloned() else {
             return;
         };
-        self.navigate_to(prev, History::Back, None, window, cx);
+        let next = self.cursor_back_at(&prev);
+        self.navigate_to(prev.place, History::Back, next, window, cx);
     }
 
     /// Alt+Right (`nav.history_forward`): the redo half of
@@ -7250,7 +7393,37 @@ impl FileTable {
         let Some(next) = self.history_forward.last().cloned() else {
             return;
         };
-        self.navigate_to(next, History::Forward, None, window, cx);
+        let cursor = self.cursor_back_at(&next);
+        self.navigate_to(next.place, History::Forward, cursor, window, cx);
+    }
+
+    /// Where the cursor goes when the history leads to `visited`: onto what
+    /// it was on there, else onto the entry on the way to where the tab is
+    /// now, else onto `..`.
+    fn cursor_back_at(&self, visited: &Visited) -> NextCursor {
+        let child = self.location.child_towards(&visited.place);
+        NextCursor::Named(visited.cursor.iter().cloned().chain(child).collect())
+    }
+
+    /// The place the tab is in, for its history.
+    fn leaving(&self, cx: &App) -> Visited {
+        let delegate = self.state.read(cx).delegate();
+        let cursor = match &delegate.next_cursor {
+            // Not listed yet: what the listing was to put the cursor on.
+            NextCursor::Named(names) => names.first().cloned(),
+            NextCursor::Restored(name) => Some(name.clone()),
+            _ => delegate.cursor_entry_name(),
+        };
+        // Search results and a branch view name entries by their path; the
+        // history leads to the folder's own listing.
+        let cursor = match cursor {
+            Some(path) if self.fed.is_some() => path.split('/').next().map(str::to_string),
+            cursor => cursor,
+        };
+        Visited {
+            place: self.location.clone(),
+            cursor,
+        }
     }
 }
 
@@ -7485,8 +7658,10 @@ impl Render for FileTable {
                 this.open_context_menu(window, cx);
             }))
             .on_action(
-                cx.listener(|this, _: &ToggleSelectionAndAdvance, _window, cx| {
-                    this.toggle_selection_and_advance(cx);
+                cx.listener(|this, _: &ToggleSelectionAndAdvance, window, cx| {
+                    if !this.tell_still_reading(window, cx) {
+                        this.toggle_selection_and_advance(cx);
+                    }
                 }),
             )
             .on_action(cx.listener(|this, _: &ToggleSelection, window, cx| {
@@ -7495,23 +7670,23 @@ impl Render for FileTable {
             .on_action(cx.listener(|this, _: &Reread, _window, cx| {
                 this.reread_current_dir(true, cx);
             }))
-            .on_action(cx.listener(|this, _: &InvertSelection, _window, cx| {
-                this.with_selection(cx, FileTableDelegate::invert_selection);
+            .on_action(cx.listener(|this, _: &InvertSelection, window, cx| {
+                this.select_by_key(window, cx, FileTableDelegate::invert_selection);
             }))
-            .on_action(cx.listener(|this, _: &SelectAll, _window, cx| {
-                this.with_selection(cx, FileTableDelegate::select_all);
+            .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+                this.select_by_key(window, cx, FileTableDelegate::select_all);
             }))
-            .on_action(cx.listener(|this, _: &DeselectAll, _window, cx| {
-                this.with_selection(cx, FileTableDelegate::deselect_all);
+            .on_action(cx.listener(|this, _: &DeselectAll, window, cx| {
+                this.select_by_key(window, cx, FileTableDelegate::deselect_all);
             }))
-            .on_action(cx.listener(|this, _: &SelectSameExtension, _window, cx| {
-                this.with_selection(cx, FileTableDelegate::select_same_extension);
+            .on_action(cx.listener(|this, _: &SelectSameExtension, window, cx| {
+                this.select_by_key(window, cx, FileTableDelegate::select_same_extension);
             }))
-            .on_action(cx.listener(|this, _: &UnselectSameExtension, _window, cx| {
-                this.with_selection(cx, FileTableDelegate::unselect_same_extension);
+            .on_action(cx.listener(|this, _: &UnselectSameExtension, window, cx| {
+                this.select_by_key(window, cx, FileTableDelegate::unselect_same_extension);
             }))
-            .on_action(cx.listener(|this, _: &SelectSameName, _window, cx| {
-                this.with_selection(cx, FileTableDelegate::select_same_name);
+            .on_action(cx.listener(|this, _: &SelectSameName, window, cx| {
+                this.select_by_key(window, cx, FileTableDelegate::select_same_name);
             }))
             .on_action(cx.listener(|this, _: &SelectGroup, _window, cx| {
                 this.propagate_unless_tree(cx);
@@ -7849,6 +8024,24 @@ impl ListingSnap {
 
 /// Marks the notices live refresh shows, so a newer one replaces the last.
 struct LiveRefreshNotice;
+
+/// The same for errors.
+struct LiveErrorNotice;
+
+/// Marks what [`FileTable::tell_still_reading`] shows.
+struct StillReadingNotice;
+
+/// Presses closer together than this are one key held down.
+const KEY_HELD: Duration = Duration::from_secs(1);
+
+/// How a notice of [`FileTable::live_notice`] looks and how long it stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notice {
+    Info,
+    Warning,
+    /// Something the user asked for failed: stays until dismissed.
+    Error,
+}
 
 /// `dir`'s modification time, seconds and nanoseconds.
 fn dir_mtime(dir: &Path) -> std::io::Result<(i64, i64)> {

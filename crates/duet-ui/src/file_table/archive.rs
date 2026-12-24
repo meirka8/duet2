@@ -56,7 +56,7 @@ pub(super) enum OnFailure {
 pub(super) struct Trip {
     pub(super) to: Destination,
     pub(super) history: History,
-    pub(super) select: Option<String>,
+    pub(super) next_cursor: NextCursor,
     pub(super) on_failure: OnFailure,
     pub(super) after: Option<AfterOpening>,
     /// Even in a locked tab.
@@ -170,7 +170,7 @@ impl FileTable {
         let Trip {
             to,
             history,
-            select,
+            next_cursor,
             on_failure,
             after,
             in_place,
@@ -250,7 +250,7 @@ impl FileTable {
                 cx.notify();
                 match result {
                     Ok(arrival) => {
-                        this.arrive(arrival, history, select, in_place, window, cx);
+                        this.arrive(arrival, history, next_cursor, in_place, window, cx);
                         Ok(())
                     }
                     Err(err) => {
@@ -272,7 +272,7 @@ impl FileTable {
         &mut self,
         arrival: Arrival,
         history: History,
-        select: Option<String>,
+        next_cursor: NextCursor,
         in_place: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -287,10 +287,9 @@ impl FileTable {
             handler(location, window, cx);
             return;
         }
-        let next = NextCursor::named(select);
         match arrival {
-            Arrival::Folder(dir) => self.navigate_in_place(dir.into(), history, next, cx),
-            Arrival::Archive(opened) => self.show_opened(opened, history, next, cx),
+            Arrival::Folder(dir) => self.navigate_in_place(dir.into(), history, next_cursor, cx),
+            Arrival::Archive(opened) => self.show_opened(opened, history, next_cursor, cx),
         }
     }
 
@@ -335,7 +334,7 @@ impl FileTable {
     fn tell_hidden(&mut self, lease: &MountLease, cx: &mut Context<Self>) {
         let hidden = lease.hidden_members();
         if hidden > 0 {
-            self.live_notice(hidden_text(hidden), true, cx);
+            self.live_notice(hidden_text(hidden), Notice::Warning, cx);
         }
     }
 
@@ -385,11 +384,17 @@ impl FileTable {
                     }
                     failed => {
                         this.clear_unlisted(this.location.up().is_some(), cx);
-                        if let Ok(Err(err)) = failed {
-                            let name = this.location.label();
-                            if let Some(message) = OpenError::from(err).message(&name) {
-                                this.live_notice(message, true, cx);
-                            }
+                        let name = this.location.label();
+                        let message = match failed {
+                            Ok(Err(err)) => OpenError::from(err).message(&name),
+                            // Its task ended without an answer.
+                            _ => Some(format!(
+                                "\u{201c}{name}\u{201d} cannot be read: listing this folder \
+                                 failed."
+                            )),
+                        };
+                        if let Some(message) = message {
+                            this.live_notice(message, Notice::Error, cx);
                         }
                     }
                 }
@@ -416,7 +421,7 @@ impl FileTable {
              \u{201c}{}\u{201d}.",
             self.location.label()
         );
-        self.live_notice(message, false, cx);
+        self.live_notice(message, Notice::Info, cx);
         cx.emit(FileTableEvent::DirectoryChanged);
     }
 
@@ -439,7 +444,7 @@ impl FileTable {
                 let message = format!(
                     "\u{201c}{name}\u{201d} isn\u{2019}t an archive Duet can open. F3 views it."
                 );
-                self.live_notice(message, false, cx);
+                self.live_notice(message, Notice::Info, cx);
                 return;
             }
             (other, _) => other,
@@ -460,7 +465,7 @@ impl FileTable {
             OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
         }
         if let Some(message) = err.message(name) {
-            self.live_notice(message, true, cx);
+            self.live_notice(message, Notice::Error, cx);
         }
     }
 
@@ -600,7 +605,7 @@ impl FileTable {
                 Trip {
                     to: Destination::Container(file),
                     history: History::Push,
-                    select: None,
+                    next_cursor: NextCursor::First,
                     on_failure,
                     after: None,
                     in_place: false,
@@ -629,7 +634,7 @@ impl FileTable {
             Trip {
                 to: Destination::Path(path),
                 history: History::Push,
-                select: None,
+                next_cursor: NextCursor::First,
                 on_failure: OnFailure::Tell,
                 after: Some(after),
                 in_place: false,
@@ -706,7 +711,7 @@ impl FileTable {
                                 "\u{201c}{name}\u{201d} changed and can\u{2019}t be read now; \
                                  the panel shows it as it was. F2 tries again."
                             );
-                            this.live_notice(message, true, cx);
+                            this.live_notice(message, Notice::Warning, cx);
                         }
                         this.archive_stale = true;
                     }
@@ -749,6 +754,22 @@ impl FileTable {
         self.mount = Some(lease);
         self.archive_stale = false;
         self.unlisted = None;
+        let marks = self
+            .state
+            .read(cx)
+            .delegate()
+            .model()
+            .selection_stats()
+            .count;
+        if replaced
+            && !moved
+            && keep_selection
+            && marks > 0
+            && let Some(name) = self.archive_name()
+        {
+            let message = format!("\u{201c}{name}\u{201d} was replaced; marks cleared.");
+            self.live_notice(message, Notice::Info, cx);
+        }
         // A listing of the old version still on its way is of no use.
         let generation = self
             .state
@@ -834,7 +855,7 @@ impl FileTable {
                 self.show_opened(opened, History::Keep, NextCursor::Parent, cx);
             }
         }
-        self.live_notice(message, false, cx);
+        self.live_notice(message, Notice::Info, cx);
     }
 }
 

@@ -279,6 +279,9 @@ impl FileTable {
     /// the cursor entry that had not come back yet -- unless the user has
     /// acted since.
     pub(super) fn reread_branch_view(&mut self, keep_selection: bool, cx: &mut Context<Self>) {
+        // First, as in a plain folder: the cursor's entry may be one the
+        // quick filter hides.
+        self.exit_quick_search(cx);
         self.absorb_user_actions(cx);
         let pending = self.branch.as_mut().filter(|b| b.end.is_none()).map(|b| {
             (
@@ -351,10 +354,13 @@ impl FileTable {
             self.set_view_mode(back, cx);
         }
         // A reread with the cursor on ".." leaves it there, not on the
-        // first file to arrive.
-        let on_parent = self.is_branch_view()
-            && restore_cursor.is_none()
-            && self.state.read(cx).delegate().cursor_on_parent();
+        // first file to arrive. The same when there were no files: ".." is
+        // all there was to be on.
+        let on_parent = self.is_branch_view() && restore_cursor.is_none() && {
+            let delegate = self.state.read(cx).delegate();
+            let walked = self.branch.as_ref().is_some_and(|b| b.end.is_some());
+            delegate.cursor_on_parent() || (walked && delegate.model().entries().is_empty())
+        };
         // A walk still running for an earlier start stops here.
         self.branch = None;
         self.unlisted = None;

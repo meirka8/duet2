@@ -8,6 +8,8 @@
 //! breach fails the whole open with `ErrorKind::Fatal` and a message that
 //! names the limit, never a panic or an allocation the header asked for.
 
+use duet_types::{ErrorKind, VfsError};
+
 /// Caps on what one archive may make the index hold.
 ///
 /// The defaults are generous for real archives (a Linux source tarball has
@@ -77,6 +79,38 @@ impl ArchiveLimits {
 impl Default for ArchiveLimits {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+/// An archive is over a limit the user can raise: `what` it does, whole and
+/// starting with "it", and the setting in `[vfs]`. Shown after
+/// "“a.zip” can't be opened: ".
+fn over(what: String, setting: &str) -> Box<VfsError> {
+    Box::new(VfsError::new(
+        ErrorKind::Fatal,
+        format!(
+            "{what}. To open it, raise {setting} under [vfs] in settings.toml, then restart Duet."
+        ),
+    ))
+}
+
+impl ArchiveLimits {
+    pub(crate) fn over_members(&self) -> Box<VfsError> {
+        let what = format!("it has more than {} entries", self.max_members);
+        over(what, "archive_max_members")
+    }
+
+    pub(crate) fn over_total_size(&self) -> Box<VfsError> {
+        let what = format!("it unpacks to more than {} bytes", self.max_total_size);
+        over(what, "archive_max_total_size")
+    }
+
+    pub(crate) fn over_ratio(&self) -> Box<VfsError> {
+        let what = format!(
+            "it expands more than {} times, as a decompression bomb would",
+            self.max_ratio
+        );
+        over(what, "archive_max_ratio")
     }
 }
 

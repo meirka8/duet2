@@ -121,7 +121,12 @@ pub(super) fn wait_at(vcx: &mut VisualTestContext, table: &Entity<FileTable>, pl
 
 /// Puts the cursor on `name` and presses `key`.
 #[track_caller]
-fn press_on(vcx: &mut VisualTestContext, table: &Entity<FileTable>, name: &str, key: &str) {
+pub(super) fn press_on(
+    vcx: &mut VisualTestContext,
+    table: &Entity<FileTable>,
+    name: &str,
+    key: &str,
+) {
     table.update(vcx, |t, cx| {
         t.select_file_by_name(name, cx);
         assert_eq!(t.cursor_entry_name(cx).as_deref(), Some(name));
@@ -150,7 +155,7 @@ pub(super) fn archives(workspace: &Entity<Workspace>, vcx: &mut VisualTestContex
 
 /// Every archive is closed: no lease was forgotten.
 #[track_caller]
-fn wait_all_closed(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+pub(super) fn wait_all_closed(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
     let archives = archives(workspace, vcx);
     wait_until_no_draw(vcx, |_| archives.table().live().is_empty());
 }

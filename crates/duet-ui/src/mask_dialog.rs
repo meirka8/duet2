@@ -438,6 +438,13 @@ impl MaskDialogState {
             self.cancel(window, cx);
             return;
         }
+        let reading = self
+            .target
+            .update(cx, |table, cx| table.tell_still_reading(window, cx));
+        if reading.unwrap_or(false) {
+            self.cancel(window, cx);
+            return;
+        }
         let select = self.mode == MaskMode::Select;
         let include_dirs = self.include_dirs;
         let Ok(applied) = self.target.update(cx, |table, cx| {

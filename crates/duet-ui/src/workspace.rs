@@ -1312,6 +1312,10 @@ pub struct Workspace {
     /// `confirm_delete = "never"` (and under `"non_empty_dirs"` when
     /// nothing warned about was found) -- those paths enqueue directly.
     delete_dialog: Option<Entity<DeleteDialogState>>,
+    /// A file key was pressed and what its dialog needs is being read.
+    preparing_dialog: Option<PreparingDialog>,
+    /// How many were prepared: tells one [`PreparingDialog`] from the next.
+    dialogs_prepared: u64,
     /// Saved by `open_delete_dialog`, restored and cleared by
     /// `close_delete_dialog`/`close_delete_dialog_deferred` -- same
     /// reasoning as `copy_move_dialog_previous_focus`. Only ever set on the
@@ -1585,6 +1589,41 @@ pub(crate) enum NoticeLevel {
     Success,
     Warning,
     Error,
+}
+
+/// What a panel showed when a file key was pressed.
+#[derive(Clone)]
+struct ShownThen {
+    table: gpui::WeakEntity<FileTable>,
+    listing: file_table::MenuListing,
+}
+
+impl ShownThen {
+    fn of(table: &Entity<FileTable>, cx: &mut App) -> Self {
+        let state = table.read(cx).state().clone();
+        let listing = state.update(cx, |state, cx| {
+            file_table::MenuListing::of(state.delegate(), cx)
+        });
+        Self {
+            table: table.downgrade(),
+            listing,
+        }
+    }
+
+    /// Whether a panel of `workspace` shows it still.
+    fn is_shown(&self, workspace: &Workspace, cx: &App) -> bool {
+        let tabs = [&workspace.left_panel, &workspace.right_panel];
+        let mut tabs = tabs
+            .map(|panel| panel.read(cx).active_table().downgrade())
+            .into_iter();
+        tabs.any(|table| table == self.table) && self.listing.is_current(cx)
+    }
+}
+
+/// See `Workspace::preparing_dialog`.
+struct PreparingDialog {
+    seq: u64,
+    shown: ShownThen,
 }
 
 /// The toast after copy names / copy paths. Whole sentences per count
@@ -2119,6 +2158,8 @@ impl Workspace {
             copy_move_dialog: None,
             copy_move_dialog_previous_focus: None,
             delete_dialog: None,
+            preparing_dialog: None,
+            dialogs_prepared: 0,
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
             mkdir_dialog_previous_focus: None,
@@ -2885,18 +2926,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let reading = table
-            .read(cx)
-            .state()
-            .read(cx)
-            .delegate()
-            .awaiting_listing();
-        let message = if reading {
-            "This folder is still being read, so nothing was done. Try again in a moment."
-        } else {
-            otherwise
-        };
-        window.push_notification(toast::info(message).id::<NothingToActOnNotice>(), cx);
+        if table.update(cx, |table, cx| table.tell_still_reading(window, cx)) {
+            return;
+        }
+        window.push_notification(toast::info(otherwise).id::<NothingToActOnNotice>(), cx);
     }
 
     /// `clipboard.copy_path` / `clipboard.copy_name`: `side`'s selection
@@ -2948,6 +2981,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_keys_wait(cx) {
+            return;
+        }
         let Some(dest_dir) = self.require_local(side, LocalAction::Paste, window, cx) else {
             return;
         };
@@ -3853,6 +3889,60 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Whether a dialog that takes the keyboard is open.
+    fn a_dialog_is_open(&self) -> bool {
+        self.copy_move_dialog.is_some()
+            || self.delete_dialog.is_some()
+            || self.mkdir_dialog.is_some()
+            || self.mask_dialog.is_some()
+            || self.rename_dialog.is_some()
+            || self.link_dialog.is_some()
+            || self.attributes_dialog.is_some()
+            || self.recovery_dialog.is_some()
+            || self.trash_dialog.is_some()
+            || self.search_dialog.is_some()
+            || self.job_report_dialog.is_some()
+            || self.conflict_dialog.is_some()
+    }
+
+    /// Whether a file key does nothing now: a dialog is open, or on its way
+    /// for what a panel still shows. Dialogs do not stack.
+    fn file_keys_wait(&self, cx: &App) -> bool {
+        let preparing = self.preparing_dialog.as_ref();
+        self.a_dialog_is_open() || preparing.is_some_and(|p| p.shown.is_shown(self, cx))
+    }
+
+    /// What a dialog for `shown` needs is about to be read off the UI
+    /// thread; [`Self::prepared_dialog_may_open`] takes the number.
+    fn prepare_dialog(&mut self, shown: ShownThen) -> u64 {
+        self.dialogs_prepared += 1;
+        let seq = self.dialogs_prepared;
+        self.preparing_dialog = Some(PreparingDialog { seq, shown });
+        seq
+    }
+
+    /// What dialog `seq` needs is there. It opens only over what `shown` it
+    /// was asked for, and over no other dialog.
+    fn prepared_dialog_may_open(
+        &mut self,
+        seq: u64,
+        shown: &ShownThen,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.preparing_dialog.as_ref().is_some_and(|p| p.seq == seq) {
+            self.preparing_dialog = None;
+        }
+        if !shown.is_shown(self, cx) {
+            self.push_pending_notice(
+                NoticeLevel::Warning,
+                "The listing changed before the dialog could open; nothing was done.",
+                cx,
+            );
+            return false;
+        }
+        !self.a_dialog_is_open()
+    }
+
     /// F5 (`CopyDialog`) / F6 (`MoveDialog`), T-5.2.1: resolves what to
     /// operate on from whichever panel currently has focus (selection, or
     /// the cursor row if nothing's selected -- `resolve_source_names`),
@@ -3870,7 +3960,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.copy_move_dialog.is_some() {
+        if self.file_keys_wait(cx) {
             return;
         }
 
@@ -4015,7 +4105,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.delete_dialog.is_some() {
+        if self.file_keys_wait(cx) {
             return;
         }
 
@@ -4065,6 +4155,7 @@ impl Workspace {
             return;
         }
 
+        let shown = ShownThen::of(&source_table, cx);
         let permanent = permanent_forced || self.delete_default_permanent;
         // T-6.1.13: while a branch view is still listing, the row under the
         // cursor can change from one batch to the next -- always confirm,
@@ -4076,12 +4167,28 @@ impl Workspace {
         };
 
         if policy == "never" {
-            self.start_delete_job(targets, permanent, permanent_forced, flat, window, cx);
+            self.start_delete_job(
+                targets,
+                permanent,
+                permanent_forced,
+                flat,
+                shown,
+                window,
+                cx,
+            );
             return;
         }
         if dir_targets.is_empty() {
             if policy == "non_empty_dirs" {
-                self.start_delete_job(targets, permanent, permanent_forced, flat, window, cx);
+                self.start_delete_job(
+                    targets,
+                    permanent,
+                    permanent_forced,
+                    flat,
+                    shown,
+                    window,
+                    cx,
+                );
             } else {
                 self.show_delete_dialog(
                     targets,
@@ -4096,6 +4203,7 @@ impl Workspace {
             return;
         }
 
+        let seq = self.prepare_dialog(shown.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
@@ -4113,12 +4221,17 @@ impl Workspace {
                 // silently swallowed delete request.
                 let non_empty = rx.await.unwrap_or_default();
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
+                    let may_open = this.prepared_dialog_may_open(seq, &shown, cx);
+                    if !may_open {
+                        return;
+                    }
                     if non_empty.is_empty() && policy == "non_empty_dirs" {
                         this.start_delete_job(
                             targets,
                             permanent,
                             permanent_forced,
                             flat,
+                            shown,
                             window,
                             cx,
                         );
@@ -4156,7 +4269,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.delete_dialog.is_some() {
+        if self.a_dialog_is_open() {
             return;
         }
         self.delete_dialog_previous_focus = window.focused(cx);
@@ -4194,12 +4307,14 @@ impl Workspace {
     /// job; a failure still surfaces as a toast. Write-protected files in
     /// a permanent delete still get asked about (T-5.1.8): the dialog then
     /// opens straight onto that question.
+    #[allow(clippy::too_many_arguments)]
     fn start_delete_job(
         &mut self,
         targets: Vec<VPath>,
         permanent: bool,
         permanent_forced: bool,
         flat: Option<crate::flat_source::FlatSource>,
+        shown: ShownThen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4227,13 +4342,21 @@ impl Workspace {
                         permanent,
                     })) => {
                         let _ = workspace.update_in(cx, |this: &mut Workspace, window, cx| {
-                            if this.delete_dialog.is_some() {
-                                this.push_pending_notice(
-                                    NoticeLevel::Warning,
+                            let why_not = if this.a_dialog_is_open() {
+                                Some(
                                     "Nothing was deleted: the selection includes \
-                                     write-protected files, and another delete dialog is open.",
-                                    cx,
-                                );
+                                     write-protected files, and another dialog is open.",
+                                )
+                            } else if !shown.is_shown(this, cx) {
+                                Some(
+                                    "Nothing was deleted: the selection includes \
+                                     write-protected files, and the listing has changed.",
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(message) = why_not {
+                                this.push_pending_notice(NoticeLevel::Warning, message, cx);
                                 return;
                             }
                             this.show_delete_dialog(
@@ -4331,7 +4454,7 @@ impl Workspace {
     /// different feature). The viewer also gets the listing's file names,
     /// so Ctrl+PgDn/PgUp can walk them without coming back here.
     fn open_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewer.is_some() {
+        if self.viewer.is_some() || self.file_keys_wait(cx) {
             return;
         }
         let side = self.focused_panel_side(window, cx);
@@ -4545,7 +4668,7 @@ impl Workspace {
     /// "reopening shouldn't stack a second one" convention every sibling
     /// overlay follows).
     fn open_mkdir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mkdir_dialog.is_some() {
+        if self.file_keys_wait(cx) {
             return;
         }
 
@@ -4589,7 +4712,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mask_dialog.is_some() {
+        if self.file_keys_wait(cx) {
             return;
         }
         let panel = match self.focused_panel_side(window, cx) {
@@ -4668,7 +4791,7 @@ impl Workspace {
     /// no-op with an explanatory toast if there is no cursor entry to
     /// rename, and silently if the dialog is already open.
     fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename_dialog.is_some() {
+        if self.file_keys_wait(cx) {
             return;
         }
 
@@ -4741,7 +4864,7 @@ impl Workspace {
     /// comment for both the unverified-by-TC keybindings and the disclosed
     /// "one entry, not a selection" scope boundary.
     fn open_link_dialog(&mut self, kind: LinkKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.link_dialog.is_some() {
+        if self.file_keys_wait(cx) {
             return;
         }
 
@@ -4845,7 +4968,7 @@ impl Workspace {
     /// `AttributesDialogState::new`), so that path skips the `stat` and
     /// shows the dialog synchronously.
     fn open_attributes_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.attributes_dialog.is_some() {
+        if self.file_keys_wait(cx) {
             return;
         }
 
@@ -4911,6 +5034,8 @@ impl Workspace {
         }
 
         let target = targets[0].clone();
+        let shown = ShownThen::of(&source_table, cx);
+        let seq = self.prepare_dialog(shown.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
@@ -4937,6 +5062,9 @@ impl Workspace {
                 // silently swallowed Ctrl+A.
                 let prefill = rx.await.unwrap_or(None);
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
+                    if !this.prepared_dialog_may_open(seq, &shown, cx) {
+                        return;
+                    }
                     this.show_attributes_dialog(
                         targets,
                         single_name,
@@ -4969,7 +5097,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.attributes_dialog.is_some() {
+        if self.a_dialog_is_open() {
             return;
         }
         self.attributes_dialog_previous_focus = window.focused(cx);
@@ -5040,7 +5168,7 @@ impl Workspace {
     /// again on a failed scan); a result that arrives after the user
     /// closed the dialog is dropped.
     fn open_trash_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.trash_dialog.is_some() {
+        if self.file_keys_wait(cx) {
             return;
         }
         let xdg_data_home = match duet_config::paths::xdg_data_home() {
@@ -5146,7 +5274,7 @@ impl Workspace {
     /// everything else as the last search left it. A no-op if it is
     /// already open. See `crate::search_dialog`.
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_dialog.is_some() {
+        if self.file_keys_wait(cx) {
             return;
         }
         let side = self.focused_panel_side(window, cx);
@@ -7832,6 +7960,20 @@ fn column_layout_patch(
     )
 }
 
+/// The toast of a job that skipped something. Whole sentences per case (one
+/// message id each once Fluent lands, T-9.1.14). A delete, and a job that
+/// skipped everything, completes no files: nothing is said of them then.
+fn finished_with_skips(files: u64, skipped: usize) -> String {
+    match (files, skipped) {
+        (0, 1) => "Finished, but 1 item was skipped.".to_string(),
+        (0, n) => format!("Finished, but {n} items were skipped."),
+        (1, 1) => "Finished: 1 file completed, 1 item skipped.".to_string(),
+        (1, n) => format!("Finished: 1 file completed, {n} items skipped."),
+        (files, 1) => format!("Finished: {files} files completed, 1 item skipped."),
+        (files, n) => format!("Finished: {files} files completed, {n} items skipped."),
+    }
+}
+
 /// Turns a finished T-5.2.1 copy/move job's outcome/report into one
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
@@ -7847,11 +7989,7 @@ fn summarize_job_finished(
         JobOutcome::Completed | JobOutcome::Cancelled => None,
         JobOutcome::CompletedWithSkips => Some((
             NoticeLevel::Warning,
-            format!(
-                "Finished with {} skipped: {} file(s) completed.",
-                report.skipped.len(),
-                report.files_completed
-            ),
+            finished_with_skips(report.files_completed, report.skipped.len()),
         )),
         JobOutcome::Failed => {
             let first = report
@@ -8030,6 +8168,7 @@ mod tests {
 
     use super::*;
 
+    mod fast_keys;
     mod stale_rows;
 
     /// Marks the calling thread as the UI thread for both guards

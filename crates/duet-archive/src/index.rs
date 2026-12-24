@@ -713,10 +713,7 @@ impl<L> IndexBuilder<L> {
     pub fn count_member(&mut self) -> Result<()> {
         self.index.members += 1;
         if self.index.members > self.limits.max_members {
-            return Err(limit(format!(
-                "the archive has more than {} members (vfs.archive_max_members)",
-                self.limits.max_members
-            )));
+            return Err(self.limits.over_members());
         }
         Ok(())
     }
@@ -768,11 +765,8 @@ impl<L> IndexBuilder<L> {
                 if let Some(c) = compressed
                     && ratio_exceeded(&self.limits, size, c)
                 {
-                    return Err(limit(format!(
-                        "member '{path}' would expand from {c} to {size} bytes, more than \
-                         {}:1 (vfs.archive_max_ratio): refusing a possible decompression bomb",
-                        self.limits.max_ratio
-                    )));
+                    tracing::warn!("member '{path}' would expand from {c} to {size} bytes");
+                    return Err(self.limits.over_ratio());
                 }
                 NodeKind::File { size, data }
             }
@@ -792,11 +786,7 @@ impl<L> IndexBuilder<L> {
         };
         self.insert(&path, kind, m.meta)?;
         if self.index.total_size > self.limits.max_total_size {
-            return Err(limit(format!(
-                "the archive's members add up to more than {} bytes \
-                 (vfs.archive_max_total_size)",
-                self.limits.max_total_size
-            )));
+            return Err(self.limits.over_total_size());
         }
         Ok(())
     }
@@ -905,11 +895,12 @@ impl<L> IndexBuilder<L> {
         // per link (or per listing entry) that points into it.
         self.index.links = self.index.resolve_links();
         if ratio_exceeded(&self.limits, self.index.total_size, self.container_size) {
-            return Err(limit(format!(
-                "the archive's {} bytes would expand to {} bytes, more than {}:1 \
-                 (vfs.archive_max_ratio): refusing a possible decompression bomb",
-                self.container_size, self.index.total_size, self.limits.max_ratio
-            )));
+            tracing::warn!(
+                "the archive's {} bytes would expand to {} bytes",
+                self.container_size,
+                self.index.total_size
+            );
+            return Err(self.limits.over_ratio());
         }
         if self.index.rejected_total > 0 {
             tracing::warn!(

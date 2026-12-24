@@ -120,6 +120,19 @@ impl PanelLocation {
         })
     }
 
+    /// The entry of `ancestor` on the way to this place, a folder or an
+    /// archive; `None` if this place is not somewhere below it.
+    pub(crate) fn child_towards(&self, ancestor: &PanelLocation) -> Option<String> {
+        let mut here = self.clone();
+        loop {
+            let (up, name) = here.up()?;
+            if up == *ancestor {
+                return name;
+            }
+            here = up;
+        }
+    }
+
     /// The file on disk this place is in: the (outermost) archive. `None`
     /// for a folder on disk and on a remote machine.
     pub(crate) fn container_on_disk(&self) -> Option<PathBuf> {
@@ -374,14 +387,14 @@ impl LocalAction {
             }
             Self::Open => "Opening files from archives isn\u{2019}t available yet. F3 views them.",
             Self::MoveFrom | Self::CutFilesToClipboard => {
-                "Files can\u{2019}t be moved out of an archive."
+                "Moving files out of archives isn\u{2019}t available yet."
             }
             Self::CopyInto | Self::MoveInto | Self::Paste => {
-                "Files can\u{2019}t be added to an archive."
+                "Adding files to archives isn\u{2019}t available yet."
             }
-            Self::Delete => "Files can\u{2019}t be deleted from an archive.",
-            Self::CreateFolder => "Folders can\u{2019}t be created in an archive.",
-            Self::Rename => "Files can\u{2019}t be renamed in an archive.",
+            Self::Delete => "Deleting from archives isn\u{2019}t available yet.",
+            Self::CreateFolder => "Creating folders in archives isn\u{2019}t available yet.",
+            Self::Rename => "Renaming in archives isn\u{2019}t available yet.",
             Self::LinkTo => "Links can\u{2019}t point into an archive.",
             Self::LinkInto => "Links can\u{2019}t be created in an archive.",
             Self::Attributes => "Attributes can\u{2019}t be changed in an archive.",

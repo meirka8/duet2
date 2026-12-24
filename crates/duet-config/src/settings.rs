@@ -87,7 +87,7 @@ pub struct Vfs {
     /// How many archives deep a path may nest (`zip:` in `file:` is 1);
     /// opening a deeper one fails with a clear error. 1-16.
     pub max_nesting: u32,
-    /// Files, folders and links one archive may hold. 1000-10 000 000: the
+    /// Files, folders and links one archive may hold. 1000-2 000 000: the
     /// list is kept in memory while the archive is open.
     pub archive_max_members: u64,
     /// The unpacked size, in bytes, one archive may declare in all. At

@@ -699,7 +699,11 @@ async fn a_sparse_file_of_holes_counts_as_expansion() {
     ]);
     w.file("x", b"!");
     let err = parse(&w.finish()).await.expect_err("refused");
-    assert!(err.to_string().contains("(vfs.archive_max_ratio)"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("raise archive_max_ratio under [vfs]"),
+        "{err}"
+    );
 }
 
 // ------------------------------------------------------------ solid streams
@@ -1005,7 +1009,8 @@ async fn decompression_bombs_are_refused_while_indexing() {
             .await
             .expect_err("refused");
         assert!(
-            err.to_string().contains("(vfs.archive_max_ratio)"),
+            err.to_string()
+                .contains("raise archive_max_ratio under [vfs]"),
             "{c:?}: {err}"
         );
     }
@@ -1016,7 +1021,11 @@ async fn decompression_bombs_are_refused_while_indexing() {
     let mut tar = w.finish();
     tar.resize(tar.len() + (32 << 20), 0);
     let err = parse_with(&zst(&tar), limits).await.expect_err("refused");
-    assert!(err.to_string().contains("(vfs.archive_max_ratio)"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("raise archive_max_ratio under [vfs]"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -1028,7 +1037,8 @@ async fn member_count_limits_apply() {
     let (tar, _) = many(20, 1);
     let err = parse_with(&gz(&tar), limits).await.expect_err("refused");
     assert!(
-        err.to_string().contains("(vfs.archive_max_members)"),
+        err.to_string()
+            .contains("raise archive_max_members under [vfs]"),
         "{err}"
     );
 }
@@ -1366,7 +1376,11 @@ async fn junk_after_the_stream_does_not_widen_the_ratio_limit() {
     // Enough junk that the file size alone would allow 32 MiB at 100:1.
     bytes.extend(std::iter::repeat_n(0xee, 400_000));
     let err = parse_with(&bytes, limits).await.expect_err("refused");
-    assert!(err.to_string().contains("(vfs.archive_max_ratio)"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("raise archive_max_ratio under [vfs]"),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

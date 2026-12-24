@@ -1576,6 +1576,9 @@ that does not do yet is the next section.
 - **An archive that is being written is reopened at growing intervals**
   (eight times what the last opening took, up to a minute). F2 does not
   wait.
+- **On a mount whose ctime means "now" but moves in steps,** for example
+  behind an attribute cache, an open archive starts failing with "the
+  archive changed" until it is refreshed (F2). No wrong data is read.
 - **While a tar is open its file is held open,** so another program's
   unmount of that drive can be refused. Duet's own unmount closes it first.
 - **Zip times without a time zone are shown as stored,** times on disk as
@@ -1592,8 +1595,8 @@ that does not do yet is the next section.
   more). Leaving with Backspace puts the cursor on the archive.
 - **When an archive is replaced by another version, its marked files are
   unmarked,** also those that did not change: only the names could be
-  compared. The cursor stays on its name. A new mode or owner of the file
-  alone keeps the marks.
+  compared. A notice says so. The cursor stays on its name. A new mode or
+  owner of the file alone keeps the marks.
 - **A notification can cover the right edge of a dialog in a narrow
   window.** Clicking it, or Esc once the dialog is closed, takes it down.
 
