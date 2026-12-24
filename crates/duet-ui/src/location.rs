@@ -1,0 +1,500 @@
+//! Where a panel is: a folder on disk, or a place no system call can reach.
+//!
+//! [`PanelLocation`] is what a tab shows, what its history holds and what a
+//! locked tab goes back to. A folder on disk is a `PathBuf`, byte for byte
+//! (a `VPath` is a `String` and would lose a name that is not UTF-8). A
+//! place inside an archive is a [`VPath`], and deliberately never a path:
+//! its inner path may spell that of a real file (`/etc/hosts` inside
+//! `a.zip`), so a `Path` made from it would act on the wrong file.
+//!
+//! [`PanelLocation::local_dir`] is the only way to a `Path`. An action that
+//! needs one asks [`require_local`] (from the workspace,
+//! `Workspace::require_local`), which says why not and returns `None`
+//! inside an archive.
+
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+
+use duet_types::{MountId, VPath};
+use duet_widgets::layout::WindowExt as _;
+use duet_widgets::toast::Notification;
+use gpui::{App, Window};
+
+/// What a panel shows -- see the module documentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PanelLocation {
+    /// A folder of the local filesystem.
+    Local(PathBuf),
+    /// A folder inside an archive. Its mount is never the local
+    /// filesystem's own; that is what [`Self::Local`] is for.
+    Virtual(VPath),
+}
+
+impl From<&Path> for PanelLocation {
+    fn from(dir: &Path) -> Self {
+        PanelLocation::Local(dir.to_path_buf())
+    }
+}
+
+impl From<PathBuf> for PanelLocation {
+    fn from(dir: PathBuf) -> Self {
+        PanelLocation::Local(dir)
+    }
+}
+
+/// A virtual location equals no path, whatever its inner path spells.
+impl PartialEq<Path> for PanelLocation {
+    fn eq(&self, other: &Path) -> bool {
+        self.local_dir() == Some(other)
+    }
+}
+
+impl PartialEq<PathBuf> for PanelLocation {
+    fn eq(&self, other: &PathBuf) -> bool {
+        *self == *other.as_path()
+    }
+}
+
+impl PanelLocation {
+    /// The folder on disk, or `None` inside an archive. The only way from
+    /// a location to a `Path`.
+    pub(crate) fn local_dir(&self) -> Option<&Path> {
+        match self {
+            PanelLocation::Local(dir) => Some(dir),
+            PanelLocation::Virtual(_) => None,
+        }
+    }
+
+    pub(crate) fn is_virtual(&self) -> bool {
+        matches!(self, PanelLocation::Virtual(_))
+    }
+
+    /// The entry `name` here. `name` may be a relative path of several
+    /// components, as search results and a branch view name their entries.
+    /// `None` when it does not name anything below a virtual location:
+    /// `..` is refused there, since an archive's member names are not to
+    /// be trusted.
+    pub(crate) fn join(&self, name: &str) -> Option<PanelLocation> {
+        match self {
+            PanelLocation::Local(dir) => Some(PanelLocation::Local(dir.join(name))),
+            PanelLocation::Virtual(at) => {
+                let mut at = at.clone();
+                for component in name.split('/') {
+                    if component == ".." {
+                        return None;
+                    }
+                    at = at.join(component).ok()?;
+                }
+                Some(PanelLocation::Virtual(at))
+            }
+        }
+    }
+
+    /// One level up; `None` at `/` and at the root of an archive.
+    pub(crate) fn parent(&self) -> Option<PanelLocation> {
+        match self {
+            PanelLocation::Local(dir) => dir
+                .parent()
+                .map(|parent| PanelLocation::Local(parent.to_path_buf())),
+            PanelLocation::Virtual(at) => at.parent().map(PanelLocation::Virtual),
+        }
+    }
+
+    /// The last component as the listing one level up names it, unescaped.
+    /// `None` at `/` and at the root of an archive.
+    pub(crate) fn file_name(&self) -> Option<Cow<'_, str>> {
+        match self {
+            PanelLocation::Local(dir) => dir.file_name().map(|name| name.to_string_lossy()),
+            PanelLocation::Virtual(at) => at.inner().file_name().map(Cow::Borrowed),
+        }
+    }
+
+    /// The location as text to copy or edit: `/home/u/a.zip/docs` inside
+    /// an archive. Not for display there ([`Self::display_text`]).
+    pub(crate) fn path_text(&self) -> String {
+        match self {
+            PanelLocation::Local(dir) => dir.to_string_lossy().into_owned(),
+            PanelLocation::Virtual(at) => virtual_text(at),
+        }
+    }
+
+    /// The location as text to show. Inside an archive, whose names come
+    /// from whoever made it, control and bidirectional characters are
+    /// escaped ([`escape_for_display`]); a folder on disk is shown as it
+    /// always was.
+    pub(crate) fn display_text(&self) -> String {
+        match self {
+            PanelLocation::Local(dir) => dir.display().to_string(),
+            PanelLocation::Virtual(at) => escape_for_display(&virtual_text(at)),
+        }
+    }
+
+    /// A short name to show, for a tab: the last component (the archive's
+    /// own name at its root), or the whole location when there is none.
+    pub(crate) fn label(&self) -> String {
+        let name = match self {
+            PanelLocation::Local(_) => self.file_name().map(Cow::into_owned),
+            PanelLocation::Virtual(at) => at
+                .inner()
+                .file_name()
+                .or_else(|| at.mount().parent().and_then(|c| c.inner().file_name()))
+                .map(escape_for_display),
+        };
+        name.unwrap_or_else(|| self.display_text())
+    }
+
+    /// What `session.json` remembers for a tab here with the cursor on
+    /// `cursor`: its format holds folders on disk only, so a tab inside an
+    /// archive is remembered at the folder holding the (outermost) archive,
+    /// with the cursor on it. Only for the session: an action must refuse
+    /// instead ([`require_local`]).
+    pub(crate) fn session_place(self, cursor: Option<String>) -> (PathBuf, Option<String>) {
+        let at = match self {
+            PanelLocation::Local(dir) => return (dir, cursor),
+            PanelLocation::Virtual(at) => at,
+        };
+        let mut container = &at;
+        while let Some(parent) = container.mount().parent() {
+            container = parent;
+        }
+        let Some(archive) = local_path(container) else {
+            // On a remote machine: nothing on disk to come back to.
+            return (PathBuf::from("/"), None);
+        };
+        let name = container.inner().file_name().map(str::to_string);
+        match archive.parent() {
+            Some(folder) => (folder.to_path_buf(), name),
+            None => (archive, None),
+        }
+    }
+
+    /// The breadcrumb for this location: each segment's label, ready to
+    /// show, and where clicking it goes.
+    pub(crate) fn segments(&self) -> Vec<(String, PanelLocation)> {
+        match self {
+            PanelLocation::Local(dir) => local_segments(dir),
+            PanelLocation::Virtual(at) => virtual_segments(at),
+        }
+    }
+}
+
+fn local_segments(dir: &Path) -> Vec<(String, PanelLocation)> {
+    use std::path::Component;
+    let mut segments = Vec::new();
+    let mut so_far = PathBuf::new();
+    for component in dir.components() {
+        let label = match component {
+            Component::RootDir => "/".to_string(),
+            Component::Normal(name) => name.to_string_lossy().into_owned(),
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => continue,
+        };
+        so_far.push(component);
+        segments.push((label, PanelLocation::Local(so_far.clone())));
+    }
+    segments
+}
+
+/// The archive's own segments, its last one leading to the archive's root
+/// (not to the archive file, which is no folder), then one per folder
+/// inside it.
+fn virtual_segments(at: &VPath) -> Vec<(String, PanelLocation)> {
+    let mut up = Vec::new();
+    let mut here = at.clone();
+    while let Some(parent) = here.parent() {
+        let label = here
+            .inner()
+            .file_name()
+            .map(escape_for_display)
+            .unwrap_or_default();
+        up.push((label, PanelLocation::Virtual(here)));
+        here = parent;
+    }
+    let mut segments = match here.mount().parent() {
+        Some(container) => match local_path(container) {
+            Some(archive) => local_segments(&archive)
+                .into_iter()
+                .map(|(label, target)| (escape_for_display(&label), target))
+                .collect(),
+            None => virtual_segments(container),
+        },
+        None => vec![(
+            escape_for_display(&here.to_string()),
+            PanelLocation::Virtual(here.clone()),
+        )],
+    };
+    if here.mount().is_nested()
+        && let Some(last) = segments.last_mut()
+    {
+        last.1 = PanelLocation::Virtual(here);
+    }
+    segments.extend(up.into_iter().rev());
+    segments
+}
+
+/// `vpath` as a path on disk, or `None` when it is not on the local
+/// filesystem: the mount decides, never the look of the inner path.
+fn local_path(vpath: &VPath) -> Option<PathBuf> {
+    (*vpath.mount() == MountId::local()).then(|| {
+        let mut path = PathBuf::from("/");
+        path.extend(vpath.inner().components());
+        path
+    })
+}
+
+/// `/home/u/a.zip/docs` for `docs` inside `/home/u/a.zip`; the URI for a
+/// place that is not on this machine.
+fn virtual_text(at: &VPath) -> String {
+    let Some(container) = at.mount().parent() else {
+        return if *at.mount() == MountId::local() {
+            at.inner().as_str().to_string()
+        } else {
+            at.to_string()
+        };
+    };
+    let mut text = virtual_text(container);
+    if !at.inner().is_root() {
+        text.push_str(at.inner().as_str());
+    }
+    text
+}
+
+/// `text` with every control character, line separator and bidirectional
+/// formatting character written out (`\n`, `\u{202e}`), so that a hostile
+/// name can neither break the line nor display as a different one.
+pub(crate) fn escape_for_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = c.is_control()
+            || matches!(
+                c,
+                '\u{61c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            );
+        if hidden {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// An action that needs a folder on disk, for the notice that refuses it
+/// elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalAction {
+    CopyFrom,
+    MoveFrom,
+    CopyInto,
+    MoveInto,
+    Delete,
+    CreateFolder,
+    Rename,
+    LinkTo,
+    LinkInto,
+    Attributes,
+    CopyFilesToClipboard,
+    CutFilesToClipboard,
+    Paste,
+    Open,
+    View,
+    RunCommand,
+    InsertName,
+    Search,
+    TreeView,
+    Bookmark,
+    UnmountDrive,
+}
+
+impl LocalAction {
+    /// The notice: one whole message per action, ready to become Fluent
+    /// messages (T-9.1.14).
+    fn refusal(self) -> &'static str {
+        match self {
+            Self::CopyFrom | Self::Open | Self::CopyFilesToClipboard => {
+                "Copying out of archives isn\u{2019}t available yet."
+            }
+            Self::MoveFrom | Self::CutFilesToClipboard => {
+                "Files can\u{2019}t be moved out of an archive."
+            }
+            Self::CopyInto | Self::MoveInto | Self::Paste => {
+                "Files can\u{2019}t be added to an archive."
+            }
+            Self::Delete => "Files can\u{2019}t be deleted from an archive.",
+            Self::CreateFolder => "Folders can\u{2019}t be created in an archive.",
+            Self::Rename => "Files can\u{2019}t be renamed in an archive.",
+            Self::LinkTo => "Links can\u{2019}t point into an archive.",
+            Self::LinkInto => "Links can\u{2019}t be created in an archive.",
+            Self::Attributes => "Attributes can\u{2019}t be changed in an archive.",
+            Self::View => "Viewing files in archives isn\u{2019}t available yet.",
+            Self::RunCommand => "Commands can\u{2019}t run inside an archive.",
+            Self::InsertName => {
+                "Names from an archive can\u{2019}t be used in the command line: commands \
+                 can\u{2019}t reach them."
+            }
+            Self::Search => "Searching in archives isn\u{2019}t available yet.",
+            Self::TreeView => "The tree view isn\u{2019}t available in an archive.",
+            Self::Bookmark => "Folders in archives can\u{2019}t be bookmarked yet.",
+            Self::UnmountDrive => "Leave the archive before unmounting or ejecting its drive.",
+        }
+    }
+}
+
+/// Marks the refusal notice, so that a repeated key replaces it rather
+/// than stacking another.
+struct RefusalNotice;
+
+/// The last action refused, for tests: a notice's text cannot be read back.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct LastRefusal(pub(crate) Option<LocalAction>);
+
+#[cfg(test)]
+impl gpui::Global for LastRefusal {}
+
+/// The folder on disk `action` works in, or `None` after a notice saying
+/// why `action` is not possible at `location`. Every refusal goes through
+/// here.
+pub(crate) fn require_local(
+    location: &PanelLocation,
+    action: LocalAction,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<PathBuf> {
+    if let Some(dir) = location.local_dir() {
+        return Some(dir.to_path_buf());
+    }
+    #[cfg(test)]
+    cx.set_global(LastRefusal(Some(action)));
+    window.push_notification(
+        Notification::info(action.refusal()).id::<RefusalNotice>(),
+        cx,
+    );
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use super::*;
+
+    fn at(uri: &str) -> PanelLocation {
+        PanelLocation::Virtual(uri.parse().unwrap())
+    }
+
+    #[test]
+    fn a_virtual_location_has_no_path_and_equals_none() {
+        let hosts = at("zip:file:///a.zip!/etc");
+        assert_eq!(hosts.local_dir(), None);
+        assert!(hosts != *Path::new("/etc"));
+        assert!(hosts != PathBuf::from("/a.zip/etc"));
+        assert_ne!(hosts, PanelLocation::Local("/etc".into()));
+        for step in [hosts.join("x"), hosts.parent()] {
+            assert!(step.unwrap().is_virtual());
+        }
+        assert_eq!(hosts.parent().unwrap().parent(), None, "the archive's root");
+    }
+
+    #[test]
+    fn a_folder_that_is_not_utf8_survives_every_step() {
+        let dir = PathBuf::from(OsStr::from_bytes(b"/tmp/caf\xe9"));
+        let location = PanelLocation::from(dir.clone());
+        assert_eq!(location.local_dir(), Some(dir.as_path()));
+        let sub = location.join("sub").unwrap();
+        assert_eq!(sub.local_dir(), Some(dir.join("sub").as_path()));
+        assert_eq!(sub.parent(), Some(location.clone()));
+        assert_eq!(location.segments().last().unwrap().1, location);
+        assert_eq!(location.session_place(None), (dir, None));
+    }
+
+    #[test]
+    fn join_takes_relative_names_but_never_climbs_out() {
+        let docs = at("zip:file:///a.zip!/docs");
+        assert_eq!(
+            docs.join("sub/b.txt"),
+            Some(at("zip:file:///a.zip!/docs/sub/b.txt"))
+        );
+        for bad in ["..", "../x", "sub/../../x", "", ".", "/etc", "a//b"] {
+            assert_eq!(docs.join(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn text_reads_as_a_path_through_the_archive() {
+        let nested = at("zip:zip:file:///u/a.zip!/in/b.zip!/docs");
+        assert_eq!(nested.path_text(), "/u/a.zip/in/b.zip/docs");
+        assert_eq!(nested.label(), "docs");
+        let root = at("zip:file:///u/a.zip!/");
+        assert_eq!(root.display_text(), "/u/a.zip");
+        assert_eq!(root.label(), "a.zip");
+        assert_eq!(
+            at("sftp://host/srv/logs").path_text(),
+            "sftp://host/srv/logs"
+        );
+    }
+
+    #[test]
+    fn shown_text_escapes_control_and_bidi_characters() {
+        let hostile = PanelLocation::Virtual(
+            "zip:file:///u/a.zip!/"
+                .parse::<VPath>()
+                .unwrap()
+                .join("ev\u{202e}gpj\n\u{2067}\u{7f}caf\u{e9}")
+                .unwrap(),
+        );
+        let shown = "ev\\u{202e}gpj\\n\\u{2067}\\u{7f}caf\u{e9}";
+        assert_eq!(hostile.label(), shown);
+        assert_eq!(hostile.display_text(), format!("/u/a.zip/{shown}"));
+        assert_eq!(hostile.segments().last().unwrap().0, shown);
+        assert!(hostile.path_text().contains('\u{202e}'), "copied as it is");
+        assert_eq!(
+            PanelLocation::Local("/a\u{202e}b".into()).display_text(),
+            "/a\u{202e}b",
+            "folders on disk are shown as before"
+        );
+    }
+
+    #[test]
+    fn segments_lead_through_the_archive() {
+        let segments = at("zip:zip:file:///u/a.zip!/in/b.zip!/docs").segments();
+        let expected = [
+            ("/", PanelLocation::Local("/".into())),
+            ("u", PanelLocation::Local("/u".into())),
+            ("a.zip", at("zip:file:///u/a.zip!/")),
+            ("in", at("zip:file:///u/a.zip!/in")),
+            ("b.zip", at("zip:zip:file:///u/a.zip!/in/b.zip!/")),
+            ("docs", at("zip:zip:file:///u/a.zip!/in/b.zip!/docs")),
+        ];
+        assert_eq!(segments.len(), expected.len());
+        for ((label, target), (want_label, want)) in segments.iter().zip(expected) {
+            assert_eq!(label, want_label);
+            assert_eq!(*target, want);
+        }
+        let remote = at("sftp://host/srv").segments();
+        assert_eq!(remote.last(), Some(&("srv".into(), at("sftp://host/srv"))));
+        assert_eq!(remote.len(), 2);
+    }
+
+    #[test]
+    fn the_session_remembers_the_outermost_archive() {
+        let nested = at("zip:zip:file:///u/a.zip!/in/b.zip!/docs");
+        assert_eq!(
+            nested.session_place(Some("x".into())),
+            ("/u".into(), Some("a.zip".into()))
+        );
+        let local = PanelLocation::Local("/u".into());
+        assert_eq!(
+            local.session_place(Some("x".into())),
+            ("/u".into(), Some("x".into()))
+        );
+        assert_eq!(
+            at("sftp://host/srv").session_place(Some("x".into())),
+            ("/".into(), None)
+        );
+    }
+}

@@ -65,6 +65,7 @@ use gpui::{
 
 use duet_meta::run::{Interrupt, OutputTail, RunControl, RunEvent};
 
+use crate::location::{LocalAction, PanelLocation};
 use crate::path_bar::{HINT_VISIBLE, common_prefix, cycle_index, scroll_hint_window};
 use crate::workspace::{PanelSide, Workspace};
 
@@ -254,6 +255,12 @@ pub(crate) fn resolve_cd_target(
         }
     }
     Some(out)
+}
+
+/// Whether a `cd` target is the same whatever folder it is typed in: none
+/// (home), `~`, `~/x` or an absolute path.
+fn cd_is_absolute(arg: Option<&str>) -> bool {
+    arg.is_none_or(|arg| arg == "~" || arg.starts_with("~/") || arg.starts_with('/'))
 }
 
 /// Splits a line into the text before the token being completed and the
@@ -909,11 +916,11 @@ impl CommandLineState {
         }
     }
 
-    /// The active panel's directory and cursor entry, from the workspace.
+    /// The active panel's location and cursor entry, from the workspace.
     fn panel_context(
         &self,
         cx: &mut Context<Self>,
-    ) -> Option<(PanelSide, PathBuf, Option<String>)> {
+    ) -> Option<(PanelSide, PanelLocation, Option<String>)> {
         self.workspace
             .update(cx, |ws, cx| ws.command_line_context(cx))
             .ok()
@@ -945,18 +952,36 @@ impl CommandLineState {
             }
             return;
         }
-        let Some((side, cwd, _)) = self.panel_context(cx) else {
+        let Some((side, location, _)) = self.panel_context(cx) else {
             return;
         };
+        let cd = parse_cd(&line);
+        // A command needs a folder on disk to run in. Inside an archive
+        // there is none, and running it in the archive's own folder could
+        // hit a different file of the same name: only a `cd` that does not
+        // depend on where the panel is goes ahead. The line stays typed.
+        let cwd = location.local_dir().map(Path::to_path_buf);
+        if cwd.is_none()
+            && !cd
+                .as_ref()
+                .is_some_and(|arg| cd_is_absolute(arg.as_deref()))
+        {
+            let _ = self.workspace.update(cx, |ws, cx| {
+                ws.require_local(side, LocalAction::RunCommand, window, cx)
+            });
+            return;
+        }
         self.history.push(&line);
         self.recall.reset();
         self.completion = None;
         self.persist_history();
         self.set_text(String::new(), window, cx);
 
-        if let Some(arg) = parse_cd(&line) {
+        if let Some(arg) = cd {
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            match resolve_cd_target(arg.as_deref(), &cwd, home.as_deref()) {
+            // Without a folder the target is absolute, so `/` is not used.
+            let base = cwd.as_deref().unwrap_or(Path::new("/"));
+            match resolve_cd_target(arg.as_deref(), base, home.as_deref()) {
                 Some(target) => {
                     let _ = self.workspace.update(cx, |ws, cx| {
                         ws.navigate_panel_to_path(side, target, window, cx);
@@ -968,6 +993,9 @@ impl CommandLineState {
             return;
         }
 
+        let Some(cwd) = cwd else {
+            return;
+        };
         if in_terminal {
             let plan = duet_meta::LaunchPlan {
                 argv: vec![self.shell.clone(), "-c".to_string(), line.clone()],
@@ -1413,14 +1441,19 @@ impl CommandLineState {
             return;
         }
         let line = self.value(cx);
-        let Some((_, cwd, _)) = self.panel_context(cx) else {
+        let Some((_, location, _)) = self.panel_context(cx) else {
+            return;
+        };
+        // Names are completed from folders on disk; inside an archive
+        // there is nothing to complete against.
+        let Some(cwd) = location.local_dir() else {
             return;
         };
         let (head, token, is_first) = split_last_token(&line);
         let head = head.to_string();
         let token = shell_unquote(token);
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let (dir, dir_text, prefix) = split_token_path(&token, &cwd, home.as_deref());
+        let (dir, dir_text, prefix) = split_token_path(&token, cwd, home.as_deref());
         let want_commands = is_first && !token.contains('/');
         let command_prefix = prefix.clone();
         let (tx, rx) = tokio::sync::oneshot::channel::<Vec<Candidate>>();

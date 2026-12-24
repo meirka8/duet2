@@ -3,9 +3,9 @@
 //! listing.
 //!
 //! It is a fed listing ([`FedListing`], [`FedKind::Branch`]): entries are
-//! named by their path relative to `current_dir` (`sub/dir/file.txt`), so
+//! named by their path relative to `location` (`sub/dir/file.txt`), so
 //! F3/F4/F5/F6/F8, Enter, the clipboard and "Open With" act on the real
-//! files through the same `current_dir.join(name)` every listing uses --
+//! files through the same `location.join(name)` every listing uses --
 //! with the folders in between checked before any operation is planned
 //! (`crate::flat_source`). Like TC's default, only files (and links,
 //! devices, ...) are listed; directories are walked into, not shown.
@@ -207,7 +207,7 @@ impl FileTable {
                 .delegate()
                 .cursor_entry_name()
                 .and_then(|name| name.split('/').next().map(str::to_string));
-            let dir = self.current_dir.clone();
+            let dir = self.location.clone();
             self.navigate_in_place(dir, false, back, cx);
             return;
         }
@@ -332,13 +332,16 @@ impl FileTable {
         cursor_fallback: Vec<String>,
         cx: &mut Context<Self>,
     ) {
+        // The walk reads folders on disk; inside an archive there is none.
+        let Some(root) = self.local_dir().map(std::path::Path::to_path_buf) else {
+            return;
+        };
         self.cancel_dir_sizes(cx);
         self.exit_quick_search(cx);
         if self.view_mode == ViewMode::Tree {
             let back = self.list_mode;
             self.set_view_mode(back, cx);
         }
-        let root = self.current_dir.clone();
         // A walk still running for an earlier start stops here.
         self.branch = None;
         self.fed = Some(FedListing {

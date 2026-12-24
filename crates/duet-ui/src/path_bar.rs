@@ -115,10 +115,11 @@ pub(crate) fn scroll_hint_window(window_start: usize, selected: usize, visible: 
     }
 }
 
+use crate::location::PanelLocation;
 use crate::workspace::{PanelSide, Workspace};
 
 /// Breadcrumb click handler: called with the clicked segment's target.
-pub(crate) type SegmentHandler = Rc<dyn Fn(&Path, &mut Window, &mut App)>;
+pub(crate) type SegmentHandler = Rc<dyn Fn(&PanelLocation, &mut Window, &mut App)>;
 /// "Start editing" handler: the header's empty area or its pencil.
 pub(crate) type EditHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -126,36 +127,19 @@ pub(crate) type EditHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Segment {
     pub label: String,
-    pub target: PathBuf,
+    pub target: PanelLocation,
 }
 
-/// Splits `dir` into breadcrumb segments: a leading `/` segment for the
-/// root, then one per component, each carrying the ancestor path it stands
-/// for. A relative path (which a panel should never hold, but `PathBuf`
-/// allows) simply has no root segment.
-pub(crate) fn breadcrumb_segments(dir: &Path) -> Vec<Segment> {
-    let mut segments = Vec::new();
-    let mut so_far = PathBuf::new();
-    for component in dir.components() {
-        match component {
-            Component::RootDir => {
-                so_far.push("/");
-                segments.push(Segment {
-                    label: "/".to_string(),
-                    target: so_far.clone(),
-                });
-            }
-            Component::Normal(name) => {
-                so_far.push(name);
-                segments.push(Segment {
-                    label: name.to_string_lossy().into_owned(),
-                    target: so_far.clone(),
-                });
-            }
-            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {}
-        }
-    }
-    segments
+/// Splits `location` into breadcrumb segments: a leading `/` segment for
+/// the root, then one per component, each carrying the ancestor it stands
+/// for -- through an archive too ([`PanelLocation::segments`]).
+pub(crate) fn breadcrumb_segments(location: impl Into<PanelLocation>) -> Vec<Segment> {
+    location
+        .into()
+        .segments()
+        .into_iter()
+        .map(|(label, target)| Segment { label, target })
+        .collect()
 }
 
 /// Keeps the *tail* of `segments` that fits a rough character budget
@@ -292,14 +276,20 @@ pub(crate) fn split_parent_prefix(text: &str) -> Option<(PathBuf, String)> {
     Some((parent.to_path_buf(), prefix.to_string()))
 }
 
+/// A relative path was typed while the panel is inside an archive.
+struct RelativeInArchive;
+
+/// What the path bar shows for [`RelativeInArchive`].
+const RELATIVE_IN_ARCHIVE: &str = "Type a full path: relative paths don\u{2019}t work in archives.";
+
 /// A path bar in its *editing* face, owned by `Workspace` while open
 /// (`Workspace::path_bar`), one at a time -- opening it on the other panel
 /// closes this one first.
 pub(crate) struct PathBarState {
     side: PanelSide,
-    /// The directory the bar opened on: what relative entries resolve
-    /// against, and what `Esc` leaves untouched.
-    current: PathBuf,
+    /// Where the panel was when the bar opened: what relative entries
+    /// resolve against, and what `Esc` leaves untouched.
+    current: PanelLocation,
     input: Entity<InputState>,
     /// Ambiguous-Tab hint: the directory names the last completion attempt
     /// found. Cleared on every edit.
@@ -330,13 +320,13 @@ pub(crate) struct PathBarState {
 impl PathBarState {
     pub(crate) fn new(
         side: PanelSide,
-        current: PathBuf,
+        current: PanelLocation,
         workspace: WeakEntity<Workspace>,
         tokio_handle: tokio::runtime::Handle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial = current.to_string_lossy().into_owned();
+        let initial = current.path_text();
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("Type a directory path");
             state.set_value(initial.clone(), window, cx);
@@ -476,13 +466,37 @@ impl PathBarState {
         let _ = workspace.update(cx, |workspace, cx| workspace.close_path_bar(window, cx));
     }
 
+    /// What [`expand_path`] resolves `typed` against: the panel's folder.
+    /// An archive is no folder on disk, so there only an entry that does
+    /// not depend on it (absolute, `~`, empty) resolves, and `Err` refuses
+    /// a relative one.
+    fn expand_base(&self, typed: &str) -> Result<&Path, RelativeInArchive> {
+        let typed = typed.trim();
+        match self.current.local_dir() {
+            Some(dir) => Ok(dir),
+            None if typed.is_empty()
+                || typed == "~"
+                || typed.starts_with("~/")
+                || typed.starts_with('/') =>
+            {
+                Ok(Path::new("/"))
+            }
+            None => Err(RelativeInArchive),
+        }
+    }
+
     /// `Enter`: resolve what was typed ([`expand_path`]), check off the UI
     /// thread that it is a directory, then navigate the panel and close --
     /// or keep the bar open with a notice saying why not.
     pub(crate) fn confirm(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.value(cx);
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let Some(target) = expand_path(&typed, &self.current, home.as_deref()) else {
+        let Ok(base) = self.expand_base(&typed) else {
+            self.error = Some(RELATIVE_IN_ARCHIVE.to_string());
+            cx.notify();
+            return;
+        };
+        let Some(target) = expand_path(&typed, base, home.as_deref()) else {
             self.cancel(_window, cx);
             return;
         };
@@ -526,7 +540,10 @@ impl PathBarState {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         // Complete against the expanded form, so `~/Doc<Tab>` works, but
         // keep `~` in what the user sees only if nothing was completed.
-        let Some(expanded) = expand_path(&typed, &self.current, home.as_deref()) else {
+        let Ok(base) = self.expand_base(&typed) else {
+            return;
+        };
+        let Some(expanded) = expand_path(&typed, base, home.as_deref()) else {
             return;
         };
         let expanded_text = if typed.ends_with('/') && expanded.as_os_str() != "/" {
@@ -654,7 +671,7 @@ const BREADCRUMB_CHAR_BUDGET: usize = 72;
 /// back to the root's own listing.
 pub(crate) fn breadcrumb_header(
     side: PanelSide,
-    dir: &Path,
+    location: PanelLocation,
     badge: Option<SharedString>,
     tokens: &TokenPalette,
     on_segment: SegmentHandler,
@@ -664,7 +681,7 @@ pub(crate) fn breadcrumb_header(
         PanelSide::Left => "left",
         PanelSide::Right => "right",
     };
-    let segments = elide_segments(&breadcrumb_segments(dir), BREADCRUMB_CHAR_BUDGET);
+    let segments = elide_segments(&breadcrumb_segments(location), BREADCRUMB_CHAR_BUDGET);
     let accent = tokens.color.accent;
     let muted = tokens.color.statusbar_fg;
     let hover_bg = tokens.color.tab_active_bg;
@@ -698,7 +715,7 @@ pub(crate) fn breadcrumb_header(
                         })
                         .child(SharedString::from(segment.label)),
                 )
-                .when(!is_last && segment.target.as_os_str() != "/", |this| {
+                .when(!is_last && segment.target != *Path::new("/"), |this| {
                     this.child(div().text_color(muted).child("/"))
                 })
         }))
@@ -737,7 +754,7 @@ mod tests {
     fn seg(label: &str, target: &str) -> Segment {
         Segment {
             label: label.to_string(),
-            target: PathBuf::from(target),
+            target: PathBuf::from(target).into(),
         }
     }
 

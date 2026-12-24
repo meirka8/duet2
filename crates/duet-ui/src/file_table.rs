@@ -40,6 +40,7 @@
 //! Caching an owned `SharedString` per name once, alongside size/date,
 //! avoids both the leak and any unsafe lifetime extension.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -86,6 +87,7 @@ use crate::live_refresh::{
     ListFailure, ListingFingerprint, LiveEvent, PanelWatch, PendingChanges, RefreshThrottle,
     ThrottleStep,
 };
+use crate::location::{LocalAction, PanelLocation, require_local};
 use crate::tree_view::{EnterHandler, TreeView};
 use crate::view_mode::{
     BRIEF_COLUMN_WIDTH, BRIEF_ROW_HEIGHT, BriefGeometry, GridGeometry, THUMB_CELL_HEIGHT,
@@ -471,7 +473,7 @@ pub struct FileTableDelegate {
     /// Whether to show a synthetic ".." row above every real entry
     /// (T-4.3.1's parent-directory navigation affordance) -- `false` at
     /// the filesystem root, where there's nowhere to go up to. This
-    /// delegate deliberately doesn't know `current_dir` itself (that
+    /// delegate deliberately doesn't know `location` itself (that
     /// lives on `FileTable`, the one thing that changes across
     /// navigation); `FileTable::navigate_to`/`FileTable::new` compute it
     /// and push it in via [`Self::set_has_parent_row`] whenever the
@@ -1114,7 +1116,7 @@ impl FileTableDelegate {
     }
 
     /// See the `has_parent_row` field's doc comment. Called by
-    /// `FileTable::navigate_to`/`FileTable::new` whenever `current_dir`
+    /// `FileTable::navigate_to`/`FileTable::new` whenever `location`
     /// changes; leaving the pseudo-row (clearing `cursor_on_parent`) if
     /// it's no longer showing (moving to the filesystem root) rather than
     /// leaving the cursor stuck nowhere real.
@@ -1156,7 +1158,7 @@ impl FileTableDelegate {
     /// Test-only: exposes the installed handler so `panel.rs`'s tests can
     /// invoke `Panel::add_tab_entry`'s *real* production closure directly
     /// -- its actual business logic (resolve a name against
-    /// `current_dir`, open a new tab, make it active) is what's worth
+    /// `location`, open a new tab, make it active) is what's worth
     /// testing, not which exact pixel `gpui-component`'s `Table` maps to
     /// a given row, which is that crate's own concern to get right.
     #[cfg(test)]
@@ -3563,13 +3565,13 @@ pub fn bind_file_table_keys(cx: &mut App) {
 pub struct FileTable {
     state: Entity<TableState<FileTableDelegate>>,
     focus_handle: FocusHandle,
-    /// The directory this panel is currently showing -- `navigate_to`
-    /// (T-4.3.1) is the only thing that changes it after construction.
-    current_dir: PathBuf,
+    /// Where this panel is -- `navigate_to` (T-4.3.1) is the only thing
+    /// that changes it after construction.
+    location: PanelLocation,
     /// The volume's free/total space as of the last successful query
     /// (T-4.2.7's free-space indicator), or `None` until
     /// `spawn_volume_stats_load` finishes at least once. Refreshed
-    /// whenever `current_dir` changes -- there's no mount-change *event*
+    /// whenever `location` changes -- there's no mount-change *event*
     /// to react to yet (no filesystem-watcher-driven mount table exists),
     /// so "the directory changed" is the practical proxy for "the volume
     /// might have changed" until real multi-mount navigation lands.
@@ -3583,8 +3585,8 @@ pub struct FileTable {
     /// on every ordinary navigation (entering a directory, going to the
     /// parent/root/home); `history_back`/`history_forward` themselves move
     /// between the two stacks without disturbing either past that.
-    history_back: Vec<PathBuf>,
-    history_forward: Vec<PathBuf>,
+    history_back: Vec<PanelLocation>,
+    history_forward: Vec<PanelLocation>,
     /// T-4.3.2's tab lock (`tab.lock`, *without* `tab.lock_dir_change`):
     /// when `Some`, `navigate_to` hands off to this callback instead of
     /// navigating in place -- see `navigate_to`'s doc comment. `None` for
@@ -3600,7 +3602,7 @@ pub struct FileTable {
     /// changes allowed, set by `Panel` ([`Self::set_lock_root`]). `Ctrl+\`
     /// (`nav.root`) goes there instead of to `/`, as TC's "\" does on
     /// such a tab. `None` on every other tab.
-    lock_root: Option<PathBuf>,
+    lock_root: Option<PanelLocation>,
     /// FR-NAV-13's idle-timeout duration (`settings.toml`'s
     /// `navigation.quick_search_idle_timeout_ms`, default 1200ms) -- read
     /// once from settings, same as `mouse_mode`/`quick_search_default_mode`.
@@ -3632,9 +3634,9 @@ pub struct FileTable {
     /// T-5.3.3: the `CutMarks` generation and directory the delegate's
     /// cut-name set was last synced for, and whether the listing was a
     /// fed one (T-5.3.7) -- see `render`.
-    cut_sync: (u64, PathBuf, bool),
+    cut_sync: (u64, PanelLocation, bool),
     /// T-5.3.7: set while this tab shows a fed search result set instead
-    /// of `current_dir`'s own listing -- see [`FedListing`].
+    /// of `location`'s own listing -- see [`FedListing`].
     fed: Option<FedListing>,
     /// T-6.1.13: the branch view's walk, while this tab shows one (with
     /// `fed` set to [`FedKind::Branch`]). Dropping it stops the walk.
@@ -3655,7 +3657,7 @@ pub struct FileTable {
     /// `(dev, ino, mtime)` does not change when a file deep inside it
     /// grows, so Space always walks afresh, as TC does.
     dir_size_queue: Option<DirSizeQueue>,
-    /// T-3.2.5: following changes other programs make to `current_dir`.
+    /// T-3.2.5: following changes other programs make to `location`.
     live: LiveState,
 }
 
@@ -3718,21 +3720,21 @@ struct LiveState {
 }
 
 /// T-5.3.7's "feed to panel": a tab showing search results. Each entry is
-/// named by its path *relative to* `current_dir` (the search root), e.g.
-/// `src/main.rs`, so every `current_dir.join(name)` in this crate -- F5/F6/
+/// named by its path *relative to* `location` (the search root), e.g.
+/// `src/main.rs`, so every `location.join(name)` in this crate -- F5/F6/
 /// F8, Enter, F3, Ctrl+Q, the clipboard, "Open With", Shift+F6 -- resolves
 /// a fed entry exactly as it resolves a listed one, with no second code
 /// path. What differs is only what would re-list the directory:
 ///
 /// - a reread (Ctrl+R, or the refresh after a finished job) re-stats the
 ///   fed entries in place, dropping the ones that are gone, instead of
-///   replacing them with `current_dir`'s listing ([`FileTable::reread_current_dir`]);
-/// - `..`/Backspace return to `current_dir`'s own listing rather than its
+///   replacing them with `location`'s listing ([`FileTable::reread_current_dir`]);
+/// - `..`/Backspace return to `location`'s own listing rather than its
 ///   parent (Total Commander's behaviour), and any other navigation leaves
 ///   the fed listing the ordinary way ([`FileTable::navigate_to`]).
 ///
 /// T-6.1.13's branch view (Ctrl+B) is a fed listing too, of every file
-/// below `current_dir`, streamed in by a walk ([`FedKind::Branch`]); see
+/// below `location`, streamed in by a walk ([`FedKind::Branch`]); see
 /// `file_table/branch.rs`.
 #[derive(Debug, Clone)]
 pub(crate) struct FedListing {
@@ -3747,7 +3749,7 @@ pub(crate) struct FedListing {
 pub(crate) enum FedKind {
     /// Search results fed to the panel (T-5.3.7).
     Search,
-    /// The branch view (T-6.1.13): every file below `current_dir`.
+    /// The branch view (T-6.1.13): every file below `location`.
     Branch,
 }
 
@@ -3755,22 +3757,22 @@ pub(crate) enum FedKind {
 /// `Rc`, not `Box`, because [`FileTable::navigate_to`] clones it out of
 /// `self` before calling it (so the call itself doesn't hold `self`
 /// borrowed) -- a `Box` can't be cheaply cloned, an `Rc` can.
-pub(crate) type LockedNavigationHandler = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+pub(crate) type LockedNavigationHandler = Rc<dyn Fn(PanelLocation, &mut Window, &mut App)>;
 
 /// T-4.3.8's middle-click "open in a new tab" gesture (this codebase's
 /// own reasonable default -- `design.md` gives no guidance on this
 /// specific mouse gesture, flagged as such in the PR). Takes the clicked
 /// entry's *name*, not a full `PathBuf` like [`LockedNavigationHandler`]
 /// -- `FileTableDelegate` (where the click is actually detected, inside
-/// `render_tr`) deliberately doesn't know `current_dir` (see
+/// `render_tr`) deliberately doesn't know `location` (see
 /// `has_parent_row`'s doc comment), so `Panel::add_tab_entry`'s handler
-/// resolves the name against the table's *current* `current_dir` itself,
+/// resolves the name against the table's *current* `location` itself,
 /// read fresh at click time through a captured `WeakEntity<FileTable>`
 /// -- not whatever directory the tab happened to be showing when the
 /// handler was first installed.
 pub(crate) type NewTabHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
-/// Fired by [`FileTable::navigate_to`] once `current_dir` actually changes
+/// Fired by [`FileTable::navigate_to`] once `location` actually changes
 /// -- deliberately *not* fired by ordinary cursor movement, selection, or
 /// sort/loading-state changes, all of which also call `cx.notify()` for
 /// their own reasons but don't represent "this tab is now showing a
@@ -4192,7 +4194,7 @@ impl FileTable {
     // eight names one level down.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        dir: PathBuf,
+        location: PanelLocation,
         tokio_handle: tokio::runtime::Handle,
         width_seed: Option<f32>,
         layout_store: Entity<ColumnLayoutStore>,
@@ -4226,8 +4228,8 @@ impl FileTable {
             });
         })
         .detach();
-        spawn_directory_load(
-            dir.clone(),
+        load_location(
+            &location,
             tokio_handle.clone(),
             state.clone(),
             restore.cursor_name,
@@ -4235,7 +4237,6 @@ impl FileTable {
             0,
             cx,
         );
-        spawn_volume_stats_load(dir.clone(), tokio_handle.clone(), 0, cx);
 
         // `duet_widgets::table::TableState` has its own built-in
         // click-to-select row/column tracking (`selected_row`/
@@ -4307,7 +4308,7 @@ impl FileTable {
         let mut this = Self {
             state,
             focus_handle,
-            current_dir: dir,
+            location,
             volume_stats: None,
             tokio_handle,
             history_back: Vec::new(),
@@ -4324,7 +4325,7 @@ impl FileTable {
             brief_scroll: ScrollHandle::new(),
             tree: None,
             grid_scrolled_cursor: None,
-            cut_sync: (u64::MAX, PathBuf::new(), false),
+            cut_sync: (u64::MAX, PanelLocation::Local(PathBuf::new()), false),
             fed: None,
             branch: None,
             branch_show_hidden: settings.branch_show_hidden,
@@ -4365,6 +4366,11 @@ impl FileTable {
         if self.view_mode == mode {
             return;
         }
+        // The tree shows folders on disk only: a tab inside an archive is
+        // never in it ([`Self::toggle_tree`] says so to the user).
+        if mode == ViewMode::Tree && self.location.is_virtual() {
+            return;
+        }
         if mode.is_list() {
             self.list_mode = mode;
         }
@@ -4372,11 +4378,12 @@ impl FileTable {
         self.grid_scrolled_cursor = None;
         if mode == ViewMode::Tree {
             self.ensure_tree(cx);
-            let dir = self.current_dir.clone();
-            if let Some(tree) = &self.tree {
+            if let Some(tree) = &self.tree
+                && let Some(dir) = self.location.local_dir()
+            {
                 tree.update(cx, |tree, cx| {
                     tree.reset();
-                    tree.reveal(&dir, cx);
+                    tree.reveal(dir, cx);
                 });
             }
         }
@@ -4405,7 +4412,7 @@ impl FileTable {
             let _ = weak.update(app, |this, cx| {
                 let back = this.list_mode;
                 this.set_view_mode(back, cx);
-                this.navigate_to(path, true, None, window, cx);
+                this.navigate_to(path.into(), true, None, window, cx);
             });
         });
         let tokio_handle = self.tokio_handle.clone();
@@ -4792,19 +4799,19 @@ impl FileTable {
     /// with `Some(..)` when a tab is locked without `lock_dir_change`, and
     /// with `None` to unlock it (or to allow in-place navigation again
     /// under `lock_dir_change`).
-    pub fn set_locked_navigation(&mut self, handler: Option<LockedNavigationHandler>) {
+    pub(crate) fn set_locked_navigation(&mut self, handler: Option<LockedNavigationHandler>) {
         self.locked_navigation = handler;
     }
 
     /// See the `lock_root` field's doc comment.
-    pub(crate) fn set_lock_root(&mut self, root: Option<PathBuf>) {
+    pub(crate) fn set_lock_root(&mut self, root: Option<PanelLocation>) {
         self.lock_root = root;
     }
 
     /// See [`NewTabHandler`]'s doc comment. `Panel::add_tab_entry` calls
     /// this once, right after constructing the table -- the handler it
     /// builds captures this same table's own `WeakEntity` (to resolve a
-    /// click's target name against `current_dir` at click time), so it
+    /// click's target name against `location` at click time), so it
     /// can only be built once the table already exists.
     pub(crate) fn set_new_tab_handler(
         &mut self,
@@ -4825,24 +4832,64 @@ impl FileTable {
 
     /// The directory this panel is currently showing. See the field's doc
     /// comment.
-    pub fn current_dir(&self) -> &std::path::Path {
-        &self.current_dir
+    pub(crate) fn location(&self) -> &PanelLocation {
+        &self.location
+    }
+
+    /// [`PanelLocation::local_dir`] of [`Self::location`]: `None` inside an
+    /// archive.
+    pub(crate) fn local_dir(&self) -> Option<&Path> {
+        self.location.local_dir()
+    }
+
+    /// Puts the panel at `location` with `entries` listed, as if an archive
+    /// had been opened there.
+    #[cfg(test)]
+    pub(crate) fn show_virtual_for_test(
+        &mut self,
+        location: PanelLocation,
+        entries: &[(&str, EntryKind)],
+        cx: &mut Context<Self>,
+    ) {
+        assert!(location.is_virtual());
+        self.navigate_in_place(location, true, None, cx);
+        self.state.update(cx, |state, cx| {
+            let mut model = DirectoryModel::new();
+            for (name, kind) in entries {
+                model
+                    .entries_mut()
+                    .push(name, &duet_types::Metadata::minimal(*kind));
+            }
+            model.set_sort_options(state.delegate().model().sort_options());
+            state.delegate_mut().set_model(model);
+            state.refresh(cx);
+            cx.notify();
+        });
+    }
+
+    /// The folder on disk this panel shows, for tests that never leave the
+    /// disk.
+    #[cfg(test)]
+    pub(crate) fn current_dir(&self) -> &Path {
+        self.local_dir().expect("the panel is inside an archive")
     }
 
     /// What TC's `cm_TransferLeft`/`cm_TransferRight` open in a panel:
     /// the directory under the cursor (the tree's cursor node in Tree
     /// view), or this panel's own directory when the cursor is on a file
     /// or on `..`.
-    pub(crate) fn transfer_dir(&self, cx: &App) -> PathBuf {
+    pub(crate) fn transfer_dir(&self, cx: &App) -> PanelLocation {
         if self.view_mode == ViewMode::Tree
             && let Some(tree) = &self.tree
         {
-            return tree.read(cx).cursor_path();
+            return tree.read(cx).cursor_path().into();
         }
-        match self.state.read(cx).delegate().cursor_dir_name() {
-            Some(name) => self.current_dir.join(name),
-            None => self.current_dir.clone(),
-        }
+        self.state
+            .read(cx)
+            .delegate()
+            .cursor_dir_name()
+            .and_then(|name| self.location.join(&name))
+            .unwrap_or_else(|| self.location.clone())
     }
 
     /// FR-NAV-02: tells the table whether its panel is the active one,
@@ -4968,8 +5015,10 @@ impl FileTable {
 
     /// The volume's free/total space as of the last successful query, or
     /// `None` before the first one completes. See the field's doc comment.
+    /// `None` inside an archive, where the figure of the folder shown
+    /// before says nothing.
     pub fn volume_stats(&self) -> Option<duet_vfs::VolumeStats> {
-        self.volume_stats
+        self.volume_stats.filter(|_| !self.location.is_virtual())
     }
 
     /// Moves the cursor by `delta` rows and scrolls it into view if (and
@@ -5075,17 +5124,23 @@ impl FileTable {
     /// that had to skip unreadable subdirectories shows "≥ size" and says
     /// so.
     fn toggle_selection_and_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.local_dir().map(Path::to_path_buf);
         let target = self.state.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
             delegate.toggle_cursor_selection();
-            let target = delegate.begin_cursor_dir_size();
+            // The size walk works on paths: inside an archive Space selects
+            // and nothing more.
+            let target = dir
+                .is_some()
+                .then(|| delegate.begin_cursor_dir_size())
+                .flatten();
             cx.notify();
             target
         });
-        let Some(DirSizeRequest { name, request }) = target else {
+        let (Some(DirSizeRequest { name, request }), Some(dir)) = (target, dir) else {
             return;
         };
-        let path = self.current_dir.join(&name);
+        let path = dir.join(&name);
         if let Err(err) = self.dir_size_queue() {
             self.state.update(cx, |state, cx| {
                 state.delegate_mut().finish_dir_size(request, None);
@@ -5632,7 +5687,7 @@ impl FileTable {
     }
 
     /// The core "change directory" primitive T-4.3.1's other navigation
-    /// methods build on: updates `current_dir`, flips the table to its
+    /// methods build on: updates `location`, flips the table to its
     /// loading state immediately (visual feedback while the new listing
     /// is in flight, same as the very first load), and re-spawns both
     /// background queries (`spawn_directory_load`/`spawn_volume_stats_load`)
@@ -5640,7 +5695,7 @@ impl FileTable {
     ///
     /// `push_history`: `true` for ordinary navigation (entering a
     /// directory, going to the parent/root/home) -- pushes the *previous*
-    /// `current_dir` onto `history_back` and clears `history_forward`,
+    /// `location` onto `history_back` and clears `history_forward`,
     /// browser-style. `false` for `navigate_history_back`/`_forward`
     /// themselves, which move between the two stacks directly instead of
     /// adding to either.
@@ -5680,11 +5735,11 @@ impl FileTable {
     /// `navigate_to` itself already handles for every other caller.
     pub(crate) fn navigate_to_path(
         &mut self,
-        dir: PathBuf,
+        dir: impl Into<PanelLocation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.navigate_to(dir, true, None, window, cx);
+        self.navigate_to(dir.into(), true, None, window, cx);
     }
 
     /// T-5.3.7's "go to file": opens `dir` with the cursor on `name` once
@@ -5697,13 +5752,13 @@ impl FileTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.navigate_to(dir, true, Some(name), window, cx);
+        self.navigate_to(dir.into(), true, Some(name), window, cx);
     }
 
-    /// Re-lists this table's own `current_dir` in place -- no history
-    /// entry (this isn't a navigation, `current_dir` doesn't change), and
+    /// Re-lists this table's own `location` in place -- no history
+    /// entry (this isn't a navigation, `location` doesn't change), and
     /// deliberately bypasses `navigate_to`'s locked-tab redirect: a
-    /// locked tab still needs to reflect what `current_dir` actually
+    /// locked tab still needs to reflect what `location` actually
     /// contains right now, since locking only guards against navigating
     /// *elsewhere*, not against seeing real, current content in place.
     /// T-5.2.1: called on both panels once a background copy/move job
@@ -5739,7 +5794,10 @@ impl FileTable {
             self.reread_fed_listing(keep_selection, cx);
             return;
         }
-        let dir = self.current_dir.clone();
+        // Inside an archive there is no folder to list again.
+        let Some(dir) = self.local_dir().map(Path::to_path_buf) else {
+            return;
+        };
         self.exit_quick_search(cx);
         cx.emit(FileTableEvent::DirectoryChanged);
         let generation = self
@@ -5848,7 +5906,7 @@ impl FileTable {
         self.live.throttle.is_dirty()
     }
 
-    /// Points the panel's watch at `current_dir` -- unless this tab is
+    /// Points the panel's watch at `location` -- unless this tab is
     /// hidden, live refresh is off, the tab shows a fed listing, or the
     /// directory was found unreadable -- and forgets changes reported for
     /// whatever was watched before. Its events arrive through
@@ -5861,14 +5919,18 @@ impl FileTable {
         if !self.live.enabled || !self.live.visible || self.fed.is_some() {
             return;
         }
-        if self.live.denied.as_deref() == Some(self.current_dir.as_path()) {
+        // Nothing on disk to watch inside an archive.
+        let Some(dir) = self.location.local_dir() else {
+            return;
+        };
+        if self.live.denied.as_deref() == Some(dir) {
             return;
         }
         let Some(watch) = &self.live.panel_watch else {
             return;
         };
-        watch.point_at(Some(self.current_dir.clone()), &self.tokio_handle);
-        self.live.watching = Some((self.current_dir.clone(), None));
+        watch.point_at(Some(dir.to_path_buf()), &self.tokio_handle);
+        self.live.watching = Some((dir.to_path_buf(), None));
         cx.notify();
     }
 
@@ -5917,7 +5979,7 @@ impl FileTable {
     /// watch whose directory was replaced, and runs a check that was
     /// waiting for it.
     fn listing_loaded(&mut self, dir: PathBuf, snap: ListingSnap, cx: &mut Context<Self>) {
-        let current = dir == self.current_dir;
+        let current = self.location == dir;
         self.live.listing = Some((dir, snap));
         let replaced = matches!(
             (snap.dir_id, self.live.watched_id),
@@ -5948,7 +6010,7 @@ impl FileTable {
             .live
             .listing
             .as_ref()
-            .filter(|(dir, _)| *dir == self.current_dir)
+            .filter(|(dir, _)| self.location == *dir)
             .map(|(_, snap)| *snap);
         let Some(shown) = shown.filter(|_| !full) else {
             self.verify_listing(cx);
@@ -5957,7 +6019,9 @@ impl FileTable {
         if shown.seq > seq {
             return;
         }
-        let dir = self.current_dir.clone();
+        let Some(dir) = self.local_dir().map(Path::to_path_buf) else {
+            return;
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let stat_dir = dir.clone();
         self.tokio_handle.spawn_blocking(move || {
@@ -5968,7 +6032,7 @@ impl FileTable {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.current_dir != dir || !this.live.visible {
+                if this.location != dir || !this.live.visible {
                     return;
                 }
                 match now {
@@ -5984,11 +6048,13 @@ impl FileTable {
         .detach();
     }
 
-    /// Lists `current_dir` off the UI thread and compares it with what the
+    /// Lists `location` off the UI thread and compares it with what the
     /// tab shows; a difference is a change (a reread), a vanished or
     /// unreadable directory is handled as such.
     fn verify_listing(&mut self, cx: &mut Context<Self>) {
-        let dir = self.current_dir.clone();
+        let Some(dir) = self.local_dir().map(Path::to_path_buf) else {
+            return;
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let list_dir = dir.clone();
         self.tokio_handle.spawn(async move {
@@ -6002,7 +6068,7 @@ impl FileTable {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.current_dir != dir || !this.live.visible {
+                if this.location != dir || !this.live.visible {
                     return;
                 }
                 match result {
@@ -6027,7 +6093,7 @@ impl FileTable {
 
     /// `dir`, which this tab shows, could not be listed or watched.
     fn listing_failed(&mut self, dir: &Path, failure: ListFailure, cx: &mut Context<Self>) {
-        if self.current_dir != dir {
+        if self.location != *dir {
             return;
         }
         match failure {
@@ -6057,10 +6123,12 @@ impl FileTable {
     /// can be listed and show it, with the cursor on the vanished child's
     /// name if an entry of that name is there, and say so in a notice.
     fn directory_gone(&mut self, cx: &mut Context<Self>) {
-        if self.live.relocating.as_deref() == Some(self.current_dir.as_path()) {
+        let Some(gone) = self.local_dir().map(Path::to_path_buf) else {
+            return;
+        };
+        if self.live.relocating.as_ref() == Some(&gone) {
             return;
         }
-        let gone = self.current_dir.clone();
         self.live.relocating = Some(gone.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let walk_from = gone.clone();
@@ -6077,7 +6145,7 @@ impl FileTable {
             let _ = this.update(cx, |this, cx| {
                 // A walk for a directory the tab has since left decides
                 // nothing, and must not clear a newer walk's mark.
-                if this.current_dir != gone {
+                if this.location != gone {
                     return;
                 }
                 this.live.relocating = None;
@@ -6102,7 +6170,7 @@ impl FileTable {
                 // whose locked directory vanished is locked where the
                 // walk landed (owner decision, G3 review), so going back
                 // to the base cannot land on a missing directory again.
-                let base_moved = this.lock_root.as_deref() == Some(gone.as_path());
+                let base_moved = this.lock_root.as_ref().is_some_and(|root| *root == gone);
                 let message = if base_moved {
                     format!(
                         "Folder \u{201c}{}\u{201d} no longer exists; showing \u{201c}{}\u{201d}; \
@@ -6119,10 +6187,10 @@ impl FileTable {
                     )
                 };
                 if base_moved {
-                    this.lock_root = Some(target.clone());
+                    this.lock_root = Some(target.clone().into());
                     cx.emit(FileTableEvent::LockRootMoved(target.clone()));
                 }
-                this.navigate_in_place(target, false, child, cx);
+                this.navigate_in_place(target.into(), false, child, cx);
                 this.live_notice(message, false, cx);
             });
         })
@@ -6177,7 +6245,7 @@ impl FileTable {
         });
     }
 
-    /// Something changed in `current_dir`: reread now or later, per the
+    /// Something changed in `location`: reread now or later, per the
     /// throttle.
     fn live_signal(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
@@ -6218,7 +6286,7 @@ impl FileTable {
             || self.live.in_flight == Some(delegate.nav_generation())
     }
 
-    /// T-3.2.5's reread: lists `current_dir` again off the UI thread and
+    /// T-3.2.5's reread: lists `location` again off the UI thread and
     /// swaps the fresh listing in without the loading state, keeping the
     /// selection, the cursor and directory sizes by name
     /// ([`FileTableDelegate::apply_live_listing`]). Unlike
@@ -6230,8 +6298,10 @@ impl FileTable {
         if !self.live.visible || self.fed.is_some() {
             return;
         }
+        let Some(dir) = self.local_dir().map(Path::to_path_buf) else {
+            return;
+        };
         let changed = self.live.changes.take();
-        let dir = self.current_dir.clone();
         let generation = self
             .state
             .update(cx, |state, _| state.delegate_mut().bump_nav_generation());
@@ -6281,7 +6351,7 @@ impl FileTable {
 
     /// T-5.3.7's "feed to panel": shows `entries` -- search hits named by
     /// their path relative to `root` -- as this tab's listing, with `root`
-    /// as `current_dir` (see [`FedListing`]). A navigation like any other:
+    /// as `location` (see [`FedListing`]). A navigation like any other:
     /// the previous directory goes onto the history and a quick search
     /// ends. A locked tab is `Panel::feed_listing`'s business (it opens a
     /// new tab first), so this does not consult `locked_navigation`.
@@ -6298,9 +6368,9 @@ impl FileTable {
             let back = self.list_mode;
             self.set_view_mode(back, cx);
         }
-        self.history_back.push(self.current_dir.clone());
+        self.history_back.push(self.location.clone());
         self.history_forward.clear();
-        self.current_dir = root.clone();
+        self.location = root.clone().into();
         self.fed = Some(FedListing {
             label,
             kind: FedKind::Search,
@@ -6343,8 +6413,11 @@ impl FileTable {
     /// surviving selected entries stay selected, so deleting a few hits
     /// out of a long result list does not lose the user's place.
     fn reread_fed_listing(&mut self, keep_selection: bool, cx: &mut Context<Self>) {
+        // The entries are checked with `lstat`, which knows no archive.
+        let Some(root) = self.local_dir().map(Path::to_path_buf) else {
+            return;
+        };
         self.exit_quick_search(cx);
-        let root = self.current_dir.clone();
         let (generation, names, cursor, selected) = self.state.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
             let generation = delegate.bump_nav_generation();
@@ -6417,17 +6490,17 @@ impl FileTable {
 
     fn navigate_to(
         &mut self,
-        dir: PathBuf,
+        location: PanelLocation,
         push_history: bool,
         select_name: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(handler) = self.locked_navigation.clone() {
-            handler(dir, window, cx);
+            handler(location, window, cx);
             return;
         }
-        self.navigate_in_place(dir, push_history, select_name, cx);
+        self.navigate_in_place(location, push_history, select_name, cx);
     }
 
     /// [`Self::navigate_to`] without the locked-tab redirect: also what
@@ -6435,7 +6508,7 @@ impl FileTable {
     /// keep the tab on a directory that is gone.
     fn navigate_in_place(
         &mut self,
-        dir: PathBuf,
+        location: PanelLocation,
         push_history: bool,
         select_name: Option<String>,
         cx: &mut Context<Self>,
@@ -6453,10 +6526,14 @@ impl FileTable {
         // site).
         self.exit_quick_search(cx);
         if push_history {
-            self.history_back.push(self.current_dir.clone());
+            self.history_back.push(self.location.clone());
             self.history_forward.clear();
         }
-        self.current_dir = dir.clone();
+        self.location = location.clone();
+        if location.is_virtual() && self.view_mode == ViewMode::Tree {
+            let back = self.list_mode;
+            self.set_view_mode(back, cx);
+        }
         self.live.denied = None;
         self.live.listing = None;
         self.live.pending_ready = None;
@@ -6472,8 +6549,8 @@ impl FileTable {
             cx.notify();
             (generation, sort_options)
         });
-        spawn_directory_load(
-            dir.clone(),
+        load_location(
+            &location,
             self.tokio_handle.clone(),
             self.state.clone(),
             select_name,
@@ -6481,7 +6558,6 @@ impl FileTable {
             generation,
             cx,
         );
-        spawn_volume_stats_load(dir, self.tokio_handle.clone(), generation, cx);
     }
 
     /// Enter/Ctrl+PgDn (`nav.enter_dir`): descends into the directory
@@ -6502,7 +6578,7 @@ impl FileTable {
             };
             let back = self.list_mode;
             self.set_view_mode(back, cx);
-            self.navigate_to(path, true, None, window, cx);
+            self.navigate_to(path.into(), true, None, window, cx);
             return;
         }
         if self.state.read(cx).delegate().cursor_on_parent() {
@@ -6511,7 +6587,9 @@ impl FileTable {
         }
         let name = self.state.read(cx).delegate().cursor_dir_name();
         if let Some(name) = name {
-            let target = self.current_dir.join(name);
+            let Some(target) = self.location.join(&name) else {
+                return;
+            };
             self.navigate_to(target, true, None, window, cx);
         } else {
             self.open_cursor_file(window, cx);
@@ -6523,20 +6601,24 @@ impl FileTable {
     #[cfg(test)]
     pub(crate) fn cursor_file_path(&self, cx: &App) -> Option<PathBuf> {
         let (name, kind, _) = self.state.read(cx).delegate().cursor_entry_info()?;
-        (kind != EntryKind::Directory).then(|| self.current_dir.join(name))
+        (kind != EntryKind::Directory).then(|| self.current_dir().join(name))
     }
 
     /// What "Open"/"Open With" act on -- see
     /// `FileTableDelegate::open_targets_info`: the selection when there
-    /// is one, else the cursor file; never directories.
+    /// is one, else the cursor file; never directories, and nothing
+    /// inside an archive.
     pub(crate) fn open_targets(&self, cx: &App) -> Vec<OpenTarget> {
+        let Some(dir) = self.local_dir() else {
+            return Vec::new();
+        };
         self.state
             .read(cx)
             .delegate()
             .open_targets_info()
             .into_iter()
             .map(|(name, _, mode)| OpenTarget {
-                path: self.current_dir.join(name),
+                path: dir.join(name),
                 executable: mode.is_some_and(|m| m & 0o111 != 0),
             })
             .collect()
@@ -6544,14 +6626,24 @@ impl FileTable {
 
     /// T-5.3.3: what Ctrl+C / Ctrl+X put on the clipboard -- the selection
     /// when there is one, else the cursor entry; directories included,
-    /// the ".." row never.
+    /// the ".." row never. Nothing inside an archive, whose entries are no
+    /// files another program could open.
     pub(crate) fn clipboard_targets(&self, cx: &App) -> Vec<PathBuf> {
+        self.clipboard_locations(cx)
+            .iter()
+            .filter_map(|location| location.local_dir().map(Path::to_path_buf))
+            .collect()
+    }
+
+    /// The same entries for copying their names or paths as text, which
+    /// works inside an archive too.
+    pub(crate) fn clipboard_locations(&self, cx: &App) -> Vec<PanelLocation> {
         self.state
             .read(cx)
             .delegate()
             .selection_or_cursor_info()
             .into_iter()
-            .map(|(name, _, _)| self.current_dir.join(name))
+            .filter_map(|(name, _, _)| self.location.join(&name))
             .collect()
     }
 
@@ -6564,8 +6656,11 @@ impl FileTable {
         if kind == EntryKind::Directory {
             return;
         }
+        let Some(dir) = require_local(&self.location, LocalAction::Open, window, cx) else {
+            return;
+        };
         let target = OpenTarget {
-            path: self.current_dir.join(&name),
+            path: dir.join(&name),
             executable: mode.is_some_and(|m| m & 0o111 != 0),
         };
         self.open_files(vec![target], window, cx);
@@ -6574,6 +6669,9 @@ impl FileTable {
     /// "Open" (`file.open_default`): the selection or the cursor file --
     /// see [`Self::open_targets`].
     pub(crate) fn open_selection_or_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if require_local(&self.location, LocalAction::Open, window, cx).is_none() {
+            return;
+        }
         let targets = self.open_targets(cx);
         self.open_files(targets, window, cx);
     }
@@ -6630,17 +6728,14 @@ impl FileTable {
         // T-5.3.7: `..` in a fed listing leads back to the search root's
         // own listing (see `FedListing`).
         if self.fed.is_some() {
-            let root = self.current_dir.clone();
+            let root = self.location.clone();
             self.navigate_to(root, true, None, window, cx);
             return;
         }
-        let Some(parent) = self.current_dir.parent().map(PathBuf::from) else {
+        let Some(parent) = self.location.parent() else {
             return;
         };
-        let child_name = self
-            .current_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
+        let child_name = self.location.file_name().map(Cow::into_owned);
         self.navigate_to(parent, true, child_name, window, cx);
     }
 
@@ -6656,13 +6751,16 @@ impl FileTable {
     fn navigate_to_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(base) = &self.lock_root
             && self.fed.is_none()
-            && self.current_dir == *base
+            && self.location == *base
         {
             // Already at the locked directory: nothing to do (no
             // history entry, no relist).
             return;
         }
-        let root = self.lock_root.clone().unwrap_or_else(|| PathBuf::from("/"));
+        let root = self
+            .lock_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/").into());
         self.navigate_to(root, true, None, window, cx);
     }
 
@@ -6677,7 +6775,7 @@ impl FileTable {
     /// navigation capabilities, unlike that one.
     fn navigate_to_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(home) = std::env::var_os("HOME") {
-            self.navigate_to(PathBuf::from(home), true, None, window, cx);
+            self.navigate_to(PathBuf::from(home).into(), true, None, window, cx);
         }
     }
 
@@ -6687,7 +6785,7 @@ impl FileTable {
         let Some(prev) = self.history_back.pop() else {
             return;
         };
-        self.history_forward.push(self.current_dir.clone());
+        self.history_forward.push(self.location.clone());
         self.navigate_to(prev, false, None, window, cx);
     }
 
@@ -6697,7 +6795,7 @@ impl FileTable {
         let Some(next) = self.history_forward.pop() else {
             return;
         };
-        self.history_back.push(self.current_dir.clone());
+        self.history_back.push(self.location.clone());
         self.navigate_to(next, false, None, window, cx);
     }
 }
@@ -6723,16 +6821,17 @@ impl Render for FileTable {
         let cut_generation = CutMarks::generation(cx);
         let fed = self.fed.is_some();
         if self.cut_sync.0 != cut_generation
-            || self.cut_sync.1 != self.current_dir
+            || self.cut_sync.1 != self.location
             || self.cut_sync.2 != fed
         {
-            self.cut_sync = (cut_generation, self.current_dir.clone(), fed);
+            self.cut_sync = (cut_generation, self.location.clone(), fed);
             // A fed listing (T-5.3.7) names entries relative to
-            // `current_dir`, so its cut marks come from the whole subtree.
-            let names = if fed {
-                CutMarks::relative_names_under(cx, &self.current_dir)
-            } else {
-                CutMarks::names_for(cx, &self.current_dir)
+            // `location`, so its cut marks come from the whole subtree.
+            // Nothing inside an archive can be cut.
+            let names = match self.location.local_dir() {
+                None => None,
+                Some(dir) if fed => CutMarks::relative_names_under(cx, dir),
+                Some(dir) => CutMarks::names_for(cx, dir),
             };
             self.state
                 .update(cx, |state, _| state.delegate_mut().set_cut_names(names));
@@ -6883,8 +6982,10 @@ impl Render for FileTable {
             .on_action(cx.listener(|this, _: &ViewThumbnails, _window, cx| {
                 this.set_view_mode(ViewMode::Thumbnails, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleTree, _window, cx| {
-                this.toggle_tree(cx);
+            .on_action(cx.listener(|this, _: &ToggleTree, window, cx| {
+                if require_local(&this.location, LocalAction::TreeView, window, cx).is_some() {
+                    this.toggle_tree(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SortByName, _window, cx| {
                 this.sort_by_key(SortColumn::Name, cx);
@@ -7216,6 +7317,46 @@ fn spawn_directory_load(
         }
     })
     .detach();
+}
+
+/// Starts what a tab shows once it is at `location`: the listing
+/// ([`spawn_directory_load`]) and the volume's free space
+/// ([`spawn_volume_stats_load`]). Inside an archive nothing is read yet:
+/// the listing is empty, and in particular never that of a folder on disk.
+fn load_location(
+    location: &PanelLocation,
+    tokio_handle: tokio::runtime::Handle,
+    state: Entity<TableState<FileTableDelegate>>,
+    cursor_name: Option<String>,
+    sort: (SortColumn, bool),
+    generation: u64,
+    cx: &mut Context<FileTable>,
+) {
+    if let Some(dir) = location.local_dir() {
+        spawn_directory_load(
+            dir.to_path_buf(),
+            tokio_handle.clone(),
+            state,
+            cursor_name,
+            sort,
+            generation,
+            cx,
+        );
+        spawn_volume_stats_load(dir.to_path_buf(), tokio_handle, generation, cx);
+        return;
+    }
+    let options = SortPrefs::current(cx).options(sort.0, sort.1);
+    let has_parent = location.parent().is_some();
+    state.update(cx, |state, cx| {
+        let mut model = DirectoryModel::new();
+        model.set_sort_options(options);
+        let delegate = state.delegate_mut();
+        delegate.set_model(model);
+        delegate.set_has_parent_row(has_parent);
+        delegate.set_loading(false);
+        state.refresh(cx);
+        cx.notify();
+    });
 }
 
 /// A listing and what live refresh needs to know about it, or why there

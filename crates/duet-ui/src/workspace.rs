@@ -5,6 +5,7 @@
 //! dual-pane splitter, a function-key bar, a status bar, and a
 //! command-line row, all themed by [`crate::theme_controller`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -62,6 +63,7 @@ use crate::hotlist::HotlistDelegate;
 use crate::job_report_dialog::{JobReportDialogState, bind_job_report_dialog_keys};
 use crate::launcher::{self, LaunchSettings};
 use crate::link_dialog::{LinkDialogState, LinkKind};
+use crate::location::{LocalAction, PanelLocation};
 use crate::mask_dialog::{MaskDialogState, MaskMode, bind_mask_dialog_keys, mask_dialog_overlay};
 use crate::mkdir_dialog::MkdirDialogState;
 use crate::open_with::OpenWithDelegate;
@@ -1017,6 +1019,8 @@ pub struct Workspace {
     /// The folder the window title last named -- see
     /// [`Self::sync_window_title`].
     window_title_dir: Option<PathBuf>,
+    /// The same for a panel inside an archive (one of the two is set).
+    window_title_virtual: Option<VPath>,
     /// That title, formatted once per change, for Duet's own title bar
     /// on a client-decorated window (GNOME), so it reads the same as the
     /// task switcher.
@@ -2131,6 +2135,7 @@ impl Workspace {
             theme: None,
             _decorations_watch: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             window_title_dir: None,
+            window_title_virtual: None,
             window_title_text: SharedString::from("Duet"),
             #[cfg(test)]
             force_client_decorations: None,
@@ -2147,14 +2152,26 @@ impl Workspace {
             PanelSide::Right => &self.right_panel,
         };
         let table = panel.read(cx).active_table().read(cx);
-        let dir = table.current_dir();
-        if self.window_title_dir.as_deref() == Some(dir) {
-            return;
-        }
-        let title = window_title(dir);
+        let title = match table.location() {
+            PanelLocation::Local(dir) => {
+                if self.window_title_dir.as_ref() == Some(dir) {
+                    return;
+                }
+                self.window_title_dir = Some(dir.clone());
+                self.window_title_virtual = None;
+                window_title(dir)
+            }
+            location @ PanelLocation::Virtual(at) => {
+                if self.window_title_virtual.as_ref() == Some(at) {
+                    return;
+                }
+                self.window_title_dir = None;
+                self.window_title_virtual = Some(at.clone());
+                window_title_for(&location.display_text())
+            }
+        };
         window.set_window_title(&title);
         self.window_title_text = SharedString::from(title);
-        self.window_title_dir = Some(dir.to_path_buf());
     }
 
     /// Whether this window draws Duet's own title bar: only when the
@@ -2395,10 +2412,12 @@ impl Workspace {
                 true
             }
             "cmdline.insert_current_path" => {
-                let (_, dir, _) = self.command_line_context(cx);
-                let quoted = crate::command_line::shell_quote(&dir.to_string_lossy());
-                self.command_line
-                    .update(cx, |cl, cx| cl.append_token(&quoted, window, cx));
+                let (side, _, _) = self.command_line_context(cx);
+                if let Some(dir) = self.require_local(side, LocalAction::InsertName, window, cx) {
+                    let quoted = crate::command_line::shell_quote(&dir.to_string_lossy());
+                    self.command_line
+                        .update(cx, |cl, cx| cl.append_token(&quoted, window, cx));
+                }
                 true
             }
             "cmdline.history_prev" => {
@@ -2773,6 +2792,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // An entry of an archive is no file a `file://` URI could name.
+        let action = if cut {
+            LocalAction::CutFilesToClipboard
+        } else {
+            LocalAction::CopyFilesToClipboard
+        };
+        if self.require_local(side, action, window, cx).is_none() {
+            return;
+        }
         let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
@@ -2812,7 +2840,11 @@ impl Workspace {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
-        let paths = panel.read(cx).active_table().read(cx).clipboard_targets(cx);
+        let paths = panel
+            .read(cx)
+            .active_table()
+            .read(cx)
+            .clipboard_locations(cx);
         if paths.is_empty() {
             window.push_notification(Notification::info("Nothing to copy."), cx);
             return;
@@ -2820,11 +2852,9 @@ impl Workspace {
         let mut text = String::new();
         for path in &paths {
             let line = if names_only {
-                path.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                path.file_name().map(Cow::into_owned).unwrap_or_default()
             } else {
-                path.to_string_lossy().into_owned()
+                path.path_text()
             };
             if !text.is_empty() {
                 text.push('\n');
@@ -2850,20 +2880,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(dest_dir) = self.require_local(side, LocalAction::Paste, window, cx) else {
+            return;
+        };
         let Some(files) = clipboard::read_files(cx) else {
             window.push_notification(Notification::info("The clipboard holds no files."), cx);
             return;
         };
-        let panel = match side {
-            PanelSide::Left => &self.left_panel,
-            PanelSide::Right => &self.right_panel,
-        };
-        let dest_dir = panel
-            .read(cx)
-            .active_table()
-            .read(cx)
-            .current_dir()
-            .to_path_buf();
         let Ok(dest) = crate::file_table::local_vpath(&dest_dir) else {
             window.push_notification(
                 Notification::warning("This panel isn't a local directory."),
@@ -2994,6 +3017,13 @@ impl Workspace {
     /// chooser overlay; Enter there launches, Esc closes.
     fn open_open_with(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open_with.is_some() {
+            return;
+        }
+        let side = self.focused_panel_side(window, cx);
+        if self
+            .require_local(side, LocalAction::Open, window, cx)
+            .is_none()
+        {
             return;
         }
         let paths = self.focused_open_targets(window, cx);
@@ -3128,18 +3158,28 @@ impl Workspace {
             .clone()
     }
 
-    /// The folder `side`'s panel shows.
-    fn panel_dir(&self, side: PanelSide, cx: &App) -> PathBuf {
+    /// Where `side`'s panel is.
+    fn panel_location<'a>(&self, side: PanelSide, cx: &'a App) -> &'a PanelLocation {
         let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
-        panel
-            .read(cx)
-            .active_table()
-            .read(cx)
-            .current_dir()
-            .to_path_buf()
+        panel.read(cx).active_table().read(cx).location()
+    }
+
+    /// The folder on disk `side`'s panel shows, for `action` to work in; or
+    /// `None`, after a notice saying why not, when the panel is inside an
+    /// archive. Every action on a panel's files asks here first, before it
+    /// opens a dialog, touches the clipboard or starts anything.
+    pub(crate) fn require_local(
+        &self,
+        side: PanelSide,
+        action: LocalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        let location = self.panel_location(side, cx).clone();
+        crate::location::require_local(&location, action, window, cx)
     }
 
     /// Alt+F1 / Alt+F2 (`drive.change_left` / `drive.change_right`): opens
@@ -3181,7 +3221,13 @@ impl Workspace {
         let tokio = self.tokio_handle.clone();
         let hotlist = self.hotlist_entries.clone();
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let panel_dir = self.panel_dir(side, cx);
+        // Inside an archive no drive is marked as the current one: the
+        // empty path is below no mount point.
+        let panel_dir = self
+            .panel_location(side, cx)
+            .local_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let pending = self.drive_pending_map();
         let menu = cx
             .new(|cx| DriveMenu::new(side, backend, tokio, hotlist, home, panel_dir, pending, cx));
@@ -3407,7 +3453,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dir = self.panel_dir(side, cx);
+        let Some(dir) = self.require_local(side, LocalAction::UnmountDrive, window, cx) else {
+            return;
+        };
         let backend = self.drive_backend();
         let snapshot = backend.snapshot();
         let tokio = self.tokio_handle.clone();
@@ -3424,7 +3472,7 @@ impl Workspace {
                 crate::drive_menu::resolve_volume_off_thread(tokio, snapshot.clone(), dir.clone())
                     .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let moved_on = this.panel_dir(side, cx) != dir
+                let moved_on = *this.panel_location(side, cx) != dir
                     || expected_focus
                         .as_ref()
                         .is_none_or(|handle| !handle.is_focused(window));
@@ -3494,17 +3542,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let panel = match target {
-            PanelSide::Left => &self.left_panel,
-            PanelSide::Right => &self.right_panel,
+        let Some(dir) = self.require_local(target, LocalAction::Bookmark, window, cx) else {
+            return;
         };
-        let dir = panel
-            .read(cx)
-            .active_table()
-            .read(cx)
-            .current_dir()
-            .to_string_lossy()
-            .into_owned();
+        let dir = dir.to_string_lossy().into_owned();
 
         if self.hotlist_entries.iter().any(|e| e.path == dir) {
             window.push_notification(
@@ -3673,17 +3714,23 @@ impl Workspace {
             PanelSide::Left => PanelSide::Right,
             PanelSide::Right => PanelSide::Left,
         };
-        let source_panel = match source_side {
-            PanelSide::Left => self.left_panel.clone(),
-            PanelSide::Right => self.right_panel.clone(),
+        let (from, into) = if kind == JobKind::Move {
+            (LocalAction::MoveFrom, LocalAction::MoveInto)
+        } else {
+            (LocalAction::CopyFrom, LocalAction::CopyInto)
         };
-        let dest_panel = match dest_side {
+        let Some(current_dir) = self.require_local(source_side, from, window, cx) else {
+            return;
+        };
+        let Some(dest_dir) = self.require_local(dest_side, into, window, cx) else {
+            return;
+        };
+        let source_panel = match source_side {
             PanelSide::Left => self.left_panel.clone(),
             PanelSide::Right => self.right_panel.clone(),
         };
 
         let source_table = source_panel.read(cx).active_table().clone();
-        let current_dir = source_table.read(cx).current_dir().to_path_buf();
         let names = {
             let table_state = source_table.read(cx).state().read(cx);
             crate::copy_move_dialog::resolve_source_names(table_state.delegate())
@@ -3704,7 +3751,6 @@ impl Workspace {
             return;
         }
 
-        let dest_dir = dest_panel.read(cx).active_table().read(cx).current_dir();
         let initial_destination = dest_dir.to_string_lossy().into_owned();
 
         self.copy_move_dialog_previous_focus = window.focused(cx);
@@ -3811,12 +3857,15 @@ impl Workspace {
             return;
         }
 
-        let source_panel = match self.focused_panel_side(window, cx) {
+        let side = self.focused_panel_side(window, cx);
+        let Some(current_dir) = self.require_local(side, LocalAction::Delete, window, cx) else {
+            return;
+        };
+        let source_panel = match side {
             PanelSide::Left => self.left_panel.clone(),
             PanelSide::Right => self.right_panel.clone(),
         };
         let source_table = source_panel.read(cx).active_table().clone();
-        let current_dir = source_table.read(cx).current_dir().to_path_buf();
         let flat = crate::flat_source::FlatSource::of(source_table.read(cx));
         let (names, dir_names) = {
             let table_state = source_table.read(cx).state().read(cx);
@@ -4083,11 +4132,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The focused panel's active tab's current directory -- the one
-    /// question all three T-5.2.7 `open_*` methods below start from, and
-    /// the piece `open_copy_move_dialog`/`open_delete_dialog` each spell
-    /// out inline. Returns the `PanelSide` too, since the link dialog also
-    /// needs the *other* side's directory for its default.
     /// T-6.1.13: the focused panel's flat listing, if it shows one (see
     /// `crate::flat_source`).
     fn focused_flat_source(
@@ -4100,21 +4144,6 @@ impl Workspace {
             PanelSide::Right => &self.right_panel,
         };
         crate::flat_source::FlatSource::of(panel.read(cx).active_table().read(cx))
-    }
-
-    fn focused_panel_dir(&self, window: &Window, cx: &App) -> (PanelSide, PathBuf) {
-        let side = self.focused_panel_side(window, cx);
-        let panel = match side {
-            PanelSide::Left => &self.left_panel,
-            PanelSide::Right => &self.right_panel,
-        };
-        let dir = panel
-            .read(cx)
-            .active_table()
-            .read(cx)
-            .current_dir()
-            .to_path_buf();
-        (side, dir)
     }
 
     /// The focused panel's active tab's *cursor* entry name, or `None` if
@@ -4143,12 +4172,14 @@ impl Workspace {
             return;
         }
         let side = self.focused_panel_side(window, cx);
+        let Some(dir) = self.require_local(side, LocalAction::View, window, cx) else {
+            return;
+        };
         let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
         };
         let table = panel.read(cx).active_table().clone();
-        let dir = table.read(cx).current_dir().to_path_buf();
         let Some(name) = table.read(cx).cursor_file_name(cx) else {
             window.push_notification(
                 Notification::info("F3 views files; move the cursor onto one."),
@@ -4219,6 +4250,12 @@ impl Workspace {
             return;
         }
         let source = self.focused_panel_side(window, cx);
+        if self
+            .require_local(source, LocalAction::View, window, cx)
+            .is_none()
+        {
+            return;
+        }
         let side = source.other();
         let workspace = cx.entity().downgrade();
         let viewer = cx.new(|cx| ViewerState::new_embedded(side, workspace, window, cx));
@@ -4296,7 +4333,11 @@ impl Workspace {
             PanelSide::Right => &self.right_panel,
         };
         let table = panel.read(cx).active_table().read(cx);
-        let dir = table.current_dir().to_path_buf();
+        // The viewer reads by path: it follows the cursor out of archives
+        // but not into them.
+        let Some(dir) = table.local_dir() else {
+            return Some(QuickTarget::Nothing);
+        };
         Some(match table.cursor_entry_name(cx) {
             None => QuickTarget::Nothing,
             Some(name) => {
@@ -4356,7 +4397,10 @@ impl Workspace {
             return;
         }
 
-        let (_side, dir) = self.focused_panel_dir(window, cx);
+        let side = self.focused_panel_side(window, cx);
+        let Some(dir) = self.require_local(side, LocalAction::CreateFolder, window, cx) else {
+            return;
+        };
         let mut initial = dir.to_string_lossy().into_owned();
         if !initial.ends_with('/') {
             initial.push('/');
@@ -4476,7 +4520,10 @@ impl Workspace {
             return;
         }
 
-        let (_side, dir) = self.focused_panel_dir(window, cx);
+        let side = self.focused_panel_side(window, cx);
+        let Some(dir) = self.require_local(side, LocalAction::Rename, window, cx) else {
+            return;
+        };
         let Some(name) = self.focused_cursor_entry_name(window, cx) else {
             window.push_notification(Notification::info("Nothing to rename."), cx);
             return;
@@ -4548,7 +4595,16 @@ impl Workspace {
             return;
         }
 
-        let (source_side, source_dir) = self.focused_panel_dir(window, cx);
+        let source_side = self.focused_panel_side(window, cx);
+        let Some(source_dir) = self.require_local(source_side, LocalAction::LinkTo, window, cx)
+        else {
+            return;
+        };
+        let Some(dest_dir) =
+            self.require_local(source_side.other(), LocalAction::LinkInto, window, cx)
+        else {
+            return;
+        };
         let Some(name) = self.focused_cursor_entry_name(window, cx) else {
             window.push_notification(Notification::info("Nothing to link to."), cx);
             return;
@@ -4561,11 +4617,6 @@ impl Workspace {
             return;
         };
 
-        let dest_panel = match source_side {
-            PanelSide::Left => self.right_panel.clone(),
-            PanelSide::Right => self.left_panel.clone(),
-        };
-        let dest_dir = dest_panel.read(cx).active_table().read(cx).current_dir();
         // The base name: a fed search result (T-5.3.7) is named by its
         // relative path, and the link goes straight into `dest_dir`.
         let initial_link_path = dest_dir
@@ -4650,12 +4701,16 @@ impl Workspace {
             return;
         }
 
-        let source_panel = match self.focused_panel_side(window, cx) {
+        let side = self.focused_panel_side(window, cx);
+        let Some(current_dir) = self.require_local(side, LocalAction::Attributes, window, cx)
+        else {
+            return;
+        };
+        let source_panel = match side {
             PanelSide::Left => self.left_panel.clone(),
             PanelSide::Right => self.right_panel.clone(),
         };
         let source_table = source_panel.read(cx).active_table().clone();
-        let current_dir = source_table.read(cx).current_dir().to_path_buf();
         let (names, dir_names) = {
             let table_state = source_table.read(cx).state().read(cx);
             let delegate = table_state.delegate();
@@ -4947,16 +5002,9 @@ impl Workspace {
             return;
         }
         let side = self.focused_panel_side(window, cx);
-        let panel = match side {
-            PanelSide::Left => &self.left_panel,
-            PanelSide::Right => &self.right_panel,
+        let Some(base) = self.require_local(side, LocalAction::Search, window, cx) else {
+            return;
         };
-        let base = panel
-            .read(cx)
-            .active_table()
-            .read(cx)
-            .current_dir()
-            .to_path_buf();
         self.search_target_side = side;
         self.search_dialog_previous_focus = window.focused(cx);
         let memory = self.search_memory.clone();
@@ -5075,7 +5123,7 @@ impl Workspace {
         for panel in [&self.left_panel, &self.right_panel] {
             let table_entity = panel.read(cx).active_table();
             let table = table_entity.read(cx);
-            if table.current_dir() == parent {
+            if table.local_dir() == Some(parent) {
                 let model = table.state().read(cx).delegate().model();
                 return crate::copy_move_dialog::complete_against_model(model, parent, prefix);
             }
@@ -5103,7 +5151,7 @@ impl Workspace {
         let on_segment: crate::path_bar::SegmentHandler = Rc::new({
             let weak = weak.clone();
             move |target, window, cx| {
-                let target = target.to_path_buf();
+                let target = target.clone();
                 let _ = weak.update(cx, |this, cx| {
                     this.navigate_panel_to_path(side, target, window, cx);
                 });
@@ -5114,7 +5162,7 @@ impl Workspace {
         });
         crate::path_bar::breadcrumb_header(
             side,
-            &header.dir,
+            header.location,
             header.fed,
             tokens,
             on_segment,
@@ -5147,20 +5195,11 @@ impl Workspace {
             window.focused(cx)
         };
         self.path_bar_previous_focus = previous_focus;
-        let panel = match side {
-            PanelSide::Left => &self.left_panel,
-            PanelSide::Right => &self.right_panel,
-        };
-        let dir = panel
-            .read(cx)
-            .active_table()
-            .read(cx)
-            .current_dir()
-            .to_path_buf();
+        let current = self.panel_location(side, cx).clone();
         let workspace = cx.entity().downgrade();
         let tokio_handle = self.tokio_handle.clone();
         let bar = cx.new(|cx| {
-            crate::path_bar::PathBarState::new(side, dir, workspace, tokio_handle, window, cx)
+            crate::path_bar::PathBarState::new(side, current, workspace, tokio_handle, window, cx)
         });
         self.path_bar = Some(bar);
         cx.notify();
@@ -5182,7 +5221,7 @@ impl Workspace {
     pub(crate) fn navigate_panel_to_path(
         &mut self,
         side: PanelSide,
-        dir: PathBuf,
+        dir: impl Into<PanelLocation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5633,7 +5672,7 @@ impl Workspace {
         let dir = source_table.read(cx).transfer_dir(cx);
         // A running quick search or filter ends, as on any navigation.
         source_table.update(cx, |table, cx| table.exit_quick_search(cx));
-        if target_table.read(cx).current_dir() == dir {
+        if *target_table.read(cx).location() == dir {
             return;
         }
         target_table.update(cx, |table, cx| table.navigate_to_path(dir, window, cx));
@@ -5676,8 +5715,11 @@ impl Workspace {
     }
 
     /// T-5.3.5: what the command line runs in and inserts from -- the last
-    /// active panel's side, directory and cursor entry name.
-    pub(crate) fn command_line_context(&self, cx: &App) -> (PanelSide, PathBuf, Option<String>) {
+    /// active panel's side, location and cursor entry name.
+    pub(crate) fn command_line_context(
+        &self,
+        cx: &App,
+    ) -> (PanelSide, PanelLocation, Option<String>) {
         let panel = match self.last_active_side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
@@ -5685,7 +5727,7 @@ impl Workspace {
         let table = panel.read(cx).active_table().read(cx);
         (
             self.last_active_side,
-            table.current_dir().to_path_buf(),
+            table.location().clone(),
             table.cursor_entry_name(cx),
         )
     }
@@ -5726,8 +5768,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (_, dir, name) = self.command_line_context(cx);
+        let (side, _, name) = self.command_line_context(cx);
         let Some(name) = name else {
+            return;
+        };
+        let Some(dir) = self.require_local(side, LocalAction::InsertName, window, cx) else {
             return;
         };
         let text = if full_path {
@@ -6213,7 +6258,12 @@ impl Render for Workspace {
 
 /// The window title for a panel showing `dir`.
 fn window_title(dir: &Path) -> String {
-    format!("Duet \u{2014} {}", dir.display())
+    window_title_for(&dir.display().to_string())
+}
+
+/// The window title for a panel whose location reads `place`.
+fn window_title_for(place: &str) -> String {
+    format!("Duet \u{2014} {place}")
 }
 
 /// The Find Files card's height when the window has room for it: the form
@@ -7101,7 +7151,7 @@ fn panel_header_footer(panel: &Entity<Panel>, cx: &App) -> (PanelHeader, SharedS
     let panel = panel.read(cx);
     let table = panel.active_table().read(cx);
     let header = PanelHeader {
-        dir: table.current_dir().to_path_buf(),
+        location: table.location().clone(),
         fed: table.fed_listing().map(|fed| match fed.kind {
             file_table::FedKind::Search => {
                 SharedString::from(format!("Search results: {}", fed.label))
@@ -7113,10 +7163,10 @@ fn panel_header_footer(panel: &Entity<Panel>, cx: &App) -> (PanelHeader, SharedS
     (header, footer)
 }
 
-/// What a panel header shows: the directory, plus -- for a tab showing
+/// What a panel header shows: the location, plus -- for a tab showing
 /// fed search results (T-5.3.7) -- a label saying so.
 struct PanelHeader {
-    dir: PathBuf,
+    location: PanelLocation,
     fed: Option<SharedString>,
 }
 
@@ -20434,6 +20484,407 @@ mod tests {
             vcx.simulate_keystrokes("enter");
             wait_until(vcx, |_| fake.calls() == ["eject sdb1"]);
             drop(mount);
+        });
+    }
+
+    // -- a panel inside an archive (T-6.1.1, T-6.1.2) --------------------
+
+    /// A real tree, and an archive location whose inner path spells that
+    /// tree's own: whatever turns the inner path into a real one hits the
+    /// decoys.
+    struct Decoy {
+        dir: tempfile::TempDir,
+        before: std::collections::BTreeMap<PathBuf, (bool, u32, Vec<u8>)>,
+    }
+
+    impl Decoy {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("sub")).unwrap();
+            std::fs::write(dir.path().join("sub/deep.txt"), b"deep").unwrap();
+            std::fs::write(dir.path().join("a.txt"), b"decoy").unwrap();
+            // The container, in the same folder.
+            std::fs::write(dir.path().join("box.zip"), b"PK").unwrap();
+            let before = Self::read(dir.path());
+            Decoy { dir, before }
+        }
+
+        /// Every entry below `root`: folder or not, mode, contents.
+        fn read(root: &Path) -> std::collections::BTreeMap<PathBuf, (bool, u32, Vec<u8>)> {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut out = std::collections::BTreeMap::new();
+            let mut todo = vec![root.to_path_buf()];
+            while let Some(path) = todo.pop() {
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let bytes = if meta.is_dir() {
+                    todo.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                    Vec::new()
+                } else {
+                    std::fs::read(&path).unwrap()
+                };
+                out.insert(path, (meta.is_dir(), meta.permissions().mode(), bytes));
+            }
+            out
+        }
+
+        fn location(&self) -> PanelLocation {
+            let container = crate::file_table::local_vpath(&self.dir.path().join("box.zip"));
+            let mount = duet_types::MountId::Nested {
+                scheme: duet_types::Scheme::new("zip").unwrap(),
+                parent: Arc::new(container.unwrap()),
+            };
+            let inner = UnixPathBuf::new(self.dir.path().to_str().unwrap()).unwrap();
+            PanelLocation::Virtual(VPath::new(mount, inner))
+        }
+
+        /// Puts `side` inside the archive, the cursor on `a.txt`.
+        fn enter(&self, ws: &Entity<Workspace>, vcx: &mut VisualTestContext, side: PanelSide) {
+            let table = active_table_on(ws, vcx, side);
+            table.update(vcx, |table, cx| {
+                table.show_virtual_for_test(
+                    self.location(),
+                    &[
+                        ("a.txt", duet_types::EntryKind::File),
+                        ("sub", duet_types::EntryKind::Directory),
+                    ],
+                    cx,
+                );
+                table.select_file_by_name("a.txt", cx);
+                assert_eq!(table.cursor_entry_name(cx).as_deref(), Some("a.txt"));
+            });
+        }
+
+        #[track_caller]
+        fn assert_untouched(&self, what: &str) {
+            assert_eq!(Self::read(self.dir.path()), self.before, "after {what}");
+        }
+    }
+
+    fn active_table_on(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        side: PanelSide,
+    ) -> Entity<FileTable> {
+        workspace.read_with(vcx, |ws, cx| {
+            let panel = match side {
+                PanelSide::Left => &ws.left_panel,
+                PanelSide::Right => &ws.right_panel,
+            };
+            panel.read(cx).active_table().clone()
+        })
+    }
+
+    /// The action refused since the last call, if one was.
+    fn take_refusal(vcx: &mut VisualTestContext) -> Option<LocalAction> {
+        vcx.update(|_, cx| cx.default_global::<crate::location::LastRefusal>().0.take())
+    }
+
+    /// Nothing that acts on files is open, queued or showing.
+    #[track_caller]
+    fn assert_nothing_started(
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        what: &str,
+    ) {
+        workspace.read_with(vcx, |ws, _| {
+            assert!(ws.copy_move_dialog.is_none(), "{what}");
+            assert!(ws.delete_dialog.is_none(), "{what}");
+            assert!(ws.mkdir_dialog.is_none(), "{what}");
+            assert!(ws.rename_dialog.is_none(), "{what}");
+            assert!(ws.link_dialog.is_none(), "{what}");
+            assert!(ws.attributes_dialog.is_none(), "{what}");
+            assert!(ws.search_dialog.is_none(), "{what}");
+            assert!(ws.open_with.is_none(), "{what}");
+            assert!(ws.viewer.is_none(), "{what}");
+            assert!(ws.quick_view.is_none(), "{what}");
+            assert!(ws.queue.snapshot().is_empty(), "{what}");
+        });
+    }
+
+    /// Deleting asks nothing here, so a delete that got through would run.
+    const DELETE_UNASKED: &str = "[operations]\nconfirm_delete = \"never\"\n";
+
+    #[gpui::test]
+    fn every_file_key_is_refused_inside_an_archive(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, Some(DELETE_UNASKED), |workspace, vcx, _| {
+            let decoy = Decoy::new();
+            decoy.enter(&workspace, vcx, PanelSide::Left);
+            focus_left_panel(&workspace, vcx);
+            take_refusal(vcx);
+            vcx.update(|_, cx| clipboard::write_text(cx, "before".into()));
+            for (key, action) in [
+                ("f3", LocalAction::View),
+                ("ctrl-q", LocalAction::View),
+                ("f5", LocalAction::CopyFrom),
+                ("f6", LocalAction::MoveFrom),
+                ("f7", LocalAction::CreateFolder),
+                ("f8", LocalAction::Delete),
+                ("delete", LocalAction::Delete),
+                ("shift-f8", LocalAction::Delete),
+                ("shift-delete", LocalAction::Delete),
+                ("shift-f6", LocalAction::Rename),
+                ("ctrl-shift-s", LocalAction::LinkTo),
+                ("ctrl-shift-h", LocalAction::LinkTo),
+                ("ctrl-a", LocalAction::Attributes),
+                ("alt-f7", LocalAction::Search),
+                ("ctrl-f10", LocalAction::TreeView),
+                ("ctrl-shift-d", LocalAction::Bookmark),
+                ("ctrl-c", LocalAction::CopyFilesToClipboard),
+                ("ctrl-x", LocalAction::CutFilesToClipboard),
+                ("ctrl-v", LocalAction::Paste),
+                ("ctrl-enter", LocalAction::InsertName),
+                ("ctrl-shift-enter", LocalAction::InsertName),
+                ("enter", LocalAction::Open),
+            ] {
+                vcx.simulate_keystrokes(key);
+                vcx.run_until_parked();
+                assert_eq!(take_refusal(vcx), Some(action), "{key}");
+                assert_nothing_started(&workspace, vcx, key);
+                decoy.assert_untouched(key);
+            }
+            for open_with in [false, true] {
+                workspace.update_in(vcx, |ws, window, cx| {
+                    if open_with {
+                        ws.open_open_with(window, cx);
+                    } else {
+                        ws.open_cursor_default(window, cx);
+                    }
+                });
+                assert_eq!(take_refusal(vcx), Some(LocalAction::Open));
+            }
+            vcx.run_until_parked();
+            assert_nothing_started(&workspace, vcx, "open");
+            workspace.read_with(vcx, |ws, cx| {
+                assert!(ws.hotlist_entries.is_empty());
+                assert_eq!(ws.command_line.read(cx).value(cx), "");
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|item| item.text()),
+                    Some("before".to_string())
+                );
+                let table = ws.left_panel.read(cx).active_table().read(cx);
+                assert_eq!(*table.location(), decoy.location());
+                assert_eq!(table.view_mode(), ViewMode::Full);
+            });
+        });
+    }
+
+    /// Every command of the palette, with the archive's panel its target:
+    /// the real tree of the same path stays as it is.
+    #[gpui::test]
+    fn no_palette_command_reaches_a_real_file_from_an_archive(cx: &mut TestAppContext) {
+        with_configured_workspace(cx, Some(DELETE_UNASKED), |workspace, vcx, _| {
+            let fake = install_fake_drives(&workspace, vcx, vec![]);
+            let decoy = Decoy::new();
+            let ids: Vec<CommandId> = workspace.read_with(vcx, |ws, _| {
+                ws.palette_index.iter().map(|e| e.id.clone()).collect()
+            });
+            assert!(ids.len() > 50);
+            focus_left_panel(&workspace, vcx);
+            for id in &ids {
+                let left = active_table_on(&workspace, vcx, PanelSide::Left);
+                let ready = left.read_with(vcx, |t, cx| {
+                    *t.location() == decoy.location()
+                        && t.cursor_entry_name(cx).as_deref() == Some("a.txt")
+                });
+                if !ready {
+                    decoy.enter(&workspace, vcx, PanelSide::Left);
+                }
+                // One update per command, so one frame at most. The other
+                // command-line commands read the workspace back, which the
+                // palette's dispatch is updating; the command line's own
+                // test covers them.
+                workspace.update_in(vcx, |ws, window, cx| {
+                    window.clear_notifications(cx);
+                    ws.palette_target_panel = PanelSide::Left;
+                    ws.last_active_side = PanelSide::Left;
+                    ws.trash_dialog = None;
+                    ws.drive_menu = None;
+                    ws.hotlist = None;
+                    if !id.as_str().starts_with("cmdline.") || id.as_str().contains("insert") {
+                        ws.dispatch_palette_command(id, id.as_str(), window, cx);
+                    }
+                });
+                assert_nothing_started(&workspace, vcx, id.as_str());
+                decoy.assert_untouched(id.as_str());
+            }
+            // Whatever a command did off the UI thread has landed.
+            vcx.run_until_parked();
+            assert_nothing_started(&workspace, vcx, "every command");
+            decoy.assert_untouched("every command");
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        });
+    }
+
+    /// The other panel is the archive: nothing goes into it, and nothing
+    /// into the real folder of the same path.
+    #[gpui::test]
+    fn nothing_is_copied_moved_linked_or_pasted_into_an_archive(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let decoy = Decoy::new();
+            let source = tempfile::tempdir().unwrap();
+            std::fs::write(source.path().join("new.txt"), b"new").unwrap();
+            decoy.enter(&workspace, vcx, PanelSide::Right);
+            focus_left_panel_at(&workspace, vcx, source.path());
+            for (key, action) in [
+                ("f5", LocalAction::CopyInto),
+                ("f6", LocalAction::MoveInto),
+                ("ctrl-shift-s", LocalAction::LinkInto),
+                ("ctrl-shift-h", LocalAction::LinkInto),
+            ] {
+                vcx.simulate_keystrokes(key);
+                vcx.run_until_parked();
+                assert_eq!(take_refusal(vcx), Some(action), "{key}");
+                assert_nothing_started(&workspace, vcx, key);
+            }
+            vcx.simulate_keystrokes("ctrl-x");
+            assert_eq!(take_refusal(vcx), None);
+            focus_right_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-v");
+            vcx.run_until_parked();
+            assert_eq!(take_refusal(vcx), Some(LocalAction::Paste));
+            assert_nothing_started(&workspace, vcx, "paste");
+            assert!(source.path().join("new.txt").exists());
+            decoy.assert_untouched("everything");
+        });
+    }
+
+    #[gpui::test]
+    fn the_command_line_runs_nothing_from_an_archive_but_an_absolute_cd(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let decoy = Decoy::new();
+            let away = tempfile::tempdir().unwrap();
+            decoy.enter(&workspace, vcx, PanelSide::Left);
+            focus_left_panel(&workspace, vcx);
+            let cl = workspace.read_with(vcx, |ws, _| ws.command_line.clone());
+            for in_terminal in [false, true] {
+                for line in ["rm a.txt", "cd sub", "cd .."] {
+                    cl.update_in(vcx, |cl, window, cx| {
+                        cl.replace_text(line.to_string(), window, cx);
+                        cl.execute(in_terminal, window, cx);
+                    });
+                    vcx.run_until_parked();
+                    assert_eq!(take_refusal(vcx), Some(LocalAction::RunCommand), "{line}");
+                    cl.read_with(vcx, |cl, cx| {
+                        assert_eq!(cl.value(cx), line, "the line stays to be used elsewhere");
+                        assert_eq!(cl.history().len(), 0);
+                    });
+                }
+            }
+            decoy.assert_untouched("commands");
+            let table = active_table_on(&workspace, vcx, PanelSide::Left);
+            table.read_with(vcx, |t, _| assert_eq!(*t.location(), decoy.location()));
+
+            cl.update_in(vcx, |cl, window, cx| {
+                cl.replace_text(format!("cd {}", away.path().display()), window, cx);
+                cl.execute(false, window, cx);
+            });
+            assert_eq!(take_refusal(vcx), None);
+            table.read_with(vcx, |t, _| assert_eq!(t.local_dir(), Some(away.path())));
+        });
+    }
+
+    /// Moving about: history, tabs, the other panel, F2, Ctrl+B, Space and
+    /// going up stay inside the archive or do nothing, and never show the
+    /// real folder of the same path.
+    #[gpui::test]
+    fn moving_about_in_an_archive_never_lands_in_the_real_folder(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let decoy = Decoy::new();
+            let start = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, start.path());
+            decoy.enter(&workspace, vcx, PanelSide::Left);
+            draw(vcx);
+            let table = active_table_on(&workspace, vcx, PanelSide::Left);
+            let inside = decoy.location();
+            workspace.read_with(vcx, |ws, _| {
+                assert_eq!(ws.window_title_dir, None);
+                assert!(ws.window_title_text.contains("/box.zip/"));
+            });
+
+            for key in ["f2", "ctrl-r", "ctrl-b"] {
+                vcx.simulate_keystrokes(key);
+                vcx.run_until_parked();
+                table.read_with(vcx, |t, cx| {
+                    assert_eq!(*t.location(), inside, "{key}");
+                    assert_eq!(t.state().read(cx).delegate().model().order().len(), 2);
+                    assert!(t.fed_listing().is_none());
+                    assert_eq!(t.watching(), None);
+                    assert!(t.volume_stats().is_none());
+                });
+            }
+
+            // Space selects the folder and measures nothing.
+            vcx.simulate_keystrokes("home down");
+            table.read_with(vcx, |t, cx| {
+                assert_eq!(t.cursor_entry_name(cx).as_deref(), Some("sub"));
+            });
+            vcx.simulate_keystrokes("space");
+            table.update(vcx, |t, cx| {
+                t.state().update(cx, |state, _| {
+                    let delegate = state.delegate_mut();
+                    assert_eq!(delegate.selected_names().len(), 1);
+                    assert!(
+                        delegate.begin_cursor_dir_size().is_some(),
+                        "no walk was pending"
+                    );
+                });
+            });
+
+            // The other panel, a new tab and a duplicate are inside too.
+            vcx.simulate_keystrokes("ctrl-right");
+            let right = active_table_on(&workspace, vcx, PanelSide::Right);
+            right.read_with(vcx, |t, _| {
+                assert_eq!(t.location(), &inside.join("sub").unwrap())
+            });
+            vcx.simulate_keystrokes("ctrl-t");
+            vcx.run_until_parked();
+            let tab = active_table_on(&workspace, vcx, PanelSide::Left);
+            assert_ne!(tab, table);
+            tab.read_with(vcx, |t, cx| {
+                assert_eq!(*t.location(), inside);
+                assert_eq!(t.state().read(cx).delegate().model().order().len(), 0);
+            });
+            vcx.simulate_keystrokes("ctrl-w");
+            vcx.run_until_parked();
+
+            // Up to the archive's root and no further, then back out.
+            let mut depth = 0;
+            while let Some(up) = table.read_with(vcx, |t, _| t.location().parent()) {
+                vcx.simulate_keystrokes("ctrl-pageup");
+                table.read_with(vcx, |t, _| assert_eq!(*t.location(), up));
+                depth += 1;
+            }
+            assert!(depth > 0);
+            let root = table.read_with(vcx, |t, _| t.location().clone());
+            vcx.simulate_keystrokes("ctrl-pageup");
+            table.read_with(vcx, |t, _| assert_eq!(*t.location(), root));
+            for _ in 0..=depth {
+                vcx.simulate_keystrokes("alt-left");
+            }
+            table.read_with(vcx, |t, _| assert_eq!(t.local_dir(), Some(start.path())));
+            vcx.simulate_keystrokes("alt-right");
+            table.read_with(vcx, |t, _| assert_eq!(*t.location(), inside));
+            decoy.assert_untouched("moving about");
+        });
+    }
+
+    /// `session.json` holds folders only: a tab inside an archive, and one
+    /// locked there, come back beside the archive.
+    #[gpui::test]
+    fn the_session_saves_the_archives_folder(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let decoy = Decoy::new();
+            decoy.enter(&workspace, vcx, PanelSide::Left);
+            let left = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+            for locked in [false, true] {
+                if locked {
+                    left.update(vcx, |panel, cx| panel.toggle_lock_dir_change(cx));
+                }
+                let tab = left.read_with(vcx, |panel, cx| panel.snapshot(cx).tabs.remove(0));
+                assert_eq!(tab.dir, decoy.dir.path());
+                assert_eq!(tab.cursor_name.as_deref(), Some("box.zip"));
+                assert_eq!(tab.lock_dir_change, locked);
+            }
         });
     }
 }

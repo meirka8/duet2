@@ -62,7 +62,7 @@ use crate::workspace::{NoticeLevel, Workspace};
 /// F7's dialog. See the module doc comment for the full architecture;
 /// `Workspace::open_mkdir_dialog` is the only constructor call site.
 pub(crate) struct MkdirDialogState {
-    /// Pre-filled with the active panel's `current_dir()` plus a trailing
+    /// Pre-filled with the active panel's folder plus a trailing
     /// `/`, so the user only has to type the new segment(s).
     destination: Entity<InputState>,
     /// Guards against a double-Enter re-entering [`Self::confirm`] while a

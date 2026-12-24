@@ -38,11 +38,11 @@ pub(crate) struct FlatSource {
 }
 
 impl FlatSource {
-    /// `Some` when `table` shows a flat listing.
+    /// `Some` when `table` shows a flat listing of a folder on disk.
     pub(crate) fn of(table: &FileTable) -> Option<Self> {
         table.fed_listing()?;
         Some(FlatSource {
-            root: table.current_dir().to_path_buf(),
+            root: table.local_dir()?.to_path_buf(),
             still_listing: table.is_branch_listing(),
         })
     }
