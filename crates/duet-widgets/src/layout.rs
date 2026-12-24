@@ -24,6 +24,10 @@
 //! `push_notification` for the "a corrupt session file degrades to
 //! defaults with a notice" AC).
 //!
+//! `Root` keeps the notifications but does not draw them: the window's own
+//! view must, as its last child, with [`notification_layer`]. Without it
+//! `push_notification` shows nothing.
+//!
 //! [`TitleBar`] is the other half of `Root`'s window-chrome story: `Root::
 //! render` already wraps its content in `gpui_component::window_border()`
 //! (resize-edge hit-testing and the drop shadow on a client-decorated
@@ -41,3 +45,11 @@
 //! `WindowOptions::titlebar` field.
 
 pub use gpui_component::{Root, TitleBar, WindowExt, h_flex, v_flex};
+
+/// The notifications of `window`, to be drawn over everything else.
+pub fn notification_layer(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Option<impl gpui::IntoElement + use<>> {
+    Root::render_notification_layer(window, cx)
+}

@@ -6432,6 +6432,8 @@ impl Render for Workspace {
             .when_some(self.search_dialog.clone(), |this, state| {
                 this.child(search_dialog_overlay(&state, viewport_height, cx))
             })
+            // Over the dialogs: a notice may be about one.
+            .children(duet_widgets::layout::notification_layer(window, cx))
     }
 }
 
@@ -8670,6 +8672,27 @@ mod tests {
     // mouse-down listener (the same opt-out the wrapper in
     // `Workspace::render` uses for the drag region), so those clicks never
     // reached the root's focus-transfer listener even before this fix.
+
+    /// Pushed is not shown: `Root` keeps the notifications and leaves the
+    /// drawing to the workspace.
+    #[gpui::test]
+    fn a_notification_is_drawn(cx: &mut TestAppContext) {
+        with_workspace(cx, |_, vcx| {
+            draw(vcx);
+            assert!(vcx.debug_bounds("the-notice").is_none());
+            vcx.update(|window, cx| {
+                let text = || {
+                    let text = gpui::div().debug_selector(|| "the-notice".to_string());
+                    text.child("Notice").into_any_element()
+                };
+                let notice = Notification::info("").content(move |_, _, _| text());
+                window.push_notification(notice, cx);
+            });
+            draw(vcx);
+            let bounds = vcx.debug_bounds("the-notice").expect("drawn");
+            assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+        });
+    }
 
     #[gpui::test]
     fn dispatch_palette_command_for_a_wired_id_runs_the_real_panel_method(cx: &mut TestAppContext) {
