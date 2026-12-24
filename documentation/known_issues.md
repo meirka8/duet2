@@ -10,7 +10,7 @@ take. Not a place for design questions or TODOs with no confirmed impact
 ## FR-OPS-07: what a move cannot know about a destination without a journal
 
 **Found during:** the file lost in CI's data-safety job on 2026-12-24
-(`docs/crash-safety.md`, defects 15 to 17, all fixed).
+(`docs/crash-safety.md`, defects 15 to 18 and 26 to 31, all fixed).
 
 **Behavior:** a move removes a source once the destination filesystem has
 flushed the copy and has then shown that it still works
@@ -23,8 +23,20 @@ journal (FAT, exFAT, `ext4` or `ext2` made without one) two cases remain:
   source is removed;
 - a drive pulled out in the instant an *empty* file, a hard link or a
   symlink is flushed: there is no content to read back, so its name can be
-  lost. On `ext4` or `ext2` without a journal nothing is read back, and
-  the same applies to a file with content.
+  lost. (On `ext2` a symlink's own record is not flushed either.) The same
+  goes for an empty folder on FAT or exFAT when the job has not yet put a
+  file there that could be read back instead.
+
+**Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
+and network filesystems a read past the page cache is answered by the
+driver or the server from a cache of its own. Everything is flushed there
+as everywhere, and an error the flush reports keeps the source; but a
+flush that wrongly reports success is believed. In the audit's runs, a
+device pulled out during a move lost 12 of 1,398 file names on `ntfs-3g`.
+The kernel's `ntfs3` does read back from the device, which shows that the
+drive was still there but not that the folder's entry was written: 3 of 52
+rounds lost files. The job's report does not say that such a drive could not
+be asked.
 
 And when a FAT or exFAT drive is pulled out during a copy or move, a file
 that had just got its final name can be unreadable when the drive comes
@@ -37,12 +49,35 @@ pulled out within about half a minute, the file can have its old name, or
 both names. Its content is not lost, but `fsck` is needed before one of
 two such names is deleted. NTFS was not tested.
 
-**Why deferred:** the kernel offers no way to ask in the first two cases,
-and the drive has to fail in the same milliseconds. Ejecting the drive
-first (Duet's drive menu, or the desktop's) avoids the others.
+**Why deferred:** in the first two cases there is nothing on such a drive
+that could be asked, and it has to fail in the same milliseconds. (Where a
+file has content, it is read back: also on `ext2` and on `ext4` without a
+journal, which an earlier version of this entry said was not possible.)
+Ejecting the drive first (Duet's drive menu, or the desktop's) avoids the
+others.
 
 **To close this out:** for renames within a drive, flush at the end of the
-job where `FileSystem::entry_is_only_a_name` is false.
+job where `FileSystem::entry_is_only_a_name` is false. For NTFS: flush the
+whole filesystem (`syncfs`) at the end of the job and say in the report
+when a drive could not be asked.
+
+## T-5.1.10: a move to an NTFS drive that fails waits for free space
+
+**Found during:** the safety audit, 2026-12-24 (a move to `ntfs3` still
+running two minutes after its device was gone).
+
+**Behavior:** when the device under the kernel's `ntfs3` driver stops
+answering, the driver cannot read its map of free clusters and answers a
+write with "no space left" (`ENOSPC`). Duet then does what it does for a
+full drive: the job pauses and the window shows that it waits for space,
+naming the drive. Nothing hangs and nothing is lost. Resuming tries again
+and pauses again; cancelling ends the job with its sources in place.
+
+**Why deferred:** the message is wrong, the behavior is safe.
+
+**To close this out:** before pausing, ask for the free space
+(`FileSystem::volume_stats`); when there is plenty, or the question fails,
+report the error instead.
 
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 
@@ -874,6 +909,55 @@ compares that.)
   the second finds the first's work done or collides with it and
   reports skips -- but confusing.
 
+## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
+
+**Found during:** the safety audit of the resumed move, 2026-12-24. A
+resume never replaces what it finds at the destination of a step the
+interrupted job had begun or finished
+(`docs/crash-safety.md`, "Resuming replaces nothing that is there").
+
+- **An "overwrite" caught in the middle is not finished.** The few files
+  that were being copied over existing ones at the moment of the crash are
+  listed in the resumed job's report as skipped; the user copies or moves
+  them again. The rest of the job overwrites as asked.
+- **A damaged copy is reported, not repaired.** A FAT memory stick pulled
+  out during a move can leave an empty or damaged file under a final name.
+  It cannot be told from a file the user put there, so both it and the
+  source are kept; the user deletes the damaged one and moves the file
+  again.
+- **After a reboot some jobs cannot be resumed.** If the drive got another
+  device number, its folder is recognised by inode number and time of
+  birth. A journal from before 2026-12-24, a filesystem that keeps no birth
+  times, and the root folder of a FAT drive give nothing to recognise it
+  by: the resume is refused, nothing is changed, and the job stays in the
+  list until the drive has its old number again or the job is discarded
+  (the files are then copied or moved anew). If the job left a partial file
+  there, discarding it is refused as well, and it is offered at every start.
+- **A job into a folder on a FAT or exFAT stick cannot be resumed once the
+  stick was unplugged.** These filesystems keep no inode numbers; Linux
+  makes them up at every mount, so every folder but the root looks like
+  another one ("it is not the folder it was when the job was planned"),
+  also under the same device number, and waiting does not help. The files
+  are copied or moved anew. To close it: record which filesystem the
+  folder is on (its volume ID) and compare that and the path instead of
+  the inode number where inode numbers do not last.
+- **Another drive can be taken for the right one**: one mounted at the same
+  path that got the same device number, when the job wrote into its root
+  folder (whose inode number is the same on every drive of a kind). A
+  resumed move then puts the remaining files on that drive, without an
+  error; none is lost.
+- **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs
+  rollback or a block-level clone at the same path can look like the same
+  folder. A move compares every source with its copy before removing it, so
+  none is lost; a copy job does not look again at files it had finished.
+- **A hard link or symlink can still replace a file**, when the job
+  overwrites and somebody puts the file there between the resume's check
+  and the moment the link is made. Copies and renames cannot.
+- **What changes after the comparison is not noticed**: a source edited,
+  or a copy deleted, between the resume and the removal of that source --
+  or before a *second* resume, whose removals no longer say which copy they
+  stood on.
+
 ## FR-OPS-07: what the device guard does not catch
 
 **Found during:** the safety audit of the drive menu (unmount/eject),
@@ -1519,6 +1603,42 @@ No installable `.desktop` file ships yet (only the S-8 packaging spike's
 for docks to group the window by; the window's Wayland `app_id` is
 `duet`. Left for phase 11 packaging.
 
+## T-6.1.1: when an open archive counts as changed
+
+**Found during:** the safety audit and review of the B5 path guard
+(2026-12-24). An archive is taken for the file that was opened while its
+size, modification time, ctime, device and inode are the same.
+
+- **A chmod, a rename or a new hard link of an open archive makes its
+  member reads fail until it is reopened**, although the bytes are the
+  same: the kernel moves the ctime for these as it does for a write, and
+  without looking at it a rewrite that puts the old modification time back
+  would go unnoticed and members would return the wrong bytes. The error
+  is `Retryable` ("the archive changed since it was opened"); opening the
+  archive again reads its index anew. A job reading from the archive at
+  that moment fails for the members it has not opened yet.
+- **A rewrite in place at the same size within one tick of the
+  filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
+  second or two on filesystems with coarse timestamps). So does one that
+  restores the modification time where the backend has no ctime, or had
+  one that moved with every `stat` when the archive was opened. (That is
+  decided at the open, by several looks before the archive is read and
+  again after: a `chmod` in a tight loop, `cp -a` still setting extended
+  attributes, or two archives exchanged in a loop, at both of those moments,
+  makes it look so for as long as the archive stays open.)
+- **A folder on the way to the archive, or a symlink it was opened through,
+  that is swapped for another and back while a member is being opened goes
+  unnoticed**, and the member's bytes
+  then come from the other archive. The file is compared before and after
+  each open, which catches the archive itself being replaced or swapped
+  there and back, but both looks go by the path, and moving a folder or
+  a symlink does not touch the ctime of the file it leads to. Closing this needs handles that
+  can say which file they are of, a change to `AsyncReadSeek`.
+- **The table of contents of a very large archive is not kept once it is
+  closed**, so entering it again reads it again. Closed archives' indexes
+  share 256 MiB (`MountTableConfig::index_cache_bytes`, by estimate), which
+  an archive of about half a million members takes on its own.
+
 ## T-6.1.2: what the archive framework does not do yet
 
 **Found during:** T-6.1.2 (branch `feature/phase-6-archive-framework`,
@@ -1778,13 +1898,25 @@ listings add at planning; forward `confined` through the test wrappers.
   time it is opened, the whole member is read and checked before anything
   is shown, which takes time for a large one.
 - **Changes to an open archive inside an encrypted member can go
-  unnoticed.** The check above is made when the inner archive is opened. If
-  the outer file is changed after that, while the inner one is still open,
-  and its size stays the same and its modification time is put back (or a
-  remote server swaps the content), the changed bytes are shown and copied
-  as if they were genuine. For local files, a check of the inode change
-  time (ctime) that comes with the path guard change will catch this.
-  Remote files need a local copy or a second check first (T-7.1.1).
+  unnoticed, in fewer cases for local files.** The full check above is made
+  when the inner archive is opened. After that, the outer file's size,
+  times (ctime included), device and inode are compared each time a member
+  of the inner archive is opened. For a local file that catches a rewrite
+  that put the modification time back: opening the member fails until the
+  archive is reopened. Changed bytes are still shown and copied as if they
+  were genuine if a member was already being read when the file was
+  rewritten in place (a zip member's checksum usually catches that, `ar`
+  and plain tar have none), or if the rewrite kept the size and fell within one
+  tick of the filesystem's clock. The comparison is made before and after
+  the file is opened, so one that falls in between is caught too; what is
+  not is a folder above it, or a symlink to it, swapped away and back in
+  that moment (T-6.1.1, above).
+  Remote files have no ctime, so a rewrite there with the size and
+  modification time unchanged, or a server swapping the content, goes
+  unnoticed: they need a local copy or a second check first (T-7.1.1). The
+  listing itself never looks. An inner archive that was copied to the cache
+  folder (inside a deflated or ZipCrypto member) keeps showing the copy,
+  which was checked.
 - **Decrypted data can stay on the disk.** An archive inside a deflated or
   ZipCrypto member is copied, decrypted, to `$XDG_CACHE_HOME/duet/mounts`
   while it is open; a compressed tar keeps parts of its data there too. The
@@ -1869,21 +2001,23 @@ switch to the router (B5).
   under a budget shortfall.
 - **The archive changing under a live mount.** Every member read checks
   that the container is still the file that was indexed (size, mtime,
-  device, inode) and fails `Retryable` ("the archive changed since it was
+  ctime, device, inode) and fails `Retryable` ("the archive changed since it was
   opened") otherwise, for every format. Not detected: a rewrite at the
   same size and inode within one tick of the kernel's coarse timestamp
   clock (a few milliseconds) after the archive was indexed; a rewrite
   while a member stream is already reading; reads served wholly from a
   member spill or the tail ring, which return the indexed (original)
-  bytes without opening the container; and a rename-replace between the
-  check and the open (the check is a `stat` by path followed by an open by
-  path; closing that needs an `fstat` of the opened handle, i.e. a
-  handle-metadata API in `duet-vfs`). For the undetected cases compressed
+  bytes without opening the container; and a folder above the container, or
+  a symlink to it, swapped for another and back around the open (the check is a `stat` by
+  path before and after an open by path, which catches the container itself
+  being replaced in between; closing the rest needs an `fstat` of the
+  opened handle, i.e. a handle-metadata API in `duet-vfs`). For the
+  undetected cases compressed
   members are caught only by a codec check the read reaches (a gzip
   member's CRC is checked only when the read decodes the whole member
   from its start, zstd/xz/bzip2 checks at the end of each frame, block or
-  bzip2 block; plain tar and stored data have none). The check costs one
-  `stat` per member open (a round trip on a remote filesystem, T-7).
+  bzip2 block; plain tar and stored data have none). The check costs two
+  `stat`s per member open (round trips on a remote filesystem, T-7).
 - **Decoder memory.** Member reads charge their dictionary (xz, at most
   128 MiB a block) or window (zstd, at most 128 MiB) to a per-mount
   budget of 512 MiB before allocating it; reads beyond it wait (idle
@@ -1928,6 +2062,47 @@ switch to the router (B5).
   holes to data past 64 MiB is refused as a decompression bomb, like any
   other member (copying it out would write that many zeros). An archive
   may hold at most 1 000 000 sparse-map entries in all.
+
+## Images in the viewer: size limits (fix/viewer-image-limits)
+
+- Images over 134 megapixels, or over 512 MiB decoded (for example 16-bit RGB
+  above about 89 megapixels), are not shown. Some large TIFFs stored as a
+  single strip are refused below that. A 134-megapixel progressive JPEG can
+  take about 1.1 GB while it opens.
+- Pictures an SVG links to as separate files are not shown.
+- SVGs are drawn by a second Duet process (`duet-svg-helper` in a process
+  list) that ends with the drawing. A drawing that needs more than 1 GiB of
+  address space (about 300 of which the process itself takes) or 10 seconds,
+  or has more than 64 MiB of text unpacked, is not shown; the message says
+  so. A very large SVG with several filters or many transparent groups inside
+  each other can be refused although it is
+  harmless. F3 and quick view still show an SVG as text; Image mode (Ctrl+4)
+  draws it.
+- SVG icons of the icon theme are drawn the same way, all by one process, one
+  after the other. An icon that fails or takes longer than 2 seconds is left
+  blank. If the process had drawn other icons before, the icon is tried again
+  in a new one. The icons behind it wait: about 4 seconds for the first
+  hostile icon and 2 for each one directly after it. An icon that took too
+  long, or whose process did not start, is tried once more 10 seconds later,
+  with the same wait.
+- Up to three such processes run at once (F3, quick view and the icons). If
+  the system runs out of memory and the kernel ends one of them, Duet can be
+  stopped too: systemd by default stops everything that runs in the same
+  scope or service when one process of it is ended for lack of memory
+  (`OOMPolicy=stop`), and Duet is in the same one.
+- The limits are against drawings that crash, hang or fill the memory. The
+  process cannot open files or connections or start others (the last does not
+  hold if Duet runs as root). It is no full sandbox: a drawing that took
+  control of the process through a bug could still send signals to Duet and
+  the user's other programs, and read or change Duet's memory where the
+  kernel allows that (Yama's `ptrace_scope` set to 0). seccomp or Landlock
+  would prevent it and is not done yet.
+- The process starts from `/proc/self/exe`. Without `/proc`, or if Duet is
+  started through the dynamic loader (`ld-linux-x86-64.so.2 duet`), no SVG is
+  drawn.
+- Bitmaps (PNG, JPEG and others) are still decoded in Duet itself, and
+  opening one cannot be broken off.
+- Opening a FIFO itself with F3 blocks the viewer thread.
 
 ## Panel that moves up by itself (fix/stale-rows-after-navigation)
 

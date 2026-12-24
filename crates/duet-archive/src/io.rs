@@ -317,4 +317,80 @@ mod tests {
         let err = g.read_to_end(&mut Vec::new()).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
+
+    /// Seeks as `tokio::fs::File` does: the position changes when
+    /// `poll_complete` says so, not the first time it is asked, and no new
+    /// seek may start before that.
+    struct SlowSeek {
+        data: Vec<u8>,
+        pos: u64,
+        seeking: Option<(u64, bool)>,
+    }
+
+    impl AsyncRead for SlowSeek {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            assert!(self.seeking.is_none(), "read during a seek");
+            let from = (self.pos as usize).min(self.data.len());
+            let n = buf.remaining().min(self.data.len() - from);
+            buf.put_slice(&self.data[from..from + n]);
+            self.pos += n as u64;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncSeek for SlowSeek {
+        fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
+            let io::SeekFrom::Start(to) = position else {
+                unreachable!()
+            };
+            if self.seeking.is_some() {
+                return Err(io::Error::other("other file operation is pending"));
+            }
+            self.seeking = Some((to, false));
+            Ok(())
+        }
+
+        fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+            match self.seeking {
+                Some((to, false)) => {
+                    self.seeking = Some((to, true));
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Some((to, true)) => {
+                    self.seeking = None;
+                    self.pos = to;
+                    Poll::Ready(Ok(to))
+                }
+                None => Poll::Ready(Ok(self.pos)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_seek_abandoned_on_the_way_is_not_taken_for_the_next_one() {
+        let inner = SlowSeek {
+            data: (0..100).collect(),
+            pos: 0,
+            seeking: None,
+        };
+        let mut r = RangeReader::new(Box::new(inner), 10, 80).await.unwrap();
+        // The last goes back to where the first one was heading.
+        for (a, b) in [(50u64, 20u64), (5, 60), (60, 5), (7, 7)] {
+            r.seek(io::SeekFrom::Start(a)).await.unwrap();
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut one = [0u8; 1];
+            let polled = Pin::new(&mut r).poll_read(&mut cx, &mut ReadBuf::new(&mut one));
+            assert!(polled.is_pending(), "the inner seek takes its time");
+            r.seek(io::SeekFrom::Start(b)).await.unwrap();
+            let mut got = [0u8; 4];
+            r.read_exact(&mut got).await.unwrap();
+            let from = 10 + b as u8;
+            assert_eq!(got, [from, from + 1, from + 2, from + 3], "{a} then {b}");
+        }
+    }
 }

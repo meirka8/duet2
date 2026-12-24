@@ -21,3 +21,6 @@ duet-ui = { path = "../duet-ui" }
 duet-vfs = { path = "../duet-vfs" }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

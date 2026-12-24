@@ -34,12 +34,25 @@
 //! (`O_DIRECT`). A drive that was unplugged stays unplugged, so one that
 //! still answers after the flushes was there during them.
 //!
+//! `ext2`, and `ext4` made without a journal, take the unnamed file whether
+//! or not their device is still there, and have the magic number of the
+//! ones with a journal: on all of them the file is read back as well, and
+//! where only names were flushed a block is written to the unnamed file and
+//! through to the device.
+//!
+//! A full filesystem has no room for the unnamed file. There the file is
+//! read back too; one that has shut down refuses that with an I/O error.
+//! So it is where the folder may not be written to.
+//!
 //! # What this does not show
 //!
-//! - On a filesystem without a journal (including `ext4` made without
-//!   one): a device that fails one write, tells another thread, and works
-//!   again. And, for want of a block to read, that the device is still
-//!   there after moving an empty file, a link or a folder.
+//! - On a filesystem without a journal: a device that fails one write,
+//!   tells another thread, and works again. And, for want of a block to
+//!   read, that the device is still there after moving an empty file or a
+//!   link; on those without `O_TMPFILE`, or that are full, or a folder.
+//! - On a filesystem that answers from a cache of its own even for
+//!   `O_DIRECT` (FUSE, so `ntfs-3g`; the network ones): anything beyond
+//!   what `fsync` reported.
 //! - A device that acknowledges writes and does not keep them.
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
@@ -60,6 +73,9 @@ pub(super) fn entry_is_only_a_name(f_type: i64) -> bool {
     )
 }
 
+/// `EXT4_SUPER_MAGIC`, and that of ext2 and ext3.
+const EXT: i64 = 0xef53;
+
 /// `MSDOS_SUPER_MAGIC`: FAT12, FAT16 and FAT32.
 const FAT: i64 = 0x4d44;
 
@@ -73,80 +89,124 @@ const FAT: i64 = 0x4d44;
 /// under its scratch name, which recovery is entitled to delete. `syncfs`
 /// writes them all. exFAT's `fsync` does so itself.
 pub(super) fn flush(fd: &OwnedFd, p: &VPath) -> Result<()> {
-    let is_dir = rustix::fs::fstat(fd)
-        .is_ok_and(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir());
-    if is_dir && rustix::fs::fstatfs(fd).is_ok_and(|s| s.f_type == FAT) {
+    let st = rustix::fs::fstat(fd).map_err(|e| rustix_err("fstat", p, e))?;
+    let is_dir = rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir();
+    if is_dir
+        && rustix::fs::fstatfs(fd)
+            .map_err(|e| rustix_err("fstatfs", p, e))?
+            .f_type
+            == FAT
+    {
         rustix::fs::syncfs(fd).map_err(|e| rustix_err("syncfs", p, e))?;
     }
     rustix::fs::fsync(fd).map_err(|e| rustix_err("fsync", p, e))
+}
+
+/// What `p`'s own name is, not followed, in its open folder `dir`.
+pub(super) fn entry_in(dir: &OwnedFd, p: &VPath) -> Result<rustix::fs::Stat> {
+    let name = p.inner().file_name().ok_or_else(|| {
+        Box::new(VfsError::new(ErrorKind::Fatal, "the path names no entry").with_path(p.clone()))
+    })?;
+    rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| rustix_err("statat", p, e))
 }
 
 /// See the module doc comment. `dir` is an open folder on the filesystem
 /// that was flushed; `file` an entry in it whose content was too; `p` what
 /// an error names.
 pub(super) fn confirm(dir: &OwnedFd, file: Option<&Loc>, p: &VPath) -> Result<()> {
+    let read_back = || match file {
+        Some(file) => still_reads_back(file).map_err(|e| not_believed(p, e)),
+        None => Ok(()),
+    };
     match accepts_a_change(dir) {
-        Ok(true) => Ok(()),
-        Ok(false) => {
+        Ok(Asked::Accepted(unnamed)) => match rustix::fs::fstatfs(dir) {
+            Ok(s) if s.f_type != EXT => Ok(()),
+            // Only names were flushed: there is nothing to read back, but
+            // something can be written.
+            _ if file.is_none() => reaches_the_device(&unnamed).map_err(|e| not_believed(p, e)),
+            _ => read_back(),
+        },
+        Ok(Asked::Unsure) => read_back(),
+        Ok(Asked::CannotSay) => {
             if rustix::fs::fstatvfs(dir)
                 .is_ok_and(|s| s.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
             {
                 return Err(not_believed(p, Errno::ROFS));
             }
-            match file {
-                Some(file) => still_reads_back(file).map_err(|e| not_believed(p, e)),
-                None => Ok(()),
-            }
+            read_back()
         }
         Err(e) => Err(not_believed(p, e)),
     }
 }
 
+/// Always `Fatal`: a failed check must never look like something to wait
+/// out and retry, since the entry is already in place.
 fn not_believed(p: &VPath, e: Errno) -> Box<VfsError> {
-    let cause = rustix_err("the filesystem no longer accepts changes", p, e);
-    // The cause of a failed probe must never look like something to wait
-    // out and retry: the entry is already in place.
-    let kind = match cause.kind() {
-        ErrorKind::Space => ErrorKind::Space,
-        _ => ErrorKind::Fatal,
-    };
     Box::new(
         VfsError::new(
-            kind,
-            format!("it cannot be confirmed to be on disk: {cause}"),
+            ErrorKind::Fatal,
+            format!("the drive no longer takes changes ({e})"),
         )
         .with_path(p.clone()),
     )
 }
 
-/// `Ok(true)`: a change was accepted. `Ok(false)`: this filesystem cannot
-/// be asked this way. `Err`: it refuses, or will not say.
-fn accepts_a_change(dir: &OwnedFd) -> std::result::Result<bool, Errno> {
-    let refused = match rustix::fs::openat(
+#[derive(Debug)]
+enum Asked {
+    /// With the unnamed file it took.
+    Accepted(OwnedFd),
+    /// No room, or no permission, for the question: no sign of a failed
+    /// commit, and no proof that there was none.
+    Unsure,
+    /// This filesystem cannot be asked this way.
+    CannotSay,
+}
+
+/// Asks the filesystem of `dir` for a change. `Err`: it refuses, or will
+/// not say.
+fn accepts_a_change(dir: &OwnedFd) -> std::result::Result<Asked, Errno> {
+    match rustix::fs::openat(
         dir,
         ".",
         OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     ) {
-        Ok(_unnamed) => return Ok(true),
-        Err(Errno::OPNOTSUPP | Errno::ISDIR | Errno::NOSYS) => return Ok(false),
+        Ok(unnamed) => return Ok(Asked::Accepted(unnamed)),
+        Err(Errno::OPNOTSUPP | Errno::ISDIR | Errno::NOSYS) => return Ok(Asked::CannotSay),
         // Says nothing about the journal: no room for one more inode (the
         // copy took the last), or not allowed to make one.
-        Err(e @ (Errno::NOSPC | Errno::DQUOT | Errno::ACCESS | Errno::PERM)) => e,
+        Err(Errno::NOSPC | Errno::DQUOT | Errno::ACCESS | Errno::PERM) => {}
         Err(e) => return Err(e),
-    };
-    // Removing an attribute that is not there needs no room, changes
-    // nothing, and still starts a transaction.
+    }
+    // Removing an attribute that is not there changes nothing, and on ext4
+    // still asks for a transaction, which one that gave up its journal
+    // refuses. (XFS looks for the attribute first, and says it is not there
+    // even after it has shut down.)
     match rustix::fs::fremovexattr(dir, "user.duet.not-there") {
-        Ok(()) | Err(Errno::NODATA) => Ok(true),
-        Err(Errno::OPNOTSUPP | Errno::ACCESS | Errno::PERM) => Err(refused),
+        Ok(()) | Err(Errno::NODATA | Errno::NOSPC | Errno::DQUOT) => Ok(Asked::Unsure),
+        // Not a folder the user may change: the same.
+        Err(Errno::OPNOTSUPP | Errno::ACCESS | Errno::PERM) => Ok(Asked::Unsure),
         Err(e) => Err(e),
     }
 }
 
+/// Writes a block to the unnamed file, and through to the device.
+fn reaches_the_device(unnamed: &OwnedFd) -> std::result::Result<(), Errno> {
+    match rustix::io::write(unnamed, &[0; 4096]) {
+        // Full: nothing can be said.
+        Err(Errno::NOSPC | Errno::DQUOT) => return Ok(()),
+        written => written?,
+    };
+    match rustix::fs::fdatasync(unnamed) {
+        Err(Errno::NOSPC | Errno::DQUOT) => Ok(()),
+        answer => answer,
+    }
+}
+
 /// Reads the start of `file` from the device. `Ok` also when there is
-/// nothing to read (an empty file, a symlink, a folder) or the filesystem
-/// has no way around its cache.
+/// nothing to read (an empty file, a symlink, a folder), its owner may not
+/// read it, or the filesystem has no way around its cache.
 fn still_reads_back(file: &Loc) -> std::result::Result<(), Errno> {
     #[repr(align(4096))]
     struct Block([u8; 4096]);
@@ -158,7 +218,7 @@ fn still_reads_back(file: &Loc) -> std::result::Result<(), Errno> {
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::LOOP) => return Ok(()),
+        Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::LOOP | Errno::ACCESS) => return Ok(()),
         Err(e) => return Err(e),
     };
     let st = rustix::fs::fstat(&fd)?;
@@ -206,6 +266,46 @@ mod tests {
         }
     }
 
+    /// A copy its owner may not read, and one in a folder that has become
+    /// read-only, are still on disk.
+    #[tokio::test]
+    async fn what_may_not_be_looked_at_is_not_called_lost() {
+        use std::os::unix::fs::PermissionsExt;
+        for base in [std::env::temp_dir(), env!("CARGO_MANIFEST_DIR").into()] {
+            let dir = tempfile::tempdir_in(base).unwrap();
+            let file = dir.path().join("write-only");
+            let set = |p: &std::path::Path, mode| {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            std::fs::write(&file, b"content").unwrap();
+            set(&file, 0o200);
+            let at_first = LocalFs.sync_published(&vp(&file)).await;
+            set(dir.path(), 0o500);
+            let in_a_closed_folder = LocalFs.sync_published(&vp(&file)).await;
+            set(dir.path(), 0o700);
+            at_first.unwrap();
+            in_a_closed_folder.unwrap();
+        }
+    }
+
+    /// The folder was renamed away and an empty one put in its place: its
+    /// flush says nothing about the file.
+    #[tokio::test]
+    async fn an_entry_that_is_not_in_the_folder_is_not_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/f"), b"content").unwrap();
+        std::fs::rename(dir.path().join("sub"), dir.path().join("away")).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let confined = LocalFs.confined(&[vp(dir.path()).into()]).unwrap();
+        let p = vp(&dir.path().join("sub/f"));
+        for fs in [&LocalFs as &dyn FileSystem, confined.as_ref()] {
+            for answer in [fs.sync_published(&p).await, fs.confirm_flushed(&p).await] {
+                assert_eq!(answer.unwrap_err().kind(), ErrorKind::NotFound);
+            }
+        }
+    }
+
     /// The read-back path used where there is no journal to ask.
     #[test]
     fn reading_back_accepts_what_is_there_and_refuses_what_is_not() {
@@ -213,10 +313,10 @@ mod tests {
         for (name, content) in [("a", &b"x"[..]), ("b", b""), ("c", &[7u8; 10_000])] {
             let path = dir.path().join(name);
             std::fs::write(&path, content).unwrap();
-            still_reads_back(&Loc::by_path(&vp(&path))).unwrap();
+            still_reads_back(&Loc::by_path(&vp(&path)).unwrap()).unwrap();
         }
         assert_eq!(
-            still_reads_back(&Loc::by_path(&vp(&dir.path().join("gone")))),
+            still_reads_back(&Loc::by_path(&vp(&dir.path().join("gone"))).unwrap()),
             Err(Errno::NOENT)
         );
     }
@@ -231,6 +331,6 @@ mod tests {
             Mode::empty(),
         )
         .unwrap();
-        assert_ne!(accepts_a_change(&dir), Ok(true));
+        assert!(!matches!(accepts_a_change(&dir), Ok(Asked::Accepted(_))));
     }
 }

@@ -162,6 +162,8 @@ struct FlakeyFs {
     _scratch: TempDir,
     name: String,
     mnt: PathBuf,
+    /// The script's verb that made it: which filesystem it is.
+    kind: String,
 }
 
 impl FlakeyFs {
@@ -177,6 +179,28 @@ impl FlakeyFs {
     /// The same with exFAT: a larger memory stick.
     fn exfat(size_mb: u32) -> FlakeyFs {
         FlakeyFs::create(size_mb, "flakey-up-exfat")
+    }
+
+    /// The same with `ext2`: no journal to say that a flush failed.
+    fn ext2(size_mb: u32) -> FlakeyFs {
+        FlakeyFs::create(size_mb, "flakey-up-ext2")
+    }
+
+    /// The same with an `ext4` made without its journal.
+    fn without_journal(size_mb: u32) -> FlakeyFs {
+        FlakeyFs::create(size_mb, "flakey-up-nojournal")
+    }
+
+    /// The same with XFS; `None` where `mkfs.xfs` is not installed.
+    fn xfs() -> Option<FlakeyFs> {
+        let there = Command::new("sh")
+            .args(["-c", "PATH=$PATH:/usr/sbin:/sbin command -v mkfs.xfs"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !there {
+            println!("skipped: mkfs.xfs is not installed");
+        }
+        there.then(|| FlakeyFs::create(320, "flakey-up-xfs"))
     }
 
     /// The same, with the `ext4` journal on a separate, healthy device:
@@ -209,6 +233,7 @@ impl FlakeyFs {
             _scratch: scratch,
             name,
             mnt,
+            kind: verb.to_string(),
         }
     }
 
@@ -692,7 +717,17 @@ fn assert_every_file_survives(before: &Tree, world: &World, dst: &Path, context:
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_device_disappearing_mid_move_loses_no_file() {
-    device_disappears_mid_move(|| FlakeyFs::new(64), true);
+    device_disappears_mid_move(|| FlakeyFs::new(64), true, 2);
+}
+
+/// The same on `ext2`, and on `ext4` made without a journal, with more
+/// copies at a time: there a new file is accepted whether or not the device
+/// is still there. Until 2026-12-24 about one run in seven lost files.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_an_ext_drive_without_a_journal_disappearing_mid_move_loses_no_file() {
+    device_disappears_mid_move(|| FlakeyFs::ext2(64), false, 8);
+    device_disappears_mid_move(|| FlakeyFs::without_journal(64), false, 8);
 }
 
 /// The same with a FAT32 memory stick. FAT keeps a file's size and first
@@ -703,7 +738,7 @@ fn dm_error_device_disappearing_mid_move_loses_no_file() {
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_memory_stick_disappearing_mid_move_loses_no_file() {
-    device_disappears_mid_move(|| FlakeyFs::vfat(64), false);
+    device_disappears_mid_move(|| FlakeyFs::vfat(64), false, 2);
 }
 
 /// The kernel behaviour both tests above meet by chance, met on purpose:
@@ -714,7 +749,12 @@ fn dm_error_memory_stick_disappearing_mid_move_loses_no_file() {
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_a_flush_answered_from_a_failed_commit_is_not_believed() {
-    for fs in [FlakeyFs::new(64), FlakeyFs::vfat(64)] {
+    for fs in [
+        FlakeyFs::new(64),
+        FlakeyFs::vfat(64),
+        FlakeyFs::ext2(64),
+        FlakeyFs::without_journal(64),
+    ] {
         let (staged, published) = (fs.mnt.join("staged"), fs.mnt.join("published"));
         write_file(&staged, &pattern(77, 64 * 1024));
         std::fs::File::open(&staged).unwrap().sync_all().unwrap();
@@ -733,6 +773,171 @@ fn dm_error_a_flush_answered_from_a_failed_commit_is_not_believed() {
             answer.is_err(),
             "a name that never reached the device was called durable"
         );
+    }
+}
+
+/// Empty folders of a move whose device disappears are, like files, still
+/// at the source or on the device. Until 2026-12-24 the source's were
+/// removed although nothing had arrived.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_device_disappearing_mid_move_loses_no_empty_folder() {
+    for make in [
+        (|| FlakeyFs::new(64)) as fn() -> FlakeyFs,
+        || FlakeyFs::vfat(64),
+        || FlakeyFs::ext2(64),
+    ] {
+        for records in [4, 20, 60, 120] {
+            let fs = make();
+            let world = World::new();
+            let src = world.root.join("src");
+            for i in 0..20 {
+                std::fs::create_dir_all(src.join(format!("d{}/empty{i}", i % 4))).unwrap();
+            }
+            let (scenario, dst) = move_onto(&world, &fs.mnt);
+            fs.settle();
+            let child = Child::spawn(&world, &scenario.spec(&world, Backend::Local), None);
+            wait_for_journal(&world.state, records);
+            fs.mode("error");
+            assert!(matches!(child.wait(), ChildEnd::Finished(_)));
+            fs.remount();
+            for i in 0..20 {
+                let name = format!("d{}/empty{i}", i % 4);
+                assert!(
+                    src.join(&name).is_dir() || dst.join("src").join(&name).is_dir(),
+                    "{name} is gone ({}, device gone after {records} journal records)",
+                    fs.kind
+                );
+            }
+        }
+    }
+}
+
+/// A move that replaces files on a device that disappears. Whatever became
+/// of the file that was there: the one that was to replace it is whole, at
+/// its source or at the destination.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_device_disappearing_mid_overwriting_move_loses_no_file() {
+    for make in [(|| FlakeyFs::new(64)) as fn() -> FlakeyFs, || {
+        FlakeyFs::vfat(64)
+    }] {
+        for records in [4, 60, 100] {
+            let fs = make();
+            let world = World::new();
+            let (mut scenario, dst) = move_onto(&world, &fs.mnt);
+            scenario.plan.options.default_conflict = duet_ops::ConflictPolicy::Overwrite;
+            let there = |i: u64| dst.join(format!("src/d{}/f{i:02}.bin", i % 4));
+            for i in 0..40 {
+                write_file(&there(i), &pattern(7000 + i, 8 * 1024));
+            }
+            assert!(Command::new("sync").status().unwrap().success());
+            let child = Child::spawn(&world, &scenario.spec(&world, Backend::Local), None);
+            wait_for_journal(&world.state, records);
+            fs.mode("error");
+            assert!(matches!(child.wait(), ChildEnd::Finished(_)));
+            fs.remount();
+            assert_every_file_is_whole_somewhere(
+                &world,
+                &dst,
+                &format!("overwriting, device gone after {records} journal records"),
+            );
+        }
+    }
+}
+
+/// The process dies in the middle of a move, then the device goes with
+/// whatever was not on it yet, and then the job is resumed. (On FAT the
+/// resume may be refused: the folder has another inode number after a
+/// remount.)
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_crash_then_device_loss_then_resume_loses_no_file() {
+    for (make, always_resumes) in [
+        ((|| FlakeyFs::new(64)) as fn() -> FlakeyFs, true),
+        (|| FlakeyFs::vfat(64), false),
+    ] {
+        for records in [20, 60, 100, 160] {
+            let fs = make();
+            let world = World::new();
+            let (scenario, dst) = move_onto(&world, &fs.mnt);
+            fs.settle();
+            let mut spec = scenario.spec(&world, Backend::Local);
+            spec.linger = true;
+            let mut child = Child::spawn(&world, &spec, None);
+            wait_for_journal(&world.state, records);
+            child.kill();
+            assert!(matches!(child.wait(), ChildEnd::Killed));
+            fs.mode("error");
+            fs.remount();
+            let context = format!("killed after {records} journal records");
+            assert_every_file_is_whole_somewhere(&world, &dst, &context);
+            let Some(report) = world.scan(JOB) else {
+                continue;
+            };
+            match block_on(duet_ops::prepare_resume(&LocalFs, &report)) {
+                Ok(_) => {
+                    let resumed = crate::harness::resume(&world, Backend::Local, &report);
+                    let errors = resumed.report.map(|report| report.errors);
+                    assert!(
+                        errors.as_ref().is_none_or(|errors| errors.is_empty()),
+                        "{context}: {errors:?}"
+                    );
+                }
+                Err(e) => assert!(!always_resumes, "{context}: {e}"),
+            }
+            assert_every_file_is_whole_somewhere(&world, &dst, &format!("{context}, resumed"));
+        }
+    }
+}
+
+/// A copy that took the last room of an XFS is on disk and has to be called
+/// so, although there is no room to ask the filesystem for a change. One
+/// whose device is gone still is not.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_a_file_on_a_full_filesystem_is_durable_until_the_device_goes() {
+    use std::io::Write;
+    for fs in [FlakeyFs::xfs(), Some(FlakeyFs::new(16))]
+        .into_iter()
+        .flatten()
+    {
+        let (staged, published) = (fs.mnt.join("staged"), fs.mnt.join("published"));
+        write_file(&staged, &pattern(80, 64 * 1024));
+        std::fs::File::open(&staged).unwrap().sync_all().unwrap();
+        std::fs::rename(&staged, &published).unwrap();
+        write_file(&staged, &pattern(81, 64 * 1024));
+        std::fs::File::open(&staged).unwrap().sync_all().unwrap();
+        let mut full = false;
+        for (i, size) in [1 << 20, 4096, 1].into_iter().enumerate() {
+            let block = vec![7u8; size];
+            for n in 0..100_000 {
+                let filler = std::fs::File::create(fs.mnt.join(format!("filler{i}-{n}")));
+                let wrote = filler.and_then(|mut f| {
+                    f.write_all(&block)?;
+                    f.sync_all()
+                });
+                if let Err(e) = wrote {
+                    assert_eq!(e.raw_os_error(), Some(28), "{e}");
+                    full = true;
+                    break;
+                }
+            }
+        }
+        assert!(full, "never full: this proves nothing");
+        let on = &fs.kind;
+        let answer = block_on(LocalFs.sync_published(&vp(&published)));
+        assert!(answer.is_ok(), "{on}: {answer:?}");
+        fs.mode("error");
+        // Published after the device went: nothing may call that durable.
+        let late = fs.mnt.join("late");
+        if std::fs::rename(&staged, &late).is_ok() {
+            let answer = block_on(LocalFs.sync_published(&vp(&late)));
+            assert!(
+                answer.is_err(),
+                "{on}: believed although the device is gone"
+            );
+        }
     }
 }
 
@@ -904,7 +1109,7 @@ fn assert_every_file_is_whole_somewhere(world: &World, dst: &Path, context: &str
 /// Moves files onto the device `make` creates and takes it away before the
 /// job starts (0) and at three different depths into it. `journal`: whether
 /// its filesystem has one, and so must come back with every file readable.
-fn device_disappears_mid_move(make: impl Fn() -> FlakeyFs, journal: bool) {
+fn device_disappears_mid_move(make: impl Fn() -> FlakeyFs, journal: bool, concurrency: usize) {
     for records in [0, 20, 60, 120] {
         let fs = make();
         let world = World::new();
@@ -912,7 +1117,7 @@ fn device_disappears_mid_move(make: impl Fn() -> FlakeyFs, journal: bool) {
         fs.settle();
         let before = world.capture();
         let spec = ChildSpec {
-            concurrency: 2,
+            concurrency,
             ..scenario.spec(&world, Backend::Local)
         };
         let child = if records == 0 {

@@ -8,7 +8,7 @@
 //! file descriptor — never by rebuilding and re-resolving an absolute (or
 //! even relative) path string from the root. This is the load-bearing
 //! property `T-3.1.3`'s AC asks to be verified "by inspection/design": grep
-//! this file for `real_path`/`PathBuf`/string concatenation used to
+//! this file for `local_path`/`PathBuf`/string concatenation used to
 //! *address* a child — there isn't one. The only path resolution that
 //! happens is the single `openat` on the caller-supplied root `VPath` in
 //! [`remove_recursive`]; everything below that is fd-relative.
@@ -253,7 +253,7 @@ mod tests {
         std::fs::write(root.join("a/b/c/f3.txt"), b"z").unwrap();
 
         let vp = VPath::local(UnixPathBuf::new(root.to_str().unwrap()).unwrap());
-        remove_recursive(&Loc::by_path(&vp), &vp).unwrap();
+        remove_recursive(&Loc::by_path(&vp).unwrap(), &vp).unwrap();
         assert!(!root.exists());
     }
 
@@ -263,7 +263,7 @@ mod tests {
         let root = base.path().join("empty");
         std::fs::create_dir(&root).unwrap();
         let vp = VPath::local(UnixPathBuf::new(root.to_str().unwrap()).unwrap());
-        remove_recursive(&Loc::by_path(&vp), &vp).unwrap();
+        remove_recursive(&Loc::by_path(&vp).unwrap(), &vp).unwrap();
         assert!(!root.exists());
     }
 
@@ -276,7 +276,7 @@ mod tests {
 
         let vp =
             VPath::local(UnixPathBuf::new(base.path().join("victim").to_str().unwrap()).unwrap());
-        remove_recursive(&Loc::by_path(&vp), &vp).unwrap();
+        remove_recursive(&Loc::by_path(&vp).unwrap(), &vp).unwrap();
         assert!(!base.path().join("victim").exists());
         assert_eq!(
             std::fs::read(base.path().join("sibling.txt")).unwrap(),
@@ -294,7 +294,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let vp = VPath::local(UnixPathBuf::new(link.to_str().unwrap()).unwrap());
-        remove_recursive(&Loc::by_path(&vp), &vp).unwrap();
+        remove_recursive(&Loc::by_path(&vp).unwrap(), &vp).unwrap();
 
         assert!(!link.exists());
         // The real target and its contents are untouched.
@@ -438,7 +438,7 @@ mod tests {
         barrier.wait();
         let vp =
             VPath::local(UnixPathBuf::new(base.path().join("victim").to_str().unwrap()).unwrap());
-        let result = remove_recursive(&Loc::by_path(&vp), &vp);
+        let result = remove_recursive(&Loc::by_path(&vp).unwrap(), &vp);
         renamer.join().unwrap();
 
         assert!(result.is_ok());

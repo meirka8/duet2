@@ -172,6 +172,11 @@ impl MountId {
         }
     }
 
+    /// `true` for the local filesystem, [`Self::local`]. Allocates nothing.
+    pub fn is_local(&self) -> bool {
+        matches!(self, MountId::Root { scheme, authority: None } if scheme.as_str() == "file")
+    }
+
     /// The scheme of this mount level (not the whole nesting chain).
     pub fn scheme(&self) -> &Scheme {
         match self {
@@ -223,6 +228,24 @@ impl MountId {
 mod tests {
     use super::*;
     use crate::VPath;
+
+    #[test]
+    fn only_the_local_root_is_local() {
+        assert!(MountId::local().is_local());
+        for (text, local) in [
+            ("file:///a", true),
+            ("file://host/a", false),
+            ("sftp://host/a", false),
+            ("zip:file:///a.zip!/x", false),
+        ] {
+            let Ok(p) = text.parse::<VPath>() else {
+                assert_eq!(text, "file://host/a");
+                continue;
+            };
+            assert_eq!(p.mount().is_local(), local, "{text}");
+            assert_eq!(*p.mount() == MountId::local(), local, "{text}");
+        }
+    }
 
     #[test]
     fn depth_and_root_walk_the_nesting_chain() {

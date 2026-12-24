@@ -587,6 +587,30 @@ impl DeviceGuard {
     }
 }
 
+/// The first folder a job writes into that was the root of a mount when the
+/// job was planned and is not one now. (Its device number may differ: a
+/// drive plugged in again gets a new one.)
+pub(crate) async fn unmounted_destination<'a>(
+    fs: &dyn FileSystem,
+    anchors: &'a [DeviceAnchor],
+) -> Option<&'a DeviceAnchor> {
+    for anchor in anchors {
+        if anchor.role == AnchorRole::Destination
+            && anchor.mount_root
+            && let Some(parent) = anchor.path.parent()
+            && let (Ok(now), Ok(above)) = (
+                fs.device_of(&anchor.path).await,
+                fs.device_of(&parent).await,
+            )
+            && now.dev.is_some()
+            && same_mount(above, now)
+        {
+            return Some(anchor);
+        }
+    }
+    None
+}
+
 fn halted_error(reason: String) -> Box<VfsError> {
     Box::new(VfsError::new(ErrorKind::Fatal, reason))
 }

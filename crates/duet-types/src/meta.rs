@@ -102,6 +102,13 @@ pub struct Metadata {
     /// Creation/birth time, when the backend can report one (`statx`
     /// `STATX_BTIME` on Linux; not always available).
     pub created: Option<Timestamp>,
+    /// Status change time (`st_ctime`), when the backend has one: moved by
+    /// the kernel on every write, rename, link, `chmod` and time change,
+    /// and not settable, so it tells a file rewritten under a restored
+    /// `modified`. Only for comparing with an earlier value of the same
+    /// file; never copied.
+    #[serde(default)]
+    pub changed: Option<Timestamp>,
     /// POSIX mode bits (permissions + file-type bits), when meaningful.
     pub mode: Option<u32>,
     pub uid: Option<u32>,
@@ -138,6 +145,7 @@ impl Metadata {
             modified: None,
             accessed: None,
             created: None,
+            changed: None,
             mode: None,
             uid: None,
             gid: None,

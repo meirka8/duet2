@@ -1132,7 +1132,24 @@ async fn folder_turn(ctx: &ExecutorContext, dest: &VPath) -> tokio::sync::OwnedM
 /// before the source it was made from may be removed. See
 /// [`crate::durability::settle`].
 async fn make_published_durable(ctx: &ExecutorContext, published: &VPath) -> Result<()> {
-    settle(&*ctx.fs, &ctx.plan, &ctx.folders, published).await
+    settle(&*ctx.fs, &ctx.plan, &ctx.folders, published).await?;
+    // What is there is what this run put there -- asked where an entry
+    // keeps its number while it exists, and asked last: the flushes above
+    // can take seconds.
+    if let Ok(id) = ctx.fs.entry_identity(published).await
+        && let Some(inode) = inode_of(&id)
+        && !ctx.own.owns_inode(inode)
+        && entry_turns_on(ctx, published, inode.0).await
+    {
+        return Err(Box::new(
+            VfsError::new(
+                ErrorKind::Fatal,
+                "another entry is there now, not the one this job wrote",
+            )
+            .with_path(published.clone()),
+        ));
+    }
+    Ok(())
 }
 
 /// [`make_published_durable`] for a hard link or symlink step that
@@ -1162,7 +1179,9 @@ async fn flush_created(
         .unwrap_or_else(|| planned.clone());
     // Writing, not stalled, for the progress estimate.
     let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-    match make_published_durable(ctx, &at).await {
+    let made = make_published_durable(ctx, &at).await;
+    ctx.folders.published(&at, false, made.is_ok());
+    match made {
         Ok(()) => attempt,
         Err(e) => StepAttempt::Done(StepOutcome::Failed(StepFailure {
             step_index,
@@ -1175,13 +1194,42 @@ async fn flush_created(
     }
 }
 
+/// The empty source folder `source` of a move may go only once the folder
+/// step `made` created for it is on disk, as a file may only once its copy
+/// is. `Some`: it is not, or not known to be.
+async fn settle_made_folder(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    made: u32,
+    source: &VPath,
+) -> Option<StepFailure> {
+    let planned = ctx.plan.steps.get(made as usize)?.written_path()?;
+    let at = ctx.own.follow(&ctx.plan, Some(made), planned);
+    // Writing, not stalled, for the progress estimate.
+    let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+    let answer = settle_entries(&*ctx.fs, &ctx.plan, &ctx.folders, std::slice::from_ref(&at))
+        .await
+        .pop()?;
+    let e = answer.err()?;
+    Some(StepFailure {
+        step_index,
+        path: Some(source.clone()),
+        kind: e.kind(),
+        message: format!(
+            "{} was kept: {} is not known to be on disk: {e}",
+            source.inner().as_str(),
+            at.inner().as_str()
+        ),
+    })
+}
+
 /// The end of a copy or move that ran to its end: what it made and no
 /// file's flush has covered -- links, and folders no file was copied into
 /// -- is flushed, each folder once, before the job says it is done. One
 /// that cannot be is a failure after all, in the report and (a second
 /// `Completion`, which counts instead of the first) in the journal.
 async fn settle_what_no_file_settled(ctx: &ExecutorContext, plan: &Plan, report: &mut JobReport) {
-    let mut covered: HashSet<VPath> = HashSet::new();
+    let mut copied: Vec<VPath> = Vec::new();
     let mut open: Vec<(u32, VPath)> = Vec::new();
     {
         let outcomes = ctx.outcomes.lock().unwrap();
@@ -1196,7 +1244,7 @@ async fn settle_what_no_file_settled(ctx: &ExecutorContext, plan: &Plan, report:
             let at = ctx.own.follow(plan, Some(step_index), planned);
             match step.kind() {
                 StepKind::CopyFile | StepKind::Reflink => {
-                    covered.extend(folders_above(plan, &at));
+                    copied.push(at);
                 }
                 StepKind::CreateDir => open.push((step_index, at)),
                 // With a removal gated on it, already flushed on its own.
@@ -1205,6 +1253,14 @@ async fn settle_what_no_file_settled(ctx: &ExecutorContext, plan: &Plan, report:
                 }
                 _ => {}
             }
+        }
+    }
+    let mut covered: HashSet<VPath> = HashSet::new();
+    let mut asked: HashSet<Option<VPath>> = HashSet::new();
+    for at in copied {
+        if asked.insert(at.parent()) {
+            // Not known: then it is flushed (again), below.
+            covered.extend(folders_above(&*ctx.fs, plan, &at).await.unwrap_or_default());
         }
     }
     open.retain(|(_, at)| !covered.contains(at));
@@ -2376,7 +2432,7 @@ pub async fn execute(
         plan: Arc::clone(&plan),
         guard,
         own: Arc::new(OwnOutputs::default()),
-        folders: Arc::new(Folders::default()),
+        folders: Arc::new(Folders::of(&plan)),
     };
 
     let totals = regime_totals(&plan.steps);
@@ -3418,7 +3474,19 @@ async fn dispatch_step(
             let target = ctx.own.follow(&ctx.plan, *depends_on, target);
             set_meta_step(&*ctx.fs, &target, patch).await
         }
-        Step::Remove { target, mode, .. } => remove_step(&*ctx.fs, target, *mode).await,
+        Step::Remove {
+            target,
+            mode,
+            depends_on,
+        } => {
+            if *mode == RemoveMode::EmptyDir
+                && let Some(made) = depends_on
+                && let Some(failed) = settle_made_folder(ctx, step_index, *made, target).await
+            {
+                return Ok(StepAttempt::Done(StepOutcome::Failed(failed)));
+            }
+            remove_step(&*ctx.fs, target, *mode).await
+        }
         Step::Link {
             source,
             dest,
@@ -4582,11 +4650,9 @@ async fn remove_step(fs: &dyn FileSystem, target: &VPath, mode: RemoveMode) -> R
         // `EmptyDir` on a directory that isn't empty yet (a file inside it
         // hasn't been removed -- its own copy failed, say) surfaces as
         // `ErrorKind::Conflict` (`ENOTEMPTY`) per `RemoveKind::EmptyDir`'s
-        // own doc comment. This is T-5.1.5's self-gating mechanism for
-        // directory cleanup at the end of a cross-device move: no
-        // `depends_on` bookkeeping needed for these steps at all, since a
-        // non-empty directory simply and correctly refuses to go away on
-        // its own, exactly like any other conflict skip.
+        // own doc comment. This is how a move's directory cleanup leaves
+        // alone a folder whose content did not all go: a non-empty one
+        // refuses to go away on its own, like any other conflict skip.
         Err(e) if mode == RemoveMode::EmptyDir && e.kind() == ErrorKind::Conflict => {
             Ok(StepAttempt::Done(StepOutcome::Skipped {
                 reason: format!(
@@ -5226,31 +5292,41 @@ async fn copy_file_step(
     {
         // Waiting for the disk again, until the entry's flush answers.
         let _awaiting_sync = ActiveGuard::new(&ctx.counters.awaiting_sync);
-        let target = SyncTarget::Entry(Published {
-            at: published_at.clone(),
-            size: expected_size,
-            folders: folders_above(&ctx.plan, &published_at),
-        });
-        let durable = participant.park(target, 0, None);
-        // T-10.2.1 crash point: renamed into place, the directory entry not
-        // yet known durable.
-        duet_vfs::failpoint::hit("copy.awaiting_entry_sync", u64::from(step_index));
-        let answer = match wait_unless_cancelled(ctx, durable).await {
-            SyncWait::Answered(answer) => answer,
-            // An entry flush is never tracked on disk: nothing to take
-            // back beyond the data confirmation `take_back_credit` knows.
-            SyncWait::Cancelled { .. } => {
-                // Cancelled while a flush that may take long (`syncfs`
-                // also writes back every other program's dirty data on
-                // that filesystem) is under way. The copy is complete and
-                // stays where it is; with no `Completion` journaled it is
-                // exactly crash-safety.md's `CopyFile` row 6a, which
-                // recovery recognises as done. `Interrupted` makes the
-                // retry loop see the cancel and stop.
-                take_back_credit();
-                return Ok(StepAttempt::Interrupted);
+        let answer = match folders_above(&*ctx.fs, &ctx.plan, &published_at).await {
+            Err(e) => Err(e),
+            Ok(folders) => {
+                let target = SyncTarget::Entry(Published {
+                    at: published_at.clone(),
+                    size: expected_size,
+                    folders,
+                    known: Arc::clone(&ctx.folders),
+                });
+                let durable = participant.park(target, 0, None);
+                // T-10.2.1 crash point: renamed into place, the directory
+                // entry not yet known durable.
+                duet_vfs::failpoint::hit("copy.awaiting_entry_sync", u64::from(step_index));
+                match wait_unless_cancelled(ctx, durable).await {
+                    SyncWait::Answered(answer) => answer,
+                    // An entry flush is never tracked on disk: nothing to
+                    // take back beyond the data confirmation
+                    // `take_back_credit` knows.
+                    SyncWait::Cancelled { .. } => {
+                        // Cancelled while a flush that may take long
+                        // (`syncfs` also writes back every other program's
+                        // dirty data on that filesystem) is under way. The
+                        // copy is complete and stays where it is; with no
+                        // `Completion` journaled it is exactly
+                        // crash-safety.md's `CopyFile` row 6a, which
+                        // recovery recognises as done. `Interrupted` makes
+                        // the retry loop see the cancel and stop.
+                        take_back_credit();
+                        return Ok(StepAttempt::Interrupted);
+                    }
+                }
             }
         };
+        ctx.folders
+            .published(&published_at, expected_size > 0, answer.is_ok());
         if let Err(e) = answer {
             // Same as the per-file path below: reported, never retried (a
             // redo would only collide with the file just published). The
@@ -5271,7 +5347,10 @@ async fn copy_file_step(
         && let Err(e) = {
             // Writing, not stalled, for the progress estimate.
             let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-            make_published_durable(ctx, &published_at).await
+            let made = make_published_durable(ctx, &published_at).await;
+            ctx.folders
+                .published(&published_at, expected_size > 0, made.is_ok());
+            made
         }
     {
         // The content is durable and published, but the directory entry

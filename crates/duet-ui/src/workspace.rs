@@ -586,6 +586,8 @@ pub fn run() {
         .build()
         .expect("failed to start the core's Tokio runtime");
     let tokio_handle = tokio_rt.handle().clone();
+    // Declared after the runtime, so dropped before it.
+    let _quit_icons = crate::svg_helper::QuitIcons(&crate::svg_helper::ICONS);
 
     Application::new().run(move |cx: &mut App| {
         duet_widgets::init(cx);
@@ -16518,6 +16520,59 @@ mod tests {
         );
     }
 
+    /// Enter on a job whose destination folder is away (its drive is not
+    /// mounted, say): the job stays, in the dialog and in its journal, and can
+    /// be resumed once the folder is back. (What
+    /// the user is told: `crate::recovery_dialog`'s own tests.)
+    #[gpui::test]
+    fn a_job_whose_destination_is_away_stays_in_the_recovery_dialog(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let away = dir.path().join("away");
+        let job_id = JobId(203);
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            {
+                let away = away.clone();
+                move |state_dir| {
+                    let mut plan = duet_ops::Plan::new(
+                        vec![duet_ops::Step::CreateDir {
+                            dest: crate::file_table::local_vpath(&away.join("new")).unwrap(),
+                            mode: None,
+                        }],
+                        duet_ops::PlanOptions::default(),
+                    );
+                    plan.roots = vec![duet_ops::JobRoot {
+                        path: crate::file_table::local_vpath(&away).unwrap(),
+                        identity: None,
+                        born: None,
+                        role: duet_ops::AnchorRole::Destination,
+                    }];
+                    write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);
+                }
+            },
+            move |workspace, vcx, _data_dir| {
+                let state = recovery_dialog_state(&workspace, vcx);
+                vcx.dispatch_action(RecoveryDialogResume);
+                wait_until(vcx, |vcx| state.read_with(vcx, |state, _| !state.busy()));
+                state.read_with(vcx, |state, _| assert_eq!(state.reports().len(), 1));
+                workspace.read_with(vcx, |ws, _| assert!(ws.recovery_dialog.is_some()));
+                let state_dir = duet_config::paths::duet_state_dir().unwrap();
+                let reports = JournalReader::scan(&state_dir).unwrap();
+                let original = reports.iter().find(|r| r.job_id == job_id).unwrap();
+                assert_eq!(original.incomplete_steps, [0]);
+                assert!(original.last_outcome.is_none());
+                assert!(!away.exists());
+
+                std::fs::create_dir(&away).unwrap();
+                vcx.dispatch_action(RecoveryDialogResume);
+                wait_until(vcx, |vcx| {
+                    away.join("new").is_dir()
+                        && workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_none())
+                });
+            },
+        );
+    }
+
     /// `D` (`RecoveryDialogDiscard`) on a crashed copy with a real orphaned
     /// `.duet-partial-*` file actually deletes it from disk, removes that
     /// report from the dialog, and a fresh rescan shows the original job
@@ -17546,6 +17601,143 @@ mod tests {
                     .as_deref(),
                 Some("a.txt")
             );
+        });
+    }
+
+    fn two_text_files() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_numbered(dir.path(), "a.txt", 3);
+        write_numbered(dir.path(), "b.txt", 3);
+        dir
+    }
+
+    /// Image mode chosen for one file is not carried to the next, which
+    /// would hand every file passed to an image decoder.
+    #[gpui::test]
+    fn image_mode_ends_with_the_file_in_the_viewer(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = two_text_files();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(crate::workspace::ViewFile);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.viewer.is_some())
+            });
+            let viewer = workspace.read_with(vcx, |ws, _| ws.viewer.clone().unwrap());
+            let mode = |vcx: &mut VisualTestContext| viewer.read_with(vcx, |v, _| v.mode());
+            wait_until(vcx, |vcx| mode(vcx) == Some(crate::viewer::Mode::Text));
+            viewer.update(vcx, |v, cx| v.set_mode(crate::viewer::Mode::Image, cx));
+            vcx.dispatch_action(crate::viewer::ViewerNextFile);
+            assert_ne!(mode(vcx), Some(crate::viewer::Mode::Image));
+            wait_until(vcx, |vcx| mode(vcx) == Some(crate::viewer::Mode::Text));
+
+            // Hex, which decodes nothing, does stay.
+            viewer.update(vcx, |v, cx| v.set_mode(crate::viewer::Mode::Hex, cx));
+            vcx.dispatch_action(crate::viewer::ViewerPrevFile);
+            wait_until(vcx, |vcx| {
+                viewer.read_with(vcx, |v, _| v.encoding().is_some())
+            });
+            assert_eq!(mode(vcx), Some(crate::viewer::Mode::Hex));
+        });
+    }
+
+    #[gpui::test]
+    fn image_mode_ends_with_the_file_in_the_quick_view(cx: &mut TestAppContext) {
+        use crate::viewer::Mode;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = two_text_files();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(QuickViewToggle);
+            let viewer = quick_view_viewer(&workspace, vcx);
+            let file = |name: &str| QuickTarget::File(dir.path().join(name));
+            let mode = |vcx: &mut VisualTestContext| viewer.read_with(vcx, |v, _| v.mode());
+            for between in [None, Some(QuickTarget::Nothing)] {
+                viewer.update(vcx, |v, cx| v.show(file("a.txt"), cx));
+                wait_until(vcx, |vcx| mode(vcx) == Some(Mode::Text));
+                viewer.update(vcx, |v, cx| v.set_mode(Mode::Image, cx));
+                // The same file again keeps it.
+                viewer.update(vcx, |v, cx| v.show(file("a.txt"), cx));
+                assert_eq!(mode(vcx), Some(Mode::Image));
+                if let Some(between) = between {
+                    viewer.update(vcx, |v, cx| v.show(between, cx));
+                }
+                viewer.update(vcx, |v, cx| v.show(file("b.txt"), cx));
+                assert_ne!(mode(vcx), Some(Mode::Image));
+                wait_until(vcx, |vcx| mode(vcx) == Some(Mode::Text));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn why_there_is_no_picture_is_not_shown_in_text_mode(cx: &mut TestAppContext) {
+        use crate::viewer::Mode;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = two_text_files();
+            std::fs::write(dir.path().join("a.svg"), "<svg").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(QuickViewToggle);
+            let viewer = quick_view_viewer(&workspace, vcx);
+            let file = QuickTarget::File(dir.path().join("a.svg"));
+            viewer.update(vcx, |v, cx| v.show(file, cx));
+            wait_until(vcx, |vcx| {
+                viewer.read_with(vcx, |v, _| v.mode()) == Some(Mode::Text)
+            });
+            let status = |vcx: &mut VisualTestContext| {
+                viewer.read_with(vcx, |v, _| v.status().map(str::to_string))
+            };
+            for _ in 0..2 {
+                viewer.update(vcx, |v, cx| v.set_mode(Mode::Image, cx));
+                wait_until(vcx, |vcx| {
+                    status(vcx).is_some_and(|s| s.starts_with("This image can't be shown."))
+                });
+                viewer.update(vcx, |v, cx| v.set_mode(Mode::Text, cx));
+                assert_eq!(status(vcx), None);
+            }
+        });
+    }
+
+    /// What the previous file's worker sent last, when the view has moved
+    /// on before seeing it, is not taken for the new file's.
+    #[gpui::test]
+    fn late_answers_about_the_previous_file_are_dropped(cx: &mut TestAppContext) {
+        use crate::viewer::Mode;
+        with_workspace(cx, |workspace, vcx| {
+            let dir = two_text_files();
+            let mut png = std::io::Cursor::new(Vec::new());
+            // Large enough to be still drawn when the view looks away.
+            image::RgbaImage::new(2000, 2000)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            std::fs::write(dir.path().join("a.png"), png.into_inner()).unwrap();
+            let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>";
+            std::fs::write(dir.path().join("b.svg"), svg).unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            vcx.dispatch_action(QuickViewToggle);
+            let viewer = quick_view_viewer(&workspace, vcx);
+            let file = |name: &str| QuickTarget::File(dir.path().join(name));
+            let mode = |vcx: &mut VisualTestContext| viewer.read_with(vcx, |v, _| v.mode());
+            let has_image =
+                |vcx: &mut VisualTestContext| viewer.read_with(vcx, |v, _| v.has_image());
+            // Long enough for the worker to answer, with the view not
+            // looking.
+            let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+
+            // Late "opened": says it is a picture.
+            viewer.update(vcx, |v, cx| v.show(file("a.png"), cx));
+            pause(300);
+            viewer.update(vcx, |v, cx| v.show(file("b.svg"), cx));
+            wait_until(vcx, |vcx| mode(vcx).is_some());
+            assert_eq!(mode(vcx), Some(Mode::Text));
+
+            // A late picture, under a file and under nothing.
+            for next in [file("b.svg"), QuickTarget::Nothing] {
+                viewer.update(vcx, |v, cx| v.show(file("a.png"), cx));
+                wait_until(vcx, |vcx| mode(vcx) == Some(Mode::Image));
+                // The view has looked away, so this answer waits to be seen.
+                pause(2000);
+                viewer.update(vcx, |v, cx| v.show(next, cx));
+                vcx.run_until_parked();
+                assert!(!has_image(vcx));
+            }
         });
     }
 

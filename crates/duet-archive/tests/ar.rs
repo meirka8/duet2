@@ -383,14 +383,20 @@ async fn member_count_bombs_are_refused() {
         .collect();
     let err = parse_with(&ar_bsd(&members), limits).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Fatal);
-    assert!(err.to_string().contains("max_members"), "{err}");
+    assert!(
+        err.to_string().contains("(vfs.archive_max_members)"),
+        "{err}"
+    );
     // A flood of skipped symbol tables counts too.
     let mut bytes = b"!<arch>\n".to_vec();
     for _ in 0..1001 {
         bytes.extend(header("/", "0"));
     }
     let err = parse_with(&bytes, limits).await.unwrap_err();
-    assert!(err.to_string().contains("max_members"), "{err}");
+    assert!(
+        err.to_string().contains("(vfs.archive_max_members)"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -402,7 +408,10 @@ async fn the_total_declared_size_is_capped() {
     let err = parse_with(&ar_gnu(&[(b"a", b"123"), (b"b", b"456")]), limits)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("max_total_size"), "{err}");
+    assert!(
+        err.to_string().contains("(vfs.archive_max_total_size)"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

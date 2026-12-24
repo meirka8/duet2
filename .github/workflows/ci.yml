@@ -105,12 +105,13 @@ jobs:
           }
           sudo dmsetup targets
           sudo dmsetup targets | grep -q '^flakey'
-      # The cases of a memory stick (FAT32, exFAT) that is unplugged or fails.
-      - name: Install mkfs.vfat and mkfs.exfat
+      # The cases of a memory stick (FAT32, exFAT) that is unplugged or fails,
+      # and of a full XFS (skipped by the test where mkfs.xfs is missing).
+      - name: Install mkfs.vfat, mkfs.exfat and mkfs.xfs
         run: |
-          command -v mkfs.vfat && command -v mkfs.exfat || {
+          command -v mkfs.vfat && command -v mkfs.exfat && command -v mkfs.xfs || {
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends dosfstools exfatprogs
+            sudo apt-get install -y --no-install-recommends dosfstools exfatprogs xfsprogs
           }
           sudo modprobe exfat
       # One at a time: each case owns a loop device and a device-mapper
@@ -147,6 +148,16 @@ jobs:
       # second of the two defects that kept every run on `main` at zero jobs).
       - name: "Fail if any crate outside duet-widgets references gpui_component:: directly"
         run: ./scripts/check-gpui-component-facade.sh
+
+  local-path-lint:
+    name: local path lint (T-6.1.1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the lint itself
+        run: ./scripts/check-local-path.sh --self-test
+      - name: Fail if a VPath becomes an OS path other than through local_path
+        run: ./scripts/check-local-path.sh
 
   perf-gate:
     name: performance regression gate (T-3.3.5, advisory until CI-recorded baselines exist)

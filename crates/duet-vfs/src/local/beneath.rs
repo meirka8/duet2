@@ -59,7 +59,7 @@ use duet_types::{ErrorKind, Result, UnixPathBuf, VPath, VfsError};
 use rustix::fs::{self, CWD, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 
-use super::pathutil::{real_path, rustix_err};
+use super::pathutil::{local_path, rustix_err};
 
 /// Where one `LocalFs` call acts: an entry name relative to an open folder
 /// descriptor, or (unguarded) an absolute path.
@@ -72,11 +72,14 @@ pub struct Loc {
 
 impl Loc {
     /// `p` by its absolute path, as `LocalFs` resolves it without a guard.
-    pub fn by_path(p: &VPath) -> Loc {
-        Loc {
+    ///
+    /// # Errors
+    /// `Fatal` for a path in any mount but `file:` ([`local_path`]).
+    pub fn by_path(p: &VPath) -> Result<Loc> {
+        Ok(Loc {
             dir: None,
-            name: real_path(p),
-        }
+            name: local_path(p)?,
+        })
     }
 
     /// The descriptor the `*at` calls take: the folder, or `AT_FDCWD`.
@@ -154,10 +157,9 @@ impl Roots {
 
     /// The local roots among `roots` (others belong to other backends).
     pub fn new(roots: &[crate::ConfineRoot]) -> Roots {
-        let local = duet_types::MountId::local();
         let mut out: Vec<Root> = roots
             .iter()
-            .filter(|r| *r.path.mount() == local)
+            .filter(|r| r.path.mount().is_local())
             .map(|r| Root {
                 path: r.path.inner().clone(),
                 identity: r.identity.and_then(|id| id.dev.zip(id.ino)),
@@ -178,15 +180,17 @@ impl Roots {
     }
 
     /// Where `p` is acted on: beneath the deepest root it is strictly
-    /// below, or by its path when it is below none (or is a root).
+    /// below, or by its path when it is below none (or is a root). A path
+    /// in another mount is refused, whatever the roots.
     pub fn resolve(&self, p: &VPath) -> Result<Loc> {
-        if self.0.is_empty() || *p.mount() != duet_types::MountId::local() {
-            return Ok(Loc::by_path(p));
+        super::pathutil::check_local(p)?;
+        if self.0.is_empty() {
+            return Loc::by_path(p);
         }
         // A root itself is the folder (or entry) the caller named: by its
         // path, even when it is below another root.
         if self.0.iter().any(|r| r.path == *p.inner()) {
-            return Ok(Loc::by_path(p));
+            return Loc::by_path(p);
         }
         let comps: Vec<&str> = p.inner().components().collect();
         let Some((root, depth)) = self
@@ -198,7 +202,7 @@ impl Roots {
             })
             .max_by_key(|(_, depth)| *depth)
         else {
-            return Ok(Loc::by_path(p));
+            return Loc::by_path(p);
         };
         let below = &comps[depth..];
         let (name, folders) = below.split_last().expect("strictly below the root");
@@ -289,7 +293,8 @@ fn walk_folders(root: &OwnedFd, folders: &[&str]) -> std::result::Result<OwnedFd
     }
     match cur {
         Some(fd) => Ok(fd),
-        None => rustix::io::dup(root),
+        // Not `dup`, which a program started meanwhile would inherit.
+        None => rustix::io::fcntl_dupfd_cloexec(root, 0),
     }
 }
 
@@ -358,6 +363,24 @@ mod tests {
 
     fn vp(p: &Path) -> VPath {
         VPath::local(UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+    }
+
+    /// Programs Duet starts must not inherit a folder of a job.
+    #[test]
+    fn no_folder_is_left_open_for_programs_started_meanwhile() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let root = fs::open(
+            dir.path(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        for folders in [&[][..], &["a"]] {
+            let fd = walk_for_test(&root, folders).unwrap();
+            let flags = rustix::io::fcntl_getfd(&fd).unwrap();
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{folders:?}");
+        }
     }
 
     #[test]

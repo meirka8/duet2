@@ -226,7 +226,7 @@ impl<'a> Walk<'a> {
                 ErrorKind::Fatal,
                 format!(
                     "the archive's first {read} compressed bytes expand to more than {} bytes, \
-                     over {}:1 (archive limit max_ratio): refusing a possible decompression bomb",
+                     over {}:1 (vfs.archive_max_ratio): refusing a possible decompression bomb",
                     self.pos, limits.max_ratio
                 ),
             )));

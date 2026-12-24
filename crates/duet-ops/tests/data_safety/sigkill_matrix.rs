@@ -191,6 +191,10 @@ pub fn check_all_carried_over(
 /// result to be exactly the finished job: every destination complete,
 /// every hardlink a hardlink, no scratch file, no journal left dangling,
 /// and no error or skip invented along the way.
+///
+/// Except for a copy caught before it replaced the file at its destination:
+/// a resume cannot tell that file from one changed since, so it leaves it
+/// and the source alone, whatever the job's policy, and says so.
 #[track_caller]
 pub fn finish_by_resume(crashed: &Crashed<'_>, backend: Backend) -> Option<Resumed> {
     let world = crashed.world;
@@ -199,6 +203,36 @@ pub fn finish_by_resume(crashed: &Crashed<'_>, backend: Backend) -> Option<Resum
         Some(report) if report.needs_attention() => Some(resume(world, backend, report)),
         _ => None,
     };
+    let kept: Vec<(PathBuf, PathBuf)> = plan
+        .steps
+        .iter()
+        .zip(&crashed.statuses)
+        .filter_map(|(step, status)| match (step, status) {
+            (
+                Step::CopyFile { source, dest, .. } | Step::Reflink { source, dest, .. },
+                StepStatus::InFlight { .. },
+            ) => Some((real(source), real(dest))),
+            _ => None,
+        })
+        .filter(|(_, dest)| {
+            let there = crashed.after.get(dest);
+            there.is_some() && there == crashed.before.get(dest)
+        })
+        .collect();
+    if !kept.is_empty() {
+        let report = resumed.as_ref().and_then(|r| r.report.as_ref());
+        let report = report.expect("a job that says what it left alone");
+        assert!(report.errors.is_empty(), "{report:?}");
+        let dests: Vec<PathBuf> = kept.iter().map(|(_, dest)| dest.clone()).collect();
+        assert_reports_exactly(report, &dests, "the resumed job");
+        let finished = world.capture();
+        for path in kept.iter().flat_map(|(source, dest)| [source, dest]) {
+            assert_eq!(finished.get(path), crashed.before.get(path), "{path:?}");
+        }
+        assert!(finished.partials().is_empty(), "{:?}", finished.partials());
+        assert_nothing_left_to_recover(world);
+        return resumed;
+    }
     if let Some(Resumed {
         report: Some(report),
         ..

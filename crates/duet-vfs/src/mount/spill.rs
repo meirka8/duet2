@@ -77,7 +77,7 @@ use rustix::fs::{AtFlags, CWD, FileType, FlockOperation, Mode as RMode, OFlags};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 
-use super::provider::CancelToken;
+use super::provider::{CancelToken, OpenPhase, OpenProgress};
 use crate::local::assert_not_ui_thread;
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
@@ -586,7 +586,11 @@ impl SpillArea {
         path: &VPath,
         size: u64,
         cancel: &CancelToken,
+        progress: Option<&OpenProgress>,
     ) -> Result<Arc<SpillFile>> {
+        if let Some(p) = progress {
+            p.begin(OpenPhase::Copying, size);
+        }
         let me = self.clone();
         let used = std::mem::take(&mut reservation.used);
         let acct = reservation.acct.clone();
@@ -633,6 +637,9 @@ impl SpillArea {
                     .map_err(|e| io_err(e, "cannot write", &g.display))
             })
             .await?;
+            if let Some(p) = progress {
+                p.reached(total);
+            }
         }
         if total != size {
             return Err(Box::new(
@@ -1065,7 +1072,10 @@ mod tests {
         mem.put("/c", b"0123456789");
         let p = VPath::local(UnixPathBuf::new("/c").unwrap());
         let r = a.reserve(10).await.unwrap().unwrap();
-        let f = a.spill(r, &mem, &p, 10, &CancelToken::new()).await.unwrap();
+        let f = a
+            .spill(r, &mem, &p, 10, &CancelToken::new(), None)
+            .await
+            .unwrap();
         assert_eq!(a.bytes_in_use(), 10);
         let (fs, path) = f.source();
         use std::os::unix::fs::MetadataExt;

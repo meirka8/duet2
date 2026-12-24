@@ -295,3 +295,22 @@ run took 19.7 s: most likely its `syncfs` overran the 2 s budget and the window
 flushed its files one by one beside it. A longer budget (30 s) did not
 help on FAT32 (13.2-14.0 s). For comparison, `per_file` on FAT32: 34-35 s; and a
 window that cannot use `syncfs` at all: 16.6 s.
+
+## Measured 2026-12-24: a move of many small folders to another drive
+
+`copy_bench move` (release), concurrency 4: 200 files of 10 kB, each in a
+folder of its own, onto a freshly made filesystem in a virtual machine
+(Linux 6.18, 4 CPUs) on a 2 GiB disk limited to 150 writes and 20 MB a
+second; source and journal on another, unlimited one. Three runs each. A
+model of a slow disk: no seek times, so not a measurement of a hard disk.
+
+| | Before (8acc2ea) | After | Flushes before | after |
+|---|---|---|---|---|
+| ext4 | 7.6-7.7 s | 4.7-4.9 s | 894-924 | 474-514 |
+| FAT32 | 12.7-12.9 s | 11.1-11.9 s | 1002 | 804 |
+
+"After" flushes the folder that holds the 200 new folders once instead of
+once per folder, and lets files that go to different folders wait for
+their own only. It includes everything the safety audit added: the
+destination folder's own name, the read-back on ext4 (one 4 KiB read per
+file) and, for empty folders, the folder itself.

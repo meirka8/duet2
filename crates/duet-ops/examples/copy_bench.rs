@@ -22,6 +22,7 @@
 //!     (COPY_BENCH_STATE_DIR=<dir> puts the job's journal where production would, e.g. under $HOME;
 //!      COPY_BENCH_OVERWRITE=1 copies with "overwrite all", for a copy over an existing tree;
 //!      COPY_BENCH_UNGUARDED=1 runs without the symlink-swap guard, for its cost)
+//!     (`move` instead of `copy` moves: the source, on another filesystem, is gone afterwards)
 //!   cargo run -p duet-ops --release --example copy_bench -- journal <state-dir> <records>
 //!
 //! Results are recorded in `docs/perf-baseline.md`.
@@ -33,7 +34,7 @@ use std::time::{Instant, SystemTime};
 use async_trait::async_trait;
 use duet_ops::{
     CancelToken, Durability, ExecutionControl, JobEvent, JobId, JobKind, Journal, JournalRecord,
-    Plan, PlanOptions, Step, StepOutcome, execute, plan_copy,
+    Plan, PlanOptions, Step, StepOutcome, execute, plan_copy, plan_move,
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result, Timestamp, UnixPathBuf, VPath};
 use duet_vfs::{
@@ -49,7 +50,7 @@ fn vpath(p: &Path) -> VPath {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("copy") if args.len() >= 4 => {
+        Some(operation @ ("copy" | "move")) if args.len() >= 4 => {
             let flag_value = |name: &str| {
                 args.iter()
                     .position(|a| a == name)
@@ -57,6 +58,7 @@ fn main() {
                     .cloned()
             };
             let settings = CopySettings {
+                moves: operation == "move",
                 verify: args.iter().any(|a| a == "--verify"),
                 durability: flag_value("--durability")
                     .map(|v| v.parse().expect("--durability none|batched|per_file"))
@@ -74,7 +76,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage:\n  copy_bench copy <src-file> <dest-dir> [--verify] [--durability none|batched|per_file] [--no-syncfs] [--concurrency N]\n  copy_bench journal <state-dir> <records>"
+                "usage:\n  copy_bench copy|move <src-file> <dest-dir> [--verify] [--durability none|batched|per_file] [--no-syncfs] [--concurrency N]\n  copy_bench journal <state-dir> <records>"
             );
             std::process::exit(2);
         }
@@ -82,6 +84,7 @@ fn main() {
 }
 
 struct CopySettings {
+    moves: bool,
     verify: bool,
     durability: Durability,
     no_syncfs: bool,
@@ -90,6 +93,7 @@ struct CopySettings {
 
 fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
     let CopySettings {
+        moves,
         verify,
         durability,
         no_syncfs,
@@ -120,11 +124,7 @@ fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
 
         let plan_start = Instant::now();
         #[allow(clippy::needless_update)]
-        let plan = plan_copy(
-            fs.as_ref(),
-            &[vpath(src)],
-            &vpath(dest_dir),
-            PlanOptions {
+        let options = PlanOptions {
                 verify,
                 durability,
                 // `COPY_BENCH_OVERWRITE=1`: copy over an existing tree with
@@ -137,11 +137,14 @@ fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
                 // Kept although every field is listed today, so that a new
                 // field does not break this harness.
                 ..PlanOptions::default()
-            },
-            &CancelToken::new(),
-        )
-        .await
-        .expect("plan_copy");
+            };
+        let (sources, dest, cancel) = ([vpath(src)], vpath(dest_dir), CancelToken::new());
+        let plan = if moves {
+            plan_move(fs.as_ref(), &sources, &dest, options, &cancel).await
+        } else {
+            plan_copy(fs.as_ref(), &sources, &dest, options, &cancel).await
+        }
+        .expect("the plan");
         // `COPY_BENCH_UNGUARDED=1`: run without the symlink-swap guard (no
         // roots: every path by its full path, as before the guard), for the
         // guard's cost. `--no-syncfs` runs unguarded either way (`NoSyncFs`
@@ -171,7 +174,7 @@ fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
         let report = execute(
             fs,
             JobId(1),
-            JobKind::Copy,
+            if moves { JobKind::Move } else { JobKind::Copy },
             plan,
             journal,
             concurrency,
@@ -185,7 +188,8 @@ fn copy(src: &Path, dest_dir: &Path, settings: CopySettings) {
 
         let secs = elapsed.as_secs_f64();
         println!(
-            "copy_bench copy: {} bytes in {:.3}s = {:.1} MB/s (plan {:.1}ms, {} progress samples, verify={}, durability={}{}, concurrency={}, files={}, errors={}, skipped={})",
+            "copy_bench {}: {} bytes in {:.3}s = {:.1} MB/s (plan {:.1}ms, {} progress samples, verify={}, durability={}{}, concurrency={}, files={}, errors={}, skipped={})",
+            if moves { "move" } else { "copy" },
             size,
             secs,
             size as f64 / secs / 1e6,

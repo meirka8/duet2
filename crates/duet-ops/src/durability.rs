@@ -94,7 +94,7 @@
 //! the same filesystem can therefore fail a window of Duet's: safe, but
 //! the error names Duet's files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -174,6 +174,8 @@ pub(crate) struct Published {
     pub size: u64,
     /// The folders above it the job may have made ([`folders_above`]).
     pub folders: Vec<VPath>,
+    /// Which of them the run has flushed already.
+    pub known: Arc<Folders>,
 }
 
 impl SyncTarget {
@@ -262,7 +264,6 @@ impl SyncWindow {
             flushing: Arc::clone(&flushing),
             disk: Arc::clone(&disk),
             next_track: 0,
-            folders: Folders::default(),
         };
         // Detached: it ends once every sender is gone.
         std::thread::Builder::new()
@@ -483,8 +484,6 @@ struct Coordinator {
     disk: Arc<DiskProgress>,
     /// The next key a staged file is tracked under in `disk`.
     next_track: u64,
-    /// The folders the job made that were flushed on their own.
-    folders: Folders,
 }
 
 impl Drop for Coordinator {
@@ -855,7 +854,7 @@ impl Coordinator {
                     return Ok(());
                 }
                 self.handle
-                    .block_on(self.folders.settle(&*self.fs, &published.folders))
+                    .block_on(published.known.settle(&*self.fs, &published.folders))
                     .map_err(|e| failed(&waiter.target, &e))?;
                 let dir = waiter.target.dir();
                 match dirs.iter().zip(&dir_answers).find(|((d, _), _)| *d == dir) {
@@ -976,19 +975,174 @@ fn failed(target: &SyncTarget, e: &VfsError) -> Box<VfsError> {
     )
 }
 
-/// The destination folders of one job run that are known to be on disk
-/// under their own names (`None`) or known not to be (why not). A folder's
-/// failed flush is remembered: the kernel reports it once, so asking again
-/// would be answered "fine".
-#[derive(Default)]
-pub(crate) struct Folders(tokio::sync::Mutex<HashMap<VPath, Option<(ErrorKind, String)>>>);
+/// The destination folders of one job run: which are known to be on disk
+/// under their own names, and which are known not to be.
+///
+/// What puts a folder's name on disk is a flush of the folder it is in, so
+/// that is what is counted: each is flushed once for all the folders the
+/// job had made in it by then, not once for each of them. (The planners
+/// walk breadth first, so all folders of a folder are made before anything
+/// is copied into one of them, and once is enough.) A flush that failed is
+/// remembered: the kernel reports it once, so asking again would be
+/// answered "fine".
+#[derive(Debug, Default)]
+pub(crate) struct Folders {
+    /// The folders the plan makes, by the folder they are in.
+    planned: HashMap<VPath, Vec<VPath>>,
+    /// By folder: the ones in it. Locked across that folder's flush, and no
+    /// other's: whoever comes second waits for the first one's answer.
+    parents: Mutex<HashMap<VPath, Arc<tokio::sync::Mutex<Flushed>>>>,
+    /// A file with content this run made durable: what a filesystem without
+    /// a journal is asked to read back when only names were flushed.
+    witness: Mutex<Option<VPath>>,
+    /// Something this run published could not be made durable.
+    failed: AtomicBool,
+}
+
+/// What is known of the folders in one folder.
+#[derive(Debug, Default)]
+struct Flushed {
+    /// On disk under these names.
+    named: HashSet<VPath>,
+    /// The flush that failed; no folder but those in `named` is on disk.
+    failure: Option<(ErrorKind, String)>,
+}
+
+impl Folders {
+    pub(crate) fn of(plan: &crate::plan::Plan) -> Folders {
+        let mut planned: HashMap<VPath, Vec<VPath>> = HashMap::new();
+        for step in &plan.steps {
+            if let crate::step::Step::CreateDir { dest, .. } = step
+                && let Some(parent) = dest.parent()
+            {
+                planned.entry(parent).or_default().push(dest.clone());
+            }
+        }
+        Folders {
+            planned,
+            ..Folders::default()
+        }
+    }
+
+    /// `Ok` once each of `folders` is on disk under its own name.
+    async fn settle(&self, fs: &dyn FileSystem, folders: &[VPath]) -> Result<()> {
+        for folder in folders {
+            let Some(parent) = folder.parent() else {
+                continue;
+            };
+            let known = Arc::clone(
+                self.parents
+                    .lock()
+                    .unwrap()
+                    .entry(parent.clone())
+                    .or_default(),
+            );
+            let mut known = known.lock().await;
+            if known.named.contains(folder) {
+                continue;
+            }
+            if known.failure.is_none() {
+                match self.flush(fs, folder, &parent).await {
+                    Ok(named) => known.named.extend(named),
+                    Err(e) => {
+                        // A folder taken away says nothing about the drive.
+                        if e.kind() != ErrorKind::NotFound {
+                            self.failed.store(true, Ordering::Relaxed);
+                        }
+                        known.failure = Some((e.kind(), e.to_string()));
+                    }
+                }
+            }
+            if let Some((kind, why)) = &known.failure {
+                return Err(Box::new(
+                    VfsError::new(
+                        *kind,
+                        format!(
+                            "the folder {} is not on disk: {why}",
+                            folder.inner().as_str()
+                        ),
+                    )
+                    .with_path(folder.clone()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes `parent`: `folder`'s name in it, and that of every other the
+    /// job has made there -- which ones those are is looked up before the
+    /// flush. Returns them.
+    async fn flush(
+        &self,
+        fs: &dyn FileSystem,
+        folder: &VPath,
+        parent: &VPath,
+    ) -> Result<Vec<VPath>> {
+        let mut named = vec![folder.clone()];
+        // Another drive is mounted there: its entry is not the job's.
+        if fs.device_of(folder).await? != fs.device_of(parent).await? {
+            return Ok(named);
+        }
+        for other in self.planned.get(parent).into_iter().flatten() {
+            if other != folder && fs.stat(other, false).await.is_ok_and(|meta| meta.is_dir()) {
+                named.push(other.clone());
+            }
+        }
+        match fs.sync(parent).await {
+            // A folder that cannot be opened for reading was there before
+            // the job (which could not have listed its counterpart).
+            // Or, the same kind, the filesystem became read-only when its
+            // journal failed: so it is asked, too.
+            Err(e) if e.kind() != ErrorKind::Permission => Err(e),
+            _ => {
+                // Asked in the folder itself: the one it is in may not be
+                // one the user can change.
+                self.confirm(fs, folder).await?;
+                Ok(named)
+            }
+        }
+    }
+
+    /// Whether a flush of names on `at`'s filesystem can be believed
+    /// ([`FileSystem::confirm_flushed`]). It wrote only names, so on a
+    /// filesystem without a journal there may be nothing to read back: a
+    /// file this run made durable is asked for instead, and once a flush of
+    /// this run has failed, that is the answer (a failed write is reported
+    /// to one flush, and not to the next).
+    async fn confirm(&self, fs: &dyn FileSystem, at: &VPath) -> Result<()> {
+        if self.failed.load(Ordering::Relaxed) {
+            return Err(Box::new(
+                VfsError::new(ErrorKind::Fatal, "an earlier write to this drive failed")
+                    .with_path(at.clone()),
+            ));
+        }
+        let witness = self.witness.lock().unwrap().clone();
+        if let Some(file) = witness {
+            match fs.confirm_flushed(&file).await {
+                // Taken away since: it says nothing.
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                answer => return answer,
+            }
+        }
+        fs.confirm_flushed(at).await
+    }
+
+    /// What became of something this run published at `at`.
+    pub(crate) fn published(&self, at: &VPath, has_content: bool, durable: bool) {
+        if !durable {
+            self.failed.store(true, Ordering::Relaxed);
+        } else if has_content {
+            *self.witness.lock().unwrap() = Some(at.clone());
+        }
+    }
+}
 
 /// Makes the entry at `published`, which a step of `plan` has just given
-/// that name, durable -- together with every folder between it and the
-/// job's destination: a file safely in a folder whose own entry never
+/// that name, durable -- together with every folder from the job's
+/// destination down to it: a file safely in a folder whose own entry never
 /// reached the disk is as lost as one that did not. (A journalling
-/// filesystem commits those with the file; FAT does not.) Each folder is
-/// flushed once per run (`folders`).
+/// filesystem commits those with the file; FAT does not.) See [`Folders`]
+/// for how often those are flushed.
 ///
 /// `Ok` is the only evidence on which a source may be removed. It rests on
 /// [`FileSystem::sync_published`], whose last act is to ask the filesystem
@@ -1000,32 +1154,10 @@ pub(crate) async fn settle(
     folders: &Folders,
     published: &VPath,
 ) -> Result<()> {
-    folders.settle(fs, &folders_above(plan, published)).await?;
+    folders
+        .settle(fs, &folders_above(fs, plan, published).await?)
+        .await?;
     fs.sync_published(published).await
-}
-
-impl Folders {
-    /// Flushes those of `folders` this has not flushed yet, in order.
-    async fn settle(&self, fs: &dyn FileSystem, folders: &[VPath]) -> Result<()> {
-        for folder in folders {
-            // Held across the flush: whoever comes second waits for the
-            // first one's answer instead of asking the kernel again.
-            let mut known = self.0.lock().await;
-            if !known.contains_key(folder) {
-                let failure = settle_folder(fs, folder)
-                    .await
-                    .err()
-                    .map(|e| (e.kind(), format!("the folder {folder} is not on disk: {e}")));
-                known.insert(folder.clone(), failure);
-            }
-            if let Some(Some((kind, why))) = known.get(folder) {
-                return Err(Box::new(
-                    VfsError::new(*kind, why.clone()).with_path(folder.clone()),
-                ));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// [`settle`] for entries that have no content to flush first -- links and
@@ -1039,92 +1171,100 @@ pub(crate) async fn settle_entries(
     entries: &[VPath],
 ) -> Vec<Result<()>> {
     // The entries' own state first, where the folder's flush leaves it out.
-    let mut answers = Vec::with_capacity(entries.len());
+    let mut answers: Vec<Result<bool>> = Vec::with_capacity(entries.len());
     let mut only_a_name: HashMap<VPath, bool> = HashMap::new();
     for at in entries {
         let own = async {
             let meta = fs.stat(at, false).await?;
             let Some(parent) = at.parent() else {
-                return Ok(());
+                return Ok(true);
             };
             if !only_a_name.contains_key(&parent) {
                 let answer = fs.entry_is_only_a_name(&parent).await;
                 only_a_name.insert(parent.clone(), answer);
             }
-            if meta.kind.is_symlink() || only_a_name[&parent] {
-                return Ok(());
+            // A folder always: without a journal (ext2) the flush of the one
+            // it is in writes its name and not the folder itself. With one
+            // that is the same commit, waited for once.
+            if meta.is_dir() || !meta.kind.is_symlink() && !only_a_name[&parent] {
+                fs.sync(at).await?;
             }
-            fs.sync(at).await
+            Ok(meta.is_dir())
         };
         answers.push(own.await);
     }
     let mut parents: HashMap<VPath, Option<(ErrorKind, String)>> = HashMap::new();
-    for (at, answer) in entries.iter().zip(&mut answers) {
-        let Some(parent) = at.parent().filter(|_| answer.is_ok()) else {
-            continue;
-        };
-        if !parents.contains_key(&parent) {
-            let flushed = async {
-                folders.settle(fs, &folders_above(plan, at)).await?;
-                fs.sync(&parent).await?;
-                fs.confirm_flushed(&parent).await
+    let mut settled = Vec::with_capacity(entries.len());
+    for (at, own) in entries.iter().zip(answers) {
+        let answer = async {
+            let is_dir = own?;
+            let mut above = folders_above(fs, plan, at).await?;
+            let Some(parent) = at.parent() else {
+                return Ok(());
             };
-            let failure = flushed.await.err().map(|e| (e.kind(), e.to_string()));
-            parents.insert(parent.clone(), failure);
-        }
-        if let Some((kind, why)) = &parents[&parent] {
-            *answer = Err(Box::new(
-                VfsError::new(*kind, why.clone()).with_path(at.clone()),
-            ));
-        }
+            if is_dir {
+                above.push(at.clone());
+                return folders.settle(fs, &above).await;
+            }
+            folders.settle(fs, &above).await?;
+            if !parents.contains_key(&parent) {
+                let flushed = async {
+                    fs.sync(&parent).await?;
+                    folders.confirm(fs, &parent).await
+                };
+                let failure = flushed.await.err().map(|e| (e.kind(), e.to_string()));
+                parents.insert(parent.clone(), failure);
+            }
+            match &parents[&parent] {
+                Some((kind, why)) => Err(Box::new(
+                    VfsError::new(*kind, why.clone()).with_path(at.clone()),
+                )),
+                None => Ok(()),
+            }
+        };
+        settled.push(answer.await);
     }
-    answers
+    settled
 }
 
-/// The folders above `published` and below the job's destination folder,
-/// outermost first. None when the plan does not say what its destination
-/// is (a journal from before [`crate::Plan::roots`]).
-pub(crate) fn folders_above(plan: &crate::plan::Plan, published: &VPath) -> Vec<VPath> {
-    let Some(root) = plan
+/// The folders above `published`, outermost first, whose own names the job
+/// answers for: from the job's destination folder down. That one is
+/// included -- it may have been made a moment before the job. When
+/// `published` is below none -- the plan does not say (a journal from
+/// before [`crate::Plan::roots`]), or a conflict answer put it elsewhere --
+/// every folder above it on its filesystem.
+pub(crate) async fn folders_above(
+    fs: &dyn FileSystem,
+    plan: &crate::plan::Plan,
+    published: &VPath,
+) -> Result<Vec<VPath>> {
+    let root = plan
         .roots
         .iter()
         .filter(|root| root.role == crate::anchor::AnchorRole::Destination)
         .map(|root| &root.path)
-        .find(|root| crate::plan::is_within(published, root))
-    else {
-        return Vec::new();
-    };
+        .find(|root| crate::plan::is_within(published, root));
     let mut above = Vec::new();
     let mut next = published.parent();
     while let Some(folder) = next {
-        if folder == *root || !crate::plan::is_within(&folder, root) {
+        next = folder.parent();
+        let Some(parent) = &next else {
+            break;
+        };
+        let last = match root {
+            Some(root) if folder == *root => true,
+            Some(root) if !crate::plan::is_within(&folder, root) => break,
+            Some(_) => false,
+            None if fs.device_of(&folder).await? != fs.device_of(parent).await? => break,
+            None => false,
+        };
+        above.push(folder);
+        if last {
             break;
         }
-        next = folder.parent();
-        above.push(folder);
     }
     above.reverse();
-    above
-}
-
-async fn settle_folder(fs: &dyn FileSystem, folder: &VPath) -> Result<()> {
-    let Some(parent) = folder.parent() else {
-        return Ok(());
-    };
-    // Another drive is mounted there: its entry is not the job's.
-    let (here, above) = (fs.device_of(folder).await?, fs.device_of(&parent).await?);
-    if here != above {
-        return Ok(());
-    }
-    for path in [folder, &parent] {
-        match fs.sync(path).await {
-            // A folder that cannot be opened for reading was there before
-            // the job (which could not have listed its counterpart).
-            Err(e) if e.kind() == ErrorKind::Permission => {}
-            answer => answer?,
-        }
-    }
-    Ok(())
+    Ok(above)
 }
 
 #[cfg(test)]
@@ -1170,6 +1310,8 @@ mod tests {
         lying: bool,
         /// Like FAT: an entry holds its file's size.
         like_fat: bool,
+        /// While `hold` is set, a `sync` of this path does not return.
+        slow: Option<VPath>,
         /// Paths whose `sync` fails.
         broken: Vec<VPath>,
         /// Every path `sync`'d and every one asked to confirm.
@@ -1265,6 +1407,9 @@ mod tests {
         async fn sync(&self, p: &VPath) -> Result<()> {
             self.sync_calls.fetch_add(1, Ordering::SeqCst);
             self.synced.lock().unwrap().push(p.clone());
+            while self.slow.as_ref() == Some(p) && self.hold.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             match self
                 .fail
                 .or(self.broken.contains(p).then_some(ErrorKind::Fatal))
@@ -1318,6 +1463,7 @@ mod tests {
             at: vp(at),
             size: 1,
             folders: Vec::new(),
+            known: Arc::default(),
         })
     }
 
@@ -1673,12 +1819,14 @@ mod tests {
         });
         let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
         let members = window.join(3);
+        let known = Arc::new(Folders::default());
         let waits: Vec<_> = (0..3u64)
             .map(|i| {
                 let target = SyncTarget::Entry(Published {
                     at: vp(&format!("/a/new/f{i}")),
                     size: i,
                     folders: vec![vp("/a/new")],
+                    known: Arc::clone(&known),
                 });
                 members[i as usize].park(target, 0, None)
             })
@@ -1704,24 +1852,35 @@ mod tests {
         assert!(folders.contains(&"/a/new".to_string()), "{synced:?}");
         assert!(folders.len() <= 3, "not once per file: {synced:?}");
         // The largest: an empty one has nothing to read back.
-        assert_eq!(*fs.confirmed.lock().unwrap(), vec![vp("/a/new/f2")]);
+        assert_eq!(
+            *fs.confirmed.lock().unwrap(),
+            vec![vp("/a/new"), vp("/a/new/f2")]
+        );
     }
 
-    /// Links and folders are flushed by the folder they are in, once each,
-    /// and one that is not there is an error whatever the flush says.
+    /// The folder that links and folders are in is flushed once for all of
+    /// them, and one that is not there is an error whatever the flush says.
     #[tokio::test]
     async fn entries_without_content_are_settled_a_folder_at_a_time() {
-        let plan = crate::Plan::new(Vec::new(), crate::PlanOptions::default());
         let entries: Vec<VPath> = ["/a/1", "/a/2", "/b/1", "/b/2"].map(vp).to_vec();
+        let steps = entries.iter().map(|at| crate::Step::CreateDir {
+            dest: at.clone(),
+            mode: None,
+        });
+        let plan = crate::Plan::new(steps.collect(), crate::PlanOptions::default());
         let fs = CountingFs {
             broken: vec![vp("/b")],
             ..CountingFs::default()
         };
-        let answers = settle_entries(&fs, &plan, &Folders::default(), &entries).await;
+        let answers = settle_entries(&fs, &plan, &Folders::of(&plan), &entries).await;
         let ok: Vec<bool> = answers.iter().map(|a| a.is_ok()).collect();
         assert_eq!(ok, [true, true, false, false]);
         assert_eq!(answers[3].as_ref().unwrap_err().path(), Some(&entries[3]));
-        assert_eq!(*fs.synced.lock().unwrap(), vec![vp("/a"), vp("/b")]);
+        // Each folder itself, for a drive without a journal, then the ones
+        // they are in. (The plan has no root: so is every folder above.)
+        let synced = fs.synced.lock().unwrap().clone();
+        let expected = ["/a/1", "/a/2", "/b/1", "/b/2", "/", "/a", "/b"];
+        assert_eq!(synced, expected.map(vp).to_vec());
 
         let dir = tempfile::TempDir::new().unwrap();
         std::os::unix::fs::symlink("x", dir.path().join("there")).unwrap();
@@ -1732,6 +1891,143 @@ mod tests {
             settle_entries(&duet_vfs::LocalFs, &plan, &Folders::default(), &entries).await;
         assert!(answers[0].is_ok(), "{answers:?}");
         assert_eq!(answers[1].as_ref().unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    /// `/b` is a drive of its own ([`device`]). The job's destination is
+    /// flushed into the folder it is in, and every folder below it into
+    /// its own. A plan that names no destination above a file (an old
+    /// journal, an alternate name elsewhere) has every folder up to the
+    /// mount point flushed, and never a mount point's entry in the drive
+    /// above.
+    #[tokio::test]
+    async fn the_folders_above_are_flushed_from_the_root_or_the_mount_point_down() {
+        let flushed = async |root: Option<&str>, published: &str| {
+            let mut plan = crate::Plan::new(Vec::new(), crate::PlanOptions::default());
+            plan.roots = root
+                .map(|root| crate::plan::roots_of(&[], Some(&vp(root))))
+                .unwrap_or_default();
+            let fs = CountingFs::default();
+            settle(&fs, &plan, &Folders::default(), &vp(published))
+                .await
+                .unwrap();
+            let synced = fs.synced.lock().unwrap().clone();
+            let synced: Vec<String> = synced
+                .iter()
+                .map(|p| p.inner().as_str().to_string())
+                .collect();
+            synced.join(" ")
+        };
+        // The folder each is in; then the entry and its folder.
+        let to_the_mount = "/b /b/x /b/x/y/f /b/x/y";
+        assert_eq!(flushed(None, "/b/x/y/f").await, to_the_mount);
+        assert_eq!(flushed(Some("/a/dest"), "/b/x/y/f").await, to_the_mount);
+        assert_eq!(flushed(Some("/b/x"), "/b/x/y/f").await, to_the_mount);
+        assert_eq!(
+            flushed(Some("/b/x/y"), "/b/x/y/f").await,
+            "/b/x /b/x/y/f /b/x/y"
+        );
+        // The job's destination is above the mount point.
+        assert_eq!(flushed(Some("/"), "/b/x/f").await, "/b /b/x/f /b/x");
+    }
+
+    /// Many folders in one: that one is flushed once for all that are there,
+    /// again for one made later, and never again once it failed.
+    #[tokio::test]
+    async fn a_folder_is_flushed_once_for_all_the_folders_in_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| vp(dir.path().join(name).to_str().unwrap());
+        let steps = ["1", "2", "3", "late"].map(|name| crate::Step::CreateDir {
+            dest: at(name),
+            mode: None,
+        });
+        let plan = crate::Plan::new(steps.to_vec(), crate::PlanOptions::default());
+        let folders = Folders::of(&plan);
+        for name in ["1", "2", "3"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let named = folders
+            .flush(&duet_vfs::LocalFs, &at("2"), &at("1").parent().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(named, [at("2"), at("1"), at("3")]);
+
+        let mut fs = CountingFs::default();
+        for name in ["1", "2", "3", "late"] {
+            folders.settle(&fs, &[at(name)]).await.unwrap();
+        }
+        assert_eq!(fs.synced.lock().unwrap().len(), 1);
+        fs.broken = vec![at("1")];
+        for name in ["1/a", "1/b"] {
+            folders.settle(&fs, &[at(name)]).await.unwrap_err();
+        }
+        assert_eq!(fs.synced.lock().unwrap().len(), 2);
+    }
+
+    /// Files going to other folders do not wait for a slow flush of one; two
+    /// that need the same folder wait for its one flush.
+    #[tokio::test]
+    async fn the_flush_of_one_folder_holds_up_no_other() {
+        let hold = Arc::new(AtomicBool::new(true));
+        let fs = CountingFs {
+            slow: Some(vp("/a")),
+            hold: Arc::clone(&hold),
+            ..CountingFs::default()
+        };
+        let folders = Folders::default();
+        let a = [vp("/a/x")];
+        let slow = async {
+            let (one, two) = tokio::join!(folders.settle(&fs, &a), folders.settle(&fs, &a));
+            one.and(two)
+        };
+        let other = async {
+            tokio::time::timeout(Duration::from_secs(10), folders.settle(&fs, &[vp("/c/x")]))
+                .await
+                .expect("waited for the flush of another folder")
+                .unwrap();
+            hold.store(false, Ordering::SeqCst);
+        };
+        let (slow, ()) = tokio::join!(slow, other);
+        slow.unwrap();
+        assert_eq!(*fs.synced.lock().unwrap(), [vp("/a"), vp("/c")]);
+    }
+
+    /// Without a journal a flush that wrote only names shows nothing: a
+    /// file the run made durable is read back instead, and a flush that
+    /// failed before is not taken back by one that succeeds.
+    #[tokio::test]
+    async fn names_on_a_drive_without_a_journal_need_a_witness() {
+        // (ext2 has no journal either, and does not say so.)
+        for like_fat in [true, false] {
+            let fs = CountingFs {
+                like_fat,
+                ..CountingFs::default()
+            };
+            let folders = Folders::default();
+            folders.published(&vp("/a/empty"), false, true);
+            folders.published(&vp("/a/file"), true, true);
+            folders.settle(&fs, &[vp("/a/new")]).await.unwrap();
+            assert_eq!(*fs.confirmed.lock().unwrap(), [vp("/a/file")]);
+            folders.published(&vp("/a/other"), true, false);
+            folders.settle(&fs, &[vp("/a/new/x")]).await.unwrap_err();
+        }
+    }
+
+    /// The folder the job was given is in one the user may not open: it was
+    /// there before. But a filesystem that became read-only answers its
+    /// flush with the same kind of error, so it is asked as well -- in the
+    /// job's own folder, where the user may make changes.
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_flushed_is_believed_only_if_the_drive_still_works() {
+        for lying in [false, true] {
+            let fs = CountingFs {
+                fail: Some(ErrorKind::Permission),
+                lying,
+                ..CountingFs::default()
+            };
+            let answer = Folders::default().settle(&fs, &[vp("/a/new")]).await;
+            assert_eq!(answer.is_err(), lying, "{answer:?}");
+            assert_eq!(*fs.confirmed.lock().unwrap(), [vp("/a/new")]);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

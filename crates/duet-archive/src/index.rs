@@ -271,6 +271,47 @@ impl<L> ArchiveIndex<L> {
         self.rejected_total
     }
 
+    /// Roughly the memory the index takes, short of what its locators point
+    /// to ([`crate::ArchiveFormat::locator_bytes`]). Walks all of it.
+    pub fn heap_bytes(&self) -> u64 {
+        /// What the allocator hands out for `n` bytes (glibc: 8 of its own,
+        /// in steps of 16, at least 32).
+        fn alloc(n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (n + 8).next_multiple_of(16).max(32)
+            }
+        }
+        // A `BTreeMap` node has room for 11 entries; filled in order, as an
+        // archive's names mostly come, each is left with 6 of them.
+        const FILL: usize = 6;
+        let leaf = alloc(11 * (size_of::<Box<str>>() + size_of::<NodeId>()) + 16);
+        let inner = leaf + 12 * size_of::<usize>();
+        let nodes: usize = self
+            .nodes
+            .iter()
+            .map(|n| match &n.kind {
+                NodeKind::Dir { children } if children.is_empty() => 0,
+                NodeKind::Dir { children } => {
+                    let leaves = children.len().div_ceil(FILL);
+                    let names: usize = children.keys().map(|name| alloc(name.len())).sum();
+                    leaves * leaf + (leaves / FILL) * inner + names
+                }
+                NodeKind::Symlink { target } => alloc(target.len()),
+                NodeKind::File { .. } | NodeKind::Special(_) => 0,
+            })
+            .sum();
+        let rejected: usize = self.rejected.iter().map(|r| alloc(r.name.capacity())).sum();
+        let total = size_of::<Self>()
+            + self.nodes.capacity() * size_of::<Node<L>>()
+            + nodes
+            + self.links.capacity() * 8 / 7 * (size_of::<(NodeId, Resolved)>() + 1)
+            + self.rejected.capacity() * size_of::<Rejected>()
+            + rejected;
+        total as u64
+    }
+
     /// The container this index was read from, if it was identified
     /// (member reads check it is still the same file).
     pub fn container(&self) -> Option<crate::container::ContainerIdentity> {
@@ -673,7 +714,7 @@ impl<L> IndexBuilder<L> {
         self.index.members += 1;
         if self.index.members > self.limits.max_members {
             return Err(limit(format!(
-                "the archive has more than {} members (archive limit max_members)",
+                "the archive has more than {} members (vfs.archive_max_members)",
                 self.limits.max_members
             )));
         }
@@ -729,7 +770,7 @@ impl<L> IndexBuilder<L> {
                 {
                     return Err(limit(format!(
                         "member '{path}' would expand from {c} to {size} bytes, more than \
-                         {}:1 (archive limit max_ratio): refusing a possible decompression bomb",
+                         {}:1 (vfs.archive_max_ratio): refusing a possible decompression bomb",
                         self.limits.max_ratio
                     )));
                 }
@@ -753,7 +794,7 @@ impl<L> IndexBuilder<L> {
         if self.index.total_size > self.limits.max_total_size {
             return Err(limit(format!(
                 "the archive's members add up to more than {} bytes \
-                 (archive limit max_total_size)",
+                 (vfs.archive_max_total_size)",
                 self.limits.max_total_size
             )));
         }
@@ -866,7 +907,7 @@ impl<L> IndexBuilder<L> {
         if ratio_exceeded(&self.limits, self.index.total_size, self.container_size) {
             return Err(limit(format!(
                 "the archive's {} bytes would expand to {} bytes, more than {}:1 \
-                 (archive limit max_ratio): refusing a possible decompression bomb",
+                 (vfs.archive_max_ratio): refusing a possible decompression bomb",
                 self.container_size, self.index.total_size, self.limits.max_ratio
             )));
         }
@@ -1563,8 +1604,9 @@ mod tests {
         let idx = b.finish().unwrap();
         let after = rss_kib();
         eprintln!(
-            "nodes {nodes}, members {}, RSS growth {} MiB",
+            "nodes {nodes}, members {}, estimate {} MiB, RSS growth {} MiB",
             idx.member_count(),
+            idx.heap_bytes() >> 20,
             (after - before) / 1024
         );
     }

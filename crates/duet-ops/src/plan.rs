@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use duet_types::VPath;
+use duet_types::{Metadata, Timestamp, VPath};
 use duet_vfs::{ConfineRoot, EntryIdentity, FileSystem};
 
 use crate::anchor::{AnchorRole, DeviceAnchor};
@@ -189,6 +189,12 @@ pub struct Plan {
     pub roots: Vec<JobRoot>,
 }
 
+/// When `meta`'s entry was made. The epoch is what a filesystem without
+/// birth times, or a root folder without one (FAT), gives: no evidence.
+fn birth_of(meta: &Metadata) -> Option<Timestamp> {
+    meta.created.filter(|t| t.secs > 0)
+}
+
 /// One of a plan's [`Plan::roots`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRoot {
@@ -200,11 +206,19 @@ pub struct JobRoot {
     /// fails the step. Kept in a plan rebuilt for a re-run or resume, so a
     /// re-run of a job the guard refused is refused again (a filesystem
     /// whose device number changed across a remount then refuses the
-    /// re-run too: plan the operation again). `None` when not recorded --
+    /// re-run too: plan the operation again; a resume knows the folder by
+    /// `born`). `None` when not recorded --
     /// a root added after planning, or one that could not be looked at --
     /// and then recorded when the job starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<(u64, u64)>,
+    /// When that folder was made, where its filesystem says: with the inode
+    /// number, what tells it from any other once the device number is
+    /// another (after a reboot, or a drive plugged in again;
+    /// `Plan::with_roots_as_numbered_now`). No program can set it. `None`
+    /// where it is not known, and in journals from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born: Option<Timestamp>,
     /// Which side of the job the folder is on: [`Plan::list_sources_from`]
     /// replaces source roots only.
     pub role: AnchorRole,
@@ -220,6 +234,7 @@ pub(crate) fn roots_of(sources: &[VPath], dest: Option<&VPath>) -> Vec<JobRoot> 
                 path,
                 role,
                 identity: None,
+                born: None,
             });
         }
     };
@@ -394,6 +409,7 @@ impl Plan {
             path: folder.clone(),
             role: AnchorRole::Source,
             identity: None,
+            born: None,
         });
     }
 
@@ -409,6 +425,7 @@ impl Plan {
                 && let Ok(meta) = fs.stat(&root.path, true).await
             {
                 root.identity = meta.dev.zip(meta.ino);
+                root.born = root.identity.and(birth_of(&meta));
             }
         }
     }
@@ -417,6 +434,25 @@ impl Plan {
     /// [`Plan::record_root_identities`]).
     pub(crate) async fn with_recorded_roots(mut self, fs: &dyn FileSystem) -> Self {
         self.record_root_identities(fs).await;
+        self
+    }
+
+    /// The same plan with the device numbers its roots have now: those are
+    /// handed out anew at every boot and mount (USB drives, btrfs), and a
+    /// journal can be older than that. A folder counts as the recorded one
+    /// only if it has the same inode number *and* the same time of birth;
+    /// any other keeps the recorded identity, and so is refused.
+    pub(crate) async fn with_roots_as_numbered_now(mut self, fs: &dyn FileSystem) -> Self {
+        for root in &mut self.roots {
+            if let (Some((_, ino)), Some(born)) = (root.identity, root.born)
+                && let Ok(now) = fs.stat(&root.path, true).await
+                && let Some(dev) = now.dev
+                && now.ino == Some(ino)
+                && birth_of(&now) == Some(born)
+            {
+                root.identity = Some((dev, ino));
+            }
+        }
         self
     }
 
@@ -510,6 +546,7 @@ mod tests {
             path: p("/a"),
             role: AnchorRole::Source,
             identity: Some((1, 2)),
+            born: None,
         }];
         let text = serde_json::to_string(&plan).unwrap();
         let back: super::Plan = serde_json::from_str(&text).unwrap();
@@ -565,6 +602,7 @@ mod tests {
             path: p("/d"),
             role: AnchorRole::Destination,
             identity: Some((1, 2)),
+            born: None,
         }];
         let rebuilt = crate::rerun::rebuild_subset(&plan, [0].into_iter().collect(), &[]);
         assert_eq!(rebuilt.roots, plan.roots);

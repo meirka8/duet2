@@ -395,9 +395,20 @@ was first run, and each is now pinned by the test named:
 | 15 | A move believed an `fsync` of the destination folder that returned 0. On `ext4` a second thread's `fsync` returns 0 when the transaction its rename was in has just been given up with another thread's. Found by CI's privileged job (2026-12-24, intermittent), present since moves run more than one copy at a time. | **Data loss when the destination drive disappears during a move:** the source of a file whose rename never reached the drive was removed. | `privileged::dm_error_a_flush_answered_from_a_failed_commit_is_not_believed`, `mover::tests::a_flush_that_succeeds_after_the_device_is_gone_removes_no_source` |
 | 16 | A move flushed the file before its rename and the folder after it, which is not enough on FAT: the size and first block are in the directory entry and a rename writes them back empty; and a new folder's own entry was never flushed. | **Data loss when a FAT memory stick is pulled out during a move** (every run of the test). | `privileged::dm_error_memory_stick_disappearing_mid_move_loses_no_file`, `mover::tests::cross_device_move_flushes_the_whole_way_down_before_removing_a_source` |
 | 17 | A hard link's entry was not flushed before the removal of the name it stands for; and a resume took the gate off a removal whose copy it found complete but nobody had flushed. | A name, or after a crash *and* then a power cut a file, could be lost. | `mover::tests::cross_device_move_flushes_the_whole_way_down_...`, `mover::tests::a_resumed_move_flushes_a_copy_it_finds_done_before_ungating_the_removal` |
-| 18 | A plain copy to FAT was reported done before the size and first block of its files, and the entries of its new folders, were on the drive. | **Data loss when the originals are deleted by hand and the stick was pulled out after "done":** every file came back empty (1000 of 1000). | `privileged::dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it`, `durability::tests::where_an_entry_holds_the_size_...` |
-| 19 | On FAT, `fsync` of a folder returns 0 and leaves changed entries unwritten. After the rename of a copy whose old and new names are in different sectors, the drive had it only under its scratch name -- also after everything defect 16 added. | **Data loss when a FAT stick is pulled out during a move:** the source removed, the copy under a `.duet-partial-*` name that recovery deletes. | `privileged::dm_error_a_name_called_durable_on_a_stick_is_the_only_one_there` |
-| 20 | Links and empty folders of a copy were never flushed unless a file's flush came after them; a resume called a copy done that was only in memory. | A finished copy could miss a link or an empty folder after a power cut; the source is intact. | `executor::tests::links_and_empty_folders_that_are_not_on_disk_fail_the_job`, `recovery::tests::a_link_or_folder_lost_after_its_completion_is_made_again` |
+| 18 | On FAT, `fsync` of a folder returns 0 and leaves changed entries unwritten. After the rename of a copy whose old and new names are in different sectors, the drive had it only under its scratch name -- also after everything defect 16 added. | **Data loss when a FAT stick is pulled out during a move:** the source removed, the copy under a `.duet-partial-*` name that recovery deletes. | `privileged::dm_error_a_name_called_durable_on_a_stick_is_the_only_one_there` |
+| 19 | Asked whether a file is durable under its name, `LocalFs` flushed whatever folder had that path by then and did not look whether the file was in it. | **Data loss when another program swaps the destination folder during a move:** the source removed for a copy that is not there. (Review of the fix for 15-18.) | `duet-vfs`'s `local::settle::tests::an_entry_that_is_not_in_the_folder_is_not_confirmed`, `mover::tests::a_copy_replaced_before_it_was_flushed_...` |
+| 20 | A resume believed the journal's `Succeeded` for a copy, and removed the source on it. A version with defect 15 could write that for a rename the device then lost. | **Data loss when a move interrupted under an older version is resumed.** A copy or link a pending removal stands on is now looked at, compared and flushed, or made again. | `mover::tests::a_resumed_move_does_not_take_a_journaled_copy_at_its_word` |
+| 21 | A resume made a copy again wherever it did not find it whole, and with an "overwrite" policy that replaced what the user had put there or changed since the crash; the source then went too. | **Data loss when a copy is edited between a crash and the resume of a job that overwrites.** Nothing is made again over something else any more ("Resuming replaces nothing that is there", below). (Safety audit of the fix for 20, which had made it likelier.) | `mover::tests::a_resumed_move_never_overwrites_a_copy_changed_since`, `recovery::tests::what_a_resume_makes_again_can_replace_nothing` |
+| 22 | A resume took a hard link for done when both destination names were one file, without comparing that file with the source about to go. | **Data loss when the copy was damaged, or the source changed, between a crash and the resume.** The entry a pending removal is about to remove is compared with what is at the destination, whatever kind of step made it. | `mover::tests::a_resumed_move_compares_a_hard_linked_file_before_it_removes_it`, `mover::tests::a_resumed_move_keeps_a_symlink_pointed_elsewhere_since` |
+| 23 | A resume made a hard link again that was done and gone since, without comparing the copy it links to with the source about to go. | **Data loss when, between a crash and the resume, the link is deleted and the other name of the file is edited or damaged:** the last copy of the original was removed. (Safety audit of the fix for 21 and 22.) | `mover::tests::a_resumed_move_compares_a_hard_linked_file_before_it_removes_it` |
+| 24 | A resume of a cancelled move dropped the removals the job had not reached. | No loss: the files were copied, the sources stayed, and nothing was said. (Review of the fix for 21 and 22.) | `mover::tests::a_cancelled_move_that_is_resumed_removes_its_sources` |
+| 25 | A resume took "cannot look" for "changed": with the drive not mounted, or under another device number after a reboot, every finished copy became a skip and the journal was closed. | No loss, but the job could not be resumed any more. The folders of the job are looked at before anything is decided. (Same review.) | `recovery::tests::a_resume_decides_nothing_while_a_folder_of_the_job_is_away`, `recovery::tests::a_resume_knows_its_folders_under_another_device_number`, `mover::tests::a_resumed_move_says_when_it_could_not_compare` |
+| 26 | A plain copy to FAT was reported done before the size and first block of its files, and the entries of its new folders, were on the drive. | **Data loss when the originals are deleted by hand and the stick was pulled out after "done":** every file came back empty (1000 of 1000). | `privileged::dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it`, `durability::tests::where_an_entry_holds_the_size_...` |
+| 27 | Links and empty folders of a copy were never flushed unless a file's flush came after them; a resume called a copy done that was only in memory. | A finished copy could miss a link or an empty folder after a power cut; the source is intact. | `executor::tests::links_and_empty_folders_that_are_not_on_disk_fail_the_job`, `recovery::tests::a_link_or_folder_lost_after_its_completion_is_made_again` |
+| 28 | A move removed its empty source folders at the end without asking what had become of their counterparts. | **An empty folder is lost when the destination drive disappears during a move,** on ext4 as on FAT (all of them, although every copy had failed). Such a removal now waits for its `CreateDir`, and for that folder to be on disk. (Safety audit.) | `mover::tests::an_empty_source_folder_goes_only_once_its_counterpart_is_on_disk`, `privileged::dm_error_device_disappearing_mid_move_loses_no_empty_folder` |
+| 29 | `ext2`, and `ext4` made without a journal, were taken for ones with a journal: both accept an unnamed file after their device is gone. | **Data loss when such a drive disappears during a move** (about one run in seven). The file is read back there, too; and a new folder is flushed itself, since the flush of the one it is in writes only its name. (Safety audit.) | `privileged::dm_error_an_ext_drive_without_a_journal_disappearing_mid_move_loses_no_file`, `durability::tests::names_on_a_drive_without_a_journal_need_a_witness` |
+| 30 | The job's destination folder was never flushed into the folder it is in; and the inode a flush answers for was not compared again after it. | Loss of a whole destination folder made a moment before the move, in a power cut; or of a file another program replaced during its flush. (Review.) | `durability::tests::the_folders_above_are_flushed_from_the_root_or_the_mount_point_down`, `mover::tests::a_copy_replaced_before_it_was_flushed_does_not_cost_its_source` |
+| 31 | A filesystem with no room left could not be asked for a change, and the "no" was taken for a failed drive. | No loss: a copy that took the last room was reported as failed. The file is read back instead. (Safety audit.) | `privileged::dm_error_a_file_on_a_full_filesystem_is_durable_until_the_device_goes` |
 
 ### What recovery does with a row's journal state
 
@@ -424,6 +435,37 @@ where it now does:
   fail". A step held back because its prerequisite was *skipped* is
   journaled as skipped but not listed in the job's report: one skipped
   file is one skip.)
+- **Nothing is decided while a folder of the job is away.** Before anything
+  is touched, each folder the job writes into, and at least one its sources
+  are in, has to be there and be the one recorded when the job was planned
+  (`Plan::roots`), and a drive that was mounted has to be mounted. If not,
+  `prepare_resume` returns `ResumeError::Away` and the journal stays open.
+  Device numbers change across a reboot or a re-plug; a folder with another
+  one counts as the same only with the same inode number *and* the same
+  time of birth (`JobRoot::born`), which no program can set. Where that is
+  not known (a journal from before the field, a filesystem without birth
+  times, the root folder of a FAT drive) the resume is refused.
+- **Resuming replaces nothing that is there when it looks.** A step the
+  journal has a record of is run again only when nothing is at its
+  destination, or exactly what the step makes. Anything else stays, and so does the source, whatever the job's
+  conflict policy: the step becomes a `Skip` whose reason is in the job's
+  report. That policy was an answer about what was there when the job was
+  started, and a resume cannot tell that from what was changed since. So
+  an "overwrite" copy caught before its `rename(2)` (`CopyFile` rows 2-4b,
+  `Reflink` 2-4) is reported, not finished; steps without a record go by
+  the policy as before. Nor can it tell a damaged copy of its own, which a
+  pulled-out FAT stick can leave under a final name, empty or not, from
+  somebody's work: both files are kept and the reason says so. What
+  appears between that look and the step itself is not replaced by a copy
+  or a rename (they run with the policy "skip"); a hard link or a symlink
+  has no policy of its own and goes by the job's, so under "overwrite" it
+  still replaces a file put there in that moment.
+- **A pending removal is compared with what it stands on**: the very entry
+  to be removed with the copy, the hard link or the symlink at the
+  destination, by content or link text. A hard link still to be made, or
+  made again because it is gone, is compared through the copy it will be a
+  name of. When one of the two cannot be read, both stay, and the reason
+  says that they could not be compared.
 - **Orphaned partials are removed by a resume**, not only by a discard:
   the resumed copy stages through a fresh name.
 
@@ -448,9 +490,11 @@ there:
   in this order:
 
   1. the content, `fsync`'d under its partial name, before the rename;
-  2. every folder between the job's destination and the file, and each
-     one's own entry, `fsync`'d once per run -- a folder whose flush
-     failed fails everything below it for the rest of the run;
+  2. the names of the job's destination folder and of every folder from
+     there down to the file, each in the folder it is in. That one is
+     `fsync`'d once per run for all the folders in it, and files going
+     elsewhere do not wait for it; if it fails, everything below it fails
+     for the rest of the run;
   3. where an entry is more than a name (FAT, exFAT, anything
      `local::probe` does not know), the file `fsync`'d again under its
      final name;
@@ -463,13 +507,21 @@ there:
      accepts no change until it is mounted again. `LocalFs` asks for one
      (an `O_TMPFILE`, dropped at once and never flushed); accepted, it
      proves that no commit had failed before it. Where there is no such
-     state to ask (FAT), the start of the file is read back from the
+     state to ask (FAT), where it may be missing (`ext2` and `ext4` look
+     alike, with a journal or without), or where a full filesystem has no
+     room for the question, the start of the file is read back from the
      device past the page cache: a drive that was pulled out does not
-     answer.
+     answer. When only names were flushed, a file the job made durable
+     earlier is read, or on `ext2`/`ext4` a block is written.
+
+  The removal of an *empty source folder* waits for the same: its
+  counterpart `fsync`'d itself, then 2 and 5.
 
   Any "no" fails the step, and the removal gated on it does not run. A
   resume asks the same (1-5) of a copy or link it finds done, in a plain
-  copy too. The batched window below asks 5 after each flush.
+  copy too, and of one the journal calls done before it takes the gate off
+  a removal; there it reads both files to compare them, so resuming a large
+  move takes a while. The batched window below asks 5 after each flush.
 - **A plain copy is durable before it is reported done** (G3 audit item 7,
   `PlanOptions::durability`, default `Batched`). Its content is flushed
   before the rename, so a file under its final name is never shorter
