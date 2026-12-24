@@ -19060,9 +19060,10 @@ mod tests {
     }
 
     /// T-3.2.5: a directory replaced by a file of the same name
-    /// (`ENOTDIR`): the panel moves up with the cursor on that name.
+    /// (`ENOTDIR`): the panel moves up, with the cursor on `..`: a key
+    /// pressed for a file of the directory must not hit the new file.
     #[gpui::test]
-    fn a_directory_replaced_by_a_file_puts_the_cursor_on_it(cx: &mut TestAppContext) {
+    fn a_directory_replaced_by_a_file_puts_the_cursor_on_the_parent_row(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let root = tempfile::tempdir().unwrap();
             let child = root.path().join("child");
@@ -19078,7 +19079,11 @@ mod tests {
             std::fs::write(&child, b"now a file").unwrap();
             wait_until_live(vcx, |vcx| {
                 table.read_with(vcx, |t, _| t.current_dir() == root.path())
-                    && cursor_of(vcx, &table).as_deref() == Some("child")
+                    && table_names(vcx, &table) == ["a.txt", "child", "z.txt"]
+            });
+            assert_eq!(cursor_of(vcx, &table), None);
+            table.read_with(vcx, |t, cx| {
+                assert!(t.state().read(cx).delegate().cursor_on_parent());
             });
         });
     }

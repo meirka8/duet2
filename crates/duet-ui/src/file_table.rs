@@ -46,7 +46,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use duet_index::{
     DirSize, DirSizeQueue, DirectoryModel, FilterSpec, SizeCancel, SizeOutcome, SortColumn,
@@ -480,18 +480,11 @@ pub struct FileTableDelegate {
     has_parent_row: bool,
     /// Whether the *display* cursor is on the synthetic ".." row
     /// (display row 0, whenever `has_parent_row`) rather than pointing
-    /// at `cursor_row`. `cursor_row` keeps its ordinary, pseudo-row-
-    /// unaware meaning throughout -- every existing selection method
-    /// (`toggle_cursor_selection`, `extend_selection_to`, ...) still
-    /// reads it directly and stays completely unaware the pseudo-row
-    /// exists, which is deliberate: "select/extend from wherever the
-    /// cursor last meaningfully was" is a perfectly reasonable answer for
-    /// what Ins/Shift+movement do while sitting on "..", and building
-    /// every selection method to understand a row with no underlying
-    /// entry would roughly double this feature's size for a case nobody
-    /// asked about. [`Self::display_row`]/[`Self::set_display_cursor`]
-    /// are the translation boundary cursor *movement* and *rendering*
-    /// go through instead.
+    /// at `cursor_row`, which is then `None`: there is no entry under the
+    /// cursor for any command to act on, so none can take the one it was
+    /// on last (or, after a reread, the first) for it.
+    /// [`Self::display_row`]/[`Self::set_display_cursor`] are the
+    /// translation boundary cursor *movement* and *rendering* go through.
     cursor_on_parent: bool,
     /// FR-SEL-06: which mouse gesture selects a row. See [`MouseMode`]'s
     /// own doc comment. Set once, at construction, by [`FileTable::new`]
@@ -577,10 +570,28 @@ pub struct FileTableDelegate {
     /// replaced by another listing (not by a live refresh of the same
     /// one). An open row menu remembers it ([`MenuListing`]).
     listing_epoch: u64,
-    /// The panel moved by itself (its folder vanished): the next listing
-    /// starts with the cursor on no file -- see
+    /// Where the cursor goes when the listing being read arrives, whichever
+    /// read brings it (the navigation's, or a reread that overtook it).
+    next_cursor: NextCursor,
+}
+
+/// See [`FileTableDelegate::next_cursor`].
+#[derive(Default)]
+enum NextCursor {
+    #[default]
+    First,
+    /// This entry, if it is there: the folder just left (T-4.3.1), a
+    /// restored session's cursor (T-4.3.7).
+    Named(String),
+    /// `..`, on no entry: the panel moved by itself -- see
     /// [`FileTable::directory_gone`].
-    park_cursor: bool,
+    Parent,
+}
+
+impl NextCursor {
+    fn named(name: Option<String>) -> Self {
+        name.map_or(Self::First, Self::Named)
+    }
 }
 
 /// One size walk Space started (FR-SEL-02).
@@ -668,7 +679,7 @@ impl FileTableDelegate {
             user_changed_selection: false,
             left_rows: None,
             listing_epoch: 0,
-            park_cursor: false,
+            next_cursor: NextCursor::First,
         };
         delegate.rebuild_row_text();
         delegate.set_cursor_row(Some(0));
@@ -860,7 +871,8 @@ impl FileTableDelegate {
     ///
     /// The old rows are kept aside for painting only, in a delegate of
     /// their own with no cursor and no handlers.
-    pub(crate) fn leave_listing(&mut self) {
+    /// `next`: where the cursor goes in the new listing.
+    fn leave_listing(&mut self, next: NextCursor) {
         if !self.model.order().is_empty() {
             let mut left = Box::new(Self::new(DirectoryModel::new()));
             std::mem::swap(&mut left.model, &mut self.model);
@@ -878,9 +890,9 @@ impl FileTableDelegate {
         let mut model = DirectoryModel::new();
         let sort = left.as_ref().map_or(&self.model, |left| &left.model);
         model.set_sort_options(sort.sort_options());
-        self.park_cursor = false;
         self.set_model(model);
         self.set_has_parent_row(false);
+        self.next_cursor = next;
         self.left_rows = left;
         self.loading = true;
     }
@@ -898,11 +910,6 @@ impl FileTableDelegate {
         self.loading = false;
         self.set_has_parent_row(has_parent);
         self.cursor_on_parent = has_parent;
-    }
-
-    /// See the `park_cursor` field.
-    fn park_next_cursor(&mut self) {
-        self.park_cursor = true;
     }
 
     /// What the Brief and Thumbnails views paint: the rows, or while the
@@ -954,11 +961,15 @@ impl FileTableDelegate {
         // its own ".." row instead of row 0, since `set_has_parent_row`
         // (called right after this, once the new directory's parent-ness
         // is known) only clears it when there's no parent row to be on.
-        // Unless the panel got here by itself: then on ".." and on no
-        // file (`cursor_row` too: Insert on ".." acts on that one).
-        let parked = std::mem::take(&mut self.park_cursor);
-        self.cursor_on_parent = parked;
-        self.set_cursor_row((!parked).then_some(0));
+        // Unless the navigation wanted it elsewhere.
+        let next = std::mem::take(&mut self.next_cursor);
+        self.cursor_on_parent = matches!(next, NextCursor::Parent);
+        let row = match next {
+            NextCursor::First => Some(0),
+            NextCursor::Named(name) => self.model_row_of(&name).or(Some(0)),
+            NextCursor::Parent => None,
+        };
+        self.set_cursor_row(row);
         self.range_anchor = None;
     }
 
@@ -984,6 +995,7 @@ impl FileTableDelegate {
     ) {
         let cursor_name = self.cursor_entry_name();
         let cursor_row = self.display_row();
+        let no_cursor = cursor_row.is_none() && !self.model.order().is_empty();
         let selected = if keep_selection {
             self.selected_names()
         } else {
@@ -1053,6 +1065,9 @@ impl FileTableDelegate {
         let found = cursor_name.is_some_and(|name| self.select_row_by_name(&name));
         if !found && let Some(row) = cursor_row {
             self.move_cursor_to(row);
+        }
+        if no_cursor {
+            self.set_cursor_row(None);
         }
         // After the cursor: moving it ends a range session.
         self.range_anchor = anchor_name.and_then(|name| self.model_row_of(&name));
@@ -1612,7 +1627,10 @@ impl FileTableDelegate {
     /// `0..display_rows_count()` arithmetic because of it.
     fn set_display_cursor(&mut self, row: Option<usize>) {
         match row {
-            Some(0) if self.has_parent_row => self.cursor_on_parent = true,
+            Some(0) if self.has_parent_row => {
+                self.cursor_on_parent = true;
+                self.set_cursor_row(None);
+            }
             Some(r) => {
                 self.cursor_on_parent = false;
                 self.set_cursor_row(Some(r - self.parent_offset()));
@@ -1862,7 +1880,8 @@ impl FileTableDelegate {
             return;
         }
         let row = row.min(len - 1);
-        let old_row = self.cursor_row.unwrap_or(row);
+        // From ".." the range starts at the first entry.
+        let old_row = self.cursor_row.unwrap_or(0);
         let anchor = *self.range_anchor.get_or_insert(old_row);
 
         let prev_lo = anchor.min(old_row);
@@ -1882,6 +1901,7 @@ impl FileTableDelegate {
                 self.model.select(EntryId::new(ix));
             }
         }
+        self.cursor_on_parent = false;
         self.set_cursor_row(Some(row));
     }
 
@@ -3213,8 +3233,8 @@ impl FileTableDelegate {
     }
 }
 
-/// The listing a menu was opened on. The panel can leave it while the menu
-/// is open (its folder is deleted, a drive goes away), and the commands
+/// The listing a menu (or the mask dialog) was opened on. The panel can
+/// leave it while that is open (its folder is deleted, a drive goes away), and the commands
 /// look their files up only when they run: they would then act on whatever
 /// the panel shows by that time.
 #[derive(Clone)]
@@ -3234,17 +3254,20 @@ impl MenuListing {
         }
     }
 
-    /// Whether the table still shows it; says so if not.
-    pub(crate) fn is_shown(&self, window: &mut Window, cx: &mut App) -> bool {
-        let shown = self
-            .state
+    /// Whether the table still shows it.
+    pub(crate) fn is_current(&self, cx: &App) -> bool {
+        self.state
             .upgrade()
-            .is_some_and(|state| state.read(cx).delegate().listing_epoch == self.epoch);
+            .is_some_and(|state| state.read(cx).delegate().listing_epoch == self.epoch)
+    }
+
+    /// [`Self::is_current`]; says so if not.
+    pub(crate) fn is_shown(&self, window: &mut Window, cx: &mut App) -> bool {
+        let shown = self.is_current(cx);
         if !shown {
             window.push_notification(
                 Notification::info(
-                    "The panel moved to another listing while the menu was open; \
-                     nothing was done.",
+                    "The listing changed while the menu was open; nothing was done.",
                 ),
                 cx,
             );
@@ -4381,6 +4404,7 @@ impl FileTable {
         delegate.set_quick_search_default_mode(settings.quick_search_default_mode);
         let focus_handle = cx.focus_handle();
         delegate.set_table_focus(focus_handle.clone());
+        delegate.next_cursor = NextCursor::named(restore.cursor_name);
         let state = cx.new(|cx| TableState::new(delegate, window, cx));
         // T-4.2.4: follow the shared layout. `apply_layout` is a no-op for
         // the echo of this table's own publish (same layout already
@@ -4398,7 +4422,6 @@ impl FileTable {
             dir.clone(),
             tokio_handle.clone(),
             state.clone(),
-            restore.cursor_name,
             restore.sort,
             0,
             cx,
@@ -5516,7 +5539,10 @@ impl FileTable {
             let Some(len) = Some(delegate.model().order().len()).filter(|&len| len > 0) else {
                 return;
             };
-            let current = delegate.cursor_row().unwrap_or(0) as i64;
+            let current = delegate.cursor_row().map_or(-1, |row| row as i64);
+            if current < 0 && delta < 0 {
+                return; // on "..": nothing above it
+            }
             let target = (current + delta).clamp(0, len as i64 - 1) as usize;
             delegate.extend_selection_to(target);
             if !state.visible_range().rows().contains(&target) {
@@ -6288,11 +6314,11 @@ impl FileTable {
 
     /// TC's behaviour when the shown directory is deleted, renamed away or
     /// replaced: walk up, off the UI thread, to the nearest ancestor that
-    /// can be listed and show it, with the cursor on the vanished child's
-    /// name if an entry of that name is there, and say so in a notice.
-    /// Otherwise the cursor is on `..`, on no file: a key pressed for a
-    /// file of the vanished directory just as the panel moves must not
-    /// reach whatever happens to be first in the ancestor.
+    /// can be listed and show it, and say so in a notice. The cursor is on
+    /// `..`, on no entry: a key pressed for a file of the vanished
+    /// directory just as the panel moves must not reach anything in the
+    /// ancestor -- not even an entry of the vanished name, which is
+    /// another one, made since (a clean build, a git checkout).
     fn directory_gone(&mut self, cx: &mut Context<Self>) {
         if self.live.relocating.as_deref() == Some(self.current_dir.as_path()) {
             return;
@@ -6336,11 +6362,6 @@ impl FileTable {
                     this.live_notice(message, true, cx);
                     return;
                 };
-                let child = gone
-                    .strip_prefix(&target)
-                    .ok()
-                    .and_then(|rest| rest.components().next())
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned());
                 // FR-NAV-03: a tab locked with directory changes allowed
                 // whose locked directory vanished is locked where the
                 // walk landed (owner decision, G3 review), so going back
@@ -6365,9 +6386,7 @@ impl FileTable {
                     this.lock_root = Some(target.clone());
                     cx.emit(FileTableEvent::LockRootMoved(target.clone()));
                 }
-                this.navigate_in_place(target, false, child, cx);
-                this.state
-                    .update(cx, |state, _| state.delegate_mut().park_next_cursor());
+                this.navigate_in_place(target, false, NextCursor::Parent, cx);
                 this.live_notice(message, false, cx);
             });
         })
@@ -6388,6 +6407,11 @@ impl FileTable {
             watch.point_at(None, &self.tokio_handle);
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn no_reread_in_flight(&self) -> bool {
+        self.live.in_flight.is_none()
     }
 
     /// Starts [`Self::directory_gone`]'s walk up for the shown directory,
@@ -6673,7 +6697,7 @@ impl FileTable {
             handler(dir, window, cx);
             return;
         }
-        self.navigate_in_place(dir, push_history, select_name, cx);
+        self.navigate_in_place(dir, push_history, NextCursor::named(select_name), cx);
     }
 
     /// [`Self::navigate_to`] without the locked-tab redirect: also what
@@ -6683,7 +6707,7 @@ impl FileTable {
         &mut self,
         dir: PathBuf,
         push_history: bool,
-        select_name: Option<String>,
+        next_cursor: NextCursor,
         cx: &mut Context<Self>,
     ) {
         // T-5.3.7: any navigation replaces a fed listing with a real one;
@@ -6715,7 +6739,7 @@ impl FileTable {
         let (generation, sort_options) = self.state.update(cx, |state, cx| {
             let generation = state.delegate_mut().bump_nav_generation();
             let sort_options = state.delegate().model().sort_options();
-            state.delegate_mut().leave_listing();
+            state.delegate_mut().leave_listing(next_cursor);
             cx.notify();
             (generation, sort_options)
         });
@@ -6723,7 +6747,6 @@ impl FileTable {
             dir.clone(),
             self.tokio_handle.clone(),
             self.state.clone(),
-            select_name,
             (sort_options.column, sort_options.ascending),
             generation,
             cx,
@@ -7227,7 +7250,8 @@ impl Render for FileTable {
                 this.extend_selection(1, cx);
             }))
             .on_action(cx.listener(|this, _: &ExtendSelectionToTop, _window, cx| {
-                this.extend_selection_to_edge(0, cx);
+                // Not `extend_selection_to_edge`: a no-op on "..".
+                this.extend_selection(i64::MIN / 2, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &ExtendSelectionToBottom, _window, cx| {
@@ -7343,11 +7367,8 @@ impl Render for FileTable {
 
 /// Lists `dir` on the core's Tokio runtime (never the GPUI/UI thread),
 /// then applies the result to `state` through GPUI's foreground executor --
-/// see the struct doc comment. `cursor_name` is T-4.3.1's "cursor restores
-/// to the child directory when going up" (also T-4.3.7's session-restore
-/// cursor position -- both funnel through the same `select_row_by_name`
-/// mechanism) -- if given, the cursor lands on that entry once loaded
-/// instead of `set_model`'s row-0 default. `sort`: applied to the
+/// see the struct doc comment. The cursor lands where the delegate's
+/// `next_cursor` says. `sort`: applied to the
 /// freshly-loaded model before anything else reads it, so the very first
 /// paint already shows the right order -- see `FileTable::navigate_to`'s
 /// doc comment for why this is never just a hardcoded default.
@@ -7360,7 +7381,6 @@ fn spawn_directory_load(
     dir: PathBuf,
     tokio_handle: tokio::runtime::Handle,
     state: Entity<TableState<FileTableDelegate>>,
-    cursor_name: Option<String>,
     sort: (SortColumn, bool),
     generation: u64,
     cx: &mut Context<FileTable>,
@@ -7425,18 +7445,15 @@ fn spawn_directory_load(
             let delegate = state.delegate_mut();
             delegate.set_model(model);
             delegate.set_has_parent_row(has_parent);
-            if let Some(name) = cursor_name.as_deref() {
-                delegate.select_row_by_name(name);
-            }
             delegate.set_loading(false);
             // UAT: navigating up (Backspace) correctly moved the cursor
-            // back onto the child directory just left (`cursor_name`),
+            // back onto the child directory just left (`next_cursor`),
             // but never scrolled the viewport to follow -- if that entry
             // sat below the fold in the parent's (often much longer)
             // listing, the cursor looked like it vanished off the
             // bottom, the exact same class of bug T-4.3.3's own
             // quick-search jump had. Scrolling here unconditionally
-            // (not just when `cursor_name` found something) also covers
+            // (not just when it found something) also covers
             // an ordinary fresh load landing on row 0, which is a no-op
             // if the view is already scrolled to the top.
             if let Some(row) = delegate.display_row() {
@@ -7484,6 +7501,21 @@ struct ListingSnap {
     dir_mtime: Option<(i64, i64)>,
     /// The directory's `(dev, ino)` when the read began.
     dir_id: Option<(u64, u64)>,
+    /// When the directory was made, where the filesystem says: one made
+    /// again can get the inode number of the one deleted (ext4 does that).
+    dir_created: Option<SystemTime>,
+}
+
+impl ListingSnap {
+    /// Whether the listing `next`, of the same path, is of another
+    /// directory: this one was deleted or renamed away, and one made or
+    /// moved in its place. Unknown counts as the same.
+    fn replaced_by(&self, next: &Self) -> bool {
+        fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+            matches!((a, b), (Some(a), Some(b)) if a != b)
+        }
+        differ(self.dir_id, next.dir_id) || differ(self.dir_created, next.dir_created)
+    }
 }
 
 /// Marks the notices live refresh shows, so a newer one replaces the last.
@@ -7502,15 +7534,16 @@ type DirMtime = (i64, i64);
 /// A directory's identity: `(dev, ino)`.
 type DirId = (u64, u64);
 
-/// `dir`'s modification time and `(dev, ino)`.
-fn dir_stamp(dir: &Path) -> (Option<DirMtime>, Option<DirId>) {
+/// `dir`'s modification time, `(dev, ino)` and creation time.
+fn dir_stamp(dir: &Path) -> (Option<DirMtime>, Option<DirId>, Option<SystemTime>) {
     use std::os::unix::fs::MetadataExt as _;
     match std::fs::metadata(dir) {
         Ok(meta) => (
             Some((meta.mtime(), meta.mtime_nsec())),
             Some((meta.dev(), meta.ino())),
+            meta.created().ok(),
         ),
-        Err(_) => (None, None),
+        Err(_) => (None, None, None),
     }
 }
 
@@ -7523,15 +7556,18 @@ fn spawn_listing(
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
         #[cfg(test)]
-        listing_gate::pass(&dir).await;
+        if listing_gate::pass(&dir).await == listing_gate::Pass::Lost {
+            return;
+        }
         let seq = crate::live_refresh::next_seq();
-        let (dir_mtime, dir_id) = dir_stamp(&dir);
+        let (dir_mtime, dir_id, dir_created) = dir_stamp(&dir);
         let result = list_directory(dir).await.map(|entries| {
             let snap = ListingSnap {
                 fingerprint: ListingFingerprint::of(&entries),
                 seq,
                 dir_mtime,
                 dir_id,
+                dir_created,
             };
             (entries, snap)
         });
@@ -7569,15 +7605,31 @@ pub(crate) mod listing_gate {
         }
     }
 
-    pub(super) async fn pass(dir: &Path) {
+    impl Held {
+        /// Its listings end without a result, as if their task had died.
+        pub(crate) fn lose(&self) {
+            self.0.add_permits(1);
+        }
+    }
+
+    #[derive(PartialEq)]
+    pub(super) enum Pass {
+        Go,
+        Lost,
+    }
+
+    pub(super) async fn pass(dir: &Path) -> Pass {
         let gate = {
             let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
             held.iter().find(|(d, _)| d == dir).map(|(_, g)| g.clone())
         };
         if let Some(gate) = gate {
-            // No permits are ever added: this ends when the gate closes.
-            let _ = gate.acquire().await;
+            // Ends when the gate closes, or with a permit from `lose`.
+            if gate.acquire().await.is_ok() {
+                return Pass::Lost;
+            }
         }
+        Pass::Go
     }
 }
 
@@ -7631,12 +7683,28 @@ fn spawn_reread(
                 });
                 None
             }
-            Err(_) => None,
+            Err(_) => {
+                // The task ended without an answer.
+                let _ = this.update(cx, |this, cx| {
+                    if this.state.read(cx).delegate().nav_generation() == generation {
+                        this.load_failed(&dir, ListFailure::Other, cx);
+                    }
+                });
+                None
+            }
         };
         let started = Instant::now();
         let mut snap = None;
         let applied = listing.and_then(|(entries, listed)| {
             snap = Some(listed);
+            let replaced = this
+                .read_with(cx, |this, _| {
+                    this.live
+                        .listing
+                        .as_ref()
+                        .is_some_and(|(at, shown)| *at == dir && shown.replaced_by(&listed))
+                })
+                .unwrap_or(false);
             state
                 .update(cx, |state, cx| {
                     let visible = state.visible_range().rows().clone();
@@ -7645,6 +7713,7 @@ fn spawn_reread(
                         return false;
                     }
                     let sort = delegate.model().sort_options();
+                    let first_listing = delegate.awaiting_listing();
                     let cursor_before = delegate.display_row();
                     let cursor_was_visible =
                         cursor_before.is_some_and(|row| visible.contains(&row));
@@ -7654,14 +7723,20 @@ fn spawn_reread(
                     delegate.apply_live_listing(
                         entries,
                         reread.changed.as_ref(),
-                        reread.keep_selection,
+                        reread.keep_selection && !replaced,
                         sort,
                         has_parent,
                     );
+                    if replaced {
+                        // Another folder under the same name: nothing
+                        // marked, no range and no open menu carries over.
+                        delegate.range_anchor = None;
+                        delegate.listing_epoch += 1;
+                    }
                     delegate.set_loading(false);
                     let cursor_after = delegate.display_row();
                     let top_after = top_before.and_then(|name| delegate.display_row_of(&name));
-                    if cursor_was_visible {
+                    if cursor_was_visible || first_listing {
                         if cursor_after != cursor_before
                             && let Some(row) = cursor_after
                         {
@@ -8018,8 +8093,8 @@ mod tests {
         assert!(delegate.cursor_on_parent());
         assert_eq!(
             delegate.cursor_row(),
-            Some(0),
-            "cursor_row keeps its last real position while parked on .."
+            None,
+            "on .. the cursor is on no entry, for every consumer"
         );
 
         // A further move up is clamped -- ".." is the top, same as row 0
@@ -8031,6 +8106,45 @@ mod tests {
         assert_eq!(delegate.move_cursor_by(1), Some(1));
         assert!(!delegate.cursor_on_parent());
         assert_eq!(delegate.cursor_row(), Some(0));
+    }
+
+    #[test]
+    fn a_folder_made_again_is_another_one_even_with_the_same_inode() {
+        let at = |secs| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        let snap = |dir_id, dir_created| ListingSnap {
+            fingerprint: ListingFingerprint::of(&[]),
+            seq: 0,
+            dir_mtime: None,
+            dir_id,
+            dir_created,
+        };
+        let shown = snap(Some((1, 7)), at(100));
+        assert!(!shown.replaced_by(&shown));
+        assert!(shown.replaced_by(&snap(Some((1, 8)), at(100))));
+        assert!(shown.replaced_by(&snap(Some((1, 7)), at(200))));
+        assert!(!shown.replaced_by(&snap(Some((1, 7)), None)));
+        assert!(!shown.replaced_by(&snap(None, None)));
+    }
+
+    /// At `/`, where there is no `..`, a panel that moved up by itself has
+    /// no cursor; a reread must not put it on the first entry.
+    #[test]
+    fn a_reread_does_not_invent_a_cursor() {
+        let entries = || {
+            vec![DirEntry {
+                name: "f1".into(),
+                metadata: meta(EntryKind::File, 1, 0),
+            }]
+        };
+        let mut delegate = FileTableDelegate::new(five_file_model());
+        delegate.next_cursor = NextCursor::Parent;
+        delegate.set_model(five_file_model());
+        delegate.set_has_parent_row(false);
+        let sort = SortOptions::default();
+        delegate.apply_live_listing(entries(), None, true, sort, false);
+        assert_eq!(delegate.cursor_entry_name(), None);
+        assert_eq!(delegate.move_cursor_by(1), Some(0));
+        assert_eq!(delegate.cursor_entry_name().as_deref(), Some("f1"));
     }
 
     #[test]
