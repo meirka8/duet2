@@ -30,6 +30,9 @@ pub struct DeviceIdentity {
 pub struct EntryIdentity {
     pub dev: Option<u64>,
     pub ino: Option<u64>,
+    /// Whether the entry is a directory (a symlink to one is not); `None`:
+    /// the backend did not say.
+    pub is_dir: Option<bool>,
 }
 
 /// A mounted filesystem backend: local disk, an archive opened as a
@@ -532,6 +535,25 @@ pub trait FileSystem: Send + Sync {
         Ok(EntryIdentity {
             dev: meta.dev,
             ino: meta.ino,
+            is_dir: Some(meta.is_dir()),
         })
+    }
+
+    /// Whether an entry at `p` may be replaced by swapping another entry
+    /// in with [`RenameFlags::EXCHANGE`] and then deciding what to do with
+    /// the one that came out -- `duet_ops`'s parallel overwrite. Both must
+    /// hold on the filesystem `p` is on:
+    ///
+    /// - `rename` with `RenameFlags::EXCHANGE` swaps two existing entries
+    ///   atomically;
+    /// - [`Self::entry_identity`] names an entry by numbers that do not
+    ///   change while it exists. vfat and exFAT number an inode when it is
+    ///   loaded, so one evicted and loaded again comes back with another
+    ///   number; a backend without inode numbers cannot name it at all.
+    ///
+    /// The provided implementation answers `false`, which is always safe:
+    /// the caller then replaces one entry per folder at a time.
+    async fn exchange_replace_supported(&self, _p: &VPath) -> bool {
+        false
     }
 }

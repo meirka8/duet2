@@ -281,15 +281,34 @@ impl FileSystem for LocalFs {
         })
     }
 
+    /// The block filesystems `local::probe` recognises and `tmpfs`: all
+    /// swap entries with `RENAME_EXCHANGE` (ext4 since 3.15, btrfs 4.7,
+    /// xfs 4.0, f2fs 4.2, tmpfs 3.17) and keep an inode's number for as
+    /// long as it exists. Not vfat or exFAT (they renumber an inode that
+    /// was evicted, and exFAT has no exchange), NTFS, network filesystems,
+    /// FUSE or overlayfs: anything not known to qualify is answered `false`.
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        use super::probe::{FsKind, magic_to_kind};
+        super::guard::assert_not_ui_thread();
+        let Ok(statfs) = rustix::fs::statfs(real_path(p)) else {
+            return false;
+        };
+        matches!(
+            magic_to_kind(statfs.f_type),
+            FsKind::Ext | FsKind::Btrfs | FsKind::Xfs | FsKind::F2fs | FsKind::Tmpfs
+        )
+    }
+
     /// One `statx` of the path itself asking for the inode only: no
     /// extended attributes, ACL or label, unlike `stat`.
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
         let path = real_path(p);
-        let (dev, ino) = statx::entry_identity(CWD, &path)
+        let (dev, ino, is_dir) = statx::entry_identity(CWD, &path)
             .map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
         Ok(crate::EntryIdentity {
             dev: Some(dev),
             ino,
+            is_dir,
         })
     }
 }

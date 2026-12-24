@@ -217,3 +217,20 @@ Same harness (`COPY_BENCH_OVERWRITE=1`, destination populated by a first copy), 
 | 100 folders | per_file | no | 0.314 s | 0.327 s (+4%) |
 
 Copies onto an empty destination are unaffected. Overwrite-all re-copies pay about +20-60%. Spreading the files over 100 folders does not help in this harness: the plan copies one folder's files before the next one's, so the eight copies in flight are almost always in one folder. A real-disk row was not measured (the disk was busy with other builds); there the replace calls are a smaller share of each file's cost. The follow-up that would restore parallel overwrites without the risk is `RENAME_EXCHANGE` (swap the copy in, check what came out, swap back if it is the job's own), with a fallback for backends that lack it (`known_issues.md`).
+
+### Overwrite-all over an existing tree (replace by `RENAME_EXCHANGE`)
+
+On a filesystem that keeps inode numbers and swaps entries atomically (`FileSystem::exchange_replace_supported`: ext4, btrfs, xfs, f2fs, tmpfs) the replace turn is the replaced entry's own, not its folder's, and a copy is swapped in with `RENAME_EXCHANGE`, what came out checked and removed (`executor::replace_turn`, `executor::exchange_in`). A conflict that would be answered "overwrite" without asking anyone also goes straight to the replace path instead of failing a no-replace rename first. vfat, exFAT and the rest keep the folder turn and the fifth round's numbers above.
+
+`copy_bench copy` over a destination populated by a first copy (`COPY_BENCH_OVERWRITE=1`), 10 000 × 4 KiB in one folder, tmpfs (`/dev/shm`, journal there too), concurrency 8, median of 6 interleaved runs, release builds side by side: "before #118" is 865a5c0 with this harness's `COPY_BENCH_OVERWRITE` ported into its `copy_bench` (without it that tree skips every file), "folder turn" is `origin/main` a0edf09. The machine was heavily loaded by other work (load average 26-82) for the whole run; the interleaving keeps the comparison fair, the absolute times are slower than the tables above.
+
+| durability | overwrite all | before #118 | folder turn | this tree | vs before #118 | vs folder turn |
+|---|---|---|---|---|---|---|
+| none | yes | 0.416 s | 0.594 s | 0.355 s | −15% | −40% |
+| batched | yes | 0.569 s | 0.753 s | 0.551 s | −3% | −27% |
+| per_file | yes | 0.433 s | 0.654 s | 0.370 s | −15% | −43% |
+| none | no (empty destination) | 0.332 s | 0.340 s | 0.355 s | +7% | +4% |
+| batched | no | 0.602 s | 0.596 s | 0.584 s | −3% | −2% |
+| per_file | no | 0.345 s | 0.337 s | 0.349 s | +1% | +4% |
+
+Overwrites are back in parallel and faster than before #118 -- one call fewer under the directory's lock per file (the no-replace rename that used to fail first). Copies onto an empty destination are within the noise of this loaded run. With exchange alone (the failed no-replace rename still first), a first measurement in the same session gave +15-30% against before #118 and −24-42% against the folder turn.

@@ -163,4 +163,8 @@ impl FileSystem for VerifyingFs {
     async fn entry_identity(&self, p: &VPath) -> Result<duet_vfs::EntryIdentity> {
         self.inner.entry_identity(p).await
     }
+
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        self.inner.exchange_replace_supported(p).await
+    }
 }

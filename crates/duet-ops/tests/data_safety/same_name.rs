@@ -82,6 +82,10 @@ pub struct FoldCaseFs {
     /// try did it.
     pub retransmit_first_rename: bool,
     retransmitted: std::sync::atomic::AtomicBool,
+    /// Answers "no" to [`FileSystem::exchange_replace_supported`], as a
+    /// filesystem without `RENAME_EXCHANGE` does: replaces take the
+    /// destination folder's turn.
+    pub no_exchange: bool,
 }
 
 impl FoldCaseFs {
@@ -243,7 +247,15 @@ impl FileSystem for FoldCaseFs {
         Ok(duet_vfs::EntryIdentity {
             dev: meta.dev,
             ino: meta.ino,
+            is_dir: Some(meta.is_dir()),
         })
+    }
+    /// What the folder underneath answers -- unless this one renumbers
+    /// inodes (vfat, exFAT) or is told to say no.
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        !self.no_exchange
+            && self.renumber_after_renames.is_none()
+            && LocalFs.exchange_replace_supported(&fold(p)).await
     }
 }
 
@@ -1881,17 +1893,43 @@ fn twins_named_onto_a_file_that_was_there(
     let world = World::with_second_device();
     let a = world.root.join("a").join(a_name);
     let b = world.root.join("b").join(b_name);
-    write_file(&a, &pattern(seed, 3000));
-    write_file(&b, &pattern(seed + 1, 4000));
     let dst = world.far().join(NOCASE).join("dst");
     let users = dst.join(users_name);
-    write_file(&users, &pattern(seed + 2, 500));
+    twins_onto(
+        kind,
+        durability,
+        fs,
+        seed,
+        &world,
+        (&a, &b),
+        &users,
+        [vp(&a), vp(&b)],
+    );
+}
+
+/// `a` and `b`, which the folding filesystem makes one entry at `users`
+/// (where a file of the user's is), carried there by copying or moving
+/// `sources` under "overwrite all".
+#[allow(clippy::too_many_arguments)]
+fn twins_onto(
+    kind: JobKind,
+    durability: Durability,
+    fs: Arc<FoldCaseFs>,
+    seed: u64,
+    world: &World,
+    (a, b): (&Path, &Path),
+    users: &Path,
+    sources: [VPath; 2],
+) {
+    let dst = world.far().join(NOCASE).join("dst");
+    write_file(a, &pattern(seed, 3000));
+    write_file(b, &pattern(seed + 1, 4000));
+    write_file(users, &pattern(seed + 2, 500));
     let options = PlanOptions {
         default_conflict: ConflictPolicy::Overwrite,
         durability,
         ..PlanOptions::default()
     };
-    let sources = [vp(&a), vp(&b)];
     let plan = block_on(async {
         if kind == JobKind::Move {
             plan_move(&*fs, &sources, &vp(&dst), options, &CancelToken::new()).await
@@ -1901,7 +1939,7 @@ fn twins_named_onto_a_file_that_was_there(
     })
     .unwrap();
     let before = world.capture();
-    let report = run(fs, &world, 1, kind, plan, 4, None);
+    let report = run(fs, world, 1, kind, plan, 4, None);
     let context = format!("{kind:?} {durability:?} seed {seed}");
     let refused: Vec<_> = report
         .errors
@@ -1914,11 +1952,11 @@ fn twins_named_onto_a_file_that_was_there(
         "{context}: exactly one twin is refused: {report:?}"
     );
     let after = world.capture();
-    let stored = content(&after, &users);
-    let (winner, loser) = if stored == content(&before, &a) {
-        (&a, &b)
+    let stored = content(&after, users);
+    let (winner, loser) = if stored == content(&before, a) {
+        (a, b)
     } else {
-        (&b, &a)
+        (b, a)
     };
     assert_eq!(
         stored,
@@ -1932,7 +1970,7 @@ fn twins_named_onto_a_file_that_was_there(
     );
     // The user's file was replaced -- they chose "overwrite all" -- and
     // nothing else is gone.
-    check_no_content_lost(&before, &after, std::slice::from_ref(&users))
+    check_no_content_lost(&before, &after, &[users.to_path_buf()])
         .unwrap_or_else(|why| panic!("{context}: {why}"));
 }
 
@@ -2107,6 +2145,73 @@ fn twins_that_differ_in_punctuation_meeting_a_file_that_was_there_replace_it_onc
                     names,
                     users,
                 );
+            }
+        }
+    }
+}
+
+/// Every pair of twins the audits used -- case (`README.md`/`readme.md`),
+/// vfat's trailing dot (`notes.`/`notes`), NFD's U+037E (`a\u{37e}b.txt`/
+/// `a;b.txt`) and case-twin folders (`a/Docs`/`b/docs`, each holding
+/// `x.txt`) -- meeting a file of the user's under the folded name, 200
+/// rounds each, copy and move, every durability, replacing by
+/// `RENAME_EXCHANGE` under the entry's turn and, on a filesystem said to
+/// have no exchange, under the folder's: exactly one twin replaces the
+/// user's file, the other is refused, nothing is lost.
+///
+/// 200 rounds take about an hour (the second device is a real disk, and
+/// two of the durabilities `fsync`); the gate runs 10, and
+/// `DUET_TWIN_ROUNDS=200` runs the audit's full count.
+#[test]
+fn every_kind_of_twin_meeting_a_file_that_was_there_replaces_it_once_by_either_turn() {
+    let rounds: u64 = std::env::var("DUET_TWIN_ROUNDS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(10);
+    for no_exchange in [false, true] {
+        for durability in [Durability::None, Durability::Batched, Durability::PerFile] {
+            for kind in [JobKind::Copy, JobKind::Move] {
+                for seed in 0..rounds {
+                    let fs = || {
+                        Arc::new(FoldCaseFs {
+                            no_exchange,
+                            ..FoldCaseFs::default()
+                        })
+                    };
+                    let seed = 20_000 + seed * 3;
+                    for (names, users) in [
+                        (("README.md", "readme.md"), "readme.md"),
+                        (("notes.", "notes"), "notes"),
+                        (("a\u{37e}b.txt", "a;b.txt"), "a;b.txt"),
+                    ] {
+                        twins_named_onto_a_file_that_was_there(
+                            kind,
+                            durability,
+                            fs(),
+                            seed,
+                            names,
+                            users,
+                        );
+                    }
+                    let world = World::with_second_device();
+                    let a = world.root.join("a/Docs/x.txt");
+                    let b = world.root.join("b/docs/x.txt");
+                    let users = world.far().join(NOCASE).join("dst/docs/x.txt");
+                    let sources = [
+                        vp(&world.root.join("a/Docs")),
+                        vp(&world.root.join("b/docs")),
+                    ];
+                    twins_onto(
+                        kind,
+                        durability,
+                        fs(),
+                        seed,
+                        &world,
+                        (&a, &b),
+                        &users,
+                        sources,
+                    );
+                }
             }
         }
     }

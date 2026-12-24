@@ -197,6 +197,9 @@ pub enum Backend {
     /// `LocalFs` that ignores case below every `nocase` folder, like a
     /// vfat or exFAT stick ([`crate::same_name::FoldCaseFs`]).
     FoldCase,
+    /// `LocalFs` where another program links the copy itself onto its
+    /// destination just before it is swapped in ([`Interloper`]).
+    Interloper,
 }
 
 impl Backend {
@@ -206,6 +209,7 @@ impl Backend {
             Backend::Buffered => Arc::new(BufferedOnly),
             Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
+            Backend::Interloper => Arc::new(Interloper),
         }
     }
 }
@@ -552,5 +556,95 @@ impl FileSystem for BufferedOnly {
     }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         LocalFs.sync_fs(p).await
+    }
+    async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
+        LocalFs.entry_identity(p).await
+    }
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        LocalFs.exchange_replace_supported(p).await
+    }
+}
+
+/// `LocalFs` where, just before a copy is swapped into its destination
+/// (`RENAME_EXCHANGE`), another program puts a hard link to that very
+/// copy there: what the swap takes out is then the job's own entry, and
+/// the executor swaps it back and refuses the step. Under the job's own
+/// turns this cannot happen; this is how a test reaches that path.
+pub struct Interloper;
+
+#[async_trait]
+impl FileSystem for Interloper {
+    fn scheme(&self) -> &'static str {
+        LocalFs.scheme()
+    }
+    fn caps(&self) -> Caps {
+        LocalFs.caps()
+    }
+    fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
+        LocalFs.read_dir(p, opts)
+    }
+    async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
+        LocalFs.stat(p, follow).await
+    }
+    async fn volume_stats(&self, p: &VPath) -> VfsResult<VolumeStats> {
+        LocalFs.volume_stats(p).await
+    }
+    async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
+        LocalFs.open_read(p).await
+    }
+    async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
+        LocalFs.open_write(p, o).await
+    }
+    async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
+        LocalFs.create_dir(p, mode).await
+    }
+    async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
+        LocalFs.remove(p, kind).await
+    }
+    async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if flags.contains(RenameFlags::EXCHANGE)
+            && from.inner().as_str().contains(".duet-partial-")
+            && !ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let from_real = std::path::Path::new(from.inner().as_str());
+            let to_real = std::path::Path::new(to.inner().as_str());
+            let aside = to_real.with_extension("interloper");
+            std::fs::hard_link(from_real, &aside).expect("interloper: link the copy");
+            std::fs::rename(&aside, to_real).expect("interloper: put it at the destination");
+        }
+        LocalFs.rename(from, to, flags).await
+    }
+    async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
+        LocalFs.link(source, dest).await
+    }
+    async fn symlink(&self, target: &str, link_path: &VPath) -> VfsResult<()> {
+        LocalFs.symlink(target, link_path).await
+    }
+    async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> VfsResult<()> {
+        LocalFs.set_meta(p, m).await
+    }
+    fn watch(&self, p: &VPath) -> VfsResult<BoxStream<'_, ChangeEvent>> {
+        LocalFs.watch(p)
+    }
+    async fn server_side_copy(
+        &self,
+        from: &VPath,
+        to: &VPath,
+        on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+    ) -> VfsResult<CopyOutcome> {
+        LocalFs.server_side_copy(from, to, on_progress).await
+    }
+    async fn sync(&self, p: &VPath) -> VfsResult<()> {
+        LocalFs.sync(p).await
+    }
+    async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        LocalFs.sync_fs(p).await
+    }
+    async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
+        LocalFs.entry_identity(p).await
+    }
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        LocalFs.exchange_replace_supported(p).await
     }
 }
