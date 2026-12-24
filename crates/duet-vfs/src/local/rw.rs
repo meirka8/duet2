@@ -327,8 +327,12 @@ mod tests {
     async fn write_then_commit_publishes_atomically() {
         let dir = TempDir::new().unwrap();
         let target = vp(&dir, "out.txt");
-        let mut handle =
-            open_write(&Loc::by_path(&target), &target, WriteOpts::overwrite()).unwrap();
+        let mut handle = open_write(
+            &Loc::by_path(&target).unwrap(),
+            &target,
+            WriteOpts::overwrite(),
+        )
+        .unwrap();
         handle.write_all(b"hello world").await.unwrap();
         let outcome = Box::new(handle).commit().await.unwrap();
         assert!(outcome.atomic);
@@ -361,8 +365,12 @@ mod tests {
         std::fs::write(dir.path().join("out.txt"), b"ORIGINAL CONTENT").unwrap();
         let target = vp(&dir, "out.txt");
 
-        let mut handle =
-            open_write(&Loc::by_path(&target), &target, WriteOpts::overwrite()).unwrap();
+        let mut handle = open_write(
+            &Loc::by_path(&target).unwrap(),
+            &target,
+            WriteOpts::overwrite(),
+        )
+        .unwrap();
         handle
             .write_all(b"only some of the new bytes")
             .await
@@ -395,8 +403,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("out.txt"), b"ORIGINAL").unwrap();
         let target = vp(&dir, "out.txt");
-        let mut handle =
-            open_write(&Loc::by_path(&target), &target, WriteOpts::overwrite()).unwrap();
+        let mut handle = open_write(
+            &Loc::by_path(&target).unwrap(),
+            &target,
+            WriteOpts::overwrite(),
+        )
+        .unwrap();
         handle.write_all(b"discarded").await.unwrap();
         Box::new(handle).abort().await.unwrap();
 
@@ -418,7 +430,7 @@ mod tests {
         std::fs::write(dir.path().join("out.txt"), b"already here").unwrap();
         let target = vp(&dir, "out.txt");
         let err = expect_err(open_write(
-            &Loc::by_path(&target),
+            &Loc::by_path(&target).unwrap(),
             &target,
             WriteOpts::create_new(),
         ));
@@ -430,7 +442,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let target = vp(&dir, "missing.txt");
         let err = expect_err(open_write(
-            &Loc::by_path(&target),
+            &Loc::by_path(&target).unwrap(),
             &target,
             WriteOpts {
                 create: false,
@@ -444,7 +456,11 @@ mod tests {
     async fn open_read_reads_full_contents_and_seeks() {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("in.txt"), b"0123456789").unwrap();
-        let mut file = open_read(&Loc::by_path(&vp(&dir, "in.txt")), &vp(&dir, "in.txt")).unwrap();
+        let mut file = open_read(
+            &Loc::by_path(&vp(&dir, "in.txt")).unwrap(),
+            &vp(&dir, "in.txt"),
+        )
+        .unwrap();
         let mut buf = String::new();
         file.read_to_string(&mut buf).await.unwrap();
         assert_eq!(buf, "0123456789");
@@ -459,7 +475,10 @@ mod tests {
     async fn open_read_on_directory_is_conflict() {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join("d")).unwrap();
-        let err = expect_err(open_read(&Loc::by_path(&vp(&dir, "d")), &vp(&dir, "d")));
+        let err = expect_err(open_read(
+            &Loc::by_path(&vp(&dir, "d")).unwrap(),
+            &vp(&dir, "d"),
+        ));
         assert_eq!(err.kind(), ErrorKind::Conflict);
     }
 
@@ -467,7 +486,7 @@ mod tests {
     async fn open_read_missing_file_is_not_found() {
         let dir = TempDir::new().unwrap();
         let err = expect_err(open_read(
-            &Loc::by_path(&vp(&dir, "missing.txt")),
+            &Loc::by_path(&vp(&dir, "missing.txt")).unwrap(),
             &vp(&dir, "missing.txt"),
         ));
         assert_eq!(err.kind(), ErrorKind::NotFound);

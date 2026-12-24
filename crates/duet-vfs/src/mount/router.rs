@@ -32,8 +32,12 @@ const CALL: &str = "call";
 /// mount nobody else holds is therefore torn down when the last such use
 /// ends, and its index stays cached for the next.
 ///
-/// The executor and the UI switch from `LocalFs` to this in later Phase 6
-/// branches (B5, B10); nothing uses it in production yet.
+/// A call always goes to the current mount of its path. A holder of a lease
+/// on a retired one ([`MountTable::retire`]) that wants the version it has
+/// open asks [`MountLease::fs`].
+///
+/// The UI's listings go through this; the executor switches from `LocalFs`
+/// in a later Phase 6 branch (B10).
 ///
 /// # What is not a per-mount question
 ///

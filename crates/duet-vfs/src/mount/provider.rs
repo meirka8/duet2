@@ -8,8 +8,8 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MountId, Result, VPath, VfsError};
@@ -58,6 +58,76 @@ impl CancelToken {
             )))
         } else {
             Ok(())
+        }
+    }
+}
+
+/// What an open is doing, as [`OpenProgress::get`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenPhase {
+    /// Copying the container to the local disk first (its location cannot
+    /// seek).
+    Copying,
+    /// Reading through the container for its table of contents.
+    Reading,
+}
+
+/// How far an open has come: [`OpenProgress::get`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenProgressSnapshot {
+    pub phase: OpenPhase,
+    /// The furthest byte of the container read so far; never more than
+    /// `total`, never decreasing within one phase of one container.
+    pub done: u64,
+    /// The container's size in bytes (of the file as it is stored: for a
+    /// `tar.gz`, compressed bytes).
+    pub total: u64,
+}
+
+/// Follows the progress of one open. Clone it, put one clone in
+/// [`MountOptions::progress`] and poll the other with [`Self::get`]
+/// (a short lock, safe on the UI thread).
+///
+/// The bytes are those of the container being opened *now*: opening an
+/// archive inside an archive that is not open yet reports the outer one
+/// first, then starts again for the inner one, and a container copied
+/// locally first counts once per [`OpenPhase`].
+///
+/// Reported by the spill copy and by formats parsed through a
+/// [`super::BlockingSource`] (the tar family). A format that goes straight
+/// to a directory at the end (zip) or reads headers through the async
+/// reader (ar) reports nothing, and so does an open that finds the mount
+/// already open, or another caller's open of it in progress.
+#[derive(Clone, Default, Debug)]
+pub struct OpenProgress(Arc<Mutex<Option<OpenProgressSnapshot>>>);
+
+impl OpenProgress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Where the open is; `None` until something is reported.
+    pub fn get(&self) -> Option<OpenProgressSnapshot> {
+        *self.lock()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<OpenProgressSnapshot>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Starts over for a container of `total` bytes.
+    pub(crate) fn begin(&self, phase: OpenPhase, total: u64) {
+        *self.lock() = Some(OpenProgressSnapshot {
+            phase,
+            done: 0,
+            total,
+        });
+    }
+
+    /// The container has been read up to byte `pos`.
+    pub(crate) fn reached(&self, pos: u64) {
+        if let Some(s) = self.lock().as_mut() {
+            s.done = s.done.max(pos.min(s.total));
         }
     }
 }
@@ -118,6 +188,8 @@ pub struct MountOptions {
     pub secrets: Option<Arc<dyn SecretSource>>,
     /// Cancels the open (parse and spill).
     pub cancel: CancelToken,
+    /// Told how far the open has come. Not kept once the mount is open.
+    pub progress: Option<OpenProgress>,
     /// Where the provider may keep private scratch files (decompressed
     /// data it caches). Filled in by the mount table from its spill area;
     /// `None` when the table has none (no cache directory), and whatever
@@ -130,6 +202,7 @@ impl fmt::Debug for MountOptions {
         f.debug_struct("MountOptions")
             .field("secrets", &self.secrets.is_some())
             .field("cancel", &self.cancel.is_cancelled())
+            .field("progress", &self.progress.is_some())
             .field("scratch", &self.scratch.is_some())
             .finish()
     }
@@ -201,6 +274,9 @@ pub trait MountProvider: Send + Sync {
     /// See [`TypedProvider::revalidate`].
     async fn revalidate(&self, src: &MountSource, index: &ParsedIndex) -> Result<bool>;
 
+    /// See [`TypedProvider::hidden_members`]. 0 for a foreign index.
+    fn hidden_members(&self, index: &ParsedIndex) -> u64;
+
     /// Builds the filesystem that serves `src` from `index`.
     fn instantiate(&self, src: MountSource, index: ParsedIndex) -> Result<Arc<dyn FileSystem>>;
 }
@@ -244,6 +320,15 @@ pub trait TypedProvider: Send + Sync {
         Ok(true)
     }
 
+    /// How many members of the container the mounted filesystem does not
+    /// show, because their names are unsafe or they were superseded by
+    /// another member of the same name. The mount's leases report it
+    /// ([`super::MountLease::hidden_members`]) so the UI can say so.
+    fn hidden_members(&self, index: &Self::Index) -> u64 {
+        let _ = index;
+        0
+    }
+
     /// Builds the filesystem serving `src` from `index`. Should be cheap.
     fn instantiate(&self, src: MountSource, index: Arc<Self::Index>)
     -> Result<Arc<dyn FileSystem>>;
@@ -280,6 +365,12 @@ impl<T: TypedProvider> MountProvider for T {
             Ok(typed) => TypedProvider::revalidate(self, src, &typed).await,
             Err(_) => Ok(false),
         }
+    }
+
+    fn hidden_members(&self, index: &ParsedIndex) -> u64 {
+        index
+            .downcast_ref::<T::Index>()
+            .map_or(0, |typed| TypedProvider::hidden_members(self, typed))
     }
 
     fn instantiate(&self, src: MountSource, index: ParsedIndex) -> Result<Arc<dyn FileSystem>> {

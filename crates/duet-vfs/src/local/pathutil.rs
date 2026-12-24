@@ -11,17 +11,42 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 
-use duet_types::{ErrorKind, VPath, VfsError};
+use duet_types::{ErrorKind, MountId, Result, VPath, VfsError};
 
-/// Converts a local-mount `VPath` to the real absolute OS path it addresses.
+/// The real absolute OS path a local `VPath` addresses: the **only** way
+/// from a [`VPath`] to a path a system call may be given
+/// (`scripts/check-local-path.sh` enforces it).
 ///
-/// `LocalFs` only ever mounts `file:` root mounts (no authority, never
-/// nested — a nested mount atop `file:` would be handled by the `archive`/
-/// `remote` backends layering on top of this one, not by `LocalFs` itself),
-/// so this is a direct, lossless textual mapping: `UnixPathBuf` is already
-/// `/`-separated absolute text, which is exactly what a `Path` on Linux is.
-pub fn real_path(p: &VPath) -> PathBuf {
-    PathBuf::from(p.inner().as_str())
+/// A path in any other mount is refused, in release builds too. Its inner
+/// path is a path *inside* that mount: taken for a local one,
+/// `zip:file:///a.zip!/etc/hosts` would act on the real `/etc/hosts`.
+/// `LocalFs` resolves every path it is given through this.
+///
+/// For a local path the mapping is direct and lossless: `UnixPathBuf` is
+/// already `/`-separated absolute text, which is exactly what a `Path` on
+/// Linux is. (A name that is not UTF-8 never gets into a `VPath` intact in
+/// the first place; code that must handle one keeps the OS `Path` it came
+/// from.)
+///
+/// # Errors
+/// [`ErrorKind::Fatal`] for a path that is not in the `file:` mount.
+pub fn local_path(p: &VPath) -> Result<PathBuf> {
+    check_local(p)?;
+    Ok(PathBuf::from(p.inner().as_str()))
+}
+
+/// [`local_path`]'s refusal alone, for a call that must refuse a foreign
+/// path before it does (or declines) anything else.
+///
+/// # Errors
+/// [`ErrorKind::Fatal`] for a path that is not in the `file:` mount.
+pub fn check_local(p: &VPath) -> Result<()> {
+    if *p.mount() == MountId::local() {
+        return Ok(());
+    }
+    Err(Box::new(
+        VfsError::new(ErrorKind::Fatal, "not a local path; nothing was done").with_path(p.clone()),
+    ))
 }
 
 /// Classifies a `rustix::io::Errno` into a `VfsError`, attaching `path` and
@@ -119,9 +144,27 @@ mod tests {
     use duet_types::UnixPathBuf;
 
     #[test]
-    fn real_path_maps_local_vpath_directly() {
+    fn local_path_maps_local_vpath_directly() {
         let vp = VPath::local(UnixPathBuf::new("/a/b/c").unwrap());
-        assert_eq!(real_path(&vp), PathBuf::from("/a/b/c"));
+        assert_eq!(local_path(&vp).unwrap(), PathBuf::from("/a/b/c"));
+    }
+
+    #[test]
+    fn local_path_refuses_every_other_mount() {
+        for text in [
+            "zip:file:///a.zip!/etc/hosts",
+            "zip:file:///a.zip!/",
+            "tar:zip:file:///a.zip!/b.tar!/etc/hosts",
+            "sftp://host/etc/hosts",
+            // `file:` with a host is another machine's file.
+            "file://host/etc/hosts",
+        ] {
+            let p: VPath = text.parse().unwrap();
+            let err = local_path(&p).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Fatal, "{text}");
+            assert_eq!(err.path(), Some(&p), "{text}");
+            assert!(err.to_string().contains("not a local path"), "{err}");
+        }
     }
 
     #[test]

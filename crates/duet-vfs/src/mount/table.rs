@@ -5,9 +5,10 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use duet_types::{Caps, ErrorKind, MountId, Result, Scheme, Timestamp, VPath, VfsError};
+use duet_types::{Caps, ErrorKind, Metadata, MountId, Result, Scheme, Timestamp, VPath, VfsError};
 use tokio::runtime::Handle;
 
 use super::canon::canonical_mount;
@@ -69,6 +70,15 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
+    fn of(meta: &Metadata) -> Self {
+        Fingerprint {
+            size: meta.size,
+            modified: meta.modified,
+            dev: meta.dev,
+            ino: meta.ino,
+        }
+    }
+
     /// Reuse needs a modification time with sub-second precision: with
     /// whole seconds (FAT, many remote protocols, `nanos == 0`) an archive
     /// rewritten twice in one second at the same size would look
@@ -79,18 +89,39 @@ impl Fingerprint {
     }
 }
 
+/// One open of a container. Two of them can exist for one [`MountId`]: the
+/// current one, in [`State::live`], and any number of retired ones
+/// ([`MountTable::retire`]) that old leases still read from. Leases find
+/// theirs by `serial`, never by the id alone.
 struct LiveEntry {
+    /// Unique within the table, never reused.
+    serial: u64,
     fs: Arc<dyn FileSystem>,
     refs: usize,
-    /// The child's own lease on its parent mount. Never read: dropping the
-    /// entry drops it, which may in turn tear the parent down.
-    _parent: Option<MountLease>,
+    /// The child's own lease on its parent mount: on the very entry it was
+    /// opened from, even once that one is retired. Dropping the entry drops
+    /// it, which may in turn tear the parent down.
+    parent: MountLease,
+    /// See [`MountLease::hidden_members`].
+    hidden: u64,
     spill: Option<Arc<SpillFile>>,
     index: ParsedIndex,
     fingerprint: Fingerprint,
     /// Lease id -> holder label, for the leak report. Debug builds only.
     #[cfg(debug_assertions)]
     holders: std::collections::BTreeMap<u64, &'static str>,
+}
+
+/// What [`MountTable::refresh`] finds.
+enum Freshness {
+    Current,
+    /// The lease is on a mount that has been retired already.
+    Retired,
+    /// The outermost container that changed.
+    Changed {
+        id: MountId,
+        serial: u64,
+    },
 }
 
 struct CachedIndex {
@@ -115,17 +146,57 @@ struct State {
     roots: HashMap<MountId, Arc<dyn FileSystem>>,
     providers: HashMap<String, Arc<dyn MountProvider>>,
     live: HashMap<MountId, LiveEntry>,
+    /// Retired entries still leased, by serial.
+    retired: HashMap<u64, (MountId, LiveEntry)>,
     /// Most recently torn down first.
     cache: VecDeque<(MountId, CachedIndex)>,
     /// One open at a time per mount (single flight).
-    opening: HashMap<MountId, Arc<tokio::sync::Mutex<()>>>,
+    opening: HashMap<MountId, Arc<Gate>>,
     /// Teardowns that happened on the UI thread without a runtime to hand
     /// them to, waiting for [`MountTable::reap`].
     graveyard: Vec<Remains>,
     next_lease: u64,
+    next_serial: u64,
+}
+
+/// The single-flight gate of one mount being opened.
+#[derive(Default)]
+struct Gate {
+    turn: tokio::sync::Mutex<()>,
+    /// The mount was retired since this gate was made, so what an open
+    /// behind it reads may predate the retirement: it must not become the
+    /// live mount. Changed and read under the table's lock.
+    retired: AtomicBool,
+}
+
+/// Whether `id` is `ancestor` or a mount inside it, at any depth.
+fn is_within(id: &MountId, ancestor: &MountId) -> bool {
+    let mut at = Some(id);
+    while let Some(m) = at {
+        if m == ancestor {
+            return true;
+        }
+        at = m.parent().map(VPath::mount);
+    }
+    false
 }
 
 impl State {
+    /// The entry a lease with this id and serial counts on.
+    fn entry(&self, id: &MountId, serial: u64) -> Option<&LiveEntry> {
+        match self.live.get(id) {
+            Some(e) if e.serial == serial => Some(e),
+            _ => self.retired.get(&serial).map(|(_, e)| e),
+        }
+    }
+
+    fn entry_mut(&mut self, id: &MountId, serial: u64) -> Option<&mut LiveEntry> {
+        match self.live.get_mut(id) {
+            Some(e) if e.serial == serial => Some(e),
+            _ => self.retired.get_mut(&serial).map(|(_, e)| e),
+        }
+    }
+
     /// Trims the cache to `cap`, evicting spill-bearing entries before
     /// others, oldest first.
     fn trim_cache(&mut self, cap: usize, out: &mut Remains) {
@@ -175,28 +246,43 @@ impl Inner {
     /// Takes one more reference on a live mount, if it is live.
     fn lease_live(self: &Arc<Self>, id: &MountId, holder: &'static str) -> Option<MountLease> {
         let mut st = self.lock();
+        let serial = st.live.get(id)?.serial;
+        self.lease_entry(&mut st, id, serial, holder)
+    }
+
+    /// Takes one more reference on one particular entry, live or retired.
+    fn lease_entry(
+        self: &Arc<Self>,
+        st: &mut State,
+        id: &MountId,
+        serial: u64,
+        holder: &'static str,
+    ) -> Option<MountLease> {
         let lease_id = st.next_lease;
-        let entry = st.live.get_mut(id)?;
+        let entry = st.entry_mut(id, serial)?;
         entry.refs += 1;
         #[cfg(debug_assertions)]
         entry.holders.insert(lease_id, holder);
         let fs = entry.fs.clone();
+        let hidden = entry.hidden;
         st.next_lease += 1;
         Some(MountLease {
             inner: self.clone(),
             id: id.clone(),
             fs,
+            serial,
             lease_id,
             holder,
+            hidden,
             counted: true,
         })
     }
 
-    fn release(&self, id: &MountId, lease_id: u64) {
+    fn release(&self, id: &MountId, serial: u64, lease_id: u64) {
         let mut remains = Remains::default();
         {
             let mut st = self.lock();
-            let Some(entry) = st.live.get_mut(id) else {
+            let Some(entry) = st.entry_mut(id, serial) else {
                 debug_assert!(false, "lease released on a mount that is not live: {id:?}");
                 return;
             };
@@ -208,8 +294,15 @@ impl Inner {
             if entry.refs > 0 {
                 return;
             }
-            let entry = st.live.remove(id).expect("checked above");
-            if self.config.index_cache > 0 {
+            // A retired entry goes for good: its index is of a container
+            // that has changed, and must not displace the current one's.
+            let retired = st.retired.remove(&serial).map(|(_, e)| e);
+            let cacheable = retired.is_none();
+            let entry = match retired {
+                Some(e) => e,
+                None => st.live.remove(id).expect("checked above"),
+            };
+            if cacheable && self.config.index_cache > 0 {
                 if let Some(pos) = st.cache.iter().position(|(cid, _)| cid == id)
                     && let Some((_, old)) = st.cache.remove(pos)
                 {
@@ -243,6 +336,11 @@ impl Inner {
 /// the last lease is dropped. The parsed index of a torn-down mount stays
 /// in a small LRU, so entering the same unchanged archive again skips
 /// parsing it.
+///
+/// An open mount keeps showing the container as it was when it was opened.
+/// [`Self::is_current`] says whether that is still what is on disk, and
+/// [`Self::retire`] (or both at once, [`Self::refresh`]) makes the next
+/// open read it again while leases already out keep the view they have.
 ///
 /// Leases are held by whoever uses a mount for longer than one call: a
 /// tab showing a directory in it, a job reading from it, the viewer, and
@@ -280,6 +378,10 @@ pub struct LiveMount {
     pub leases: usize,
     /// `true` if it is served from a local spill copy.
     pub spilled: bool,
+    /// `true` once [`MountTable::retire`] replaced it: only the leases it
+    /// already had keep it open. The same `id` may be listed again for the
+    /// mount that took its place.
+    pub retired: bool,
     /// Who holds the leases (`"tab"`, `"job"`, `"child"`, ...). Filled in
     /// debug builds only; empty in release.
     pub holders: Vec<&'static str>,
@@ -403,8 +505,10 @@ impl MountTable {
             inner: self.inner.clone(),
             id: id.clone(),
             fs,
+            serial: 0,
             lease_id: 0,
             holder,
+            hidden: 0,
             counted: false,
         })
     }
@@ -474,33 +578,40 @@ impl MountTable {
                     .with_path(parent.as_ref().clone()),
                 ));
             }
-            if let Some(lease) = self.inner.lease_live(id, holder) {
-                return Ok(lease);
-            }
-
-            // Single flight: one open per mount at a time; later callers
-            // find it live once the first finishes.
-            let gate = self
-                .inner
-                .lock()
-                .opening
-                .entry(id.clone())
-                .or_default()
-                .clone();
-            let result = {
-                let _turn = gate.lock().await;
-                match self.inner.lease_live(id, holder) {
-                    Some(lease) => Ok(lease),
-                    None => self.open(id, scheme, parent, holder, options).await,
+            loop {
+                if let Some(lease) = self.inner.lease_live(id, holder) {
+                    return Ok(lease);
                 }
-            };
-            {
+                // Single flight: one open per mount at a time; later
+                // callers find it live once the first finishes.
+                let gate = self
+                    .inner
+                    .lock()
+                    .opening
+                    .entry(id.clone())
+                    .or_default()
+                    .clone();
+                let result = {
+                    let _turn = gate.turn.lock().await;
+                    if gate.retired.load(Ordering::SeqCst) {
+                        // Retired while waiting: the open this caller waited
+                        // for may be out of date, and `opening` has (or
+                        // gets) a new gate.
+                        continue;
+                    }
+                    match self.inner.lease_live(id, holder) {
+                        Some(lease) => Ok(lease),
+                        None => self.open(id, scheme, parent, holder, options, &gate).await,
+                    }
+                };
                 let mut st = self.inner.lock();
-                if Arc::strong_count(&gate) <= 2 {
+                if Arc::strong_count(&gate) <= 2
+                    && st.opening.get(id).is_some_and(|g| Arc::ptr_eq(g, &gate))
+                {
                     st.opening.remove(id);
                 }
+                return result;
             }
-            result
         })
     }
 
@@ -511,6 +622,7 @@ impl MountTable {
         parent: &VPath,
         holder: &'static str,
         options: &MountOptions,
+        gate: &Gate,
     ) -> Result<MountLease> {
         let with_parent = |e: VfsError| Box::new(e.with_path(parent.clone()));
         let provider = self.provider(scheme.as_str()).ok_or_else(|| {
@@ -529,12 +641,7 @@ impl MountTable {
                 format!("cannot open as '{scheme}:': not a regular file"),
             )));
         }
-        let fingerprint = Fingerprint {
-            size: meta.size,
-            modified: meta.modified,
-            dev: meta.dev,
-            ino: meta.ino,
-        };
+        let fingerprint = Fingerprint::of(&meta);
 
         let needs = provider.required_parent_caps();
         let have = parent_fs.caps_for(parent);
@@ -559,7 +666,7 @@ impl MountTable {
             let spill = match c.spill {
                 Some(s) => Some(s),
                 None if c.spilled || must_spill => Some(
-                    self.spill_copy(&parent_fs, parent, meta.size, &options.cancel)
+                    self.spill_copy(&parent_fs, parent, meta.size, options)
                         .await?,
                 ),
                 None => None,
@@ -573,7 +680,7 @@ impl MountTable {
                 self.unlink_spills(spill.into_iter().collect()).await?;
             }
         }
-        let (index, spill, src) = match reused {
+        let (index, spill, mut src) = match reused {
             Some((index, spill)) => {
                 let src =
                     self.source(id, &parent_fs, parent, meta.size, spill.as_deref(), options)?;
@@ -582,7 +689,7 @@ impl MountTable {
             None => {
                 let spill = if must_spill {
                     Some(
-                        self.spill_copy(&parent_fs, parent, meta.size, &options.cancel)
+                        self.spill_copy(&parent_fs, parent, meta.size, options)
                             .await?,
                     )
                 } else {
@@ -595,34 +702,187 @@ impl MountTable {
                 (index, spill, src)
             }
         };
+        // The open is over: the mount does not report to its opener.
+        src.options.progress = None;
+        let hidden = provider.hidden_members(&index);
         let fs = provider.instantiate(src, index.clone())?;
 
         let mut st = self.inner.lock();
         let lease_id = st.next_lease;
         st.next_lease += 1;
-        debug_assert!(!st.live.contains_key(id), "single flight broken for {id:?}");
-        st.live.insert(
-            id.clone(),
-            LiveEntry {
-                fs: fs.clone(),
-                refs: 1,
-                _parent: Some(parent_lease),
-                spill,
-                index,
-                fingerprint,
-                #[cfg(debug_assertions)]
-                holders: [(lease_id, holder)].into_iter().collect(),
-            },
-        );
+        let serial = st.next_serial;
+        st.next_serial += 1;
+        let entry = LiveEntry {
+            serial,
+            fs: fs.clone(),
+            refs: 1,
+            parent: parent_lease,
+            hidden,
+            spill,
+            index,
+            fingerprint,
+            #[cfg(debug_assertions)]
+            holders: [(lease_id, holder)].into_iter().collect(),
+        };
+        if gate.retired.load(Ordering::SeqCst) {
+            // Retired while it was being opened: good for this caller, who
+            // asked before that, but not for the next one.
+            st.retired.insert(serial, (id.clone(), entry));
+        } else {
+            debug_assert!(!st.live.contains_key(id), "single flight broken for {id:?}");
+            st.live.insert(id.clone(), entry);
+        }
         drop(st);
         Ok(MountLease {
             inner: self.inner.clone(),
             id: id.clone(),
             fs,
+            serial,
             lease_id,
             holder,
+            hidden,
             counted: true,
         })
+    }
+
+    /// Whether what `lease` shows is still what is on disk: no container on
+    /// the way to it (itself, and for an archive inside an archive every
+    /// one around it) changed since it was opened, and it was not retired.
+    /// One `stat` per level; from the core runtime.
+    ///
+    /// A container changed only if its size, modification time, device or
+    /// inode did: one rewritten in place at the same size within the
+    /// filesystem's timestamp resolution goes unnoticed.
+    ///
+    /// # Errors
+    /// The container's `stat` error: `NotFound` when it was deleted or
+    /// renamed, `Retryable` / `Permission` when it cannot be looked at now.
+    pub async fn is_current(&self, lease: &MountLease) -> Result<bool> {
+        Ok(matches!(self.freshness(lease).await?, Freshness::Current))
+    }
+
+    /// Makes the next open of `id` read the container again. The mounts of
+    /// `id` and of everything inside it stop being the ones new opens (and
+    /// the router's calls) get, and their cached indexes are dropped;
+    /// leases already out, and clones of them, keep the mount they have
+    /// until they are dropped, and then it is torn down without being
+    /// cached. An open in progress still succeeds for its caller, but is
+    /// not handed to anyone else.
+    ///
+    /// Never blocks and does no I/O on the UI thread. Returns whether a
+    /// mount of `id` itself was open.
+    ///
+    /// Retiring is unconditional. Several holders of one archive that all
+    /// notice a change should call [`Self::refresh`], which retires a
+    /// changed mount once, or each would throw away the other's new mount.
+    pub fn retire(&self, id: &MountId) -> bool {
+        let Ok(id) = canonical_mount(id) else {
+            return false;
+        };
+        self.retire_inner(&id, None)
+    }
+
+    /// [`Self::retire`], only while the live entry of `id` is `serial`.
+    fn retire_inner(&self, id: &MountId, serial: Option<u64>) -> bool {
+        let mut remains = Remains::default();
+        let was_open = {
+            let mut st = self.inner.lock();
+            let live = st.live.get(id).map(|e| e.serial);
+            if serial.is_some() && live != serial {
+                return false;
+            }
+            let within: Vec<MountId> = st
+                .live
+                .keys()
+                .filter(|m| is_within(m, id))
+                .cloned()
+                .collect();
+            for m in within {
+                if let Some(e) = st.live.remove(&m) {
+                    st.retired.insert(e.serial, (m, e));
+                }
+            }
+            st.opening.retain(|m, gate| {
+                let stale = is_within(m, id);
+                if stale {
+                    gate.retired.store(true, Ordering::SeqCst);
+                }
+                !stale
+            });
+            let cached = std::mem::take(&mut st.cache);
+            for (m, c) in cached {
+                if is_within(&m, id) {
+                    remains.cached.push(c);
+                } else {
+                    st.cache.push_back((m, c));
+                }
+            }
+            live.is_some()
+        };
+        self.inner.dispose(remains);
+        was_open
+    }
+
+    /// Checks `lease` ([`Self::is_current`]) and, if a container on the way
+    /// to it changed, retires the outermost changed one. `Ok(false)` means
+    /// the lease shows an old version: mount its id again for the present
+    /// one and drop the old lease. Safe to call from every holder: a mount
+    /// someone else already reopened is left alone.
+    ///
+    /// # Errors
+    /// As [`Self::is_current`]; nothing is retired then.
+    pub async fn refresh(&self, lease: &MountLease) -> Result<bool> {
+        match self.freshness(lease).await? {
+            Freshness::Current => Ok(true),
+            Freshness::Retired => Ok(false),
+            Freshness::Changed { id, serial } => {
+                self.retire_inner(&id, Some(serial));
+                Ok(false)
+            }
+        }
+    }
+
+    async fn freshness(&self, lease: &MountLease) -> Result<Freshness> {
+        if is_ui_thread() {
+            return Err(fatal(
+                "archives are checked on the core runtime, never on the UI thread".to_string(),
+            ));
+        }
+        // The levels from `lease` outwards. `lease` holds its entry, which
+        // holds its parent's, so all of them stay while it is borrowed.
+        let mut levels = Vec::new();
+        {
+            let st = self.inner.lock();
+            let mut at = lease;
+            while at.counted {
+                let Some(entry) = st.entry(&at.id, at.serial) else {
+                    return Ok(Freshness::Retired);
+                };
+                if st.retired.contains_key(&at.serial) {
+                    return Ok(Freshness::Retired);
+                }
+                let container = at
+                    .id
+                    .parent()
+                    .expect("a counted lease is on a nested mount");
+                levels.push((
+                    at.id.clone(),
+                    at.serial,
+                    entry.fingerprint,
+                    entry.parent.fs.clone(),
+                    container.clone(),
+                ));
+                at = &entry.parent;
+            }
+        }
+        // Outermost first: below a changed container nothing means much.
+        for (id, serial, opened, fs, container) in levels.into_iter().rev() {
+            let meta = fs.stat(&container, true).await?;
+            if Fingerprint::of(&meta) != opened {
+                return Ok(Freshness::Changed { id, serial });
+            }
+        }
+        Ok(Freshness::Current)
     }
 
     /// Copies the container to a spill file, first dropping the spill
@@ -632,7 +892,7 @@ impl MountTable {
         fs: &Arc<dyn FileSystem>,
         path: &VPath,
         size: u64,
-        cancel: &super::provider::CancelToken,
+        options: &MountOptions,
     ) -> Result<Arc<SpillFile>> {
         let area = &self.inner.spill;
         let reservation = match area.reserve(size).await? {
@@ -658,8 +918,15 @@ impl MountTable {
                 }
             }
         };
-        area.spill(reservation, fs.as_ref(), path, size, cancel)
-            .await
+        area.spill(
+            reservation,
+            fs.as_ref(),
+            path,
+            size,
+            &options.cancel,
+            options.progress.as_ref(),
+        )
+        .await
     }
 
     /// Deletes the spill copies held only by cached indexes (the indexes
@@ -744,27 +1011,32 @@ impl MountTable {
         found
     }
 
-    /// The live mounts, shallowest first. In a debug build each entry names
+    /// The open mounts, retired ones included, shallowest first. In a debug build each entry names
     /// the holders of its leases; the binary prints this at exit as a leak
     /// report (anything but an empty list there is a lease never dropped).
     pub fn live(&self) -> Vec<LiveMount> {
         let st = self.inner.lock();
-        let mut out: Vec<LiveMount> = st
-            .live
-            .iter()
-            .map(|(id, e)| LiveMount {
-                id: id.clone(),
-                leases: e.refs,
-                spilled: e.spill.is_some(),
-                #[cfg(debug_assertions)]
-                holders: e.holders.values().copied().collect(),
-                #[cfg(not(debug_assertions))]
-                holders: Vec::new(),
+        let live = st.live.iter().map(|(id, e)| (id, e, false));
+        let retired = st.retired.values().map(|(id, e)| (id, e, true));
+        let mut out: Vec<(u64, LiveMount)> = live
+            .chain(retired)
+            .map(|(id, e, retired)| {
+                let mount = LiveMount {
+                    id: id.clone(),
+                    leases: e.refs,
+                    spilled: e.spill.is_some(),
+                    retired,
+                    #[cfg(debug_assertions)]
+                    holders: e.holders.values().copied().collect(),
+                    #[cfg(not(debug_assertions))]
+                    holders: Vec::new(),
+                };
+                (e.serial, mount)
             })
             .collect();
         drop(st);
-        out.sort_by_key(|m| (m.id.depth(), format!("{:?}", m.id)));
-        out
+        out.sort_by_key(|(serial, m)| (m.id.depth(), format!("{:?}", m.id), *serial));
+        out.into_iter().map(|(_, m)| m).collect()
     }
 
     /// A human-readable report of mounts still open, for a debug build to
@@ -785,7 +1057,8 @@ impl MountTable {
                     .map(|p| format!("{}:{p}", m.id.scheme()))
                     .unwrap_or_else(|| format!("{:?}", m.id));
             out.push_str(&format!(
-                "\n  {location} ({} lease(s): {})",
+                "\n  {location}{} ({} lease(s): {})",
+                if m.retired { ", retired" } else { "" },
                 m.leases,
                 m.holders.join(", ")
             ));
@@ -861,8 +1134,11 @@ pub struct MountLease {
     inner: Arc<Inner>,
     id: MountId,
     fs: Arc<dyn FileSystem>,
+    /// The entry this lease counts on ([`LiveEntry::serial`]).
+    serial: u64,
     lease_id: u64,
     holder: &'static str,
+    hidden: u64,
     counted: bool,
 }
 
@@ -883,27 +1159,36 @@ impl MountLease {
         &self.fs
     }
 
+    /// How many of the container's members the mount does not show: their
+    /// names are unsafe (`../x`, `/etc/x`, ...), or another member of the
+    /// same name replaced them. 0 for a root mount.
+    pub fn hidden_members(&self) -> u64 {
+        self.hidden
+    }
+
     /// The label this lease was taken with.
     pub fn holder(&self) -> &'static str {
         self.holder
     }
 
     /// A new lease on the same mount under another label (a tab handing a
-    /// directory to a job).
+    /// directory to a job): the very same one, even once it is retired.
     pub fn clone_as(&self, holder: &'static str) -> MountLease {
         if !self.counted {
             return MountLease {
                 inner: self.inner.clone(),
                 id: self.id.clone(),
                 fs: self.fs.clone(),
+                serial: 0,
                 lease_id: 0,
                 holder,
+                hidden: 0,
                 counted: false,
             };
         }
         self.inner
-            .lease_live(&self.id, holder)
-            .expect("a mount with a live lease is live")
+            .lease_entry(&mut self.inner.lock(), &self.id, self.serial, holder)
+            .expect("an entry with a lease on it exists")
     }
 }
 
@@ -916,7 +1201,7 @@ impl Clone for MountLease {
 impl Drop for MountLease {
     fn drop(&mut self) {
         if self.counted {
-            self.inner.release(&self.id, self.lease_id);
+            self.inner.release(&self.id, self.serial, self.lease_id);
         }
     }
 }

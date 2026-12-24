@@ -25,7 +25,7 @@ use rustix::io::Errno;
 
 use super::beneath::Loc;
 use super::guard;
-use super::pathutil::{real_path, rustix_err};
+use super::pathutil::{local_path, rustix_err};
 
 /// Coarse classification of a `statfs` magic number. `Ext` deliberately
 /// doesn't distinguish ext2/ext3/ext4 — `EXT2_SUPER_MAGIC` (`0xEF53`) is
@@ -128,7 +128,7 @@ pub fn changes_may_bypass_inotify(dir: &Path) -> std::io::Result<bool> {
 /// not inferred, per the task's directive to measure rather than assume.
 pub fn probe(dir: &VPath) -> Result<FsProps> {
     guard::assert_not_ui_thread();
-    let path = real_path(dir);
+    let path = local_path(dir)?;
     let st =
         fs::statat(CWD, &path, fs::AtFlags::empty()).map_err(|e| rustix_err("statat", dir, e))?;
     let dev = st.st_dev;
@@ -272,8 +272,8 @@ fn create_probe_file(dir: &Path, label: &str) -> Option<(PathBuf, std::os::fd::O
 /// attempted between them without hitting `EXDEV`.
 pub fn same_mount(a: &VPath, b: &VPath) -> Result<bool> {
     guard::assert_not_ui_thread();
-    let pa = real_path(a);
-    let pb = real_path(b);
+    let pa = local_path(a)?;
+    let pb = local_path(b)?;
     let sa = fs::statat(CWD, &pa, fs::AtFlags::empty()).map_err(|e| rustix_err("statat", a, e))?;
     let sb = fs::statat(CWD, &pb, fs::AtFlags::empty()).map_err(|e| rustix_err("statat", b, e))?;
     Ok(sa.st_dev == sb.st_dev)
@@ -806,7 +806,8 @@ mod tests {
             to,
             &super::Loc::by_path(&VPath::local(
                 duet_types::UnixPathBuf::new(to_path.to_str().unwrap()).unwrap(),
-            )),
+            ))
+            .unwrap(),
             on_progress,
             real_seek,
         )
@@ -1049,9 +1050,9 @@ mod tests {
         let to = vp(dir).join("sparse.dst").unwrap();
         let reported = std::sync::atomic::AtomicU64::new(0);
         let outcome = accelerated_copy(
-            &super::Loc::by_path(&from),
+            &super::Loc::by_path(&from).unwrap(),
             &from,
-            &super::Loc::by_path(&to),
+            &super::Loc::by_path(&to).unwrap(),
             &to,
             &|n| {
                 reported.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -1140,9 +1141,9 @@ mod tests {
         let from = vp(&dir).join("hole.src").unwrap();
         let to = vp(&dir).join("hole.dst").unwrap();
         let outcome = accelerated_copy(
-            &super::Loc::by_path(&from),
+            &super::Loc::by_path(&from).unwrap(),
             &from,
-            &super::Loc::by_path(&to),
+            &super::Loc::by_path(&to).unwrap(),
             &to,
             &|_| false,
         )
@@ -1244,9 +1245,9 @@ mod tests {
         let from = vp(&dir).join("sparse.src").unwrap();
         let to = vp(&dir).join("sparse.dst").unwrap();
         let outcome = accelerated_copy_with(
-            &super::Loc::by_path(&from),
+            &super::Loc::by_path(&from).unwrap(),
             &from,
-            &super::Loc::by_path(&to),
+            &super::Loc::by_path(&to).unwrap(),
             &to,
             &|_| false,
             truncating_seek,
@@ -1281,7 +1282,8 @@ mod tests {
             &to,
             &super::Loc::by_path(&VPath::local(
                 UnixPathBuf::new(dst_path.to_str().unwrap()).unwrap(),
-            )),
+            ))
+            .unwrap(),
             &|_| false,
             truncating_seek,
         )
@@ -1441,9 +1443,9 @@ mod tests {
             |_bytes: u64| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
 
         let outcome = accelerated_copy(
-            &super::Loc::by_path(&from),
+            &super::Loc::by_path(&from).unwrap(),
             &from,
-            &super::Loc::by_path(&to),
+            &super::Loc::by_path(&to).unwrap(),
             &to,
             &on_progress,
         )
@@ -1562,9 +1564,9 @@ mod tests {
         let from = VPath::local(UnixPathBuf::new(src_path.to_str().unwrap()).unwrap());
         let to = VPath::local(UnixPathBuf::new(dst_path.to_str().unwrap()).unwrap());
         let outcome = accelerated_copy(
-            &super::Loc::by_path(&from),
+            &super::Loc::by_path(&from).unwrap(),
             &from,
-            &super::Loc::by_path(&to),
+            &super::Loc::by_path(&to).unwrap(),
             &to,
             &|_| false,
         )
@@ -1740,9 +1742,9 @@ mod tests {
         let to = VPath::local(UnixPathBuf::new(ours_dst.to_str().unwrap()).unwrap());
         let start = std::time::Instant::now();
         accelerated_copy(
-            &super::Loc::by_path(&from),
+            &super::Loc::by_path(&from).unwrap(),
             &from,
-            &super::Loc::by_path(&to),
+            &super::Loc::by_path(&to).unwrap(),
             &to,
             &|_| false,
         )
@@ -1816,9 +1818,9 @@ mod tests {
         };
 
         let outcome = accelerated_copy(
-            &super::Loc::by_path(&from),
+            &super::Loc::by_path(&from).unwrap(),
             &from,
-            &super::Loc::by_path(&to),
+            &super::Loc::by_path(&to).unwrap(),
             &to,
             &on_progress,
         )

@@ -66,6 +66,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.caps()
     }
 
+    fn caps_for(&self, p: &VPath) -> Caps {
+        UNCONFINED.caps_for(p)
+    }
+
     fn confined(&self, roots: &[crate::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
         UNCONFINED.confined(roots)
     }
@@ -187,6 +191,14 @@ impl FileSystem for Confined {
         Some(Arc::new(Confined {
             roots: Roots::new(roots),
         }))
+    }
+
+    /// Nothing for a path in another mount: every call on one is refused.
+    fn caps_for(&self, p: &VPath) -> Caps {
+        match super::pathutil::check_local(p) {
+            Ok(()) => self.caps(),
+            Err(_) => Caps::empty(),
+        }
     }
 
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
@@ -325,6 +337,7 @@ impl FileSystem for Confined {
     }
 
     fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
+        super::pathutil::check_local(p)?;
         Err(Box::new(
             VfsError::new(
                 ErrorKind::Fatal,
@@ -353,6 +366,7 @@ impl FileSystem for Confined {
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         super::guard::assert_not_ui_thread();
+        super::pathutil::check_local(p)?;
         if !kernel_reports_syncfs_errors() {
             return Ok(SyncFsOutcome::Unsupported);
         }
@@ -371,6 +385,7 @@ impl FileSystem for Confined {
 
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
         super::guard::assert_not_ui_thread();
+        super::pathutil::check_local(p)?;
         // No descriptor to spare: the caller syncs by path, without this
         // call resolving anything.
         let Some(slot) = HandleSlot::take() else {
@@ -902,6 +917,135 @@ mod tests {
             std::fs::remove_file(root.path().join("sub.old/f")).unwrap();
             std::fs::rename(root.path().join("sub.old"), root.path().join("sub")).unwrap();
         }
+    }
+
+    /// Every entry below `dir`: path, type and mode, times, content.
+    fn snapshot(dir: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let content = m.is_file().then(|| std::fs::read(&p).unwrap());
+            out.push(format!(
+                "{p:?} {:o} {} {}.{} {content:?}",
+                m.mode(),
+                m.nlink(),
+                m.mtime(),
+                m.mtime_nsec()
+            ));
+            if m.is_dir() {
+                out.extend(snapshot(&p));
+            }
+        }
+        out
+    }
+
+    /// Every method of the trait that takes a path, on paths of other
+    /// mounts whose inner path is a real local file or folder: refused as
+    /// "not a local path" (never `NotFound`, never done), the real tree
+    /// untouched. A method added to the trait belongs in here.
+    #[tokio::test]
+    async fn every_method_refuses_a_path_in_another_mount() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("file"), b"real").unwrap();
+        std::fs::create_dir_all(dir.path().join("folder/sub")).unwrap();
+        std::fs::write(dir.path().join("folder/sub/x"), b"deep").unwrap();
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        let before = snapshot(dir.path());
+
+        let confined = LocalFs
+            .confined(&[
+                VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap()).into(),
+            ])
+            .unwrap();
+        let backends: [(&str, &dyn FileSystem); 2] =
+            [("LocalFs", &LocalFs), ("confined", confined.as_ref())];
+        fn refused<T>(what: &str, r: Result<T>) {
+            match r {
+                Ok(_) => panic!("{what}: accepted"),
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::Fatal, "{what}: {e}");
+                    assert!(e.message().contains("not a local path"), "{what}: {e}");
+                }
+            }
+        }
+        let patch = MetaPatch {
+            mode: Some(0o600),
+            ..MetaPatch::default()
+        };
+        for (name, fs) in backends {
+            for mount in ["zip:file:///a.zip!", "sftp://host"] {
+                let foreign = |rel: &str| -> VPath {
+                    format!("{mount}{}/{rel}", dir.path().display())
+                        .parse()
+                        .unwrap()
+                };
+                let (file, folder) = (foreign("file"), foreign("folder"));
+                let (empty, new) = (foreign("empty"), foreign("new"));
+                let real = vp(&dir, "file");
+                let real_new = vp(&dir, "new");
+                let w = |m: &str| format!("{name} {mount} {m}");
+
+                assert_eq!(fs.caps_for(&file), Caps::empty(), "{}", w("caps_for"));
+                assert_ne!(fs.caps_for(&real), Caps::empty());
+                assert_eq!(fs.read_locality(&file), None);
+                let first = fs.read_dir(&folder, ListOpts::names_only()).next().await;
+                refused(&w("read_dir"), first.expect("an error, not an end"));
+                refused(&w("stat"), fs.stat(&file, false).await);
+                refused(&w("stat follow"), fs.stat(&file, true).await);
+                refused(&w("volume_stats"), fs.volume_stats(&folder).await);
+                refused(&w("open_read"), fs.open_read(&file).await);
+                for o in [WriteOpts::overwrite(), WriteOpts::create_new()] {
+                    let r = fs.open_write(&file, o).await;
+                    if let Ok(mut h) = r {
+                        // What an unguarded backend would do.
+                        h.write_all(b"clobbered").await.unwrap();
+                        h.commit().await.unwrap();
+                        panic!("{}: accepted", w("open_write"));
+                    }
+                    refused(&w("open_write"), r);
+                }
+                refused(&w("create_dir"), fs.create_dir(&new, None).await);
+                refused(&w("remove"), fs.remove(&file, RemoveKind::File).await);
+                refused(
+                    &w("remove empty"),
+                    fs.remove(&empty, RemoveKind::EmptyDir).await,
+                );
+                refused(
+                    &w("remove tree"),
+                    fs.remove(&folder, RemoveKind::Recursive).await,
+                );
+                let plain = RenameFlags::empty();
+                refused(&w("rename from"), fs.rename(&file, &real_new, plain).await);
+                refused(&w("rename to"), fs.rename(&real, &new, plain).await);
+                refused(&w("link from"), fs.link(&file, &real_new).await);
+                refused(&w("link to"), fs.link(&real, &new).await);
+                refused(&w("symlink"), fs.symlink("target", &new).await);
+                refused(&w("set_meta"), fs.set_meta(&file, &patch).await);
+                refused(&w("watch"), fs.watch(&folder));
+                refused(
+                    &w("copy from"),
+                    fs.server_side_copy(&file, &real_new, &|_| true).await,
+                );
+                refused(
+                    &w("copy to"),
+                    fs.server_side_copy(&real, &new, &|_| true).await,
+                );
+                refused(&w("sync"), fs.sync(&file).await);
+                refused(&w("sync_fs"), fs.sync_fs(&folder).await);
+                refused(&w("sync_handle"), fs.sync_handle(&file).await);
+                refused(&w("device_of"), fs.device_of(&file).await);
+                refused(&w("entry_identity"), fs.entry_identity(&file).await);
+                refused(&w("probe"), LocalFs.probe_fs_properties(&folder));
+            }
+        }
+        assert_eq!(snapshot(dir.path()), before);
     }
 
     #[test]
