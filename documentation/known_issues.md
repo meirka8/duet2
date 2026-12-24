@@ -1518,6 +1518,14 @@ the same day.
 
 **Behavior:**
 
+- **Enter or F4 on an untouched view while it is still listing acts on
+  whatever sorts first at that moment.** The cursor stays on row 0 until
+  the user moves it, and the entry there changes as batches arrive; F8
+  always asks while listing, Enter and F4 do not.
+- **A folder swapped for a symlink between listing and descending is
+  followed by the walker,** so files from outside the tree can be listed
+  under paths inside it. Every operation on them is refused by the
+  folder check, so this is a display issue only.
 - **Files only, the whole subtree.** Like TC's Ctrl+B, the view lists
   every file (and link, device, socket) below the folder and no
   directories. TC's variants are not offered: Ctrl+Shift+B (branch view
