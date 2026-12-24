@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, Result, VPath, VfsError};
-use duet_vfs::mount::{BlockingSource, MountSource};
+use duet_vfs::mount::{BlockingSource, MountSource, ctime_drifts};
 use duet_vfs::{AsyncReadSeek, FileSystem, TypedProvider};
 
 use crate::container::{ContainerIdentity, VerifyingFs};
@@ -257,7 +257,11 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
             None
         } else {
             let meta = src.fs.stat(&src.path, true).await?;
-            Some(ContainerIdentity::of(&meta))
+            let mut identity = ContainerIdentity::of(&meta);
+            if ctime_drifts(src.fs.as_ref(), &src.path, &meta).await? {
+                identity.changed = None;
+            }
+            Some(identity)
         };
         let mut builder = IndexBuilder::new(self.limits, self.format.name_options(), src.size);
         match self.format.parse_mode() {

@@ -147,7 +147,8 @@ pub fn open_read(at: &Loc, p: &VPath) -> Result<LocalFile> {
 /// else (`FileSystem::open_regular`). Never waits for the writer of a FIFO
 /// and never opens a device, whatever `p` becomes meanwhile: the entry is
 /// first held by an `O_PATH` descriptor, which opens nothing, and once that
-/// is known to be a regular file, that very file is opened through it.
+/// is known to be a regular file, that very file is opened through it (and
+/// compared: anything else behind the descriptor's name is refused).
 ///
 /// The open itself is an ordinary blocking one: with `O_NONBLOCK` a file
 /// somebody holds a write lease on (Samba, for an oplock) fails with
@@ -192,6 +193,17 @@ pub(super) fn open_regular_via(at: &Loc, p: &VPath, fds: &str) -> Result<Option<
         }
         Err(e) => return Err(rustix_err("open", p, e)),
     };
+    // Something else mounted over `/proc` could lead anywhere.
+    let opened = fs::fstat(&file).map_err(|e| rustix_err("fstat", p, e))?;
+    if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino) {
+        return Err(Box::new(
+            VfsError::new(
+                ErrorKind::Fatal,
+                format!("refused: {fds} led to another file than the one asked for"),
+            )
+            .with_path(p.clone()),
+        ));
+    }
     Ok(Some(LocalFile {
         file: std::fs::File::from(file),
         pending_seek: None,

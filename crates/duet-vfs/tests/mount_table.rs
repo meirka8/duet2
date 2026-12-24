@@ -1280,6 +1280,89 @@ async fn an_open_overtaken_by_retire_is_not_handed_to_anyone_else() {
     assert!(w.table.live().is_empty());
 }
 
+/// A holder of an old lease refreshes while someone else's open is at
+/// work on the container: it joins that open if what it read is still
+/// there, and not if it changed meanwhile.
+#[tokio::test]
+async fn a_refresh_during_an_open_lets_nobody_join_a_stale_one() {
+    for nested in [false, true] {
+        for again in [false, true] {
+            let what = format!("nested {nested}, changed again {again}");
+            let w = world();
+            let gated = Gated::new();
+            gated.go.add_permits(1 + usize::from(nested));
+            w.table.register_provider(gated.clone()).unwrap();
+            let version = |text: &[u8]| {
+                let bytes = toy(&[("f", text)]);
+                if nested {
+                    toy(&[("inner.zip", &bytes)])
+                } else {
+                    bytes
+                }
+            };
+            let f = vp(if nested {
+                "zip:zip:sftp://host/a.zip!/inner.zip!/f"
+            } else {
+                "zip:sftp://host/a.zip!/f"
+            });
+            w.remote.put("/a.zip", &version(b"1"));
+            let old = w.table.mount(f.mount(), "old").await.unwrap();
+            while let Ok(p) = gated.started.try_acquire() {
+                p.forget();
+            }
+            let before = gated.inner.parses();
+
+            w.remote.put("/a.zip", &version(b"2"));
+            assert!(!w.table.refresh(&old).await.unwrap());
+            let opener = {
+                let (table, id) = (w.table.clone(), f.mount().clone());
+                tokio::spawn(async move { table.mount(&id, "opener").await.unwrap() })
+            };
+            if nested {
+                // The outer one is open; the inner one is being read.
+                gated.started.acquire().await.unwrap().forget();
+                gated.go.add_permits(1);
+            }
+            gated.started.acquire().await.unwrap().forget();
+            if again {
+                w.remote.put("/a.zip", &version(b"3"));
+            }
+            assert!(!w.table.refresh(&old).await.unwrap(), "{what}");
+            gated.go.add_permits(10);
+            let new = w.table.mount(f.mount(), "new").await.unwrap();
+            let opener = opener.await.unwrap();
+            assert_eq!(read(opener.fs().as_ref(), &f).await, b"2", "{what}");
+            let want: &[u8] = if again { b"3" } else { b"2" };
+            assert_eq!(read(new.fs().as_ref(), &f).await, want, "{what}");
+            assert!(w.table.is_current(&new).await.unwrap(), "{what}");
+            assert_eq!(Arc::ptr_eq(new.fs(), opener.fs()), !again, "{what}");
+            let opens = (1 + usize::from(nested)) * (1 + usize::from(again));
+            assert_eq!(gated.inner.parses() - before, opens, "{what}");
+            drop((old, opener, new));
+            assert!(w.table.live().is_empty(), "{what}");
+        }
+    }
+}
+
+/// An outer archive that was copied still reads although it changed, so
+/// entering an archive inside it neither looks at it nor retires it: the
+/// tab that lists it finds in the inner one what it lists.
+#[tokio::test]
+async fn an_inner_archive_opens_from_the_copy_of_an_outer_one_that_changed() {
+    let w = world_with(|_| {}, MemFs::new().with_caps(Caps::empty()));
+    let outer = |text: &[u8]| toy(&[("inner.zip", &toy(&[("f", text)]))]);
+    w.remote.put("/o.zip", &outer(b"old"));
+    let f = vp("zip:zip:sftp://host/o.zip!/inner.zip!/f");
+    let outer_id = f.mount().parent().unwrap().mount().clone();
+    let tab = w.table.mount(&outer_id, "tab").await.unwrap();
+    w.remote.put("/o.zip", &outer(b"new!"));
+    assert_eq!(read(&w.vfs, &f).await, b"old");
+    assert!(!w.table.live()[0].retired);
+    // Until someone asks for the present version.
+    assert!(!w.table.refresh(&tab).await.unwrap());
+    assert_eq!(read(&w.vfs, &f).await, b"new!");
+}
+
 /// The opener's cancel token goes with the open: cancelled later, it does
 /// nothing to a mount that others share by then.
 #[tokio::test]

@@ -1030,6 +1030,31 @@ mod tests {
         }
     }
 
+    /// Whatever the descriptor folder leads to, only the file that was
+    /// looked at is handed out.
+    #[test]
+    fn open_regular_refuses_another_file_behind_its_descriptor() {
+        let dir = TempDir::new().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::write(at("file"), b"data").unwrap();
+        std::fs::write(at("decoy"), b"evil").unwrap();
+        std::fs::create_dir(at("fds")).unwrap();
+        for n in 0..4096 {
+            std::os::unix::fs::symlink(at("decoy"), at("fds").join(n.to_string())).unwrap();
+        }
+        let p = root_of(&dir).join("file").unwrap();
+        let fds = at("fds");
+        for loc in [
+            Loc::by_path(&p),
+            Roots::new(&[root_of(&dir).into()]).resolve(&p),
+        ] {
+            let r = crate::local::rw::open_regular_via(&loc.unwrap(), &p, fds.to_str().unwrap());
+            let e = r.map(|f| f.is_some()).expect_err("the decoy was opened");
+            assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
+            assert_eq!(e.path(), Some(&p));
+        }
+    }
+
     /// The guard changes nothing for an ordinary tree: the same calls
     /// succeed below the root, on the root itself, and outside every root.
     #[tokio::test]

@@ -81,6 +81,9 @@ struct Fingerprint {
     modified: Option<Timestamp>,
     /// The ctime, where the backend has one.
     changed: Option<Timestamp>,
+    /// Whether that ctime moved with every `stat` when the container was
+    /// opened ([`ctime_drifts`]): only then is a moved one disregarded.
+    drifts: bool,
     dev: Option<u64>,
     ino: Option<u64>,
     /// For a container inside another archive, which parse of that archive
@@ -92,23 +95,25 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
-    fn of(meta: &Metadata, within: Option<u64>) -> Self {
+    fn of(meta: &Metadata, drifts: bool, within: Option<u64>) -> Self {
         Fingerprint {
             size: meta.size,
             modified: meta.modified,
             changed: meta.changed,
+            drifts,
             dev: meta.dev,
             ino: meta.ino,
             within,
         }
     }
 
-    /// Whether nothing but the ctime differs.
-    fn but_for_ctime(&self, other: &Fingerprint) -> bool {
-        Fingerprint {
-            changed: other.changed,
-            ..*self
-        } == *other
+    /// Whether `meta` still is the container this was taken of.
+    fn matches(&self, meta: &Metadata) -> bool {
+        let mut now = Fingerprint::of(meta, self.drifts, self.within);
+        if self.drifts {
+            now.changed = self.changed;
+        }
+        now == *self
     }
 
     /// Reuse needs a modification time with sub-second precision: with
@@ -219,18 +224,21 @@ struct Gate {
     /// behind it reads may predate the retirement: it must not become the
     /// live mount. Changed and read under the table's lock.
     retired: AtomicBool,
+    /// Someone who may know of a later change is about to join the open
+    /// behind this gate ([`MountTable::refresh`] of an old lease): it looks
+    /// at the container once more before it becomes the live mount. Set and
+    /// last read under the table's lock.
+    recheck: AtomicBool,
+}
+
+/// `id` and the mounts it is nested in, innermost first.
+fn outwards(id: &MountId) -> impl Iterator<Item = &MountId> {
+    std::iter::successors(Some(id), |m| m.parent().map(VPath::mount))
 }
 
 /// Whether `id` is `ancestor` or a mount inside it, at any depth.
 fn is_within(id: &MountId, ancestor: &MountId) -> bool {
-    let mut at = Some(id);
-    while let Some(m) = at {
-        if m == ancestor {
-            return true;
-        }
-        at = m.parent().map(VPath::mount);
-    }
-    false
+    outwards(id).any(|m| m == ancestor)
 }
 
 impl State {
@@ -705,6 +713,12 @@ impl MountTable {
                     busy: Some(self.inner.busy.begin(id, Work::Open)),
                     ..options.clone()
                 });
+                // An archive around this one may be held open by an old
+                // lease although it changed: nothing can be read through it
+                // any more. Before the gate, which would be retired along.
+                // If it cannot be looked at, the open says so if it matters.
+                let around = outwards(parent.mount());
+                let _ = self.retire_changed(around, true).await;
                 // Single flight: one open per mount at a time; later
                 // callers find it live once the first finishes.
                 let gate = self
@@ -770,7 +784,8 @@ impl MountTable {
             .entry(&parent_lease.id, parent_lease.serial)
             .filter(|_| parent_lease.counted)
             .map(|outer| outer.parse);
-        let fingerprint = Fingerprint::of(&meta, within);
+        let drifts = ctime_drifts(parent_fs.as_ref(), parent, &meta).await?;
+        let fingerprint = Fingerprint::of(&meta, drifts, within);
 
         let needs = provider.required_parent_caps();
         let have = parent_fs.caps_for(parent);
@@ -846,7 +861,16 @@ impl MountTable {
         let index_bytes = known.map_or_else(|| provider.index_bytes(&index), |(_, bytes)| bytes);
         let fs = provider.instantiate(src, index.clone())?;
 
-        let mut st = self.inner.lock();
+        let mut st = loop {
+            if gate.recheck.swap(false, Ordering::SeqCst) {
+                self.recheck(id, parent, &parent_lease, &fingerprint, gate)
+                    .await;
+            }
+            let st = self.inner.lock();
+            if !gate.recheck.load(Ordering::SeqCst) {
+                break st;
+            }
+        };
         let lease_id = st.next_lease;
         st.next_lease += 1;
         let serial = st.next_serial;
@@ -887,6 +911,38 @@ impl MountTable {
         })
     }
 
+    /// For an open about to be shared ([`Gate::recheck`]): retires its gate
+    /// if what it read is not the present container any more.
+    async fn recheck(
+        &self,
+        id: &MountId,
+        container: &VPath,
+        parent: &MountLease,
+        opened: &Fingerprint,
+        gate: &Gate,
+    ) {
+        let current = match self.freshness(parent, false).await {
+            Ok(Freshness::Current) => {
+                let now = parent.fs().stat(container, true).await;
+                now.is_ok_and(|meta| opened.matches(&meta))
+            }
+            Ok(Freshness::Changed { id, serial }) => {
+                self.retire_inner(&id, Some(serial));
+                false
+            }
+            // Gone, or not to be seen: whoever comes next finds out.
+            Ok(Freshness::Retired) | Err(_) => false,
+        };
+        if !current {
+            let mut st = self.inner.lock();
+            gate.retired.store(true, Ordering::SeqCst);
+            let ours = |g: &Arc<Gate>| std::ptr::eq(g.as_ref(), gate);
+            if st.opening.get(id).is_some_and(ours) {
+                st.opening.remove(id);
+            }
+        }
+    }
+
     /// Whether what `lease` shows is still what is on disk: no container on
     /// the way to it (itself, and for an archive inside an archive every
     /// one around it) changed since it was opened, and it was not retired.
@@ -899,15 +955,16 @@ impl MountTable {
     /// back or a new hard link, so those count as changes although the
     /// bytes are the same. Unnoticed: a rewrite in place at the same size
     /// within the filesystem's timestamp resolution, and, without a ctime,
-    /// one that restored the modification time. A ctime that moves with
-    /// every `stat` while nothing else does ([`super::ctime_drifts`]) is
-    /// not counted.
+    /// one that restored the modification time. A backend whose ctime moved
+    /// with every `stat` when the archive was opened
+    /// ([`super::ctime_drifts`]) counts as one without.
     ///
     /// # Errors
     /// The container's `stat` error: `NotFound` when it was deleted or
     /// renamed, `Retryable` / `Permission` when it cannot be looked at now.
     pub async fn is_current(&self, lease: &MountLease) -> Result<bool> {
-        Ok(matches!(self.freshness(lease).await?, Freshness::Current))
+        let found = self.freshness(lease, false).await?;
+        Ok(matches!(found, Freshness::Current))
     }
 
     /// Makes the next open of `id` read the container again. The mounts of
@@ -978,24 +1035,55 @@ impl MountTable {
 
     /// Checks `lease` ([`Self::is_current`]) and, if a container on the way
     /// to it changed, retires the outermost changed one. `Ok(false)` means
-    /// the lease shows an old version: mount its id again for the present
-    /// one and drop the old lease. Safe to call from every holder: a mount
-    /// someone else already reopened is left alone.
+    /// the lease shows an old version: mount its id again, once, for the
+    /// present one and drop the old lease. Safe to call from every holder: a
+    /// mount someone else already reopened is left alone, unless the
+    /// container changed yet again since; then that one is retired too, and
+    /// an open still in progress is only shared if what it read is current.
     ///
     /// # Errors
     /// As [`Self::is_current`]; nothing is retired then.
     pub async fn refresh(&self, lease: &MountLease) -> Result<bool> {
-        match self.freshness(lease).await? {
-            Freshness::Current => Ok(true),
-            Freshness::Retired => Ok(false),
+        match self.freshness(lease, false).await? {
+            Freshness::Current => return Ok(true),
             Freshness::Changed { id, serial } => {
                 self.retire_inner(&id, Some(serial));
-                Ok(false)
+            }
+            Freshness::Retired => {
+                // Opens at work first: one that ends before the look at the
+                // live mounts is among those, one that ends later sees this.
+                {
+                    let st = self.inner.lock();
+                    for gate in outwards(&lease.id).filter_map(|m| st.opening.get(m)) {
+                        gate.recheck.store(true, Ordering::SeqCst);
+                    }
+                }
+                self.retire_changed(outwards(&lease.id), false).await?;
             }
         }
+        Ok(false)
     }
 
-    async fn freshness(&self, lease: &MountLease) -> Result<Freshness> {
+    /// Checks the first of `ids` (innermost first) that is live, and
+    /// retires the outermost container on the way to it that changed.
+    /// `only_read` as for [`Self::freshness`].
+    async fn retire_changed(
+        &self,
+        mut ids: impl Iterator<Item = &MountId> + Send,
+        only_read: bool,
+    ) -> Result<()> {
+        if let Some(lease) = ids.find_map(|m| self.inner.lease_live(m, "check"))
+            && let Freshness::Changed { id, serial } = self.freshness(&lease, only_read).await?
+        {
+            self.retire_inner(&id, Some(serial));
+        }
+        Ok(())
+    }
+
+    /// Compares the containers on the way to `lease` with what was opened;
+    /// with `only_read`, only those that reads through it still open: not
+    /// one that was copied, nor anything around that.
+    async fn freshness(&self, lease: &MountLease, only_read: bool) -> Result<Freshness> {
         if is_ui_thread() {
             return Err(fatal(
                 "archives are checked on the core runtime, never on the UI thread".to_string(),
@@ -1017,6 +1105,9 @@ impl MountTable {
                 if st.retired.contains_key(&at.serial) {
                     return Ok(Freshness::Retired);
                 }
+                if only_read && entry.spill.is_some() {
+                    break;
+                }
                 let container = at
                     .id
                     .parent()
@@ -1034,11 +1125,7 @@ impl MountTable {
         // Outermost first: below a changed container nothing means much.
         for (id, serial, opened, fs, container) in levels.into_iter().rev() {
             let meta = fs.stat(&container, true).await?;
-            let now = Fingerprint::of(&meta, opened.within);
-            if now != opened
-                && !(now.but_for_ctime(&opened)
-                    && ctime_drifts(fs.as_ref(), &container, &meta).await?)
-            {
+            if !opened.matches(&meta) {
                 return Ok(Freshness::Changed { id, serial });
             }
         }

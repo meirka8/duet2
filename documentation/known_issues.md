@@ -1503,8 +1503,18 @@ size, modification time, ctime, device and inode are the same.
 - **A rewrite in place at the same size within one tick of the
   filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
   second or two on filesystems with coarse timestamps). So does one that
-  restores the modification time where the backend has no ctime, or one
-  that moves with every `stat`.
+  restores the modification time where the backend has no ctime, or had
+  one that moved with every `stat` when the archive was opened. (That is
+  decided once, at the open: somebody changing the file's mode in a tight
+  loop at that very moment makes it look so for as long as the archive
+  stays open.)
+- **A folder on the way to the archive that is swapped for another and back
+  while a member is being opened goes unnoticed**, and the member's bytes
+  then come from the other archive. The file is compared before and after
+  each open, which catches the archive itself being replaced or swapped
+  there and back, but both looks go by the path, and moving a folder does
+  not touch the ctime of the files in it. Closing this needs handles that
+  can say which file they are of, a change to `AsyncReadSeek`.
 - **The table of contents of a very large archive is not kept once it is
   closed**, so entering it again reads it again. Closed archives' indexes
   share 256 MiB (`MountTableConfig::index_cache_bytes`, by estimate), which
@@ -1778,7 +1788,10 @@ listings add at planning; forward `confined` through the test wrappers.
   were genuine if a member was already being read when the file was
   rewritten in place (a zip member's checksum usually catches that, `ar`
   and plain tar have none), or if the rewrite kept the size and fell within one
-  tick of the filesystem's clock or between the comparison and the open.
+  tick of the filesystem's clock. The comparison is made before and after
+  the file is opened, so one that falls in between is caught too; what is
+  not is a folder above it swapped away and back in that moment (T-6.1.1,
+  above).
   Remote files have no ctime, so a rewrite there with the size and
   modification time unchanged, or a server swapping the content, goes
   unnoticed: they need a local copy or a second check first (T-7.1.1). The
@@ -1875,15 +1888,17 @@ switch to the router (B5).
   clock (a few milliseconds) after the archive was indexed; a rewrite
   while a member stream is already reading; reads served wholly from a
   member spill or the tail ring, which return the indexed (original)
-  bytes without opening the container; and a rename-replace between the
-  check and the open (the check is a `stat` by path followed by an open by
-  path; closing that needs an `fstat` of the opened handle, i.e. a
-  handle-metadata API in `duet-vfs`). For the undetected cases compressed
+  bytes without opening the container; and a folder above the container
+  swapped for another and back around the open (the check is a `stat` by
+  path before and after an open by path, which catches the container itself
+  being replaced in between; closing the rest needs an `fstat` of the
+  opened handle, i.e. a handle-metadata API in `duet-vfs`). For the
+  undetected cases compressed
   members are caught only by a codec check the read reaches (a gzip
   member's CRC is checked only when the read decodes the whole member
   from its start, zstd/xz/bzip2 checks at the end of each frame, block or
-  bzip2 block; plain tar and stored data have none). The check costs one
-  `stat` per member open (a round trip on a remote filesystem, T-7).
+  bzip2 block; plain tar and stored data have none). The check costs two
+  `stat`s per member open (round trips on a remote filesystem, T-7).
 - **Decoder memory.** Member reads charge their dictionary (xz, at most
   128 MiB a block) or window (zstd, at most 128 MiB) to a per-mount
   budget of 512 MiB before allocating it; reads beyond it wait (idle
