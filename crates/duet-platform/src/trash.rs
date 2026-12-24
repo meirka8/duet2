@@ -453,21 +453,26 @@ fn others_mode(topdir: &Path) -> Option<u32> {
     Some(st.st_mode & 0o077)
 }
 
-/// FAT, exFAT, NTFS (the kernel's drivers). Not FUSE, so not ntfs-3g: it
-/// refuses the no-replace rename by which anything gets into the trash, so
-/// accepting the trash there would only make that fail later.
+/// FAT, exFAT, NTFS (the kernel's drivers), and FUSE, behind which ntfs-3g
+/// is one of many: some keep modes, and there `chmod` still makes the trash
+/// private.
 fn may_keep_no_modes(path: &Path) -> bool {
     const MSDOS: u64 = 0x4d44;
     const EXFAT: u64 = 0x2011_bab0;
     const NTFS: u64 = 0x5346_544e;
     const NTFS3: u64 = 0x7366_746e;
+    const FUSE: u64 = 0x6573_5546;
     #[allow(
         clippy::unnecessary_cast,
         clippy::cast_sign_loss,
         reason = "the field's type differs between architectures; magics are 32 bits"
     )]
-    fs::statfs(path)
-        .is_ok_and(|st| matches!(st.f_type as u64 & 0xffff_ffff, MSDOS | EXFAT | NTFS | NTFS3))
+    fs::statfs(path).is_ok_and(|st| {
+        matches!(
+            st.f_type as u64 & 0xffff_ffff,
+            MSDOS | EXFAT | NTFS | NTFS3 | FUSE
+        )
+    })
 }
 
 /// Bytes that make an existing directory entry unsafe to reuse as a

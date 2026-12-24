@@ -835,6 +835,61 @@ the entry used to describe is now only `operations.copy_durability =
   recognises those files as done (`CopyFile` row 6a). The flush itself
   cannot be interrupted and finishes in the background.
 
+## FR-OPS-04: drives whose driver takes no rename flags (NTFS with ntfs-3g, sshfs, NFS)
+
+Duet renames with "do not replace" (`RENAME_NOREPLACE`), so that nothing is
+overwritten that appeared after it looked. ntfs-3g and other FUSE drivers
+without the call, NFS and 9p refuse that flag (`EINVAL`). Until 2026-12-24
+every copy, move, rename and move to the trash onto such a drive failed at
+its last step; the sources stayed. Now:
+
+- **Files and symlinks** get a second hard link under the new name; then the
+  old name is renamed to a hidden one (`.duet-partial-…renamed`), looked at,
+  and removed. That never replaces anything either, and a file that another
+  program saves over the old name meanwhile gets the name back. Only for a
+  name too long to be extended (above some 215 bytes) is the old name looked
+  at and removed directly; a file saved over it between those two calls is
+  lost.
+- **Folders, and files on a drive without hard links** (or a file that may
+  not be linked), are looked up and then renamed plainly. So are files where
+  the driver gives every *name* its own inode number, as sshfs does: there
+  Duet could not tell a second link from another file. It finds that out with
+  two empty scratch files and takes its link back. A folder still cannot
+  replace anything but an empty folder. For a **file** there is a gap between
+  the look and the rename, one system call to the next (tens of microseconds
+  on a local driver, about one round trip on a network one): a file that
+  another program creates there under the same name in that gap is replaced.
+  The same gap is there before a link is taken back. No safer way exists on
+  such a drive, so Duet does not refuse.
+- **Overwriting** goes the way it always did without `RENAME_EXCHANGE`: one
+  atomic rename over the old file, one at a time per folder.
+- **If the old name cannot be removed** because it is not allowed, nothing has
+  changed: the kernel checks that before the driver refuses the flag. After
+  another error (I/O, a drive pulled out) the step fails and says which two
+  names the file has now. Nothing is lost.
+- **Killed right after the link**, a file being moved has both names, whole
+  under each. Two hard links that were there before the job look exactly the
+  same, so neither a resumed job nor "discard" removes one: the resumed job
+  skips the item and reports it. Delete the old name by hand. Killed any
+  later, a resume finds the item done.
+- **Killed while another program's save was set aside**, that save stays under
+  the hidden name. Duet does not rename it back, because a file of that name
+  may be anybody's: the resumed job, or the notice after "discard", names it.
+  If the folder cannot be looked at (its drive is away), the job is
+  discarded all the same, and the notice names the folder instead.
+- **Case-only renames where case does not count** (lowntfs-3g with
+  `ignore_case`): the driver treats both spellings as one file and may do
+  nothing. The job then reports the item as skipped and asks to rename it to a
+  different name first.
+- **Before Linux 6.8** Duet does not remember what it found out about a
+  drive's links (there is no mount number that is never reused). On sshfs that
+  means a link, two scratch files and their removal for every moved file.
+
+Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
+the refusals simulated, once with links, once without, and once with an inode
+number per name; and on a small libfuse driver of that last kind. sshfs itself,
+NFS and SMB have not been tried.
+
 ## FR-CFG-07 / T-5.3.1, T-5.3.2: the trash of a drive
 
 A drive's trash (`.Trash-<uid>`, or `.Trash/<uid>`) can be anybody's work: a
@@ -859,18 +914,22 @@ What is not covered: a bind mount of the same drive at `files` is followed
 folder is emptied with it, as by any deletion. The home trash is yours and may
 be, or contain, symbolic links.
 
-**Drives without permissions.** On FAT, exFAT and NTFS (with the kernel's
-`ntfs3` driver) the trash cannot be made private and is as readable as the rest
-of the drive. Duet used to refuse its own trash folder for that from the second
-time on, and did not list it. It is accepted there now if it is yours and no
-more open than the drive's top folder; on other filesystems an open trash
-folder is refused as before. That includes SMB shares: where the server keeps
-no permissions the trash may still be refused from the second time on.
+**Drives without permissions.** On FAT, exFAT and NTFS the trash cannot be
+made private and is as readable as the rest of the drive. Duet used to refuse
+its own trash folder for that from the second time on, and did not list it. It
+is accepted there now if it is yours and no more open than the drive's top
+folder; on other filesystems an open trash folder is refused as before. That
+includes SMB shares: where the server keeps no permissions the trash may still
+be refused from the second time on.
 
-**NTFS with ntfs-3g** does not have a working trash yet: that driver refuses
-the no-replace rename (`RENAME_NOREPLACE`) by which a file gets into the trash
-and out again, and which every copy and move ends with. The step fails and the
-file stays where it was; an existing trash there is not listed.
+Suspected, not tested: on sshfs, where files show the server's user numbers,
+the trash of another person who has your number on the server may be listed as
+yours.
+
+**A move into the trash that fails** (a file you may not move, a name taken
+meanwhile) removes the `.trashinfo` written for it. One can stay behind if the
+drive goes away at that moment, or if Duet is killed and the job then
+discarded; it describes a file that is not in the trash, and is harmless.
 
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 

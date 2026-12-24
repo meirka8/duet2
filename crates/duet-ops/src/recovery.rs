@@ -68,7 +68,7 @@
 //!    removes them first, through the same [`discard_orphaned_partials`]
 //!    the "discard" action uses.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
@@ -108,7 +108,9 @@ pub struct ResumePlan {
     /// enqueue, only the old journal to close out.
     pub plan: Plan,
     /// Original step indices `plan` was built from, ascending; `plan.
-    /// steps[i]` is the original plan's step `redo[i]`.
+    /// steps[i]` is the original plan's step `redo[i]`. Any after those are
+    /// `Skip`s that report a file left behind
+    /// ([`discard_orphaned_partials`]).
     pub redo: Vec<u32>,
     /// Dangling steps found to have already taken effect on disk, and so
     /// left out of `plan`. Ascending.
@@ -170,9 +172,11 @@ pub async fn prepare_resume(
         ..report.clone()
     };
     roots_are_there(fs, report).await?;
-    discard_orphaned_partials(fs, report)
-        .await
-        .map_err(ResumeError::Partial)?;
+    let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
+    // What a rename left there decides whether it is run again.
+    if let Some((_, e)) = cleared.unseen.pop() {
+        return Err(ResumeError::Partial(e));
+    }
     // Inspected under the job's own symlink-swap guard too, so a step is
     // never found done by looking through a folder swapped since: a
     // refused inspection means "redo it", and the executor refuses again.
@@ -205,7 +209,9 @@ pub async fn prepare_resume(
         let Some(step) = where_it_landed(&report.plan, index) else {
             continue;
         };
-        if already_took_effect(fs, &step).await && (!removes_sources || is_durable(&step).await) {
+        if cleared.finished.contains(&index)
+            || already_took_effect(fs, &step).await && (!removes_sources || is_durable(&step).await)
+        {
             already_applied.push(index);
         } else {
             redo.insert(index);
@@ -366,6 +372,12 @@ pub async fn prepare_resume(
                     Some(Step::Remove { .. })
                 )
     });
+    for index in cleared.finished {
+        if !already_applied.contains(&index) {
+            already_applied.push(index);
+        }
+    }
+    already_applied.sort_unstable();
     for index in &already_applied {
         redo.remove(index);
     }
@@ -415,8 +427,18 @@ pub async fn prepare_resume(
     }
 
     let redo_list: Vec<u32> = redo.iter().copied().collect();
+    let mut plan = crate::rerun::rebuild_subset(&plan, redo, &[]);
+    plan.steps.extend(cleared.left.into_iter().map(|path| {
+        Step::Skip {
+            reason: "left there by an interrupted rename: it can be what another program saved \
+                     under the old name in that moment, so it was neither removed nor renamed. \
+                     Look at it, then rename or delete it."
+                .to_string(),
+            path,
+        }
+    }));
     Ok(ResumePlan {
-        plan: crate::rerun::rebuild_subset(&plan, redo, &[]),
+        plan,
         redo: redo_list,
         already_applied,
     })
@@ -705,11 +727,51 @@ async fn same_entry(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Same {
 /// A file that is already gone is success (a previous, interrupted discard
 /// got that far).
 ///
+/// Returns, as [`Discarded::left`], the files it left although Duet named
+/// them: what was at the old
+/// name of a rename cut short, where that takes several steps (`LocalFs` on a
+/// drive without rename flags), and is not certainly a second name of the
+/// moved file. It can be something another program saved in that moment, so
+/// it is neither removed nor renamed; the user has to be told. A folder where
+/// such a file may be but that cannot be looked at (its drive is away, or no
+/// longer recognised) does not stop the discard: the job would come back at
+/// every start. It is named in [`Discarded::unseen`].
+///
 /// # Errors
 /// The first removal that fails for any reason other than `NotFound`. The
 /// caller must then *not* close the job's journal: a partial still on
 /// disk, unaccounted for, would never be offered for cleanup again.
-pub async fn discard_orphaned_partials(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<()> {
+pub async fn discard_orphaned_partials(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+) -> Result<Discarded> {
+    let cleared = clear_up(fs, report).await?;
+    Ok(Discarded {
+        left: cleared.left,
+        unseen: cleared.unseen.into_iter().map(|(dir, _)| dir).collect(),
+    })
+}
+
+/// What a discard left behind, for the user to look at.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Discarded {
+    /// Private files that stay.
+    pub left: Vec<VPath>,
+    /// Folders that could not be searched for private files.
+    pub unseen: Vec<VPath>,
+}
+
+/// What [`clear_up`] found.
+struct Cleared {
+    /// Private files that stay ([`settle_set_aside`]), each once.
+    left: Vec<VPath>,
+    /// Folders that could not be searched for them, and why.
+    unseen: Vec<(VPath, Box<VfsError>)>,
+    /// Renames found finished by the private file they had left.
+    finished: BTreeSet<u32>,
+}
+
+async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
     // Removed under the job's own symlink-swap guard (`Plan::roots`): a
     // folder swapped for a symlink since then fails the removal (and so
     // keeps the journal) rather than removing a file outside the tree.
@@ -739,7 +801,92 @@ pub async fn discard_orphaned_partials(fs: &dyn FileSystem, report: &RecoveryRep
             remove_staging_siblings(fs, &parent, name).await?;
         }
     }
-    Ok(())
+    settle_set_aside(fs, report).await
+}
+
+/// Clears up after renames cut short while their old name was set aside, as
+/// `LocalFs` does it where the filesystem takes no rename flags
+/// ([`duet_vfs::local::set_aside_for`]).
+///
+/// A private file is removed if it is certainly a second name: of the moved
+/// file, or of what is at the old name again. Then the rename had finished,
+/// whatever was saved at the old name since. In every other case the file is
+/// left where it is: the name alone does not say that it is Duet's, nor that
+/// nobody wants it.
+///
+/// The names of the failed steps are looked for as well: what a rename that
+/// ended half done said about them was lost with the process.
+async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
+    use duet_vfs::local::set_aside_for;
+    let mut cleared = Cleared {
+        left: Vec::new(),
+        unseen: Vec::new(),
+        finished: BTreeSet::new(),
+    };
+    let mut listed: HashMap<VPath, Vec<VPath>> = HashMap::new();
+    let failed = report.unsuccessful_steps.iter();
+    for &index in report.incomplete_steps.iter().chain(failed) {
+        let Some(Step::Rename { source, dest, .. }) = where_it_landed(&report.plan, index) else {
+            continue;
+        };
+        let (Some(dir), Some(name)) = (source.parent(), source.inner().file_name()) else {
+            continue;
+        };
+        if out_of_reach(fs, &source) {
+            continue;
+        }
+        if !listed.contains_key(&dir) {
+            let private = match private_files(fs, &dir).await {
+                Ok(private) => private,
+                // Nothing can be renamed there without its name either.
+                Err(e) if e.kind() == ErrorKind::Permission => Vec::new(),
+                Err(e) => {
+                    cleared.unseen.push((dir.clone(), e));
+                    Vec::new()
+                }
+            };
+            listed.insert(dir.clone(), private);
+        }
+        for aside in &listed[&dir] {
+            let of_this_one = |n| set_aside_for(n, name);
+            if !aside.inner().file_name().is_some_and(of_this_one) {
+                continue;
+            }
+            let second = second_name(fs, aside, &dest).await
+                || second_name(fs, aside, &source).await && !is_absent(fs, &dest).await;
+            if second && remove_if_present(fs, aside).await.is_ok() {
+                cleared.finished.insert(index);
+            } else if !cleared.left.contains(aside) && !is_absent(fs, aside).await {
+                cleared.left.push(aside.clone());
+            }
+        }
+    }
+    Ok(cleared)
+}
+
+/// The files set aside in `dir`; the scratch files beside them are removed.
+async fn private_files(fs: &dyn FileSystem, dir: &VPath) -> Result<Vec<VPath>> {
+    remove_staging_siblings(fs, dir, duet_vfs::local::LINK_NUMBERS_SCRATCH).await?;
+    siblings(fs, dir, |n| {
+        n.starts_with(".duet-partial-") && n.ends_with(".renamed")
+    })
+    .await
+}
+
+/// Whether `a` and `b` are certainly two names of one file. Equal inode
+/// numbers alone are not enough: a driver may make them up.
+async fn second_name(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> bool {
+    let (Ok(a), Ok(b)) = (fs.stat(a, false).await, fs.stat(b, false).await) else {
+        return false;
+    };
+    !a.is_dir()
+        && a.dev.is_some()
+        && a.ino.is_some()
+        && (a.dev, a.ino) == (b.dev, b.ino)
+        && (a.kind, a.size, a.modified) == (b.kind, b.size, b.modified)
+        // (Behind FUSE either count may be from before the link, and a time
+        // from before the last write: then the file is left, and reported.)
+        && (a.nlink > Some(1) || b.nlink > Some(1))
 }
 
 /// Whether `path` is in a mount `fs` can neither have written to nor
@@ -767,30 +914,41 @@ pub(crate) async fn remove_staging_siblings(
     final_name: &str,
 ) -> Result<()> {
     let suffix = format!("-{final_name}");
-    let mut stale: Vec<VPath> = Vec::new();
-    {
-        let mut chunks = fs.read_dir(dir, ListOpts::names_only());
-        while let Some(chunk) = chunks.next().await {
-            let entries = match chunk {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            for entry in entries {
-                if entry.name.starts_with(".duet-partial-")
-                    && entry.name.ends_with(&suffix)
-                    && entry.name.len() > ".duet-partial-".len() + suffix.len()
-                    && let Ok(path) = dir.join(&entry.name)
-                {
-                    stale.push(path);
-                }
-            }
-        }
-    }
+    let stale = siblings(fs, dir, |name| {
+        name.starts_with(".duet-partial-")
+            && name.ends_with(&suffix)
+            && name.len() > ".duet-partial-".len() + suffix.len()
+    })
+    .await?;
     for path in stale {
         remove_if_present(fs, &path).await?;
     }
     Ok(())
+}
+
+/// The entries of `dir` whose name is `wanted`; none if it is not there.
+pub(crate) async fn siblings(
+    fs: &dyn FileSystem,
+    dir: &VPath,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<VPath>> {
+    let mut found: Vec<VPath> = Vec::new();
+    let mut chunks = fs.read_dir(dir, ListOpts::names_only());
+    while let Some(chunk) = chunks.next().await {
+        let entries = match chunk {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            if wanted(&entry.name)
+                && let Ok(path) = dir.join(&entry.name)
+            {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Step `index`, with its paths where the journal says they are: an output
@@ -868,17 +1026,20 @@ async fn already_took_effect(fs: &dyn FileSystem, step: &Step) -> bool {
         }),
         Step::Remove { target, .. } => is_absent(fs, target).await,
         // The sidecar exists with exactly the planned content.
-        Step::WriteTrashInfo { info_path, content } => {
-            read_small_file(fs, info_path, content.len() as u64)
-                .await
-                .is_some_and(|bytes| bytes == content.as_bytes())
-        }
+        Step::WriteTrashInfo { info_path, content } => is_written(fs, info_path, content).await,
     }
+}
+
+/// Whether `path` is a file of exactly this content.
+pub(crate) async fn is_written(fs: &dyn FileSystem, path: &VPath, content: &str) -> bool {
+    read_small_file(fs, path, content.len() as u64)
+        .await
+        .is_some_and(|bytes| bytes == content.as_bytes())
 }
 
 /// `true` only when `stat` positively reports `NotFound` -- a permission
 /// error or an I/O error is not evidence of absence.
-async fn is_absent(fs: &dyn FileSystem, path: &VPath) -> bool {
+pub(crate) async fn is_absent(fs: &dyn FileSystem, path: &VPath) -> bool {
     matches!(fs.stat(path, false).await, Err(e) if e.kind() == ErrorKind::NotFound)
 }
 

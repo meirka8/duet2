@@ -310,12 +310,14 @@ fn installed(tool: &str) -> bool {
     found
 }
 
-/// A prepared trash on a real NTFS filesystem mounted with ntfs-3g. The part
-/// that matters there is purging: restoring fails in any case, for want of a
-/// no-replace rename (`drive_trash`). Skipped where ntfs-3g is not installed.
+/// Every kind of job on a real NTFS filesystem mounted with ntfs-3g, which
+/// refuses `renameat2`'s flags: before the fallback every copy there failed
+/// at its last step. Skipped where ntfs-3g is not installed; the same cases
+/// run everywhere against `LocalFs` told to act like it
+/// (`no_rename_flags`).
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
-fn ntfs_3g_a_prepared_trash_reaches_nothing() {
+fn ntfs_3g_every_kind_of_job_works() {
     if !installed("ntfs-3g") || !installed("mkfs.ntfs") {
         eprintln!("skipped: ntfs-3g or mkfs.ntfs is not installed");
         return;
@@ -334,7 +336,103 @@ fn ntfs_3g_a_prepared_trash_reaches_nothing() {
         _scratch: scratch,
         mnt,
     };
+    // The premise: a flag is refused, a plain rename is not.
+    let (a, b) = (fs.mnt.join("a"), fs.mnt.join("b"));
+    std::fs::write(&a, b"a").unwrap();
+    let cwd = rustix::fs::CWD;
+    let flag = rustix::fs::RenameFlags::NOREPLACE;
+    let refused = rustix::fs::renameat_with(cwd, &a, cwd, &b, flag);
+    assert_eq!(refused, Err(rustix::io::Errno::INVAL));
+    std::fs::remove_file(&a).unwrap();
+    crate::no_rename_flags::run_all(&fs.mnt);
     crate::drive_trash::run_hostile_trash(&fs.mnt);
+}
+
+/// The trash of a drive that is pulled out before the job got to it, with the
+/// file in the drive's top folder, which then is the job's only folder: a
+/// resume waits, also when the mount point is gone as well.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn trashing_from_a_drives_top_folder_waits_for_the_drive() {
+    let world = World::new();
+    let fs = LoopFs::new(16);
+    let file = fs.mnt.join("file");
+    std::fs::write(&file, b"mine").unwrap();
+    let (plan, entry) = crate::drive_trash::plan_trashing(&file, &world.state);
+    assert!(entry.content_path.starts_with(&fs.mnt), "{entry:?}");
+    let kind = JobKind::Delete { permanent: false };
+    let report = crate::drive_trash::interrupted(kind, plan);
+    assert!(block_on(duet_ops::prepare_resume(&LocalFs, &report)).is_ok());
+    device(&["loop-down", fs.mnt.to_str().unwrap()]);
+    assert!(!file.exists());
+    crate::drive_trash::assert_waits_for_the_drive(&report);
+    std::fs::remove_dir(&fs.mnt).unwrap();
+    crate::drive_trash::assert_waits_for_the_drive(&report);
+    std::fs::create_dir(&fs.mnt).unwrap();
+}
+
+/// lowntfs-3g with `ignore_case`, where `a.txt` and `A.txt` are one entry
+/// that may count two links (a short name): F2 from one to the other, told
+/// to overwrite, must not call it a second hard link to delete, and must not
+/// claim to have done what it has not.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn lowntfs_3g_another_case_is_not_another_file() {
+    if !installed("lowntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: lowntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let scratch = scratch();
+    let image = scratch.path().join("fs.img");
+    let mnt = scratch.path().join("mnt");
+    device(&[
+        "ntfs-ignore-case-up",
+        image.to_str().unwrap(),
+        mnt.to_str().unwrap(),
+        "64",
+    ]);
+    let fs = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+    for name in ["a.txt", "a rather long name.txt"] {
+        let (from, to) = (fs.mnt.join(name), fs.mnt.join(name.to_uppercase()));
+        std::fs::write(&from, b"mine").unwrap();
+        let options = PlanOptions {
+            default_conflict: duet_ops::ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let step = Step::Rename {
+            source: vp(&from),
+            dest: vp(&to),
+            conflict: Some(duet_ops::ConflictPolicy::Overwrite),
+            depends_on: None,
+        };
+        let state = World::new();
+        let report = crate::harness::run_job(
+            std::sync::Arc::new(LocalFs),
+            &state.state,
+            JOB,
+            JobKind::Move,
+            duet_ops::Plan::new(vec![step], options),
+            1,
+        );
+        let names: Vec<_> = std::fs::read_dir(&fs.mnt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        eprintln!("{name}: {names:?} {report:?}");
+        assert_eq!(names.len(), 1, "{names:?}");
+        let renamed = names[0] == to.file_name().unwrap();
+        let said = format!("{:?} {:?}", report.errors, report.skipped);
+        assert_eq!(
+            report.errors.is_empty() && report.skipped.is_empty(),
+            renamed
+        );
+        assert!(!said.contains("delete one"), "{said}");
+        assert_eq!(std::fs::read(&from).unwrap(), b"mine");
+        std::fs::remove_file(&from).unwrap();
+    }
 }
 
 /// The trash of an ext4 drive: made, used again, listed; and one that
