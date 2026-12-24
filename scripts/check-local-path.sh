@@ -7,7 +7,8 @@
 # hands `p.inner().as_str()` to a system call acts on that real file; code
 # that goes through `local_path` gets an error.
 #
-# So, outside test code and comments, this forbids:
+# So, outside test code (`#[cfg(test)]` items, `src/**/tests/`) and comments,
+# this forbids:
 #   1. `.inner()` and `VPath::inner` (called or passed as a function), unless
 #      `.file_name()` follows: one name, never a path. What is done with it
 #      does not matter: every use is looked at once and named below;
@@ -48,6 +49,7 @@ crates/duet-ui/src/delete_dialog.rs | write_protected_question | 1 | shown: the 
 crates/duet-ui/src/job_report_dialog.rs | error_path | 1 | shown
 crates/duet-ui/src/job_report_dialog.rs | skip_path | 1 | shown
 crates/duet-ui/src/link_dialog.rs | render | 2 | shown
+crates/duet-ui/src/location.rs | virtual_text | 3 | shown, or text for the path bar
 crates/duet-ui/src/recovery_dialog.rs | path_str | 1 | shown
 crates/duet-vfs/src/local/beneath.rs | new | 1 | of local roots only (filtered on the mount)
 crates/duet-vfs/src/local/beneath.rs | resolve | 2 | after check_local, compared
@@ -61,6 +63,13 @@ crates/duet-vfs/src/mount/canon.rs | canonical_path | 3 | ".." resolution within
 EXEMPT='
 crates/duet-platform/src/mounts/udisks.rs | D-Bus values
 '
+
+# The source files under the given folders, NUL-terminated. Not those in a
+# `tests` folder under `src`: they are the bodies of `#[cfg(test)] mod`s.
+sources() {
+    find "$@" -path '*/src/*' -name '*.rs' ! -path '*/src/*/tests/*' ! -path '*/src/tests/*' \
+        -print0 2>/dev/null || true
+}
 
 # Prints "<file> | <function> | <line> | <text>" for every use in the given
 # files.
@@ -283,6 +292,18 @@ RS
         exit 1
     fi
 
+    # Which files are looked at.
+    local tree="$dir/crates/x"
+    mkdir -p "$tree/src/a/tests/deep" "$tree/src/tests" "$tree/src/contests" "$tree/tests"
+    touch "$tree/src/"{lib,tests}.rs "$tree/src/a/tests/"{t,deep/u}.rs "$tree/src/tests/v.rs" \
+        "$tree/src/contests/w.rs" "$tree/tests/x.rs"
+    got=$(sources "$tree" | tr '\0' '\n' | sed "s|^$tree/||" | LC_ALL=C sort | tr '\n' ' ')
+    want='src/contests/w.rs src/lib.rs src/tests.rs '
+    if [[ "$got" != "$want" ]]; then
+        echo "SELF-TEST FAILED: looks at '$got', expected '$want'."
+        exit 1
+    fi
+
     # The allowlist: so many uses in a function pass, whatever their text
     # and place; more, or one in another function, do not. Fewer do, with a
     # note.
@@ -317,7 +338,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 0
 fi
 
-mapfile -d '' files < <(find crates helpers plugins-sdk -path '*/src/*' -name '*.rs' -print0 2>/dev/null |
+mapfile -d '' files < <(sources crates helpers plugins-sdk |
     grep -zvxF "$(awk -F' [|] ' 'NF { print $1 }' <<<"$EXEMPT")" | sort -z)
 found=$(scan "${files[@]}")
 

@@ -334,8 +334,10 @@ fn built_in_light_hex() -> (
         ("error", "#d20f39"),
         ("warning", "#df8e1d"),
         ("warning_fg", "#7f5400"),
-        ("success", "#40a02b"),
-        ("info", "#04a5e5"),
+        // Latte's green and sky (#40a02b, #04a5e5) darker: as icons on
+        // `dialog_bg` they have to reach 3:1.
+        ("success", "#37891f"),
+        ("info", "#0480b3"),
         ("link", "#209fb5"),
         ("dialog_bg", "#eff1f5"),
         ("dialog_fg", "#4c4f69"),
@@ -567,6 +569,10 @@ impl TokenPalette {
             theme.danger = self.color.error;
             theme.danger_foreground = self.color.panel_bg_active;
             theme.info = self.color.info;
+            // The icons of notifications: `warning` itself is too light to
+            // see on the light theme's popover.
+            theme.warning = self.color.warning_fg;
+            theme.success = self.color.success;
             theme.link = self.color.link;
             theme.selection = self.color.selection_bg;
             theme.popover = self.color.dialog_bg;
@@ -725,6 +731,29 @@ mod tests {
             for bg in [color.panel_bg_active, color.dialog_bg] {
                 let ratio = contrast(color.warning_fg, bg);
                 assert!(ratio >= 4.5, "{mode:?}: warning_fg is {ratio:.2}:1");
+            }
+        }
+    }
+
+    /// The icon and the border of a notification are what tells it apart and
+    /// where it ends: WCAG 2.2 SC 1.4.11 asks for 3:1, against its own
+    /// background and against the panels it is drawn over.
+    #[test]
+    fn notifications_stand_out_in_both_built_in_themes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let c = TokenPalette::built_in(mode).color;
+            for (what, icon) in [
+                ("info", c.info),
+                ("success", c.success),
+                ("warning_fg", c.warning_fg),
+                ("error", c.error),
+            ] {
+                let ratio = contrast(icon, c.dialog_bg);
+                assert!(ratio >= 3., "{mode:?}: {what} is {ratio:.2}:1");
+            }
+            for bg in [c.dialog_bg, c.panel_bg_active, c.panel_bg_inactive] {
+                let ratio = contrast(c.panel_fg_inactive, bg);
+                assert!(ratio >= 3., "{mode:?}: the border is {ratio:.2}:1");
             }
         }
     }

@@ -19,7 +19,6 @@
 //! honour it exactly as the command line's reader threads do.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -32,7 +31,7 @@ use super::hex::{self, HexLayout, HexRow};
 use super::image::Decoded;
 use super::index::{self, LineIndex};
 use super::search::{self, SearchSpec};
-use super::source::{ByteSource, FileSource};
+use super::source::{ByteSource, FileSource, StopSignal, ViewFile, read_error_text};
 use super::text::{self, Detected, HEAD_BYTES, Page, Pager, Position, TextEncoding, Walker};
 
 /// Where a text page should start.
@@ -120,6 +119,8 @@ pub(crate) enum Reply {
 pub(crate) struct WorkerHandle {
     requests: mpsc::Sender<Request>,
     stop: Arc<AtomicBool>,
+    /// Dropping it ends a read of a slow archive ([`StopSignal`]).
+    _reading: tokio::sync::watch::Sender<()>,
     /// Set to abandon the search in flight (Esc).
     pub(crate) search_cancel: Arc<AtomicBool>,
     /// Whether the picture is wanted: from the last request for it until
@@ -151,19 +152,21 @@ impl Drop for WorkerHandle {
 
 pub(crate) type ReplySender = tokio::sync::mpsc::UnboundedSender<Reply>;
 
-/// Opens `path` on its own thread and serves requests until the handle
+/// Opens `file` on its own thread and serves requests until the handle
 /// is dropped. `build_index`: scan the file for line numbers in the
 /// background (the F3 viewer); the quick view passes `false` so a large
 /// file under the cursor costs one page, not a full read.
-pub(crate) fn spawn(path: PathBuf, replies: ReplySender, build_index: bool) -> WorkerHandle {
+pub(crate) fn spawn(file: ViewFile, replies: ReplySender, build_index: bool) -> WorkerHandle {
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let search_cancel = Arc::new(AtomicBool::new(false));
+    let (reading, stopped) = tokio::sync::watch::channel(());
     let image_wanted = Arc::new(AtomicBool::new(false));
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut handle = WorkerHandle {
         requests: tx,
         stop: stop.clone(),
+        _reading: reading,
         search_cancel: search_cancel.clone(),
         image_wanted: image_wanted.clone(),
         #[cfg(test)]
@@ -173,12 +176,15 @@ pub(crate) fn spawn(path: PathBuf, replies: ReplySender, build_index: bool) -> W
         .name("duet-viewer".to_string())
         .spawn(move || {
             serve(
-                &path,
+                file,
+                stopped,
                 rx,
                 replies,
-                stop,
-                search_cancel,
-                image_wanted,
+                Signals {
+                    stop,
+                    search_cancel,
+                    image_wanted,
+                },
                 build_index,
             );
         });
@@ -215,27 +221,37 @@ struct Worker {
 
 type DrawSvg = Box<dyn Fn(&[u8], &dyn Fn() -> bool) -> Result<Decoded, Refusal>>;
 
-fn serve(
-    path: &Path,
-    rx: mpsc::Receiver<Request>,
-    replies: ReplySender,
+/// What the view tells a worker while it is busy.
+struct Signals {
     stop: Arc<AtomicBool>,
     search_cancel: Arc<AtomicBool>,
     image_wanted: Arc<AtomicBool>,
+}
+
+fn serve(
+    file: ViewFile,
+    stopped: StopSignal,
+    rx: mpsc::Receiver<Request>,
+    replies: ReplySender,
+    signals: Signals,
     build_index: bool,
 ) {
-    let src = match FileSource::open(path) {
+    let Signals {
+        stop,
+        search_cancel,
+        image_wanted,
+    } = signals;
+    let mut src = match FileSource::open(&file, &stopped) {
         Ok(src) => src,
         Err(e) => {
-            let _ = replies.send(Reply::Error(format!("Can't open: {e}")));
+            let _ = replies.send(Reply::Error(read_error_text(&e)));
             return;
         }
     };
-    let mut src = src;
     let head = match src.read(0, HEAD_BYTES) {
         Ok(h) => h,
         Err(e) => {
-            let _ = replies.send(Reply::Error(format!("Can't read: {e}")));
+            let _ = replies.send(Reply::Error(read_error_text(&e)));
             return;
         }
     };
@@ -258,14 +274,15 @@ fn serve(
     let index = (build_index && !detected.binary && !is_image).then(|| {
         let index = Arc::new(Mutex::new(LineIndex::new(detected.bom, len)));
         let builder_index = index.clone();
-        let builder_path = path.to_path_buf();
+        let builder_file = file.clone();
+        let builder_stopped = stopped.clone();
         let builder_replies = replies.clone();
         let builder_stop = stop.clone();
         let enc = detected.encoding;
         let builder = std::thread::Builder::new()
             .name("duet-viewer-index".to_string())
             .spawn(move || {
-                let Ok(mut src) = FileSource::open(&builder_path) else {
+                let Ok(mut src) = FileSource::open(&builder_file, &builder_stopped) else {
                     return;
                 };
                 let mut last_report = Instant::now();
@@ -296,7 +313,7 @@ fn serve(
     });
 
     let mut worker = Worker {
-        svg_by_name: path
+        svg_by_name: std::path::Path::new(&file.name())
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")),
         src,
@@ -379,7 +396,7 @@ impl Worker {
                 encoding,
             } => self.search(&query, from, backward, fold_case, encoding),
         };
-        Some(result.unwrap_or_else(|e| Reply::Error(e.to_string())))
+        Some(result.unwrap_or_else(|e| Reply::Error(read_error_text(&e))))
     }
 
     fn text_page(
@@ -551,7 +568,10 @@ impl Worker {
         // Through the file already open, not by its path once more: another
         // file may have taken its place.
         let bytes = match len {
-            0..=MAX_IMAGE_BYTES => self.src.read(0, len as usize).map_err(|e| e.to_string()),
+            0..=MAX_IMAGE_BYTES => self
+                .src
+                .read(0, len as usize)
+                .map_err(|e| read_error_text(&e)),
             _ => Err("Image is larger than 256 MiB".to_string()),
         };
         let decoded = match bytes {
@@ -592,6 +612,7 @@ impl Worker {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -607,7 +628,7 @@ mod tests {
     fn open(rt: &tokio::runtime::Runtime, path: &Path) -> (WorkerHandle, UnboundedReceiver<Reply>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let _ = rt;
-        let handle = spawn(path.to_path_buf(), tx, true);
+        let handle = spawn(ViewFile::Local(path.to_path_buf()), tx, true);
         (handle, rx)
     }
 
@@ -892,7 +913,8 @@ mod tests {
         std::fs::write(&path, crate::svg_helper::tests::svg(8, "")).unwrap();
         Worker {
             svg_by_name: true,
-            src: FileSource::open(&path).unwrap(),
+            src: FileSource::open(&ViewFile::Local(path), &tokio::sync::watch::channel(()).1)
+                .unwrap(),
             detected: text::detect(b""),
             index: None,
             replies: tokio::sync::mpsc::unbounded_channel().0,

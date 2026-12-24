@@ -15,14 +15,14 @@
 //! root view in `Root::new(view, window, cx)` rather than returning that
 //! view directly -- see `duet-ui::workspace::run`.
 //!
-//! [`WindowExt`] is `Root`'s own extension trait on `gpui::Window`
-//! (`window.push_notification(..)`, `open_dialog`/`open_sheet`, ...) --
-//! re-exported alongside `Root` since every one of its methods requires
-//! exactly the `Root`-wrapped window this module's own doc comment
-//! describes, and calling any of them before that wrapping has happened
-//! panics the same way (T-4.3.7: `Workspace::render` uses
-//! `push_notification` for the "a corrupt session file degrades to
-//! defaults with a notice" AC).
+//! [`WindowExt`] is the notifications of a window, which `Root` keeps: its
+//! methods require exactly the `Root`-wrapped window this module's own doc
+//! comment describes, and panic without it. `Root` does not draw them: the
+//! window's own view must, with [`crate::toast::layer`]. Without it
+//! `push_notification` shows nothing.
+//!
+//! [`ClickOutside`] closes a dialog on a click beside it, and not on one on
+//! a notification that happens to be over it.
 //!
 //! [`TitleBar`] is the other half of `Root`'s window-chrome story: `Root::
 //! render` already wraps its content in `gpui_component::window_border()`
@@ -40,4 +40,59 @@
 //! this with `TitleBar::title_bar_options()` for the window's own
 //! `WindowOptions::titlebar` field.
 
-pub use gpui_component::{Root, TitleBar, WindowExt, h_flex, v_flex};
+use std::rc::Rc;
+
+use gpui::{App, Entity, InteractiveElement, MouseDownEvent, Window};
+use gpui_component::WindowExt as Upstream;
+
+use crate::toast::{self, Notification};
+
+pub use gpui_component::{Root, TitleBar, h_flex, v_flex};
+
+/// The notifications of a window whose root is a [`Root`].
+pub trait WindowExt {
+    /// Shows `note`, in place of one with the same id.
+    fn push_notification(&mut self, note: Notification, cx: &mut App);
+    /// All there are, oldest first, shown or not.
+    fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>>;
+    /// Takes down the one pushed with `Notification::id::<T>()`.
+    fn remove_notification<T: 'static>(&mut self, cx: &mut App);
+    /// Takes all of them down.
+    fn clear_notifications(&mut self, cx: &mut App);
+}
+
+impl WindowExt for Window {
+    fn push_notification(&mut self, note: Notification, cx: &mut App) {
+        Upstream::push_notification(self, toast::styled(note, cx), cx);
+    }
+
+    fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>> {
+        Upstream::notifications(self, cx)
+    }
+
+    fn remove_notification<T: 'static>(&mut self, cx: &mut App) {
+        Upstream::remove_notification::<T>(self, cx);
+    }
+
+    fn clear_notifications(&mut self, cx: &mut App) {
+        Upstream::clear_notifications(self, cx);
+    }
+}
+
+/// What a dialog closes on.
+pub trait ClickOutside: InteractiveElement {
+    /// Calls `listener` when a mouse button goes down outside this element,
+    /// unless on a notification: that is about the notification.
+    fn on_click_outside(
+        self,
+        listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_mouse_down_out(move |event, window, cx| {
+            if !toast::is_at(event.position, window, cx) {
+                listener(event, window, cx);
+            }
+        })
+    }
+}
+
+impl<E: InteractiveElement> ClickOutside for E {}

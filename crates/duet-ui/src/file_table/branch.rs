@@ -3,9 +3,9 @@
 //! listing.
 //!
 //! It is a fed listing ([`FedListing`], [`FedKind::Branch`]): entries are
-//! named by their path relative to `current_dir` (`sub/dir/file.txt`), so
+//! named by their path relative to `location` (`sub/dir/file.txt`), so
 //! F3/F4/F5/F6/F8, Enter, the clipboard and "Open With" act on the real
-//! files through the same `current_dir.join(name)` every listing uses --
+//! files through the same `location.join(name)` every listing uses --
 //! with the folders in between checked before any operation is planned
 //! (`crate::flat_source`). Like TC's default, only files (and links,
 //! devices, ...) are listed; directories are walked into, not shown.
@@ -48,11 +48,13 @@ use std::time::Duration;
 use duet_index::DirectoryModel;
 use duet_types::{EntryId, VPath};
 use duet_vfs::walk::{SkipReason, WalkEntry, WalkEvent, WalkOptions, WalkSummary};
-use duet_vfs::{ListFields, LocalFs};
+use duet_vfs::{FileSystem, ListFields, LocalFs, MountLease};
 use gpui::{Context, ScrollStrategy};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{FedKind, FedListing, FileTable, ViewMode, local_vpath};
+use crate::location::PanelLocation;
+
+use super::{FedKind, FedListing, FileTable, NextCursor, ViewMode, local_vpath};
 
 /// The most entries the table takes in one batch (small in tests, so a
 /// walk of a small tree still fills every queue and waits on the table).
@@ -207,8 +209,8 @@ impl FileTable {
                 .delegate()
                 .cursor_entry_name()
                 .and_then(|name| name.split('/').next().map(str::to_string));
-            let dir = self.current_dir.clone();
-            self.navigate_in_place(dir, false, back, cx);
+            let dir = self.location.clone();
+            self.navigate_in_place(dir, super::History::Keep, NextCursor::named(back), cx);
             return;
         }
         self.start_branch_view(HashSet::new(), None, Vec::new(), cx);
@@ -277,6 +279,9 @@ impl FileTable {
     /// the cursor entry that had not come back yet -- unless the user has
     /// acted since.
     pub(super) fn reread_branch_view(&mut self, keep_selection: bool, cx: &mut Context<Self>) {
+        // First, as in a plain folder: the cursor's entry may be one the
+        // quick filter hides.
+        self.exit_quick_search(cx);
         self.absorb_user_actions(cx);
         let pending = self.branch.as_mut().filter(|b| b.end.is_none()).map(|b| {
             (
@@ -325,20 +330,37 @@ impl FileTable {
         self.start_branch_view(selected, cursor, fallback, cx);
     }
 
-    fn start_branch_view(
+    pub(super) fn start_branch_view(
         &mut self,
         restore_selected: HashSet<String>,
         restore_cursor: Option<String>,
         cursor_fallback: Vec<String>,
         cx: &mut Context<Self>,
     ) {
+        // What is walked, and through which filesystem: an archive's own
+        // tree through the lease that keeps it open.
+        let (root, tree) = match (self.location(), self.mount()) {
+            (PanelLocation::Local(dir), _) => (local_vpath(dir), Tree::Disk),
+            (PanelLocation::Virtual(at), Some(lease)) => {
+                (Ok(at.clone()), Tree::Archive(lease.clone()))
+            }
+            // Still being opened.
+            (PanelLocation::Virtual(_), None) => return,
+        };
         self.cancel_dir_sizes(cx);
         self.exit_quick_search(cx);
         if self.view_mode == ViewMode::Tree {
             let back = self.list_mode;
             self.set_view_mode(back, cx);
         }
-        let root = self.current_dir.clone();
+        // A reread with the cursor on ".." leaves it there, not on the
+        // first file to arrive. The same when there were no files: ".." is
+        // all there was to be on.
+        let on_parent = self.is_branch_view() && restore_cursor.is_none() && {
+            let delegate = self.state.read(cx).delegate();
+            let walked = self.branch.as_ref().is_some_and(|b| b.end.is_some());
+            delegate.cursor_on_parent() || (walked && delegate.model().entries().is_empty())
+        };
         // A walk still running for an earlier start stops here.
         self.branch = None;
         self.unlisted = None;
@@ -357,6 +379,9 @@ impl FileTable {
             model.set_sort_options(sort);
             delegate.set_model(model);
             delegate.set_has_parent_row(true);
+            if on_parent {
+                delegate.move_cursor_to(0);
+            }
             delegate.set_loading(false);
             state.scroll_to_row(0, cx);
             state.refresh(cx);
@@ -401,10 +426,10 @@ impl FileTable {
             skip_hidden,
             one_filesystem: !self.branch_cross_filesystems,
         };
-        match local_vpath(&root) {
+        match root {
             Ok(vroot) => {
                 self.tokio_handle.spawn(run_branch_walk(
-                    vroot, options, stop_rx, chunk_tx, summary, walked,
+                    tree, vroot, options, stop_rx, chunk_tx, summary, walked,
                 ));
             }
             Err(err) => {
@@ -515,8 +540,11 @@ impl FileTable {
                 }
             } else if pristine {
                 // Untouched: the top of the list, the cursor on the first
-                // file, however the list grew.
-                delegate.set_display_cursor(Some(parent));
+                // file, however the list grew (or on ".." after a reread
+                // from there).
+                if !delegate.cursor_on_parent() {
+                    delegate.set_display_cursor(Some(parent));
+                }
                 state
                     .vertical_scroll_handle
                     .scroll_to_item_strict(0, ScrollStrategy::Top);
@@ -714,6 +742,12 @@ async fn hand_over(
     }
 }
 
+/// What a branch view walks.
+enum Tree {
+    Disk,
+    Archive(MountLease),
+}
+
 /// Takes at most [`APPLY_CAP`] entries (and every skip count) off
 /// `pending`.
 fn cut(pending: &mut BranchChunk) -> BranchChunk {
@@ -733,6 +767,7 @@ fn cut(pending: &mut BranchChunk) -> BranchChunk {
 /// task) is dropped -- which drops the walk's receiver and so stops the
 /// walk too.
 async fn run_branch_walk(
+    tree: Tree,
     root: VPath,
     options: WalkOptions,
     mut stop: oneshot::Receiver<()>,
@@ -742,7 +777,11 @@ async fn run_branch_walk(
 ) {
     let (tx, mut rx) = mpsc::channel(WALK_QUEUE);
     let walker = tokio::spawn(async move {
-        let result = duet_vfs::walk::walk(&LocalFs, &root, options, tx).await;
+        let fs: &dyn FileSystem = match &tree {
+            Tree::Disk => &LocalFs,
+            Tree::Archive(lease) => lease.fs().as_ref(),
+        };
+        let result = duet_vfs::walk::walk(fs, &root, options, tx).await;
         if let Ok(summary) = &result {
             *summary_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(*summary);
         }

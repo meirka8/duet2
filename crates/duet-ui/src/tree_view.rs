@@ -39,6 +39,7 @@ use gpui::{
 };
 
 use crate::icons::{ICON_PX, IconCache, IconId};
+use crate::location::escape_for_display;
 
 /// Row height in the tree.
 pub(crate) const TREE_ROW_HEIGHT: f32 = 24.0;
@@ -98,8 +99,8 @@ impl TreeView {
         on_enter: EnterHandler,
     ) -> Self {
         let name: SharedString = match root.file_name() {
-            Some(n) => n.to_string_lossy().into_owned().into(),
-            None => root.to_string_lossy().into_owned().into(),
+            Some(n) => SharedString::new(escape_for_display(&n.to_string_lossy())),
+            None => SharedString::new(escape_for_display(&root.to_string_lossy())),
         };
         let mut tree = Self {
             nodes: Vec::new(),
@@ -234,7 +235,7 @@ impl TreeView {
                     children.push(this.nodes.len());
                     this.nodes.push(TreeNode {
                         path,
-                        name: name.into(),
+                        name: SharedString::new(escape_for_display(&name)),
                         depth,
                         parent: Some(node),
                         children: None,
