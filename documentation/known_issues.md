@@ -1452,28 +1452,44 @@ switch to the router (B5).
   directory: the indexing pass keeps the **last 512 MiB** of the
   decompressed stream (from 16 MiB on) in a private scratch file (the
   tail ring), so members there read with no decompression; and a member
-  outside the ring of **at most 256 MiB** is spilled as it is first
-  decoded (at most **512 MiB per mount**, least recently used evicted), so
-  re-reads and backward seeks in it come from the spill. **Still slow:**
-  the first read of a member before the ring decompresses from the start
-  of the stream (forward reads reuse the decoder, so reading in order
-  stays O(n)); a member over 256 MiB outside the ring, or one evicted, is
-  decompressed again on each backward jump; with no spill directory
-  (`$XDG_CACHE_HOME` and `$HOME` unset) or no budget left, nothing is
-  spilled. The ring's bytes count against the spill budget for as long as
-  the index stays cached. The caps are `TarFormat::spill`, not yet in
+  outside the ring of **1 MiB to 256 MiB** is spilled when it is read
+  *again* -- after a backward seek in a stream, or by a second stream --
+  as that read decodes it (at most **512 MiB and 128 files per mount**,
+  least recently used evicted); later reads and backward seeks in it come
+  from the spill. A plain forward read of every member (a copy-out)
+  spills nothing. **Still slow:** the first read of a member before the
+  ring decompresses from the start of the stream (forward reads reuse the
+  decoder, so reading in order stays O(n)), and so does the second (it
+  fills the spill); a member under 1 MiB or over 256 MiB outside the ring,
+  or one evicted, is decompressed again on each backward jump; with no
+  spill directory (`$XDG_CACHE_HOME` and `$HOME` unset) or no budget left,
+  nothing is spilled, and a spill whose write fails is dropped (reads go
+  on from the decoder). The caps are `TarFormat::spill`, not yet in
   `settings.toml`.
+- **Cached tail rings can starve spill copies.** A ring (up to 512 MiB)
+  stays in the spill budget as long as its index is in the mount table's
+  index cache (8 entries), and the table's "make room" step only deletes
+  its own spill copies, not rings: with several large solid archives
+  browsed, a remote archive that must be copied locally can fail for want
+  of budget. Follow-up: let the index cache drop index-held scratch files
+  under a budget shortfall.
 - **The archive changing under a live mount.** Every member read checks
   that the container is still the file that was indexed (size, mtime,
   device, inode) and fails `Retryable` ("the archive changed since it was
   opened") otherwise, for every format. Not detected: a rewrite at the
   same size and inode within one tick of the kernel's coarse timestamp
-  clock (a few milliseconds) after the archive was indexed, and a rewrite
-  while a member stream is already reading; for those, compressed members
-  are caught only by a codec check the read reaches (a gzip member's CRC
-  is checked only when the read decodes the whole member from its start,
-  zstd/xz/bzip2 checks at the end of each frame, block or bzip2 block;
-  plain tar and stored data have none).
+  clock (a few milliseconds) after the archive was indexed; a rewrite
+  while a member stream is already reading; reads served wholly from a
+  member spill or the tail ring, which return the indexed (original)
+  bytes without opening the container; and a rename-replace between the
+  check and the open (the check is a `stat` by path followed by an open by
+  path; closing that needs an `fstat` of the opened handle, i.e. a
+  handle-metadata API in `duet-vfs`). For the undetected cases compressed
+  members are caught only by a codec check the read reaches (a gzip
+  member's CRC is checked only when the read decodes the whole member
+  from its start, zstd/xz/bzip2 checks at the end of each frame, block or
+  bzip2 block; plain tar and stored data have none). The check costs one
+  `stat` per member open (a round trip on a remote filesystem, T-7).
 - **Decoder memory.** Member reads charge their dictionary (xz, at most
   128 MiB a block) or window (zstd, at most 128 MiB) to a per-mount
   budget of 512 MiB before allocating it; reads beyond it wait (idle
