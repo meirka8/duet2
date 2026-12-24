@@ -684,7 +684,8 @@ fn a_rerun_of_a_stopped_move_removes_no_source_while_the_drive_is_still_away() {
 }
 
 /// The same, through the startup recovery's resume: the stopped move is
-/// killed before `JobFinished`, and resumed with the drive still away.
+/// killed before `JobFinished`, and resumed with the drive still away, then
+/// with it back.
 #[test]
 fn a_resume_of_a_stopped_move_removes_no_source_while_the_drive_is_still_away() {
     let world = World::with_second_device();
@@ -698,23 +699,29 @@ fn a_resume_of_a_stopped_move_removes_no_source_while_the_drive_is_still_away() 
     assert!(crashed.was_interrupted());
     assert_sources_intact(&world, &before, &src);
 
-    let resumed = resume(&world, Backend::Device(Device::Unmounted), &crashed);
-    let report = resumed.report.expect("the removals are still owed");
-    assert_stopped(&report, "is no longer one (is the drive mounted?)");
-    assert_sources_intact(&world, &before, &src);
-
-    // Back: re-running what the resumed job could not do finishes the move.
-    let finished = run_job(
-        Arc::new(DeviceFs::new(Device::Remounted)),
-        &world.state,
-        7,
-        JobKind::Move,
-        plan_from_report(&resumed.decision.plan, &report),
-        1,
+    // Refused before anything is decided: the journal stays as it is.
+    let away = DeviceFs::new(Device::Unmounted);
+    let refused = block_on(duet_ops::prepare_resume(&away, &crashed)).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            duet_ops::ResumeError::Away {
+                role: AnchorRole::Destination,
+                ..
+            }
+        ),
+        "{refused:?}"
     );
-    assert!(finished.errors.is_empty(), "{finished:?}");
+    assert!(refused.to_string().contains("is not mounted"), "{refused}");
+    assert_sources_intact(&world, &before, &src);
+    assert!(world.scan(JOB).expect("still there").was_interrupted());
+
+    // Back: the resume finishes the move.
+    let resumed = resume(&world, Backend::Device(Device::Remounted), &crashed);
+    let report = resumed.report.expect("the removals are still owed");
+    assert!(report.errors.is_empty(), "{report:?}");
     if let Err(why) = check_finished(&before, &plan, &world.capture()) {
-        panic!("after the re-run the move is not complete:\n{why}");
+        panic!("after the resume the move is not complete:\n{why}");
     }
 }
 

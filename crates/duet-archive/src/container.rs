@@ -229,6 +229,14 @@ impl FileSystem for VerifyingFs {
         self.inner.sync(p).await
     }
 
+    async fn sync_published(&self, p: &VPath) -> Result<()> {
+        self.inner.sync_published(p).await
+    }
+
+    async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+        self.inner.confirm_flushed(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         self.inner.sync_fs(p).await
     }

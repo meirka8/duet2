@@ -153,6 +153,7 @@ pub async fn plan_mkdir(fs: &dyn FileSystem, dest: &VPath) -> Result<Plan, Plann
                 path: folder,
                 role: crate::AnchorRole::Destination,
                 identity: None,
+                born: None,
             }]
         })
         .unwrap_or_default();
@@ -242,6 +243,7 @@ pub fn plan_symlink(target: impl Into<String>, link_path: VPath) -> Plan {
                 path: folder,
                 role: crate::AnchorRole::Destination,
                 identity: None,
+                born: None,
             }]
         })
         .unwrap_or_default();
