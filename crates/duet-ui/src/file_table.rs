@@ -993,6 +993,11 @@ impl FileTableDelegate {
         sort: SortOptions,
         has_parent: bool,
     ) {
+        // An empty folder leaves the cursor nowhere; the first file to
+        // appear in it must not get it.
+        if self.has_parent_row && !self.awaiting_listing() && self.model.entries().is_empty() {
+            self.cursor_on_parent = true;
+        }
         let cursor_name = self.cursor_entry_name();
         let cursor_row = self.display_row();
         let no_cursor = cursor_row.is_none() && !self.model.order().is_empty();
@@ -1531,7 +1536,10 @@ impl FileTableDelegate {
         }));
         self.rebuild_row_text();
         self.sync_cursor_row_from_model();
-        if self.cursor_row.is_none() && !self.model.order().is_empty() {
+        // `..` is never filtered out, so an empty query leaves it alone:
+        // opening and cancelling the filter must not aim at a file.
+        let stays_on_parent = self.cursor_on_parent && query.is_empty();
+        if self.cursor_row.is_none() && !stays_on_parent && !self.model.order().is_empty() {
             self.cursor_on_parent = false;
             self.set_cursor_row(Some(0));
         }
@@ -5594,10 +5602,7 @@ impl FileTable {
     /// keyboard alone (`None`) to handle -- see `MouseMode`'s own doc
     /// comment. Clicking the synthetic ".." row only ever moves the
     /// cursor onto it, regardless of modifiers: there's no entry there to
-    /// select, and (per `cursor_row`/`cursor_on_parent`'s own doc
-    /// comments) blindly running the ordinary selection methods while
-    /// sitting on it would silently act on whatever real entry the cursor
-    /// last meaningfully pointed at instead.
+    /// select (`cursor_row` is `None` while the cursor is on it).
     fn handle_left_click(&mut self, row_ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
         // FR-NAV-13's exit list explicitly includes "mouse click".
         self.exit_quick_search(cx);
@@ -7729,8 +7734,10 @@ fn spawn_reread(
                     );
                     if replaced {
                         // Another folder under the same name: nothing
-                        // marked, no range and no open menu carries over.
-                        delegate.range_anchor = None;
+                        // marked, no range and no open menu carries over,
+                        // and the cursor is not left on a file nobody
+                        // pointed at.
+                        delegate.move_cursor_to(0);
                         delegate.listing_epoch += 1;
                     }
                     delegate.set_loading(false);
@@ -8177,8 +8184,7 @@ mod tests {
         assert_eq!(
             delegate.cursor_dir_name(),
             None,
-            "must not report a directory name while parked on the pseudo-row, even \
-             though cursor_row still points at a real directory underneath it"
+            "must not report a directory name while parked on the pseudo-row"
         );
     }
 
