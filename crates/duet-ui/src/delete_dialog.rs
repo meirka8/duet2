@@ -261,7 +261,8 @@ pub(crate) enum DeleteStart {
     Enqueued(JobId),
     /// Nothing enqueued: these files are write-protected; ask first.
     WriteProtected {
-        plan: Plan,
+        /// Boxed: a plan is far larger than the other variants.
+        plan: Box<Plan>,
         paths: Vec<VPath>,
         permanent: bool,
     },
@@ -525,7 +526,7 @@ impl DeleteDialogState {
                     let _ = this.update(cx, |this, cx| {
                         this.planning_in_progress = false;
                         this.in_flight = None;
-                        this.ask_about_write_protected(plan, paths, permanent, cx);
+                        this.ask_about_write_protected(*plan, paths, permanent, cx);
                     });
                     return;
                 }
@@ -644,7 +645,7 @@ pub(crate) fn check_and_enqueue(
         };
         let ask = |plan, paths| {
             Ok(DeleteStart::WriteProtected {
-                plan,
+                plan: Box::new(plan),
                 paths,
                 permanent,
             })
@@ -987,7 +988,7 @@ pub(crate) fn spawn_delete_job(
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
         // T-6.1.13: a flat listing's folders are checked first.
-        if let Err(message) = check_flat(flat, &targets).await {
+        if let Err(message) = check_flat(flat.clone(), &targets).await {
             let _ = tx.send(Err(message));
             return;
         }
@@ -997,11 +998,15 @@ pub(crate) fn spawn_delete_job(
                 match plan_delete(fs.as_ref(), &targets, mode, PlanOptions::default(), &cancel)
                     .await
                 {
-                    Ok(plan) => tokio::task::spawn_blocking(move || {
-                        check_and_enqueue(&queue, permanent, plan, state_dir, &cancel, None)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("the delete task failed: {e}"))),
+                    Ok(mut plan) => {
+                        crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref())
+                            .await;
+                        tokio::task::spawn_blocking(move || {
+                            check_and_enqueue(&queue, permanent, plan, state_dir, &cancel, None)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("the delete task failed: {e}")))
+                    }
                     Err(PlannerError::Cancelled) => Ok(DeleteStart::Cancelled),
                     Err(err) => Err(describe_planner_error(&err)),
                 }

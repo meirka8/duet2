@@ -1,5 +1,7 @@
 //! `Vfs` — the router: one `FileSystem` over every mount.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, VPath, VfsError};
 use futures_core::stream::BoxStream;
@@ -45,11 +47,30 @@ const CALL: &str = "call";
 #[derive(Clone, Debug)]
 pub struct Vfs {
     table: MountTable,
+    /// The roots of a [`FileSystem::confined`] view: every call is handed
+    /// to the serving backend's own confined view of them.
+    confine: Option<Arc<[crate::ConfineRoot]>>,
 }
 
 impl Vfs {
     pub fn new(table: MountTable) -> Self {
-        Vfs { table }
+        Vfs {
+            table,
+            confine: None,
+        }
+    }
+
+    /// The backend a call under `lease` goes to: the mount's own, or its
+    /// confined view when this router is one (a backend that has none is
+    /// used as it is).
+    fn on(&self, lease: &MountLease) -> Arc<dyn FileSystem> {
+        match &self.confine {
+            Some(roots) => lease
+                .fs()
+                .confined(roots)
+                .unwrap_or_else(|| Arc::clone(lease.fs())),
+            None => Arc::clone(lease.fs()),
+        }
     }
 
     pub fn table(&self) -> &MountTable {
@@ -123,6 +144,26 @@ impl FileSystem for Vfs {
         lease.fs().read_locality(&p)
     }
 
+    /// The same router, with every call handed to the serving backend's
+    /// confined view of `roots` (each backend sees all of them and keeps
+    /// its own).
+    fn confined(&self, roots: &[crate::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(Vfs {
+            table: self.table.clone(),
+            confine: Some(
+                roots
+                    .iter()
+                    .filter_map(|r| {
+                        canonical_path(&r.path).ok().map(|path| crate::ConfineRoot {
+                            path,
+                            identity: r.identity,
+                        })
+                    })
+                    .collect(),
+            ),
+        }))
+    }
+
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
         let me = self.clone();
         let p = p.clone();
@@ -134,7 +175,7 @@ impl FileSystem for Vfs {
                     return;
                 }
             };
-            let fs = lease.fs().clone();
+            let fs = me.on(&lease);
             let mut inner = fs.read_dir(&p, opts);
             while let Some(chunk) = inner.next().await {
                 if tx.send(chunk).await.is_err() {
@@ -149,19 +190,19 @@ impl FileSystem for Vfs {
     async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        lease.fs().stat(p, follow).await
+        self.on(&lease).stat(p, follow).await
     }
 
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        lease.fs().volume_stats(p).await
+        self.on(&lease).volume_stats(p).await
     }
 
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        let inner = lease.fs().open_read(p).await?;
+        let inner = self.on(&lease).open_read(p).await?;
         Ok(Box::new(LeasedReader {
             inner,
             _lease: lease,
@@ -171,7 +212,7 @@ impl FileSystem for Vfs {
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        let inner = lease.fs().open_write(p, o).await?;
+        let inner = self.on(&lease).open_write(p, o).await?;
         Ok(Box::new(LeasedWriter {
             inner,
             _lease: lease,
@@ -181,13 +222,13 @@ impl FileSystem for Vfs {
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> Result<()> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        lease.fs().create_dir(p, mode).await
+        self.on(&lease).create_dir(p, mode).await
     }
 
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        lease.fs().remove(p, kind).await
+        self.on(&lease).remove(p, kind).await
     }
 
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
@@ -196,7 +237,7 @@ impl FileSystem for Vfs {
         if from.mount() != to.mount() {
             return Err(cross_mount("rename", &from));
         }
-        lease.fs().rename(&from, &to, flags).await
+        self.on(&lease).rename(&from, &to, flags).await
     }
 
     async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
@@ -205,18 +246,18 @@ impl FileSystem for Vfs {
         if source.mount() != dest.mount() {
             return Err(cross_mount("hard-link", &source));
         }
-        lease.fs().link(&source, &dest).await
+        self.on(&lease).link(&source, &dest).await
     }
 
     async fn symlink(&self, target: &str, link_path: &VPath) -> Result<()> {
         let (link_path, lease) = self.lease(link_path).await?;
-        lease.fs().symlink(target, &link_path).await
+        self.on(&lease).symlink(target, &link_path).await
     }
 
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        lease.fs().set_meta(p, m).await
+        self.on(&lease).set_meta(p, m).await
     }
 
     /// Validates the subscription synchronously (so an unsupported or
@@ -269,25 +310,27 @@ impl FileSystem for Vfs {
             return Ok(CopyOutcome::Unsupported);
         }
         let (from, lease) = self.lease(&from).await?;
-        lease.fs().server_side_copy(&from, &to, on_progress).await
+        self.on(&lease)
+            .server_side_copy(&from, &to, on_progress)
+            .await
     }
 
     async fn sync(&self, p: &VPath) -> Result<()> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        lease.fs().sync(p).await
+        self.on(&lease).sync(p).await
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        lease.fs().sync_fs(p).await
+        self.on(&lease).sync_fs(p).await
     }
 
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        let inner = lease.fs().sync_handle(p).await?;
+        let inner = self.on(&lease).sync_handle(p).await?;
         Ok(inner.map(|inner| {
             Box::new(LeasedSyncHandle {
                 inner,
@@ -315,13 +358,13 @@ impl FileSystem for Vfs {
     async fn device_of(&self, p: &VPath) -> Result<crate::DeviceIdentity> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        lease.fs().device_of(p).await
+        self.on(&lease).device_of(p).await
     }
 
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        lease.fs().entry_identity(p).await
+        self.on(&lease).entry_identity(p).await
     }
 }
 

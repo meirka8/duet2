@@ -135,6 +135,11 @@ pub struct ResumePlan {
 /// wrong when it tries.
 pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<ResumePlan> {
     discard_orphaned_partials(fs, report).await?;
+    // Inspected under the job's own symlink-swap guard too, so a step is
+    // never found done by looking through a folder swapped since: a
+    // refused inspection means "redo it", and the executor refuses again.
+    let confined = report.plan.confined(fs);
+    let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
 
     let mut redo: BTreeSet<u32> = BTreeSet::new();
     let mut already_applied: Vec<u32> = Vec::new();
@@ -250,6 +255,11 @@ pub async fn prepare_resume(fs: &dyn FileSystem, report: &RecoveryReport) -> Res
 /// caller must then *not* close the job's journal: a partial still on
 /// disk, unaccounted for, would never be offered for cleanup again.
 pub async fn discard_orphaned_partials(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<()> {
+    // Removed under the job's own symlink-swap guard (`Plan::roots`): a
+    // folder swapped for a symlink since then fails the removal (and so
+    // keeps the journal) rather than removing a file outside the tree.
+    let confined = report.plan.confined(fs);
+    let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
     for (step_index, partial_name) in &report.orphaned_partials {
         // A stale or foreign step index names nothing to delete --
         // `orphaned_partial_path` degrades to `None` for it.

@@ -20,8 +20,8 @@ use duet_types::{
 use duet_vfs::memfs::MemFs;
 use duet_vfs::mount::{MountOptions, MountSource, Secret, SecretSource};
 use duet_vfs::{
-    CopyOutcome, FileSystem, ListOpts, MountTable, MountTableConfig, RenameFlags, TypedProvider,
-    Vfs,
+    CopyOutcome, FileSystem, ListOpts, MountTable, MountTableConfig, RemoveKind, RenameFlags,
+    TypedProvider, Vfs,
 };
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -1029,4 +1029,50 @@ mod display {
         assert_eq!(two.mount().depth(), 2);
         assert_eq!(two.to_string(), "tar:zip:sftp://bob@host:22/a.zip!/b.tar!/");
     }
+}
+
+/// The router's confined view hands each call to the serving backend's own
+/// confined view: a folder swapped for a symlink below a root is refused
+/// through the router as it is through `LocalFs`, and a backend without
+/// one (the MemFs remote) is used as it is.
+#[tokio::test]
+async fn the_routers_confined_view_refuses_a_swapped_folder_below_a_local_root() {
+    let w = world();
+    w.table
+        .register_root(MountId::local(), Arc::new(duet_vfs::LocalFs));
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("x"), b"keep").unwrap();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("sub/x"), b"inside").unwrap();
+    let local = |p: &std::path::Path| VPath::local(UnixPathBuf::new(p.to_str().unwrap()).unwrap());
+    let roots = [local(root.path()).into(), vp("sftp://host/srv").into()];
+    let confined = w
+        .vfs
+        .confined(&roots)
+        .expect("the router has a confined view");
+
+    // Swap `sub` for a symlink to the outside folder, after "listing".
+    std::fs::rename(root.path().join("sub"), root.path().join("sub.old")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
+    let err = confined
+        .remove(&local(&root.path().join("sub/x")), RemoveKind::File)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Fatal, "{err}");
+    assert_eq!(std::fs::read(outside.path().join("x")).unwrap(), b"keep");
+    // Unconfined, the same call follows the link (what the guard is for).
+    w.vfs
+        .remove(&local(&root.path().join("sub/x")), RemoveKind::File)
+        .await
+        .unwrap();
+    assert!(!outside.path().join("x").exists());
+
+    // A backend with no confined view still serves the call.
+    w.remote.put_dir("/srv");
+    w.remote.put_dir("/srv/d");
+    confined
+        .create_dir(&vp("sftp://host/srv/d/e"), None)
+        .await
+        .unwrap();
 }

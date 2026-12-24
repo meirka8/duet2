@@ -5,14 +5,16 @@
 use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, VPath, VfsError};
 use futures_core::stream::BoxStream;
-use rustix::fs::{CWD, Mode as RustixMode};
+use std::sync::Arc;
+
+use rustix::fs::Mode as RustixMode;
 
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
     Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
 };
 
-use super::pathutil::real_path;
+use super::beneath::{Loc, Roots};
 use super::readdir;
 use super::statx;
 
@@ -38,8 +40,128 @@ impl LocalFs {
     }
 }
 
+/// `LocalFs` itself: every path by its full path. A confined view with no
+/// roots resolves exactly that way.
+static UNCONFINED: Confined = Confined {
+    roots: Roots::EMPTY,
+};
+
+/// What [`FileSystem::confined`] returns for `LocalFs`: the same backend,
+/// with every path strictly below one of its roots resolved beneath that
+/// root without following a symlink in a folder on the way (see
+/// `local::beneath`). `LocalFs` is this view with no roots.
+#[derive(Debug, Clone)]
+struct Confined {
+    roots: Roots,
+}
+
+/// Delegates every method to [`UNCONFINED`], the one implementation.
 #[async_trait]
 impl FileSystem for LocalFs {
+    fn scheme(&self) -> &'static str {
+        UNCONFINED.scheme()
+    }
+
+    fn caps(&self) -> Caps {
+        UNCONFINED.caps()
+    }
+
+    fn confined(&self, roots: &[crate::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
+        UNCONFINED.confined(roots)
+    }
+
+    fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
+        UNCONFINED.read_dir(p, opts)
+    }
+
+    async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
+        UNCONFINED.stat(p, follow).await
+    }
+
+    async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
+        UNCONFINED.volume_stats(p).await
+    }
+
+    async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
+        UNCONFINED.open_read(p).await
+    }
+
+    async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
+        UNCONFINED.open_write(p, o).await
+    }
+
+    async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> Result<()> {
+        UNCONFINED.create_dir(p, mode).await
+    }
+
+    async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
+        UNCONFINED.remove(p, kind).await
+    }
+
+    async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
+        UNCONFINED.rename(from, to, flags).await
+    }
+
+    async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
+        UNCONFINED.link(source, dest).await
+    }
+
+    async fn symlink(&self, target: &str, link_path: &VPath) -> Result<()> {
+        UNCONFINED.symlink(target, link_path).await
+    }
+
+    async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
+        UNCONFINED.set_meta(p, m).await
+    }
+
+    fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
+        UNCONFINED.watch(p)
+    }
+
+    async fn server_side_copy(
+        &self,
+        from: &VPath,
+        to: &VPath,
+        on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+    ) -> Result<CopyOutcome> {
+        UNCONFINED.server_side_copy(from, to, on_progress).await
+    }
+
+    async fn sync(&self, p: &VPath) -> Result<()> {
+        UNCONFINED.sync(p).await
+    }
+
+    async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
+        UNCONFINED.sync_fs(p).await
+    }
+
+    async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
+        UNCONFINED.sync_handle(p).await
+    }
+
+    fn sync_handles_supported(&self) -> bool {
+        UNCONFINED.sync_handles_supported()
+    }
+
+    fn pending_writeback_bytes(&self) -> Option<u64> {
+        UNCONFINED.pending_writeback_bytes()
+    }
+
+    fn pending_writeback_upper_bound(&self) -> Option<u64> {
+        UNCONFINED.pending_writeback_upper_bound()
+    }
+
+    async fn device_of(&self, p: &VPath) -> Result<crate::DeviceIdentity> {
+        UNCONFINED.device_of(p).await
+    }
+
+    async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
+        UNCONFINED.entry_identity(p).await
+    }
+}
+
+#[async_trait]
+impl FileSystem for Confined {
     fn scheme(&self) -> &'static str {
         "file"
     }
@@ -60,8 +182,19 @@ impl FileSystem for LocalFs {
             | Caps::CHEAP_STAT
     }
 
+    /// A view with `roots` (in place of this one's).
+    fn confined(&self, roots: &[crate::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(Confined {
+            roots: Roots::new(roots),
+        }))
+    }
+
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
-        match readdir::open_dir(p) {
+        match self
+            .roots
+            .resolve(p)
+            .and_then(|at| readdir::open_dir_at(&at, p))
+        {
             Ok(fd) => readdir::stream_from_open_dir(fd, p.clone(), opts),
             Err(e) => Box::pin(futures_util::stream::once(async move { Err(e) })),
         }
@@ -69,22 +202,24 @@ impl FileSystem for LocalFs {
 
     async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
         use crate::ListFields;
-        let path = real_path(p);
+        let at = self.roots.resolve(p)?;
         let mut md = statx::stat_one(
-            CWD,
-            path.to_str().unwrap_or_default(),
+            at.dirfd(),
+            at.name().to_str().unwrap_or_default(),
             ListFields::all(),
             follow,
         )
         .map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
         // T-3.1.5: statx has no concept of xattrs/ACL/SELinux label;
         // enrich separately.
-        super::meta::enrich(&mut md, &path, ListFields::all());
+        super::meta::enrich(&mut md, &at.path(), ListFields::all());
         Ok(md)
     }
 
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
-        let path = real_path(p);
+        // Kept alive across the call: `path()` names its descriptor.
+        let at = self.roots.resolve(p)?;
+        let path = at.path();
         let stats =
             rustix::fs::statvfs(&path).map_err(|e| super::pathutil::rustix_err("statvfs", p, e))?;
         // `f_bavail` (space available to an unprivileged process), not
@@ -100,32 +235,35 @@ impl FileSystem for LocalFs {
     }
 
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
-        super::rw::open_read(p).map(|f| Box::new(f) as Box<dyn AsyncReadSeek>)
+        let at = self.roots.resolve(p)?;
+        super::rw::open_read(&at, p).map(|f| Box::new(f) as Box<dyn AsyncReadSeek>)
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
-        super::rw::open_write(p, o).map(|h| Box::new(h) as Box<dyn AsyncWriteCommit>)
+        let at = self.roots.resolve(p)?;
+        super::rw::open_write(&at, p, o).map(|h| Box::new(h) as Box<dyn AsyncWriteCommit>)
     }
 
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> Result<()> {
         super::guard::assert_not_ui_thread();
-        let path = real_path(p);
+        let at = self.roots.resolve(p)?;
         let m = RustixMode::from_raw_mode(mode.unwrap_or(Mode::DEFAULT_DIR).bits());
-        rustix::fs::mkdirat(CWD, &path, m).map_err(|e| super::pathutil::rustix_err("mkdirat", p, e))
+        rustix::fs::mkdirat(at.dirfd(), at.name(), m)
+            .map_err(|e| super::pathutil::rustix_err("mkdirat", p, e))
     }
 
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
+        let at = self.roots.resolve(p)?;
         match kind {
-            RemoveKind::Recursive => super::traverse::remove_recursive(p),
+            RemoveKind::Recursive => super::traverse::remove_recursive(&at, p),
             RemoveKind::File | RemoveKind::EmptyDir => {
                 super::guard::assert_not_ui_thread();
-                let path = real_path(p);
                 let flags = if kind == RemoveKind::EmptyDir {
                     rustix::fs::AtFlags::REMOVEDIR
                 } else {
                     rustix::fs::AtFlags::empty()
                 };
-                rustix::fs::unlinkat(CWD, &path, flags)
+                rustix::fs::unlinkat(at.dirfd(), at.name(), flags)
                     .map_err(|e| super::pathutil::rustix_err("unlinkat", p, e))
             }
         }
@@ -133,8 +271,8 @@ impl FileSystem for LocalFs {
 
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
         super::guard::assert_not_ui_thread();
-        let from_path = real_path(from);
-        let to_path = real_path(to);
+        let src = self.roots.resolve(from)?;
+        let dst = self.roots.resolve(to)?;
         let mut rflags = rustix::fs::RenameFlags::empty();
         if flags.contains(RenameFlags::NO_REPLACE) {
             rflags |= rustix::fs::RenameFlags::NOREPLACE;
@@ -142,23 +280,23 @@ impl FileSystem for LocalFs {
         if flags.contains(RenameFlags::EXCHANGE) {
             rflags |= rustix::fs::RenameFlags::EXCHANGE;
         }
-        rustix::fs::renameat_with(CWD, &from_path, CWD, &to_path, rflags)
+        rustix::fs::renameat_with(src.dirfd(), src.name(), dst.dirfd(), dst.name(), rflags)
             .map_err(|e| super::pathutil::rustix_err("renameat2", from, e))
     }
 
     async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
         super::guard::assert_not_ui_thread();
-        let source_path = real_path(source);
-        let dest_path = real_path(dest);
+        let src = self.roots.resolve(source)?;
+        let dst = self.roots.resolve(dest)?;
         // No `AtFlags::SYMLINK_FOLLOW`: `source` is expected to be a
         // regular file this backend itself created (T-5.1.7's hardlink-
         // graph dedup, or an explicit non-symlink "create hardlink"
         // request), never a symlink to follow.
         rustix::fs::linkat(
-            CWD,
-            &source_path,
-            CWD,
-            &dest_path,
+            src.dirfd(),
+            src.name(),
+            dst.dirfd(),
+            dst.name(),
             rustix::fs::AtFlags::empty(),
         )
         .map_err(|e| super::pathutil::rustix_err("linkat", source, e))
@@ -168,11 +306,11 @@ impl FileSystem for LocalFs {
         super::guard::assert_not_ui_thread();
         // Only `link_path` gets resolved: `target` is stored verbatim in
         // the link and is never a path this backend resolves (see the
-        // trait method's own doc comment). `real_path` on it would be
+        // trait method's own doc comment). Resolving it would be
         // meaningless for a relative target and actively wrong for a
         // dangling one.
-        let link = real_path(link_path);
-        rustix::fs::symlinkat(target, CWD, &link)
+        let at = self.roots.resolve(link_path)?;
+        rustix::fs::symlinkat(target, at.dirfd(), at.name())
             // `link_path`, not `target`, is what the error is *about*: the
             // creation that failed happened at `link_path`, and every
             // errno this can produce (EEXIST/ENOENT/EACCES/ENOSPC) refers
@@ -182,7 +320,8 @@ impl FileSystem for LocalFs {
     }
 
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
-        super::meta::set_meta(p, m)
+        let at = self.roots.resolve(p)?;
+        super::meta::set_meta_at(&at, p, m)
     }
 
     fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
@@ -201,12 +340,14 @@ impl FileSystem for LocalFs {
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> Result<CopyOutcome> {
-        super::probe::accelerated_copy(from, to, on_progress)
+        let src = self.roots.resolve(from)?;
+        let dst = self.roots.resolve(to)?;
+        super::probe::accelerated_copy(&src, from, &dst, to, on_progress)
     }
 
     async fn sync(&self, p: &VPath) -> Result<()> {
         super::guard::assert_not_ui_thread();
-        let fd = open_for_sync(p, "openat(sync)")?;
+        let fd = open_for_sync(&self.roots.resolve(p)?, p, "openat(sync)")?;
         rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))
     }
 
@@ -215,7 +356,7 @@ impl FileSystem for LocalFs {
         if !kernel_reports_syncfs_errors() {
             return Ok(SyncFsOutcome::Unsupported);
         }
-        let fd = open_for_sync(p, "openat(syncfs)")?;
+        let fd = open_for_sync(&self.roots.resolve(p)?, p, "openat(syncfs)")?;
         let statfs =
             rustix::fs::fstatfs(&fd).map_err(|e| super::pathutil::rustix_err("fstatfs", p, e))?;
         if !syncfs_is_trusted_on(statfs.f_type) {
@@ -230,12 +371,15 @@ impl FileSystem for LocalFs {
 
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
         super::guard::assert_not_ui_thread();
+        // No descriptor to spare: the caller syncs by path, without this
+        // call resolving anything.
         let Some(slot) = HandleSlot::take() else {
             return Ok(None);
         };
+        let at = self.roots.resolve(p)?;
         match rustix::fs::openat(
-            CWD,
-            real_path(p),
+            at.dirfd(),
+            at.name(),
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
             RustixMode::empty(),
         ) {
@@ -270,11 +414,11 @@ impl FileSystem for LocalFs {
     /// One `statx` asking for nothing beyond the always-filled basics and
     /// the mount id: no extended attributes, ACL or label, unlike `stat`.
     async fn device_of(&self, p: &VPath) -> Result<crate::DeviceIdentity> {
-        let path = real_path(p);
+        let at = self.roots.resolve(p)?;
         // The path as it is, not as UTF-8: a non-UTF-8 name must not turn
         // into "" (NotFound, which the device guard reads as "gone").
-        let (dev, mount_id) =
-            statx::device_of(CWD, &path).map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
+        let (dev, mount_id) = statx::device_of(at.dirfd(), at.name())
+            .map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
         Ok(crate::DeviceIdentity {
             dev: Some(dev),
             mount_id,
@@ -284,8 +428,8 @@ impl FileSystem for LocalFs {
     /// One `statx` of the path itself asking for the inode only: no
     /// extended attributes, ACL or label, unlike `stat`.
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
-        let path = real_path(p);
-        let (dev, ino) = statx::entry_identity(CWD, &path)
+        let at = self.roots.resolve(p)?;
+        let (dev, ino) = statx::entry_identity(at.dirfd(), at.name())
             .map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
         Ok(crate::EntryIdentity {
             dev: Some(dev),
@@ -406,19 +550,18 @@ impl Drop for HandleSlot {
 /// directory. A destination folder that is a link to a folder on another
 /// disk is an ordinary thing to copy into; the entries the caller created
 /// "in" it are in the folder it points at, which is the one to flush.
-fn open_for_sync(p: &VPath, op: &str) -> Result<rustix::fd::OwnedFd> {
-    let path = real_path(p);
+fn open_for_sync(at: &Loc, p: &VPath, op: &str) -> Result<rustix::fd::OwnedFd> {
     let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC;
     match rustix::fs::openat(
-        CWD,
-        &path,
+        at.dirfd(),
+        at.name(),
         flags | rustix::fs::OFlags::NOFOLLOW,
         RustixMode::empty(),
     ) {
         Ok(fd) => Ok(fd),
         Err(rustix::io::Errno::LOOP) => rustix::fs::openat(
-            CWD,
-            &path,
+            at.dirfd(),
+            at.name(),
             flags | rustix::fs::OFlags::DIRECTORY,
             RustixMode::empty(),
         )
@@ -471,7 +614,7 @@ fn syncfs_is_trusted_on(f_type: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::Arc;
 
     use duet_types::UnixPathBuf;
@@ -528,6 +671,237 @@ mod tests {
 
     fn vp(dir: &TempDir, name: &str) -> VPath {
         VPath::local(UnixPathBuf::new(&format!("{}/{}", dir.path().display(), name)).unwrap())
+    }
+
+    /// A tree `root/sub/x` whose `sub` is swapped for a symlink to an
+    /// outside folder holding its own `x` -- after "listing", before the
+    /// call. Returns `(root, outside, path of root/sub/<name>)`.
+    fn swapped_tree() -> (TempDir, TempDir, impl Fn(&str) -> VPath) {
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(outside.path().join("x"), b"outside").unwrap();
+        std::fs::rename(root.path().join("sub"), root.path().join("sub.old")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
+        let base = root.path().to_path_buf();
+        let at = move |name: &str| {
+            VPath::local(UnixPathBuf::new(base.join("sub").join(name).to_str().unwrap()).unwrap())
+        };
+        (root, outside, at)
+    }
+
+    fn root_of(dir: &TempDir) -> VPath {
+        VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap())
+    }
+
+    /// Every call that writes, run on a path whose folder was swapped for
+    /// a symlink, is refused (`Fatal`) by the confined view and leaves the
+    /// outside folder exactly as it was.
+    #[tokio::test]
+    async fn a_confined_view_refuses_every_write_through_a_swapped_folder() {
+        let (root, outside, at) = swapped_tree();
+        let fs = LocalFs.confined(&[root_of(&root).into()]).unwrap();
+        let refused = |r: Result<()>| {
+            let e = r.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
+        };
+        refused(fs.remove(&at("x"), RemoveKind::File).await);
+        refused(fs.remove(&at("x"), RemoveKind::Recursive).await);
+        refused(fs.create_dir(&at("d"), None).await);
+        refused(fs.symlink("t", &at("l")).await);
+        refused(fs.rename(&at("x"), &at("y"), RenameFlags::empty()).await);
+        refused(
+            fs.set_meta(&at("x"), &MetaPatch::default().with_mode(0o600))
+                .await,
+        );
+        std::fs::write(root.path().join("in"), b"in").unwrap();
+        let inside = root_of(&root).join("in").unwrap();
+        refused(fs.link(&inside, &at("hl")).await);
+        refused(fs.rename(&inside, &at("moved"), RenameFlags::empty()).await);
+        assert!(
+            fs.open_write(&at("new"), WriteOpts::overwrite())
+                .await
+                .is_err()
+        );
+        assert!(
+            fs.server_side_copy(&inside, &at("copy"), &|_| false)
+                .await
+                .is_err()
+        );
+        assert!(fs.open_read(&at("x")).await.is_err());
+        assert!(fs.stat(&at("x"), false).await.is_err());
+
+        let names: Vec<_> = std::fs::read_dir(outside.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("x")]);
+        assert_eq!(std::fs::read(outside.path().join("x")).unwrap(), b"outside");
+        let mode = std::fs::metadata(outside.path().join("x")).unwrap().mode();
+        assert_ne!(mode & 0o777, 0o600);
+    }
+
+    /// Below a root, a read or a mode change of an entry that is now a
+    /// symlink is refused, not passed on to the file it points at (a job
+    /// never reads or `chmod`s a link); outside every root both follow it,
+    /// as `LocalFs` always has.
+    #[tokio::test]
+    async fn a_confined_read_or_chmod_of_a_symlink_is_refused() {
+        let root = TempDir::new().unwrap();
+        let secret = TempDir::new().unwrap();
+        std::fs::write(secret.path().join("key"), b"PRIVATE").unwrap();
+        std::fs::set_permissions(
+            secret.path().join("key"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(secret.path().join("key"), root.path().join("x")).unwrap();
+        let fs = LocalFs.confined(&[root_of(&root).into()]).unwrap();
+        let x = root_of(&root).join("x").unwrap();
+        let refused = |e: Box<VfsError>| {
+            assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
+            assert!(e.to_string().contains("symbolic link"), "{e}");
+        };
+        refused(fs.open_read(&x).await.err().unwrap());
+        refused(
+            fs.server_side_copy(&x, &root_of(&root).join("y").unwrap(), &|_| false)
+                .await
+                .unwrap_err(),
+        );
+        refused(
+            fs.set_meta(&x, &MetaPatch::default().with_mode(0o644))
+                .await
+                .unwrap_err(),
+        );
+        assert!(!root.path().join("y").exists());
+        let mode = std::fs::metadata(secret.path().join("key")).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // A regular file below the root still reads and changes mode.
+        std::fs::write(root.path().join("f"), b"ok").unwrap();
+        let f = root_of(&root).join("f").unwrap();
+        assert!(fs.open_read(&f).await.is_ok());
+        fs.set_meta(&f, &MetaPatch::default().with_mode(0o640))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(root.path().join("f")).unwrap().mode() & 0o777,
+            0o640
+        );
+    }
+
+    /// Below a root, a read of a FIFO (one swapped in for a listed file)
+    /// fails at once instead of blocking until a writer comes.
+    #[tokio::test]
+    async fn a_confined_read_of_a_fifo_fails_without_blocking() {
+        let root = TempDir::new().unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            root.path().join("x"),
+            RustixMode::from_raw_mode(0o644),
+        )
+        .unwrap();
+        let fs = LocalFs.confined(&[root_of(&root).into()]).unwrap();
+        let x = root_of(&root).join("x").unwrap();
+        let err = fs.open_read(&x).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::Fatal, "{err}");
+        let err = fs
+            .server_side_copy(&x, &root_of(&root).join("y").unwrap(), &|_| false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Fatal, "{err}");
+    }
+
+    /// The guard changes nothing for an ordinary tree: the same calls
+    /// succeed below the root, on the root itself, and outside every root.
+    #[tokio::test]
+    async fn a_confined_view_acts_normally_on_real_folders() {
+        let root = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
+        let fs = LocalFs.confined(&[root_of(&root).into()]).unwrap();
+        let r = root_of(&root);
+        let d = r.join("d").unwrap();
+        fs.create_dir(&d, None).await.unwrap();
+        let mut w = fs
+            .open_write(&d.join("f").unwrap(), WriteOpts::create_new())
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut w, b"data")
+            .await
+            .unwrap();
+        w.commit().await.unwrap();
+        fs.rename(
+            &d.join("f").unwrap(),
+            &d.join("g").unwrap(),
+            RenameFlags::NO_REPLACE,
+        )
+        .await
+        .unwrap();
+        fs.link(&d.join("g").unwrap(), &d.join("h").unwrap())
+            .await
+            .unwrap();
+        fs.symlink("g", &d.join("s").unwrap()).await.unwrap();
+        // The last component keeps its meaning: `follow` follows the link.
+        assert_eq!(fs.stat(&d.join("s").unwrap(), true).await.unwrap().size, 4);
+        fs.set_meta(
+            &d.join("g").unwrap(),
+            &MetaPatch::default().with_mode(0o600),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(root.path().join("d/g")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(fs.volume_stats(&d.join("g").unwrap()).await.is_ok());
+        fs.sync(&d.join("g").unwrap()).await.unwrap();
+        assert!(fs.entry_identity(&d.join("g").unwrap()).await.is_ok());
+        let mut names = vec![];
+        let mut stream = fs.read_dir(&d, ListOpts::names_only());
+        while let Some(chunk) = stream.next().await {
+            names.extend(chunk.unwrap().into_iter().map(|e| e.name));
+        }
+        names.sort();
+        assert_eq!(names, ["g", "h", "s"]);
+        fs.remove(&d, RemoveKind::Recursive).await.unwrap();
+        assert!(!root.path().join("d").exists());
+        // Outside every root: by path, as `LocalFs`.
+        let o = root_of(&other).join("o").unwrap();
+        fs.create_dir(&o, None).await.unwrap();
+        assert!(other.path().join("o").is_dir());
+    }
+
+    /// A staged write publishes in the folder it was staged in: a folder
+    /// swapped for a symlink between `open_write` and `commit` does not
+    /// redirect the publish (with the guard or without it).
+    #[tokio::test]
+    async fn a_publish_lands_in_the_folder_the_write_was_staged_in() {
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        let target = root_of(&root).join("sub").unwrap().join("f").unwrap();
+        for fs in [
+            Arc::new(LocalFs) as Arc<dyn FileSystem>,
+            LocalFs.confined(&[root_of(&root).into()]).unwrap(),
+        ] {
+            let mut w = fs
+                .open_write(&target, WriteOpts::overwrite())
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut w, b"new")
+                .await
+                .unwrap();
+            std::fs::rename(root.path().join("sub"), root.path().join("sub.old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
+            w.commit().await.unwrap();
+            assert_eq!(
+                std::fs::read(root.path().join("sub.old/f")).unwrap(),
+                b"new"
+            );
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+            std::fs::remove_file(root.path().join("sub")).unwrap();
+            std::fs::remove_file(root.path().join("sub.old/f")).unwrap();
+            std::fs::rename(root.path().join("sub.old"), root.path().join("sub")).unwrap();
+        }
     }
 
     #[test]

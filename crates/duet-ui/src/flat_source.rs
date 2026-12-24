@@ -10,8 +10,11 @@
 //!   path-based syscalls follow it. [`check_beneath`] runs (off the UI
 //!   thread) right before an operation is planned and refuses it when any
 //!   such folder is now a symlink or not a folder. This narrows the window
-//!   to the time between the check and the job's own syscalls; closing it
-//!   needs `openat2(RESOLVE_BENEATH)` in `duet-vfs` (`known_issues.md`).
+//!   to the time between the check and planning; from then on the job
+//!   itself refuses, at each system call, to reach an entry through such
+//!   a folder ([`confine_plan`]: the plan's source root is the panel's
+//!   folder, and `duet-vfs` resolves beneath it with
+//!   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`).
 //! - **The dialogs say what is being acted on**: how many folders the
 //!   items come from, the first few relative paths, and that a branch view
 //!   still listing only includes what it has listed so far
@@ -105,6 +108,29 @@ pub(crate) async fn check_flat(flat: Option<FlatSource>, targets: &[VPath]) -> R
     tokio::task::spawn_blocking(move || check_beneath(&flat.root, &targets))
         .await
         .unwrap_or_else(|e| Err(format!("the check before the operation failed: {e}")))
+}
+
+/// Says `plan`'s sources were listed from `flat`'s folder, when there is
+/// one: the job then refuses, at each system call, to reach a source
+/// through a folder below it that has become a symlink since
+/// (`duet_ops::Plan::list_sources_from`). [`check_flat`] refuses the
+/// operation up front; this covers the time until the job's steps run.
+/// The folder is recorded as it is now (`Plan::record_root_identities`),
+/// so a panel folder replaced while the job waits fails it too. Does I/O:
+/// call it on the core runtime.
+pub(crate) async fn confine_plan(
+    flat: Option<&FlatSource>,
+    plan: &mut duet_ops::Plan,
+    fs: &dyn duet_vfs::FileSystem,
+) {
+    let Some(root) = flat
+        .and_then(|flat| flat.root.to_str())
+        .and_then(|root| duet_types::UnixPathBuf::new(root).ok())
+    else {
+        return;
+    };
+    plan.list_sources_from(&VPath::local(root));
+    plan.record_root_identities(fs).await;
 }
 
 /// The relative paths of `targets` below `root`, in order.

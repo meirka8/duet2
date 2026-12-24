@@ -4044,7 +4044,7 @@ impl Workspace {
                             );
                             if let Some(dialog) = this.delete_dialog.clone() {
                                 dialog.update(cx, |dialog, cx| {
-                                    dialog.ask_about_write_protected(plan, paths, permanent, cx);
+                                    dialog.ask_about_write_protected(*plan, paths, permanent, cx);
                                 });
                             }
                         });
