@@ -47,6 +47,7 @@
 
 mod checklist;
 mod conflicts;
+mod drive_trash;
 mod enospc;
 mod faults;
 mod foreign;
