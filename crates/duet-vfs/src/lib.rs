@@ -38,7 +38,7 @@ pub mod walk;
 
 pub use copy::CopyOutcome;
 pub use dir_entry::DirEntry;
-pub use fs::{ConfineRoot, DeviceIdentity, EntryIdentity, FileSystem};
+pub use fs::{ConfineRoot, ContentTraits, DeviceIdentity, EntryIdentity, FileSystem};
 pub use io::{AsyncReadSeek, AsyncWriteCommit, CommitOutcome};
 pub use list_opts::{ListFields, ListOpts};
 pub use local::LocalFs;

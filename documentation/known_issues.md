@@ -1698,13 +1698,40 @@ listings add at planning; forward `confined` through the test wrappers.
 2026-12-24, Phase 6 plan B6). Not visible until the panels use the router
 (B5). Writing into zip archives is B12.
 
-- **Encrypted members cannot be opened yet.** Traditional PKWARE
-  ("ZipCrypto"), WinZip AES and PKWARE strong-encryption members are listed
-  with their sizes; opening one fails with `NeedsPassword` ("this zip
-  member is protected by AES-256 encryption") and nothing of it is read.
-  Decryption and the password prompt come with B5 (see T-6.1.3's Status
-  cell for the plan). An archive whose *central directory* is encrypted is
-  refused.
+- **Encrypted members: there is no password prompt yet.** Duet can decrypt
+  ZipCrypto and WinZip AES members, but nothing in the app asks for the
+  password so far; opening one fails with `NeedsPassword`. The dialog comes
+  in a later PR.
+- **Encrypted members: what stays limited.**
+  - PKWARE strong encryption and archives with an encrypted central
+    directory do not open.
+  - One password is remembered per archive, for the session. In an archive
+    whose members have different passwords, each switch needs the other
+    password again.
+  - Encrypted symbolic links are not shown; they count as hidden entries.
+  - A password is tried as UTF-8 only; one typed in another code page by an
+    old Windows tool does not match.
+  - Data read from the middle of a member is not checked yet; the verdict
+    comes with its last bytes. A wrong ZipCrypto password passes the quick
+    check 1 time in 256 and shows garbage until then.
+- **An archive inside an encrypted member is read in full first.** Every
+  time it is opened, the whole member is read and checked before anything
+  is shown, which takes time for a large one.
+- **Changes to an open archive inside an encrypted member can go
+  unnoticed.** The check above is made when the inner archive is opened. If
+  the outer file is changed after that, while the inner one is still open,
+  and its size stays the same and its modification time is put back (or a
+  remote server swaps the content), the changed bytes are shown and copied
+  as if they were genuine. For local files, a check of the inode change
+  time (ctime) that comes with the path guard change will catch this.
+  Remote files need a local copy or a second check first (T-7.1.1).
+- **Decrypted data can stay on the disk.** An archive inside a deflated or
+  ZipCrypto member is copied, decrypted, to `$XDG_CACHE_HOME/duet/mounts`
+  while it is open; a compressed tar keeps parts of its data there too. The
+  files have no name and are freed when the archive is closed or Duet
+  exits, but freed blocks are not overwritten, and swap or hibernation can
+  hold the data and keys. If the cache folder is on NFS, a `.nfs*` file
+  with the data is visible there until the archive is closed.
 - **Only stored, deflate and deflate64 members are readable.** bzip2,
   LZMA, zstd, xz, PPMd and the legacy methods (shrink, reduce, implode)
   are listed and refuse to open with "compression method … is not
@@ -1714,13 +1741,12 @@ listings add at planning; forward `confined` through the test wrappers.
   its start** (compressed members claim `RANDOM_READ`, not `CHEAP_SEEK`).
   Copies read sequentially and are not affected; a viewer jumping around a
   large deflated member is slower than in a stored one.
-- **The CRC-32 verdict comes when a read reaches a member's end.** Bytes
-  a seek skipped are read (stored) or decompressed (deflate) and hashed
-  then, so any read that reaches the end is checked; a read that seeks
-  and stops before the end returns its bytes without a verdict. For a
-  stored member the read returning the last byte carries the verdict; for
-  a compressed one it is the read after it (the 0-byte read the copy
-  engine always makes). After a mismatch every read fails.
+- **The CRC-32 verdict comes at a member's end.** Bytes a seek skipped are
+  read or decompressed and hashed then; a read that stops before the end
+  has no verdict. The last byte of a compressed or encrypted member is only
+  returned once checked. A plain stored member read in order does the same,
+  but after a seek its last bytes come first and the verdict with the next
+  read, which copies always make. After a mismatch every read fails.
 - **DOS timestamps are read as UTC.** The DOS date/time field carries no
   zone (the writer's local time); members with an extended timestamp
   (0x5455, Info-ZIP and most Unix tools) or NTFS times (0x000A, 7-Zip,

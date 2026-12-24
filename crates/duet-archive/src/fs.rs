@@ -133,6 +133,19 @@ impl<F: ArchiveFormat> FileSystem for ArchiveFs<F> {
         }
     }
 
+    fn content_traits(&self, p: &VPath) -> duet_vfs::ContentTraits {
+        let encrypted = self
+            .index
+            .lookup(p.inner(), true)
+            .ok()
+            .and_then(|id| self.index.file(id))
+            .is_some_and(|member| self.format.is_encrypted(member.data));
+        duet_vfs::ContentTraits {
+            checked_at_end: encrypted,
+            confidential: encrypted || self.src.confidential,
+        }
+    }
+
     fn read_locality(&self, p: &VPath) -> Option<u64> {
         let id = self.index.lookup(p.inner(), true).ok()?;
         self.format.locality(self.index.file(id)?.data)

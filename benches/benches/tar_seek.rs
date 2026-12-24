@@ -168,6 +168,7 @@ fn bench_tar_seek(c: &mut Criterion) {
         path: container,
         size,
         spilled: false,
+        confidential: false,
         options: MountOptions::default(),
     };
     let provider = ArchiveProvider::new(TarFormat::default(), ArchiveLimits::DEFAULT);
@@ -263,6 +264,7 @@ fn bench_solid(c: &mut Criterion) {
         path: container,
         size,
         spilled: false,
+        confidential: false,
         options: MountOptions::default(),
     };
     let fmt = TarFormat::default();
