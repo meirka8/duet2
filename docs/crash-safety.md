@@ -115,6 +115,18 @@ name and before its time and mode are set leaves it with those of the moment.
 | 4 | After `linkat` returns, before `Completion` fsync'd | `Intent`, no `Completion`, `dest` already linked | Recovery notices `dest` exists with the same `(dev, ino)` as `source` and treats the step as done, rather than attempting a second `linkat` that would fail `EEXIST` or, worse, double-counting the link in the job's hardlink-graph accounting. | `link_sigkill_after_linkat_before_completion_record_recovery_treats_as_done` |
 | 5 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable. | `link_sigkill_after_completion_record_step_is_stable` |
 
+**Overwriting.** `linkat` replaces nothing, so with "overwrite" the link is made
+under the partial its `Intent` names and published from there like a copy: by a
+swap where the filesystem has one, by a plain rename elsewhere. `dest` is the old
+entry or the link at every moment, and stays the old one if a call fails. After
+the swap `CopyFile` rows 5b to 5d apply.
+
+| # | Interruption point | Journal state observed | Invariant | Verifying test |
+|---|---|---|---|---|
+| 6 | The link has its partial name, `dest` is not replaced yet | `Intent` (with `partial_name`), no `Completion` | `dest` is the old entry; the partial is another name of `source`. Recovery removes the partial. A resume makes nothing over what is there, reports the item, and a move keeps its source. | `link_sigkill_staged_over_a_file_leaves_the_file` |
+| 7 | Swapped, the old entry not looked at yet | As 6 | `dest` is the link, the partial the old entry. Recovery removes the partial and finds the step done as in #4. | `link_sigkill_after_the_swap_dest_is_the_link_and_the_partial_the_file` |
+| 8 | Replaced, by either way, before `Completion` is fsync'd | As 6 | As 4; there is no partial. If `dest` was a name of the same file already, a plain rename does nothing (`rename(2)`), and the partial may still be there: recovery removes it. | `link_sigkill_after_replacing_a_file_is_found_done`, `executor::tests::a_link_over_another_name_of_the_file_leaves_no_scratch_name` |
+
 ## `SetMeta`
 
 Applies a `MetaPatch` to `target`, in the order design.md §9.3 specifies: mode → xattrs/ACL/SELinux label → timestamps last. Two refinements keep a read-only file's xattrs applicable (the kernel refuses a `user.` xattr on a file its owner cannot write): when the patch carries xattrs, its mode is applied with the owner-write bit first and exactly as asked after the xattrs, and the POSIX ACLs go after the other xattrs. A crash between those leaves the owner able to write the file (row 3b); re-applying the patch removes it. Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
@@ -165,6 +177,16 @@ Added after T-2.3.1 (T-5.2.7). `symlinkat` of `link_path` storing `target` verba
 | 4 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Nothing to redo after a kill. The link itself is flushed later: before a move removes its source, otherwise at the end of the job; an interrupted job's resume does it ("Power loss"). | `symlink_sigkill_after_completion_record_step_is_stable` |
 
 ("Mid-`symlinkat`" is kernel-atomic exactly like `linkat` and has no row of its own; the `Link` table's row 3 exercises the same claim.)
+
+**Overwriting** goes like a hard link's, through the partial that the `Intent`
+of a `Symlink` names for this since 2026-12-25 (an older Duet ignores it and leaves
+the file):
+
+| # | Interruption point | Journal state observed | Invariant | Verifying test |
+|---|---|---|---|---|
+| 5 | The symlink has its partial name, `link_path` is not replaced yet | `Intent` (with `partial_name`), no `Completion` | `link_path` is the old entry. Recovery removes the partial; a resume reports the item and replaces nothing. | `symlink_sigkill_staged_over_a_file_leaves_the_file` |
+| 6 | Swapped, the old entry not looked at yet | As 5 | `link_path` is the symlink, the partial the old entry. Recovery removes the partial and finds the step done as in #3. | `symlink_sigkill_after_the_swap_dest_is_the_link_and_the_partial_the_file` |
+| 7 | Replaced, before `Completion` is fsync'd | As 5 | As 3; there is no partial. | `symlink_sigkill_after_replacing_a_file_is_found_done` |
 
 ## `WriteTrashInfo`
 
@@ -364,20 +386,20 @@ and a filesystem without locks (`documentation/known_issues.md`).
 | `Reflink` | 7 |
 | `CreateDir` | 5 |
 | `Rename` | 13 (5 + the rename-by-link states 3a to 3h) |
-| `Link` | 5 |
+| `Link` | 8 (5 + the overwriting states 6 to 8) |
 | `SetMeta` | 6 (5 + the read-only-with-xattr mid-apply split 3b) |
 | `Remove` | 6 (5 + the `Recursive`-only mid-removal split into 3a/3b) |
 | `Verify` | 5 |
-| `Symlink` | 4 |
+| `Symlink` | 7 (4 + the overwriting states 5 to 7) |
 | `WriteTrashInfo` | 5 |
 | `Skip` | 3 |
 | Device guard (not a step kind) | 2 |
 | One folder seen twice (not a step kind) | 2 |
 | Items with the same name (not a step kind) | 3 |
 | Alternate names (`Landed` record) | 3 |
-| **Total rows** | **87** |
+| **Total rows** | **93** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). The two one-folder rows came with the fix for a second mount of the same storage (2026-12-25). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). The two one-folder rows came with the fix for a second mount of the same storage (2026-12-25). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24), `Link` 6 to 8 and `Symlink` 5 to 7 with the one for links that replace a file (2026-12-25). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
@@ -587,6 +609,8 @@ was first run, and each is now pinned by the test named:
 | 63 | A new journal was locked only after its folder was flushed, and used without the lock if somebody had opened it meanwhile; and a resume that was given up on kept the job while a flush of it still waited for the drive. | **Records lost** if the other one cut what looked like a torn end (4 of 28 runs of a test); the job was refused as in use until the drive answered. (Review.) | `journal::tests::a_new_journal_that_somebody_looks_into_is_waited_for`, `journal_lock::opening_a_journal_beside_its_writer_loses_no_record`, `journal_lock::a_resume_given_up_at_a_drive_that_hangs_does_not_hold_the_job`, `journal::tests::a_note_after_a_resume_was_given_up_does_not_hold_the_job` |
 | 64 | A new journal was written to although another program had put something into it between its making and its lock. | **Journal unreadable** (the first record stuck to half a line), so that an interruption of the job could not be resumed. The job now takes the next number. (Audit.) | `journal::tests::a_new_journal_that_is_not_empty_any_more_is_left` |
 | 65 | A buffered copy whose flush was answered with "disk full" although it had got its scratch name stayed, whole, while the job waited for room, and went only when the user answered. | No loss; the disk stayed fuller by that file. | `executor::tests::no_staged_copy_fills_the_disk_while_the_job_waits_for_room` |
+| 66 | "Overwrite" with a hard link or a symlink removed what was there and then made the link. | **Data loss** if the link could not be made: on a drive that had failed or was full, every old entry a link was to replace went, one after the other, with nothing in its place. (Safety audit.) | `drives::files_that_links_cannot_replace_stay`, `same_name::what_another_program_puts_in_the_place_of_a_link_is_treated_as_for_a_copy`, `same_name::every_failure_of_a_links_swap_keeps_what_it_took_out` |
+| 67 | A scratch name was the whole name with some 45 bytes before it. | No loss: an entry with a name of more than about 205 bytes could not be copied. The name is cut now. | `executor::tests::an_entry_with_the_longest_name_is_replaced` |
 
 ### What recovery does with a row's journal state
 

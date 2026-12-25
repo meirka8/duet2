@@ -728,12 +728,17 @@ async fn roots_are_there(
                     Some(guard) => guard_refuses(&**guard, &root.path).await,
                     None => None,
                 };
-                // An older Duet recorded no mount: here that is asked for.
+                // An older Duet recorded no mount: here that is asked for. (Of
+                // the drive that is there now: with another device number it
+                // says nothing about the job's.)
+                let there = fs.device_of(&root.path).await.ok();
                 let unrecorded = refused.is_some()
                     && root.mount.is_none()
                     // (Without a number it is refused for something else, which
                     // can be undone.)
-                    && root.identity.is_some()
+                    && root.identity.is_some_and(|(dev, _)| {
+                        there.is_some_and(|there| there.dev == Some(dev))
+                    })
                     && fs.numbers_are_lent(&root.path).await;
                 match refused.map(|error| ResumeError::of(role, error)) {
                     Some(ResumeError::Away { role, error }) if unrecorded => {
@@ -741,7 +746,7 @@ async fn roots_are_there(
                     }
                     // Only covered by another drive, say.
                     Some(ResumeError::NeverAgain { role, error })
-                        if !root.is_gone_for_good(fs.device_of(&root.path).await.ok()) =>
+                        if !root.is_gone_for_good(there) =>
                     {
                         Some(ResumeError::Away { role, error })
                     }
@@ -1571,8 +1576,8 @@ async fn read_full(
 /// place a partial's path is ever constructed, so this must match it
 /// byte for byte or discard will silently no-op against the wrong path.
 ///
-/// `None` if `step_index` doesn't point at a `CopyFile`/`Reflink` step
-/// with a `dest` in `report.plan` (shouldn't happen, but a stale/foreign
+/// `None` if `step_index` doesn't point at a step that stages
+/// ([`Step::staged_beside`]) in `report.plan` (shouldn't happen, but a stale/foreign
 /// `step_index` degrades safely rather than panicking), or if `dest` has
 /// no parent (a destination at a mount root -- `VPath::parent` returning
 /// `None`) or `partial_name` fails to parse as a single path component
@@ -1583,13 +1588,7 @@ pub fn orphaned_partial_path(
     partial_name: &str,
 ) -> Option<VPath> {
     let step = report.plan.steps.get(step_index as usize)?;
-    let dest = match step {
-        // (A link copies the file itself if it turns out to be another one.)
-        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. } => dest,
-        _ => return None,
-    };
-    let parent = dest.parent()?;
-    parent.join(partial_name).ok()
+    step.staged_beside()?.parent()?.join(partial_name).ok()
 }
 
 #[cfg(test)]
