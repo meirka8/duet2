@@ -89,6 +89,10 @@ const LIST: ListOpts = ListOpts {
     follow_symlinks: false,
 };
 
+/// How often hits keep the path of the archive on disk: to show it, and in
+/// the mount, whose string has room for twice its length.
+const OUTER_PATHS: usize = 3;
+
 /// Reported archives beyond this many are only counted.
 const MAX_SKIPPED_EVENTS: u64 = 1000;
 
@@ -401,7 +405,14 @@ impl Dive<'_, '_> {
         let scheme = scheme.and_then(|s| Scheme::new(s).ok());
         let scheme = scheme.ok_or_else(|| fatal("it is not an archive Duet can open"))?;
         let at = (depth > 1).then(|| file.clone());
-        let own_path = (size_of::<VPath>() + file.to_string().len()) as u64;
+        // The paths of the archives around it are shared: `file` has the
+        // mount of its lease, whose parent is behind an `Arc`. That of the
+        // file on disk is kept three times: `OUTER_PATHS`.
+        let own_path = match at {
+            Some(_) => file.inner().as_str().len(),
+            None => OUTER_PATHS * self.file.as_os_str().len(),
+        };
+        let own_path = (size_of::<VPath>() + own_path) as u64;
         let id = MountId::Nested {
             scheme,
             parent: Arc::new(file),

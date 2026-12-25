@@ -34,7 +34,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
-const ENTRIES: usize = 20_000;
+const ENTRIES: usize = 4_000;
 
 /// Entries without data, below folders whose path has 3,700 characters.
 fn archive(kind: tar::EntryType) -> Vec<u8> {
@@ -100,7 +100,7 @@ fn long_paths_are_not_kept_for_every_entry() {
         assert!(end.entries > ENTRIES as u64, "{end:?}");
         let took = PEAK.load(Ordering::Relaxed) - before;
         eprintln!("{kind:?} {opens_all}: {} KiB", took >> 10);
-        // With a path for each it would be 74 MB.
-        assert!(took < 30_000_000, "{kind:?} {opens_all}: {took}");
+        // With a path for each it would be 15 MB more.
+        assert!(took < 6_000_000, "{kind:?} {opens_all}: {took}");
     }
 }

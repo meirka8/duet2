@@ -310,10 +310,11 @@ pub(crate) fn listing_label(spec: &SearchSpec) -> String {
 }
 
 /// [`listing_label`] for a panel fed with `count` results, which has no
-/// other place to say that there are `more`.
+/// other place to say that there are `more`. That comes first: a tab cuts
+/// the end off.
 fn fed_label(label: &str, more: bool, count: usize) -> String {
     if more {
-        format!("{label} (only the first {})", group_digits(count as u64))
+        format!("first {} of {label}", group_digits(count as u64))
     } else {
         label.to_string()
     }
@@ -1354,7 +1355,7 @@ mod tests {
         let spec = build_spec(&fields("*.rs", "/x"), &o, Path::new("/"), None, 0).unwrap();
         assert_eq!(listing_label(&spec), "*.rs");
         assert_eq!(fed_label("*.rs", false, 1234), "*.rs");
-        let cut = "*.rs (only the first 1,234)";
+        let cut = "first 1,234 of *.rs";
         assert_eq!(fed_label("*.rs", true, 1234), cut);
         let spec = build_spec(
             &SearchFields {
