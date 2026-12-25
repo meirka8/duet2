@@ -48,11 +48,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_ops::{ConflictResolver, JobKind, QueueManager, plan_mkdir};
-use duet_widgets::input::{Escape, Input, InputEvent, InputState};
+use duet_widgets::input::{Escape, InputEvent, InputState, NameField};
 use duet_widgets::theme::TokenPalette;
 use gpui::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, div, px,
+    Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::dialog_job::{focus_at_end, report_job_outcome, spawn_plan_and_enqueue};
@@ -64,7 +64,7 @@ use crate::workspace::{NoticeLevel, Workspace};
 pub(crate) struct MkdirDialogState {
     /// Pre-filled with the active panel's folder plus a trailing
     /// `/`, so the user only has to type the new segment(s).
-    destination: Entity<InputState>,
+    destination: NameField,
     /// Guards against a double-Enter re-entering [`Self::confirm`] while a
     /// previous `plan_mkdir` is still running off the UI thread -- same
     /// reasoning as `CopyMoveDialogState::planning_in_progress`.
@@ -100,14 +100,12 @@ impl MkdirDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let destination = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(initial_destination)
-                .placeholder("New directory path")
-        });
+        let destination = NameField::new(&initial_destination, "New directory path", window, cx);
         let _subscriptions =
-            vec![cx.subscribe_in(&destination, window, Self::on_destination_event)];
-        destination.update(cx, |state, cx| focus_at_end(state, window, cx));
+            vec![cx.subscribe_in(destination.state(), window, Self::on_destination_event)];
+        destination
+            .state()
+            .update(cx, |state, cx| focus_at_end(state, window, cx));
 
         Self {
             destination,
@@ -126,7 +124,7 @@ impl MkdirDialogState {
     /// public -- same reasoning as `CopyMoveDialogState::destination_value`.
     #[cfg(test)]
     pub(crate) fn destination_value(&self, cx: &gpui::App) -> String {
-        self.destination.read(cx).value().to_string()
+        self.destination.value(cx)
     }
 
     /// Test-only: UAT regression check -- `true` when the cursor sits at
@@ -134,7 +132,7 @@ impl MkdirDialogState {
     /// focus_at_end`'s own doc comment.
     #[cfg(test)]
     pub(crate) fn destination_cursor_at_end(&self, cx: &gpui::App) -> bool {
-        let state = self.destination.read(cx);
+        let state = self.destination.state().read(cx);
         state.cursor() == state.value().len()
     }
 
@@ -152,9 +150,7 @@ impl MkdirDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.destination.update(cx, |state, cx| {
-            state.set_value(value.to_string(), window, cx);
-        });
+        self.destination.set_value(value, window, cx);
     }
 
     fn on_destination_event(
@@ -190,7 +186,7 @@ impl MkdirDialogState {
             return;
         }
 
-        let text = self.destination.read(cx).value().to_string();
+        let text = self.destination.value(cx);
         let Ok(dest) = local_vpath(Path::new(text.as_str())) else {
             let workspace = self.workspace.clone();
             let _ = workspace.update(cx, |workspace, cx| {
@@ -258,7 +254,7 @@ impl Render for MkdirDialogState {
                     .font_weight(FontWeight::BOLD)
                     .child("Create directory:"),
             )
-            .child(Input::new(&self.destination))
+            .child(self.destination.element(cx))
             .child(
                 div()
                     .text_size(px(11.))

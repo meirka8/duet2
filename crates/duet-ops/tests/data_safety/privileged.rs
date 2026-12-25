@@ -78,6 +78,18 @@ const SCRIPT: &str = concat!(
 
 #[track_caller]
 fn device(args: &[&str]) {
+    let what = format!("{SCRIPT} {}", args.join(" "));
+    // What the script itself waits for is not to be seen in this process.
+    let _overdue = crate::harness::Overdue::watch(move || {
+        let ps = Command::new("ps")
+            .args(["-eo", "pid,stat,wchan:32,args"])
+            .output();
+        let all = ps.map(|ps| String::from_utf8_lossy(&ps.stdout).into_owned());
+        format!(
+            "{what}\n{}",
+            all.unwrap_or_else(|e| format!("(no ps: {e})"))
+        )
+    });
     let output = Command::new("sudo")
         .arg("-n")
         .arg(SCRIPT)
@@ -1820,10 +1832,12 @@ fn move_onto(world: &World, device_root: &Path) -> (Scenario, PathBuf) {
     }
     // And a link beside every tenth file (FR-OPS-01): a link has no
     // content to lose, but it is an entry, and a move that removed the old
-    // one before the new one was on the platter would lose it.
+    // one before the new one was on the platter would lose it. Its text is too
+    // long for the inode (59 bytes on ext2 and ext4), so that every link needs
+    // a block of its own.
     for i in (0..40u64).step_by(10) {
         std::os::unix::fs::symlink(
-            format!("f{i:02}.bin"),
+            format!("{}f{i:02}.bin", "./".repeat(40)),
             src.join(format!("d{}/link{i:02}", i % 4)),
         )
         .unwrap();
@@ -2603,22 +2617,42 @@ fn missing(
 /// Makes a drive, if the tools are installed.
 type Make = fn() -> Option<FlakeyFs>;
 
-/// Every kind of drive, and whether it is certain to keep a journal.
-fn every_drive() -> Vec<(Make, bool)> {
-    vec![
-        (|| Some(FlakeyFs::vfat(64)), false),
-        (|| Some(FlakeyFs::exfat(64)), false),
-        (|| Some(FlakeyFs::ext2(64)), false),
-        (|| Some(FlakeyFs::without_journal(64)), false),
-        (|| FlakeyFs::ntfs3(64), false),
-        (|| FlakeyFs::ntfs_3g(64), false),
-        // Its journal is listed under the other device's name.
-        (|| Some(FlakeyFs::with_external_journal(64)), false),
-        (|| Some(FlakeyFs::new(64)), true),
-        (|| FlakeyFs::big("xfs"), true),
-        (|| FlakeyFs::big("btrfs"), true),
-        (|| FlakeyFs::big("f2fs"), true),
-    ]
+/// The one list of drives: [`every_drive`], and a test for each of them.
+macro_rules! drives {
+    ($($name:ident: $make:expr, $journal:literal;)*) => {
+        /// Every kind of drive, and whether it is certain to keep a journal.
+        fn every_drive() -> Vec<(Make, bool)> {
+            vec![$(($make, $journal)),*]
+        }
+
+        /// One test for each drive, so that a slow one or one that hangs has a
+        /// name and does not use up the time of the others.
+        mod dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file {
+            use super::*;
+            $(
+                #[test]
+                #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+                fn $name() {
+                    a_move_run_again_after_a_short_failure_loses_no_file($make, $journal);
+                }
+            )*
+        }
+    };
+}
+
+drives! {
+    vfat: || Some(FlakeyFs::vfat(64)), false;
+    exfat: || Some(FlakeyFs::exfat(64)), false;
+    ext2: || Some(FlakeyFs::ext2(64)), false;
+    ext4_without_journal: || Some(FlakeyFs::without_journal(64)), false;
+    ntfs3: || FlakeyFs::ntfs3(64), false;
+    ntfs_3g: || FlakeyFs::ntfs_3g(64), false;
+    // Its journal is listed under the other device's name.
+    ext4_with_external_journal: || Some(FlakeyFs::with_external_journal(64)), false;
+    ext4: || Some(FlakeyFs::new(64)), true;
+    xfs: || FlakeyFs::big("xfs"), true;
+    btrfs: || FlakeyFs::big("btrfs"), true;
+    f2fs: || FlakeyFs::big("f2fs"), true;
 }
 
 #[test]
@@ -2639,64 +2673,72 @@ fn dm_flakey_a_drive_is_said_to_keep_a_journal_only_if_it_does() {
 /// Whatever the kernel reported to the first job, and not to the second, can be
 /// missing: nothing may be at neither place. (Until 2026-12-25: files lost in
 /// 18 of 43 rounds on FAT, and on every drive without a journal.)
-#[test]
-#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
-fn dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file() {
+fn a_move_run_again_after_a_short_failure_loses_no_file(make: Make, journal: bool) {
     let mut lost = Vec::new();
-    for (make, journal) in every_drive() {
-        let mut failures = 0;
-        for percent in [2, 5, 10, 20, 35, 50, 65, 80] {
-            let Some(fs) = make() else {
-                eprintln!("skipped: no tool to make this one");
-                break;
-            };
-            let world = World::new();
-            let (scenario, dst) = move_onto(&world, &fs.mnt);
-            fs.settle();
-            let wanted = files_and_links(&world);
-            let context = format!("{}, a short failure {percent}% in", fs.kind);
-            let run = |job, plan| {
-                let fs = std::sync::Arc::new(LocalFs);
-                run_job(fs, &world.state, job, JobKind::Move, plan, 2)
-            };
-            let records = (2 * scenario.plan.steps.len() * percent / 100).max(2);
-            let report = std::thread::scope(|scope| {
-                let first = scope.spawn(|| run(JOB, scenario.plan.clone()));
-                wait_for_journal(&world.state, records);
-                fs.mode("error_writes");
-                std::thread::sleep(Duration::from_millis(100));
-                fs.mode("allow");
-                first.join().expect("the job runs to its end")
-            });
-            let known = read_journal(&world.state, JOB)
-                .iter()
-                .any(|record| matches!(record, JournalRecord::DriveFailed { .. }));
-            failures += u32::from(known);
-            let again = run(RESUME_JOB, plan_from_report(&scenario.plan, &report));
-            if known {
-                let gone = again.errors.is_empty() && again.skipped.is_empty();
-                let nothing_left = report.errors.is_empty() && report.skipped.is_empty();
-                assert!(nothing_left || !gone, "{context}: {again:?}");
-            }
-            // And once more by hand, over what is there.
-            if world.root.join("src").exists() {
-                let options = PlanOptions {
-                    default_conflict: duet_ops::ConflictPolicy::Overwrite,
-                    ..PlanOptions::default()
-                };
-                let (from, to) = ([vp(&world.root.join("src"))], vp(&dst));
-                let cancel = CancelToken::new();
-                let plan = plan_move(&LocalFs, &from, &to, options, &cancel);
-                if let Ok(plan) = block_on(plan) {
-                    run(992, plan);
-                }
-            }
-            fs.mode("error");
-            fs.remount();
-            lost.extend(missing(&wanted, &world, &dst).map(|name| format!("{name}: {context}")));
+    let mut failures = 0;
+    for percent in [2, 5, 10, 20, 35, 50, 65, 80] {
+        let started = Instant::now();
+        // Before the drive, so that it watches its end too.
+        let drive = std::sync::Arc::new(std::sync::OnceLock::new());
+        let kind = std::sync::Arc::clone(&drive);
+        let _overdue = crate::harness::Overdue::watch(move || {
+            format!(
+                "{}, a short failure {percent}% in",
+                kind.get().map_or("a drive being made", String::as_str)
+            )
+        });
+        let Some(fs) = make() else {
+            eprintln!("skipped: no tool to make this one");
+            return;
+        };
+        let _ = drive.set(fs.kind.clone());
+        let world = World::new();
+        let (scenario, dst) = move_onto(&world, &fs.mnt);
+        fs.settle();
+        let wanted = files_and_links(&world);
+        let context = format!("{}, a short failure {percent}% in", fs.kind);
+        let run = |job, plan| {
+            let fs = std::sync::Arc::new(LocalFs);
+            run_job(fs, &world.state, job, JobKind::Move, plan, 2)
+        };
+        let records = (2 * scenario.plan.steps.len() * percent / 100).max(2);
+        let report = std::thread::scope(|scope| {
+            let first = scope.spawn(|| run(JOB, scenario.plan.clone()));
+            wait_for_journal(&world.state, records);
+            fs.mode("error_writes");
+            std::thread::sleep(Duration::from_millis(100));
+            fs.mode("allow");
+            first.join().expect("the job runs to its end")
+        });
+        let known = read_journal(&world.state, JOB)
+            .iter()
+            .any(|record| matches!(record, JournalRecord::DriveFailed { .. }));
+        failures += u32::from(known);
+        let again = run(RESUME_JOB, plan_from_report(&scenario.plan, &report));
+        if known {
+            let gone = again.errors.is_empty() && again.skipped.is_empty();
+            let nothing_left = report.errors.is_empty() && report.skipped.is_empty();
+            assert!(nothing_left || !gone, "{context}: {again:?}");
         }
-        eprintln!("journal: {journal}: {failures} of 8 rounds had a failure on record");
+        // And once more by hand, over what is there.
+        if world.root.join("src").exists() {
+            let options = PlanOptions {
+                default_conflict: duet_ops::ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            };
+            let (from, to) = ([vp(&world.root.join("src"))], vp(&dst));
+            let cancel = CancelToken::new();
+            let plan = plan_move(&LocalFs, &from, &to, options, &cancel);
+            if let Ok(plan) = block_on(plan) {
+                run(992, plan);
+            }
+        }
+        fs.mode("error");
+        fs.remount();
+        lost.extend(missing(&wanted, &world, &dst).map(|name| format!("{name}: {context}")));
+        eprintln!("{context}: {:.1} s", started.elapsed().as_secs_f32());
     }
+    eprintln!("journal: {journal}: {failures} of 8 rounds had a failure on record");
     assert!(lost.is_empty(), "files lost: {lost:#?}");
 }
 
@@ -2737,7 +2779,15 @@ fn a_failed_drive_in_a_second_place_was_written_to() -> bool {
         fs.mode("allow");
         first.join().expect("the job runs to its end")
     });
-    let failed = |record: &JournalRecord| matches!(record, JournalRecord::DriveFailed { .. });
+    // Before Linux 6.8 this mount can have the id of the one tried before, and
+    // then the job knew from the start that it had failed.
+    let failed = |record: &JournalRecord| match record {
+        JournalRecord::DriveFailed { .. } => true,
+        JournalRecord::JobStarted { plan, .. } => serde_json::to_string(&plan.drives)
+            .unwrap()
+            .contains("\"failed\""),
+        _ => false,
+    };
     if !read_journal(&world.state, JOB).iter().any(failed) {
         return false;
     }

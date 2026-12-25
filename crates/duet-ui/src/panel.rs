@@ -21,9 +21,10 @@ use std::rc::Rc;
 use duet_config::{SessionPanel, SessionSortColumn, SessionTab};
 use duet_index::SortColumn;
 use duet_widgets::{
-    layout::{h_flex, v_flex},
+    layout::{WindowExt as _, h_flex, v_flex},
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     theme::TokenPalette,
+    toast,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
@@ -32,9 +33,10 @@ use gpui::{
 };
 
 use crate::columns::ColumnLayoutStore;
+use crate::entry_key::{is_lossy, listed_name};
 use crate::file_table::{
     FedKind, FileTable, FileTableEvent, FileTableSettings, LockedNavigationHandler, TabRestore,
-    Unchosen,
+    Unchosen, refused_name,
 };
 use crate::live_refresh::PanelWatch;
 use crate::location::PanelLocation;
@@ -212,7 +214,7 @@ impl TabEntry {
             Some(base) if self.away_from_base(cx) => (base.clone(), None, Unchosen::default()),
             _ => (
                 table.location().clone(),
-                table.cursor_entry_name(cx),
+                table.cursor_key(cx),
                 table.unchosen(cx),
             ),
         }
@@ -313,6 +315,7 @@ impl Panel {
             let restore = TabRestore {
                 cursor_name: tab.cursor_name,
                 unchosen: Unchosen::from_session(tab.cursor_moved_from),
+                found: false,
                 sort: (
                     sort_column_from_session(tab.sort_column, tab.unsorted),
                     tab.sort_ascending,
@@ -437,19 +440,29 @@ impl Panel {
         table.update(cx, |table, cx| {
             table.set_new_tab_handler(
                 Some(Rc::new(
-                    move |name: String, window: &mut Window, app: &mut App| {
+                    move |key: String, window: &mut Window, app: &mut App| {
                         let weak_table = weak_table.clone();
                         let weak_panel = weak_panel.clone();
                         window
                             .spawn(app, async move |cx| {
-                                // The name is from the row as it was
+                                // The key is from the row as it was
                                 // painted: the panel may have left that
                                 // folder since.
                                 let Ok(Some(location)) = weak_table.update(cx, |table, cx| {
                                     let listed =
-                                        table.state().read(cx).delegate().has_directory(&name);
-                                    listed.then(|| table.location().join(&name)).flatten()
+                                        table.state().read(cx).delegate().has_directory(&key);
+                                    listed.then(|| table.location().join(listed_name(&key)))
                                 }) else {
+                                    return;
+                                };
+                                if is_lossy(&key) {
+                                    let _ = cx.update(|window, cx| {
+                                        let message = refused_name(listed_name(&key));
+                                        window.push_notification(toast::warning(message), cx);
+                                    });
+                                    return;
+                                }
+                                let Some(location) = location else {
                                     return;
                                 };
                                 let _ =
@@ -577,10 +590,22 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_redirected_tab_on(location, None, window, cx);
+    }
+
+    /// The same, with the cursor on `found`.
+    fn open_redirected_tab_on(
+        &mut self,
+        location: PanelLocation,
+        found: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let from = self.active_table().read(cx);
         let restore = TabRestore {
+            found: found.is_some(),
             // Up from the locked tab: the entry on the way back to it.
-            cursor_name: from.location().child_towards(&location),
+            cursor_name: found.or_else(|| from.location().child_towards(&location)),
             unchosen: Unchosen::default(),
             sort: from.sort_state(cx),
             view: from.view_mode(),
@@ -589,15 +614,36 @@ impl Panel {
         self.activate(ix, window, cx);
     }
 
-    /// T-5.3.7's "feed to panel": shows a search result set (entries named
-    /// relative to `root`) in the active tab, which then has keyboard
+    /// Enter on a search result: the active tab, focused, goes to `folder`
+    /// with the cursor on `name`; a locked one stays, and a new tab does.
+    pub(crate) fn go_to_found(
+        &mut self,
+        folder: PanelLocation,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs[self.active].lock == TabLock::Locked {
+            self.open_redirected_tab_on(folder, Some(name), window, cx);
+        } else {
+            let table = self.active_table().clone();
+            table.update(cx, |table, cx| {
+                table.navigate_to_and_select(folder, name, window, cx);
+            });
+        }
+        self.focus_active_tab(window, cx);
+        cx.notify();
+    }
+
+    /// T-5.3.7's "feed to panel": shows a search result set
+    /// (`file_table::fed_model`, named relative to `root`) in the active tab, which then has keyboard
     /// focus. A locked tab is not changed: the results open in a new tab,
     /// the same redirect its navigation would get.
     pub(crate) fn feed_listing(
         &mut self,
         root: PathBuf,
         label: String,
-        entries: Vec<(String, duet_types::Metadata)>,
+        model: duet_index::DirectoryModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -606,7 +652,7 @@ impl Panel {
         }
         let table = self.active_table().clone();
         table.update(cx, |table, cx| {
-            table.show_fed_listing(root, label, entries, cx);
+            table.show_fed_listing(root, label, model, cx);
         });
         self.focus_active_tab(window, cx);
         cx.notify();
@@ -626,6 +672,7 @@ impl Panel {
         let restore = TabRestore {
             cursor_name: None,
             unchosen: Unchosen::default(),
+            found: false,
             sort: self.active_table().read(cx).sort_state(cx),
             view: self.active_table().read(cx).view_mode(),
         };
@@ -644,8 +691,9 @@ impl Panel {
         let location = active.table.read(cx).location().clone();
         let lock = active.lock.clone();
         let restore = TabRestore {
-            cursor_name: active.table.read(cx).cursor_entry_name(cx),
+            cursor_name: active.table.read(cx).cursor_key(cx),
             unchosen: active.table.read(cx).unchosen(cx),
+            found: false,
             sort: active.table.read(cx).sort_state(cx),
             view: active.table.read(cx).view_mode(),
         };
@@ -720,6 +768,7 @@ impl Panel {
         let restore = TabRestore {
             cursor_name: closed.cursor_name,
             unchosen: closed.unchosen,
+            found: false,
             sort: closed.sort,
             view: closed.view,
         };

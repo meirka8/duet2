@@ -176,13 +176,13 @@ use duet_ops::{
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
-use duet_widgets::input::{Escape, IndentInline, Input, InputEvent, InputState, OutdentInline};
+use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
-    Styled as _, Subscription, WeakEntity, Window, actions, div, px,
+    App, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
+    KeyBinding, MouseButton, ParentElement as _, Render, Styled as _, Subscription, WeakEntity,
+    Window, actions, div, px,
 };
 use tokio::io::AsyncReadExt;
 
@@ -349,7 +349,8 @@ enum HashState {
 }
 
 /// Builds the `RenameTarget` alternate path from the conflicting
-/// destination's parent directory plus a user-typed file name -- pure
+/// destination's parent directory plus a user-typed file name, without the
+/// blanks around it that the old name didn't have there -- pure
 /// logic, factored out so it's unit-testable with no GPUI/`InputState`
 /// involved, same reasoning `copy_move_dialog::split_parent_prefix`/
 /// `complete_against_model` are their own free functions for. Rejects an
@@ -358,8 +359,15 @@ enum HashState {
 /// resolved) before ever reaching `VPath::join`'s own, stricter
 /// validation.
 fn rename_alternate(dest: &VPath, new_name: &str) -> Result<VPath, String> {
-    let trimmed = new_name.trim();
-    if trimmed.is_empty() {
+    let old = dest.inner().file_name().unwrap_or_default();
+    let mut trimmed = new_name;
+    if !old.starts_with(char::is_whitespace) {
+        trimmed = trimmed.trim_start();
+    }
+    if !old.ends_with(char::is_whitespace) {
+        trimmed = trimmed.trim_end();
+    }
+    if trimmed.trim().is_empty() {
         return Err("Enter a name for the new destination.".to_string());
     }
     if trimmed.contains('/') {
@@ -403,7 +411,7 @@ pub(crate) struct ConflictDialogState {
     /// Lazily constructed the first time `Alt+R` fires -- see the module
     /// doc comment's "Why the dialog can't be constructed with a live
     /// `Window`" section for why this can't simply be built in `Self::new`.
-    rename_input: Option<Entity<InputState>>,
+    rename_input: Option<NameField>,
     rename_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -453,7 +461,7 @@ impl ConflictDialogState {
 
     #[cfg(test)]
     pub(crate) fn rename_input(&self) -> Option<&Entity<InputState>> {
-        self.rename_input.as_ref()
+        self.rename_input.as_ref().map(NameField::state)
     }
 
     #[cfg(test)]
@@ -628,19 +636,17 @@ impl ConflictDialogState {
                 .file_name()
                 .unwrap_or_default()
                 .to_string();
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(default_name)
-                    .placeholder("New name")
-            });
-            let subscription = cx.subscribe_in(&input, window, Self::on_rename_event);
+            let input = NameField::new(&default_name, "New name", window, cx);
+            let subscription = cx.subscribe_in(input.state(), window, Self::on_rename_event);
             self._subscriptions.push(subscription);
             self.rename_input = Some(input);
         }
         self.renaming = true;
         self.rename_error = None;
-        if let Some(input) = self.rename_input.clone() {
-            input.update(cx, |state, cx| state.focus(window, cx));
+        if let Some(input) = &self.rename_input {
+            input
+                .state()
+                .update(cx, |state, cx| state.focus(window, cx));
         }
         cx.notify();
     }
@@ -658,10 +664,10 @@ impl ConflictDialogState {
     }
 
     fn confirm_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.rename_input.clone() else {
+        let Some(input) = &self.rename_input else {
             return;
         };
-        let text = input.read(cx).value().to_string();
+        let text = input.value(cx);
         match rename_alternate(&self.prompt.dest, &text) {
             Ok(alternate) => self.answer_with(ConflictResolution::rename_to(alternate), window, cx),
             Err(message) => {
@@ -678,11 +684,13 @@ impl ConflictDialogState {
     /// disclosed simplification, not a bug, with only two focusable
     /// regions in this dialog.
     fn cycle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.rename_input.clone() else {
+        let Some(input) = &self.rename_input else {
             return;
         };
         if self.focus_handle.is_focused(window) {
-            input.update(cx, |state, cx| state.focus(window, cx));
+            input
+                .state()
+                .update(cx, |state, cx| state.focus(window, cx));
         } else {
             window.focus(&self.focus_handle);
         }
@@ -978,7 +986,7 @@ impl Render for ConflictDialogState {
             .child(metadata_row)
             .child(policy_rows)
             .when(self.renaming, |this| {
-                let Some(input) = self.rename_input.clone() else {
+                let Some(input) = &self.rename_input else {
                     return this;
                 };
                 this.child(
@@ -991,7 +999,7 @@ impl Render for ConflictDialogState {
                                 .text_size(px(11.))
                                 .child("New name (Enter to confirm):"),
                         )
-                        .child(Input::new(&input))
+                        .child(input.element(cx))
                         .when_some(self.rename_error.clone(), |this, message| {
                             this.child(
                                 div()
@@ -1229,6 +1237,13 @@ mod tests {
         let dest = VPath::local(UnixPathBuf::new("/tmp/dst/a.txt").unwrap());
         let alternate = rename_alternate(&dest, "  b.txt  ").unwrap();
         assert_eq!(alternate.to_string(), "file:///tmp/dst/b.txt");
+    }
+
+    #[test]
+    fn rename_alternate_keeps_the_old_names_own_whitespace() {
+        let dest = VPath::local(UnixPathBuf::new("/tmp/dst/a\n").unwrap());
+        let alternate = rename_alternate(&dest, " b\n").unwrap();
+        assert_eq!(alternate.inner().file_name(), Some("b\n"));
     }
 
     // -- hash_line / metadata_lines --------------------------------------

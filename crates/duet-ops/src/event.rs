@@ -172,9 +172,13 @@ pub enum JobEvent {
     /// (design.md §9.3: "pause the whole queue, not just the job").
     /// `path` is the path the failing operation reported, when it
     /// reported one: what the UI names as the full filesystem.
+    /// `shows_free`: the bytes it shows as free, if that is enough for the
+    /// step, so that it is not the obvious kind of full (a quota, a folder that
+    /// takes no more names).
     QueuePausedForSpace {
         job_id: JobId,
         path: Option<VPath>,
+        shows_free: Option<u64>,
     },
     Paused {
         job_id: JobId,

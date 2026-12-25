@@ -120,12 +120,11 @@ use duet_ops::{
 };
 use duet_types::{EntryKind, VPath};
 use duet_vfs::{FileSystem, LocalFs};
-use duet_widgets::input::{Escape, IndentInline, Input, InputEvent, InputState};
+use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField};
 use duet_widgets::theme::TokenPalette;
 use gpui::{
-    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, actions,
-    div, px,
+    App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, actions, div, px,
 };
 
 use gpui::prelude::FluentBuilder as _;
@@ -277,7 +276,7 @@ pub(crate) struct CopyMoveDialogState {
     /// -- see `FileTableDelegate::file_targets`'s doc comment for the selection-or-
     /// cursor-fallback logic that produced these.
     sources: Vec<VPath>,
-    destination: Entity<InputState>,
+    destination: NameField,
     conflict_choice: ConflictChoice,
     verify: bool,
     /// `false` = run now (`enqueue`'s `priority: 0`), `true` = queued
@@ -334,14 +333,12 @@ impl CopyMoveDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let destination = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(initial_destination)
-                .placeholder("Destination directory")
-        });
+        let destination = NameField::new(&initial_destination, "Destination directory", window, cx);
         let _subscriptions =
-            vec![cx.subscribe_in(&destination, window, Self::on_destination_event)];
-        destination.update(cx, |state, cx| state.focus(window, cx));
+            vec![cx.subscribe_in(destination.state(), window, Self::on_destination_event)];
+        destination
+            .state()
+            .update(cx, |state, cx| state.focus(window, cx));
 
         Self {
             kind,
@@ -400,12 +397,12 @@ impl CopyMoveDialogState {
 
     #[cfg(test)]
     pub(crate) fn destination_is_focused(&self, window: &Window, cx: &App) -> bool {
-        gpui::Focusable::focus_handle(self.destination.read(cx), cx).is_focused(window)
+        gpui::Focusable::focus_handle(self.destination.state().read(cx), cx).is_focused(window)
     }
 
     #[cfg(test)]
     pub(crate) fn destination_value(&self, cx: &App) -> String {
-        self.destination.read(cx).value().to_string()
+        self.destination.value(cx)
     }
 
     /// See the module doc comment's "Catching Enter/Escape/Tab" section:
@@ -455,7 +452,7 @@ impl CopyMoveDialogState {
     /// Tab, inside the destination field -- see the module doc comment's
     /// "Tab-completion" section for the full, deliberately narrow scope.
     fn try_complete_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.destination.read(cx).value().to_string();
+        let text = self.destination.value(cx);
         let Some((parent, prefix)) = split_parent_prefix(&text) else {
             return;
         };
@@ -466,9 +463,7 @@ impl CopyMoveDialogState {
             .read(cx)
             .completion_candidate(&parent, &prefix, cx);
         if let Some(completed) = completed {
-            self.destination.update(cx, |state, cx| {
-                state.set_value(completed, window, cx);
-            });
+            self.destination.set_value(&completed, window, cx);
         }
     }
 
@@ -498,7 +493,7 @@ impl CopyMoveDialogState {
             return;
         }
 
-        let dest_text = self.destination.read(cx).value().to_string();
+        let dest_text = self.destination.value(cx);
         let Ok(dest_vpath) = local_vpath(Path::new(dest_text.as_str())) else {
             let workspace = self.workspace.clone();
             let _ = workspace.update(cx, |workspace, cx| {
@@ -675,7 +670,7 @@ impl Render for CopyMoveDialogState {
                     )
                 },
             )
-            .child(Input::new(&self.destination))
+            .child(self.destination.element(cx))
             .child(
                 div()
                     .text_size(px(11.))
@@ -754,6 +749,8 @@ pub(crate) fn complete_against_model(
 ) -> Option<String> {
     let mut matches = model
         .ordered_names()
+        // As text, a name that is not valid UTF-8 leads to another folder.
+        .filter(|(id, _)| !model.entries().flags(*id).name_lossy())
         .filter(|(_, name)| name.starts_with(prefix));
     let (id, name) = matches.next()?;
     if matches.next().is_some() {
@@ -977,5 +974,26 @@ mod tests {
             complete_against_model(&model, Path::new("/home/user"), "do"),
             None
         );
+    }
+
+    #[test]
+    fn tab_completes_no_name_that_is_not_valid_text() {
+        for broken_first in [true, false] {
+            let mut model = DirectoryModel::new();
+            for lossy in [broken_first, !broken_first] {
+                let mut meta = meta(Kind::Directory, 0);
+                meta.name_is_lossy = lossy;
+                model.entries_mut().push("x\u{FFFD}y", &meta);
+            }
+            model.sort_by(duet_index::SortColumn::Name, true);
+            let completed = complete_against_model(&model, Path::new("/t"), "x");
+            assert_eq!(completed.as_deref(), Some("/t/x\u{FFFD}y/"));
+        }
+        let mut model = DirectoryModel::new();
+        let mut meta = meta(Kind::Directory, 0);
+        meta.name_is_lossy = true;
+        model.entries_mut().push("x\u{FFFD}y", &meta);
+        model.sort_by(duet_index::SortColumn::Name, true);
+        assert_eq!(complete_against_model(&model, Path::new("/t"), "x"), None);
     }
 }

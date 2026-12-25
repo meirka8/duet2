@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use duet_ops::{
-    ExecutionControl, JobId, JobKind, JobReport, Journal, JournalReader, Plan, RecoveryReport,
-    ResumePlan, discard_orphaned_partials, execute, prepare_resume,
+    ExecutionControl, JobEvent, JobId, JobKind, JobReport, Journal, JournalReader, Plan,
+    RecoveryReport, ResumePlan, discard_orphaned_partials, execute, prepare_resume,
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, UnixPathBuf, VPath, VfsError};
 use duet_vfs::{
@@ -285,7 +285,41 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
     runtime().block_on(future)
 }
 
-/// Runs `plan` to completion in this process.
+/// Says on stderr where every thread is waiting if this is not dropped within
+/// a minute: a test that hangs is killed from outside, and leaves nothing else
+/// to go by.
+pub struct Overdue(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+
+impl Overdue {
+    /// `what` is asked once the minute is over.
+    pub fn watch(what: impl Fn() -> String + Send + 'static) -> Overdue {
+        let (alive, gone) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            if gone.recv_timeout(Duration::from_secs(60)) == Err(Timeout) {
+                eprintln!("still not done after a minute: {}", what());
+                for thread in std::fs::read_dir("/proc/self/task").into_iter().flatten() {
+                    let Ok(thread) = thread else { continue };
+                    let read = |name| {
+                        let text = std::fs::read_to_string(thread.path().join(name));
+                        text.unwrap_or_default().trim().to_string()
+                    };
+                    let state = read("stat");
+                    let state = state
+                        .rsplit(')')
+                        .next()
+                        .and_then(|s| s.trim().chars().next());
+                    let (name, at, call) = (read("comm"), read("wchan"), read("syscall"));
+                    eprintln!("  {name}: {state:?}, in {at}, system call {call}");
+                }
+            }
+        });
+        Overdue(alive)
+    }
+}
+
+/// Runs `plan` to completion in this process. Panics if the job pauses because
+/// the drive is full: nobody would ever wake it.
 pub fn run_job(
     fs: Arc<dyn FileSystem>,
     state_dir: &Path,
@@ -296,8 +330,12 @@ pub fn run_job(
 ) -> JobReport {
     let journal = Journal::create(JobId(job_id), state_dir).expect("make a journal");
     block_on(async move {
-        let (events, _keep) = tokio::sync::mpsc::unbounded_channel();
-        execute(
+        let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let last = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = Arc::clone(&last);
+        let _overdue =
+            Overdue::watch(move || format!("job {job_id}, last heard: {}", seen.lock().unwrap()));
+        let job = execute(
             fs,
             JobId(job_id),
             kind,
@@ -307,8 +345,22 @@ pub fn run_job(
             events,
             ExecutionControl::new(),
             None,
-        )
-        .await
+        );
+        tokio::pin!(job);
+        loop {
+            tokio::select! {
+                report = &mut job => return report,
+                Some(event) = told.recv() => {
+                    if let JobEvent::QueuePausedForSpace { path, .. } = &event {
+                        panic!("job {job_id} waits for space, which nobody frees: {path:?}");
+                    }
+                    // (Every 100 ms, whatever happens.)
+                    if !matches!(event, JobEvent::Progress { .. }) {
+                        *last.lock().unwrap() = format!("{event:?}").chars().take(300).collect();
+                    }
+                }
+            }
+        }
     })
 }
 

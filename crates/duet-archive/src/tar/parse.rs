@@ -461,7 +461,7 @@ impl<'a> Walk<'a> {
             sparse: None,
             seek: self.seek.clone(),
         };
-        self.links.remember(name, (size, data.clone()));
+        self.links.remember(name, (size, data.clone()), self.out)?;
         self.out.add(RawMember {
             name,
             kind: RawKind::File {
@@ -490,7 +490,7 @@ impl<'a> Walk<'a> {
         };
         match found {
             Some((size, data)) => {
-                self.links.remember(name, (size, data.clone()));
+                self.links.remember(name, (size, data.clone()), self.out)?;
                 self.out.add(RawMember {
                     name,
                     kind: RawKind::File {
@@ -527,12 +527,13 @@ impl<'a> Walk<'a> {
                 format!("more than {MAX_SPARSE_TOTAL} sparse entries in the archive"),
             ));
         }
+        self.out.hold_more(size_of_val(&chunks[..]) as u64)?;
         let data = TarData {
             offset: data_at,
             sparse: Some(Arc::from(chunks)),
             seek: self.seek.clone(),
         };
-        self.links.remember(name, (real, data.clone()));
+        self.links.remember(name, (real, data.clone()), self.out)?;
         self.out.add(RawMember {
             name,
             kind: RawKind::File {

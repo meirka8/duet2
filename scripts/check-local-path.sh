@@ -49,6 +49,9 @@ crates/duet-ops/src/plan.rs | is_within | 2 | compared; the mounts are compared 
 crates/duet-ops/src/recovery.rs | roots_are_there | 1 | shown in the message
 crates/duet-ops/src/recovery.rs | refusal | 1 | compared: the deepest root above a path (is_within compares the mounts)
 crates/duet-platform/src/clipboard.rs | path_from_file_uri | 1 | a file: URI another program put on the clipboard, no VPath
+crates/duet-search/src/archives.rs | archive | 1 | only its length
+crates/duet-search/src/walk.rs | bytes | 1 | only its length
+crates/duet-search/src/walk.rs | shown | 2 | shown; actions go by SearchHit::place
 crates/duet-ui/src/delete_dialog.rs | write_protected_question | 1 | shown: the last component
 crates/duet-ui/src/job_report_dialog.rs | error_path | 1 | shown
 crates/duet-ui/src/job_report_dialog.rs | skip_path | 1 | shown

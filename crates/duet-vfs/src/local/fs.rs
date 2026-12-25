@@ -297,6 +297,8 @@ impl FileSystem for Confined {
         Ok(VolumeStats {
             total_bytes: stats.f_blocks.saturating_mul(stats.f_frsize),
             available_bytes: stats.f_bavail.saturating_mul(stats.f_frsize),
+            // (No count at all: btrfs, FAT.)
+            free_inodes: (stats.f_files > 0).then_some(stats.f_favail),
         })
     }
 

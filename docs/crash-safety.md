@@ -284,6 +284,17 @@ before every removal of a source, first and last):
    ids cannot be written, the log says so and this process still knows them. What
    the backend refuses by itself, without asking the drive (a folder that is
    now a symlink), is no failure.
+   Such a drive can also say that it is full (`ENOSPC`) when it is not. If it
+   shows enough bytes for the step and the copies beside it, the step fails
+   like any failed write, instead of a pause for space that would not help
+   (`drives::says_full`; for every kind of step, a resumed job's too). Free
+   inodes are not asked for: ext2 and ext4 stop using a block group whose list
+   of used inodes is damaged and count them all as used, so that a small drive,
+   which is one group, shows none. (With a damaged list of *blocks* such a small
+   drive shows no free bytes either, and the job waits as for a full one.) A
+   drive that only ran out of space when it was flushed, or that names a quota
+   (`EDQUOT`), is waited for, and so is one if it is not known which drive
+   failed.
    `prepare_resume` and `discard_orphaned_partials` go through the same
    wrapper and write `DriveFailed` to the *interrupted* job's journal: the
    job that goes on has none yet.
@@ -531,6 +542,7 @@ was first run, and each is now pinned by the test named:
 | 55 | Before its first step a move asks whether a folder mounted below its destination is one it takes from (as in 48), by two numbers read one after the other. | **Data loss on FAT and exFAT if the kernel dropped its cache in between,** on one drive bound to two places. Never released; found when 48 and 49 came together. Seen with simulated numbers only. | `executor::one_folder::tests::a_folder_that_gets_another_number_is_not_taken_for_two` |
 | 56 | A drive pulled out between the listing of the folder of a rename cut short and the look at what had been set aside there: "not there" was taken for "already gone". | No loss, but a discard closed the job without a word about a file it had left there, and a resume went on. The folder is named now, and a resume keeps the job. | `source_changed::a_file_set_aside_on_a_drive_that_goes_after_the_listing_is_not_forgotten` |
 | 57 | A file in the place of a killed job's folder: that the folder "is not a folder" was taken for an error of the drive, not for a refusal. | No loss, but neither Resume nor Discard could end the job. (Safety audit.) The partial file, which is wherever the folder went, is named now, and the job can go. | `swap::a_file_in_the_place_of_a_jobs_folder_does_not_keep_the_job` |
+| 58 | A drive without a journal on which a write had failed said that it was full (`ENOSPC`) with plenty of room. | No loss: the job waited for space that nobody could free. (CI, on ext2 and on ext4 without a journal.) | `drives::a_broken_drive_that_says_it_is_full_fails_the_step_and_nothing_waits`, `drives::a_drive_that_breaks_and_then_says_it_is_full_does_not_make_the_job_wait`, `drives::a_drive_that_is_only_full_is_waited_for`, `drives::a_resume_on_a_broken_drive_that_says_it_is_full_does_not_wait` |
 
 ### What recovery does with a row's journal state
 
@@ -725,6 +737,8 @@ there:
   A failed flush (`EIO`, `ENOSPC` from writeback) fails every file in
   its group, a failed check that file: each removes its staged file and
   goes through the ordinary error handling -- `ENOSPC` pauses the job
+  (unless a write to the drive failed before and it shows room: see "Drives
+  a source is not left to")
   and the copies are redone on resume -- and none of them gets a
   `Completion { Succeeded }`. An unrelated program's writeback error on
   the same filesystem that nobody has reported yet can fail a window of

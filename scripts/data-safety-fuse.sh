@@ -123,6 +123,21 @@ filled() { # <folder of the case>: the files, without the links rclone has not
     printf '[cloud]\ntype = local\n' >"$1/conf"
 }
 
+# The store as an S3 server's only bucket. Not the folder of the case: the server
+# would look at the mount points in it too, and wait for a mount that waits for
+# the server.
+serve_store() { # <folder of the case> <port> [option...]
+    local at=$1 port=$2
+    shift 2
+    mkdir -p "$at/served/store"
+    mount --bind "$at/store" "$at/served/store"
+    mounts+=("$at/served/store")
+    rclone --config /dev/null --quiet serve s3 --addr "127.0.0.1:$port" "$@" "$at/served" \
+        2>/dev/null &
+    drivers+=($!) # Ended by `down`, too.
+    serves "$port"
+}
+
 rclone_mounts() {
     local at n=0 name a b two option from to policy sides
     [ -x "$(command -v rclone)" ] || { echo "rclone: not installed"; return 0; }
@@ -203,9 +218,7 @@ rclone_mounts() {
         printf '[%s]\ntype = s3\nprovider = Rclone\nendpoint = http://127.0.0.1:18099\n' "$name"
         printf 'access_key_id = none\nsecret_access_key = none\n'
     done >"$at/conf"
-    rclone --config /dev/null --quiet serve s3 --addr 127.0.0.1:18099 "$at" 2>/dev/null &
-    drivers+=($!) # Ended by `down`, too.
-    serves 18099
+    serve_store "$at" 18099
     for name in one two; do rclone_up "$at" $name $name:store; done
     name="rclone, one bucket under two names"
     twice "$name" "$at/store" "$at/one" "$at/two" || bad+=("$name")
@@ -243,16 +256,14 @@ rclone_mounts() {
         printf '[%s]\ntype = s3\nprovider = Rclone\nendpoint = http://127.0.0.1:18096\n' "$name"
         printf 'access_key_id = none\nsecret_access_key = none\n'
     done >"$at/conf"
-    rclone --config /dev/null --quiet serve s3 --addr 127.0.0.1:18097 --dir-cache-time 0 \
-        "$at" 2>/dev/null &
-    drivers+=($!)
-    serves 18097
+    serve_store "$at" 18097 --dir-cache-time 0
     python3 -I crates/duet-ops/tests/fuse/s3_two_times.py 18096 18097 &
     drivers+=($!)
     serves 18096
     rclone_up "$at" one one:store
     rclone_up "$at" two two:store --use-server-modtime
-    [ "$(stat -c %Y "$at/one/d/g")" = "$(($(stat -c %Y "$at/two/d/g") + 3 * 86400))" ] ||
+    [ "$(timeout 60 stat -c %Y "$at/one/d/g")" = \
+        "$(($(timeout 60 stat -c %Y "$at/two/d/g") + 3 * 86400))" ] ||
         { echo "not the two times"; bad+=("two times (setup)"); }
     for sides in "one two" "two one"; do
         read -r from to <<<"$sides"
@@ -305,7 +316,7 @@ for mode in "$@"; do
     if [ "$mode" = dead ]; then
         if limited DUET_TEST_FUSE_DRIVER="$dir/driver" cargo test -p duet-ops --test data_safety -- \
             --ignored --nocapture --exact drives::a_dead_fuse_drive_puts_no_other_in_question \
-            >"$dir/log" 2>&1 && grep -qF 'test result: ok. 1 passed' "$dir/log"; then
+            >"$dir/log" 2>&1 && grep -qF 'the dead driver was tried twice' "$dir/log"; then
             echo "$mode: as expected"
         else
             cat "$dir/log"; bad+=("$mode")

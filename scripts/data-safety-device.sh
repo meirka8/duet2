@@ -223,8 +223,10 @@ flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|
     # `force`: one that lost its device is marked dirty.
     ntfs3) mkfs.ntfs -Q -F "$dev" >/dev/null 2>&1; options=$options,force ;;
     ntfs-3g) mkfs.ntfs -Q -F "$dev" >/dev/null 2>&1 ;;
-    ext2) mkfs.ext2 -q -F -m 0 "$dev"; options= ;;
-    nojournal) mkfs.ext4 -q -F -m 0 -O ^has_journal "$dev"; options= ;;
+    # Blocks of 4 KiB, whatever the mke2fs.conf here says: then there is only
+    # one group, and with its list of used inodes damaged the drive is "full".
+    ext2) mkfs.ext2 -q -F -m 0 -b 4096 "$dev"; options= ;;
+    nojournal) mkfs.ext4 -q -F -m 0 -b 4096 -O ^has_journal "$dev"; options= ;;
     btrfs) mkfs.btrfs -q -f "$dev" >/dev/null; options= ;;
     f2fs) mkfs.f2fs -q -f "$dev" >/dev/null; options= ;;
     xfs)

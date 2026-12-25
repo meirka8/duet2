@@ -160,23 +160,36 @@ others.
 job where `FileSystem::entry_is_only_a_name` is false. For FUSE and network
 drives: say in the report when a drive could not be asked.
 
-## T-5.1.10: a move to an NTFS drive that fails waits for free space
+## T-5.1.10: a drive that says it is full, but isn't, can still be waited for
 
 **Found during:** the safety audit, 2026-12-24 (a move to `ntfs3` still
-running two minutes after its device was gone).
+running two minutes after its device was gone), and CI, 2026-12-25 (ext2 and
+ext4 without a journal, after failed writes).
 
-**Behavior:** when the device under the kernel's `ntfs3` driver stops
-answering, the driver cannot read its map of free clusters and answers a
-write with "no space left" (`ENOSPC`). Duet then does what it does for a
-full drive: the job pauses and the window shows that it waits for space,
-naming the drive. Nothing hangs and nothing is lost. Resuming tries again
-and pauses again; cancelling ends the job with its sources in place.
+**Behavior:** a drive in trouble can answer a write with "no space left"
+(`ENOSPC`) while it has plenty. If Duet knows of a failed write there, and the
+drive shows enough free bytes, the step fails and the report says to unmount
+the drive and mount it again. The job still pauses as for a full drive if
 
-**Why deferred:** the message is wrong, the behavior is safe.
+- Duet doesn't know of a failure: the "no space" is the first sign, or the
+  drive keeps a journal, which Duet does not list as failed. The notice says
+  that the drive shows free space all the same, but still suggests freeing
+  some;
+- a small ext2 or ext4 drive (one block group, 128 MB or less) has lost its
+  list of used blocks: it shows nothing free then.
 
-**To close this out:** before pausing, ask for the free space
-(`FileSystem::volume_stats`); when there is plenty, or the question fails,
-report the error instead.
+The other way round, a drive that only ran out of space while something was
+flushed counts as failed after Duet was restarted, because the journal does not
+say why it was noted: "no space" from it then fails the step if it shows room.
+
+Nothing hangs and nothing is lost: resuming tries again, cancelling ends the
+job with its sources in place.
+
+**Why deferred:** without a known failure it can as well be a quota or a FAT
+top folder that takes no more names, and there waiting is right.
+
+**To close this out:** let the user fail the one step from the notice, or skip
+it, instead of only resuming or cancelling.
 
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 
@@ -596,8 +609,8 @@ begin-move`) before the application sees it. F9 opens the same dialog
 (design.md Appendix A.4) -- TC's F9 opens a menu bar Duet does not have
 -- as does the palette's `tool.search` row; the palette lists only the
 TC chord. (2)
-Search walks the local filesystem only -- not inside archives (that is
-T-6.1.11) and not through other VFS backends. (3) A regex content search
+Search walks the local filesystem only, not other VFS backends; for
+archives see the next section. (3) A regex content search
 is UTF-8 only (the dialog refuses a regex with another encoding chosen);
 the UTF-16 and code-page encodings apply to literal text. Whole words
 use ASCII word boundaries and apply to the UTF-8 form only. A match
@@ -614,8 +627,9 @@ after a job) drops entries that are gone but does not add new matches;
 search again for those. That includes an entry renamed with Shift+F6
 (which renames it in its own folder): it drops out of the listing. (7) Saved search definitions (FR-TOOL-05, P2)
 and a "search in results" mode are not implemented. The result list
-shows names, sizes and dates, not the matching line, and has no F3
-view key: Enter goes to the file, Alt+L feeds the panel.
+shows names, sizes and dates, not the matching line. F3 there views the
+one result under the cursor: Ctrl+PgDn in that viewer does not go to the
+next.
 
 **Root cause:** scope. GNOME's grab is outside the application;
 archive search is its own WBS row; VFS-backed traversal needs the async
@@ -630,10 +644,73 @@ because its entries resolve through the same `current_dir.join(name)`
 as a listed directory's.
 
 **To close this out:** show Duet's own additions (F9) in the
-palette next to the TC chords; T-6.1.11 for archives; a `FileSystem`-based walker
+palette next to the TC chords; a `FileSystem`-based walker
 for remote backends; per-encoding regex translation for the common
 subset (literal runs plus classes); a `fed` record in `session.json`;
 FR-TOOL-05's saved definitions on top of `SearchSpec`.
+
+## FR-TOOL-04 / T-6.1.11: searching inside archives
+
+**Found during:** T-6.1.11, step 1 (branch `feature/phase-6-archive-search`),
+2026-12-25.
+
+- **Off by default,** as in Total Commander. Alt+A in the dialog (Duet's own
+  key) turns it on, and the dialog then says what it costs. It stays on until it is
+  turned off or Duet is closed, like the dialog's other switches.
+- **Results in archives can't be fed to a panel yet.** Alt+L lists the
+  results on disk, and says how many it left out: in a notice, and in the
+  panel's header for as long as the list is shown. If all the results are
+  in archives, it feeds nothing and says why.
+- **Going to a result opens the archive as the panel would.** What changed
+  since the search is said, and the panel goes as far as there is a way:
+  to the nearest folder in the archive, or to the folder around it, there
+  onto the archive if it can't be opened. A file
+  replaced by another of the same name is not told apart.
+- **A panel can fail to open an archive the search went into,** and says
+  why: it holds the lists of the archives that are open, and a search has
+  memory of its own.
+- **The list of archives not fully searched has the first 1,000,** and says
+  how many there are.
+- **Only files that Enter opens as a folder are looked into,** by name.
+  Packages and documents that are zip or ar files inside (`.deb`, `.jar`,
+  `.docx`, `.epub`) are not, nor is an archive without its extension. One
+  that is excluded, as a file (`| old.zip`) or as a folder (`| old.zip/`),
+  is not either.
+- **Archives with a password are left out,** and counted. The names in
+  them are searched unless those are encrypted too.
+- **A few archives that a panel opens are left out:** those that take more
+  than 288 MiB to unpack, or 256 MiB for their list of files (some 900,000
+  entries), so that a search never takes the memory of an open panel; and
+  those whose temporary copy needs the last tenth of the disk.
+- **`.rar` files are not searched** (RAR is not registered). What to know
+  before it is: a search runs at most two of the four programs, for an
+  archive and for one that it is in, and never ends a panel's. But what
+  such a program could take is counted as it is for a panel, and a search
+  has 288 MiB: compressed files of RAR 4 archives (388 MiB each) and those
+  with a dictionary over 160 MiB would be left out, and a RAR archive in
+  another only read if both dictionaries are small.
+- **An archive that unpacks to too much is searched in part:** the limits on
+  size and expansion (`[vfs]` in `settings.toml`) apply to all archives
+  inside one file together.
+- **An archive with two names** (a hard link, or a followed symbolic link)
+  is searched once, under the name found first.
+- **Links inside an archive are never followed,** also with "follow
+  symlinks": what they lead to is in the same archive.
+- **A damaged archive is given up after 16 files that cannot be read.**
+- **An archive with entries Duet does not list is reported as searched in
+  part,** with their number: names that are absolute or lead out of it
+  (`../`), and names that occur twice. The last is common in `.tar` files
+  that were appended to, where only the newest version is searched.
+- **A search ends after a million hits, or 512 MiB of them** (with their
+  paths and details), on disk as in archives, since the dialog keeps them
+  all. It then says "the first ... found", and a panel fed with them
+  "first ... of ...". A narrower mask finds the rest.
+- **Feeding a panel a million results holds the window for about 0.6 s**
+  (measured in release), while the panel makes the text of its rows, as it
+  does for any folder of that size. The list itself is made and sorted
+  beside it (about 1 s; Esc gives up).
+- **Archives are searched one at a time, after all folders,** so results
+  from them come last.
 
 ## FR-OPS-01: what a copy or move does not carry over, and says so
 
@@ -1934,11 +2011,16 @@ does not do:
   mount is gone), the panel keeps the listing, says the folder can't be
   reached, and stops following it until it navigates. This case has no
   automated test.
-- **Names that are not valid UTF-8** are compared as the listing stores
-  them (with invalid bytes replaced), so two names in one directory that
-  differ only in invalid bytes are one name to live refresh: selecting
-  one and refreshing may select both, and a computed size may land on
-  either.
+- **Names that are not valid UTF-8** are listed with U+FFFD for the
+  invalid bytes, and marked as such, so none is taken for a file that is
+  really called that. Two of them that look the same are one name to a
+  refresh: marking one may mark both, a computed size may land on either,
+  and the cursor may move to the other. No command that needs the file
+  works on either of them (Duet says why). Enter on such a search result leaves the cursor on no
+  file when several look the same.
+- **A folder whose path is not valid UTF-8** can't be added to the
+  hotlist or copied or inserted as text, and while a tab is on one, the
+  session (all tabs of both panels) is not saved.
 - **Not refreshed live:** the Tree view's own directory tree, a fed search
   listing (it is not the directory's listing; F2 re-stats its entries),
   and hidden tabs (each compares what it shows with the disk when shown
@@ -2345,10 +2427,6 @@ that does not do yet is the next section.
   not on the archive, so that a key pressed at that moment hits no file.
   The same when the history leads to an archive that cannot be opened (any
   more). Leaving with Backspace puts the cursor on the archive.
-- **If the archive (or folder) shown goes away while another place is being
-  opened,** the panel goes up as above and the opening is dropped without a
-  word: the place has to be opened again. Found 2026-12-25 by a test that
-  failed now and then; not fixed yet.
 - **When an archive is replaced by another version, its marked files are
   unmarked,** also those that did not change: only the names could be
   compared. A notice says so. The cursor stays on its name. A new mode or
@@ -2791,8 +2869,12 @@ is not registered yet, so none of this reaches a user so far.
   offers a crashed program's dump to a handler such as `systemd-coredump`.
   Duet has the kernel leave all memory out of it; processor registers stay in.
   Elsewhere Duet sets a limit (1) that keeps the kernel from offering a dump.
-- **At most four such programs run at once,** each with up to 1 GiB of memory
-  by default. A fifth waits five seconds and then says so.
+- **At most four such programs run at once,** for all archives together. A
+  file being read that nobody has read from for five seconds gives its
+  program up (and starts another when it is read on). A fifth waits while
+  the others get on, and fails once nothing has moved for ten seconds;
+  trying again helps. The same goes for memory: of files from RAR 4
+  archives, two are unpacked at a time.
 - **Members whose dictionary is over 1 GiB do not open** (RAR 5 can write up
   to 4 GiB, RAR 7 more).
 - **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
@@ -2802,6 +2884,53 @@ is not registered yet, so none of this reaches a user so far.
   here.** Duet takes 0 as "not given" and leaves a link out whose size or
   CRC-32 is not that of its file. If RAR writes something else there, such
   links are missing from the listing (counted with the hidden members).
+
+## T-6.1.5 (read): what unpacking RAR costs, and what was not tried
+
+**Found during:** T-6.1.5 read part, the driver for RAR's packed members
+(branch `feature/phase-6-rar-driver`, 2026-12-25). RAR is not registered
+yet, so none of this reaches a user so far.
+
+- **No archive made by RAR has been unpacked with it.** There was none to
+  test with. The real programs were tried on stored members only.
+- **Reading from the middle of a compressed file starts at its beginning,**
+  in a solid archive at the beginning of the archive. Reading on is free.
+  A file read a second time is kept on the disk as it is unpacked (up to
+  256 MiB each and 512 MiB an archive); one that a password protects is
+  not, and is unpacked again for every step back.
+- **Each compressed file of an ordinary archive is copied first,** as the
+  programs are given an archive with nothing else in it: up to 16 MiB in
+  memory, more in Duet's cache folder, where it needs that much room.
+  Inside an encrypted archive nothing goes to the disk, so there a
+  compressed file over 16 MiB does not open, nor does a solid archive over
+  16 MiB. The message says so.
+- **A solid archive that is not an ordinary file** (on a server, in another
+  archive) is copied to the cache folder as a whole, once per opening.
+- **In a solid archive one file can stand in the way of all others:** if one
+  is encrypted, of unknown size or needs more than 1 GiB of memory, none of
+  the compressed ones opens. Behind a damaged file none does either. If the
+  program breaks off or hangs instead, which can be an accident, that is
+  taken for damage too, for a minute; then it is tried again.
+- **Copies pile up when many files are read at once:** a compressed file
+  over 16 MiB in an ordinary archive is copied to the cache folder before it
+  waits for its turn, so there can be as many copies as readers, within the
+  room mounts may take there. (Copying to a folder reads four at a time.)
+- **`bsdtar` is not used for RAR,** though it reads some: it goes by what
+  the whole file looks like most, so a disk image or zip stored inside can
+  be read in the archive's place, and that cannot be turned off. Duet asks
+  for `unrar` or 7-Zip.
+- **7-Zip prints copies of a file (`rar -oi`) once more, `unrar` does not.**
+  Where such a copy in a solid archive has no size or checksum, only `unrar`
+  is used. Copies that 7-Zip leaves out (it finds no file of that name and
+  size) make everything behind them look damaged; with `unrar` it opens.
+- **There is no limit to how long a read waits for its turn** while anything
+  else gets on: also for a long copy of another archive from a server, or a
+  slow program that keeps printing. Cancelling works at any time.
+- **Data in memory can be swapped out,** as that of any program: the copy a
+  program is given and what it unpacks, also from archives that a password
+  protects. Without encrypted swap space it can then be found on the disk.
+- **After reading in a solid archive its file is held open for a minute,** so
+  another program's unmount of that drive can be refused.
 
 ## T-6.1.4: what the tar family does not do yet
 
@@ -2952,3 +3081,28 @@ When the shown folder is deleted, the panel moves to the nearest folder that
 exists, with the cursor on `..`. If that folder has an entry with the deleted
 folder's name (for example a file replaced it), the cursor goes onto that
 entry, so a file key pressed at that moment acts on it.
+
+## Names with a line break in them
+
+In a field for a name or a path (F5, F6, Shift+F6, F7, the link, search and
+conflict dialogs, the path bar) the sign `↵` stands for a line break. A name
+that has this character itself looks the same there; what is typed is that
+character, though, and no line break.
+The name is used with its line break, and a
+text copied from the field has it too. Of a pasted text the line breaks
+around it are dropped and the others kept, with a sign; before, `a`, line
+break, `b` became `ab`.
+
+A field doesn't take a text (pasted, or completed with Tab) with a noncharacter
+(U+FDD0 to U+FDEF) that it uses for line breaks itself, and says so under it; a
+name with such characters can be edited. In the panels, lists
+and questions both are written out, as `[U+000A]` and `[U+FDD0]`; in the path at
+the top of a panel for a folder on disk a line break is a blank and such a
+character `↵`.
+
+The search dialog doesn't look for a text over several lines and says so: files
+are searched line by line.
+
+The other fields (the mask dialog, the attributes dialog, the viewer's Find
+and Go to) drop a pasted `\n`, and show the rarer line breaks as a blank. The
+command line refuses several lines.

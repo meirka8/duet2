@@ -15,6 +15,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,6 +66,7 @@ impl ScratchSpace {
             Some(root),
             budget,
             Handle::try_current().ok(),
+            false,
         ));
         ScratchSpace {
             _owner: Some(Arc::new(Standalone(area.clone()))),
@@ -154,6 +156,13 @@ impl ScratchFile {
         Ok(())
     }
 
+    /// The file opened once more, for reading only: for something that
+    /// takes a file and not a `ScratchFile`. Its bytes stay reserved only as
+    /// long as this one is kept.
+    pub fn open_read(&self) -> io::Result<File> {
+        File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+    }
+
     /// Reads exactly `buf.len()` bytes at `offset`.
     pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         self.file.read_exact_at(buf, offset)
@@ -191,6 +200,10 @@ mod tests {
         f.read_exact_at(&mut b, 4000).unwrap();
         assert_eq!(&b, b"hello");
         assert!(f.write_at(b"hello", 4092).is_err(), "past the reservation");
+        let again = f.open_read().unwrap();
+        again.read_exact_at(&mut b, 4000).unwrap();
+        assert_eq!(&b, b"hello");
+        assert!(again.write_at(b"x", 0).is_err(), "for reading only");
         // Past the budget: refused, nothing changes.
         assert!(!f.grow_blocking(2 << 20).unwrap());
         assert_eq!(f.capacity(), 4096);
