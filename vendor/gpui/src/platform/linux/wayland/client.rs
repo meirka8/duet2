@@ -525,11 +525,16 @@ impl WaylandClient {
                 move |event, _, client| match event {
                     XDPEvent::WindowAppearance(appearance) => {
                         if let Some(client) = client.0.upgrade() {
-                            let mut client = client.borrow_mut();
-
-                            client.common.appearance = appearance;
-
-                            for window in client.windows.values_mut() {
+                            // DUET PATCH (appearance re-entrancy): the callback may
+                            // draw, and drawing borrows the client again
+                            // (`set_cursor_style`), so no borrow is held while
+                            // calling out.
+                            let windows: Vec<_> = {
+                                let mut client = client.borrow_mut();
+                                client.common.appearance = appearance;
+                                client.windows.values().cloned().collect()
+                            };
+                            for mut window in windows {
                                 window.set_appearance(appearance);
                             }
                         }

@@ -43,9 +43,10 @@ use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::codec::{self, Codec, Decode, SeekShared, Source};
+use super::codec::{self, Codec, Decode, SeekShared, Source, Windowed};
 use super::header::Chunk;
 use crate::io::seek_target;
+use crate::solid::BEHIND;
 use crate::solid::budget::{MemBudget, abandoned};
 use crate::solid::source::{CANCEL_GRAIN, SyncSource};
 use crate::solid::spill::{MemberSpill, MemberSpills};
@@ -77,7 +78,11 @@ impl Positioned {
             .index()
             .ok_or_else(|| io::Error::other("the archive's seek index is not built yet"))?;
         let cp = index.checkpoint_for(target);
-        let source: Box<dyn Source> = Box::new(SyncSource::open(handle, src)?);
+        let whole = SyncSource::open(handle, src)?;
+        let source: Box<dyn Source> = match shared.window() {
+            Some(w) => Box::new(Windowed::new(whole, w)?),
+            None => Box::new(whole),
+        };
         let dec = codec::reader(index, cp, source, budget)?;
         shared.count_opened();
         Ok(Positioned {
@@ -208,6 +213,8 @@ impl Pool {
             let best = idle
                 .iter()
                 .enumerate()
+                // A mount may have several streams (`.deb`).
+                .filter(|(_, d)| Arc::ptr_eq(&d.shared, &ctx.shared))
                 .filter(|(_, d)| worth_continuing(&ctx.shared, d, target))
                 .max_by_key(|(_, d)| d.pos)
                 .map(|(i, _)| i);
@@ -389,6 +396,7 @@ impl MemberStream {
                     data: std::mem::take(&mut self.buf),
                     cancel: self.cancel.clone(),
                     backward: self.backward,
+                    stepping_back: self.pos < self.buf_start,
                 };
                 self.task = Some(self.ctx.handle.spawn_blocking(move || job.run()));
             }
@@ -430,6 +438,8 @@ struct Job {
     data: Vec<u8>,
     cancel: Arc<AtomicBool>,
     backward: bool,
+    /// It reads from before what it read last.
+    stepping_back: bool,
 }
 
 impl Job {
@@ -475,6 +485,13 @@ impl Job {
         if let Slot::Some(sp) = self.slot.clone() {
             return self.serve_from_spill(&sp, data);
         }
+        if self.stepping_back && self.contiguous && self.solid() {
+            let behind = self.pos.min(BEHIND as u64);
+            self.pos -= behind;
+            self.at -= behind;
+            self.n += behind as usize;
+            data.resize(self.n, 0);
+        }
         let mut d = self.decoder(self.at)?;
         // On error (or abandonment) the decoder's position is unknown: it
         // is dropped here, with the container descriptor it holds.
@@ -492,28 +509,37 @@ impl Job {
         }
     }
 
+    /// Whether the stream can only be decoded from its start.
+    fn solid(&self) -> bool {
+        let index = self.ctx.shared.index();
+        index.is_some_and(|i| i.codec != Codec::Plain && i.points.len() == 1)
+    }
+
     /// The member's spill, for a contiguous member of a solid stream that
     /// the ring does not hold whole.
     fn lookup_spill(&self) -> Slot {
-        let Some(index) = self.ctx.shared.index() else {
-            return Slot::None;
-        };
-        let solid = index.codec != Codec::Plain && index.points.len() == 1;
         let in_ring = self
             .ctx
             .shared
             .ring()
             .is_some_and(|r| r.covers(self.base, self.size));
-        if !solid || !self.contiguous || in_ring || !self.ctx.spills.eligible(self.size) {
+        // Nothing a password protects goes to the disk.
+        if !self.solid()
+            || !self.contiguous
+            || self.ctx.src.confidential
+            || in_ring
+            || !self.ctx.spills.eligible(self.size)
+        {
             return Slot::None;
         }
         // Only a member read again -- after a backward seek, or by a later
         // stream -- is spilled: a forward read of everything spills nothing.
-        let again = self.ctx.spills.note_read(self.base);
+        let key = self.ctx.shared.member_key(self.base);
+        let again = self.ctx.spills.note_read(key);
         if !(again || self.backward) {
             return Slot::None;
         }
-        match self.ctx.spills.get_or_create(self.base, self.size) {
+        match self.ctx.spills.get_or_create(key, self.size) {
             Some(s) => Slot::Some(s),
             None => Slot::None,
         }

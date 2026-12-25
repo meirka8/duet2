@@ -458,9 +458,16 @@ impl X11Client {
             .insert_source(XDPEventSource::new(&common.background_executor), {
                 move |event, _, client| match event {
                     XDPEvent::WindowAppearance(appearance) => {
+                        // DUET PATCH (appearance re-entrancy): the callback may draw,
+                        // and drawing borrows the client again (`set_cursor_style`),
+                        // so no borrow is held while calling out.
                         client.with_common(|common| common.appearance = appearance);
-                        for window in client.0.borrow_mut().windows.values_mut() {
-                            window.window.set_appearance(appearance);
+                        let x_windows: Vec<_> =
+                            client.0.borrow().windows.keys().copied().collect();
+                        for x_window in x_windows {
+                            if let Some(mut window) = client.get_window(x_window) {
+                                window.set_appearance(appearance);
+                            }
                         }
                     }
                     XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
@@ -768,10 +775,14 @@ impl X11Client {
 
                 if atom == state.atoms.WM_DELETE_WINDOW {
                     // window "x" button clicked by user
+                    // DUET PATCH (appearance re-entrancy): both callbacks run
+                    // app code, so the client must not be borrowed here either.
+                    drop(state);
                     if window.should_close() {
                         // Rest of the close logic is handled in drop_window()
                         window.close();
                     }
+                    return Some(());
                 } else if atom == state.atoms._NET_WM_SYNC_REQUEST {
                     window.state.borrow_mut().last_sync_counter =
                         Some(x11rb::protocol::sync::Int64 {

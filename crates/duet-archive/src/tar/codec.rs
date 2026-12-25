@@ -140,13 +140,92 @@ impl SeekIndex {
 /// member reads cost.
 #[derive(Debug, Default)]
 pub struct SeekShared {
+    window: Option<Window>,
     index: OnceLock<SeekIndex>,
     ring: OnceLock<TailRing>,
     decoded: AtomicU64,
     opened: AtomicU64,
 }
 
+/// The part of the container a stream is in (a `.deb`'s `data.tar.xz`).
+/// Offsets in a [`SeekIndex`] count from its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub base: u64,
+    pub len: u64,
+    /// Tells the streams of one container apart (see
+    /// [`SeekShared::member_key`]).
+    pub stream: u8,
+}
+
+/// `window` of `inner` as a reader of its own.
+pub struct Windowed<R> {
+    inner: R,
+    window: Window,
+    pos: u64,
+}
+
+impl<R: Read + Seek> Windowed<R> {
+    /// At the window's start.
+    pub fn new(mut inner: R, window: Window) -> io::Result<Self> {
+        inner.seek(SeekFrom::Start(window.base))?;
+        Ok(Windowed {
+            inner,
+            window,
+            pos: 0,
+        })
+    }
+}
+
+impl<R: Read> Read for Windowed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.window.len.saturating_sub(self.pos);
+        let n = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        let got = self.inner.read(&mut buf[..n])?;
+        self.pos += got as u64;
+        Ok(got)
+    }
+}
+
+impl<R: Seek> Seek for Windowed<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let to = crate::io::seek_target(to, self.pos, self.window.len)?;
+        let at = self.window.base.checked_add(to).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seek past the last offset")
+        })?;
+        self.inner.seek(SeekFrom::Start(at))?;
+        self.pos = to;
+        Ok(to)
+    }
+}
+
 impl SeekShared {
+    /// For a stream that is only part of the container.
+    pub(crate) fn within(window: Window) -> Self {
+        SeekShared {
+            window: Some(window),
+            ..Self::default()
+        }
+    }
+
+    /// For members that are bytes of the container as they are.
+    pub(crate) fn plain(size: u64) -> Self {
+        let shared = Self::default();
+        shared.set(Recorder::default().finish(Codec::Plain, size));
+        shared
+    }
+
+    pub(crate) fn window(&self) -> Option<Window> {
+        self.window
+    }
+
+    /// What the mount's spill cache calls the member at `offset` of this
+    /// stream: another stream of the container has members at the same
+    /// offsets. (No stream reaches 2^56 bytes.)
+    pub(crate) fn member_key(&self, offset: u64) -> u64 {
+        offset | u64::from(self.window.map_or(0, |w| w.stream)) << 56
+    }
+
     pub(crate) fn set(&self, index: SeekIndex) {
         let _ = self.index.set(index);
     }
