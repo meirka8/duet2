@@ -94,6 +94,9 @@ pub fn hold_off(at: &Loc, p: &VPath) -> Result<Writers> {
     let fd = match fs::openat(at.dirfd(), at.name(), flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(e @ Errno::NOENT) => return Err(rustix_err("open", p, e)),
+        // A program holds a write lease on it (Samba's oplocks), perhaps with
+        // changes it has yet to write.
+        Err(Errno::AGAIN) => return Ok(Writers::Present),
         Err(_) => return Ok(Writers::Unknown),
     };
     let st = fs::fstat(&fd).map_err(|e| rustix_err("fstat", p, e))?;
@@ -117,10 +120,11 @@ pub fn hold_off(at: &Loc, p: &VPath) -> Result<Writers> {
     };
     Ok(match e.raw_os_error() {
         Some(libc::EAGAIN) => Writers::Present,
-        // Somebody else's file.
-        Some(libc::EACCES | libc::EPERM) => Writers::Unknown,
-        // `EINVAL`: the filesystem has none, or `fs.leases-enable` is 0.
-        _ => Writers::Unsupported,
+        // The filesystem has none, or `fs.leases-enable` is 0. This answer
+        // is kept for the whole drive.
+        Some(libc::EINVAL) => Writers::Unsupported,
+        // Somebody else's file, or no memory just now.
+        _ => Writers::Unknown,
     })
 }
 
@@ -194,6 +198,21 @@ mod tests {
             drop(mapped);
             assert!(matches!(check(&path), Writers::HeldOff(_)));
         }
+    }
+
+    /// Its holder can have changes that it has yet to write.
+    #[test]
+    fn a_write_lease_counts_as_a_writer() {
+        let (_temp, path) = file();
+        let options = std::fs::File::options().read(true).write(true).clone();
+        let holder = OwnedFd::from(options.open(&path).unwrap());
+        fcntl(&holder, F_SETSIG, libc::SIGURG).unwrap();
+        if fcntl(&holder, libc::F_SETLEASE, libc::F_WRLCK).is_err() {
+            return;
+        }
+        assert!(matches!(check(&path), Writers::Present));
+        drop(holder);
+        assert!(matches!(check(&path), Writers::HeldOff(_)));
     }
 
     /// And the process lives: SIGIO would end it.

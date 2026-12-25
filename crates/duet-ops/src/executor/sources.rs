@@ -526,8 +526,8 @@ async fn same_content(
 
 fn is_open(source: &VPath) -> String {
     format!(
-        "{source} is open for writing in another program, so it was not removed. Close it there \
-         and move it again"
+        "{source} is open for writing in another program, so it was not removed. Its copy may \
+         already be out of date: close the file there, then re-run the skipped items"
     )
 }
 

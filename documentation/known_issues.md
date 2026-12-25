@@ -1025,7 +1025,7 @@ it was copied, or still has the copy's content.
   are no longer links of each other at the destination.
 - **A source that a program has open for writing stays**, and the report says
   so: the program would go on writing into the removed file. Close it there and
-  move the file again, or use "Re-run failed". So stay databases, torrent
+  re-run the skipped items in the report. So stay databases, torrent
   downloads, virtual machines and documents some editors keep open, where they
   were removed before. Programs that only read (players, running programs,
   libraries, fonts) are no reason.
@@ -1036,9 +1036,12 @@ it was copied, or still has the copy's content.
   This is known on ext2/3/4, btrfs, XFS, F2FS, tmpfs, FAT, exFAT, NTFS (ntfs3)
   and FUSE drives (ntfs-3g, sshfs), for programs on this machine and files of
   one's own. (Of two hard links on a FUSE drive only the one that was opened
-  may stay; what is written then goes there.) Elsewhere (NFS, SMB, ZFS, overlayfs) and for other users' files a
-  program that has the file open goes on writing into the removed one, as with
-  `mv`.
+  may stay; what is written then goes there.) Elsewhere (NFS, SMB, ZFS,
+  overlayfs) and for other users' files a program that has the file open goes
+  on writing into the removed one, as with `mv`.
+  Asking opens the file twice more. That is some 2 s for 100,000 files on a
+  local drive, but on a slow network drive behind FUSE (sshfs, rclone) two
+  more answers from the server for every file moved off it.
 - **A moment remains.** A file *renamed* over the source, as many editors save,
   between the last look and the removal right after it is lost, and so is what
   a program writes that opened the file for writing in the instant between the

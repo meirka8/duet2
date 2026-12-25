@@ -1295,6 +1295,40 @@ fn a_source_open_for_writing_stays_and_one_that_is_read_does_not() {
     }
 }
 
+/// A write lease (Samba takes them) says that its holder can have changes yet
+/// to be written.
+#[test]
+fn a_source_with_a_write_lease_on_it_stays() {
+    use std::os::fd::AsRawFd as _;
+    const F_SETSIG: libc::c_int = 10;
+    let moved = Move::of(&["a", "b"], Some("single"));
+    let plan = moved.plan(&LocalFs, false);
+    let at = moved.from("single");
+    old_enough(&at);
+    let holder = Arc::new(Mutex::new(None));
+    let told = Arc::clone(&holder);
+    let fs = MeanwhileFs::new(Numbers::Kept).then("made single", move || {
+        let options = std::fs::File::options().read(true).write(true).clone();
+        let file = options.open(&at).unwrap();
+        // SAFETY: an open descriptor and arguments that are numbers. (SIGURG:
+        // the default ends the process when the lease is asked back.)
+        let leased = unsafe {
+            libc::fcntl(file.as_raw_fd(), F_SETSIG, libc::SIGURG) == 0
+                && libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) == 0
+        };
+        *told.lock().unwrap() = Some((file, leased));
+    });
+    let report = moved.run(fs, plan);
+    let (_file, leased) = holder.lock().unwrap().take().unwrap();
+    if !leased {
+        eprintln!("no leases here: not tested");
+        return;
+    }
+    moved.assert_only_left(&report, Some("single"), "write lease");
+    let reason = &report.skipped[0].reason;
+    assert!(reason.contains("open for writing"), "{reason}");
+}
+
 /// Mapped and written to before the copy, written to again after it, which
 /// gives the file no new time, and gone before the removal.
 #[test]
@@ -1366,20 +1400,22 @@ fn a_program_that_opens_the_source_before_its_removal_keeps_it() {
                 let mut file = std::fs::File::options().write(true).open(&at).unwrap();
                 file.write_all(NEW).unwrap();
             });
-            writer.send(program).unwrap();
-            // Until the kernel has it waiting.
+            // Until the kernel has it waiting, or lets it through where there
+            // are no leases.
             let waits = |line: &str| {
                 line.contains("LEASE") && line.contains("BREAKING") && {
                     line.contains(&format!(":{ino} "))
                 }
             };
-            while !std::fs::read_to_string("/proc/locks")
-                .unwrap()
-                .lines()
-                .any(waits)
+            while !program.is_finished()
+                && !std::fs::read_to_string("/proc/locks")
+                    .unwrap()
+                    .lines()
+                    .any(waits)
             {
                 std::thread::yield_now();
             }
+            writer.send(program).unwrap();
         });
         let report = moved.run(fs, plan);
         written.recv().unwrap().join().unwrap();
