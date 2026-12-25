@@ -77,6 +77,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
+use crate::executor::sources::{Look, Looks};
 use crate::job::JobKind;
 use crate::journal::RecoveryReport;
 use crate::plan::Plan;
@@ -107,10 +108,10 @@ pub struct ResumePlan {
     /// turned out to have taken effect already -- there is then nothing to
     /// enqueue, only the old journal to close out.
     pub plan: Plan,
-    /// Original step indices `plan` was built from, ascending; `plan.
-    /// steps[i]` is the original plan's step `redo[i]`. Any after those are
-    /// `Skip`s that report a file left behind
-    /// ([`discard_orphaned_partials`]).
+    /// Original step indices `plan` was built from, ascending and in
+    /// `plan`'s order. `plan` has more: a `Verify` before each removal whose
+    /// copy is not made again, and at the end `Skip`s that report a file left
+    /// behind ([`discard_orphaned_partials`]).
     pub redo: Vec<u32>,
     /// Dangling steps found to have already taken effect on disk, and so
     /// left out of `plan`. Ascending.
@@ -182,7 +183,7 @@ pub async fn prepare_resume(
     // refused inspection means "redo it", and the executor refuses again.
     let confined = report.plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
-    let looks = crate::executor::sources::look_at_removals(fs, &report.plan).await;
+    let mut looks = Looks::new();
 
     // A job that removes sources: a step left out as done takes the gate
     // off the removal that depends on it, so it must be on disk, not merely
@@ -343,9 +344,14 @@ pub async fn prepare_resume(
                 }
                 continue;
             }
+            let before = (Look::take(fs, target).await, Look::take(fs, at).await);
             if let Some(why) = same_entry(fs, target, at).await.objection() {
                 kept.insert(producer, Kept::new(why, at, true));
             } else if !is_absent(fs, at).await && is_durable(&step).await {
+                if let (Ok((source, _)), Ok((copy, _))) = before {
+                    looks.insert(target.clone(), source);
+                    looks.insert(at.clone(), copy);
+                }
                 stands.insert(producer);
                 continue;
             } else if let Some(objection) = link_objection(&step, target, &redo).await {
@@ -428,7 +434,13 @@ pub async fn prepare_resume(
     }
 
     let redo_list: Vec<u32> = redo.iter().copied().collect();
-    let mut plan = crate::rerun::rebuild_subset(&plan, redo, &[]);
+    let copies = if report.kind == JobKind::Move {
+        crate::rerun::copies_of_ungated(&plan, &redo, &[])
+    } else {
+        Default::default()
+    };
+    let rebuilt = crate::rerun::rebuild_subset(&plan, redo, &[]);
+    let mut plan = crate::rerun::compare_before_removal(rebuilt, &copies);
     plan.looks = looks;
     plan.steps.extend(cleared.left.into_iter().map(|path| {
         Step::Skip {

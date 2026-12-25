@@ -1211,7 +1211,12 @@ mod tests {
                     .steps
                     .iter()
                     .filter(|step| step.kind() == StepKind::Remove)
-                    .all(|step| step.depends_on().is_some());
+                    .all(|step| {
+                        let gate = step.depends_on().expect("no removal without a gate");
+                        let gate = crate::recovery::producer_of(&resume.plan, gate);
+                        resume.plan.steps[gate as usize].kind() != StepKind::Verify
+                    });
+                // By the copy made again, or by a comparison with the one found.
                 assert_eq!(gated, !whole, "{context}");
                 if whole {
                     let content = format!("sync {}", there.display());
@@ -1555,10 +1560,12 @@ mod tests {
             if durable {
                 assert!(fake.calls.lock().unwrap().contains(&synced));
                 assert_eq!(resume.already_applied, vec![0]);
-                assert_eq!(gates, vec![None]);
+                assert_eq!(gates, vec![Some(0)]);
+                assert_eq!(resume.plan.steps[0].kind(), StepKind::Verify);
             } else {
                 assert!(resume.already_applied.is_empty());
                 assert_eq!(gates, vec![Some(0)], "the removal keeps its gate");
+                assert_eq!(resume.plan.steps[0].kind(), StepKind::CopyFile);
             }
         }
     }

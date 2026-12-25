@@ -123,10 +123,8 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
 
     include_consequences(original, &mut redo);
 
-    let unchecked = copies_of_ungated(original, &redo, report);
-    let mut plan = rebuild_subset(original, redo, &report.landed);
-    plan.looks = original.looks.clone();
-    compare_before_removal(plan, &unchecked)
+    let copies = copies_of_ungated(original, &redo, &report.landed);
+    compare_before_removal(rebuild_subset(original, redo, &report.landed), &copies)
 }
 
 /// The step the removal of a source waits for.
@@ -142,45 +140,42 @@ fn gate_of_removal(plan: &Plan, index: u32) -> Option<u32> {
 }
 
 /// The sources that `redo` removes without copying them again, each with the
-/// copy an earlier run made of it and how the two are to be compared.
-fn copies_of_ungated(
+/// copy an earlier run made of it.
+pub(crate) fn copies_of_ungated(
     original: &Plan,
     redo: &BTreeSet<u32>,
-    report: &JobReport,
-) -> HashMap<VPath, (VPath, VerifyAlgorithm)> {
+    landed: &[crate::plan::Landing],
+) -> HashMap<VPath, VPath> {
     let mut copies = HashMap::new();
     for &index in redo {
         let Some(gate) = gate_of_removal(original, index).filter(|gate| !redo.contains(gate))
         else {
             continue;
         };
-        let algorithm = match original.steps.get(gate as usize) {
-            Some(Step::CopyFile { .. } | Step::Reflink { .. } | Step::Link { .. }) => {
-                VerifyAlgorithm::Blake3
-            }
-            // Of the links themselves: their content is what they point at.
-            Some(Step::Symlink { .. }) => VerifyAlgorithm::SizeOnly,
-            _ => continue,
+        let producer = crate::recovery::producer_of(original, gate);
+        let copy = match original.steps.get(producer as usize) {
+            // Itself a comparison this function's caller put in.
+            Some(Step::Verify { dest, .. }) => Some(dest),
+            Some(step) => step.written_path(),
+            None => None,
         };
-        let step = &original.steps[gate as usize];
-        let mut landings = original.landed.iter().chain(&report.landed);
-        let landed = landings.rfind(|landing| landing.step_index == gate);
+        let mut landings = original.landed.iter().chain(landed);
+        let landed = landings.rfind(|landing| landing.step_index == producer);
         if let (Step::Remove { target, .. }, Some(copy)) = (
             &original.steps[index as usize],
-            landed.map(|landing| &landing.dest).or(step.written_path()),
+            landed.map(|landing| &landing.dest).or(copy),
         ) {
-            copies.insert(target.clone(), (copy.clone(), algorithm));
+            copies.insert(target.clone(), copy.clone());
         }
     }
     copies
 }
 
 /// `plan` with a comparison before each removal of one of `copies`' sources:
-/// that job is over, and the source can have been changed since.
-fn compare_before_removal(
-    mut plan: Plan,
-    copies: &HashMap<VPath, (VPath, VerifyAlgorithm)>,
-) -> Plan {
+/// that job is over, and the source can have been changed since. It also
+/// keeps the copy's name in the plan, for the next re-run or resume
+/// (`crate::executor::sources`).
+pub(crate) fn compare_before_removal(mut plan: Plan, copies: &HashMap<VPath, VPath>) -> Plan {
     if copies.is_empty() {
         return plan;
     }
@@ -196,13 +191,13 @@ fn compare_before_removal(
             depends_on: depends_on @ None,
             ..
         } = &mut step
-            && let Some((copy, algorithm)) = copies.get(target)
+            && let Some(copy) = copies.get(target)
         {
             *depends_on = Some(steps.len() as u32);
             steps.push(Step::Verify {
                 source: target.clone(),
                 dest: copy.clone(),
-                algorithm: *algorithm,
+                algorithm: VerifyAlgorithm::Blake3,
                 depends_on: None,
             });
         }

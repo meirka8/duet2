@@ -2316,7 +2316,7 @@ pub async fn execute(
         guard,
         own: Arc::new(OwnOutputs::default()),
         folders: Arc::new(Folders::default()),
-        sources: Arc::default(),
+        sources: Arc::new(sources::Sources::of(kind)),
     };
 
     let totals = regime_totals(&plan.steps);
@@ -3231,9 +3231,9 @@ fn permission_hint(kind: ErrorKind, message: &str) -> String {
 }
 
 /// The `.duet-partial-<rand>-<name>` sibling path a `CopyFile`/`Reflink`
-/// step (or a `Link` that has to copy) stages through, chosen once and recorded in the step's `Intent`
-/// record before any side effect -- `None` for step kinds that don't stage
-/// through a partial at all.
+/// step (or a `Link` that has to copy) stages through, chosen once and
+/// recorded in the step's `Intent` record before any side effect -- `None`
+/// for step kinds that don't stage through a partial at all.
 fn copy_partial_name(step: &Step) -> Option<String> {
     match step {
         // (A link copies the file itself if it turns out to be another one:
@@ -3360,7 +3360,7 @@ async fn dispatch_step(
             mode,
             depends_on,
         } => {
-            if *mode == RemoveMode::File
+            if *mode != RemoveMode::EmptyDir
                 && let Some(kept) =
                     sources::before_removal(ctx, step_index, target, *depends_on).await?
             {
@@ -3401,6 +3401,9 @@ async fn dispatch_step(
             depends_on,
         } => {
             let dest = ctx.own.follow(&ctx.plan, *depends_on, dest);
+            if sources::is_for_removal(ctx, *depends_on) {
+                return sources::compare_again(ctx, step_index, source, &dest).await;
+            }
             verify_step(ctx, step_index, source, &dest, *algorithm).await
         }
         Step::WriteTrashInfo { info_path, content } => {

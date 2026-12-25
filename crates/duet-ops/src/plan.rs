@@ -187,10 +187,10 @@ pub struct Plan {
     /// path as they did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<JobRoot>,
-    /// In a resumed move, how the sources looked just before they were
-    /// compared with the copies an earlier run made: the job may start much
-    /// later, and removes only what still looks like that. Never written to
-    /// a journal, since another resume compares again.
+    /// In a resumed move, how the sources and copies looked just before
+    /// they were found to be the same: the job need not read them again if
+    /// they still look so. Never written to a journal, since another resume
+    /// compares again.
     #[serde(skip)]
     pub(crate) looks: crate::executor::sources::Looks,
 }

@@ -1007,10 +1007,11 @@ interrupted job had begun or finished
 - **A hard link or symlink can still replace a file**, when the job
   overwrites and somebody puts the file there between the resume's check
   and the moment the link is made. Copies and renames cannot.
-- **A copy deleted after the comparison is not noticed**, between the
-  resume and the removal of its source, or before a *second* resume, whose
-  removals no longer say which copy they stood on. (A source edited after
-  the comparison is noticed, and stays.)
+- **A copy deleted or damaged between its comparison and the removal of its
+  source is not noticed.** (A source edited then is, and stays.)
+- **A move first resumed by a version before 2026-12-25 and killed again**
+  does not say any more where its files were copied to. They are not removed;
+  the report says so, and they are moved again.
 
 ## FR-OPS-01/05: files saved while they are copied or moved
 
@@ -1022,11 +1023,23 @@ it was copied, or still has the copy's content.
   destination has the older content. The user moves it again.
 - **A hard link that is another file by then is copied itself**, so the names
   are no longer links of each other at the destination.
-- **Two moments remain.** A save between the last look and the removal right
-  after it is lost: no call does both. So is a change that keeps size and
-  modification time, or, on FAT and FUSE drives, a replacement that does.
-- **Hard links are read again on drives without reliable file numbers**
-  (ntfs-3g and other FUSE drivers, remotes): each is compared with the copy
+- **A moment remains.** A save between the last look and the removal right
+  after it is lost: no call does both.
+- **Changes that do not show are not noticed.** On ext2/3/4, btrfs, XFS, F2FS
+  and tmpfs a look compares size, modification time, change time and file
+  number, and a save escapes it only within the same clock tick (some
+  milliseconds) as the look. On all others -- FAT, exFAT, NTFS, ZFS, overlayfs,
+  NFS, SMB, squashfs, ISO 9660, every FUSE driver -- numbers and change times
+  are not relied on: a save that keeps the size and puts the time back is not
+  noticed. A file changed less than 2 s before its copy (FAT counts in steps
+  of 2 s) is compared by content there.
+- **A program that keeps a file mapped into memory** (databases, some editors
+  and virtual machines) can go on writing to it without the time changing,
+  until the system has written the pages out, which can take half a minute.
+  Such a write after the copy is not noticed. Close the program first.
+- **Another hard link of the same file**: once the job has removed one name,
+  the change time says nothing about the others, only size, time and number.
+- **Hard links are read again on those other drives**: each is compared with the copy
   before it is linked, which costs as much as copying it.
 - **A plain copy does not say that a file changed after it was copied**, as
   before.

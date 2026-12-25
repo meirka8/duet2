@@ -7,6 +7,7 @@
 //! oracle is the same everywhere: whatever content there ever was is still
 //! somewhere, and a name that was left behind is in the report.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,10 +47,10 @@ type Action = Box<dyn FnOnce() + Send>;
 struct MeanwhileFs {
     numbers: Numbers,
     looks: AtomicU64,
-    /// `(moment, what then happens)`, once: `read <name>` (its content was
+    /// `(moment, what then happens)`, one after the other: `read <name>` (its content was
     /// copied), `made <name>` (the copy, link or symlink has its name),
-    /// each just after.
-    meanwhile: Mutex<Option<(String, Action)>>,
+    /// `hash <name>` (it was opened to be compared), each just after.
+    meanwhile: Mutex<VecDeque<(String, Action)>>,
     /// Every moment, in order: which copy of a batch comes first is not
     /// fixed.
     moments: Arc<Mutex<Vec<String>>>,
@@ -62,14 +63,16 @@ impl MeanwhileFs {
         MeanwhileFs {
             numbers,
             looks: AtomicU64::new(1 << 40),
-            meanwhile: Mutex::new(None),
+            meanwhile: Mutex::default(),
             moments: Arc::default(),
             stuck: Mutex::new(Vec::new()),
         }
     }
 
+    /// After what was asked for before.
     fn then(self, moment: &str, action: impl FnOnce() + Send + 'static) -> MeanwhileFs {
-        *self.meanwhile.lock().unwrap() = Some((moment.to_string(), Box::new(action)));
+        let next = (moment.to_string(), Box::new(action) as Action);
+        self.meanwhile.lock().unwrap().push_back(next);
         self
     }
 
@@ -77,9 +80,11 @@ impl MeanwhileFs {
         let moment = format!("{what} {}", p.inner().file_name().unwrap_or_default());
         self.moments.lock().unwrap().push(moment.clone());
         let mut meanwhile = self.meanwhile.lock().unwrap();
-        if meanwhile.as_ref().is_some_and(|(at, _)| *at == moment) {
-            let (_, action) = meanwhile.take().unwrap();
-            action();
+        let next = meanwhile.pop_front_if(|(at, _)| *at == moment);
+        drop(meanwhile);
+        if let Some((_, action)) = next {
+            // (It may block.)
+            tokio::task::block_in_place(action);
         }
     }
 
@@ -124,7 +129,9 @@ impl FileSystem for MeanwhileFs {
         LocalFs.volume_stats(p).await
     }
     async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
-        LocalFs.open_read(p).await
+        let opened = LocalFs.open_read(p).await;
+        self.reached("hash", p);
+        opened
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
         LocalFs.open_write(p, o).await
@@ -600,6 +607,9 @@ fn a_rerun_removes_only_what_is_still_what_was_copied() {
             }
             // The comparison; the removal waited for it.
             assert_eq!(report.errors.len(), changed.iter().count(), "{context}");
+            for error in &report.errors {
+                assert!(error.message.contains("Move it again"), "{error:?}");
+            }
             for name in ["a", "b", "single", "link"] {
                 let there = moved.from(name).symlink_metadata().is_ok();
                 assert_eq!(
@@ -609,6 +619,392 @@ fn a_rerun_removes_only_what_is_still_what_was_copied() {
                 );
             }
         }
+    }
+}
+
+/// Saved while it is compared with its copy, which takes minutes for a big
+/// file: what was compared is not what would be removed.
+#[test]
+fn a_source_saved_while_it_is_compared_stays() {
+    for rerun in [false, true] {
+        for name in ["a", "b", "single"] {
+            // (What is saved can be older, as after `cp -p`.)
+            let context = format!("{name}, re-run {rerun}");
+            let moved = Move::of(&["a", "b"], Some("single"));
+            let mut plan = moved.plan(&LocalFs, false);
+            let (at, touched) = (moved.from(name), moved.from(name));
+            let fs = MeanwhileFs::new(Numbers::Kept);
+            let hashed = format!("hash {name}");
+            let save = move || {
+                change(&at, Change::Saved);
+                set_mtime(&at, 1_200_000_000);
+            };
+            let fs = if rerun {
+                *fs.stuck.lock().unwrap() = vec!["a", "b", "single"];
+                let report = moved.run(fs, plan.clone());
+                plan = plan_from_report(&plan, &report);
+                MeanwhileFs::new(Numbers::Changing).then(&hashed, save)
+            } else {
+                // Touched, so that it is compared, and then saved.
+                let made = if name == "b" { "made b" } else { "made single" };
+                fs.then(made, move || set_mtime(&touched, 1_100_000_000))
+                    .then(&hashed, save)
+            };
+            let report = run_job(
+                Arc::new(fs),
+                &moved.world.state,
+                RESUME_JOB,
+                JobKind::Move,
+                plan,
+                1,
+            );
+            nothing_lost(&moved, &context);
+            // (`a` and `b` are touched as one.)
+            assert!(moved.from(name).exists(), "{context}: {report:?}");
+            assert_eq!(report.skipped.len(), 1, "{context}: {report:?}");
+        }
+    }
+}
+
+/// The same while a resume is prepared, which compares what is still to be
+/// removed as well.
+#[test]
+fn a_source_saved_while_a_resume_compares_it_stays() {
+    let moved = Move::of(&["a"], Some("single"));
+    let plan = moved.plan(&LocalFs, false);
+    let is_removal = |step: &Step| matches!(step, Step::Remove { .. });
+    let removal = plan.steps.iter().position(is_removal).unwrap();
+    let spec = ChildSpec {
+        kind: JobKind::Move,
+        plan,
+        backend: Backend::Local,
+        concurrency: 1,
+        job_id: JOB,
+        state_dir: moved.world.state.clone(),
+        linger: false,
+    };
+    crash_at(
+        &moved.world,
+        &spec,
+        &format!("step.before_effect@{removal}"),
+    );
+    // (A copy made just now would be read again anyway.)
+    set_mtime(&moved.to("single"), 1_100_000_000);
+    let report = moved.world.scan(JOB).unwrap();
+    let at = moved.from("single");
+    let fs = MeanwhileFs::new(Numbers::Changing).then("hash single", move || {
+        change(&at, Change::Saved);
+        set_mtime(&at, 1_200_000_000);
+    });
+    let resume = block_on(duet_ops::prepare_resume(&fs, &report)).unwrap();
+    assert!(fs.meanwhile.lock().unwrap().is_empty());
+    let state = &moved.world.state;
+    let report = run_job(
+        Arc::new(fs),
+        state,
+        RESUME_JOB,
+        JobKind::Move,
+        resume.plan,
+        1,
+    );
+    nothing_lost(&moved, "while a resume compared");
+    assert!(moved.from("single").exists(), "{report:?}");
+    assert!(!moved.from("a").exists(), "{report:?}");
+}
+
+/// A journal of an older version: a removal that does not say what it relies
+/// on.
+#[test]
+fn a_move_removes_nothing_whose_copy_it_does_not_know() {
+    let moved = Move::of(&["a"], None);
+    let step = Step::Remove {
+        target: vp(&moved.from("a")),
+        mode: duet_ops::RemoveMode::File,
+        depends_on: None,
+    };
+    let plan = Plan::new(vec![step], PlanOptions::default());
+    let report = moved.run(MeanwhileFs::new(Numbers::Kept), plan);
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert!(moved.from("a").exists());
+}
+
+/// A save that leaves size and time as they were: on a drive that counts in
+/// steps of 2 s if it comes right after the last one, elsewhere if the time
+/// is put back, which the change time shows.
+#[test]
+fn a_save_with_the_old_size_and_time_is_noticed() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    for numbers in [Numbers::Changing, Numbers::One, Numbers::Kept] {
+        for how in [Change::Saved, Change::InPlace] {
+            let moved = Move::of(&["a"], None);
+            let time = if numbers == Numbers::Kept {
+                1_000_000_000
+            } else {
+                now()
+            };
+            set_mtime(&moved.from("a"), time);
+            if numbers == Numbers::Kept {
+                old_enough(&moved.from("a"));
+            }
+            let plan = moved.plan(&LocalFs, false);
+            let at = moved.from("a");
+            let fs = MeanwhileFs::new(numbers).then("made a", move || {
+                change(&at, how);
+                set_mtime(&at, time);
+            });
+            let report = moved.run(fs, plan);
+            let context = format!("{numbers:?} {how:?}");
+            nothing_lost(&moved, &context);
+            moved.assert_only_left(&report, Some("a"), &context);
+        }
+    }
+}
+
+/// Until a file was last changed long enough ago for its times to tell (50 ms
+/// on this machine's filesystems).
+fn old_enough(at: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::{Duration, SystemTime};
+    let meta = std::fs::symlink_metadata(at).unwrap();
+    let changed = Duration::new(meta.ctime() as u64, meta.ctime_nsec() as u32);
+    let then = SystemTime::UNIX_EPOCH + changed + Duration::from_millis(60);
+    while SystemTime::now() < then {
+        std::thread::yield_now();
+    }
+}
+
+/// Files nobody touched are not read again, although each link the job
+/// removes changes the others' change time.
+#[test]
+fn what_nobody_touched_is_not_read_again() {
+    for numbers in [Numbers::Kept, Numbers::Changing] {
+        let names: Vec<String> = (0..20).map(|i| format!("link{i:02}")).collect();
+        let names: Vec<&str> = match numbers {
+            Numbers::Kept => names.iter().map(String::as_str).collect(),
+            // (There each link is compared before it is made.)
+            _ => vec!["a"],
+        };
+        let moved = Move::of(&names, Some("single"));
+        old_enough(&moved.from("single"));
+        let plan = moved.plan(&LocalFs, false);
+        let fs = MeanwhileFs::new(numbers);
+        let moments = Arc::clone(&fs.moments);
+        let report = moved.run(fs, plan);
+        moved.assert_only_left(&report, None, "untouched");
+        let moments = moments.lock().unwrap();
+        let read = moments.iter().filter(|m| m.starts_with("hash")).count();
+        assert_eq!(read, 0, "{numbers:?}: {moments:?}");
+    }
+}
+
+/// A symlink pointed at a name of the same length, or replaced by a file as
+/// long as its text, before "Re-run failed".
+#[test]
+fn a_rerun_compares_symlinks_by_their_text() {
+    for file in [false, true] {
+        let mut moved = Move::of(&["a"], None);
+        let link = moved.from("link");
+        std::os::unix::fs::symlink("release-1", &link).unwrap();
+        moved.sources.push(link.clone());
+        let plan = moved.plan(&LocalFs, false);
+        let fs = MeanwhileFs::new(Numbers::Kept);
+        *fs.stuck.lock().unwrap() = vec!["link"];
+        let report = moved.run(fs, plan.clone());
+        std::fs::remove_file(&link).unwrap();
+        if file {
+            write_file(&link, b"9 letters");
+        } else {
+            std::os::unix::fs::symlink("release-2", &link).unwrap();
+        }
+        let plan = plan_from_report(&plan, &report);
+        let fs = Arc::new(LocalFs);
+        let report = run_job(fs, &moved.world.state, RESUME_JOB, JobKind::Move, plan, 1);
+        assert_eq!(report.errors.len(), 1, "file {file}: {report:?}");
+        assert!(link.symlink_metadata().is_ok(), "file {file}: {report:?}");
+    }
+}
+
+/// Killed and resumed three times, and in one of the gaps a file is saved:
+/// before a resume is decided, or after, before its job runs.
+#[test]
+fn a_save_between_any_two_resumes_is_never_lost() {
+    const KILLS: usize = 3;
+    for name in ["a", "b", "single"] {
+        for gap in 0..2 * KILLS {
+            let context = format!("{name} in gap {gap}");
+            let moved = Move::of(&["a", "b"], Some("single"));
+            let mut plan = moved.plan(&LocalFs, false);
+            for kill in 0..KILLS {
+                // Before the first removal that is still wanted.
+                let removal = plan.steps.iter().position(|step| {
+                    matches!(step, Step::Remove { target, .. } if *target != vp(&moved.from(name)))
+                });
+                let spec = ChildSpec {
+                    kind: JobKind::Move,
+                    plan,
+                    backend: Backend::Local,
+                    concurrency: 1,
+                    job_id: JOB + kill as u64,
+                    state_dir: moved.world.state.clone(),
+                    linger: false,
+                };
+                let at = format!("step.before_effect@{}", removal.unwrap());
+                crash_at(&moved.world, &spec, &at);
+                if gap == 2 * kill {
+                    change(&moved.from(name), Change::Saved);
+                }
+                let report = moved.world.scan(JOB + kill as u64).unwrap();
+                let resume = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+                if gap == 2 * kill + 1 {
+                    change(&moved.from(name), Change::Saved);
+                }
+                plan = resume.plan;
+            }
+            let state = &moved.world.state;
+            let report = run_job(Arc::new(LocalFs), state, 90, JobKind::Move, plan, 1);
+            nothing_lost(&moved, &context);
+            for source in &moved.sources {
+                let kept = source.ends_with(name);
+                assert_eq!(source.exists(), kept, "{context}: {report:?}");
+            }
+        }
+    }
+}
+
+/// A resumed delete is no move: it deletes what it was asked to, also when
+/// that has changed since.
+#[test]
+fn a_resumed_delete_deletes_a_file_that_changed() {
+    use duet_ops::RemoveMode;
+    let moved = Move::of(&["a"], Some("single"));
+    let remove = |name: &str| Step::Remove {
+        target: vp(&moved.from(name)),
+        mode: RemoveMode::File,
+        depends_on: None,
+    };
+    let steps = vec![remove("a"), remove("single")];
+    let kind = JobKind::Delete { permanent: true };
+    let spec = ChildSpec {
+        kind,
+        plan: Plan::new(steps, PlanOptions::default()),
+        backend: Backend::Local,
+        concurrency: 1,
+        job_id: JOB,
+        state_dir: moved.world.state.clone(),
+        linger: false,
+    };
+    crash_at(&moved.world, &spec, "step.before_effect@1");
+    let report = moved.world.scan(JOB).unwrap();
+    let resume = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+    change(&moved.from("single"), Change::Saved);
+    let state = &moved.world.state;
+    let report = run_job(Arc::new(LocalFs), state, RESUME_JOB, kind, resume.plan, 1);
+    assert!(report.skipped.is_empty(), "{report:?}");
+    assert!(!moved.from("single").exists(), "{report:?}");
+}
+
+/// Killed at every point of a link that has become a copy.
+#[test]
+fn a_kill_while_a_link_is_being_copied_loses_nothing() {
+    let points = [
+        "step.before_effect",
+        "copy.mid_write",
+        "copy.before_publish",
+        "step.after_effect",
+    ];
+    for point in points {
+        for overwrite in [false, true] {
+            let context = format!("{point}, overwrite {overwrite}");
+            let moved = Move::of(&["a", "b"], None);
+            let mut plan = moved.plan(&LocalFs, false);
+            if overwrite {
+                plan.options.default_conflict = duet_ops::ConflictPolicy::Overwrite;
+            }
+            // (Long enough to be written in parts.)
+            let saved = vec![b'n'; 3 << 20];
+            std::fs::remove_file(moved.from("b")).unwrap();
+            write_file(&moved.from("b"), &saved);
+            let is_link = |step: &Step| matches!(step, Step::Link { .. });
+            let link = plan.steps.iter().position(is_link).unwrap();
+            let spec = ChildSpec {
+                kind: JobKind::Move,
+                plan,
+                backend: Backend::Buffered,
+                concurrency: 1,
+                job_id: JOB,
+                state_dir: moved.world.state.clone(),
+                linger: false,
+            };
+            crash_at(&moved.world, &spec, &format!("{point}@{link}"));
+            assert!(moved.from("b").exists(), "{context}");
+            let report = moved.world.scan(JOB).unwrap();
+            let resumed = crate::harness::resume(&moved.world, Backend::Local, &report);
+            let contents = moved.contents();
+            for content in [OLD, &saved[..]] {
+                assert!(contents.iter().any(|c| c == content), "{context}");
+            }
+            let left = std::fs::read_dir(moved.world.far()).unwrap();
+            let partials = left.filter(|e| crate::model::is_partial(&e.as_ref().unwrap().path()));
+            assert_eq!(partials.count(), 0, "{context}");
+            // What stayed is in the report.
+            let report = resumed.report.unwrap();
+            let told = report.skipped.len() + report.errors.len();
+            if moved.from("b").exists() {
+                assert!(told > 0, "{context}: {report:?}");
+            } else {
+                assert_eq!(std::fs::read(moved.to("b")).unwrap(), saved, "{context}");
+            }
+        }
+    }
+}
+
+/// The bytes of a link that has become a copy are in no total.
+#[test]
+fn a_link_that_is_copied_does_not_count_more_than_everything() {
+    use duet_ops::{ExecutionControl, JobEvent, JobId, Journal};
+    let moved = Move::of(&["a", "b"], None);
+    let plan = moved.plan(&LocalFs, false);
+    let totals = plan.totals;
+    write_file(&moved.from("b.new"), &vec![b'n'; 5 << 20]);
+    std::fs::rename(moved.from("b.new"), moved.from("b")).unwrap();
+    let journal = Journal::open(JobId(JOB), &moved.world.state).unwrap();
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let control = ExecutionControl::new();
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let taken = Arc::clone(&samples);
+    // With all of `b` written, until the progress was told twice more.
+    let fs = MeanwhileFs::new(Numbers::Kept).then("made b", move || {
+        while seen.try_recv().is_ok() {}
+        while taken.lock().unwrap().len() < 2 {
+            if let Some(JobEvent::Progress { snapshot, .. }) = seen.blocking_recv() {
+                taken.lock().unwrap().push(snapshot);
+            }
+        }
+    });
+    let job = duet_ops::execute(
+        Arc::new(fs),
+        JobId(JOB),
+        JobKind::Move,
+        plan,
+        journal,
+        1,
+        events,
+        control,
+        None,
+    );
+    block_on(async { tokio::spawn(job).await.unwrap() });
+    assert!(!moved.from("b").exists());
+    let samples = samples.lock().unwrap();
+    assert_eq!(samples.len(), 2);
+    for sample in samples.iter() {
+        assert_eq!(sample.bytes_done, totals.bytes, "{sample:?}");
     }
 }
 
@@ -658,7 +1054,11 @@ fn a_move_killed_before_its_link_and_resumed_loses_no_content() {
                 (None, _) => moved.assert_only_left(&report, None, &context),
                 // The resume saw it: no link to what was copied from the name.
                 (Some(_), false) => assert!(told > 0, "{context}: {report:?}"),
-                (Some("a"), true) => moved.assert_only_left(&report, Some("a"), &context),
+                // The comparison failed, and the removal waited for it.
+                (Some("a"), true) => {
+                    assert_eq!(report.errors.len(), 1, "{context}: {report:?}");
+                    assert!(moved.from("a").exists() && !moved.from("b").exists());
+                }
                 (Some(_), true) => assert!(!moved.from("a").exists(), "{context}: {report:?}"),
             }
             // Nor does "Re-run failed" remove what the resume left.
