@@ -206,12 +206,7 @@ impl Vfs {
         let mut leases = Vec::new();
         for id in mounts {
             let mut lease = self.table().mount_with(id, holder, options.clone()).await?;
-            let mut current = self.table().refresh(&lease).await?;
-            if let Some((id, serial)) = lease.unsettled() {
-                self.table().retire_inner(&id, Some(serial));
-                current = false;
-            }
-            if !current {
+            if !self.table().refresh_for_job(&lease).await? {
                 lease = self
                     .table()
                     .mount_with(lease.id(), holder, options.clone())

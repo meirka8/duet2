@@ -1693,6 +1693,8 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
     // The newest version stored *and* retired, and the lock writers take.
     let settled = Arc::new(AtomicUsize::new(0));
     let writer = Arc::new(tokio::sync::Mutex::new(0u64));
+    // How many versions somebody began to store, and how many are stored.
+    let puts = Arc::new([const { AtomicUsize::new(0) }; 2]);
 
     let shown = async |lease: &MountLease, p: &VPath| -> usize {
         let text = read(lease.fs().as_ref(), p).await;
@@ -1701,7 +1703,7 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
     let mut tasks = Vec::new();
     for t in 0..TASKS {
         let (w, outer, inner) = (w.clone(), outer.clone(), inner.clone());
-        let (settled, writer) = (settled.clone(), writer.clone());
+        let (settled, writer, puts) = (settled.clone(), writer.clone(), puts.clone());
         tasks.push(tokio::spawn(async move {
             let mut rng = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t + 1) | 1;
             let mut held: Option<(VPath, MountLease, usize)> = None;
@@ -1714,7 +1716,9 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
                     0 => {
                         let mut n = writer.lock().await;
                         *n += 1;
+                        puts[0].fetch_add(1, Ordering::SeqCst);
                         w.remote.put("/o.zip", &version(*n));
+                        puts[1].fetch_add(1, Ordering::SeqCst);
                         w.table.retire(outer.mount());
                         settled.store(*n as usize, Ordering::SeqCst);
                     }
@@ -1735,9 +1739,14 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
                         let at_least = settled.load(Ordering::SeqCst);
                         // Written while it was copied: once more.
                         let lease = loop {
+                            let stored = puts[1].load(Ordering::SeqCst);
                             match w.table.mount(p.mount(), "tab").await {
                                 Ok(lease) => break lease,
-                                Err(e) => assert_eq!(e.kind(), ErrorKind::Retryable, "{e}"),
+                                Err(e) => {
+                                    assert_eq!(e.kind(), ErrorKind::Retryable, "{e}");
+                                    let begun = puts[0].load(Ordering::SeqCst);
+                                    assert!(begun > stored, "nobody wrote: {e}");
+                                }
                             }
                         };
                         let got = shown(&lease, p).await;
@@ -1832,6 +1841,12 @@ async fn a_container_changed_while_it_was_opened_is_vouched_for_by_nobody() {
             while_parsed,
             false,
         ),
+        (
+            "parsed, asked for again, shown",
+            in_place,
+            while_parsed,
+            false,
+        ),
         ("another file copied", copied, other_opened, false),
         ("written while it was copied", copied, while_copied, false),
     ] {
@@ -1874,7 +1889,18 @@ async fn a_container_changed_while_it_was_opened_is_vouched_for_by_nobody() {
         }
         if let Some(shown) = shown {
             // The file is as it was found, but this mount is not to be had.
+            // Only who asks for it has it read again.
             assert!(w.table.is_current(&shown).await.unwrap());
+            assert!(w.table.refresh(&shown).await.unwrap());
+            if what.contains("asked") {
+                assert!(!w.table.refresh_asked(&shown).await.unwrap());
+                let anew = w.table.mount(id.mount(), "tab").await.unwrap();
+                assert!(w.table.refresh_asked(&anew).await.unwrap());
+                vfs.pinned([anew]).await.unwrap();
+                // One that shows the retired mount does not disturb it.
+                assert!(!w.table.refresh_asked(&shown).await.unwrap());
+                continue;
+            }
             let options = MountOptions::default();
             let pinned = vfs.pin([id.mount()], "job", options).await.unwrap();
             assert!(pinned.pins()[0].container().unwrap().changed.is_some());

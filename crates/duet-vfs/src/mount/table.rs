@@ -751,7 +751,7 @@ impl MountTable {
                 // any more. Before the gate, which would be retired along.
                 // If it cannot be looked at, the open says so if it matters.
                 let around = outwards(parent.mount());
-                let _ = self.retire_changed(around, true).await;
+                let _ = self.retire_changed(around, true, false).await;
                 // Single flight: one open per mount at a time; later
                 // callers find it live once the first finishes.
                 let gate = self
@@ -804,7 +804,7 @@ impl MountTable {
 
         let parent_lease = self.mount_inner(parent.mount(), "child", options).await?;
         let parent_fs = parent_lease.fs().clone();
-        let meta = parent_fs.stat(parent, true).await?;
+        let meta = parent_fs.stat_fresh(parent).await?;
         if !meta.kind.is_file() {
             return Err(with_parent(VfsError::new(
                 ErrorKind::Conflict,
@@ -895,8 +895,8 @@ impl MountTable {
             fingerprint.drifts = ctime_drifts(parent_fs.as_ref(), parent, &now).await?;
         }
         if look_again {
-            let same = is_unchanged(&parent_lease, parent, &fingerprint).await;
-            settled &= same.is_ok_and(|same| same);
+            // No answer is not a changed file.
+            settled &= is_unchanged(&parent_lease, parent, &fingerprint).await?;
         }
         // The open is over: the mount does not report to its opener, nor
         // can that one cancel what others may share by now.
@@ -972,7 +972,7 @@ impl MountTable {
         opened: &Fingerprint,
         gate: &Gate,
     ) {
-        let current = match self.freshness(parent, false).await {
+        let current = match self.freshness(parent, false, false).await {
             Ok(Freshness::Current) => {
                 let now = parent.fs().stat(container, true).await;
                 now.is_ok_and(|meta| opened.matches(&meta))
@@ -1015,7 +1015,7 @@ impl MountTable {
     /// The container's `stat` error: `NotFound` when it was deleted or
     /// renamed, `Retryable` / `Permission` when it cannot be looked at now.
     pub async fn is_current(&self, lease: &MountLease) -> Result<bool> {
-        let found = self.freshness(lease, false).await?;
+        let found = self.freshness(lease, false, false).await?;
         Ok(matches!(found, Freshness::Current))
     }
 
@@ -1045,7 +1045,7 @@ impl MountTable {
     }
 
     /// [`Self::retire`], only while the live entry of `id` is `serial`.
-    pub(super) fn retire_inner(&self, id: &MountId, serial: Option<u64>) -> bool {
+    fn retire_inner(&self, id: &MountId, serial: Option<u64>) -> bool {
         let mut remains = Remains::default();
         let was_open = {
             let mut st = self.inner.lock();
@@ -1087,10 +1087,45 @@ impl MountTable {
     /// container changed yet again since; then that one is retired too, and
     /// an open still in progress is only shared if what it read is current.
     ///
+    /// For checks that nobody asked for (a file watch, say): an archive that
+    /// did not hold still while it was opened is not read again for that
+    /// alone ([`Self::refresh_asked`]).
+    ///
     /// # Errors
     /// As [`Self::is_current`]; nothing is retired then.
     pub async fn refresh(&self, lease: &MountLease) -> Result<bool> {
-        match self.freshness(lease, false).await? {
+        self.refresh_inner(lease, false).await
+    }
+
+    /// [`Self::refresh`] because the user asked for it: a mount whose
+    /// container did not hold still while it was opened is retired too, even
+    /// if the container is now as it was found. No job reads from such a one
+    /// ([`super::Vfs::pinned`]).
+    ///
+    /// # Errors
+    /// As for [`Self::refresh`].
+    pub async fn refresh_asked(&self, lease: &MountLease) -> Result<bool> {
+        let current = self.refresh_inner(lease, false).await?;
+        Ok(!self.retire_unsettled(&lease.id) && current)
+    }
+
+    /// [`Self::refresh_asked`] for a job: a server is asked anew
+    /// ([`FileSystem::stat_fresh`]).
+    pub(super) async fn refresh_for_job(&self, lease: &MountLease) -> Result<bool> {
+        let current = self.refresh_inner(lease, true).await?;
+        Ok(!self.retire_unsettled(&lease.id) && current)
+    }
+
+    /// Retires what is live of `id` and the archives around it from the
+    /// outermost one that did not hold still while it was opened.
+    fn retire_unsettled(&self, id: &MountId) -> bool {
+        let live = outwards(id).find_map(|m| self.inner.lease_live(m, "check"));
+        let unsettled = live.and_then(|lease| lease.unsettled());
+        unsettled.is_some_and(|(id, serial)| self.retire_inner(&id, Some(serial)))
+    }
+
+    async fn refresh_inner(&self, lease: &MountLease, fresh: bool) -> Result<bool> {
+        match self.freshness(lease, false, fresh).await? {
             Freshness::Current => return Ok(true),
             Freshness::Changed { id, serial } => {
                 self.retire_inner(&id, Some(serial));
@@ -1104,7 +1139,8 @@ impl MountTable {
                         gate.recheck.store(true, Ordering::SeqCst);
                     }
                 }
-                self.retire_changed(outwards(&lease.id), false).await?;
+                self.retire_changed(outwards(&lease.id), false, fresh)
+                    .await?;
             }
         }
         Ok(false)
@@ -1112,14 +1148,16 @@ impl MountTable {
 
     /// Checks the first of `ids` (innermost first) that is live, and
     /// retires the outermost container on the way to it that changed.
-    /// `only_read` as for [`Self::freshness`].
+    /// `only_read` and `fresh` as for [`Self::freshness`].
     async fn retire_changed(
         &self,
         mut ids: impl Iterator<Item = &MountId> + Send,
         only_read: bool,
+        fresh: bool,
     ) -> Result<()> {
         if let Some(lease) = ids.find_map(|m| self.inner.lease_live(m, "check"))
-            && let Freshness::Changed { id, serial } = self.freshness(&lease, only_read).await?
+            && let Freshness::Changed { id, serial } =
+                self.freshness(&lease, only_read, fresh).await?
         {
             self.retire_inner(&id, Some(serial));
         }
@@ -1128,8 +1166,14 @@ impl MountTable {
 
     /// Compares the containers on the way to `lease` with what was opened;
     /// with `only_read`, only those that reads through it still open: not
-    /// one that was copied, nor anything around that.
-    async fn freshness(&self, lease: &MountLease, only_read: bool) -> Result<Freshness> {
+    /// one that was copied, nor anything around that. `fresh`: with
+    /// [`FileSystem::stat_fresh`].
+    async fn freshness(
+        &self,
+        lease: &MountLease,
+        only_read: bool,
+        fresh: bool,
+    ) -> Result<Freshness> {
         if is_ui_thread() {
             return Err(fatal(
                 "archives are checked on the core runtime, never on the UI thread".to_string(),
@@ -1176,7 +1220,10 @@ impl MountTable {
         }
         // Outermost first: below a changed container nothing means much.
         for (id, serial, opened, fs, container) in levels.into_iter().rev() {
-            let meta = fs.stat(&container, true).await?;
+            let meta = match fresh {
+                true => fs.stat_fresh(&container).await?,
+                false => fs.stat(&container, true).await?,
+            };
             if !opened.matches(&meta) {
                 return Ok(Freshness::Changed { id, serial });
             }
@@ -1587,12 +1634,6 @@ impl MountLease {
     /// that file or fails; if the file was being changed while it was
     /// opened that is not certain, and a job is refused it
     /// ([`super::Vfs::pinned`]). `None` for a root mount. No I/O.
-    ///
-    /// The stamp only has a ctime that can tell a rewrite which put the
-    /// modification time back, or it would be taken for the
-    /// [`duet_types::ContainerMatch::Same`]. One that is equal to the
-    /// modification time is left out: FAT has no other (nor has exFAT after
-    /// a remount, nor sshfs), and there it follows a time that is put back.
     pub fn container(&self) -> Option<ContainerStamp> {
         let st = self.inner.lock();
         let (id, entry) = self.levels(&st).last()?;
@@ -1604,10 +1645,9 @@ impl MountLease {
             ino: was.ino,
             created: entry.created,
             modified: was.modified,
-            changed: was.changed.filter(|t| {
-                let says_something = *t != Timestamp::EPOCH && was.modified != Some(*t);
-                says_something && entry.settled && !was.drifts
-            }),
+            changed: was
+                .changed
+                .filter(|t| *t != Timestamp::EPOCH && entry.settled && !was.drifts),
         })
     }
 

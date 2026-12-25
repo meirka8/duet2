@@ -2103,7 +2103,7 @@ size, modification time, ctime, device and inode are the same.
   unnoticed**, by a job at a member's end too: FAT keeps one time for both,
   so nothing tells the old version from the new (exFAT is the same once the
   drive was mounted again, and so is sshfs). A job that is resumed compares
-  each member's size and time there (`ContainerStamp` has no ctime then).
+  each member's size and time there (`ContainerStamp::compare`).
 - **Writes through a memory mapping made before the archive was opened can go
   unnoticed**: the kernel moves the times when a page is written to for the
   first time, not for each write after that. A job can then copy a member
@@ -2118,6 +2118,9 @@ size, modification time, ctime, device and inode are the same.
   once nothing writes to it". A remote file that shows another modification
   time at every look can be browsed, but no job reads from it; it has to be
   copied to this computer first.
+- **A drive cannot be ejected while a job copies out of an archive on it**,
+  also while the job is paused: it keeps the archive open. (From the step on
+  in which F5 copies out of archives, T-6.1.10.)
 - **A member that is being read in a panel or the viewer when its archive is
   rewritten in place can show bytes of both versions**, unless the format's
   own checksum notices. A job looks at the archive again at each member's

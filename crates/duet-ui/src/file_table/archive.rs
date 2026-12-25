@@ -812,7 +812,7 @@ impl FileTable {
             #[cfg(test)]
             super::listing_gate::pass(&gate).await;
             let started = std::time::Instant::now();
-            let result = archives.refresh(&lease, &at, device).await;
+            let result = archives.refresh(&lease, &at, device, asked).await;
             let _ = tx.send((result, started.elapsed()));
         });
         cx.spawn(async move |this, cx| {

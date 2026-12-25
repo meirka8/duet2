@@ -634,6 +634,9 @@ struct DriveState {
     /// Looks fail, or get no answer at all.
     failing: AtomicBool,
     silent: AtomicBool,
+    /// What the system remembers of the file on a server, until it is asked
+    /// anew.
+    remembered: Mutex<Option<Metadata>>,
     /// Added to the number of every file.
     renumbered: AtomicU64,
     /// What another program does before the look with this number.
@@ -743,16 +746,19 @@ impl FileSystem for Drive {
         if self.0.silent.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
-        if self.0.failing.load(Ordering::SeqCst) {
-            let e = VfsError::new(ErrorKind::Retryable, "no answer from the drive");
-            return Err(Box::new(e.with_path(p.clone())));
-        }
         let n = self.0.looks.fetch_add(1, Ordering::SeqCst);
         let mut hooks = std::mem::take(&mut *self.0.at_look.lock().unwrap());
         for (_, hook) in hooks.extract_if(.., |(at, _)| *at == n) {
             hook();
         }
         self.0.at_look.lock().unwrap().append(&mut hooks);
+        if self.0.failing.load(Ordering::SeqCst) {
+            let e = VfsError::new(ErrorKind::Retryable, "no answer from the drive");
+            return Err(Box::new(e.with_path(p.clone())));
+        }
+        if let Some(m) = &*self.0.remembered.lock().unwrap() {
+            return Ok(m.clone());
+        }
         let mut m = LocalFs.stat(p, follow).await?;
         m.ino = m.ino.map(|i| i + self.0.renumbered.load(Ordering::SeqCst));
         if self.0.fat.load(Ordering::SeqCst) {
@@ -762,6 +768,10 @@ impl FileSystem for Drive {
             m.modified = Some(duet_types::Timestamp::new(n as i64, 0));
         }
         Ok(m)
+    }
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        *self.0.remembered.lock().unwrap() = None;
+        self.stat(p, true).await
     }
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         LocalFs.volume_stats(p).await
@@ -1098,6 +1108,55 @@ async fn a_failed_look_is_not_the_end() {
     assert_eq!(v, X);
 }
 
+/// The drive does not answer the last look of an opening. That fails, and
+/// does not leave a mount that no job may read.
+#[tokio::test]
+async fn an_opening_without_its_last_look_fails() {
+    let mut last = 0;
+    for fails in [false, true] {
+        let job = Job::new(&KINDS[1], Place::OnDisk, &[("a", X)]);
+        let drive = Drive::default();
+        job.on(&drive);
+        if fails {
+            let state = Arc::downgrade(&drive.0);
+            let hook: Hook = Box::new(move || {
+                let state = state.upgrade().unwrap();
+                state.failing.store(true, Ordering::SeqCst);
+            });
+            drive.0.at_look.lock().unwrap().push((last, hook));
+        }
+        let opened = job.w.table.mount(job.root.mount(), "tab").await;
+        if fails {
+            let e = opened.map(|_| ()).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Retryable, "{e}");
+            assert!(e.message().contains("no answer"), "{e}");
+            assert_eq!(job.w.table.live(), []);
+            drive.0.failing.store(false, Ordering::SeqCst);
+            let lease = job.w.table.mount(job.root.mount(), "tab").await.unwrap();
+            job.vfs.pinned([lease]).await.unwrap();
+        } else {
+            opened.unwrap();
+            last = drive.0.looks.load(Ordering::SeqCst) - 1;
+        }
+    }
+}
+
+/// The system still remembers the archive on a server as a panel opened it.
+/// For a job the server is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_does_not_go_by_what_is_remembered_of_a_server() {
+    let job = Job::new(&KINDS[1], Place::OnDisk, &[("a", X)]);
+    let drive = Drive::default();
+    job.on(&drive);
+    let shown = job.w.table.mount(job.root.mount(), "tab").await.unwrap();
+    let was = drive.stat(&local(&job.file), true).await.unwrap();
+    rewrite(&job.file, &(KINDS[1].make)(&[("a", Y)]));
+    *drive.0.remembered.lock().unwrap() = Some(was);
+    assert!(job.w.table.refresh(&shown).await.unwrap(), "a panel does");
+    let pinned = job.pin().await;
+    assert_eq!(read(&pinned, &job.at("a")).await.unwrap(), Y);
+}
+
 #[tokio::test]
 async fn a_lease_of_another_table_is_not_pinned() {
     let [here, there] = [1, 2].map(|_| Job::new(&KINDS[1], Place::OnDisk, &[("a", X)]));
@@ -1112,16 +1171,90 @@ async fn a_lease_of_another_table_is_not_pinned() {
     assert!(e.message().contains("another mount table"), "{e}");
 }
 
+/// Six archives in one, which is replaced or rewritten at every moment there
+/// is while they are pinned and read. A job may be refused, but what it gets
+/// is all of one version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_archives_in_one_are_of_one_version() {
+    let zip = &KINDS[1];
+    let version = |c: u8, copied: bool| {
+        let inner = (zip.make)(&[("m", &[c; 20_000])]);
+        let names: Vec<_> = (0..6).map(|i| format!("i{i}")).collect();
+        let files: Vec<_> = names.iter().map(|n| (n.as_str(), &inner[..])).collect();
+        match copied {
+            true => compress(Comp::Gz, &tar(&files)),
+            false => tar(&files),
+        }
+    };
+    for (copied, in_place) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (old, new) = (version(b'1', copied), version(b'2', copied));
+        // Which looks at the drive it happened before: all of them.
+        let mut moment = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let what = format!("copied {copied}, in place {in_place}, look {moment}");
+            let job = Job::new(zip, Place::OnDisk, &[]);
+            rewrite(&job.file, &old);
+            let other = job.w.dir.path().join("other");
+            std::fs::write(&other, &new).unwrap();
+            let (file, new) = (job.file.clone(), new.clone());
+            let hook: Hook = Box::new(move || match in_place {
+                true => rewrite(&file, &new),
+                false => std::fs::rename(&other, &file).unwrap(),
+            });
+            let drive = Drive::default();
+            drive.0.at_look.lock().unwrap().push((moment, hook));
+            job.on(&drive);
+            let outer = nested("tar", local(&job.file));
+            let inner = |i| nested("zip", outer.join(&format!("i{i}")).unwrap());
+            let inner: Vec<_> = (0..6).map(inner).collect();
+            let mounts = inner.iter().map(|p| p.mount());
+            let options = MountOptions::default();
+            let mut got = std::collections::BTreeSet::new();
+            match job.vfs.pin(mounts, "job", options).await {
+                Err(e) => {
+                    let kind = e.kind();
+                    let changed = ArchiveChanged::of(&e).is_some();
+                    assert!(changed || kind == ErrorKind::Retryable, "{what}: {e}");
+                    seen.insert("refused".to_owned());
+                }
+                Ok(pinned) => {
+                    for root in &inner {
+                        match read(&pinned, &root.join("m").unwrap()).await {
+                            Ok(v) => {
+                                assert_eq!(v.len(), 20_000, "{what}");
+                                got.extend(v);
+                            }
+                            Err(e) => is_changed(&what, Err(e), &job.file),
+                        }
+                    }
+                }
+            }
+            assert!(got.len() <= 1, "{what}: of two versions");
+            seen.extend(got.iter().map(|c| char::from(*c).to_string()));
+            assert_eq!(job.w.table.live(), [], "{what}");
+            drive.until(|s| s.open.load(Ordering::SeqCst) == 0).await;
+            if !drive.0.at_look.lock().unwrap().is_empty() {
+                break;
+            }
+            moment += 1;
+        }
+        assert!(moment > 20, "{moment}");
+        let all = ["1", "2", "refused"].map(String::from);
+        assert!(all.iter().all(|s| seen.contains(s)), "{seen:?}");
+    }
+}
+
 /// FAT keeps one time only. A rewrite that puts it back is not `Same`.
 #[tokio::test]
-async fn a_time_of_change_that_says_nothing_is_not_in_the_stamp() {
+async fn a_rewrite_on_fat_is_never_the_same() {
     let job = Job::new(&KINDS[1], Place::OnDisk, &[("a", X), ("b", Y)]);
     let drive = Drive::default();
     drive.0.fat.store(true, Ordering::SeqCst);
     job.on(&drive);
     let was = job.pin().await.pins()[0].container().unwrap();
     assert!(was.modified.is_some());
-    assert_eq!(was.changed, None);
+    assert_eq!(was.changed, was.modified);
     let bytes = (KINDS[1].make)(&[("a", Y), ("b", X)]);
     rewrite(&job.file, &bytes);
     let now = job.pin().await.pins()[0].container().unwrap();

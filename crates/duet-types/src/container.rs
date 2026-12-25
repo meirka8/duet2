@@ -26,7 +26,8 @@ pub struct ContainerStamp {
     #[serde(default)]
     pub modified: Option<Timestamp>,
     /// Its ctime ([`crate::Metadata::changed`]); `None` too where that
-    /// moves without a change.
+    /// moves without a change. Equal to `modified` it says less
+    /// ([`Self::compare`]).
     #[serde(default)]
     pub changed: Option<Timestamp>,
 }
@@ -49,19 +50,25 @@ impl ContainerStamp {
     /// at its path now.
     ///
     /// Only the ctime tells a rewrite that put the modification time back,
-    /// so a different one, or none, is [`ContainerMatch::Perhaps`]. So is
-    /// another device number if all else is the same, and that includes a
-    /// ctime and a time of birth: btrfs and LVM number their devices anew
-    /// at every start of the system.
+    /// so a different one, or none, is [`ContainerMatch::Perhaps`]. One that
+    /// is equal to the modification time is too: that may be a file just
+    /// written, but FAT has no other (nor has exFAT after a remount, nor
+    /// sshfs), and there it follows a time that is put back.
+    ///
+    /// Another device number is `Perhaps` as well if all else is the same,
+    /// and that includes a ctime, whatever it is equal to, and a time of
+    /// birth: btrfs and LVM number their devices anew at every start of the
+    /// system.
     pub fn compare(&self, now: &Self) -> ContainerMatch {
         let what = |s: &Self| (s.size, s.modified, s.ino, s.created);
         if self.path != now.path || what(self) != what(now) {
             return ContainerMatch::Different;
         }
         let unchanged = self.changed.is_some() && self.changed == now.changed;
+        let tells_a_rewrite = self.changed != self.modified;
         match (self.dev == now.dev, unchanged) {
-            (true, true) => ContainerMatch::Same,
-            (true, false) => ContainerMatch::Perhaps,
+            (true, true) if tells_a_rewrite => ContainerMatch::Same,
+            (true, _) => ContainerMatch::Perhaps,
             (false, true) if self.ino.is_some() && self.created.is_some() => {
                 ContainerMatch::Perhaps
             }
@@ -118,6 +125,18 @@ mod tests {
             ..stamp()
         };
         assert_eq!(was.compare(&moved), Different);
+        // Just written, or on FAT.
+        let fresh = ContainerStamp {
+            changed: stamp().modified,
+            ..stamp()
+        };
+        assert_eq!(fresh.compare(&fresh), Perhaps);
+        let restarted = ContainerStamp {
+            dev: Some(9),
+            ..fresh.clone()
+        };
+        assert_eq!(fresh.compare(&restarted), Perhaps);
+        assert_eq!(restarted.compare(&fresh), Perhaps);
         // Without a ctime nothing vouches for it, and without a time of
         // birth a number on another device says nothing.
         let mute = ContainerStamp {
