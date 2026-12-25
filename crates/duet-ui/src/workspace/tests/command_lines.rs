@@ -401,6 +401,51 @@ fn the_panel_s_keys_while_a_cd_is_on_its_way(cx: &mut TestAppContext) {
     });
 }
 
+/// A name with a line break is refused with a notice, wherever the key or
+/// command comes from: the workspace is being updated in most of them.
+#[gpui::test]
+fn a_name_with_a_line_break_is_refused(cx: &mut TestAppContext) {
+    with_lines(cx, |mut t| {
+        let odd = t.root.join("two\nlines");
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("a\nb"), "").unwrap();
+        focus_left_panel_at(t.workspace, t.vcx, &odd);
+        let table = active_table_on(t.workspace, t.vcx, PanelSide::Left);
+        wait_until(t.vcx, |vcx| {
+            table.update(vcx, |table, cx| {
+                table.select_file_by_name("a\nb", cx);
+                table.cursor_file_name(cx).as_deref() == Some("a\nb")
+            })
+        });
+        for from_the_line in [false, true] {
+            if from_the_line {
+                t.focus();
+            }
+            for key in ["ctrl-enter", "ctrl-shift-enter"] {
+                let before = t.notices();
+                t.keys(key);
+                assert_eq!(t.field(), "", "{key}");
+                assert_eq!(t.notices(), before + 1, "{key}");
+            }
+        }
+        // The last one has no row in the palette.
+        for id in [
+            "cmdline.insert_name",
+            "cmdline.insert_path",
+            "cmdline.insert_current_path",
+        ] {
+            let before = t.notices();
+            t.workspace.update_in(t.vcx, |ws, window, cx| {
+                ws.palette_target_panel = PanelSide::Left;
+                ws.dispatch_palette_command(&CommandId::new(id).unwrap(), id, window, cx);
+            });
+            t.vcx.run_until_parked();
+            assert_eq!(t.field(), "", "{id}");
+            assert_eq!(t.notices(), before + 1, "{id}");
+        }
+    });
+}
+
 /// The palette's commands for the command line run while the workspace is
 /// being updated; those that give a `cd` up ask it back.
 #[gpui::test]
