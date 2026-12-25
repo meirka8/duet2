@@ -333,7 +333,7 @@ impl Render for LinkDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
-            .child(self.link_path.element())
+            .child(self.link_path.element(cx))
             .child(
                 div()
                     .text_size(px(11.))

@@ -6,15 +6,18 @@
 //! [`NameField`] is the field for file names and paths, which may have line
 //! breaks in them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, ClipboardItem, Entity, EntityInputHandler as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 pub use gpui_component::input::*;
+
+use crate::theme::TokenPalette;
 
 /// Whether text goes on in a new line (a new paragraph, for the shaping)
 /// after `c`.
@@ -54,17 +57,17 @@ impl Codes {
         codes
     }
 
-    /// What the field holds for `text`. `None` if `text` has one of the codes
-    /// itself, which would be taken for a line break.
-    fn encode(&self, text: &str) -> Option<String> {
-        if text.contains(|c| self.0.contains(&Some(c))) {
-            return None;
+    /// What the field holds for `text`. If `text` has one of the codes itself,
+    /// which would be taken for a line break, the error is that one.
+    fn encode(&self, text: &str) -> Result<String, char> {
+        if let Some(code) = text.chars().find(|c| self.0.contains(&Some(*c))) {
+            return Err(code);
         }
         let code = |c| {
             let ix = LINE_BREAKS.iter().position(|is| *is == c)?;
             self.0[ix]
         };
-        Some(text.chars().map(|c| code(c).unwrap_or(c)).collect())
+        Ok(text.chars().map(|c| code(c).unwrap_or(c)).collect())
     }
 
     /// The text the field means when it holds `held`.
@@ -87,9 +90,15 @@ thread_local! {
 /// a text copied from the field; one that is pasted loses the line breaks
 /// around it, and its others are kept. Draw it with [`Self::element`], and
 /// read and write the text here, not through [`Self::state`].
+///
+/// A text with a noncharacter that this field uses for a line break is not
+/// taken: the field keeps what it has and says so until the next edit.
 pub struct NameField {
     state: Entity<InputState>,
     codes: Rc<Codes>,
+    /// The noncharacter for which a text was not taken.
+    refused: Rc<Cell<Option<char>>>,
+    _changes: Subscription,
 }
 
 impl NameField {
@@ -106,9 +115,20 @@ impl NameField {
                 .default_value(held)
                 .placeholder(placeholder)
         });
+        let refused = Rc::new(Cell::new(None));
+        let changes = cx.subscribe(&state, {
+            let refused = refused.clone();
+            move |_, event, _| {
+                if matches!(event, InputEvent::Change) {
+                    refused.set(None);
+                }
+            }
+        });
         Self {
             state,
             codes: Rc::new(codes),
+            refused,
+            _changes: changes,
         }
     }
 
@@ -121,17 +141,36 @@ impl NameField {
         self.codes.decode(&self.state.read(cx).value())
     }
 
-    /// A `value` with a noncharacter that this field uses for a line break is
-    /// not taken: the field keeps what it has.
-    pub fn set_value(&self, value: &str, window: &mut Window, cx: &mut App) {
-        if let Some(held) = self.codes.encode(value) {
-            self.state
-                .update(cx, |state, cx| state.set_value(held, window, cx));
-        }
+    /// Writes `value` over the text, as an edit that can be undone: the
+    /// widget's own `set_value` leaves its history as it was, and an undo then
+    /// mixes the two texts. Returns whether the field took it.
+    pub fn set_value(&self, value: &str, window: &mut Window, cx: &mut App) -> bool {
+        let held = self.codes.encode(value);
+        let taken = held.is_ok();
+        self.state.update(cx, |state, cx| match held {
+            Ok(held) => {
+                let all = 0..state.value().encode_utf16().count();
+                state.replace_text_in_range(Some(all), &held, window, cx);
+            }
+            Err(code) => {
+                self.refused.set(Some(code));
+                cx.notify();
+            }
+        });
+        taken
     }
 
-    /// The field, as wide as its parent.
-    pub fn element(&self) -> impl IntoElement + use<> {
+    /// Why the last text was not taken, until the next edit.
+    pub fn refusal(&self) -> Option<SharedString> {
+        let code = u32::from(self.refused.get()?);
+        Some(SharedString::from(format!(
+            "Not put in: this field can't hold the character U+{code:04X}."
+        )))
+    }
+
+    /// The field, as wide as its parent, with [`Self::refusal`] under it.
+    pub fn element(&self, cx: &App) -> impl IntoElement + use<> {
+        let error = TokenPalette::current(cx).color.error;
         let copy = |cut: bool| {
             let (state, codes) = (self.state.clone(), self.codes.clone());
             move |window: &mut Window, cx: &mut App| {
@@ -142,6 +181,7 @@ impl NameField {
         };
         let (copy, cut) = (copy(false), copy(true));
         let (state, codes) = (self.state.clone(), self.codes.clone());
+        let refused = self.refused.clone();
         // Before the widget's own handlers.
         div()
             .w_full()
@@ -149,9 +189,19 @@ impl NameField {
             .capture_action(move |_: &Cut, window, cx| cut(window, cx))
             .capture_action(move |_: &Paste, window, cx| {
                 cx.stop_propagation();
-                paste_into(&state, &codes, window, cx);
+                paste_into(&state, &codes, &refused, window, cx);
             })
             .child(Input::new(&self.state))
+            .when_some(self.refusal(), |this, why| {
+                this.child(
+                    div()
+                        .px_1()
+                        .text_size(px(10.))
+                        .text_color(error)
+                        .whitespace_normal()
+                        .child(why),
+                )
+            })
     }
 }
 
@@ -184,7 +234,13 @@ fn copy_from(
 }
 
 /// Pastes, unless the text has a noncharacter that the field uses.
-fn paste_into(state: &Entity<InputState>, codes: &Codes, window: &mut Window, cx: &mut App) {
+fn paste_into(
+    state: &Entity<InputState>,
+    codes: &Codes,
+    refused: &Cell<Option<char>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
         return;
     };
@@ -194,13 +250,20 @@ fn paste_into(state: &Entity<InputState>, codes: &Codes, window: &mut Window, cx
     } else {
         text.trim_matches(is_line_break)
     };
-    if let Some(held) = codes.encode(text) {
-        state.update(cx, |state, cx| state.replace(held, window, cx));
-    }
+    let held = codes.encode(text);
+    state.update(cx, |state, cx| match held {
+        Ok(held) => state.replace(held, window, cx),
+        Err(code) => {
+            refused.set(Some(code));
+            cx.notify();
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -223,7 +286,7 @@ mod tests {
         }
         assert!(LINE_BREAKS.iter().all(|c| is_line_break(*c)));
         // One the field uses is not taken for a line break.
-        assert_eq!(Codes::for_text("").encode("a\u{fdd0}"), None);
+        assert_eq!(Codes::for_text("").encode("a\u{fdd0}"), Err('\u{fdd0}'));
     }
 
     /// Every kind of line break, between text of both directions, shaped as
@@ -259,8 +322,8 @@ mod tests {
     }
 
     impl gpui::Render for Fields {
-        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-            div().child(self.name.element())
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().child(self.name.element(cx))
         }
     }
 
@@ -271,6 +334,9 @@ mod tests {
         check: impl FnOnce(&Entity<Fields>, &mut gpui::VisualTestContext),
     ) {
         cx.update(crate::init);
+        cx.update(|cx| {
+            TokenPalette::built_in(crate::theme::ThemeMode::Dark).install(cx);
+        });
         let mut fields = None;
         let (_, vcx) = cx.add_window_view(|window, cx| {
             let name = NameField::new(text, "", window, cx);
@@ -302,6 +368,57 @@ mod tests {
                 f.name.set_value("\u{2424}\n", window, cx);
             });
             assert_eq!(value(fields, vcx), "\u{2424}\n");
+        });
+    }
+
+    /// It is not taken for a line break, and the field says so until an edit.
+    #[gpui::test]
+    fn a_text_with_a_code_of_the_field_is_refused(cx: &mut gpui::TestAppContext) {
+        with_field(cx, "a\nb", |fields, vcx| {
+            let refusal = |vcx: &mut gpui::VisualTestContext| {
+                vcx.run_until_parked();
+                fields.read_with(vcx, |f, _| f.name.refusal())
+            };
+            for paste in [true, false] {
+                assert_eq!(refusal(vcx), None);
+                if paste {
+                    vcx.write_to_clipboard(ClipboardItem::new_string("p\u{fdd0}q".into()));
+                    vcx.dispatch_action(Paste);
+                } else {
+                    fields.update_in(vcx, |f, window, cx| {
+                        assert!(!f.name.set_value("p\u{fdd0}q", window, cx));
+                    });
+                }
+                assert!(refusal(vcx).is_some_and(|why| why.contains("U+FDD0")));
+                assert_eq!(value(fields, vcx), "a\nb");
+                vcx.simulate_input("c");
+                vcx.dispatch_action(Undo);
+            }
+            assert_eq!(refusal(vcx), None);
+        });
+    }
+
+    /// A text written into the field, as Tab does with a completion, is an
+    /// edit like any other: no mixture of two texts.
+    #[gpui::test]
+    fn undo_and_redo_of_a_text_written_into_the_field(cx: &mut gpui::TestAppContext) {
+        with_field(cx, "/a\nb/", |fields, vcx| {
+            vcx.simulate_input("pq");
+            fields.update_in(vcx, |f, window, cx| {
+                assert!(f.name.set_value("/\u{1d11e}\n/much longer/", window, cx));
+            });
+            vcx.simulate_input("x");
+            assert_eq!(value(fields, vcx), "/\u{1d11e}\n/much longer/x");
+            // As many as there are if the machine is slow.
+            let texts = ["/\u{1d11e}\n/much longer/", "/a\nb/pq", "/a\nb/p", "/a\nb/"];
+            for _ in 0..texts.len() {
+                vcx.dispatch_action(Undo);
+                let now = value(fields, vcx);
+                assert!(texts.contains(&now.as_str()), "{now:?}");
+            }
+            assert_eq!(value(fields, vcx), "/a\nb/");
+            (0..texts.len()).for_each(|_| vcx.dispatch_action(Redo));
+            assert_eq!(value(fields, vcx), "/\u{1d11e}\n/much longer/x");
         });
     }
 
@@ -456,30 +573,49 @@ mod tests {
         }
     }
 
-    /// The text without its difference between line breaks and signs.
-    fn look(text: &str) -> String {
-        let sign = |c| is_line_break(c) || ['\u{2424}', '\u{21b5}'].contains(&c);
-        text.replace(sign, "?")
+    /// An edit: its version, and the texts before and after it.
+    type Edits = Vec<(u32, String, String)>;
+
+    /// What a field should have. The widget undoes together what came less
+    /// than a second apart; where the test can't tell whether that was so,
+    /// there is a model for either.
+    #[derive(Clone)]
+    struct Model {
+        text: String,
+        version: u32,
+        undos: Edits,
+        redos: Edits,
     }
 
-    /// Takes back (or does again) the last edits of one version, as the widget
-    /// does. An edit is its version and the texts before and after it.
-    type Edits = Vec<(u32, String, String)>;
-    fn step_back(from: &mut Edits, to: &mut Edits, redo: bool) -> Option<String> {
-        let version = from.last()?.0;
-        let mut text = None;
-        while let Some(edit) = from.pop_if(|edit| edit.0 == version) {
-            text = Some(if redo { edit.2.clone() } else { edit.1.clone() });
-            to.push(edit);
+    impl Model {
+        /// Takes back (or does again) the last edits of one version, as the
+        /// widget does.
+        fn step(&mut self, redo: bool) {
+            let (from, to) = if redo {
+                (&mut self.redos, &mut self.undos)
+            } else {
+                (&mut self.undos, &mut self.redos)
+            };
+            let Some(version) = from.last().map(|edit| edit.0) else {
+                return;
+            };
+            while let Some(edit) = from.pop_if(|edit| edit.0 == version) {
+                self.text = if redo { &edit.2 } else { &edit.1 }.clone();
+                to.push(edit);
+            }
         }
-        text
+
+        fn edit(&mut self, text: &str, apart: bool) {
+            self.version += u32::from(apart);
+            let before = std::mem::replace(&mut self.text, text.into());
+            self.undos.push((self.version, before, text.into()));
+        }
     }
 
     /// Random edits of `cases` fields, with undo and redo, against a model.
-    /// Returns how many fields were followed to the end: where the widget
-    /// undoes in other steps than the model, the rest is not compared.
-    fn random_edits(cx: &mut gpui::TestAppContext, cases: u64, pauses: bool) -> u64 {
-        let mut followed = 0;
+    fn random_edits(cx: &mut gpui::TestAppContext, cases: u64, pauses: bool) {
+        /// How far apart the widget undoes two edits by themselves.
+        const APART: std::time::Duration = std::time::Duration::from_secs(1);
         for case in 1..=cases {
             let mut random = Random(case.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             (0..5).for_each(|_| _ = random.below(2));
@@ -487,43 +623,32 @@ mod tests {
             with_field(cx, &start, |fields, vcx| {
                 let mut text = start.clone();
                 let mut log = format!("{start:?}");
-                let (mut undos, mut redos) = (Edits::new(), Edits::new());
-                let (mut version, mut undone) = (0, false);
-                // The widget still has what was undone before other edits,
-                // and does it again anywhere.
+                let mut models = vec![Model {
+                    text: start.clone(),
+                    version: 0,
+                    undos: Edits::new(),
+                    redos: Edits::new(),
+                }];
+                // The widget still has what was undone before other edits, and
+                // does it again anywhere: no redo from then on.
                 let mut stale = false;
-                let mut began = std::time::Instant::now();
+                // Around the last edit.
+                let mut last: Option<(Instant, Instant)> = None;
                 for _ in 0..1 + random.below(8) {
                     let op = random.below(12);
                     if op >= 8 {
-                        let redo = op >= 10 && undone;
-                        if redo && stale {
-                            return;
-                        }
-                        let now = if redo {
-                            step_back(&mut redos, &mut undos, true)
-                        } else {
-                            step_back(&mut undos, &mut redos, false)
-                        };
-                        let Some(now) = now else { continue };
+                        let undone = models.iter().any(|model| !model.redos.is_empty());
+                        let redo = op >= 10 && undone && !stale;
+                        models.iter_mut().for_each(|model| model.step(redo));
                         if redo {
                             vcx.dispatch_action(Redo);
                         } else {
                             vcx.dispatch_action(Undo);
-                            undone = true;
                         }
-                        text = now;
                         log += if redo { ", redo" } else { ", undo" };
                     } else {
-                        if undone {
-                            stale |= !redos.is_empty();
-                            redos.clear();
-                            undone = false;
-                        }
                         if pauses && random.below(3) == 0 {
                             std::thread::sleep(PAUSE);
-                            version += 1;
-                            began = std::time::Instant::now();
                             log += ", pause";
                         }
                         let mut chars: Vec<char> = text.chars().collect();
@@ -539,6 +664,7 @@ mod tests {
                         let selected: String = chars[from..to].iter().collect();
                         let mut part = from..to;
                         let mut new = String::new();
+                        let began = Instant::now();
                         match op {
                             0 | 1 => {
                                 new = ["a", " ", "\u{2424}", "\u{21b5}"][random.below(4)].into();
@@ -571,42 +697,47 @@ mod tests {
                                 vcx.dispatch_action(Paste);
                             }
                         }
+                        let ended = Instant::now();
                         log += &format!(", edit {op} at {from}..{to} {new:?}");
                         if op == 4 || op == 5 {
                             let copied = vcx.read_from_clipboard().and_then(|item| item.text());
                             assert_eq!(copied, Some(selected), "{log}");
                         }
-                        if op == 4 || (part.is_empty() && new.is_empty()) {
-                            continue;
+                        if op != 4 {
+                            stale |= models.iter().any(|model| !model.redos.is_empty());
+                            chars.splice(part, new.chars());
+                            text = chars.into_iter().collect();
+                            let (least, most) = last.map_or((APART, APART), |(from, to)| {
+                                (began.duration_since(to), ended.duration_since(from))
+                            });
+                            last = Some((began, ended));
+                            let mut apart = models.clone();
+                            models.iter_mut().for_each(|model| model.edit(&text, false));
+                            apart.iter_mut().for_each(|model| model.edit(&text, true));
+                            if least > APART {
+                                models = apart;
+                            } else if most > APART {
+                                models.append(&mut apart);
+                            }
                         }
-                        let before = text;
-                        chars.splice(part, new.chars());
-                        text = chars.into_iter().collect();
-                        undos.push((version, before, text.clone()));
                     }
                     let now = value(fields, vcx);
-                    // So slow that the widget may undo in smaller steps.
-                    let slow = began.elapsed() > PAUSE / 2;
-                    if slow || look(&now) != look(&text) {
-                        return;
-                    }
-                    assert_eq!(now, text, "{log}");
+                    let expected: Vec<_> = models.iter().map(|m| m.text.clone()).collect();
+                    models.retain(|model| model.text == now);
+                    assert!(!models.is_empty(), "{now:?}, not {expected:?}: {log}");
+                    text = now;
                 }
-                followed += 1;
             });
         }
-        followed
     }
 
     #[gpui::test]
     fn random_edits_keep_every_line_break(cx: &mut gpui::TestAppContext) {
-        let followed = random_edits(cx, 60, false);
-        assert!(followed > 10, "{followed}");
+        random_edits(cx, 60, false);
     }
 
     #[gpui::test]
     fn random_edits_with_pauses_keep_every_line_break(cx: &mut gpui::TestAppContext) {
-        // On a busy machine perhaps none is followed to the end.
         random_edits(cx, 3, true);
     }
 }

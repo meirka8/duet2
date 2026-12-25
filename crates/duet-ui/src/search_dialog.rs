@@ -867,7 +867,7 @@ fn switch(
         .child(SharedString::from(format!("{label}: {value} ({key})")))
 }
 
-fn field_row(label: &'static str, input: &NameField) -> impl IntoElement {
+fn field_row(label: &'static str, input: &NameField, cx: &App) -> impl IntoElement + use<> {
     div()
         .flex()
         .items_center()
@@ -879,16 +879,21 @@ fn field_row(label: &'static str, input: &NameField) -> impl IntoElement {
                 .whitespace_nowrap()
                 .child(label),
         )
-        .child(div().flex_1().child(input.element()))
+        .child(div().flex_1().child(input.element(cx)))
 }
 
-fn small_field(label: &'static str, input: &NameField, width: f32) -> impl IntoElement {
+fn small_field(
+    label: &'static str,
+    input: &NameField,
+    width: f32,
+    cx: &App,
+) -> impl IntoElement + use<> {
     div()
         .flex()
         .items_center()
         .gap_1()
         .child(div().flex_none().whitespace_nowrap().child(label))
-        .child(div().w(px(width)).child(input.element()))
+        .child(div().w(px(width)).child(input.element(cx)))
 }
 
 impl Render for SearchDialogState {
@@ -1075,16 +1080,16 @@ impl Render for SearchDialogState {
             .flex_wrap()
             .items_center()
             .gap_3()
-            .child(small_field("Size from", &self.inputs[3], 80.))
-            .child(small_field("to", &self.inputs[4], 80.))
-            .child(small_field("Modified after", &self.inputs[5], 150.))
-            .child(small_field("before", &self.inputs[6], 150.))
+            .child(small_field("Size from", &self.inputs[3], 80., cx))
+            .child(small_field("to", &self.inputs[4], 80., cx))
+            .child(small_field("Modified after", &self.inputs[5], 150., cx))
+            .child(small_field("before", &self.inputs[6], 150., cx))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(small_field("Subfolder levels", &self.inputs[7], 44.))
+                    .child(small_field("Subfolder levels", &self.inputs[7], 44., cx))
                     .child(
                         div()
                             .flex_none()
@@ -1175,10 +1180,10 @@ impl Render for SearchDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child("Find files"))
-            .child(field_row("Search for:", &self.inputs[0]))
+            .child(field_row("Search for:", &self.inputs[0], cx))
             .child(name_switches)
-            .child(field_row("Search in:", &self.inputs[1]))
-            .child(field_row("Containing:", &self.inputs[2]))
+            .child(field_row("Search in:", &self.inputs[1], cx))
+            .child(field_row("Containing:", &self.inputs[2], cx))
             .child(text_switches)
             .child(filters)
             .when_some(self.form_error.clone(), |this, error| {

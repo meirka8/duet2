@@ -2749,8 +2749,10 @@ text copied from the field has it too. Of a pasted text the line breaks
 around it are dropped and the others kept, with a sign; before, `a`, line
 break, `b` became `ab`.
 
-A field doesn't take a pasted text with a noncharacter (U+FDD0 to U+FDEF) that
-it uses for line breaks itself; a name with such characters can be edited.
+A field doesn't take a text (pasted, or completed with Tab) with a noncharacter
+(U+FDD0 to U+FDEF) that it uses for line breaks itself, and says so under it; a
+name with such characters can be edited. Such a character is drawn as `↵` in the
+panels too.
 
 The other fields (the mask dialog, the attributes dialog, the viewer's Find
 and Go to) drop a pasted `\n`, and show the rarer line breaks as a blank. The

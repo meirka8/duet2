@@ -999,7 +999,7 @@ impl Render for ConflictDialogState {
                                 .text_size(px(11.))
                                 .child("New name (Enter to confirm):"),
                         )
-                        .child(input.element())
+                        .child(input.element(cx))
                         .when_some(self.rename_error.clone(), |this, message| {
                             this.child(
                                 div()

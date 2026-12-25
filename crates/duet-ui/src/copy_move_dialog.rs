@@ -670,7 +670,7 @@ impl Render for CopyMoveDialogState {
                     )
                 },
             )
-            .child(self.destination.element())
+            .child(self.destination.element(cx))
             .child(
                 div()
                     .text_size(px(11.))

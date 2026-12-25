@@ -254,7 +254,7 @@ impl Render for MkdirDialogState {
                     .font_weight(FontWeight::BOLD)
                     .child("Create directory:"),
             )
-            .child(self.destination.element())
+            .child(self.destination.element(cx))
             .child(
                 div()
                     .text_size(px(11.))

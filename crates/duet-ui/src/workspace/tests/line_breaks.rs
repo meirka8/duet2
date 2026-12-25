@@ -358,6 +358,54 @@ fn the_path_bar_keeps_a_line_break_at_the_end(cx: &mut TestAppContext) {
     });
 }
 
+/// A folder whose name has the character that the field holds for a line break
+/// can't be completed with Tab: the bar says so, also while going through the
+/// candidates, and the next one is written again.
+#[gpui::test]
+fn a_completion_the_path_bar_cannot_hold_is_told(cx: &mut TestAppContext) {
+    use duet_widgets::input::IndentInline;
+    with_workspace(cx, |workspace, vcx| {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("d");
+        for name in ["pq\u{fdd0}", "s1", "s\u{fdd0}"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        focus_left_panel_at(&workspace, vcx, &dir);
+        let bar = open_path_bar_state(&workspace, vcx);
+        let told = |vcx: &mut VisualTestContext| {
+            draw(vcx);
+            bar.read_with(vcx, |bar, _| bar.refusal().is_some())
+        };
+        let value = |vcx: &mut VisualTestContext| bar.read_with(vcx, |bar, cx| bar.value(cx));
+        vcx.simulate_input("/p");
+        assert!(!told(vcx));
+        vcx.dispatch_action(IndentInline);
+        wait_until(vcx, |vcx| told(vcx));
+        let dir = dir.to_str().unwrap();
+        assert_eq!(value(vcx), format!("{dir}/p"));
+
+        vcx.dispatch_action(duet_widgets::input::Backspace);
+        vcx.simulate_input("s");
+        assert!(!told(vcx));
+        vcx.dispatch_action(IndentInline);
+        wait_until(vcx, |vcx| {
+            bar.read_with(vcx, |bar, _| bar.candidates().len() == 2)
+        });
+        for _ in 0..2 {
+            vcx.dispatch_action(IndentInline);
+            assert!(!told(vcx));
+            assert_eq!(value(vcx), format!("{dir}/s1/"));
+            vcx.dispatch_action(IndentInline);
+            assert!(told(vcx));
+            assert_eq!(value(vcx), format!("{dir}/s1/"));
+            assert_eq!(bar.read_with(vcx, |bar, _| bar.selected()), Some(1));
+        }
+        // What was typed comes back, not a mixture.
+        (0..8).for_each(|_| vcx.simulate_keystrokes("ctrl-z"));
+        assert_eq!(value(vcx), dir);
+    });
+}
+
 /// Every kind of line break pasted into a new name; those around the text
 /// are not part of it.
 #[gpui::test]
@@ -455,8 +503,9 @@ fn a_folder_that_is_not_utf8_is_not_written_as_another(cx: &mut TestAppContext) 
     });
 }
 
-/// Two quick edits around the line break, undone at once, in every field that
-/// decides where a file goes; with the names that look like it beside it.
+/// Edits around the line break, and a name pasted over it, undone, in every
+/// field that decides where a file goes; with the names that look like it
+/// beside it.
 #[gpui::test]
 fn an_undo_leads_to_no_other_file_or_folder(cx: &mut TestAppContext) {
     edit_undo_and_enter(cx, &["copy", "move", "rename"]);
@@ -470,6 +519,9 @@ fn an_undo_in_the_conflict_dialog_leads_to_no_other_file(cx: &mut TestAppContext
 
 fn edit_undo_and_enter(cx: &mut TestAppContext, dialogs: &[&str]) {
     fn edit_and_undo(vcx: &mut VisualTestContext) {
+        // One edit, so one undo however slow the machine is.
+        vcx.write_to_clipboard(gpui::ClipboardItem::new_string("p\nq".into()));
+        vcx.simulate_keystrokes("ctrl-a ctrl-v ctrl-z");
         vcx.simulate_keystrokes("home");
         vcx.simulate_input("x");
         vcx.simulate_keystrokes("end");

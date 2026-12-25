@@ -306,7 +306,7 @@ pub(crate) struct PathBarState {
     /// the user is looking at the field they need to fix.
     error: Option<String>,
     /// The value this bar last wrote into its own input (a completion).
-    /// `InputState::set_value` emits `Change` like a keystroke would, and
+    /// `NameField::set_value` emits `Change` like a keystroke would, and
     /// that event arrives *after* the completion has stored its candidate
     /// hint -- so a `Change` matching this value is ours and must not
     /// clear the hint the way a real edit does.
@@ -379,12 +379,29 @@ impl PathBarState {
         self.input.value(cx)
     }
 
-    /// Writes `value` into the field, the cursor after it.
-    fn write(&self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.set_value(value, window, cx);
-        self.input
-            .state()
-            .update(cx, |state, cx| focus_at_end(state, window, cx));
+    /// Writes `value` into the field, the cursor after it. Where the field
+    /// can't take it, it says so under itself, instead of an older error.
+    fn write(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let taken = self.input.set_value(value, window, cx);
+        if taken {
+            self.input
+                .state()
+                .update(cx, |state, cx| focus_at_end(state, window, cx));
+        } else {
+            self.error = None;
+        }
+        taken
+    }
+
+    /// [`Self::write`] for a completion.
+    fn write_completion(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        let taken = self.write(&value, window, cx);
+        self.programmatic_value = taken.then_some(value);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refusal(&self) -> Option<SharedString> {
+        self.input.refusal()
     }
 
     #[cfg(test)]
@@ -420,7 +437,7 @@ impl PathBarState {
     /// Test seam: replaces the field's text as if typed.
     #[cfg(test)]
     pub(crate) fn set_value_for_test(
-        &self,
+        &mut self,
         value: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -481,8 +498,7 @@ impl PathBarState {
         if !value.ends_with('/') {
             value.push('/');
         }
-        self.programmatic_value = Some(value.clone());
-        self.write(&value, window, cx);
+        self.write_completion(value, window, cx);
         cx.notify();
     }
 
@@ -610,8 +626,7 @@ impl PathBarState {
             let _ = this.update_in(cx, |this, window, cx| {
                 let (completed, candidates) = completion_for(&parent, &prefix, &names);
                 if let Some(value) = completed {
-                    this.programmatic_value = Some(value.clone());
-                    this.write(&value, window, cx);
+                    this.write_completion(value, window, cx);
                 }
                 this.clear_candidates();
                 if !candidates.is_empty() {
@@ -679,7 +694,7 @@ impl Render for PathBarState {
                     .w_full()
                     .gap_1()
                     .items_center()
-                    .child(self.input.element()),
+                    .child(self.input.element(cx)),
             )
             .when_some(hint, |this, hint| this.child(hint))
             .when_some(error, |this, error| {

@@ -356,7 +356,7 @@ impl Render for RenameDialogState {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .child(div().flex_1().child(self.stem_input.element()))
+                    .child(div().flex_1().child(self.stem_input.element(cx)))
                     .when_some(suffix, |this, ext| {
                         this.child(
                             div()
