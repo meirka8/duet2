@@ -27,6 +27,7 @@ use futures_core::stream::BoxStream;
 
 use crate::format::{ArchiveFormat, in_archive};
 use crate::index::{ArchiveIndex, NodeId};
+use crate::solid::budget::IndexCharge;
 
 /// The only capabilities an archive mount may claim besides `CHEAP_STAT`.
 const READ_CAPS: Caps = Caps::RANDOM_READ.union(Caps::CHEAP_SEEK);
@@ -42,14 +43,18 @@ pub struct ArchiveFs<F: ArchiveFormat> {
     state: F::MountState,
     parent_caps: Caps,
     caps: Caps,
+    /// The program's memory the index takes, given back with the mount
+    /// (after the index, so the last field).
+    _charge: IndexCharge,
 }
 
 impl<F: ArchiveFormat> ArchiveFs<F> {
-    pub fn new(
+    pub(crate) fn new(
         format: Arc<F>,
         src: MountSource,
         index: Arc<ArchiveIndex<F::Locator>>,
         state: F::MountState,
+        charge: IndexCharge,
     ) -> Self {
         let parent = src.fs.caps_for(&src.path);
         let caps = Caps::CHEAP_STAT | (format.member_caps(parent) & READ_CAPS);
@@ -60,6 +65,7 @@ impl<F: ArchiveFormat> ArchiveFs<F> {
             state,
             parent_caps: parent,
             caps,
+            _charge: charge,
         }
     }
 
