@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! The application-bootstrap root view (T-4.1.1): window and theme, and
-//! the workspace shell of T-4.1.4/T-4.1.5: a draggable/keyboard-resizable
-//! dual-pane splitter, a command-line row with the operation tray at its
-//! end, and a function-key bar, all themed by [`crate::theme_controller`].
+//! The root view: window and theme, and the workspace shell of
+//! T-4.1.4/T-4.1.5: a draggable/keyboard-resizable dual-pane splitter, a
+//! command-line row with the operation tray at its end, and a function-key
+//! bar, all themed by [`crate::theme_controller`].
 
 mod file_keys;
 mod paste;
@@ -2083,7 +2083,7 @@ impl Workspace {
                                 job_id = job_id.0,
                                 step_index = prompt.step_index,
                                 source = %prompt.source,
-                                "conflict detected with no live prompt UI yet (T-5.2.3)"
+                                "conflict detected with no live prompt UI yet"
                             );
                         }
                         _ => {}
@@ -2411,8 +2411,13 @@ impl Workspace {
     /// palette's own query input, at which point neither panel would read
     /// as focused any more -- see `palette_target_panel`'s doc comment)
     /// and the focus to restore on close.
+    ///
+    /// Nor while a dialog is open: its commands are for the panels, where
+    /// nothing changes behind a dialog, and it would lie under it. The same
+    /// goes for the hotlist and the drive menu.
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.command_palette.is_some() {
+        // The viewer has commands of its own there.
+        if self.a_dialog_is_open() || self.a_list_is_open() {
             return;
         }
 
@@ -2850,7 +2855,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hotlist.is_some() {
+        if self.a_dialog_is_open() || self.a_list_is_open() {
             return;
         }
 
@@ -3263,6 +3268,7 @@ impl Workspace {
                 self.close_drive_menu(window, cx);
                 self.open_drive_menu(side, window, cx);
             }
+            None if self.a_dialog_is_open() || self.an_overlay_is_open() => {}
             None => self.open_drive_menu(side, window, cx),
         }
     }
@@ -3905,8 +3911,12 @@ impl Workspace {
     /// Whether something else than a dialog covers the panels and has the
     /// keyboard.
     fn an_overlay_is_open(&self) -> bool {
-        self.viewer.is_some()
-            || self.command_palette.is_some()
+        self.viewer.is_some() || self.a_list_is_open()
+    }
+
+    /// The same, but for the viewer.
+    fn a_list_is_open(&self) -> bool {
+        self.command_palette.is_some()
             || self.hotlist.is_some()
             || self.open_with.is_some()
             || self.operation_manager.is_some()
@@ -5793,7 +5803,13 @@ impl Workspace {
     /// convention (`open_hotlist_for_panel`/`open_command_palette`/
     /// `open_copy_move_dialog`).
     pub(crate) fn open_operation_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.operation_manager.is_some() {
+        // It lies over a dialog the user fills in, but under these.
+        if self.operation_manager.is_some()
+            || self.job_report_dialog.is_some()
+            || self.conflict_dialog.is_some()
+            || self.recovery_dialog.is_some()
+            || self.trash_dialog.is_some()
+        {
             return;
         }
 
@@ -8533,6 +8549,7 @@ mod tests {
     mod line_breaks;
     mod look_alikes;
     mod path_bar_leaves;
+    mod prefilled_fields;
     mod stale_rows;
     mod while_planning;
 
@@ -9868,7 +9885,7 @@ mod tests {
     enum Behind {
         Panels,
         Viewer,
-        QuickViewAndOperationManager,
+        QuickView,
     }
 
     /// Every command of the catalogue runs from the palette without a
@@ -9896,6 +9913,7 @@ mod tests {
                     ws.hotlist = None;
                     ws.search_dialog = None;
                     ws.open_with = None;
+                    ws.operation_manager = None;
                     ws.last_active_side = PanelSide::Left;
                     // Nothing runs in a folder that is not the test's own.
                     let table = ws.left_panel.read(cx).active_table().clone();
@@ -9920,9 +9938,9 @@ mod tests {
                             ws.quick_view = None;
                             ws.viewer.is_some()
                         }
-                        Behind::QuickViewAndOperationManager => {
+                        Behind::QuickView => {
                             ws.viewer = None;
-                            ws.quick_view.is_some() && ws.operation_manager.is_some()
+                            ws.quick_view.is_some()
                         }
                     };
                     if ready {
@@ -9947,7 +9965,6 @@ mod tests {
                             if ws.quick_view.is_none() {
                                 ws.toggle_quick_view(window, cx);
                             }
-                            ws.open_operation_manager(window, cx);
                             assert!(ws.quick_view.is_some(), "before {id}");
                         }
                         ws.open_command_palette(window, cx);
@@ -9973,7 +9990,7 @@ mod tests {
     /// starts no process.
     #[gpui::test]
     fn every_command_runs_from_the_palette_with_text_in_the_command_line(cx: &mut TestAppContext) {
-        every_command_runs_from_the_palette(cx, "cd .", Behind::QuickViewAndOperationManager);
+        every_command_runs_from_the_palette(cx, "cd .", Behind::QuickView);
     }
 
     #[gpui::test]

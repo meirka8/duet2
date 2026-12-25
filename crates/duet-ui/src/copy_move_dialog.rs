@@ -120,7 +120,9 @@ use duet_ops::{
 };
 use duet_types::{EntryKind, VPath};
 use duet_vfs::{FileSystem, LocalFs};
-use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField};
+use duet_widgets::input::{
+    Escape, IndentInline, InputEvent, InputState, NameField, focus_and_select,
+};
 use duet_widgets::theme::TokenPalette;
 use gpui::{
     App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
@@ -341,9 +343,9 @@ impl CopyMoveDialogState {
         let destination = NameField::new(&initial_destination, "Destination directory", window, cx);
         let _subscriptions =
             vec![cx.subscribe_in(destination.state(), window, Self::on_destination_event)];
-        destination
-            .state()
-            .update(cx, |state, cx| state.focus(window, cx));
+        destination.state().update(cx, |state, cx| {
+            focus_and_select(state, usize::MAX, window, cx)
+        });
 
         Self {
             kind,

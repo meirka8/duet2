@@ -118,7 +118,9 @@ use duet_types::{EntryKind, ErrorKind, VPath};
 use duet_vfs::mount::{CacheDirProblem, CacheDirRefused};
 use duet_widgets::compat::cut_with_ellipsis;
 use duet_widgets::cut;
-use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline};
+use duet_widgets::input::{
+    Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, focus_and_select,
+};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -665,9 +667,9 @@ impl SearchDialogState {
             .iter()
             .map(|input| cx.subscribe_in(input.state(), window, Self::on_input_event))
             .collect();
-        inputs[0]
-            .state()
-            .update(cx, |state, cx| focus_at_end(state, window, cx));
+        inputs[0].state().update(cx, |state, cx| {
+            focus_and_select(state, usize::MAX, window, cx)
+        });
         Self {
             inputs,
             options: memory.options,

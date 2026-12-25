@@ -2120,11 +2120,6 @@ selected and total bytes go before the free space does.
 - **Alt+Shift+Num + for "select all with same name" is Duet's own key.**
   TC 11 has no default key for the command. It is also in the row context
   menu and the command palette.
-- **The field opens with the last mask with the cursor at its end, not
-  with the text selected.** TC selects it so typing replaces it.
-  `gpui-component`'s input has no public way to select a range (the
-  same limit the rename dialog documents); Ctrl+A in the field selects
-  all.
 - **A mask ending in `/` does not select directories.** TC's Num +
   takes `name\` to mean a directory; here directories are included with
   the dialog's Alt+D switch (or Shift+Num +) instead, and `name/` matches
