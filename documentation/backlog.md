@@ -28,8 +28,8 @@ window opens instead of about 17 UI-thread reads of `settings.toml`
 
 ## Sorting (FR-NAV-06)
 
-- No sort indicator in Brief and Thumbnails (only Full view's header
-  shows it).
+- No sort indicator in the rows area of Brief and Thumbnails (the footer
+  says the order in words).
 - `panels.default_sort_column` and `default_sort_order` are read nowhere.
 - `sort.toggle_dirs_first`, `sort.toggle_natural` and
   `sort.toggle_direction` are in the catalogue but not wired.

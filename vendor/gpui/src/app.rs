@@ -2345,6 +2345,10 @@ pub struct KeystrokeEvent {
     /// The keystroke that occurred
     pub keystroke: Keystroke,
 
+    /// DUET PATCH (key repeats): whether the key is held down and this is a
+    /// repeat of it (`KeyDownEvent::is_held`), which actions are not told.
+    pub is_held: bool,
+
     /// The action that was resolved for the keystroke, if any
     pub action: Option<Box<dyn Action>>,
 

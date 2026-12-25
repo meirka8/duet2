@@ -81,7 +81,7 @@ pub use hotlist::{Hotlist, HotlistEntry, HotlistFile};
 /// The atomic write-then-rename used for every file this crate owns, for
 /// callers that keep their own plain-text state files (the command-line
 /// history, T-5.3.5).
-pub use io::atomic_write;
+pub use io::{atomic_write, atomic_write_private};
 pub use mask_history::MaskHistory;
 pub use migrate::{Migration, MigrationRegistry};
 pub use session::{Session, SessionPanel, SessionSortColumn, SessionTab};

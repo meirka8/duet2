@@ -24,6 +24,6 @@ mod pct;
 pub use caps::Caps;
 pub use entry::EntryId;
 pub use error::{ErrorKind, Result, VfsError, errno};
-pub use meta::{EntryKind, MetaPatch, Metadata, Timestamp};
+pub use meta::{EntryKind, FileIdentity, FileKey, MetaPatch, Metadata, Timestamp, numbers_last};
 pub use mount::{Authority, MountId, Scheme};
 pub use path::{MAX_PARSE_NESTING, PathParseError, UnixPathBuf, VPath};

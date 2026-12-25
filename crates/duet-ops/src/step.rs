@@ -324,7 +324,7 @@ impl Step {
     /// `Rename`, `Link`, `Symlink`) -- what the executor marks as the job's
     /// own output (`crate::executor`, "A job never overwrites its own
     /// output"). Exhaustive for the same reason as [`Step::depends_on`].
-    pub(crate) fn written_path(&self) -> Option<&VPath> {
+    pub fn written_path(&self) -> Option<&VPath> {
         match self {
             Step::CreateDir { dest, .. }
             | Step::CopyFile { dest, .. }

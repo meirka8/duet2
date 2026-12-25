@@ -107,6 +107,11 @@ pub struct SessionTab {
     /// "cursor restores to the child directory when going up".
     #[serde(default)]
     pub cursor_name: Option<String>,
+    /// The file the cursor was on before, if it moved to `cursor_name` by
+    /// itself: delete then asks after a restart too (FR-SEL-04). Omitted
+    /// from the file when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_moved_from: Option<String>,
     /// Sort column + direction (T-4.3.7). Both default (missing key =
     /// `Name` ascending, `duet_index::SortOptions::default()`'s own
     /// answer) for the same backward-compatibility reason as
@@ -212,6 +217,7 @@ mod tests {
                         locked: false,
                         lock_dir_change: false,
                         cursor_name: Some("Documents".to_string()),
+                        cursor_moved_from: None,
                         sort_column: SessionSortColumn::Modified,
                         sort_ascending: false,
                         unsorted: false,
@@ -222,6 +228,7 @@ mod tests {
                         locked: true,
                         lock_dir_change: false,
                         cursor_name: None,
+                        cursor_moved_from: None,
                         sort_column: SessionSortColumn::Name,
                         sort_ascending: true,
                         unsorted: false,
@@ -236,6 +243,7 @@ mod tests {
                     locked: false,
                     lock_dir_change: true,
                     cursor_name: Some("scratch.txt".to_string()),
+                    cursor_moved_from: None,
                     sort_column: SessionSortColumn::Size,
                     sort_ascending: true,
                     unsorted: false,

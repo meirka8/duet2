@@ -272,6 +272,10 @@ impl FileSystem for VerifyingFs {
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         self.inner.exchange_replace_supported(p).await
     }
+
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        self.inner.may_miss_new_names(p).await
+    }
 }
 
 #[cfg(test)]
