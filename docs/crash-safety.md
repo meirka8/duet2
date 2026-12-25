@@ -46,6 +46,8 @@ Between the write and the `Completion` sits the step's durability (FR-OPS-07 und
 | 6a | After `rename(2)` returns, waiting for the window to make the directory entry durable (`Batched`) | `Intent` present, no `Completion` | `dest` holds the complete, correctly-named copy, as in #6. Under power loss the content is durable (#4b) and the name may still be the partial's, never a short file under `dest`'s: a rename is a metadata operation that a journalling filesystem commits whole. No `Completion` can exist yet, so recovery never trusts a name the flush has not confirmed. | `copyfile_sigkill_after_rename_before_entry_sync_dest_correct_recovery_treats_as_done` |
 | 6b | FAT, exFAT, and any filesystem not known to keep only a name in a directory entry (NTFS, FUSE, the network ones: `FileSystem::entry_is_only_a_name`): the renamed copy could not be confirmed on the drive, and the step is taking it away again -- it has its partial name back and is not removed yet | `Intent` present (with `partial_name`), no `Completion` | `dest` is absent (what an overwrite replaced went with the rename, as in #6), and the journal-named `.duet-partial-<rand>` holds the copy, which on the drive may be damaged. The source is untouched: its removal waits for this step. Recovery removes the partial and copies again. | `copyfile_sigkill_while_withdrawing_a_copy_leaves_a_marked_partial` |
 | 6c | The same on a filesystem that takes no rename flags | As 6b | As 6b, and no other name: the copy gets its partial name back by one plain rename, because a private name on the way (`Rename` 3b) would be in no journal record and keep a whole copy after a crash. | `copyfile_sigkill_while_withdrawing_without_rename_flags_takes_no_private_name` |
+| 6d | The withdrawal of 6b has been journaled (`JournalRecord::Withdrawing`), the rename back has not been made | `Intent` and `Withdrawing`, no `Completion` | `dest` holds the copy, whole or, on the drive, perhaps damaged: a resume compares it with the source as in #6. | `copyfile_sigkill_before_a_withdrawal_leaves_the_copy_under_its_name` |
+| 6e | As 6b, and another program had put its own file at `dest` in the moment between the last look and the rename: the partial name holds that file | As 6d | After a `Withdrawing` record resume and discard remove what has the partial name only if it has the source's content. Anything else, a damaged copy too, is left and reported by name. | `copyfile_sigkill_after_withdrawing_another_programs_file_it_is_left_and_reported` |
 | 6 | After `rename(2)` returns (and, under `Batched`/`PerFile`, after its directory entry is durable), before `Completion` is fsync'd | `Intent` present, no `Completion`, but `dest` already has the final content on disk | `dest` holds the complete, correctly-named copy. The *journal* is stale (doesn't yet know the step succeeded), but the *data* is safe — recovery re-derives success by noticing `dest` exists with the planned size/hash and treats the step as already done rather than re-copying. | `copyfile_sigkill_after_rename_before_completion_record_dest_correct_journal_catches_up` |
 | 7 | After `Completion` is fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable terminal state; recovery has nothing to do for this step. | `copyfile_sigkill_after_completion_record_step_is_stable` |
 
@@ -84,18 +86,26 @@ Same-filesystem move via `renameat2(RENAME_NOREPLACE)`; where the filesystem ref
 | 1 | Before `Intent` fsync'd | No record | `source` still exists at its original path; `dest` unaffected. | `rename_sigkill_before_intent_leaves_no_trace` |
 | 2 | After `Intent` fsync'd, before `renameat2` is issued | `Intent`, no `Completion` | `source` still present at the original path. | `rename_sigkill_after_intent_before_renameat2_source_untouched` |
 | 3 | Mid-`renameat2` (kernel-atomic) | `Intent`, no `Completion` | The entry exists at **exactly one** of `source` or `dest` — never both, never neither, never a partially-visible link at either name. This is the single most safety-critical atomicity claim in the whole engine, since unlike `CopyFile` there is no staged temp file cushioning the transition — `renameat2` *is* the whole operation. | `rename_sigkill_mid_renameat2_entry_at_exactly_one_of_source_or_dest` |
-| 3a | On a filesystem that refuses `renameat2`'s flags (ntfs-3g and most FUSE drivers, NFS), where a file is renamed by linking it to the new name, renaming the old one to a private name (`.duet-partial-<rand>-<name>.renamed`) and removing that: after the link | `Intent`, no `Completion` | The one exception to #3: the entry has **both** names, whole under each, one inode. Never neither. A resume and a discard both leave the two names, and the resumed job reports the item as skipped ("something else is there now"): two hard links from before the job look exactly the same, so removing one would be a guess. If the interrupted rename was to an alternate name (`AutoRename`), the resume may finish it under a further one, and the file then has three names. Folders, and files where there are no hard links, are renamed by one plain `renameat` and are covered by #3. | `rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names` |
+| 3a | On a filesystem that refuses `renameat2`'s flags (ntfs-3g and most FUSE drivers, NFS), where a file is renamed by linking it to the new name, renaming the old one to a private name (`.duet-partial-<rand>-<name>.renamed`) and removing that: after the link | `Intent`, no `Completion` | The one exception to #3: the entry has **both** names, whole under each, one inode. Never neither. A resume and a discard both leave the two names, and the resumed job reports the item as skipped ("something else is there now"): two hard links from before the job look exactly the same, so removing one would be a guess. Folders, and files where there are no hard links, are renamed by one plain `renameat` and are covered by #3. | `rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names` |
 | 3b | The same, after the old name was renamed to the private one | `Intent`, no `Completion` | The entry is at `dest`, and the private name is a second link to it. Resume and discard remove the private name if it is certainly a second name (same device and inode, more than one link, same size and time); a resume then finds the step done, also when a newer file has been saved at the old name since. | `rename_sigkill_with_old_name_set_aside_resume_finds_it_done_and_cleans_up` |
 | 3c | The same, where another program had saved over the old name between the link and the renaming | `Intent`, no `Completion` | The private name holds what that program saved. Resume and discard never rename it back nor remove it: its name does not prove that it is Duet's, nor that nobody wants it. It stays where it is and is reported by name, by the resumed job or after the discard, also when the old name is taken again. | `rename_sigkill_with_another_programs_file_set_aside_it_is_left_and_reported` |
-| 3d | The same, after that file was given the old name back and before its private name was removed (or a newer file was saved at the old name after 3b) | `Intent`, no `Completion` | `dest` holds the moved entry, `source` the other program's file, and the private name is a second link to one of the two. Resume and discard remove only the private name; a resume finds the step done. | `rename_sigkill_after_the_old_name_was_given_back_only_the_private_name_goes` |
-| 3e | While finding out whether links to one file have one inode number there (two empty scratch files, `.duet-partial-<rand>-duet-link-numbers`; only where the link of 3a shows another number than its file, as on sshfs) | `Intent`, no `Completion` | As 3a, plus the scratch files, which resume and discard remove. | `rename_sigkill_while_looking_at_link_numbers_leaves_no_scratch_file` |
+| 3d | The same, after that file was given the old name back and before its private name was removed (or a newer file was saved at the old name after 3b) | `Intent`, no `Completion` | `dest` holds the moved entry, `source` the other program's file, and the private name is a second link to one of the two. Resume and discard remove only the private name. If it was a link to `dest`, the resume finds the step done; a link to `source` can have been there before the job, so the step is judged as if it were not there: something else is at `dest`, which is reported and left. | `rename_sigkill_after_the_old_name_was_given_back_only_the_private_name_goes` |
+| 3e | While finding out whether an inode number says which file is which there (three empty scratch files, `.duet-partial-<rand>-duet-link-numbers`), once per mount before the first link | `Intent`, no `Completion` | As #2, plus the scratch files, which resume and discard remove. | `rename_sigkill_while_looking_at_inode_numbers_leaves_no_scratch_file` |
 | 3f | Any of these, or #2, where the folder of `source` cannot be listed when the job is resumed or discarded | `Intent`, no `Completion` | Nothing can be found out about private files there. That does not stop the resume or the discard; the journal does not come back at every start. | `rename_sigkill_in_a_folder_that_cannot_be_listed_is_settled` |
+| 3g | #2, beside a file with a private name that is a hard link to `source` from before the job | `Intent`, no `Completion` | Resume and discard remove that name (`source` is another one of the same file). It does not make the rename done: the resume renames, or reports what is at `dest`. | `rename_sigkill_before_the_rename_beside_a_planted_link_is_not_called_done` |
+| 3h | As 3a, on the way to an alternate name (`AutoRename`, `RenameTarget`) | `Intent` and `Landed`, no `Completion` | As 3a: both names. The alternate was free when it was journaled, so what is there now came from the rename. The resume makes no third name; it leaves both and reports the item as skipped: that the two are one file, or, if the old name was saved over since, that something else is there. | `rename_sigkill_between_link_and_unlink_to_an_alternate_name_is_reported` |
 | 4 | After `renameat2` returns, before `Completion` fsync'd | `Intent`, no `Completion`, but the entry is already at `dest` | Recovery `stat()`s `source` (absent) and `dest` (present) and infers success rather than re-attempting a rename that would now fail `ENOENT` on `source`. | `rename_sigkill_after_renameat2_before_completion_record_recovery_infers_success` |
 | 5 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable. | `rename_sigkill_after_completion_record_step_is_stable` |
 
 ## `Link`
 
 Hardlink `dest` to `source` via `linkat`.
+
+In a copy or a move the step also names the entry of the source tree it
+stands for (`original`). If that is not the file `source` was copied from,
+the step copies it to `dest` like a `CopyFile` step, through the partial its
+`Intent` names, and the `CopyFile` rows apply. A crash after the copy has its
+name and before its time and mode are set leaves it with those of the moment.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
@@ -158,7 +168,7 @@ Added after T-2.3.1 (T-5.2.7). `symlinkat` of `link_path` storing `target` verba
 
 ## `WriteTrashInfo`
 
-Added after T-2.3.1 (T-5.3.1). Writes a freedesktop `.trashinfo` sidecar through `FileSystem::open_write` (staged sibling, fsync, rename-no-replace). Always followed by a `Rename` gated on it -- the content moves into the trash only once its sidecar is durable, because an orphaned sidecar is harmless and an orphaned trashed file with no sidecar cannot be restored. When the move comes to nothing (not allowed, name taken) the executor removes the sidecar it wrote for it, before the `Rename`'s `Completion`; redoing such a move therefore redoes the sidecar as well, and writing one that is still there does nothing.
+Added after T-2.3.1 (T-5.3.1). Writes a freedesktop `.trashinfo` sidecar through `FileSystem::open_write` (staged sibling, fsync, rename-no-replace). Always followed by a `Rename` gated on it -- the content moves into the trash only once its sidecar is durable, because an orphaned sidecar is harmless and an orphaned trashed file with no sidecar cannot be restored. When the move comes to nothing (not allowed, name taken) the executor removes the sidecar if this run created it and no file has got the entry's name in the trash since (another job that trashed the same path in the same second may have used it), before the `Rename`'s `Completion`; redoing such a move therefore redoes the sidecar as well, and writing one that is still there does nothing.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
@@ -234,10 +244,10 @@ The fixture for the three rows: `src/a.bin` (mode 0600) copied with "auto-rename
 
 | Step kind | Interruption points enumerated |
 |---|---|
-| `CopyFile` | 16 (7 + the batched-durability states 4a, 4b, 6a + the publish-by-link state 5a + the overwrite-by-exchange states 5b, 5c, 5d + the withdrawal 6b, 6c) |
+| `CopyFile` | 18 (7 + the batched-durability states 4a, 4b, 6a + the publish-by-link state 5a + the overwrite-by-exchange states 5b, 5c, 5d + the withdrawal 6b to 6e) |
 | `Reflink` | 7 |
 | `CreateDir` | 5 |
-| `Rename` | 11 (5 + the rename-by-link states 3a to 3f) |
+| `Rename` | 13 (5 + the rename-by-link states 3a to 3h) |
 | `Link` | 5 |
 | `SetMeta` | 6 (5 + the read-only-with-xattr mid-apply split 3b) |
 | `Remove` | 6 (5 + the `Recursive`-only mid-removal split into 3a/3b) |
@@ -248,9 +258,9 @@ The fixture for the three rows: `src/a.bin` (mode 0600) copied with "auto-rename
 | Device guard (not a step kind) | 2 |
 | Items with the same name (not a step kind) | 3 |
 | Alternate names (`Landed` record) | 3 |
-| **Total rows** | **81** |
+| **Total rows** | **85** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). `CopyFile` 5a and `Rename` 3a to 3f came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
@@ -340,6 +350,7 @@ what the parent inspects is what the kernel kept.
 | Staged, waiting in the sync window | `copy.awaiting_data_sync@<step>` |
 | Staged content durable, before the rename | `copy.data_synced@<step>` |
 | Renamed, waiting for the entry to be durable | `copy.awaiting_entry_sync@<step>` |
+| Withdrawal journaled | `journal.withdrawing.after_fsync@<step>` |
 | Withdrawn: back under the partial's name, not removed | `copy.withdrawn@<step>` |
 | Renamed by link: linked; old name set aside; old name given back; scratch files made | `vfs.rename.linked`, `vfs.rename.set_aside`, `vfs.rename.given_back`, `vfs.rename.numbers` |
 | Mid-apply (`SetMeta`) | `vfs.set_meta.phase_done@<phase>` |
@@ -349,6 +360,13 @@ what the parent inspects is what the kernel kept.
 | After `Completion` fsync'd | `journal.completion.after_fsync@<step>` |
 | The device guard stops the job | `guard.stopped` |
 | Before `JobFinished` is written | `journal.job_finished.before_write` |
+
+**A power cut** is not a row here: these states are what a killed process
+leaves, and the kernel still writes them out. A `Rename` is not flushed, so a
+move within a drive is reported done before it is on the disk. A filesystem
+with a journal then has the entry under the old name or the new one after a cut;
+one without (ntfs-3g) can have it under neither, whichever way it was
+renamed (`documentation/known_issues.md`).
 
 **The "mid-`<syscall>`" rows** describe a state user space cannot reach.
 Their tests kill a child at an arbitrary instant while it runs 3000
@@ -412,13 +430,20 @@ was first run, and each is now pinned by the test named:
 | 23 | A resume made a hard link again that was done and gone since, without comparing the copy it links to with the source about to go. | **Data loss when, between a crash and the resume, the link is deleted and the other name of the file is edited or damaged:** the last copy of the original was removed. (Safety audit of the fix for 21 and 22.) | `mover::tests::a_resumed_move_compares_a_hard_linked_file_before_it_removes_it` |
 | 24 | A resume of a cancelled move dropped the removals the job had not reached. | No loss: the files were copied, the sources stayed, and nothing was said. (Review of the fix for 21 and 22.) | `mover::tests::a_cancelled_move_that_is_resumed_removes_its_sources` |
 | 25 | A resume took "cannot look" for "changed": with the drive not mounted, or under another device number after a reboot, every finished copy became a skip and the journal was closed. | No loss, but the job could not be resumed any more. The folders of the job are looked at before anything is decided. (Same review.) | `recovery::tests::a_resume_decides_nothing_while_a_folder_of_the_job_is_away`, `recovery::tests::a_resume_knows_its_folders_under_another_device_number`, `mover::tests::a_resumed_move_says_when_it_could_not_compare` |
-| 26 | A plain copy to FAT was reported done before the size and first block of its files, and the entries of its new folders, were on the drive. | **Data loss when the originals are deleted by hand and the stick was pulled out after "done":** every file came back empty (1000 of 1000). | `privileged::dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it`, `durability::tests::where_an_entry_holds_the_size_...` |
-| 27 | Links and empty folders of a copy were never flushed unless a file's flush came after them; a resume called a copy done that was only in memory. | A finished copy could miss a link or an empty folder after a power cut; the source is intact. | `executor::tests::links_and_empty_folders_that_are_not_on_disk_fail_the_job`, `recovery::tests::a_link_or_folder_lost_after_its_completion_is_made_again` |
-| 28 | A move removed its empty source folders at the end without asking what had become of their counterparts. | **An empty folder is lost when the destination drive disappears during a move,** on ext4 as on FAT (all of them, although every copy had failed). Such a removal now waits for its `CreateDir`, and for that folder to be on disk. (Safety audit.) | `mover::tests::an_empty_source_folder_goes_only_once_its_counterpart_is_on_disk`, `privileged::dm_error_device_disappearing_mid_move_loses_no_empty_folder` |
-| 29 | `ext2`, and `ext4` made without a journal, were taken for ones with a journal: both accept an unnamed file after their device is gone. | **Data loss when such a drive disappears during a move** (about one run in seven). The file is read back there, too; and a new folder is flushed itself, since the flush of the one it is in writes only its name. (Safety audit.) | `privileged::dm_error_an_ext_drive_without_a_journal_disappearing_mid_move_loses_no_file`, `durability::tests::names_on_a_drive_without_a_journal_need_a_witness` |
-| 30 | The job's destination folder was never flushed into the folder it is in; and the inode a flush answers for was not compared again after it. | Loss of a whole destination folder made a moment before the move, in a power cut; or of a file another program replaced during its flush. (Review.) | `durability::tests::the_folders_above_are_flushed_from_the_root_or_the_mount_point_down`, `mover::tests::a_copy_replaced_before_it_was_flushed_does_not_cost_its_source` |
-| 31 | A filesystem with no room left could not be asked for a change, and the "no" was taken for a failed drive. | No loss: a copy that took the last room was reported as failed. The file is read back instead. (Safety audit.) | `privileged::dm_error_a_file_on_a_full_filesystem_is_durable_until_the_device_goes` |
-| 32 | A move cancelled while it flushed the counterpart of an empty source folder left that removal begun; its resume ran the removal alone, with nothing to wait for. | An empty folder could be lost in a power cut after the resume. The resume flushes the new folder first, or makes it again. (Review.) | `mover::tests::a_move_cancelled_while_it_flushes_a_folder_flushes_it_when_resumed` |
+| 26 | A running move removed its sources without looking at them again, and made every hard link of a file from the one copy, whatever the other names were by then. | **Data loss when a file is saved while it is being moved to another drive:** the new save was removed, or, if it replaced one of several hard links, the content of the other. Every source is looked at just before it is copied, before a link stands in for it and before it is removed. A name that is another file by then is copied itself; a source changed after its copy stays, and the report says so. | `source_changed::*` |
+| 27 | Files were taken for hard links of one another by device, number, size and time. On a drive whose driver gives all files one number, two pairs of links could be one group. | **Data loss on a move, wrong content under a name on a copy, without an error.** Where numbers prove nothing the content decides before a link is made. (Safety audit of the renames without flags.) | `source_changed::different_files_with_one_number_are_copied_each` |
+| 28 | "Re-run failed" removed a source whose removal had failed before, without comparing it with the copy again. | **Data loss when the source is edited between the job and the re-run.** Each such removal waits for a comparison of the content. | `source_changed::a_rerun_removes_only_what_is_still_what_was_copied` |
+| 29 | A comparison of a source with its copy let the source go however it looked afterwards; a re-run and a second resume removed sources with no look at all, or by the length of a symlink's text; a resumed permanent delete kept files that had changed. (Review and safety audit of the fix for 26-28.) | **Data loss when a file is saved while it is compared,** which takes minutes for a big one, or between two resumes. All removals of a move go through one function now (`executor::sources::before_removal`): it needs the name of the copy, and a look at the source from before its content was read that still fits. The plan of a re-run or resume names the copy in a `Verify` before the removal, so the next one knows it too. | `source_changed::a_source_saved_while_it_is_compared_stays`, `source_changed::a_save_between_any_two_resumes_is_never_lost`, `source_changed::a_rerun_compares_symlinks_by_their_text`, `source_changed::a_resumed_delete_deletes_a_file_that_changed` |
+| 30 | A plain copy to FAT was reported done before the size and first block of its files, and the entries of its new folders, were on the drive. | **Data loss when the originals are deleted by hand and the stick was pulled out after "done":** every file came back empty (1000 of 1000). | `privileged::dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it`, `durability::tests::where_an_entry_holds_the_size_...` |
+| 31 | Links and empty folders of a copy were never flushed unless a file's flush came after them; a resume called a copy done that was only in memory. | A finished copy could miss a link or an empty folder after a power cut; the source is intact. | `executor::tests::links_and_empty_folders_that_are_not_on_disk_fail_the_job`, `recovery::tests::a_link_or_folder_lost_after_its_completion_is_made_again` |
+| 32 | A move removed its empty source folders at the end without asking what had become of their counterparts. | **An empty folder is lost when the destination drive disappears during a move,** on ext4 as on FAT (all of them, although every copy had failed). Such a removal now waits for its `CreateDir`, and for that folder to be on disk. (Safety audit.) | `mover::tests::an_empty_source_folder_goes_only_once_its_counterpart_is_on_disk`, `privileged::dm_error_device_disappearing_mid_move_loses_no_empty_folder` |
+| 33 | `ext2`, and `ext4` made without a journal, were taken for ones with a journal: both accept an unnamed file after their device is gone. | **Data loss when such a drive disappears during a move** (about one run in seven). The file is read back there, too; and a new folder is flushed itself, since the flush of the one it is in writes only its name. (Safety audit.) | `privileged::dm_error_an_ext_drive_without_a_journal_disappearing_mid_move_loses_no_file`, `durability::tests::names_on_a_drive_without_a_journal_need_a_witness` |
+| 34 | The job's destination folder was never flushed into the folder it is in; and the inode a flush answers for was not compared again after it. | Loss of a whole destination folder made a moment before the move, in a power cut; or of a file another program replaced during its flush. (Review.) | `durability::tests::the_folders_above_are_flushed_from_the_root_or_the_mount_point_down`, `mover::tests::a_copy_replaced_before_it_was_flushed_does_not_cost_its_source` |
+| 35 | A filesystem with no room left could not be asked for a change, and the "no" was taken for a failed drive. | No loss: a copy that took the last room was reported as failed. The file is read back instead. (Safety audit.) | `privileged::dm_error_a_file_on_a_full_filesystem_is_durable_until_the_device_goes` |
+| 36 | A move cancelled while it flushed the counterpart of an empty source folder left that removal begun; its resume ran the removal alone, with nothing to wait for. | An empty folder could be lost in a power cut after the resume. The resume flushes the new folder first, or makes it again. (Review.) | `mover::tests::a_move_cancelled_while_it_flushes_a_folder_flushes_it_when_resumed` |
+| 37 | On the kernel's `ntfs3` the flush of a folder was believed to write the symlinks in it. | **Every copied or moved symlink was lost when the drive was cut off right after "done",** and after a move the original was gone. The rule is turned round: `syncfs` before the folder's `fsync`, except on filesystems known not to need it. (Safety audit.) | `privileged::dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it` |
+| 38 | A copy being withdrawn (`CopyFile` 6b) and killed: recovery removed what had the partial name, also when another program had put its own file there in that moment. | **Loss of another program's file,** if two programs and a kill meet within a few microseconds. (Safety audit.) | `copyfile_sigkill_after_withdrawing_another_programs_file_it_is_left_and_reported` |
+| 39 | A file copied because it was not the hard link it was planned as was not flushed before it got its name, in a plain copy; and a source compared with an earlier job's copy went without that copy being flushed. | Not seen; found while putting the fixes for 26 to 29 and for 30 to 36 together. | `source_changed::a_copy_made_instead_of_a_link_is_flushed_like_any_other`, `mover::tests::what_a_source_is_compared_with_is_on_disk_before_it_goes` |
 
 ### What recovery does with a row's journal state
 
@@ -508,7 +533,12 @@ there:
   3. where an entry is more than a name (FAT, exFAT, anything
      `local::probe` does not know), the file `fsync`'d again under its
      final name;
-  4. the folder it is in, `fsync`'d;
+  4. the folder it is in, `fsync`'d -- after a `syncfs`, unless the
+     filesystem is one whose folder `fsync` is known to write all that was
+     changed in the folder (ext4, btrfs, XFS, F2FS, tmpfs, exFAT). On FAT it
+     leaves entries behind, on the kernel's `ntfs3` every symlink, so
+     nothing is taken for granted of the rest (`local::settle::flush`; the
+     same for the folders of 2);
   5. **that the filesystem still commits** (`FileSystem::confirm_flushed`).
      An `fsync` reports a failed commit once. The next one, for a rename
      that was in the same transaction, finds nothing to wait for and
@@ -522,7 +552,9 @@ there:
      room for the question, the start of the file is read back from the
      device past the page cache: a drive that was pulled out does not
      answer. When only names were flushed, a file the job made durable
-     earlier is read, or on `ext2`/`ext4` a block is written.
+     earlier is read, or on `ext2`/`ext4` a block is written. One such file
+     per drive is enough, the last one: it shows that the drive is still
+     there, not that any other file is whole.
 
   The removal of an *empty source folder* waits for the same: its
   counterpart `fsync`'d itself, then 2 and 5.
@@ -531,7 +563,11 @@ there:
   resume asks the same (1-5) of a copy or link it finds done, in a plain
   copy too, and of one the journal calls done before it takes the gate off
   a removal; there it reads both files to compare them, so resuming a large
-  move takes a while. The batched window below asks 5 after each flush.
+  move takes a while. Where a re-run or a resume lets a source go by a
+  `Verify` of an earlier job's copy, that copy's name is flushed (2 to 5)
+  before the comparison. In every case the order is: the copy is on disk,
+  then the last look at the source (`executor::sources::before_removal`),
+  then its removal, with nothing in between. The batched window below asks 5 after each flush.
 - **A plain copy is durable before it is reported done** (G3 audit item 7,
   `PlanOptions::durability`, default `Batched`). Its content is flushed
   before the rename, so a file under its final name is never shorter
@@ -561,8 +597,8 @@ there:
   each is `fdatasync`'d (64 at a time), and each distinct directory
   renamed into is `fsync`'d once, with the folders the job made above it;
   where an entry is more than a name (`FileSystem::entry_is_only_a_name`),
-  the renamed files themselves are flushed first. (On FAT flushing a
-  folder means `syncfs`: its `fsync` leaves entries behind.) `syncfs` is skipped while the kernel
+  the renamed files themselves are flushed first. (Flushing a
+  folder means `syncfs` first where 4 above says so.) `syncfs` is skipped while the kernel
   holds more unflushed data (`Dirty` + `Writeback`) than eight times the
   window's own bytes or 256 MiB, because it would mostly be writing
   other programs' data; and a `syncfs` that runs past its budget (2 s,

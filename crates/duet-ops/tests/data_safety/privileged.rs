@@ -62,7 +62,8 @@ use duet_vfs::{FileSystem, LocalFs};
 use tempfile::TempDir;
 
 use crate::harness::{
-    Backend, Child, ChildEnd, ChildSpec, JOB, World, block_on, pattern, resume_in, vp, write_file,
+    Backend, Child, ChildEnd, ChildSpec, JOB, World, block_on, crash_at, pattern, resume,
+    resume_in, vp, write_file,
 };
 use crate::model::{
     StepStatus, Tree, check_no_content_lost, is_partial, read_journal, real, step_statuses,
@@ -185,6 +186,19 @@ impl FlakeyFs {
     fn ntfs_3g(size_mb: u32) -> Option<FlakeyFs> {
         (installed("ntfs-3g") && installed("mkfs.ntfs"))
             .then(|| FlakeyFs::create(size_mb, "flakey-up-ntfs-3g"))
+    }
+
+    /// The same with NTFS and the kernel's own driver, if `mkfs.ntfs` is
+    /// installed.
+    fn ntfs3(size_mb: u32) -> Option<FlakeyFs> {
+        installed("mkfs.ntfs").then(|| FlakeyFs::create(size_mb, "flakey-up-ntfs3"))
+    }
+
+    /// The same with one of the filesystems that need more room, if its mkfs
+    /// is installed.
+    fn big(kind: &str) -> Option<FlakeyFs> {
+        installed(&format!("mkfs.{kind}"))
+            .then(|| FlakeyFs::create(320, &format!("flakey-up-{kind}")))
     }
 
     /// The same with `ext2`: no journal to say that a flush failed.
@@ -379,6 +393,67 @@ fn ntfs_3g_every_kind_of_job_works() {
     std::fs::create_dir(&world.root).unwrap();
     crate::sigkill_matrix::withdrawn_without_a_trace(&world);
     crate::drive_trash::run_hostile_trash(&fs.mnt);
+}
+
+/// The first thing done on a freshly mounted ntfs-3g drive is a copy into its
+/// top folder, or a move out of it. That folder has another inode number until
+/// somebody asks the driver, so nothing may look at the drive before the job;
+/// with an owner given at mounting, the kernel would do so itself.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ntfs_3g_a_job_in_the_top_folder_right_after_mounting() {
+    if !installed("ntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: ntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let world = World::new();
+    let here = world.root.join("here");
+    write_file(&here.join("dir/file"), b"mine");
+    let mount = || {
+        let scratch = scratch();
+        let (image, mnt) = (scratch.path().join("fs.img"), scratch.path().join("mnt"));
+        let (image, at) = (image.to_str().unwrap(), mnt.to_str().unwrap());
+        device(&["ntfs-up", image, at, "64", "no-owner"]);
+        LoopFs {
+            _scratch: scratch,
+            mnt,
+        }
+    };
+    let (options, cancel) = (PlanOptions::default, CancelToken::new());
+    let run = |fs: &LoopFs, moving: bool, from: &Path, to: &Path| {
+        let (sources, to) = ([vp(from)], vp(to));
+        let (kind, plan) = if moving {
+            let plan = block_on(plan_move(&LocalFs, &sources, &to, options(), &cancel));
+            (JobKind::Move, plan)
+        } else {
+            let plan = block_on(plan_copy(&LocalFs, &sources, &to, options(), &cancel));
+            (JobKind::Copy, plan)
+        };
+        let state = World::new();
+        let report = crate::harness::run_job(
+            Backend::Local.fs(),
+            &state.state,
+            JOB,
+            kind,
+            plan.unwrap(),
+            8,
+        );
+        assert!(
+            report.errors.is_empty(),
+            "{:?}: {:?}",
+            fs.mnt,
+            report.errors
+        );
+    };
+
+    let fs = mount();
+    run(&fs, false, &here.join("dir"), &fs.mnt);
+    assert_eq!(std::fs::read(fs.mnt.join("dir/file")).unwrap(), b"mine");
+    let fs = mount();
+    run(&fs, true, &here.join("dir"), &fs.mnt);
+    assert_eq!(std::fs::read(fs.mnt.join("dir/file")).unwrap(), b"mine");
+    run(&fs, true, &fs.mnt.join("dir"), &here);
+    assert_eq!(std::fs::read(here.join("dir/file")).unwrap(), b"mine");
 }
 
 /// The trash of a drive that is pulled out before the job got to it, with the
@@ -1156,6 +1231,7 @@ fn dm_error_a_file_on_a_full_filesystem_is_durable_until_the_device_goes() {
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
+    let mut damage: Vec<String> = Vec::new();
     for (make, links) in [
         (
             (|| Some(FlakeyFs::vfat(64))) as fn() -> Option<FlakeyFs>,
@@ -1166,25 +1242,37 @@ fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
         (|| Some(FlakeyFs::ext2(64)), true),
         (|| Some(FlakeyFs::without_journal(64)), true),
         (|| FlakeyFs::ntfs_3g(64), true),
+        (|| FlakeyFs::ntfs3(64), true),
+        (|| FlakeyFs::big("xfs"), true),
+        (|| FlakeyFs::big("btrfs"), true),
+        (|| FlakeyFs::big("f2fs"), true),
     ] {
-        // Few links are flushed one by one, many together.
-        for (durability, moves, many, over) in [
-            (Durability::Batched, false, false, false),
-            (Durability::Batched, false, true, false),
-            (Durability::PerFile, false, false, false),
-            (Durability::Batched, true, false, false),
-            (Durability::Batched, true, true, false),
-            (Durability::Batched, false, false, true),
-            (Durability::Batched, true, false, true),
+        // Few links are flushed one by one, many together. `killed`: the job
+        // is killed on the way, and it is its resume that says "done".
+        for (durability, moves, many, over, killed) in [
+            (Durability::Batched, false, false, false, None),
+            (Durability::Batched, false, true, false, None),
+            (Durability::Batched, false, true, false, Some(12)),
+            (Durability::PerFile, false, false, false, None),
+            (Durability::Batched, true, false, false, None),
+            (Durability::Batched, true, true, false, None),
+            (Durability::Batched, true, true, false, Some(12)),
+            (Durability::Batched, false, false, true, None),
+            (Durability::Batched, true, false, true, None),
         ] {
-            let case = format!("{durability:?}, move: {moves}, many links: {many}, over: {over}");
+            let case = format!(
+                "{durability:?}, move: {moves}, many links: {many}, over: {over}, killed: {killed:?}"
+            );
             let Some(fs) = make() else {
-                eprintln!("skipped: ntfs-3g is not installed");
+                eprintln!("skipped: no tool to make this one: {case}");
                 break;
             };
             let world = World::new();
             let src = world.root.join("src");
-            for empty in ["empty", "d0/inner/empty"] {
+            let mut empties = vec!["empty".to_string(), "d0/inner/empty".to_string()];
+            // Enough of them that a folder's list has a block of its own.
+            empties.extend((0..if many { 60 } else { 0 }).map(|i| format!("d1/empty folder {i}")));
+            for empty in &empties {
                 std::fs::create_dir_all(src.join(empty)).unwrap();
             }
             let links: Vec<String> = (0..if many { 40 } else { 2 })
@@ -1222,31 +1310,43 @@ fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
             }
             scenario.plan.options.durability = durability;
             fs.settle();
-            let child = Child::spawn(&world, &scenario.spec(&world, Backend::Local), None);
-            let ChildEnd::Finished(report) = child.wait() else {
-                panic!("the child was killed");
+            let spec = scenario.spec(&world, Backend::Local);
+            let report = if let Some(step) = killed {
+                crash_at(&world, &spec, &format!("step.after_effect@{step}"));
+                let report = world.scan(JOB).expect("a journal was written");
+                resume(&world, Backend::Local, &report)
+                    .report
+                    .expect("work was left")
+            } else {
+                let ChildEnd::Finished(report) = Child::spawn(&world, &spec, None).wait() else {
+                    panic!("the child was killed");
+                };
+                report
             };
             fs.mode("error");
-            assert!(report.errors.is_empty(), "{report:?}");
+            let mut found = |what: &str, lost: Vec<&String>| {
+                if !lost.is_empty() {
+                    damage.push(format!("{what} {lost:?} ({}, {case})", fs.kind));
+                }
+            };
+            if !report.errors.is_empty() || !report.skipped.is_empty() {
+                found(&format!("{report:?}"), vec![&fs.kind]);
+            }
             fs.remount();
-            for (content, name) in whole {
-                assert!(
-                    std::fs::read(dst.join(&name)).ok() == Some(content),
-                    "{name} was reported copied ({}, {case})",
-                    fs.kind
-                );
-            }
-            for empty in ["empty", "d0/inner/empty"] {
-                assert!(dst.join(empty).is_dir(), "{empty} ({}, {case})", fs.kind);
-            }
-            let lost: Vec<_> = links
-                .iter()
-                .filter(|link| !dst.join(link).is_symlink())
-                .collect();
-            assert!(lost.is_empty(), "{lost:?} ({}, {case})", fs.kind);
+            let files = whole.iter().filter(|(content, name)| {
+                std::fs::read(dst.join(name)).ok().as_ref() != Some(content)
+            });
+            found("files", files.map(|(_, name)| name).collect());
+            let lost = empties.iter().filter(|e| !dst.join(e).is_dir());
+            found("folders", lost.collect());
+            let lost = links.iter().filter(|link| {
+                !std::fs::read_link(dst.join(link)).is_ok_and(|to| to == Path::new("nowhere"))
+            });
+            found("links", lost.collect());
             assert_eq!(src.exists(), !moves, "{case}");
         }
     }
+    assert!(damage.is_empty(), "{}", damage.join("\n"));
 }
 
 /// A stick that stops taking writes while plain copies are being made final

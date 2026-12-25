@@ -76,35 +76,49 @@ pub(super) fn entry_is_only_a_name(f_type: i64) -> bool {
 /// `EXT4_SUPER_MAGIC`, and that of ext2 and ext3.
 const EXT: i64 = 0xef53;
 
-/// `MSDOS_SUPER_MAGIC`: FAT12, FAT16 and FAT32.
-const FAT: i64 = 0x4d44;
+/// `EXFAT_SUPER_MAGIC`.
+const EXFAT: i64 = 0x2011_BAB0;
 
-/// Whether a symlink on this filesystem may need more than the flush of the
-/// folder it is in: without a journal (`ext2`, and `ext4` made so) that
-/// writes the link's name and not the link, which cannot be opened to be
-/// flushed itself. (With a journal both are one commit, but the two cannot
-/// be told apart here.)
+/// Whether this is one of the filesystems on which a folder's `fsync` is
+/// known to put on the drive everything that was changed in it: the names,
+/// and the folders and symlinks made there. Their code says so, and
+/// `data_safety::privileged` pulls the drive right after it.
+///
+/// Only those are listed. Anywhere else, also on a filesystem nobody has
+/// thought of here, a folder is flushed with `syncfs` first. What an `fsync`
+/// alone was seen to leave out, returning 0:
+///
+/// - FAT: changed entries. After a rename the old name is still on the drive
+///   and part of the new one missing whenever the two are not in the same
+///   sector. A copy just given its final name was then on the drive only
+///   under its scratch name, which recovery is entitled to delete.
+/// - NTFS with the kernel's `ntfs3`: every symlink, and now and then a new
+///   folder.
+fn a_folders_fsync_is_enough(f_type: i64) -> bool {
+    // exFAT's writes the whole drive. It has no symlinks.
+    entry_is_only_a_name(f_type) || f_type == EXFAT
+}
+
+/// Whether a symlink on this filesystem needs `syncfs` after the flush of the
+/// folder it is in ([`flush`]): without a journal (`ext2`, and `ext4` made
+/// so) that writes the link's name and not the link, which cannot be opened
+/// to be flushed itself. (With a journal both are one commit, but the two
+/// cannot be told apart here.)
 pub(super) fn a_link_needs_syncfs(f_type: i64) -> bool {
     f_type == EXT
 }
 
-/// Flushes the open file or folder `fd`: `fsync`, and for a folder on FAT
-/// `syncfs` first.
-///
-/// There a folder's `fsync` leaves changed entries behind: after a rename
-/// it returns 0 with the old name still on the drive and part of the new
-/// one missing whenever the two are not in the same sector (seen on Linux
-/// 6.18). A copy just given its final name was then on the drive only
-/// under its scratch name, which recovery is entitled to delete. `syncfs`
-/// writes them all. exFAT's `fsync` does so itself.
+/// Flushes the open file or folder `fd`: `fsync`, and for a folder `syncfs`
+/// before it unless [`a_folders_fsync_is_enough`].
 pub(super) fn flush(fd: &OwnedFd, p: &VPath) -> Result<()> {
     let st = rustix::fs::fstat(fd).map_err(|e| rustix_err("fstat", p, e))?;
     let is_dir = rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir();
     if is_dir
-        && rustix::fs::fstatfs(fd)
-            .map_err(|e| rustix_err("fstatfs", p, e))?
-            .f_type
-            == FAT
+        && !a_folders_fsync_is_enough(
+            rustix::fs::fstatfs(fd)
+                .map_err(|e| rustix_err("fstatfs", p, e))?
+                .f_type,
+        )
     {
         rustix::fs::syncfs(fd).map_err(|e| rustix_err("syncfs", p, e))?;
     }
@@ -328,6 +342,34 @@ mod tests {
             still_reads_back(&Loc::by_path(&vp(&dir.path().join("gone"))).unwrap()),
             Err(Errno::NOENT)
         );
+    }
+
+    /// A filesystem is on the list because it was looked at, never because it
+    /// was forgotten.
+    #[test]
+    fn a_folder_is_flushed_with_the_drive_unless_known_better() {
+        for known in [
+            EXT,
+            0x9123_683e,
+            0x5846_5342,
+            0xF2F5_2010,
+            0x0102_1994,
+            EXFAT,
+        ] {
+            assert!(a_folders_fsync_is_enough(known), "{known:x}");
+        }
+        // FAT, ntfs3, FUSE, NFS, CIFS, overlayfs, one that does not exist.
+        for other in [
+            0x4d44,
+            0x7366_746e,
+            0x6573_5546,
+            0x6969,
+            0xFF53_4D42,
+            0x794c_7630,
+            1,
+        ] {
+            assert!(!a_folders_fsync_is_enough(other), "{other:x}");
+        }
     }
 
     /// `sysfs` takes no files: that is never "a change was accepted".

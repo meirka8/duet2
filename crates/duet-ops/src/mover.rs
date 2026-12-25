@@ -400,6 +400,7 @@ pub async fn plan_move(
         steps.push(Step::Link {
             source: link.link_source,
             dest: link.dest,
+            original: Some(link.entry_source.clone()),
             depends_on: Some(link.depends_on),
         });
         file_sources.push((link.entry_source, dest, (steps.len() - 1) as u32));
@@ -1391,6 +1392,7 @@ mod tests {
                     plan,
                     incomplete_steps: Vec::new(),
                     orphaned_partials: Vec::new(),
+                    withdrawn: Vec::new(),
                     unsuccessful_steps: Vec::new(),
                     last_outcome: None,
                 };
@@ -1405,7 +1407,12 @@ mod tests {
                     .steps
                     .iter()
                     .filter(|step| step.kind() == StepKind::Remove)
-                    .all(|step| step.depends_on().is_some());
+                    .all(|step| {
+                        let gate = step.depends_on().expect("no removal without a gate");
+                        let gate = crate::recovery::producer_of(&resume.plan, gate);
+                        resume.plan.steps[gate as usize].kind() != StepKind::Verify
+                    });
+                // By the copy made again, or by a comparison with the one found.
                 assert_eq!(gated, !whole, "{context}");
                 if whole {
                     let content = format!("sync {}", there.display());
@@ -1429,6 +1436,7 @@ mod tests {
             plan,
             incomplete_steps: Vec::new(),
             orphaned_partials: Vec::new(),
+            withdrawn: Vec::new(),
             unsuccessful_steps: Vec::new(),
             not_started_steps: Vec::new(),
             last_outcome: None,
@@ -1556,6 +1564,55 @@ mod tests {
                     assert_eq!(report.skipped.len(), changed.iter().count(), "{context}");
                 }
             }
+        }
+    }
+
+    /// A removal that waits for a comparison with what an earlier job made
+    /// waits for that to be on disk, too: first the flush, then the look at
+    /// the source, then the removal. If it cannot be flushed the source stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_source_is_compared_with_is_on_disk_before_it_goes() {
+        for fails in [false, true] {
+            let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let state = TempDir::new().unwrap();
+            let mut steps = Vec::new();
+            for name in ["file", "link"] {
+                let (from, to) = (src.path().join(name), dst.path().join(name));
+                for at in [&from, &to] {
+                    if name == "link" {
+                        std::os::unix::fs::symlink("nowhere", at).unwrap();
+                    } else {
+                        std::fs::write(at, b"content").unwrap();
+                    }
+                }
+                steps.push(Step::Verify {
+                    source: vpath_for(&from),
+                    dest: vpath_for(&to),
+                    algorithm: crate::VerifyAlgorithm::Blake3,
+                    depends_on: None,
+                });
+                steps.push(Step::Remove {
+                    target: vpath_for(&from),
+                    mode: RemoveMode::File,
+                    depends_on: Some(steps.len() as u32 - 1),
+                });
+            }
+            let mut fake = FakeDeviceFs::new(dst.path());
+            fake.fail_sync_containing = fails.then(|| dst.path().to_str().unwrap().into());
+            let fake = Arc::new(fake);
+            let plan = Plan::new(steps, PlanOptions::default());
+            let report = run(fake.clone(), 46, plan, state.path()).await;
+            let calls = fake.calls.lock().unwrap().clone();
+            let at = |call: String| calls.iter().position(|c| *c == call);
+            let flushed = at(format!("sync {}", dst.path().display())).unwrap();
+            for name in ["file", "link"] {
+                let from = src.path().join(name);
+                assert_eq!(from.symlink_metadata().is_ok(), fails, "{report:?}");
+                if !fails {
+                    assert!(flushed < at(format!("remove {}", from.display())).unwrap());
+                }
+            }
+            assert_eq!(report.errors.len(), if fails { 2 } else { 0 }, "{report:?}");
         }
     }
 
@@ -1791,6 +1848,7 @@ mod tests {
                 plan,
                 incomplete_steps: vec![0],
                 orphaned_partials: Vec::new(),
+                withdrawn: Vec::new(),
                 unsuccessful_steps: Vec::new(),
                 last_outcome: None,
             };
@@ -1808,10 +1866,12 @@ mod tests {
             if durable {
                 assert!(fake.calls.lock().unwrap().contains(&synced));
                 assert_eq!(resume.already_applied, vec![0]);
-                assert_eq!(gates, vec![None]);
+                assert_eq!(gates, vec![Some(0)]);
+                assert_eq!(resume.plan.steps[0].kind(), StepKind::Verify);
             } else {
                 assert!(resume.already_applied.is_empty());
                 assert_eq!(gates, vec![Some(0)], "the removal keeps its gate");
+                assert_eq!(resume.plan.steps[0].kind(), StepKind::CopyFile);
             }
         }
     }

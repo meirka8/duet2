@@ -2676,6 +2676,7 @@ mod tests {
             plan,
             incomplete_steps: Vec::new(),
             orphaned_partials: Vec::new(),
+            withdrawn: Vec::new(),
             unsuccessful_steps: Vec::new(),
             not_started_steps: vec![5],
             last_outcome: None,

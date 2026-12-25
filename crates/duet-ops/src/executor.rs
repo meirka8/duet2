@@ -328,6 +328,8 @@ use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
+pub(crate) mod sources;
+
 /// A cheaply cloneable, three-state cooperative control flag for a single
 /// running job: `Running`, `Paused`, or `Cancelled`. A single `AtomicU8`
 /// rather than two independent `AtomicBool`s (mirroring `planner::
@@ -488,6 +490,8 @@ struct ExecutorContext {
     /// Which destination folders are known to be on disk under their own
     /// names, for `durable_publish` jobs (`crate::durability::Folders`).
     folders: Arc<Folders>,
+    /// How the sources looked when they were copied.
+    sources: Arc<sources::Sources>,
 }
 
 /// Whether `plan` contains a step that removes something *because* another
@@ -552,6 +556,9 @@ struct OwnOutputs {
     /// Links and folders that were made and then could not be confirmed to
     /// be on disk ([`made_but_not_on_disk`]), for the job's report.
     unconfirmed: Mutex<Vec<StepFailure>>,
+    /// The `WriteTrashInfo` steps whose sidecar this run created, and
+    /// whether the entry's name in the trash was taken before.
+    sidecars: Mutex<HashMap<u32, bool>>,
     /// `(dev, ino)` of every entry this run created -- recorded by
     /// [`publishing`] before a rename or link (whose inode it keeps) and
     /// right after a `mkdir` or `symlink` (barrier steps), so a conflict
@@ -1247,6 +1254,50 @@ async fn settle_made_entry(ctx: &ExecutorContext, step: &Step, made: u32) -> Opt
     Some(StepAttempt::Done(StepOutcome::Skipped { reason }))
 }
 
+/// A re-run or a resume removes a source on the strength of a copy an earlier
+/// job made: `step_index` compares the two, and before that the copy's name,
+/// at `at`, has to be on disk, as in [`settle_made_entry`]. That is no
+/// formality for a symlink, which the earlier job flushed only before it
+/// removed the first source of one. All the copies that will be compared are
+/// flushed with the first. `Some`: how the comparison ends if it is not to be
+/// made.
+async fn settle_what_is_compared(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    at: &VPath,
+) -> Option<StepAttempt> {
+    if ctx.folders.is_settled(at) {
+        return None;
+    }
+    // Writing, not stalled, for the progress estimate.
+    let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+    let mut entries = vec![at.clone()];
+    if !ctx.folders.has_settled(at) {
+        entries.extend(ctx.plan.steps.iter().filter_map(|step| match step {
+            Step::Verify {
+                dest,
+                depends_on: None,
+                ..
+            } if dest != at => Some(dest.clone()),
+            _ => None,
+        }));
+    }
+    let Some(answers) = settle_made(ctx, &entries).await else {
+        return Some(StepAttempt::Interrupted);
+    };
+    let e = answers.into_iter().next()?.err()?;
+    // Gone: the comparison says so.
+    if e.kind() == ErrorKind::NotFound {
+        return None;
+    }
+    Some(StepAttempt::Done(StepOutcome::Failed(StepFailure {
+        step_index,
+        message: format!("{at} could not be confirmed to be on disk, so its source stays: {e}"),
+        path: Some(at.clone()),
+        kind: e.kind(),
+    })))
+}
+
 /// The link or folder that `step_index` made at `at`, and has completed,
 /// cannot be confirmed to be on disk (`e`): the step has failed after all,
 /// in the report and (a second `Completion`, which counts instead of the
@@ -1372,7 +1423,7 @@ async fn same_entry(
         return Ok(true);
     };
     match ctx.fs.entry_identity(candidate).await {
-        Ok(id) => Ok(inode_of(&id) == Some(dest_inode)),
+        Ok(id) => Ok(inode_of(&id).is_none_or(|inode| inode == dest_inode)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
@@ -1553,7 +1604,9 @@ struct ProgressCounters {
     small_active: AtomicU64,
     large_active: AtomicU64,
     /// Copies whose bytes are moving right now, oldest-started first.
-    active_copies: Mutex<ActiveCopies>,
+    /// (Shared with the counters of a copy that is in no total,
+    /// `sources::copy_instead`.)
+    active_copies: Arc<Mutex<ActiveCopies>>,
     /// Staged copies parked in the job's [`SyncWindow`], waiting for a
     /// flush before (or after) they are published. Not "copying": no
     /// bytes move for them, so they are never the current file.
@@ -2479,6 +2532,7 @@ pub async fn execute(
         guard,
         own: Arc::new(OwnOutputs::default()),
         folders: Arc::new(Folders::of(&plan)),
+        sources: Arc::new(sources::Sources::of(kind)),
     };
 
     let totals = regime_totals(&plan.steps);
@@ -3406,12 +3460,14 @@ fn permission_hint(kind: ErrorKind, message: &str) -> String {
 }
 
 /// The `.duet-partial-<rand>-<name>` sibling path a `CopyFile`/`Reflink`
-/// step stages through, chosen once and recorded in the step's `Intent`
-/// record before any side effect -- `None` for step kinds that don't stage
-/// through a partial at all.
+/// step (or a `Link` that has to copy) stages through, chosen once and
+/// recorded in the step's `Intent` record before any side effect -- `None`
+/// for step kinds that don't stage through a partial at all.
 fn copy_partial_name(step: &Step) -> Option<String> {
     match step {
-        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } => {
+        // (A link copies the file itself if it turns out to be another one:
+        // `sources::copy_instead`.)
+        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. } => {
             dest.inner().file_name().map(partial_file_name)
         }
         _ => None,
@@ -3501,6 +3557,7 @@ async fn dispatch_step(
             size,
             conflict,
         } => {
+            sources::before_copy(ctx, step_index, source).await;
             copy_file_step(
                 ctx,
                 step_index,
@@ -3541,14 +3598,35 @@ async fn dispatch_step(
             {
                 return Ok(stopped);
             }
+            if *mode != RemoveMode::EmptyDir
+                && let Some(kept) =
+                    sources::before_removal(ctx, step_index, target, *depends_on).await?
+            {
+                return Ok(kept);
+            }
             remove_step(&*ctx.fs, target, *mode).await
         }
         Step::Link {
             source,
             dest,
+            original,
             depends_on,
         } => {
             let source = ctx.own.follow(&ctx.plan, *depends_on, source);
+            if let Some(original) = original
+                && let Some(copied) = sources::copy_instead(
+                    ctx,
+                    step_index,
+                    original,
+                    &source,
+                    dest,
+                    *depends_on,
+                    partial_name,
+                )
+                .await?
+            {
+                return Ok(copied);
+            }
             link_step(ctx, step_index, &source, dest).await
         }
         Step::Symlink {
@@ -3561,10 +3639,16 @@ async fn dispatch_step(
             depends_on,
         } => {
             let dest = ctx.own.follow(&ctx.plan, *depends_on, dest);
+            if sources::is_for_removal(ctx, *depends_on) {
+                if let Some(stopped) = settle_what_is_compared(ctx, step_index, &dest).await {
+                    return Ok(stopped);
+                }
+                return sources::compare_again(ctx, step_index, source, &dest).await;
+            }
             verify_step(ctx, step_index, source, &dest, *algorithm).await
         }
         Step::WriteTrashInfo { info_path, content } => {
-            write_trash_info_step(&*ctx.fs, info_path, content).await
+            write_trash_info_step(ctx, step_index, info_path, content).await
         }
         // The planner's own decision not to carry `path` over (a fifo, a
         // socket, a device node): nothing to do but say so, which is what
@@ -3839,30 +3923,6 @@ async fn replace_rename(
             }
             Turn::Entry(_) | Turn::Folder { .. } => RenameFlags::empty(),
         };
-        // Renaming a file over another name of the same file does nothing,
-        // and says it went well (`rename(2)`).
-        let one_file = !staged && flags.is_empty() && one_file(ctx, from, dest).await;
-        if one_file {
-            match listed(ctx, &[from, dest]).await {
-                Some(listed) if listed == [true, true] => {
-                    return Ok(skip_attempt(
-                        dest,
-                        "it is the same file as the source, a second hard link; delete one of \
-                         the two",
-                    ));
-                }
-                // `a.txt` and `A.txt` where case does not count, or a file's
-                // short DOS name: one entry. "Delete one" would cost the
-                // user the file.
-                Some(_) => {}
-                None => {
-                    return Ok(skip_attempt(
-                        dest,
-                        "it is the same file as the source; nothing was changed",
-                    ));
-                }
-            }
-        }
         match publishing(
             ctx,
             step_index,
@@ -3871,26 +3931,12 @@ async fn replace_rename(
         )
         .await
         {
-            // The kernel does nothing if the driver gave it one file for both.
-            Ok(()) if one_file && listed(ctx, &[from, dest]).await == Some(vec![true, false]) => {
-                return Ok(skip_attempt(
-                    dest,
-                    "this drive takes it for the same name as the old one, and did not change \
-                     it; rename to a different name first, then to this one",
-                ));
-            }
-            // Nor does the driver, for two links it numbers differently.
-            Ok(())
-                if !staged
-                    && flags.is_empty()
-                    && !one_file
-                    && both_there(ctx, from, dest).await =>
-            {
-                return Ok(skip_attempt(
-                    dest,
-                    "the old name is still there after the rename, with a file of the same \
-                     size: the two seem to be one file with two names, a second hard link",
-                ));
+            Ok(()) if !staged && flags.is_empty() => {
+                let numbers_tell = matches!(turn, Turn::Entry(_));
+                return Ok(match did_not_move(ctx, from, dest, numbers_tell).await {
+                    Some(why) => skip_attempt(dest, why),
+                    None => StepAttempt::Done(StepOutcome::Succeeded),
+                });
             }
             Ok(()) => return Ok(StepAttempt::Done(StepOutcome::Succeeded)),
             Err(e) if flags == RenameFlags::NO_REPLACE && e.kind() == ErrorKind::Conflict => {}
@@ -4165,28 +4211,57 @@ async fn rename_to_alternate(
     }
 }
 
-/// Whether `a` and `b` lead to one file: two hard links, or two ways to
-/// write one name.
-async fn one_file(ctx: &ExecutorContext, a: &VPath, b: &VPath) -> bool {
-    let (Ok(a), Ok(b)) = (ctx.fs.stat(a, false).await, ctx.fs.stat(b, false).await) else {
-        return false;
-    };
-    !a.is_dir() && a.dev.is_some() && a.ino.is_some() && (a.dev, a.ino) == (b.dev, b.ino)
-}
-
-/// Whether a rename of `from` over `dest` that went well seems to have done
-/// nothing: `from` is still there, as large as `dest`. Not their times:
-/// behind FUSE one of them can be from before the last write.
-async fn both_there(ctx: &ExecutorContext, from: &VPath, dest: &VPath) -> bool {
-    let Ok(from) = ctx.fs.stat(from, false).await else {
-        return false;
-    };
-    !from.is_dir()
-        && ctx
-            .fs
-            .stat(dest, false)
-            .await
-            .is_ok_and(|dest| (from.kind, from.size) == (dest.kind, dest.size))
+/// Why a rename of `from` over `dest` that went well did nothing, if it did
+/// not. Renaming a file over another name of the same file is that by
+/// definition (`rename(2)`). In every other case `from` is gone, and that one
+/// look is all this costs. `numbers_tell`: the filesystem is known to give
+/// every file its own inode number.
+async fn did_not_move(
+    ctx: &ExecutorContext,
+    from: &VPath,
+    dest: &VPath,
+    numbers_tell: bool,
+) -> Option<&'static str> {
+    let old = ctx.fs.stat(from, false).await.ok()?;
+    let new = ctx.fs.stat(dest, false).await.ok()?;
+    // Otherwise another program has saved a file at the old name since. (Not
+    // the times: behind FUSE one can be from before the last write.)
+    if old.is_dir() || (old.kind, old.size) != (new.kind, new.size) {
+        return None;
+    }
+    let one_number =
+        old.dev.is_some() && old.ino.is_some() && (old.dev, old.ino) == (new.dev, new.ino);
+    let links = old.nlink > Some(1) || new.nlink > Some(1);
+    if one_number {
+        match listed(ctx, &[from, dest]).await.as_deref() {
+            Some([true, true]) if links => {
+                return Some(
+                    "it is the same file as the source, a second hard link; delete one of the two",
+                );
+            }
+            // `a.txt` and `A.txt` where case does not count, or a file's
+            // short DOS name: one entry. "Delete one" would cost the user
+            // the file.
+            Some([true, false]) => {
+                return Some(
+                    "this drive takes it for the same name as the old one, and did not change \
+                     it; rename to a different name first, then to this one",
+                );
+            }
+            // Now written as asked.
+            Some([false, _]) => return None,
+            None => return Some("it is the same file as the source; nothing was changed"),
+            // One number for all files.
+            Some(_) => {}
+        }
+    } else if numbers_tell {
+        return None;
+    }
+    Some(
+        "the old name is still there after the rename, with a file of the same size: either the \
+         two are one file with two names, or another program saved it again; compare them before \
+         you delete one",
+    )
 }
 
 /// Which of `paths` are in their folders written exactly so; `None` if a
@@ -4748,16 +4823,32 @@ async fn symlink_to_alternate(
 /// in this module uses, just without `naive_copy`'s chunking loop (nothing
 /// here is large enough to need it).
 async fn write_trash_info_step(
-    fs: &dyn FileSystem,
+    ctx: &ExecutorContext,
+    step_index: u32,
     info_path: &VPath,
     content: &str,
 ) -> Result<StepAttempt> {
+    let fs = &*ctx.fs;
+    // The move this is for: whether its name in the trash was taken before.
+    let gate = Some(step_index);
+    // Steps only ever depend on earlier ones, and this one comes right after.
+    let mut later = ctx.plan.steps.iter().skip(step_index as usize + 1);
+    let step = later.find(|step| step.depends_on() == gate);
+    let taken = match step.and_then(Step::written_path) {
+        Some(dest) => !crate::recovery::is_absent(fs, dest).await,
+        None => false,
+    };
     match write_trash_info(fs, info_path, content).await {
-        // Left by the run this one repeats: the very same entry.
+        Ok(()) => {
+            let mut sidecars = ctx.own.sidecars.lock().unwrap();
+            sidecars.insert(step_index, taken);
+        }
+        // Left by the run this one repeats, or by another job that trashes
+        // the same file in the same second: the very same entry.
         Err(e)
             if e.kind() == ErrorKind::Conflict
                 && crate::recovery::is_written(fs, info_path, content).await => {}
-        other => other?,
+        Err(e) => return Err(e),
     }
     Ok(StepAttempt::Done(StepOutcome::Succeeded))
 }
@@ -4782,8 +4873,10 @@ async fn write_trash_info(fs: &dyn FileSystem, info_path: &VPath, content: &str)
 
 /// After a move into the trash that came to nothing (another user's file in
 /// a sticky folder, say): removes the `.trashinfo` written for it, which
-/// would describe a file that is not there. Kept if the file may be in the
-/// trash all the same, and if somebody has changed it.
+/// would describe a file that is not there. Kept if this run found it there,
+/// since another job may rely on it; if a file has got the entry's name in
+/// the trash since it was written, this job's or another's; and if somebody
+/// has changed it.
 async fn remove_sidecar_of_nothing(ctx: &ExecutorContext, step: &Step, outcome: &StepOutcome) {
     let Step::Rename {
         dest,
@@ -4797,17 +4890,13 @@ async fn remove_sidecar_of_nothing(ctx: &ExecutorContext, step: &Step, outcome: 
     else {
         return;
     };
-    let written = ctx.outcomes.lock().unwrap().get(gate) == Some(&StepOutcome::Succeeded);
-    let nothing_happened = match outcome {
-        StepOutcome::Succeeded => false,
-        StepOutcome::Skipped { .. } => true,
-        // (What is at `dest` after a conflict is another file.)
-        StepOutcome::Failed(failure) => {
-            failure.kind == ErrorKind::Conflict || crate::recovery::is_absent(&*ctx.fs, dest).await
-        }
+    if *outcome == StepOutcome::Succeeded {
+        return;
+    }
+    let Some(taken_before) = ctx.own.sidecars.lock().unwrap().remove(gate) else {
+        return;
     };
-    if written
-        && nothing_happened
+    if (taken_before || crate::recovery::is_absent(&*ctx.fs, dest).await)
         && crate::recovery::is_written(&*ctx.fs, info_path, content).await
     {
         let _ = ctx.fs.remove(info_path, RemoveKind::File).await;
@@ -5666,6 +5755,11 @@ async fn withdraw(
         if !written.is_at(fs, at).await {
             return None;
         }
+        // From here on what has the scratch name may be somebody else's.
+        ctx.journal
+            .append(JournalRecord::Withdrawing { step_index })
+            .await
+            .ok()?;
         // A plain rename: nobody else has the scratch name, so there is
         // nothing to replace, and without rename flags a no-replace one
         // takes several steps and a private name no journal record has
@@ -6004,6 +6098,11 @@ fn journal_failpoints(records: &[JournalRecord], moment: JournalMoment) {
             JournalRecord::Landed { step_index, .. } => (
                 "journal.landed.before_write",
                 "journal.landed.after_fsync",
+                u64::from(*step_index),
+            ),
+            JournalRecord::Withdrawing { step_index } => (
+                "journal.withdrawing.before_write",
+                "journal.withdrawing.after_fsync",
                 u64::from(*step_index),
             ),
             JournalRecord::JobFinished { .. } => (
@@ -9262,6 +9361,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            sources: Arc::default(),
         };
 
         let step = Step::CopyFile {
@@ -9811,6 +9911,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            sources: Arc::default(),
         };
 
         let step1 = Step::CopyFile {
@@ -10048,6 +10149,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            sources: Arc::default(),
         };
         let mut report = JobReport::default();
         for (i, step) in steps.iter().enumerate() {
@@ -10565,6 +10667,7 @@ mod tests {
                 Step::Link {
                     source: vpath_for(&dst.path().join("never-created.txt")),
                     dest: vpath_for(&link_dest),
+                    original: None,
                     depends_on: Some(0),
                 },
             ],
@@ -11674,6 +11777,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            sources: Arc::default(),
         };
         (ctx, counters)
     }

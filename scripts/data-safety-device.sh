@@ -12,9 +12,11 @@
 #       lazily by the kernel after mounting (whose background writes would
 #       otherwise land in the middle of a test).
 #   loop-down   <mountpoint>
-#   ntfs-up     <image> <mountpoint> <size-mb>
+#   ntfs-up     <image> <mountpoint> <size-mb> [no-owner]
 #       A small NTFS filesystem in an image file, mounted with ntfs-3g (a
 #       FUSE driver) for the caller. Taken down with loop-down.
+#       `no-owner`: without uid= and gid=, so that the kernel leaves
+#       permissions to the driver and asks it less often.
 #   ntfs-ignore-case-up <image> <mountpoint> <size-mb>
 #       The same with lowntfs-3g, where case does not count.
 #   fat-up      <image> <mountpoint> <size-mb> <vfat|exfat>
@@ -31,9 +33,10 @@
 #       and nothing that says a flush failed after the first one that did.
 #   flakey-up-exfat <name> <image> <mountpoint> <size-mb>
 #       The same with exFAT, as on a larger one.
-#   flakey-up-ext2 | flakey-up-nojournal | flakey-up-xfs | flakey-up-ntfs3
-#       The same with ext2, ext4 made without a journal, XFS (at least 300
-#       MB) and NTFS (the kernel's ntfs3).
+#   flakey-up-ext2 | flakey-up-nojournal | flakey-up-xfs |
+#   flakey-up-btrfs | flakey-up-f2fs | flakey-up-ntfs3
+#       The same with ext2, ext4 made without a journal, XFS and btrfs (at
+#       least 300 MB), F2FS and NTFS (the kernel's ntfs3).
 #   flakey-up-ntfs-3g
 #       The same with NTFS mounted with ntfs-3g (a FUSE driver).
 #   flakey-mode <name> allow|drop|error|error_writes
@@ -104,11 +107,15 @@ loop-up)
     chown "$owner_uid:$owner_gid" "$mnt"
     ;;
 ntfs-up)
-    image=$1; mnt=$2; size_mb=$3
+    image=$1; mnt=$2; size_mb=$3; owner=${4:-}
     make_image "$image" "$size_mb"
     mkfs.ntfs -q -F "$image" >/dev/null 2>&1 || die "mkfs.ntfs failed"
     mkdir -p "$mnt"
-    ntfs-3g "$image" "$mnt" -o "uid=$owner_uid,gid=$owner_gid"
+    if [ "$owner" = no-owner ]; then
+        ntfs-3g "$image" "$mnt"
+    else
+        ntfs-3g "$image" "$mnt" -o "uid=$owner_uid,gid=$owner_gid"
+    fi
     ;;
 ntfs-ignore-case-up)
     image=$1; mnt=$2; size_mb=$3
@@ -167,7 +174,7 @@ flakey-up-extjournal)
     mount "/dev/mapper/$name" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
     ;;
-flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-ntfs3|flakey-up-ntfs-3g)
+flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g)
     kind=${cmd#flakey-up-}
     name=$1; image=$2; mnt=$3; size_mb=$4
     check_name "$name"
@@ -198,6 +205,8 @@ flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|
     ntfs-3g) mkfs.ntfs -Q -F "$dev" >/dev/null 2>&1 ;;
     ext2) mkfs.ext2 -q -F -m 0 "$dev"; options= ;;
     nojournal) mkfs.ext4 -q -F -m 0 -O ^has_journal "$dev"; options= ;;
+    btrfs) mkfs.btrfs -q -f "$dev" >/dev/null; options= ;;
+    f2fs) mkfs.f2fs -q -f "$dev" >/dev/null; options= ;;
     xfs)
         # Without what kernels before 6.10 cannot mount; an older mkfs.xfs
         # does not know the options, nor make those.
@@ -272,6 +281,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
     ;;
 esac

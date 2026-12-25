@@ -5,6 +5,7 @@
 //! reports how far it is.
 
 mod common;
+mod sevenz_support;
 mod tar_util;
 mod zip_support;
 
@@ -125,6 +126,34 @@ async fn a_program_that_cannot_be_seeked_cheaply_is_not_read_to_its_end() {
         let mem = MemFs::new().with_caps(caps);
         assert_eq!(detect(&mem, "/setup.exe", &bytes).await, None, "{caps:?}");
         assert_eq!(detect(&mem, "/setup.zip", &bytes).await, Some("zip"));
+    }
+}
+
+/// The panel tells the two apart by the kind (`duet-ui`, `archives.rs`):
+/// "password-protected" against "can't be opened".
+#[tokio::test]
+async fn an_archive_with_encrypted_names_is_not_a_damaged_one() {
+    let whole = sevenz_support::fixture("names.7z");
+    let mem = MemFs::new();
+    assert_eq!(detect(&mem, "/a.7z", &whole).await, Some("sevenz"));
+    let w = World::plain();
+    w.remote.put("/a.7z", &whole);
+    let mut damaged = whole.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    w.remote.put("/damaged.7z", &damaged);
+    for (name, kind) in [
+        ("a.7z", ErrorKind::NeedsPassword),
+        ("damaged.7z", ErrorKind::Fatal),
+    ] {
+        let root = nested("sevenz", vp(&format!("sftp://host/{name}")));
+        let e = w.table.mount(root.mount(), "tab").await;
+        let e = e.map(|_| ()).unwrap_err();
+        assert_eq!(e.kind(), kind, "{name}: {e}");
+        if kind == ErrorKind::NeedsPassword {
+            // Whom the password is for.
+            assert_eq!(e.path().unwrap().mount(), root.mount());
+        }
     }
 }
 

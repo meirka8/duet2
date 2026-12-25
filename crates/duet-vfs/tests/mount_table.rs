@@ -151,6 +151,10 @@ impl TypedProvider for ToyProvider {
         index.values().map(|c| c.len() as u64).sum()
     }
 
+    fn index_confidential(&self, _: &Members) -> bool {
+        false
+    }
+
     fn instantiate(&self, _src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
         let fs = MemFs::new();
         for (p, c) in members.iter() {
@@ -1232,6 +1236,10 @@ impl TypedProvider for Gated {
         index.values().map(|c| c.len() as u64).sum()
     }
 
+    fn index_confidential(&self, _: &Members) -> bool {
+        false
+    }
+
     fn instantiate(&self, src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
         assert!(src.options.progress.is_none(), "kept past the open");
         assert!(src.options.busy.is_none(), "kept past the open");
@@ -1538,6 +1546,10 @@ impl TypedProvider for Pooled {
         0
     }
 
+    fn index_confidential(&self, _: &Members) -> bool {
+        false
+    }
+
     fn instantiate(&self, _: MountSource, _: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
         Ok(Arc::new(MemFs::new()))
     }
@@ -1628,6 +1640,10 @@ impl TypedProvider for Yielding {
 
     fn index_bytes(&self, index: &Members) -> u64 {
         index.values().map(|c| c.len() as u64).sum()
+    }
+
+    fn index_confidential(&self, _: &Members) -> bool {
+        false
     }
 
     fn instantiate(&self, src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {

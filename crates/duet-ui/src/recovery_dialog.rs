@@ -780,6 +780,11 @@ fn not_resumed(error: &ResumeError) -> String {
             "The job wasn't resumed: a partial file it left couldn't be removed ({error}). You \
              can try again later."
         ),
+        ResumeError::Unseen { folder, error } => format!(
+            "The job wasn't resumed: Duet couldn't look into {} for files that an unfinished \
+             rename may have left there ({error}). You can try again later.",
+            path_str(folder)
+        ),
     }
 }
 
@@ -854,6 +859,7 @@ mod tests {
             ),
             incomplete_steps: incomplete,
             orphaned_partials: partials,
+            withdrawn: Vec::new(),
             unsuccessful_steps: Vec::new(),
             not_started_steps: Vec::new(),
             last_outcome: None,

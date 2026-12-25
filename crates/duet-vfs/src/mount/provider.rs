@@ -330,6 +330,10 @@ pub trait MountProvider: Send + Sync {
     /// See [`TypedProvider::index_bytes`]. 0 for a foreign index.
     fn index_bytes(&self, index: &ParsedIndex) -> u64;
 
+    /// See [`TypedProvider::index_confidential`]. `true` for a foreign
+    /// index.
+    fn index_confidential(&self, index: &ParsedIndex) -> bool;
+
     /// Builds the filesystem that serves `src` from `index`.
     fn instantiate(&self, src: MountSource, index: ParsedIndex) -> Result<Arc<dyn FileSystem>>;
 }
@@ -387,6 +391,13 @@ pub trait TypedProvider: Send + Sync {
     /// does not see.
     fn index_bytes(&self, index: &Self::Index) -> u64;
 
+    /// Whether `index` could only be read with a password (a 7z with
+    /// encrypted names). The table then drops it with the mount, like the
+    /// index of a container that is itself confidential
+    /// ([`MountSource::confidential`]), so that entering the archive again
+    /// takes the password again. No default, for the same reason.
+    fn index_confidential(&self, index: &Self::Index) -> bool;
+
     /// Builds the filesystem serving `src` from `index`. Should be cheap.
     fn instantiate(&self, src: MountSource, index: Arc<Self::Index>)
     -> Result<Arc<dyn FileSystem>>;
@@ -435,6 +446,12 @@ impl<T: TypedProvider> MountProvider for T {
         index
             .downcast_ref::<T::Index>()
             .map_or(0, |typed| TypedProvider::index_bytes(self, typed))
+    }
+
+    fn index_confidential(&self, index: &ParsedIndex) -> bool {
+        index
+            .downcast_ref::<T::Index>()
+            .is_none_or(|typed| TypedProvider::index_confidential(self, typed))
     }
 
     fn instantiate(&self, src: MountSource, index: ParsedIndex) -> Result<Arc<dyn FileSystem>> {

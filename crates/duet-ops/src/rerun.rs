@@ -64,7 +64,7 @@ use duet_types::VPath;
 use crate::anchor::DeviceAnchor;
 use crate::job::JobReport;
 use crate::plan::Plan;
-use crate::step::Step;
+use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
 /// Builds the "re-run what didn't work" plan for a finished job: every
 /// step named by `report`'s errors *or* skips, cloned out of `original` in
@@ -112,9 +112,100 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
             .map(|skip| skip.step_index),
     );
 
+    // A comparison that let a source go says nothing about it by now.
+    let removals = redo
+        .iter()
+        .filter_map(|&index| gate_of_removal(original, index));
+    let compared: Vec<u32> = removals
+        .filter(|&gate| matches!(original.steps.get(gate as usize), Some(Step::Verify { .. })))
+        .collect();
+    redo.extend(compared);
+
     include_consequences(original, &mut redo);
 
-    rebuild_subset(original, redo, &report.landed)
+    let copies = copies_of_ungated(original, &redo, &report.landed);
+    compare_before_removal(rebuild_subset(original, redo, &report.landed), &copies)
+}
+
+/// The step the removal of a source waits for.
+fn gate_of_removal(plan: &Plan, index: u32) -> Option<u32> {
+    match plan.steps.get(index as usize) {
+        Some(Step::Remove {
+            mode: RemoveMode::File,
+            depends_on,
+            ..
+        }) => *depends_on,
+        _ => None,
+    }
+}
+
+/// The sources that `redo` removes without copying them again, each with the
+/// copy an earlier run made of it.
+pub(crate) fn copies_of_ungated(
+    original: &Plan,
+    redo: &BTreeSet<u32>,
+    landed: &[crate::plan::Landing],
+) -> HashMap<VPath, VPath> {
+    let mut copies = HashMap::new();
+    for &index in redo {
+        let Some(gate) = gate_of_removal(original, index).filter(|gate| !redo.contains(gate))
+        else {
+            continue;
+        };
+        let producer = crate::recovery::producer_of(original, gate);
+        let copy = match original.steps.get(producer as usize) {
+            // Itself a comparison this function's caller put in.
+            Some(Step::Verify { dest, .. }) => Some(dest),
+            Some(step) => step.written_path(),
+            None => None,
+        };
+        let mut landings = original.landed.iter().chain(landed);
+        let landed = landings.rfind(|landing| landing.step_index == producer);
+        if let (Step::Remove { target, .. }, Some(copy)) = (
+            &original.steps[index as usize],
+            landed.map(|landing| &landing.dest).or(copy),
+        ) {
+            copies.insert(target.clone(), copy.clone());
+        }
+    }
+    copies
+}
+
+/// `plan` with a comparison before each removal of one of `copies`' sources:
+/// that job is over, and the source can have been changed since. It also
+/// keeps the copy's name in the plan, for the next re-run or resume
+/// (`crate::executor::sources`).
+pub(crate) fn compare_before_removal(mut plan: Plan, copies: &HashMap<VPath, VPath>) -> Plan {
+    if copies.is_empty() {
+        return plan;
+    }
+    let mut steps: Vec<Step> = Vec::with_capacity(plan.steps.len() + copies.len());
+    let mut new_index: Vec<u32> = Vec::with_capacity(plan.steps.len());
+    for mut step in plan.steps {
+        if let Some(dependency) = depends_on_mut(&mut step) {
+            // (Dependencies point backwards.)
+            *dependency = dependency.and_then(|old| new_index.get(old as usize).copied());
+        }
+        if let Step::Remove {
+            target,
+            depends_on: depends_on @ None,
+            ..
+        } = &mut step
+            && let Some(copy) = copies.get(target)
+        {
+            *depends_on = Some(steps.len() as u32);
+            steps.push(Step::Verify {
+                source: target.clone(),
+                dest: copy.clone(),
+                algorithm: VerifyAlgorithm::Blake3,
+                depends_on: None,
+            });
+        }
+        new_index.push(steps.len() as u32);
+        steps.push(step);
+    }
+    plan.steps = steps;
+    plan
 }
 
 /// Widens a redo set by what redoing those steps entails, so the rebuilt
