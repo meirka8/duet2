@@ -1893,9 +1893,12 @@ impl CommandLineState {
     }
 
     fn push_notice(&self, message: &str, cx: &mut Context<Self>) {
-        let message = message.to_string();
-        let _ = self.workspace.update(cx, |ws, cx| {
-            ws.push_pending_notice(crate::workspace::NoticeLevel::Warning, message, cx);
+        let (workspace, message) = (self.workspace.clone(), message.to_string());
+        // The workspace may be what is updating the command line.
+        cx.defer(move |cx| {
+            let _ = workspace.update(cx, |ws, cx| {
+                ws.push_pending_notice(crate::workspace::NoticeLevel::Warning, message, cx);
+            });
         });
     }
 
