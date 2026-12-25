@@ -2509,18 +2509,21 @@ impl Workspace {
                 true
             }
             "cmdline.clear" => {
-                self.command_line
-                    .update(cx, |cl, cx| cl.replace_text(String::new(), window, cx));
+                update_after(&self.command_line, window, cx, |cl, window, cx| {
+                    cl.replace_text(String::new(), window, cx);
+                });
                 true
             }
             "cmdline.interrupt" => {
-                self.command_line.update(cx, |cl, cx| {
-                    cl.interrupt(cx) || cl.interrupt_waiting(window, cx)
+                update_after(&self.command_line, window, cx, |cl, window, cx| {
+                    let _ = cl.interrupt(cx) || cl.interrupt_waiting(window, cx);
                 });
                 true
             }
             "cmdline.end_input" => {
-                self.command_line.update(cx, |cl, cx| cl.end_input(cx));
+                update_after(&self.command_line, window, cx, |cl, _, cx| {
+                    cl.end_input(cx);
+                });
                 true
             }
             "clipboard.copy" => {
