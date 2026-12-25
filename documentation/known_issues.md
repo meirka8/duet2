@@ -278,8 +278,8 @@ write off; a live check of the mouse-only palette path on GNOME and KDE.
 console window; Duet's Enter runs it in a capture pane above the line.
 Since the G3 UAT fix the pane answers prompts: the unterminated prompt
 is the pane's last line and a separate **answer field** takes the
-command field's place (prefix `input ›`, placeholder "Input for “…”
-(Enter sends it, Ctrl+C stops the command)"). Enter sends its text to
+command field's place (prefix `input ›`, placeholder "Enter sends
+input, Ctrl+C stops “…”"). Enter sends its text to
 the command's stdin (echoed after the prompt; `••••` and a masked field
 when the prompt asks for a password, passphrase, PIN or token), Ctrl+D
 ends its input, and Ctrl+C with no text selected stops the command
@@ -297,8 +297,8 @@ text (a fresh field), then hides the pane; if it hid the pane, the next
 Enter shows it again. What the pane still cannot do:
 
 - **Lines entered while a `cd` is on its way wait and then run one by
-  one**, and so do lines entered while others still wait ("Next: …" at
-  the end of the field). Once none waits, what is typed while a command
+  one**, and so do lines entered while others still wait ("Next: …"
+  above the field). Once none waits, what is typed while a command
   runs is that command's input again, as in a terminal: a line typed just
   after the last waiting one started goes to it, not into the queue. The
   waiting lines don't start by themselves once something was typed since
@@ -331,7 +331,7 @@ Enter shows it again. What the pane still cannot do:
 - **A line that can't run leaves the field** (its `cd` failed or was
   given up, Ctrl+C on a command before it, the panel shows another folder
   by then, or the panel is in an archive). It is shown above the field as
-  "Not run" and Up recalls it. It doesn't go back into the field: the next
+  "Not run" until Up has recalled it. It doesn't go back into the field: the next
   line typed would be joined to it.
 - An answer typed **before its prompt arrives** is not masked (the mask
   follows the prompt), and a prompt that ends in a newline, or that
@@ -1554,7 +1554,7 @@ PR #101 (both merged 2026-12-18).
   adds "+N copying alongside"; files that finished copying and wait for
   a batched durability flush are shown as "writing N to disk", not as
   current. Only the source's name is shown, not its target directory.
-  The status-bar tray still shows aggregates only.
+  The operation tray still shows aggregates only.
 - **FR-OPS-03: a copy's progress was what was handed to the kernel, not
   what is on disk** (2026-12-20). Bytes count when
   `copy_file_range`/`write` return, so on a slow disk the bar reached
@@ -1903,10 +1903,12 @@ column can't be dragged so wide that another, or itself, would have to be
 left out.
 
 A name too long for its column keeps its extension and the end of its stem.
-In the Thumbnails view and the search dialog's list it does not yet.
+In the Thumbnails view it does not yet. In the search dialog's list a long
+path is cut among its folders, and only then in its name.
 
-At the bottom of a narrow window the theme's name and the last function
-keys are left out; the keys work all the same.
+At the bottom of a narrow window the last function keys are left out; the
+keys work all the same. While a job runs, the operation tray takes up to
+half of the command line there, and the end of the field's hint is cut.
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 

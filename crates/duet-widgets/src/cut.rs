@@ -180,6 +180,48 @@ pub fn fit(
     answer
 }
 
+/// The least room the folders of a cut path get beside the name.
+const FOLDERS_ROOM: Pixels = gpui::px(32.);
+
+/// The path `text` (one line) cut to `available` among its folders, so that
+/// the name at its end stays whole; the name itself is cut only where there
+/// is no room for it, and then no folder is shown. `None` if all of it fits.
+/// Not remembered: for a few rows at a time.
+pub fn fit_path(
+    text: &SharedString,
+    available: Pixels,
+    font: &Font,
+    size: Pixels,
+    window: &Window,
+) -> Option<SharedString> {
+    if width(text, font, size, window) <= available {
+        return None;
+    }
+    // The slash at the end of a folder belongs to its name.
+    let name_at = text.trim_end_matches('/').rfind('/').map_or(0, |at| at + 1);
+    let name = SharedString::from(text[name_at..].to_string());
+    let folders = SharedString::from(text[..name_at].to_string());
+    let mut room = available - width(&name, font, size, window);
+    while name_at > 0 && room >= FOLDERS_ROOM {
+        let cut = fit(&folders, Keep::Ends, room, font.clone(), size, window);
+        let shown = cut.map_or(folders.clone(), |cut| cut.text);
+        let answer = SharedString::from(format!("{shown}{name}"));
+        // The two can be a little wider side by side than apart.
+        let over = width(&answer, font, size, window) - available;
+        if over <= Pixels::ZERO {
+            return Some(answer);
+        }
+        room -= over.max(gpui::px(1.));
+    }
+    let extension = match name.rfind('.') {
+        Some(dot) if dot > 0 && !name.ends_with('/') => name.len() - dot,
+        _ => 0,
+    };
+    let keep = Keep::Name { extension };
+    let cut = fit(&name, keep, available, font.clone(), size, window);
+    Some(cut.map_or(name, |cut| cut.text))
+}
+
 /// Shapes the characters `part` of `text` and enters their widths in
 /// `chars`; returns how wide they are together.
 fn weigh(
@@ -260,6 +302,7 @@ fn measure_and_cut(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::px;
 
     /// `text` in the room of so many characters.
     fn cut_to(text: &str, available: usize, keep: Keep) -> Cut {
@@ -357,6 +400,34 @@ mod tests {
             assert_eq!(cut.text, first.text);
             // The very same string, not another like it.
             assert_eq!(first.text.as_ptr(), ask().text.as_ptr());
+        });
+    }
+
+    #[gpui::test]
+    fn a_path_is_cut_among_its_folders(cx: &mut gpui::TestAppContext) {
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, _| {
+            let (font, size) = (gpui::font("Any"), gpui::px(10.));
+            let wide = |text: &str| width(&text.to_string().into(), &font, size, window);
+            let fitted = |text: &str, room: Pixels| {
+                let cut = fit_path(&text.to_string().into(), room, &font, size, window)?;
+                assert!(wide(&cut) <= room, "{cut}");
+                Some(cut.to_string())
+            };
+            let path = format!("a.zip/sub/{}needle.txt", "deep/".repeat(30));
+            assert_eq!(fitted(&path, wide(&path)), None);
+            let cut = fitted(&path, wide(&path) / 2.).unwrap();
+            assert!(cut.starts_with("a.zip/sub/deep/"), "{cut}");
+            assert!(cut.ends_with("deep/needle.txt"), "{cut}");
+            assert_eq!(cut.matches(ELLIPSIS).count(), 1, "{cut}");
+            // A folder's slash is not where its name begins.
+            let cut = fitted(&format!("{path}/folder/"), wide(&path) / 2.).unwrap();
+            assert!(cut.ends_with("/folder/"), "{cut}");
+            // Just the name, then not all of that.
+            let name = wide("needle.txt") + px(8.);
+            assert_eq!(fitted(&path, name).as_deref(), Some("needle.txt"));
+            let cut = fitted(&path, wide("needle.txt") - px(8.)).unwrap();
+            assert!(cut.starts_with("n") && cut.ends_with(".txt"), "{cut}");
         });
     }
 

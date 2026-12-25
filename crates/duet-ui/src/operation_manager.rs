@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! T-5.2.2's expandable operation manager overlay (FR-OPS-02/03,
-//! design.md §9.3: "a tray in the status bar showing aggregate progress,
+//! design.md §9.3: "a tray ... showing aggregate progress,
 //! expanding to a full manager with per-job pause/resume/cancel/reorder/
 //! priority" -- this module is the "expanding to a full manager" half;
-//! `Workspace::status_bar_row`'s own tray element is the compact half,
-//! and [`tray_summary`] below is the one aggregation function both the
+//! `CommandLineState::tray`, at the end of the command line's row, is the
+//! compact half, and [`tray_summary`] below is the one aggregation function both the
 //! tray and (indirectly, via each row) this manager draw from, so the two
 //! views can never disagree about what the queue is doing.
 //!
@@ -692,7 +692,7 @@ pub(crate) fn sorted_jobs(mut jobs: Vec<Job>) -> Vec<Job> {
     jobs
 }
 
-/// The status-bar tray's own aggregate line (`Workspace::
+/// The operation tray's own aggregate line (`Workspace::
 /// operations_tray_text`, FR-OPS-02's "tray... showing aggregate
 /// progress"). `None` whenever nothing is active
 /// (`JobState::is_active`) -- the AC's own word is "unobtrusive," and the

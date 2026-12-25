@@ -74,6 +74,8 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use duet_widgets::compat::cut_with_ellipsis;
+use duet_widgets::cut;
 use duet_widgets::input::{
     Copy, Cut, Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Paste, Position,
     Redo, Undo,
@@ -83,9 +85,10 @@ use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
-    Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    WeakEntity, Window, actions, div, px, relative,
+    Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, actions, div,
+    px,
 };
 
 use duet_meta::run::{Interrupt, OutputTail, RunControl, RunEvent, is_secret_prompt};
@@ -101,8 +104,7 @@ pub(crate) const OUTPUT_CAP: usize = 2000;
 /// Longest output line kept, in bytes; longer ones are cut with `…`.
 pub(crate) const LINE_CAP: usize = 4096;
 /// The field's placeholder when no command runs.
-const PLACEHOLDER: &str =
-    "Command line  (Enter runs in the active panel's directory, Shift+Enter in a terminal)";
+const PLACEHOLDER: &str = "Enter runs it in the panel's folder, Shift+Enter in a terminal";
 /// An answer typed this recently before the command exits is kept as
 /// "not sent" instead of dropped, so the rest of the keystrokes can't
 /// land in the command field and run (`AnswerField::ended`).
@@ -638,10 +640,15 @@ pub(crate) struct CommandLineState {
     /// A waiting command ran since the last line that ran straight from the
     /// field: the next waiting one adds to its output.
     chained: bool,
-    /// What waits, for the end of the field's row.
+    /// What waits, for a row above the field.
     waiting_text: Option<SharedString>,
-    /// Lines that were entered and did not run, for the row above the field.
+    /// Lines that were entered and did not run, for a row above the field.
     not_run_text: Option<SharedString>,
+    /// Those of them that Up has not brought back yet.
+    not_recalled: Vec<String>,
+    /// How wide the operation tray has been since it came up. It only grows,
+    /// so that the field's end does not move with every new number.
+    tray_width: Pixels,
     /// What the field holds, as far as its events have told.
     draft: Draft,
     edits: Edits,
@@ -782,6 +789,8 @@ impl CommandLineState {
             chained: false,
             waiting_text: None,
             not_run_text: None,
+            not_recalled: Vec::new(),
+            tray_width: Pixels::ZERO,
             draft: Draft::default(),
             edits: Edits::default(),
             cd_seq: 0,
@@ -1321,7 +1330,7 @@ impl CommandLineState {
             } else if self.value(cx).trim().is_empty() {
                 format!("Enter runs next (Esc cancels): {lines}").into()
             } else {
-                format!("Before this line (Esc cancels): {lines}").into()
+                format!("Enter runs first (Esc cancels): {lines}").into()
             }
         });
         cx.notify();
@@ -1352,6 +1361,7 @@ impl CommandLineState {
         }
         self.waiting.clear();
         self.refresh_waiting(cx);
+        self.not_recalled.clear();
         self.not_run_text = Some(match count {
             1 => SharedString::new_static(
                 "1 line was not run: it may have been the password the command asks for.",
@@ -1374,7 +1384,8 @@ impl CommandLineState {
         }
         self.persist_history();
         let count = lines.len();
-        let lines = list_lines(lines.iter().map(String::as_str));
+        self.not_recalled = lines;
+        let lines = list_lines(self.not_recalled.iter().map(String::as_str));
         let text = match count {
             1 => format!("Not run (Up recalls): {lines}"),
             n => format!("Not run ({n}, Up recalls): {lines}"),
@@ -1504,11 +1515,8 @@ impl CommandLineState {
         let (control, start) = duet_meta::run::run_channel();
         self.tail = Some(control.tail());
         self.control = Some(control);
-        self.placeholder = format!(
-            "Input for “{}” (Enter sends it, Ctrl+C stops the command)",
-            ellipsize(&line, 48)
-        )
-        .into();
+        self.placeholder =
+            format!("Enter sends input, Ctrl+C stops “{}”", ellipsize(&line, 48)).into();
         self.new_answer(window, cx);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
         let shell = self.shell.clone();
@@ -1698,7 +1706,7 @@ impl CommandLineState {
         if typing {
             answer.ended = true;
             let placeholder = SharedString::new_static(
-                "The command ended; this input was not sent (Enter or Esc discards it)",
+                "The command ended before this was sent (Esc discards it)",
             );
             self.placeholder = placeholder.clone();
             answer.input.update(cx, |state, cx| {
@@ -1909,6 +1917,13 @@ impl CommandLineState {
         }
         let current = self.current(cx);
         if let Some(text) = self.recall.prev(&self.history, &current) {
+            // Once all of them were brought back there is nothing to tell.
+            if !self.not_recalled.is_empty() {
+                self.not_recalled.retain(|line| *line != text);
+                if self.not_recalled.is_empty() {
+                    self.not_run_text = None;
+                }
+            }
             let entry = Draft::from(text);
             self.show(entry, window, cx);
             self.completion = None;
@@ -2150,8 +2165,64 @@ impl Focusable for CommandLineState {
     }
 }
 
+/// A line above the field.
+fn told_row(
+    selector: &'static str,
+    text: SharedString,
+    color: Hsla,
+    tokens: &TokenPalette,
+) -> impl IntoElement {
+    div()
+        .debug_selector(move || selector.into())
+        .w_full()
+        .px_2()
+        .py_0p5()
+        .text_size(px(11.))
+        .bg(tokens.color.panel_bg_inactive)
+        .text_color(color)
+        .child(cut_with_ellipsis(div().w_full()).child(text))
+}
+
+/// Of the operation tray's text.
+const TRAY_TEXT_SIZE: Pixels = px(11.);
+
+impl CommandLineState {
+    /// The operation tray (T-5.2.2, FR-OPS-02): nothing while no job is
+    /// active. A click opens the manager, as `Ctrl+O` does.
+    fn tray(&mut self, window: &Window, cx: &App) -> Option<impl IntoElement + use<>> {
+        let text = self
+            .workspace
+            .upgrade()
+            .and_then(|ws| ws.read(cx).operations_tray_text());
+        let Some(text) = text.map(SharedString::from) else {
+            self.tray_width = Pixels::ZERO;
+            return None;
+        };
+        let font = window.text_style().font();
+        let width = cut::width(&text, &font, TRAY_TEXT_SIZE, window).ceil();
+        self.tray_width = self.tray_width.max(width);
+        let workspace = self.workspace.clone();
+        Some(
+            div()
+                .id("operations-tray")
+                .debug_selector(|| "operations-tray".into())
+                .flex_none()
+                .min_w(self.tray_width)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .text_size(TRAY_TEXT_SIZE)
+                .text_color(TokenPalette::current(cx).color.statusbar_fg)
+                .child(text)
+                .on_click(move |_, window, cx| {
+                    let _ = workspace.update(cx, |ws, cx| ws.open_operation_manager(window, cx));
+                }),
+        )
+    }
+}
+
 impl Render for CommandLineState {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tray = self.tray(window, cx);
         let tokens = TokenPalette::current(cx);
         let hint = self.completion.as_ref().map(|session| {
             let start = session.window_start.min(session.candidates.len());
@@ -2349,17 +2420,21 @@ impl Render for CommandLineState {
             }))
             .when_some(output, |this, output| this.child(output))
             .when_some(self.not_run_text.clone(), |this, text| {
-                this.child(
-                    div()
-                        .w_full()
-                        .px_2()
-                        .py_0p5()
-                        .truncate()
-                        .text_size(px(11.))
-                        .bg(tokens.color.panel_bg_inactive)
-                        .text_color(tokens.color.warning_fg)
-                        .child(text),
-                )
+                this.child(told_row(
+                    "cmdline-not-run",
+                    text,
+                    tokens.color.warning_fg,
+                    tokens,
+                ))
+            })
+            // Not beside the field: with the tray there, neither had room.
+            .when_some(self.waiting_text.clone(), |this, text| {
+                this.child(told_row(
+                    "cmdline-waiting",
+                    text,
+                    tokens.color.statusbar_fg,
+                    tokens,
+                ))
             })
             .child(
                 h_flex()
@@ -2378,17 +2453,14 @@ impl Render for CommandLineState {
                             // Input mode says so in words, not only colour.
                             .child(prefix),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(field)))
-                    .when_some(self.waiting_text.clone(), |this, text| {
-                        this.child(
-                            div()
-                                .max_w(relative(0.5))
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(tokens.color.statusbar_fg)
-                                .child(text),
-                        )
-                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "cmdline-field".into())
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(field)),
+                    )
+                    .children(tray)
                     .when(self.run.is_some() && !self.output_visible, |this| {
                         this.child(
                             div()

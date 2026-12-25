@@ -502,7 +502,7 @@ pub struct FileTableDelegate {
     row_text: Vec<RowText>,
     cached_generation: u64,
     /// Sum of `entries.size(id)` over every non-directory entry currently
-    /// in view (T-4.2.3, `workspace::status_bar_row`'s "N of M items
+    /// in view (T-4.2.3, the panel footer's "N of M items
     /// selected, X of Y bytes" -- FR-SEL-05), plus the computed size of
     /// every directory in view Space has sized (FR-SEL-02, as TC adds
     /// them). A directory's raw stored size is its inode's, not a
@@ -3635,7 +3635,7 @@ fn write_entry_size(
 }
 
 /// The byte-count half of [`write_size`], split out so
-/// `workspace::status_bar_row`'s "N items, X bytes selected" (T-4.2.3)
+/// the panel footer's "N items, X bytes selected" (T-4.2.3)
 /// can format a *sum* of bytes the same way without dragging in an
 /// `EntryKind` that doesn't apply to a total.
 pub(crate) fn write_byte_count(out: &mut String, bytes: u64) {
@@ -3985,10 +3985,7 @@ pub fn bind_file_table_keys(cx: &mut App) {
 /// The real virtualised directory-table view: a thin `Render` wrapper
 /// around `duet_widgets::table::TableState<FileTableDelegate>`, populated
 /// from a real local directory listing via the core Tokio runtime --
-/// design.md §8.2's "main thread does no I/O, ever", the same
-/// executor-wiring pattern `workspace.rs`'s own T-4.1.1 demo
-/// (`count_current_dir_entries`/`spawn_entry_count_demo`) already
-/// established.
+/// design.md §8.2's "main thread does no I/O, ever".
 pub struct FileTable {
     state: Entity<TableState<FileTableDelegate>>,
     focus_handle: FocusHandle,

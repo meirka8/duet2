@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! The application-bootstrap root view: window, theme, and the
-//! Tokio-to-GPUI executor bridge demo (T-4.1.1), built out into the real
-//! workspace shell by T-4.1.4/T-4.1.5: a draggable/keyboard-resizable
-//! dual-pane splitter, a function-key bar, a status bar, and a
-//! command-line row, all themed by [`crate::theme_controller`].
+//! The application-bootstrap root view (T-4.1.1): window and theme, and
+//! the workspace shell of T-4.1.4/T-4.1.5: a draggable/keyboard-resizable
+//! dual-pane splitter, a command-line row with the operation tray at its
+//! end, and a function-key bar, all themed by [`crate::theme_controller`].
 
 mod file_keys;
 
@@ -24,8 +23,8 @@ use duet_ops::{
     list_trash_with_mounts, plan_copy, plan_move,
 };
 use duet_platform::clipboard::CutMarkerConvention;
-use duet_types::{UnixPathBuf, VPath};
-use duet_vfs::{FileSystem, ListOpts, LocalFs};
+use duet_types::VPath;
+use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::{
     layout::{ClickOutside as _, Root, TitleBar, WindowExt, h_flex, v_flex},
     list::{IndexPath, List, ListState},
@@ -33,13 +32,12 @@ use duet_widgets::{
     theme::{ActiveTheme as _, TokenPalette},
     toast,
 };
-use futures_util::StreamExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Application, Bounds, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowBounds,
-    WindowOptions, actions, px, size,
+    SharedString, Styled as _, Subscription, Window, WindowBounds, WindowOptions, actions, px,
+    size,
 };
 
 #[cfg(test)]
@@ -718,7 +716,6 @@ pub fn run() {
                     cx.notify();
                 });
 
-                spawn_entry_count_demo(tokio_handle.clone(), workspace.clone(), cx);
                 // Focuses the left panel's active tab directly, not the
                 // workspace root -- T-4.2.2's cursor movement is bound to
                 // `FileTable`'s own key context, and this is the only way
@@ -1031,7 +1028,7 @@ const SESSION_PERIODIC_SAVE_INTERVAL: Duration = Duration::from_secs(3);
 const COPY_MOVE_QUEUE_MAX_CONCURRENT: usize = 2;
 
 /// The root workspace view: the dual-pane splitter, the function-key bar,
-/// the status bar, and the command-line row (T-4.1.4), themed live by
+/// and the command-line row (T-4.1.4), themed live by
 /// [`ThemeController`] (T-4.1.5).
 /// T-5.3.8: the quick view's bookkeeping -- see `Workspace::toggle_quick_view`.
 struct QuickView {
@@ -1056,7 +1053,6 @@ const LEAVE_ARCHIVES_WITHIN: std::time::Duration = std::time::Duration::from_sec
 const QUICK_VIEW_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(60);
 
 pub struct Workspace {
-    demo: DemoState,
     /// See [`Self::focus_lost`].
     _focus_lost: Subscription,
     /// Re-renders when the window's decoration mode changes (GPUI
@@ -1499,7 +1495,7 @@ pub struct Workspace {
     /// has ever emitted a `JobEvent::Progress` and not yet finished --
     /// populated by [`Self::new`]'s `QueueManager` event-consumer loop
     /// (broadened, as of this task, beyond just `Finished`), read by the
-    /// status-bar tray and `crate::operation_manager` for the byte-level
+    /// operation tray and `crate::operation_manager` for the byte-level
     /// numbers (`bytes_done`, `throughput_bytes_per_sec`, `eta_secs`, ...)
     /// that `duet_ops::Job`/`JobState` themselves deliberately do not
     /// carry (see `duet_ops::job`'s own module doc comment: `Job` is the
@@ -1665,16 +1661,6 @@ impl PanelSide {
     }
 }
 
-/// Progress of the background Tokio task that lists the current
-/// directory -- exists purely to demonstrate the executor bridge
-/// (T-4.1.1's AC), not as a real feature. Folded into the status bar's
-/// left slot.
-enum DemoState {
-    Loading,
-    Ready { dir: String, entry_count: usize },
-    Failed(String),
-}
-
 impl Workspace {
     fn new(
         window: &mut Window,
@@ -1801,10 +1787,7 @@ impl Workspace {
         });
 
         // T-4.2.1: the process's current directory is every fallback tab's
-        // fallback directory (`StartupConfig::load`) -- same directory the
-        // T-4.1.1 executor-wiring demo below counts, so the status bar's
-        // "N entries in <dir>" line and a freshly-installed left panel's
-        // actual row count are checkable against each other.
+        // fallback directory (`StartupConfig::load`).
 
         // T-4.3.2: both panels are real now (the right one was still
         // `placeholder_panel` through T-4.2.x -- closing that gap landed
@@ -2109,7 +2092,6 @@ impl Workspace {
         .detach();
 
         Self {
-            demo: DemoState::Loading,
             _focus_lost: cx.on_focus_lost(window, Self::focus_lost),
             trash_mount_scan: MountScan::System,
             #[cfg(test)]
@@ -4322,7 +4304,7 @@ impl Workspace {
     /// through the same shared [`crate::delete_dialog::spawn_delete_job`],
     /// just with no dialog to close afterward. Deliberately silent on
     /// success -- `CopyMoveDialogState` doesn't toast when a job starts
-    /// either, and the status-bar tray (T-5.2.2) already shows a running
+    /// either, and the operation tray (T-5.2.2) already shows a running
     /// job; a failure still surfaces as a toast. Write-protected files in
     /// a permanent delete still get asked about (T-5.1.8): the dialog then
     /// opens straight onto that question.
@@ -5824,7 +5806,7 @@ impl Workspace {
     /// every other overlay's "reopening shouldn't stack a second one"
     /// convention (`open_hotlist_for_panel`/`open_command_palette`/
     /// `open_copy_move_dialog`).
-    fn open_operation_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_operation_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.operation_manager.is_some() {
             return;
         }
@@ -6072,8 +6054,8 @@ impl Workspace {
         self.space_pause.banner_text()
     }
 
-    /// The status-bar tray's own aggregate line (T-5.2.2, FR-OPS-02:
-    /// "a tray in the status bar showing aggregate progress"). `None`
+    /// The operation tray's own aggregate line (T-5.2.2, FR-OPS-02), shown
+    /// at the end of the command line's row. `None`
     /// renders nothing at all -- see [`crate::operation_manager::
     /// tray_summary`]'s own doc comment for the full aggregation rule
     /// and why "nothing," not a "0 operations" placeholder, is this
@@ -6081,7 +6063,7 @@ impl Workspace {
     /// the same `O(job count)` call the operation manager itself makes on
     /// every render -- no separate aggregate is cached here, so there is
     /// nothing that could drift out of sync with the queue's own truth.
-    fn operations_tray_text(&self) -> Option<String> {
+    pub(crate) fn operations_tray_text(&self) -> Option<String> {
         crate::operation_manager::tray_summary(&self.queue.snapshot(), &self.job_progress)
     }
 
@@ -6451,84 +6433,6 @@ impl Workspace {
         }
     }
 
-    fn status_bar_row(&self, cx: &Context<Self>) -> impl IntoElement {
-        let tokens = TokenPalette::current(cx);
-        let status_text: SharedString = match &self.demo {
-            DemoState::Loading => "Reading current directory via the core Tokio runtime...".into(),
-            DemoState::Ready { dir, entry_count } => {
-                format!("core -> UI bridge OK: {entry_count} entries in {dir}").into()
-            }
-            DemoState::Failed(err) => format!("core -> UI bridge error: {err}").into(),
-        };
-
-        let theme_text: SharedString = match &self.theme {
-            Some(theme) => {
-                let mode = if theme.mode().is_dark() {
-                    "dark"
-                } else {
-                    "light"
-                };
-                match theme.active_file() {
-                    Some(path) => format!(
-                        "theme: {mode} ({})",
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
-                    )
-                    .into(),
-                    None => format!("theme: {mode} (built-in)").into(),
-                }
-            }
-            None => "theme: (initializing)".into(),
-        };
-
-        // T-5.2.2's status-bar tray (FR-OPS-02): `None` while the queue is
-        // idle, so nothing renders at all -- see `operations_tray_text`'s
-        // own doc comment. Clicking it is a nice-to-have shortcut to the
-        // same overlay `Ctrl+O` opens, not a replacement for the
-        // keybinding (this task's own instruction).
-        let tray_text = self.operations_tray_text();
-
-        h_flex()
-            .w_full()
-            .px_2()
-            .py_1()
-            .gap_3()
-            .bg(tokens.color.statusbar_bg)
-            .text_color(tokens.color.statusbar_fg)
-            .text_size(px(12.))
-            .child(
-                // The theme goes where there is no room for it beside the
-                // status; a longer status ends in "…". The tray stays.
-                whole_items_line(px(20.))
-                    .flex_1()
-                    .min_w_0()
-                    .justify_between()
-                    .gap_x_4()
-                    .child(
-                        duet_widgets::compat::cut_with_ellipsis(gpui::div().max_w_full())
-                            .debug_selector(|| "status-bar-status".into())
-                            .child(status_text),
-                    )
-                    .child(
-                        gpui::div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .debug_selector(|| "status-bar-theme".into())
-                            .child(theme_text),
-                    ),
-            )
-            .children(tray_text.map(|text| {
-                gpui::div()
-                    .id("operations-tray")
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .child(text)
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_operation_manager(window, cx);
-                    }))
-            }))
-    }
-
     fn function_key_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         // Equal shares, but none narrower than its text: the last keys go
@@ -6886,7 +6790,6 @@ impl Render for Workspace {
                     .children(duet_widgets::toast::layer(window, cx)),
             )
             .child(self.command_line_row(cx))
-            .child(self.status_bar_row(cx))
             .child(self.function_key_bar(cx))
             // Under the viewer, which F3 on a result opens.
             .when_some(self.search_dialog.clone(), |this, state| {
@@ -7766,7 +7669,7 @@ struct NothingToActOnNotice;
 
 /// T-4.2.7's per-panel footer text: `FR-SEL-05`'s "n of m files selected,
 /// x of y bytes" (T-4.2.3's stats, relocated here from a one-off slot in
-/// the *global* status bar -- TC's own footer is per-panel, not
+/// a *global* status bar -- TC's own footer is per-panel, not
 /// window-wide, and now that there's real per-panel chrome to put it in
 /// this is where it belongs) plus, once the first `volume_stats` query
 /// lands, the free-space figure the AC asks for. Reads `table`'s live
@@ -8344,102 +8247,11 @@ fn summarize_job_finished(
     }
 }
 
-/// Spawns the T-4.1.1 executor-wiring demo: a background task on the
-/// core's Tokio runtime lists the current directory through the real VFS
-/// (`duet_vfs::local::LocalFs`), then hands its result back to GPUI's
-/// foreground executor via a `tokio::sync::oneshot` channel so the root
-/// view can be updated and repainted -- proving a core async task can
-/// drive a UI update through the foreground executor, not just that both
-/// executors happen to exist side by side.
-fn spawn_entry_count_demo(
-    tokio_handle: tokio::runtime::Handle,
-    workspace: Entity<Workspace>,
-    cx: &mut App,
-) {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-
-    // 1. The core's async task: runs on the Tokio runtime, does real I/O
-    //    (never on the GPUI/UI thread -- design.md §8.2's "main thread
-    //    does no I/O, ever").
-    tokio_handle.spawn(async move {
-        let result = count_current_dir_entries().await;
-        let _ = tx.send(result);
-    });
-
-    // 2. The bridge: GPUI's foreground executor awaits the Tokio task's
-    //    result and applies it to the view. `cx.spawn`'s future runs on
-    //    GPUI's own executor, but the `oneshot::Receiver` wakes it the
-    //    moment the Tokio-side `send` completes, regardless of which
-    //    runtime polls it -- this is the concrete "core async task drives
-    //    a UI update through the foreground executor" the AC asks for.
-    cx.spawn(async move |cx| {
-        let outcome = match rx.await {
-            Ok(Ok((dir, count))) => DemoState::Ready {
-                dir,
-                entry_count: count,
-            },
-            Ok(Err(err)) => DemoState::Failed(err),
-            Err(_) => {
-                DemoState::Failed("background task was dropped before completing".to_string())
-            }
-        };
-
-        let log_msg = match &outcome {
-            DemoState::Ready { dir, entry_count } => {
-                format!("{entry_count} entries in {dir}")
-            }
-            DemoState::Failed(err) => format!("error: {err}"),
-            DemoState::Loading => "still loading".to_string(),
-        };
-
-        let updated = workspace.update(cx, |workspace, cx| {
-            workspace.demo = outcome;
-            cx.notify();
-        });
-
-        if updated.is_ok() {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "executor-wiring demo completed and view updated: {log_msg}"
-            );
-        } else {
-            tracing::warn!(
-                target: "duet_ui::workspace",
-                "executor-wiring demo finished ({log_msg}) after the workspace view was dropped"
-            );
-        }
-    })
-    .detach();
-}
-
-/// Lists the process's current directory through the real local VFS
-/// backend and returns `(directory, entry_count)`. Runs entirely on the
-/// caller's (Tokio) executor -- this is the "core" side of the
-/// executor-wiring demo, deliberately using the same `FileSystem` trait
-/// object path production code will use, not a shortcut.
-async fn count_current_dir_entries() -> Result<(String, usize), String> {
-    let cwd: PathBuf = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
-    let dir_display = cwd.display().to_string();
-    let path_str = cwd
-        .to_str()
-        .ok_or_else(|| "current directory is not valid UTF-8".to_string())?;
-    let vpath = VPath::local(
-        UnixPathBuf::new(path_str).map_err(|e| format!("invalid path {path_str:?}: {e}"))?,
-    );
-
-    let fs = LocalFs;
-    let mut stream = fs.read_dir(&vpath, ListOpts::names_only());
-    let mut count = 0usize;
-    while let Some(chunk) = stream.next().await {
-        let entries = chunk.map_err(|e| format!("read_dir: {e}"))?;
-        count += entries.len();
-    }
-    Ok((dir_display, count))
-}
-
 #[cfg(test)]
 mod tests {
     use duet_commands::CommandId;
+    use duet_types::UnixPathBuf;
+    use duet_vfs::ListOpts;
     // T-5.2.2: `JobState` itself is only ever inspected by this test
     // module's own assertions (`workspace.rs`'s non-test code only ever
     // reads a job's `JobState` indirectly, through `crate::
@@ -9146,13 +8958,6 @@ mod tests {
             assert!(name.ends_with("t.jpeg"), "{name}");
             let shown = whole_keys(vcx, 640.);
             assert!((6..12).contains(&shown), "{shown}");
-            let status = vcx.debug_bounds("status-bar-status").unwrap();
-            let theme = vcx.debug_bounds("status-bar-theme").unwrap();
-            assert!(status.right() <= px(640.));
-            assert!(
-                theme.top() >= status.bottom() || theme.left() >= status.right() + px(16.),
-                "{status:?} {theme:?}"
-            );
 
             assert_eq!(
                 table.read_with(vcx, |t, cx| t.column_layout(cx)),
@@ -12359,7 +12164,7 @@ mod tests {
             cl.read_with(vcx, |cl, cx| {
                 assert!(cl.is_running());
                 assert!(
-                    cl.placeholder_text().starts_with("Input for “printf"),
+                    cl.placeholder_text().contains("stops “printf"),
                     "{}",
                     cl.placeholder_text()
                 );
@@ -14113,6 +13918,94 @@ mod tests {
             wait_until(vcx, |vcx| {
                 workspace.read_with(vcx, |ws, _| ws.operations_tray_text().is_none())
             });
+        });
+    }
+
+    /// A theme file that can't be used is told at the start, and once: the
+    /// desktop says which mode it is in then, too.
+    #[gpui::test]
+    fn a_theme_file_that_cannot_be_used_is_told_once(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let mode = vcx.update(|_, cx| duet_widgets::theme::Theme::global(cx).mode);
+            for name in ["duet-dark", "duet-light"] {
+                let path = duet_config::paths::theme_path(name).unwrap();
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "schema_version = 1\n[color\n").unwrap();
+            }
+            let files = ThemeFiles::load();
+            assert!(files.get(mode).is_none());
+            let tokio_handle = workspace.read_with(vcx, |ws, _| ws.tokio_handle.clone());
+            vcx.update(|window, cx| {
+                let (ws, handle) = (workspace.clone(), tokio_handle.clone());
+                let theme = ThemeController::install(window, cx, ws, files, handle);
+                workspace.update(cx, |ws, _| ws.theme = Some(theme));
+                crate::theme_controller::spawn_reread(
+                    mode,
+                    None,
+                    workspace.clone(),
+                    &tokio_handle,
+                    cx,
+                );
+            });
+            let told = |vcx: &mut VisualTestContext| {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| window.notifications(cx).len())
+            };
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_millis(300) {
+                assert!(told(vcx) <= 1);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(told(vcx), 1);
+        });
+    }
+
+    /// The tray is at the end of the command line's row, whole in the
+    /// smallest window, and nothing moves when it comes: not the field's
+    /// beginning, nor the rows. What waits is in a row of its own.
+    #[gpui::test]
+    fn the_tray_leaves_the_command_line_its_place(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            vcx.simulate_resize(gpui::size(px(640.), px(480.)));
+            let bounds = |vcx: &mut VisualTestContext, what: &'static str| {
+                vcx.run_until_parked();
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                vcx.debug_bounds(what)
+            };
+            let field = bounds(vcx, "cmdline-field").unwrap();
+            let keys = bounds(vcx, "function-key-F1").unwrap();
+            assert!(field.bottom() <= keys.top());
+            assert!(keys.top() - field.bottom() < px(10.), "no row between");
+            assert!(bounds(vcx, "operations-tray").is_none());
+
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            std::fs::write(dirs[0].path().join("a.bin"), vec![0u8; 256]).unwrap();
+            let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
+                let state_dir = ws.state_dir.clone().expect("a test has one");
+                (ws.queue.clone(), state_dir, ws.tokio_handle.clone())
+            });
+            let fs: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
+                inner: LocalFs,
+                delay: Duration::from_millis(1500),
+            });
+            let [src, dst] =
+                [0, 1].map(|n| crate::file_table::local_vpath(dirs[n].path()).unwrap());
+            enqueue_slow_copy(&tokio_handle, queue, fs, src, dst, state_dir);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.operations_tray_text().is_some())
+            });
+            let tray = bounds(vcx, "operations-tray").expect("drawn");
+            let beside = bounds(vcx, "cmdline-field").unwrap();
+            assert_eq!(beside.origin, field.origin);
+            assert_eq!(beside.size.height, field.size.height);
+            assert_eq!(bounds(vcx, "function-key-F1").unwrap(), keys);
+            assert!(beside.right() < tray.left(), "{beside:?} {tray:?}");
+            assert!(tray.right() <= px(640.) && tray.right() > px(620.));
+            assert!(beside.size.width > px(200.), "{beside:?}");
+
+            vcx.simulate_click(tray.center(), gpui::Modifiers::none());
+            vcx.run_until_parked();
+            assert!(workspace.read_with(vcx, |ws, _| ws.operation_manager.is_some()));
         });
     }
 

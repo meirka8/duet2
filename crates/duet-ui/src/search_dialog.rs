@@ -117,14 +117,15 @@ use duet_search::{
 use duet_types::{EntryKind, ErrorKind, VPath};
 use duet_vfs::mount::{CacheDirProblem, CacheDirRefused};
 use duet_widgets::compat::cut_with_ellipsis;
+use duet_widgets::cut;
 use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle,
-    WeakEntity, Window, actions, div, px, uniform_list,
+    App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, actions, div, px, uniform_list,
 };
 
 use crate::archives::{Archives, OpenError, OpenTicket};
@@ -172,6 +173,12 @@ const MIN_RESULT_ROWS: f32 = 3.0;
 /// In a window lower than this the dialog's lines are closer together.
 const LOW_WINDOW: f32 = 640.;
 const ROW_HEIGHT: f32 = 20.0;
+const ROW_TEXT_SIZE: Pixels = px(12.);
+const ROW_PADDING: f32 = 8.;
+const COLUMN_GAP: f32 = 12.;
+const ARCHIVE_COLUMN: f32 = 64.;
+const SIZE_COLUMN: f32 = 80.;
+const DATE_COLUMN: f32 = 110.;
 /// The list for a panel is made at once from no more results than this, and
 /// off the UI thread from more.
 const FEED_AT_ONCE: usize = 2_000;
@@ -1470,11 +1477,11 @@ impl SearchDialogState {
             // As wide as the list, so that the columns line up.
             .w_full()
             .h(px(ROW_HEIGHT))
-            .px_2()
+            .px(px(ROW_PADDING))
             .flex()
             .items_center()
-            .gap_3()
-            .text_size(px(12.))
+            .gap(px(COLUMN_GAP))
+            .text_size(ROW_TEXT_SIZE)
             .when(is_cursor && list_focused, |row| {
                 row.bg(tokens.color.cursor_bg)
                     .text_color(tokens.color.cursor_fg)
@@ -1496,17 +1503,32 @@ impl SearchDialogState {
             }))
     }
 
-    fn render_skipped_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// `list_width`: of the list the row is in.
+    fn render_skipped_row(
+        &self,
+        ix: usize,
+        list_width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let archive = &self.skipped[ix];
         let name = relative_name(&self.results_root, &archive.path);
         let name = escape_for_display(&name).into_owned();
+        let room = (list_width - px(2. * ROW_PADDING + COLUMN_GAP)) / 2.;
         self.blank_row(ix, ix == self.skipped_cursor, cx)
-            .child(cut_with_ellipsis(div().flex_1().min_w_0()).child(name))
+            .child(path_cell(name, room, window))
             .child(cut_with_ellipsis(div().flex_1().min_w_0()).child(skipped_text(archive)))
             .into_any_element()
     }
 
-    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// `list_width`: of the list the row is in.
+    fn render_row(
+        &self,
+        ix: usize,
+        list_width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let hit = &self.results[ix];
         let in_archive = hit.in_archive().is_some();
         // As the panels show names, on disk and in archives.
@@ -1521,21 +1543,29 @@ impl SearchDialogState {
         write_size(&mut size, hit.metadata.kind, hit.metadata.size);
         let mut date = String::new();
         write_date(&mut date, hit.metadata.modified.map_or(0, |t| t.secs));
+        let mut room =
+            list_width - px(2. * ROW_PADDING + SIZE_COLUMN + DATE_COLUMN + 2. * COLUMN_GAP);
+        if self.in_archives > 0 {
+            room -= px(ARCHIVE_COLUMN + COLUMN_GAP);
+        }
         self.blank_row(ix, ix == self.cursor, cx)
-            .child(cut_with_ellipsis(div().flex_1().min_w_0()).child(name))
+            .child(path_cell(name, room, window))
             // In words, not in colour. A column of its own once there is one.
             .when(self.in_archives > 0, |row| {
-                row.child(div().w(px(64.)).flex_none().whitespace_nowrap().when(
-                    in_archive,
-                    |cell| {
-                        cell.debug_selector(|| "search-in-archive".into())
-                            .child("in archive")
-                    },
-                ))
+                row.child(
+                    div()
+                        .w(px(ARCHIVE_COLUMN))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .when(in_archive, |cell| {
+                            cell.debug_selector(|| "search-in-archive".into())
+                                .child("in archive")
+                        }),
+                )
             })
             .child(
                 div()
-                    .w(px(80.))
+                    .w(px(SIZE_COLUMN))
                     .flex_none()
                     .whitespace_nowrap()
                     .text_right()
@@ -1544,13 +1574,70 @@ impl SearchDialogState {
             .child(
                 div()
                     .debug_selector(move || format!("search-date-{ix}"))
-                    .w(px(110.))
+                    .w(px(DATE_COLUMN))
                     .flex_none()
                     .whitespace_nowrap()
                     .child(date),
             )
             .into_any_element()
     }
+}
+
+/// A row's cell of `room` px for `path`, whose name stays in sight. To be
+/// made where the row's font is set.
+fn path_cell(path: String, room: Pixels, window: &Window) -> gpui::Div {
+    let path = SharedString::from(path);
+    let font = window.text_style().font();
+    let path = cut::fit_path(&path, room, &font, ROW_TEXT_SIZE, window).unwrap_or(path);
+    let shown = path.clone();
+    // Not `cut_with_ellipsis`: it adds up the characters without their
+    // kerning, and would cut a text that just fits a second time.
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .debug_selector(move || format!("search-path-{shown}"))
+        .child(path)
+}
+
+/// `list`, a box with a border, as high as its last whole row in the room
+/// there is for it.
+fn whole_rows(list: gpui::Stateful<gpui::Div>) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, window, cx| {
+            // (Heights are not always quite whole numbers.)
+            let rows = ((bounds.size.height - px(1.5)) / px(ROW_HEIGHT)).floor();
+            let size = gpui::size(bounds.size.width, px(rows * ROW_HEIGHT + 2.));
+            let mut list = list.w(size.width).h(size.height).into_any_element();
+            list.prepaint_as_root(bounds.origin, size.into(), window, cx);
+            list
+        },
+        |_, mut list, window, cx| list.paint(window, cx),
+    )
+    .w_full()
+    .flex_1()
+    .min_h(px(ROW_HEIGHT * MIN_RESULT_ROWS + 2.))
+}
+
+/// Beside `area`, how much of it is in sight and where: the bar and the part
+/// of it to mark. `None` if all of it is.
+fn scroll_mark(
+    area: Bounds<Pixels>,
+    offset: Pixels,
+    max_offset: Pixels,
+) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+    if max_offset < px(1.) || area.size.height < px(1.) {
+        return None;
+    }
+    let height = area.size.height;
+    let all = height + max_offset;
+    // In the dialog's padding, next to the form.
+    let left = area.right() + px(2.);
+    let bar = Bounds::new(gpui::point(left, area.top()), gpui::size(px(4.), height));
+    let top = area.top() + height * (-offset / all);
+    let marked = gpui::size(px(4.), height * (height / all));
+    Some((bar, Bounds::new(gpui::point(left, top), marked)))
 }
 
 /// F3 on a folder.
@@ -1900,9 +1987,7 @@ impl Render for SearchDialogState {
             .id("search-results")
             .key_context("SearchResults")
             .track_focus(&self.results_focus)
-            .flex_1()
             .debug_selector(|| "search-results".into())
-            .min_h(px(ROW_HEIGHT * MIN_RESULT_ROWS + 2.))
             .border_1()
             .border_color(if self.results_focus_is_focused {
                 tokens.color.border_focus
@@ -1928,12 +2013,18 @@ impl Render for SearchDialogState {
                         "search-results-list"
                     },
                     count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                        let scroll = if lists_skipped {
+                            &this.skipped_scroll
+                        } else {
+                            &this.scroll
+                        };
+                        let width = scroll.0.borrow().base_handle.bounds().size.width;
                         let row = |ix| {
                             if lists_skipped {
-                                this.render_skipped_row(ix, cx)
+                                this.render_skipped_row(ix, width, window, cx)
                             } else {
-                                this.render_row(ix, cx)
+                                this.render_row(ix, width, window, cx)
                             }
                         };
                         range.map(row).collect::<Vec<_>>()
@@ -2034,6 +2125,24 @@ impl Render for SearchDialogState {
                     .child(small_field("before", &self.inputs[6], 150.))
                     .child(levels),
             )
+            // Where only a part of the form is in sight, which one.
+            .child({
+                let form = self.form_scroll.clone();
+                let (track, thumb) = (tokens.color.scrollbar_track, muted);
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let mark =
+                            scroll_mark(form.bounds(), form.offset().y, form.max_offset().height);
+                        if let Some((bar, marked)) = mark {
+                            window.paint_quad(gpui::fill(bar, track));
+                            window.paint_quad(gpui::fill(marked, thumb));
+                        }
+                    },
+                )
+                .absolute()
+                .size_0()
+            })
             .when_some(cost, |this, (text, warns)| {
                 let color = if warns {
                     tokens.color.warning_fg
@@ -2105,7 +2214,7 @@ impl Render for SearchDialogState {
                         .child(SharedString::from(error)),
                 )
             })
-            .child(results)
+            .child(whole_rows(results))
             .child(
                 div()
                     .debug_selector(|| "search-dialog-hints".into())
@@ -2362,5 +2471,21 @@ mod tests {
         assert_eq!(group_digits(999), "999");
         assert_eq!(group_digits(1000), "1,000");
         assert_eq!(group_digits(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn the_mark_beside_the_form_is_where_the_form_is() {
+        let area = Bounds::new(
+            gpui::point(px(10.), px(50.)),
+            gpui::size(px(300.), px(100.)),
+        );
+        assert_eq!(scroll_mark(area, px(0.), px(0.)), None, "all in sight");
+        let part = |offset| scroll_mark(area, px(offset), px(100.)).unwrap();
+        let (bar, top) = part(0.);
+        assert_eq!((bar.top(), bar.bottom()), (area.top(), area.bottom()));
+        assert!(bar.left() > area.right());
+        assert_eq!((top.top(), top.bottom()), (px(50.), px(100.)));
+        let (_, end) = part(-100.);
+        assert_eq!((end.top(), end.bottom()), (px(100.), px(150.)));
     }
 }

@@ -50,11 +50,10 @@ duet-config = { path = "../duet-config" }
 # planner/executor/queue (T-5.1.1..T-5.1.13) are all already real and
 # tested; this is only the UI wiring on top.
 duet-ops = { path = "../duet-ops" }
-# The executor-wiring demo (AC: "the core's async tasks drive UI updates
-# through the foreground executor") needs a real multi-threaded Tokio
-# runtime distinct from GPUI's own executor -- "rt-multi-thread" to build
-# it, "sync" for the oneshot channel that bridges a background Tokio task's
-# result back onto GPUI's foreground executor. "time"/"macros" (T-5.2.3):
+# The core's async tasks drive UI updates through the foreground executor
+# (T-4.1.1's AC): a real multi-threaded Tokio runtime distinct
+# from GPUI's own executor -- "rt-multi-thread" to build it, "sync" for the channels that bring a background Tokio task's result
+# back onto GPUI's foreground executor. "time"/"macros" (T-5.2.3):
 # `crate::conflict_dialog`'s own `InteractiveConflictResolver` tests use
 # `#[tokio::test(flavor = "multi_thread", ...)]` ("macros") and
 # `tokio::time::sleep` ("time") -- the same feature pair `duet-ops`'s own
