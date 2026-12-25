@@ -62,11 +62,11 @@ use std::sync::Arc;
 
 use duet_ops::{ConflictResolver, JobKind, QueueManager, plan_hardlink, plan_symlink};
 use duet_types::VPath;
-use duet_widgets::input::{Escape, Input, InputEvent, InputState};
+use duet_widgets::input::{Escape, InputEvent, InputState, NameField};
 use duet_widgets::theme::TokenPalette;
 use gpui::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, div, px,
+    Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::dialog_job::{focus_at_end, report_job_outcome, spawn_plan_and_enqueue};
@@ -116,7 +116,7 @@ pub(crate) struct LinkDialogState {
     /// The editable half: where the new link itself goes. Pre-filled with
     /// the *other* panel's current directory plus `source_name`, matching
     /// F5/F6's own "destination defaults to the other panel" convention.
-    link_path: Entity<InputState>,
+    link_path: NameField,
     planning_in_progress: bool,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
@@ -149,13 +149,12 @@ impl LinkDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let link_path = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(initial_link_path)
-                .placeholder("Path of the new link")
-        });
-        let _subscriptions = vec![cx.subscribe_in(&link_path, window, Self::on_link_path_event)];
-        link_path.update(cx, |state, cx| focus_at_end(state, window, cx));
+        let link_path = NameField::new(&initial_link_path, "Path of the new link", window, cx);
+        let _subscriptions =
+            vec![cx.subscribe_in(link_path.state(), window, Self::on_link_path_event)];
+        link_path
+            .state()
+            .update(cx, |state, cx| focus_at_end(state, window, cx));
 
         Self {
             kind,
@@ -187,14 +186,14 @@ impl LinkDialogState {
 
     #[cfg(test)]
     pub(crate) fn link_path_value(&self, cx: &gpui::App) -> String {
-        self.link_path.read(cx).value().to_string()
+        self.link_path.value(cx)
     }
 
     /// Test-only: UAT regression check -- see
     /// `MkdirDialogState::destination_cursor_at_end`'s own doc comment.
     #[cfg(test)]
     pub(crate) fn link_path_cursor_at_end(&self, cx: &gpui::App) -> bool {
-        let state = self.link_path.read(cx);
+        let state = self.link_path.state().read(cx);
         state.cursor() == state.value().len()
     }
 
@@ -208,9 +207,7 @@ impl LinkDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.link_path.update(cx, |state, cx| {
-            state.set_value(value.to_string(), window, cx);
-        });
+        self.link_path.set_value(value, window, cx);
     }
 
     fn on_link_path_event(
@@ -243,7 +240,7 @@ impl LinkDialogState {
             return;
         }
 
-        let text = self.link_path.read(cx).value().to_string();
+        let text = self.link_path.value(cx);
         let Ok(link_path) = local_vpath(Path::new(text.as_str())) else {
             let workspace = self.workspace.clone();
             let _ = workspace.update(cx, |workspace, cx| {
@@ -336,7 +333,7 @@ impl Render for LinkDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
-            .child(Input::new(&self.link_path))
+            .child(self.link_path.element(cx))
             .child(
                 div()
                     .text_size(px(11.))

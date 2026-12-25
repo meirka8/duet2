@@ -498,6 +498,8 @@ fn is_hidden(c: char, before: Option<char>, after: Option<char>) -> bool {
             Some('\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
         ),
         '\u{180b}'..='\u{180d}' => !matches!(before, Some('\u{1820}'..='\u{18aa}')),
+        // Noncharacters: a name's own, drawn like a line break otherwise.
+        '\u{fdd0}'..='\u{fdef}' => true,
         _ => {
             c.is_control()
                 || matches!(
@@ -788,7 +790,7 @@ mod tests {
 
     #[test]
     fn characters_that_show_as_nothing_are_written_out() {
-        for c in "\u{200b}\u{2060}\u{feff}\u{ad}\u{3164}\u{1bca0}\u{e0041}\u{200c}\u{200d}\u{fe0f}\u{e0100}"
+        for c in "\u{fdd0}\u{200b}\u{2060}\u{feff}\u{ad}\u{3164}\u{1bca0}\u{e0041}\u{200c}\u{200d}\u{fe0f}\u{e0100}"
             .chars()
         {
             let shown = format!("a[U+{:04X}].txt", c as u32);
