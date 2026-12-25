@@ -94,6 +94,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.open_regular(p).await
     }
 
+    async fn hold_off_writers(&self, p: &VPath) -> Result<crate::Writers> {
+        UNCONFINED.hold_off_writers(p).await
+    }
+
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
         UNCONFINED.open_write(p, o).await
     }
@@ -275,6 +279,10 @@ impl FileSystem for Confined {
         let at = self.roots.resolve(p)?;
         let file = super::rw::open_regular(&at, p)?;
         Ok(file.map(|f| Box::new(f) as Box<dyn AsyncReadSeek>))
+    }
+
+    async fn hold_off_writers(&self, p: &VPath) -> Result<crate::Writers> {
+        super::writers::hold_off(&self.roots.resolve(p)?, p)
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {

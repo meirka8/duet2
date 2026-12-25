@@ -23,20 +23,32 @@
 //! A source that turns out not to be the file its link was planned to is
 //! copied itself: a lost hard link does no harm.
 //!
-//! What is left is the moment between the last look and the removal, for
-//! which there is no call that does both, and changes that do not show
-//! (`documentation/known_issues.md`).
+//! A look shows what was written, not what is about to be. So a file that a
+//! program has open for writing, or mapped so, is not removed; and while the
+//! last look is taken and until the file is gone, none can open it so
+//! ([`FileSystem::hold_off_writers`]), where the filesystem can tell. Nor does
+//! a look have to show a write through a mapping that was there before: one
+//! taken while the file was open for writing proves nothing, and the file is
+//! compared. Nothing is held off while a file is read or flushed: the copy, and
+//! whatever a comparison relied on, is on disk before writers are held off,
+//! and only the last look and the removal come after.
+//!
+//! What is left is a file renamed over the source between the last look and
+//! the removal, for which there is no call that does both, and changes that do
+//! not show (`documentation/known_issues.md`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use duet_types::{EntryKind, ErrorKind, Metadata, Result, Timestamp, VPath};
-use duet_vfs::FileSystem;
+use duet_vfs::{EntryIdentity, FileSystem, WriterHold, Writers};
 
 use super::{
-    ExecutorContext, ProgressCounters, StepAttempt, copy_file_step, entry_turns_on, verify_step,
+    ActiveGuard, ExecutorContext, ProgressCounters, StepAttempt, copy_file_step, entry_turns_on,
+    verify_step,
 };
+use crate::durability::settle;
 use crate::job::{JobKind, StepFailure};
 use crate::journal::StepOutcome;
 use crate::plan::Durability;
@@ -59,6 +71,8 @@ pub(crate) struct Look {
     /// `(st_dev, st_ino)`.
     number: Option<(u64, u64)>,
     has_links: bool,
+    /// A program had it open for writing just after.
+    has_writer: bool,
 }
 
 /// How long a file can be changed again without another time: FAT counts in
@@ -81,7 +95,25 @@ impl Look {
             changed: meta.changed,
             number: meta.dev.zip(meta.ino),
             has_links: meta.nlink > Some(1),
+            has_writer: false,
         };
+        Ok((look, meta))
+    }
+
+    /// The same before the file is read, with [`Look::has_writer`].
+    ///
+    /// The look comes first: a program that opens the file after the question
+    /// and writes to it changes its time from then on.
+    pub(crate) async fn take_to_read(
+        fs: &dyn FileSystem,
+        path: &VPath,
+        asked: &Asked,
+    ) -> Result<(Look, Metadata)> {
+        let (mut look, meta) = Look::take(fs, path).await?;
+        if look.kind.is_file() {
+            let dev = look.number.map(|(dev, _)| dev);
+            look.has_writer = matches!(asked.hold_off(fs, path, dev).await, Writers::Present);
+        }
         Ok((look, meta))
     }
 
@@ -96,6 +128,27 @@ impl Look {
     }
 }
 
+/// The filesystems (`st_dev`) that cannot tell whether a file is open for
+/// writing: they are not asked for every file.
+#[derive(Default)]
+pub(crate) struct Asked(Mutex<HashSet<u64>>);
+
+impl Asked {
+    /// [`FileSystem::hold_off_writers`]; whatever goes wrong is for the call
+    /// that needs the file to report.
+    async fn hold_off(&self, fs: &dyn FileSystem, path: &VPath, dev: Option<u64>) -> Writers {
+        if dev.is_some_and(|dev| self.0.lock().unwrap().contains(&dev)) {
+            return Writers::Unsupported;
+        }
+        let found = fs.hold_off_writers(path).await;
+        let found = found.unwrap_or(Writers::Unknown);
+        if let (Writers::Unsupported, Some(dev)) = (&found, dev) {
+            self.0.lock().unwrap().insert(dev);
+        }
+        found
+    }
+}
+
 /// What the running job knows of its sources.
 #[derive(Default)]
 pub(super) struct Sources {
@@ -107,6 +160,7 @@ pub(super) struct Sources {
     /// Files of which the job has removed a hard link, which gives the others
     /// a new change time.
     unlinked: Mutex<HashSet<(u64, u64)>>,
+    asked: Asked,
 }
 
 impl Sources {
@@ -136,9 +190,14 @@ impl Sources {
 pub(super) async fn before_copy(ctx: &ExecutorContext, step_index: u32, source: &VPath) {
     // Only a job that removes sources, or makes links, asks later.
     let makes_links = || ctx.plan.steps.iter().any(|s| s.kind() == StepKind::Link);
-    if (ctx.durable_publish || *ctx.sources.makes_links.get_or_init(makes_links))
-        && let Ok((look, _)) = Look::take(&*ctx.fs, source).await
-    {
+    let look = if ctx.sources.is_move {
+        Look::take_to_read(&*ctx.fs, source, &ctx.sources.asked).await
+    } else if ctx.durable_publish || *ctx.sources.makes_links.get_or_init(makes_links) {
+        Look::take(&*ctx.fs, source).await
+    } else {
+        return;
+    };
+    if let Ok((look, _)) = look {
         ctx.sources.record(step_index, look);
     }
 }
@@ -172,10 +231,16 @@ pub(super) async fn copy_instead(
     {
         return Ok(None);
     }
+    let (now, meta) = if ctx.sources.is_move {
+        Look::take_to_read(&*ctx.fs, source, &ctx.sources.asked).await?
+    } else {
+        (now, meta)
+    };
+    ctx.sources.record(step_index, now);
     match same_content(ctx, step_index, source, now, copy).await? {
         Compared::Same => return Ok(None),
         Compared::Interrupted => return Ok(Some(StepAttempt::Interrupted)),
-        Compared::Different | Compared::NoCopy => {}
+        Compared::Different | Compared::NoCopy | Compared::Open => {}
     }
     if !now.kind.is_file() {
         let reason = format!("{source} was a file when the job was planned and is not any more");
@@ -244,6 +309,7 @@ pub(super) async fn compare_again(
             && let Ok((copy_now, _)) = Look::take(&*ctx.fs, copy).await
             && is_unchanged(ctx, copy, *copy_then, copy_now).await
         {
+            flush_content(ctx, copy, now.kind).await?;
             ctx.sources.record(step_index, *then);
             return Ok(StepAttempt::Done(StepOutcome::Succeeded));
         }
@@ -251,6 +317,7 @@ pub(super) async fn compare_again(
     let (now, compared) = compare(ctx, step_index, source, copy).await?;
     Ok(match compared {
         Compared::Same => {
+            flush_content(ctx, copy, now.kind).await?;
             ctx.sources.record(step_index, now);
             StepAttempt::Done(StepOutcome::Succeeded)
         }
@@ -271,18 +338,26 @@ pub(super) fn is_for_removal(ctx: &ExecutorContext, gate: Option<u32>) -> bool {
     ctx.sources.is_move && gate.is_none()
 }
 
-/// How `step_index`, the removal of `target` once step `gate` has succeeded,
-/// ends if `target` is not to be removed (module docs).
+pub(super) enum Removal {
+    /// The step ends so, and the file stays.
+    Kept(StepAttempt),
+    /// To be carried out while this lives, if there is one.
+    Now(Option<Box<dyn WriterHold>>),
+}
+
+/// Whether `step_index`, the removal of `target` once step `gate` has
+/// succeeded, is to be carried out (module docs).
 pub(super) async fn before_removal(
     ctx: &ExecutorContext,
     step_index: u32,
     target: &VPath,
     gate: Option<u32>,
-) -> Result<Option<StepAttempt>> {
+) -> Result<Removal> {
     if !ctx.sources.is_move {
         // Somebody wants it deleted, whatever it is, or it is a `.trashinfo`.
-        return Ok(None);
+        return Ok(Removal::Now(None));
     }
+    let kept = |reason| Ok(Removal::Kept(skipped(reason)));
     let producer = gate.map(|gate| producer_of(&ctx.plan, gate));
     let copy = match producer.and_then(|step| ctx.plan.steps.get(step as usize)) {
         Some(Step::Verify { dest, .. }) => Some(dest),
@@ -295,47 +370,97 @@ pub(super) async fn before_removal(
         _ => None,
     };
     let (Some(producer), Some(copy)) = (producer, copy) else {
-        return Ok(Some(skipped(format!(
+        return kept(format!(
             "it is not known where {target} was copied to, so it was not removed. Move it again"
-        ))));
+        ));
     };
     let copy = ctx.own.follow(&ctx.plan, Some(producer), copy);
     let mut then = ctx.sources.look(producer);
     let mut compared = false;
     // A comparison takes minutes for a big file: the look after it counts.
     for tries_left in (0..3).rev() {
+        let is_link = then.is_some_and(|then| !then.kind.is_file());
+        let dev = then.and_then(|then| then.number).map(|(dev, _)| dev);
+        let writers = if is_link {
+            Writers::Unknown
+        } else {
+            ctx.sources.asked.hold_off(&*ctx.fs, target, dev).await
+        };
+        if matches!(writers, Writers::Present) {
+            return kept(is_open(target));
+        }
         let now = match Look::take(&*ctx.fs, target).await {
             Ok((now, _)) => now,
             // For the removal to report.
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Removal::Now(None)),
             Err(e) => return Err(e),
+        };
+        let hold = match writers {
+            // (A hold on another file is worth nothing. Where numbers are not
+            // to be trusted that need not be so, but cannot be told.)
+            Writers::HeldOff(hold) => Some(hold).filter(|hold| is_at(hold.entry(), now)),
+            _ => None,
         };
         if let Some(then) = then
             && looks_the_same(ctx, target, then, now).await
             // Right after the comparison a young file has to do, or one
             // without a time: it cannot be read for ever.
+            && !then.has_writer
             && (compared || !could_hide_a_change(ctx, target, then).await)
         {
+            if hold.as_ref().is_some_and(|hold| !hold.is_undisturbed()) {
+                return kept(is_open(target));
+            }
             if let Some(number) = now.number.filter(|_| now.has_links) {
                 ctx.sources.unlinked.lock().unwrap().insert(number);
             }
-            return Ok(None);
+            return Ok(Removal::Now(hold));
         }
         if tries_left == 0 {
             break;
         }
+        // Nobody is to wait for a comparison, nor for a flush.
+        drop(hold);
         match compare(ctx, step_index, target, &copy).await? {
             (now, Compared::Same) => {
+                flush_compared(ctx, &copy, now.kind).await?;
                 then = Some(now);
                 compared = true;
             }
-            (_, Compared::Interrupted) => return Ok(Some(StepAttempt::Interrupted)),
-            (_, other) => return Ok(Some(skipped(why_kept(target, &copy, &other)))),
+            (_, Compared::Interrupted) => return Ok(Removal::Kept(StepAttempt::Interrupted)),
+            (_, other) => return kept(why_kept(target, &copy, &other)),
         }
     }
-    Ok(Some(skipped(format!(
+    kept(format!(
         "{target} is being changed by another program, so it was not removed. Move it again"
-    ))))
+    ))
+}
+
+/// Puts `copy` on disk, content and name, once it was found to be what the
+/// source is. It was flushed when it was made, but what was read just now can
+/// be something another program has put there since. (Not of a symlink: that
+/// what was flushed is still there was seen at the start of this very step.)
+async fn flush_compared(ctx: &ExecutorContext, copy: &VPath, kind: EntryKind) -> Result<()> {
+    if !kind.is_file() {
+        return Ok(());
+    }
+    flush_content(ctx, copy, kind).await?;
+    // Writing, not stalled, for the progress estimate.
+    let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+    settle(&*ctx.fs, &ctx.plan, &ctx.folders, copy).await
+}
+
+/// The same where the name of `copy` is known to be on disk.
+async fn flush_content(ctx: &ExecutorContext, copy: &VPath, kind: EntryKind) -> Result<()> {
+    let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
+    match kind.is_file() {
+        true => ctx.fs.sync(copy).await,
+        false => Ok(()),
+    }
+}
+
+fn is_at(entry: EntryIdentity, now: Look) -> bool {
+    now.number.is_some() && entry.dev.zip(entry.ino) == now.number
 }
 
 /// Whether the file that looked like `then` when it was read still is that
@@ -347,7 +472,7 @@ async fn is_unchanged(ctx: &ExecutorContext, path: &VPath, then: Look, now: Look
 /// Whether the file can have been changed after `then` and look the same.
 async fn could_hide_a_change(ctx: &ExecutorContext, path: &VPath, then: Look) -> bool {
     let kept = numbers_are_kept(ctx, path, then).await;
-    then.modified.is_none() || then.is_young(kept, &ctx.sources)
+    then.has_writer || then.modified.is_none() || then.is_young(kept, &ctx.sources)
 }
 
 async fn looks_the_same(ctx: &ExecutorContext, path: &VPath, then: Look, now: Look) -> bool {
@@ -374,6 +499,8 @@ enum Compared {
     Same,
     Different,
     NoCopy,
+    /// Not compared: a program has the source open for writing.
+    Open,
     /// Paused or cancelled.
     Interrupted,
 }
@@ -385,7 +512,10 @@ async fn compare(
     source: &VPath,
     copy: &VPath,
 ) -> Result<(Look, Compared)> {
-    let (now, _) = Look::take(&*ctx.fs, source).await?;
+    let (now, _) = Look::take_to_read(&*ctx.fs, source, &ctx.sources.asked).await?;
+    if now.has_writer {
+        return Ok((now, Compared::Open));
+    }
     let compared = same_content(ctx, step_index, source, now, copy).await?;
     Ok((now, compared))
 }
@@ -428,8 +558,16 @@ async fn same_content(
     )
 }
 
+fn is_open(source: &VPath) -> String {
+    format!(
+        "{source} is open for writing in another program, so it was not removed. Its copy may \
+         already be out of date: close the file there, then re-run the skipped items"
+    )
+}
+
 fn why_kept(source: &VPath, copy: &VPath, why: &Compared) -> String {
     match why {
+        Compared::Open => is_open(source),
         Compared::NoCopy => {
             format!("{copy} is not there any more, so {source} was not removed. Move it again")
         }

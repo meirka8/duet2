@@ -3589,6 +3589,7 @@ async fn dispatch_step(
             mode,
             depends_on,
         } => {
+            // On disk first: nothing is flushed while writers are held off.
             if let Some(made) = depends_on
                 && matches!(
                     ctx.plan.steps.get(*made as usize).map(Step::kind),
@@ -3598,12 +3599,14 @@ async fn dispatch_step(
             {
                 return Ok(stopped);
             }
-            if *mode != RemoveMode::EmptyDir
-                && let Some(kept) =
-                    sources::before_removal(ctx, step_index, target, *depends_on).await?
-            {
-                return Ok(kept);
+            let mut _hold = None;
+            if *mode != RemoveMode::EmptyDir {
+                match sources::before_removal(ctx, step_index, target, *depends_on).await? {
+                    sources::Removal::Kept(attempt) => return Ok(attempt),
+                    sources::Removal::Now(hold) => _hold = hold,
+                }
             }
+            // (Until the end of it.)
             remove_step(&*ctx.fs, target, *mode).await
         }
         Step::Link {

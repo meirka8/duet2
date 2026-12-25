@@ -56,6 +56,32 @@ impl From<VPath> for ConfineRoot {
     }
 }
 
+/// What [`FileSystem::hold_off_writers`] found.
+pub enum Writers {
+    /// No program has the file open for writing, or mapped so that it could
+    /// write, and none can open it so until the hold is dropped.
+    HeldOff(Box<dyn WriterHold>),
+    /// Some program has.
+    Present,
+    /// It cannot be told of this file (it is another user's, say, or not a
+    /// regular file).
+    Unknown,
+    /// It cannot be told of any file on this filesystem.
+    Unsupported,
+}
+
+/// See [`Writers::HeldOff`]. A program that opens the file for writing waits
+/// for as long as this lives: keep it for a few calls, never while reading.
+pub trait WriterHold: Send + Sync {
+    /// The file that is held, as [`FileSystem::entry_identity`] would report
+    /// it. Its path can name another one by now.
+    fn entry(&self) -> EntryIdentity;
+
+    /// Whether no program has tried to open the file for writing since. One
+    /// that has waits, and will write once the hold is dropped.
+    fn is_undisturbed(&self) -> bool;
+}
+
 /// How the bytes of one file may be treated ([`FileSystem::content_traits`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContentTraits {
@@ -252,6 +278,25 @@ pub trait FileSystem: Send + Sync {
             return Ok(None);
         }
         self.open_read(p).await.map(Some)
+    }
+
+    /// Whether a program has the regular file `p` open for writing, and if not
+    /// a hold that keeps it so ([`Writers`]). `p` itself is meant, not what a
+    /// symlink there points at. Never waits for another program.
+    ///
+    /// For a caller about to destroy the file because it was copied: what is
+    /// written after that is lost. Only programs on this machine are known.
+    ///
+    /// The provided implementation knows nothing
+    /// ([`Writers::Unsupported`]).
+    ///
+    /// # Errors
+    /// - `NotFound` — `p` does not exist.
+    /// - `Fatal` — a folder on the way to `p` is not what it was
+    ///   ([`Self::confined`]), or any other failure.
+    async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {
+        let _ = p;
+        Ok(Writers::Unsupported)
     }
 
     /// Opens `p` for writing per `o`, returning a handle that separates

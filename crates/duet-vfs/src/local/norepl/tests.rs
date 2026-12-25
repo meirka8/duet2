@@ -119,6 +119,7 @@ impl Fake {
 impl Calls for Fake {
     fn source(&self) -> std::result::Result<Source, Errno> {
         self.did("source");
+        self.once_stale("source")?;
         Ok(Source {
             mount: self.mount,
             dev: 1,
@@ -128,6 +129,7 @@ impl Calls for Fake {
     }
 
     fn flagged(&self) -> Answer {
+        self.once_stale("flagged")?;
         let r = match self.flag {
             // A kernel without the call looks nothing up.
             Err(Errno::NOSYS) => Err(Errno::NOSYS),
@@ -624,6 +626,17 @@ fn a_name_replaced_under_the_call_is_looked_up_again() {
     f.vanish.set(true);
     let r = run(&f, &Known::new());
     assert_eq!(r, Err(Failed::Errno(Errno::NOENT)));
+}
+
+/// While ntfs-3g replaces a file, there is none of that name for a moment.
+#[test]
+fn a_name_that_is_missing_for_a_moment_is_looked_for_again() {
+    for call in ["flagged", "source"] {
+        let f = Fake::new();
+        f.stale.set(Some((call, Errno::NOENT)));
+        assert_eq!(run(&f, &Known::new()), Ok(()), "{call}");
+        assert_eq!((f.at("from"), f.at("to")), (None, Some(1)), "{call}");
+    }
 }
 
 /// Saved twice, once before the old name was set aside and once after:
