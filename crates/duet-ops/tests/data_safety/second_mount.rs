@@ -1600,7 +1600,11 @@ fn only_removals(fs: &dyn FileSystem, plan: Plan) -> Plan {
 #[ignore = "needs one folder mounted twice"]
 fn on_the_given_mounts() {
     let at = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let store = at("DUET_TEST_STORE").expect("DUET_TEST_STORE");
+    // CI's privileged job runs every ignored test, and has no such mounts.
+    let Some(store) = at("DUET_TEST_STORE") else {
+        eprintln!("skipped: DUET_TEST_STORE is not set");
+        return;
+    };
     let Some((from, to)) = at("DUET_TEST_FROM").zip(at("DUET_TEST_TO")) else {
         fill(&store);
         // More than are compared before a job.
