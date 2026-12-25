@@ -1677,9 +1677,9 @@ impl Render for SearchDialogState {
         self.results_focus_is_focused = self.results_focus.is_focused(window);
         // Below the form, whole: the small fields have no room for it. And so
         // it says which field.
-        let refusal = self.inputs.iter().zip(FIELDS).find_map(|(input, field)| {
-            Some(SharedString::from(format!("{field}: {}", input.refusal()?)))
-        });
+        let mut fields = self.inputs.iter().zip(FIELDS);
+        let refusal =
+            fields.find_map(|(input, field)| input.refusal_of(&format!("\u{201c}{field}\u{201d}")));
         // Such a line takes room from the form, which may have to scroll once
         // it has its new height.
         let below = (refusal.is_some(), self.form_error.is_some());
