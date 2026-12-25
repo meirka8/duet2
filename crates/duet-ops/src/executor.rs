@@ -716,11 +716,6 @@ impl OwnOutputs {
         paths
     }
 
-    /// Whether the backend gives its entries inode numbers at all.
-    fn knows_inodes(&self) -> bool {
-        !self.inodes.lock().unwrap().is_empty()
-    }
-
     fn owns_inode(&self, inode: (u64, u64)) -> bool {
         self.inodes.lock().unwrap().contains_key(&inode)
     }
@@ -1189,7 +1184,7 @@ async fn flush_created(
     // Writing, not stalled, for the progress estimate.
     let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
     let made = make_published_durable(ctx, &at).await;
-    ctx.folders.published(&at, false, &made);
+    ctx.folders.published(&at, None, &made);
     match made {
         Ok(()) => attempt,
         Err(e) => StepAttempt::Done(StepOutcome::Failed(StepFailure {
@@ -5450,6 +5445,11 @@ async fn copy_file_step(
     // for -- or the staged file is removed instead of published
     // (`crate::anchor`).
     let written = Written::of(ctx, &partial).await;
+    // The drive this file can answer for, if there is anything to read back.
+    let answers_for = written
+        .as_ref()
+        .filter(|_| expected_size > 0)
+        .and_then(|written| written.0.dev);
     let publish = match ctx
         .guard
         .check_paths(&*ctx.fs, &[source, dest], Freshness::Now)
@@ -5514,8 +5514,7 @@ async fn copy_file_step(
                 }
             }
         };
-        ctx.folders
-            .published(&published_at, expected_size > 0, &answer);
+        ctx.folders.published(&published_at, answers_for, &answer);
         if let Err(e) = answer {
             // Same as the per-file path below: reported, never retried (a
             // redo would only collide with the file just published). The
@@ -5537,8 +5536,7 @@ async fn copy_file_step(
             // Writing, not stalled, for the progress estimate.
             let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
             let made = make_published_durable(ctx, &published_at).await;
-            ctx.folders
-                .published(&published_at, expected_size > 0, &made);
+            ctx.folders.published(&published_at, answers_for, &made);
             made
         }
     {
@@ -5615,8 +5613,9 @@ impl Written {
 /// Only the file this step wrote goes, and only if nobody changed it since:
 /// it is first renamed back to the step's own scratch name (which recovery
 /// clears up if the process dies here), looked at again there, and only
-/// then removed; anything else gets its name back. The source is untouched
-/// by definition -- its removal waits for this step.
+/// then removed; anything else gets its name back. Where that fails, the
+/// message says which name it has now: no journal record will. The source is
+/// untouched by definition -- its removal waits for this step.
 ///
 /// On a drive that is gone this cannot reach the drive either. The message
 /// then says that a damaged file may be there when it comes back.
@@ -5654,9 +5653,17 @@ async fn withdraw(
     {
         return format!("{at} was written but its directory entry could not be made durable: {e}");
     }
+    let unconfirmed = || {
+        format!(
+            "{at} was written but could not be confirmed to be on disk; a damaged file may be \
+             left under that name: {e}"
+        )
+    };
+    let Some(written) = written else {
+        return unconfirmed();
+    };
     let removed = async {
-        let written = written?;
-        if !ctx.own.knows_inodes() || !written.is_at(fs, at).await {
+        if !written.is_at(fs, at).await {
             return None;
         }
         // A plain rename: nobody else has the scratch name, so there is
@@ -5664,24 +5671,35 @@ async fn withdraw(
         // takes several steps and a private name no journal record has
         // (`duet_vfs`' `local::norepl`).
         fs.rename(at, partial, RenameFlags::empty()).await.ok()?;
+        let still_there = async |why: Box<VfsError>| {
+            let there = !crate::recovery::is_absent(fs, partial).await;
+            there.then(|| Err::<(), _>(why))
+        };
         // T-10.2.1 crash point: the copy has its scratch name again.
         duet_vfs::failpoint::hit("copy.withdrawn", u64::from(step_index));
         if !written.is_at(fs, partial).await {
-            let _ = fs.rename(partial, at, RenameFlags::NO_REPLACE).await;
-            return None;
+            return match fs.rename(partial, at, RenameFlags::NO_REPLACE).await {
+                Ok(()) => None,
+                Err(why) => still_there(why).await,
+            };
         }
-        fs.remove(partial, RemoveKind::File).await.ok()?;
+        if let Err(why) = fs.remove(partial, RemoveKind::File).await {
+            return still_there(why).await;
+        }
         let dir = at.parent()?;
         fs.sync(&dir).await.ok()?;
-        fs.confirm_flushed(&dir).await.ok()
+        fs.confirm_flushed(&dir).await.ok().map(Ok)
     };
-    if removed.await.is_some() {
-        format!("{at} could not be confirmed to be on disk and was removed again: {e}")
-    } else {
-        format!(
-            "{at} was written but could not be confirmed to be on disk; a damaged file may be \
-             left under that name: {e}"
-        )
+    match removed.await {
+        Some(Ok(())) => {
+            format!("{at} could not be confirmed to be on disk and was removed again: {e}")
+        }
+        Some(Err(why)) => format!(
+            "{at} was written but could not be confirmed to be on disk: {e}. What was under that \
+             name is now called {partial} ({why}). It is a copy that may be damaged, or a file \
+             another program put there: look at it, then rename or delete it."
+        ),
+        None => unconfirmed(),
     }
 }
 
@@ -11431,6 +11449,14 @@ mod tests {
         /// Another program puts a file of its own there right after the
         /// rename.
         replaced: bool,
+        /// Another program puts a file of its own there just before the copy
+        /// gets its scratch name back, and, with `Some(true)`, once more
+        /// right after it.
+        replaced_late: Option<bool>,
+        /// Set once the published copy is renamed to anything.
+        taken: Arc<std::sync::atomic::AtomicBool>,
+        /// Files with a scratch name cannot be removed.
+        fail_partial_remove: bool,
         /// Flushes of folders do not return while this is set.
         hold: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -11445,9 +11471,18 @@ mod tests {
                 like_fat: false,
                 edited: false,
                 replaced: false,
+                replaced_late: None,
+                taken: Arc::default(),
+                fail_partial_remove: false,
                 hold: Arc::default(),
             }
         }
+    }
+
+    fn is_partial(p: &VPath) -> bool {
+        p.inner()
+            .file_name()
+            .is_some_and(|n| n.starts_with(".duet-partial-"))
     }
 
     fn injected(p: &VPath) -> Box<VfsError> {
@@ -11533,14 +11568,30 @@ mod tests {
             LocalFs.create_dir(p, mode).await
         }
         async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
+            if self.fail_partial_remove && is_partial(p) {
+                return Err(injected(p));
+            }
             LocalFs.remove(p, kind).await
         }
         async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
-            LocalFs.rename(from, to, flags).await?;
             let published = self.dest_dir.join("big.bin");
+            let put = |content: &[u8]| {
+                std::fs::write(self.dest_dir.join("theirs"), content).unwrap();
+                std::fs::rename(self.dest_dir.join("theirs"), &published).unwrap();
+            };
+            let withdrawn = from == &vpath_for(&published);
+            if withdrawn {
+                self.taken.store(true, Ordering::SeqCst);
+            }
+            if withdrawn && self.replaced_late.is_some() {
+                put(b"theirs");
+            }
+            LocalFs.rename(from, to, flags).await?;
+            if withdrawn && self.replaced_late == Some(true) {
+                put(b"theirs, later");
+            }
             if self.replaced && to == &vpath_for(&published) {
-                std::fs::write(self.dest_dir.join("theirs"), b"theirs").unwrap();
-                std::fs::rename(self.dest_dir.join("theirs"), published).unwrap();
+                put(b"theirs");
             }
             Ok(())
         }
@@ -11572,11 +11623,7 @@ mod tests {
         }
         async fn sync(&self, p: &VPath) -> Result<()> {
             let is_dir = p == &vpath_for(&self.dest_dir);
-            let is_partial = p
-                .inner()
-                .file_name()
-                .is_some_and(|n| n.starts_with(".duet-partial-"));
-            if (is_dir && self.fail_dir_sync) || (is_partial && self.fail_partial_sync) {
+            if (is_dir && self.fail_dir_sync) || (is_partial(p) && self.fail_partial_sync) {
                 return Err(injected(p));
             }
             while self.hold.load(Ordering::SeqCst) {
@@ -11799,6 +11846,7 @@ mod tests {
             fs.like_fat = true;
             fs.edited = theirs == Some("edited");
             fs.replaced = theirs == Some("replaced");
+            let taken = Arc::clone(&fs.taken);
             let fs: Arc<dyn FileSystem> = Arc::new(fs);
             let run = if batched {
                 let (ctx, _, lane) = batched_step_context(fs, state.path(), ConflictPolicy::Skip);
@@ -11811,6 +11859,8 @@ mod tests {
                 panic!("batched {batched}, edited {edited}: {run:?}");
             };
             assert!(failure.message.contains("big.bin"), "{}", failure.message);
+            // Somebody else's file is not even moved for a moment.
+            assert_eq!(taken.load(Ordering::SeqCst), !edited);
             if edited {
                 assert_eq!(names_in(dst.path()), vec!["big.bin".to_string()]);
                 assert_eq!(
@@ -11834,6 +11884,48 @@ mod tests {
                     failure.message
                 );
             }
+            assert!(src.path().join("big.bin").exists());
+        }
+    }
+
+    /// Another program puts its file there in the moment between the look
+    /// at the copy and its rename to the scratch name: that file gets its
+    /// name back. Where that name is taken again by then, or a copy under
+    /// its scratch name cannot be removed, the report says what it is called.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_that_came_in_between_is_given_back_or_named() {
+        for (late, fail_remove) in [(Some(false), false), (Some(true), false), (None, true)] {
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            let step = large_copy_step(src.path(), dst.path());
+            let mut fs = FaultFs::new(dst.path());
+            fs.like_fat = true;
+            fs.replaced_late = late;
+            fs.fail_partial_remove = fail_remove;
+            let (ctx, _) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, true);
+            let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+            let StepRun::Done(StepOutcome::Failed(failure)) = run else {
+                panic!("{late:?}: {run:?}");
+            };
+            let read = |name: &str| std::fs::read(dst.path().join(name)).unwrap();
+            let names = names_in(dst.path());
+            let partial = names.iter().find(|n| n.starts_with(".duet-partial-"));
+            assert_eq!(partial.is_some(), late != Some(false), "{names:?}");
+            match late {
+                Some(false) => assert_eq!(read("big.bin"), b"theirs"),
+                Some(true) => {
+                    assert_eq!(read("big.bin"), b"theirs, later");
+                    assert_eq!(read(partial.unwrap()), b"theirs");
+                }
+                None => assert_eq!(names.len(), 1, "{names:?}"),
+            }
+            if let Some(partial) = partial {
+                assert!(failure.message.contains(partial), "{}", failure.message);
+            }
+            assert!(!failure.message.contains("removed again"));
             assert!(src.path().join("big.bin").exists());
         }
     }

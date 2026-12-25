@@ -233,8 +233,18 @@ pub async fn prepare_resume(
     // The links and folders the job did finish: a job flushes those at its
     // very end (`executor::settle_what_no_file_settled`), which this one
     // never reached. One that a power cut took, or that cannot be flushed
-    // now, is made again.
-    if durable && report.was_interrupted() {
+    // now, is made again. In a job that ended (cancelled while it flushed
+    // them, say) nobody vouched for them either, but only the folders whose
+    // originals are to be removed matter: that removal would otherwise be
+    // run with nothing to wait for.
+    if durable {
+        let gates: BTreeSet<u32> = redo
+            .iter()
+            .filter_map(|&index| match report.plan.steps.get(index as usize)? {
+                step @ Step::Remove { .. } => step.depends_on(),
+                _ => None,
+            })
+            .collect();
         let mut made: Vec<(u32, VPath)> = Vec::new();
         let mut copied: Vec<VPath> = Vec::new();
         for (index, step) in report.plan.steps.iter().enumerate() {
@@ -247,7 +257,11 @@ pub async fn prepare_resume(
             else {
                 continue;
             };
-            if open.contains(&index) {
+            let wanted = match step {
+                Step::CreateDir { .. } => report.was_interrupted() || gates.contains(&index),
+                _ => report.was_interrupted(),
+            };
+            if open.contains(&index) || !wanted {
                 continue;
             }
             let at = (*landed.get(&index).unwrap_or(&at)).clone();

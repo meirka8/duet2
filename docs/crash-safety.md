@@ -418,6 +418,7 @@ was first run, and each is now pinned by the test named:
 | 29 | `ext2`, and `ext4` made without a journal, were taken for ones with a journal: both accept an unnamed file after their device is gone. | **Data loss when such a drive disappears during a move** (about one run in seven). The file is read back there, too; and a new folder is flushed itself, since the flush of the one it is in writes only its name. (Safety audit.) | `privileged::dm_error_an_ext_drive_without_a_journal_disappearing_mid_move_loses_no_file`, `durability::tests::names_on_a_drive_without_a_journal_need_a_witness` |
 | 30 | The job's destination folder was never flushed into the folder it is in; and the inode a flush answers for was not compared again after it. | Loss of a whole destination folder made a moment before the move, in a power cut; or of a file another program replaced during its flush. (Review.) | `durability::tests::the_folders_above_are_flushed_from_the_root_or_the_mount_point_down`, `mover::tests::a_copy_replaced_before_it_was_flushed_does_not_cost_its_source` |
 | 31 | A filesystem with no room left could not be asked for a change, and the "no" was taken for a failed drive. | No loss: a copy that took the last room was reported as failed. The file is read back instead. (Safety audit.) | `privileged::dm_error_a_file_on_a_full_filesystem_is_durable_until_the_device_goes` |
+| 32 | A move cancelled while it flushed the counterpart of an empty source folder left that removal begun; its resume ran the removal alone, with nothing to wait for. | An empty folder could be lost in a power cut after the resume. The resume flushes the new folder first, or makes it again. (Review.) | `mover::tests::a_move_cancelled_while_it_flushes_a_folder_flushes_it_when_resumed` |
 
 ### What recovery does with a row's journal state
 
@@ -622,7 +623,9 @@ there:
   only has to be there still, since that copy was not called done before
   its folders were on disk. The user can cancel any of this but the
   resume's; the job then ends cancelled, with what it made in place and
-  nothing vouched for.
+  nothing vouched for. The resume of a job that ended with the removal of an
+  empty source folder begun therefore flushes the folder made for it first,
+  or makes it again: that removal is never run with nothing to wait for.
 
   Only an error of the drive counts against the rest of a run. That an
   entry is gone, or is somebody else's by now (`NotFound`, `Conflict`: a
@@ -637,7 +640,10 @@ there:
   it wrote: same inode, size and time as the partial had just before its
   rename, and not at all once another entry was seen there. On a
   drive that is gone that cannot reach the drive; the report then says
-  that a damaged file may be left there.
+  that a damaged file may be left there. A file that turns out to be somebody
+  else's once it has the scratch name gets its own name back; if that fails,
+  or the copy cannot be removed, the report names the scratch file, which no
+  journal record does once the step is finished.
 
   Not covered: the metadata applied afterwards (`SetMeta`), so a
   timestamp may be missing after a power cut; and a power cut after the

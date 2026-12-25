@@ -561,6 +561,8 @@ mod tests {
         /// classification; later ones, and `confirm_flushed`, succeed.
         fail_first_sync_of: Option<(String, ErrorKind)>,
         failed_first: std::sync::atomic::AtomicBool,
+        /// Optional: the first `sync` of exactly this path cancels the job.
+        cancel_at_sync_of: Option<(String, ExecutionControl)>,
         /// Another program replaces each file `"after its rename"` or
         /// `"while it is flushed"`, on a filesystem whose inode numbers are
         /// stable.
@@ -597,6 +599,7 @@ mod tests {
                 fail_sync_containing: None,
                 fail_first_sync_of: None,
                 failed_first: Default::default(),
+                cancel_at_sync_of: None,
                 replaced: None,
                 takes_first: false,
                 whole: false,
@@ -711,6 +714,11 @@ mod tests {
         }
         async fn sync(&self, p: &VPath) -> Result<()> {
             self.note("sync", p);
+            if let Some((path, control)) = &self.cancel_at_sync_of
+                && p.inner().as_str() == path
+            {
+                control.cancel();
+            }
             if let Some(needle) = &self.fail_sync_containing
                 && p.inner().as_str().contains(needle.as_str())
             {
@@ -1606,6 +1614,65 @@ mod tests {
             assert_eq!(std::fs::read(to("f")).unwrap(), content);
             assert_eq!(from("g").exists(), edited, "{report:?}");
             assert_eq!(report.skipped.len(), usize::from(edited), "{report:?}");
+        }
+    }
+
+    /// Cancelled while the new folder is flushed for the removal of the old
+    /// one: the job ended with that removal begun, and nobody has vouched
+    /// for the folder. The resume does, or makes it again, before it removes
+    /// anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_cancelled_while_it_flushes_a_folder_flushes_it_when_resumed() {
+        for case in ["there", "lost", "not flushed"] {
+            let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let (state, again) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let (old, new) = (src.path().join("empty"), dst.path().join("empty"));
+            std::fs::create_dir(&old).unwrap();
+            let control = ExecutionControl::new();
+            let mut fake = FakeDeviceFs::new(dst.path());
+            fake.cancel_at_sync_of = Some((new.to_str().unwrap().into(), control.clone()));
+            let fs: Arc<dyn FileSystem> = Arc::new(fake);
+            let plan = plan(&fs, &[vpath_for(&old)], dst.path()).await;
+            let journal = Journal::open(JobId(44), state.path()).unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (id, kind) = (JobId(44), JobKind::Move);
+            execute(fs, id, kind, plan, journal, 2, tx, control, None).await;
+            let report = crate::JournalReader::scan(state.path()).unwrap().remove(0);
+            assert_eq!(report.last_outcome, Some(crate::JobOutcome::Cancelled));
+            assert_eq!(report.incomplete_steps.len(), 1, "{report:?}");
+            assert!(old.is_dir() && new.is_dir());
+
+            if case == "lost" {
+                std::fs::remove_dir(&new).unwrap();
+            }
+            let mut fake = FakeDeviceFs::new(dst.path());
+            if case == "not flushed" {
+                fake.fail_sync_containing = Some(new.to_str().unwrap().into());
+            }
+            let fake = Arc::new(fake);
+            let fs: Arc<dyn FileSystem> = fake.clone();
+            let resume = crate::prepare_resume(&*fs, &report).await.unwrap();
+            let made_again = resume
+                .plan
+                .steps
+                .iter()
+                .any(|s| s.kind() == StepKind::CreateDir);
+            assert_eq!(made_again, case != "there", "{case}: {resume:?}");
+            let report = run(fs, 45, resume.plan, again.path()).await;
+            assert_eq!(
+                report.errors.is_empty(),
+                case != "not flushed",
+                "{report:?}"
+            );
+            assert_eq!(old.exists(), case == "not flushed", "{case}: {report:?}");
+            assert!(new.is_dir());
+            let calls = fake.calls.lock().unwrap().clone();
+            let at = |call: String| calls.iter().position(|c| *c == call);
+            let flushed = at(format!("sync {}", new.display()));
+            assert!(flushed.is_some(), "{case}: {calls:#?}");
+            if let Some(removed) = at(format!("remove {}", old.display())) {
+                assert!(flushed.unwrap() < removed, "{case}: {calls:#?}");
+            }
         }
     }
 

@@ -256,7 +256,7 @@ impl SyncWindow {
             files: 0,
             bytes: 0,
             opened: None,
-            states: HashMap::new(),
+            no_whole_flush: HashSet::new(),
             flushes: 0,
             flush_soon: false,
             starved: false,
@@ -418,17 +418,6 @@ struct Waiter {
     reply: oneshot::Sender<Result<()>>,
 }
 
-/// What the coordinator has learned about one filesystem (one [`Group`])
-/// during the job.
-#[derive(Default)]
-struct FlushState {
-    /// The backend has no whole-filesystem flush for it: not asked again.
-    no_whole_flush: bool,
-    /// A `syncfs` that overran its budget, still running on its own
-    /// thread (`true` until it returns). No second one is started meanwhile.
-    overrun: Option<Arc<AtomicBool>>,
-}
-
 /// How a group's whole-filesystem flush went.
 enum WholeFlush {
     /// Done in budget: entries are durable, content is to be checked.
@@ -465,8 +454,8 @@ struct Coordinator {
     bytes: u64,
     /// When the window's first request arrived.
     opened: Option<Instant>,
-    /// Per filesystem, decided as the job goes (not once for the job).
-    states: HashMap<Group, FlushState>,
+    /// Filesystems the backend has no whole flush for: not asked again.
+    no_whole_flush: HashSet<Group>,
     /// Windows flushed so far.
     flushes: u64,
     /// Flush the window now (the job paused).
@@ -709,29 +698,15 @@ impl Coordinator {
     /// Tries one `syncfs` for `group`, within budget -- see the module doc
     /// comment for when it is not tried at all.
     fn whole_flush(&mut self, group: &Group, dir: &VPath, bytes: u64) -> WholeFlush {
-        let state = self.states.entry(group.clone()).or_default();
-        if state.no_whole_flush {
+        if self.no_whole_flush.contains(group) {
             return WholeFlush::Skipped;
         }
-        if let Some(running) = &state.overrun {
-            if running.load(Ordering::Acquire) {
-                return WholeFlush::Skipped;
-            }
-            state.overrun = None;
-        }
-        if let Group::Device(dev) = group
-            && overrun_elsewhere(self.fs.scheme(), *dev)
-        {
+        let without = Duration::from_secs_f64(bytes as f64 / self.limits.budget_rate.max(1) as f64);
+        let worth = bytes.saturating_mul(8);
+        let Some(budget) = whole_flush_budget(&*self.fs, group, &self.limits, worth, without)
+        else {
             return WholeFlush::Skipped;
-        }
-        if let Some(pending) = self.fs.pending_writeback_bytes()
-            && pending > bytes.saturating_mul(8).max(self.limits.busy_floor)
-        {
-            return WholeFlush::Skipped;
-        }
-        let budget = self.limits.budget_floor.max(Duration::from_secs_f64(
-            bytes as f64 / self.limits.budget_rate.max(1) as f64,
-        ));
+        };
         let (tx, rx) = std_mpsc::channel();
         // The window may have stopped waiting (overrun).
         let answer = move |outcome| drop(tx.send(outcome));
@@ -750,15 +725,12 @@ impl Coordinator {
                 _ => WholeFlush::Done,
             },
             Ok(Ok(SyncFsOutcome::Unsupported)) => {
-                self.states.entry(group.clone()).or_default().no_whole_flush = true;
+                self.no_whole_flush.insert(group.clone());
                 WholeFlush::Skipped
             }
             Ok(Err(e)) => WholeFlush::Failed(e),
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                if let Group::Device(dev) = group {
-                    left_running(self.fs.scheme(), *dev, &running);
-                }
-                self.states.entry(group.clone()).or_default().overrun = Some(running);
+                left_running(self.fs.scheme(), group, &running);
                 WholeFlush::Skipped
             }
             // The helper thread died without answering.
@@ -972,7 +944,7 @@ fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> Result<()> + Sync) -> 
 }
 
 /// `syncfs` calls that overran their budget and are still running, by
-/// backend scheme and device, process-wide: a second job copying to the
+/// backend scheme and filesystem, process-wide: a second job copying to the
 /// same filesystem (the queue runs several) must not start another one
 /// behind it. Such a call also holds up the process's exit until it
 /// returns -- a thread inside `syncfs` cannot be interrupted, and the
@@ -981,31 +953,42 @@ fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> Result<()> + Sync) -> 
 /// as long as writing all of that data back.
 static OVERRUN_SYNCFS: Mutex<Option<OverrunMap>> = Mutex::new(None);
 
-/// `(backend scheme, st_dev)` -> "still running".
-type OverrunMap = HashMap<(&'static str, u64), Arc<AtomicBool>>;
+/// `(backend scheme, filesystem)` -> "still running".
+type OverrunMap = HashMap<(&'static str, Group), Arc<AtomicBool>>;
 
 /// Nobody waits any longer for the `syncfs` that `running` stands for.
-fn left_running(scheme: &'static str, dev: u64, running: &Arc<AtomicBool>) {
+fn left_running(scheme: &'static str, on: &Group, running: &Arc<AtomicBool>) {
     OVERRUN_SYNCFS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
-        .insert((scheme, dev), Arc::clone(running));
+        .insert((scheme, on.clone()), Arc::clone(running));
 }
 
-/// Whether an overrunning `syncfs` on `(scheme, dev)` is still running,
-/// forgetting it once it has returned.
-fn overrun_elsewhere(scheme: &'static str, dev: u64) -> bool {
+/// Whether an overrunning `syncfs` of `on` is still running, forgetting
+/// those that have returned.
+fn overrun(scheme: &'static str, on: &Group) -> bool {
     let mut map = OVERRUN_SYNCFS.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
-    match map.get(&(scheme, dev)) {
-        Some(running) if running.load(Ordering::Acquire) => true,
-        Some(_) => {
-            map.remove(&(scheme, dev));
-            false
-        }
-        None => false,
-    }
+    map.retain(|_, running| running.load(Ordering::Acquire));
+    map.contains_key(&(scheme, on.clone()))
+}
+
+/// Whether a `syncfs` of `on` is worth starting now, and how long it may be
+/// waited for (the module doc comment has the reasons). `None`: one that
+/// overran is still running there, or more unflushed data is around than
+/// `worth`. `without`: about how long the same takes without it.
+fn whole_flush_budget(
+    fs: &dyn FileSystem,
+    on: &Group,
+    limits: &Limits,
+    worth: u64,
+    without: Duration,
+) -> Option<Duration> {
+    let busy = fs
+        .pending_writeback_bytes()
+        .is_some_and(|pending| pending > worth.max(limits.busy_floor));
+    (!busy && !overrun(fs.scheme(), on)).then(|| without.max(limits.budget_floor))
 }
 
 /// The error one waiter gets for a failed flush: the flush's kind (so
@@ -1060,10 +1043,10 @@ pub(crate) struct Folders {
     /// By folder: the ones in it. Locked across that folder's flush, and no
     /// other's: whoever comes second waits for the first one's answer.
     parents: Mutex<HashMap<VPath, Arc<tokio::sync::Mutex<Flushed>>>>,
-    /// A file with content this run made durable, the latest of each folder:
+    /// By drive, the file with content this run made durable there last:
     /// what a filesystem without a journal is asked to read back when only
     /// names were flushed.
-    witnesses: Mutex<HashMap<VPath, VPath>>,
+    witnesses: Mutex<HashMap<u64, VPath>>,
     /// The drive failed a flush of this run.
     failed: AtomicBool,
     /// What [`settle_entries`] found out, by entry: each is flushed once.
@@ -1188,37 +1171,26 @@ impl Folders {
                     .with_path(at.clone()),
             ));
         }
-        // One on another drive (mounted inside the destination) would only
-        // speak for that one.
         let drive = fs.device_of(at).await?.dev;
-        let witnesses: Vec<(VPath, VPath)> = {
-            let known = self.witnesses.lock().unwrap();
-            known.iter().map(|(d, f)| (d.clone(), f.clone())).collect()
-        };
-        for (folder, file) in witnesses {
-            let answer = match fs.device_of(&file).await {
-                Ok(on) if on.dev != drive => continue,
-                Ok(_) => fs.confirm_flushed(&file).await,
-                Err(e) => Err(e),
-            };
-            match answer {
-                // Taken away since: it says nothing, now or later.
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.witnesses.lock().unwrap().remove(&folder);
-                }
+        let witness = drive.and_then(|dev| self.witnesses.lock().unwrap().get(&dev).cloned());
+        if let Some(file) = witness {
+            match fs.confirm_flushed(&file).await {
+                // Taken away since: it says nothing.
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
                 answer => return answer,
             }
         }
         fs.confirm_flushed(at).await
     }
 
-    /// What the flushes of something this run published at `at` said.
-    pub(crate) fn published(&self, at: &VPath, has_content: bool, answer: &Result<()>) {
+    /// What the flushes of something this run published at `at` said. `on`:
+    /// the drive it is on, if it is a file with content.
+    pub(crate) fn published(&self, at: &VPath, on: Option<u64>, answer: &Result<()>) {
         match answer {
             Err(e) => self.note(e),
             Ok(()) => {
-                if has_content && let Some(folder) = at.parent() {
-                    self.witnesses.lock().unwrap().insert(folder, at.clone());
+                if let Some(dev) = on {
+                    self.witnesses.lock().unwrap().insert(dev, at.clone());
                 }
             }
         }
@@ -1467,15 +1439,13 @@ async fn flush_drive(
     entries: usize,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> Option<WholeDrive> {
-    let scheme = shared.scheme();
-    if overrun_elsewhere(scheme, dev)
-        || shared
-            .pending_writeback_bytes()
-            .is_some_and(|b| b > BUSY_FLOOR_BYTES.max(WRITEBACK_OF_ONE * entries as u64))
-    {
+    let drive = Group::Device(dev);
+    let without = FLUSH_OF_ONE * u32::try_from(entries).unwrap_or(u32::MAX);
+    let worth = WRITEBACK_OF_ONE * entries as u64;
+    let Some(budget) = whole_flush_budget(&**shared, &drive, &Limits::DEFAULT, worth, without)
+    else {
         return Some(WholeDrive::Skipped);
-    }
-    let budget = SYNCFS_BUDGET_FLOOR.max(FLUSH_OF_ONE * u32::try_from(entries).unwrap_or(u32::MAX));
+    };
     let started = Instant::now();
     for dir in dirs {
         let (tx, mut rx) = oneshot::channel();
@@ -1490,7 +1460,7 @@ async fn flush_drive(
                 () = tokio::time::sleep(CANCEL_POLL) => {
                     let stop = cancelled();
                     if stop || started.elapsed() >= budget {
-                        left_running(scheme, dev, &running);
+                        left_running(shared.scheme(), &drive, &running);
                         return (!stop).then_some(WholeDrive::Skipped);
                     }
                 }
@@ -1685,11 +1655,13 @@ mod tests {
     }
 
     /// Counts flushes; `whole` decides whether it has a whole-filesystem
-    /// flush, `fail` makes every flush fail with that kind. `/b/...` is on
-    /// device 2, everything else on device 1.
+    /// flush, `fail` makes every flush fail with that kind. `/b/...` and
+    /// `.../mnt/...` are on device 2, everything else on device 1.
     #[derive(Default)]
     struct CountingFs {
         whole: bool,
+        /// ... except for this device.
+        not_whole_on: Option<u64>,
         fail: Option<ErrorKind>,
         sync_fs_calls: Mutex<Vec<VPath>>,
         sync_calls: AtomicUsize,
@@ -1740,7 +1712,7 @@ mod tests {
     }
 
     fn device(p: &VPath) -> u64 {
-        if p.inner().as_str().starts_with("/b") {
+        if p.inner().as_str().starts_with("/b") || p.inner().as_str().contains("/mnt") {
             2
         } else {
             1
@@ -1832,7 +1804,7 @@ mod tests {
             if self.lying { unused() } else { Ok(()) }
         }
         async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
-            if !self.whole {
+            if !self.whole || self.not_whole_on == Some(device(p)) {
                 return Ok(SyncFsOutcome::Unsupported);
             }
             self.sync_fs_calls.lock().unwrap().push(p.clone());
@@ -2475,8 +2447,8 @@ mod tests {
             ..CountingFs::default()
         };
         let folders = Folders::default();
-        folders.published(&vp("/a/file"), true, &Ok(()));
-        folders.published(&vp("/b/file"), true, &Ok(()));
+        folders.published(&vp("/a/file"), Some(1), &Ok(()));
+        folders.published(&vp("/b/file"), Some(2), &Ok(()));
         folders.settle(&fs, &[vp("/a/new")]).await.unwrap();
         folders.settle(&fs, &[vp("/b/x/new")]).await.unwrap();
         assert_eq!(
@@ -2583,6 +2555,95 @@ mod tests {
             // Themselves, the folder they are in, and that one's.
             assert_eq!(fs.synced.lock().unwrap().len(), 22);
         }
+    }
+
+    /// The entries are on a drive mounted inside the destination, and their
+    /// names count only with those of the folders above it: two drives. That
+    /// one of them could be flushed whole says nothing about the other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flush_of_one_of_two_drives_does_not_answer_for_both() {
+        for not_whole_on in [None, Some(1), Some(2)] {
+            let (_, plan) = many(0);
+            let entries: Vec<VPath> = (0..20).map(|i| vp(&format!("/a/mnt/{i}"))).collect();
+            let fs = Arc::new(CountingFs {
+                whole: true,
+                not_whole_on,
+                ..CountingFs::default()
+            });
+            let answers = settle_many(&fs, &plan, &Folders::of(&plan), &entries, &|| false)
+                .await
+                .unwrap();
+            assert!(answers.iter().all(|a| a.is_ok()), "{answers:?}");
+            let synced = fs.synced.lock().unwrap().clone();
+            for at in &entries {
+                assert_eq!(
+                    synced.contains(at),
+                    not_whole_on.is_some(),
+                    "{not_whole_on:?}: {synced:?}"
+                );
+            }
+        }
+    }
+
+    /// A flush of the whole drive that takes longer than the entries would
+    /// one by one is left behind, and they are flushed that way; the next
+    /// ones do not start a second.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_flush_of_the_drive_is_given_up_for_one_by_one() {
+        let (entries, plan) = many(250);
+        let hold = Arc::new(AtomicBool::new(true));
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            hold: Arc::clone(&hold),
+            ..CountingFs::default()
+        });
+        let started = Instant::now();
+        for _ in 0..2 {
+            let folders = Folders::of(&plan);
+            let settled = settle_many(&fs, &plan, &folders, &entries, &|| false);
+            let answers = tokio::time::timeout(Duration::from_secs(20), settled)
+                .await
+                .expect("waited for the flush of the drive")
+                .unwrap();
+            assert!(answers.iter().all(|a| a.is_ok()));
+            assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 1);
+        }
+        hold.store(false, Ordering::SeqCst);
+        assert!(started.elapsed() >= FLUSH_OF_ONE * 250, "{started:?}");
+        assert!(
+            entries
+                .iter()
+                .all(|at| fs.synced.lock().unwrap().contains(at))
+        );
+    }
+
+    /// The bounds of a flush of a whole drive: never less than the floors,
+    /// more for more work, and none while one that overran still runs there.
+    #[test]
+    fn a_flush_of_the_drive_has_bounds() {
+        let on = Group::Device(77);
+        let secs = Duration::from_secs;
+        let budget = |pending, worth, without| {
+            let fs = CountingFs {
+                pending,
+                ..CountingFs::default()
+            };
+            whole_flush_budget(&fs, &on, &Limits::DEFAULT, worth, without)
+        };
+        assert_eq!(budget(None, 0, secs(0)), Some(SYNCFS_BUDGET_FLOOR));
+        assert_eq!(budget(None, 0, secs(9)), Some(secs(9)));
+        assert_eq!(budget(Some(BUSY_FLOOR_BYTES), 0, secs(9)), Some(secs(9)));
+        assert_eq!(budget(Some(BUSY_FLOOR_BYTES + 1), 0, secs(9)), None);
+        let much = 2 * BUSY_FLOOR_BYTES;
+        assert_eq!(budget(Some(much), much, secs(9)), Some(secs(9)));
+        assert_eq!(budget(Some(much + 1), much, secs(9)), None);
+
+        let running = Arc::new(AtomicBool::new(true));
+        left_running("file", &on, &running);
+        assert_eq!(budget(None, 0, secs(0)), None);
+        assert!(!overrun("file", &Group::Device(78)));
+        running.store(false, Ordering::SeqCst);
+        assert!(budget(None, 0, secs(0)).is_some());
     }
 
     /// A resume flushes again only the folders no finished copy has covered;
@@ -2706,16 +2767,16 @@ mod tests {
                 ..CountingFs::default()
             };
             let folders = Folders::default();
-            folders.published(&vp("/a/empty"), false, &Ok(()));
-            folders.published(&vp("/a/file"), true, &Ok(()));
+            folders.published(&vp("/a/empty"), None, &Ok(()));
+            folders.published(&vp("/a/file"), Some(1), &Ok(()));
             folders.settle(&fs, &[vp("/a/new")]).await.unwrap();
             assert_eq!(*fs.confirmed.lock().unwrap(), [vp("/a/file")]);
             // Somebody took these away, or put theirs there: the drive is
             // as good as before.
-            folders.published(&vp("/a/other"), true, &error(ErrorKind::NotFound));
-            folders.published(&vp("/a/other"), true, &error(ErrorKind::Conflict));
+            folders.published(&vp("/a/other"), Some(1), &error(ErrorKind::NotFound));
+            folders.published(&vp("/a/other"), Some(1), &error(ErrorKind::Conflict));
             folders.settle(&fs, &[vp("/a/new/w")]).await.unwrap();
-            folders.published(&vp("/a/other"), true, &error(ErrorKind::Fatal));
+            folders.published(&vp("/a/other"), Some(1), &error(ErrorKind::Fatal));
             folders.settle(&fs, &[vp("/a/new/v/x")]).await.unwrap_err();
         }
     }
@@ -2854,25 +2915,29 @@ mod tests {
     /// `syncfs` would mostly write other programs' data: skipped.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_busy_filesystem_skips_syncfs() {
-        let fs = Arc::new(CountingFs {
-            whole: true,
-            handles: true,
-            pending: Some(10 * 1024 * 1024 * 1024),
-            ..CountingFs::default()
-        });
-        let window = SyncWindow::spawn_with(
-            fs.clone(),
-            Limits {
-                busy_floor: 256 * 1024 * 1024,
-                ..LONG
-            },
-        )
-        .unwrap();
-        let members = window.join(1);
-        let (target, handle) = staged(&fs, 0);
-        members[0].park(target, 4096, handle).await.unwrap();
-        assert!(fs.sync_fs_calls.lock().unwrap().is_empty());
-        assert_eq!(fs.handle_syncs.load(Ordering::SeqCst), 1);
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // The window's own bytes, eight times over, are worth it.
+        for (bytes, used) in [(4096, 0), (GIB, 0), (2 * GIB, 1)] {
+            let fs = Arc::new(CountingFs {
+                whole: true,
+                handles: true,
+                pending: Some(10 * GIB),
+                ..CountingFs::default()
+            });
+            let window = SyncWindow::spawn_with(
+                fs.clone(),
+                Limits {
+                    busy_floor: 256 * 1024 * 1024,
+                    ..LONG
+                },
+            )
+            .unwrap();
+            let members = window.join(1);
+            let (target, handle) = staged(&fs, 0);
+            members[0].park(target, bytes, handle).await.unwrap();
+            assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), used, "{bytes}");
+            assert_eq!(fs.handle_syncs.load(Ordering::SeqCst), 1);
+        }
     }
 
     /// F5: a flush that reports a different filesystem than the group's

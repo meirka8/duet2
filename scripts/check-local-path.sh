@@ -43,7 +43,6 @@ crates/duet-ops/src/anchor.rs | verify | 1 | shown
 crates/duet-ops/src/anchor.rs | halt | 1 | shown
 crates/duet-ops/src/durability.rs | settle | 1 | shown in the message
 crates/duet-ops/src/executor.rs | own_key | 1 | hashed together with the mount
-crates/duet-ops/src/executor.rs | settle_made_folder | 2 | shown in the message
 crates/duet-ops/src/plan.rs | is_within | 2 | compared; the mounts are compared too
 crates/duet-ops/src/recovery.rs | roots_are_there | 1 | shown in the message
 crates/duet-platform/src/clipboard.rs | path_from_file_uri | 1 | a file: URI another program put on the clipboard, no VPath
