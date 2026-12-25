@@ -50,6 +50,9 @@ pub(super) enum OnFailure {
     Beside(PanelLocation),
     /// [`Trip::after`] says why.
     Tell,
+    /// Say why, and go to the nearest place around the archive this one is
+    /// in: a search found something there.
+    AsFarAsPossible(VPath),
 }
 
 /// A navigation that has to open an archive first.
@@ -61,6 +64,22 @@ pub(super) struct Trip {
     pub(super) after: Option<AfterOpening>,
     /// Even in a locked tab.
     pub(super) in_place: bool,
+}
+
+impl Trip {
+    /// To a folder in an archive where a search found something. As on the
+    /// way to a typed path, no key is meant for the rows shown until then:
+    /// that is what `after` stands for here.
+    pub(super) fn found(at: VPath, next_cursor: NextCursor) -> Self {
+        Trip {
+            to: Destination::Place(at.clone()),
+            history: History::Push,
+            next_cursor,
+            on_failure: OnFailure::AsFarAsPossible(at),
+            after: Some(Box::new(|_, _, _| {})),
+            in_place: false,
+        }
+    }
 }
 
 /// An archive being opened for this tab. Dropping it cancels.
@@ -268,13 +287,25 @@ impl FileTable {
                     // opened, if it was, closes here.
                     return Err(OpenError::Cancelled);
                 }
-                let left_behind = this.opening.take().is_some_and(|o| o.left_behind)
+                let opening = this.opening.take();
+                let left_behind = opening.as_ref().is_some_and(|o| o.left_behind)
                     // Gone, and the panel is about to leave.
                     || this.live.relocating.is_some();
                 cx.notify();
                 match result {
                     Ok(arrival) => {
+                        let to = opening.as_ref().map(|o| &o.to);
+                        let gone = to.and_then(|to| gone_text(to, &arrival));
+                        // Not on what only has the name of an entry of the
+                        // folder that is gone.
+                        let next_cursor = match gone {
+                            Some(_) => NextCursor::Parent,
+                            None => next_cursor,
+                        };
                         this.arrive(arrival, history, next_cursor, in_place, window, cx);
+                        if let Some(message) = gone {
+                            this.live_notice(message, Notice::Info, cx);
+                        }
                         Ok(())
                     }
                     Err(err) => {
@@ -361,6 +392,7 @@ impl FileTable {
             generation,
             cx,
         );
+        self.tell_missed(cx);
     }
 
     /// Says that the archive has entries the panel does not show.
@@ -414,6 +446,7 @@ impl FileTable {
                             generation,
                             cx,
                         );
+                        this.tell_missed(cx);
                     }
                     failed => {
                         this.clear_unlisted(this.location.up().is_some(), cx);
@@ -449,13 +482,8 @@ impl FileTable {
         self.state.update(cx, |state, _| {
             state.delegate_mut().leave_listing(NextCursor::Parent);
         });
-        let gone = PanelLocation::Virtual(wanted.clone()).label();
+        let message = moved_up_text(wanted, &found);
         self.location = PanelLocation::Virtual(found);
-        let message = format!(
-            "Folder \u{201c}{gone}\u{201d} is no longer in the archive; showing \
-             \u{201c}{}\u{201d}.",
-            self.location.label()
-        );
         self.live_notice(message, Notice::Info, cx);
         cx.emit(FileTableEvent::DirectoryChanged);
     }
@@ -497,10 +525,38 @@ impl FileTable {
                     _ => self.navigate_in_place(dir.into(), history, NextCursor::Parent, cx),
                 }
             }
+            OnFailure::AsFarAsPossible(at) => self.go_around(&at, history, window, cx),
             OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
         }
         if let Some(message) = err.message(name) {
             self.live_notice(message, Notice::Error, cx);
+        }
+    }
+
+    /// Goes to the folder around the archive `at` is in, on `..`: the
+    /// archive itself is not what was looked for.
+    fn go_around(
+        &mut self,
+        at: &VPath,
+        history: History,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = at.mount().parent().and_then(|file| file.parent()) else {
+            return;
+        };
+        match duet_vfs::local::local_path(&folder) {
+            Err(_) if !self.holds(&folder) => {
+                self.travel(Trip::found(folder, NextCursor::Parent), window, cx);
+            }
+            Err(_) => self.navigate_to(
+                PanelLocation::Virtual(folder),
+                history,
+                NextCursor::Parent,
+                window,
+                cx,
+            ),
+            Ok(dir) => self.navigate_to(dir.into(), history, NextCursor::Parent, window, cx),
         }
     }
 
@@ -950,6 +1006,24 @@ impl FileTable {
         });
         self.live_notice(message, Notice::Info, cx);
     }
+}
+
+/// What to say when `arrival` is not the folder of an archive that was to be
+/// opened, but one above it.
+fn gone_text(to: &Destination, arrival: &Arrival) -> Option<String> {
+    let (Destination::Place(wanted), Arrival::Archive(opened)) = (to, arrival) else {
+        return None;
+    };
+    let wanted = duet_vfs::mount::canonical_path(wanted).ok()?;
+    (wanted != opened.at).then(|| moved_up_text(&wanted, &opened.at))
+}
+
+fn moved_up_text(wanted: &VPath, found: &VPath) -> String {
+    format!(
+        "Folder \u{201c}{}\u{201d} is no longer in the archive; showing \u{201c}{}\u{201d}.",
+        PanelLocation::Virtual(wanted.clone()).label(),
+        PanelLocation::Virtual(found.clone()).label()
+    )
 }
 
 /// Entries an archive has and the panel leaves out.

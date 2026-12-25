@@ -4553,6 +4553,18 @@ impl Workspace {
             return;
         };
         table.update(cx, |table, cx| table.accept_cursor(cx));
+        self.show_viewer(place, files, file_ix, side, window, cx);
+    }
+
+    fn show_viewer(
+        &mut self,
+        place: crate::viewer::ViewPlace,
+        files: Vec<String>,
+        file_ix: usize,
+        side: PanelSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.viewer_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
         let state =
@@ -5370,7 +5382,9 @@ impl Workspace {
         self.search_dialog_previous_focus = window.focused(cx);
         let memory = self.search_memory.clone();
         let workspace = cx.entity().downgrade();
-        let state = cx.new(|cx| SearchDialogState::new(memory, base, workspace, window, cx));
+        let runtime = self.tokio_handle.clone();
+        let state =
+            cx.new(|cx| SearchDialogState::new(memory, base, runtime, workspace, window, cx));
         self.show_dialog(|ws| &mut ws.search_dialog, state, cx);
     }
 
@@ -5395,7 +5409,8 @@ impl Workspace {
     /// [`Self::close_search_dialog`] for a click outside the dialog, the
     /// one close path that does not start inside it.
     fn close_search_dialog_from_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &self.search_dialog else {
+        // The viewer covers the dialog (F3 on a result).
+        let (Some(dialog), None) = (&self.search_dialog, &self.viewer) else {
             return;
         };
         let memory = dialog.read(cx).memory(cx);
@@ -5444,27 +5459,37 @@ impl Workspace {
 
     /// Enter on a search result ("go to file"): closes the dialog and
     /// opens the result's folder in the panel it was opened from, with the
-    /// cursor on the result.
+    /// cursor on the result, which may be in an archive.
     pub(crate) fn go_to_search_result(
         &mut self,
         memory: SearchMemory,
-        path: PathBuf,
+        found: &PanelLocation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dismiss_search_dialog(memory);
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        let (Some(folder), Some(name)) = (found.parent(), found.file_name()) else {
             return;
         };
-        let (dir, name) = (dir.to_path_buf(), name.to_string_lossy().into_owned());
-        let panel = self.search_target_panel();
-        let table = panel.read(cx).active_table().clone();
-        table.update(cx, |table, cx| {
-            table.navigate_to_and_select(dir, name, window, cx);
+        let name = name.into_owned();
+        self.search_target_panel().update(cx, |panel, cx| {
+            panel.go_to_found(folder, name, window, cx);
         });
-        let handle = table.read(cx).focus_handle(cx);
-        window.focus(&handle);
         cx.notify();
+    }
+
+    /// F3 on a search result: the viewer opens over the dialog, which is
+    /// there again when it closes.
+    pub(crate) fn view_search_result(
+        &mut self,
+        place: crate::viewer::ViewPlace,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.viewer.is_none() {
+            self.show_viewer(place, vec![name], 0, self.search_target_side, window, cx);
+        }
     }
 
     /// [`crate::copy_move_dialog::CopyMoveDialogState::try_complete_destination`]'s
@@ -6788,6 +6813,10 @@ impl Render for Workspace {
             .child(self.command_line_row(cx))
             .child(self.status_bar_row(cx))
             .child(self.function_key_bar(cx))
+            // Under the viewer, which F3 on a result opens.
+            .when_some(self.search_dialog.clone(), |this, state| {
+                this.child(search_dialog_overlay(&state, viewport_height, cx))
+            })
             .when_some(self.viewer.clone(), |this, state| {
                 this.child(viewer_overlay(&state, cx))
             })
@@ -6835,9 +6864,6 @@ impl Render for Workspace {
             })
             .when_some(self.trash_dialog.clone(), |this, state| {
                 this.child(trash_dialog_overlay(&state, cx))
-            })
-            .when_some(self.search_dialog.clone(), |this, state| {
-                this.child(search_dialog_overlay(&state, viewport_height, cx))
             })
     }
 }

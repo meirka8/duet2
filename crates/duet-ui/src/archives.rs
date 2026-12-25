@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use duet_archive::{ArchiveLimits, Formats, has_extension};
+use duet_search::ArchiveSearch;
 use duet_types::{EntryKind, ErrorKind, MountId, Scheme, UnixPathBuf, VPath, VfsError};
 use duet_vfs::mount::{
     CacheDirProblem, CacheDirRefused, CancelToken, MountOptions, OpenPhase, OpenProgress,
@@ -65,6 +66,9 @@ pub(crate) fn limits_from(settings: &duet_config::VfsSettings) -> (usize, Archiv
 pub(crate) struct Archives {
     vfs: Vfs,
     formats: Arc<Formats>,
+    /// What the settings allow, for a search too.
+    config: MountTableConfig,
+    limits: ArchiveLimits,
 }
 
 impl gpui::Global for Archives {}
@@ -370,7 +374,7 @@ impl Archives {
         limits: ArchiveLimits,
         runtime: tokio::runtime::Handle,
     ) -> Self {
-        let table = MountTable::with_runtime(config, runtime);
+        let table = MountTable::with_runtime(config.clone(), runtime);
         table.register_root(MountId::local(), Arc::new(LocalFs));
         let formats = Formats::builtin();
         if let Err(err) = formats.register_all(&table, limits) {
@@ -379,7 +383,18 @@ impl Archives {
         Archives {
             vfs: Vfs::new(table),
             formats: Arc::new(formats),
+            config,
+            limits,
         }
+    }
+
+    /// What one search goes into archives with, under the panels' limits but
+    /// apart from what they have open: the files Enter opens as folders.
+    pub(crate) fn for_search(
+        &self,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<ArchiveSearch, Box<VfsError>> {
+        ArchiveSearch::new(self.config.clone(), self.limits, runtime, enter_opens)
     }
 
     /// The app's mount table; made here, with the default settings, if

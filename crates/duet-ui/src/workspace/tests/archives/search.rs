@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: MIT
+//! Find Files in archives (T-6.1.11): the switch, results in archives and
+//! what acts on them, and the archives that were left out.
+
+use super::super::fast_keys::give_it_time;
+use super::*;
+use crate::search_dialog::SearchFeedToPanel;
+use duet_search::walk::HitLimits;
+
+const AES: &[u8] = include_bytes!("../../../../../duet-archive/tests/fixtures/zip/aes.zip");
+
+/// Opens the dialog over the left panel at `dir`.
+fn dialog_at(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+    dir: &Path,
+) -> (Entity<FileTable>, Entity<SearchDialogState>) {
+    let table = left_at(workspace, vcx, dir);
+    (table, open_search_dialog_state(workspace, vcx))
+}
+
+/// Searches for `name` files with `content`, in archives too, and waits for
+/// the end, whatever it finds.
+#[track_caller]
+fn search(
+    vcx: &mut VisualTestContext,
+    dialog: &Entity<SearchDialogState>,
+    name: &str,
+    content: &str,
+) {
+    dialog.update_in(vcx, |dialog, window, cx| {
+        dialog.options_mut().in_archives = true;
+        dialog.set_field(0, name, window, cx);
+        dialog.set_field(2, content, window, cx);
+        dialog.focus_name_field(window, cx);
+    });
+    press_enter(vcx);
+    wait_until(vcx, |vcx| status(vcx, dialog).starts_with("Done"));
+}
+
+fn status(vcx: &mut VisualTestContext, dialog: &Entity<SearchDialogState>) -> String {
+    dialog.read_with(vcx, |d, _| d.status_text())
+}
+
+fn said(vcx: &mut VisualTestContext, dialog: &Entity<SearchDialogState>) -> String {
+    dialog.read_with(vcx, |d, _| d.form_error().unwrap_or_default().to_string())
+}
+
+/// The results as shown, sorted, below `dir`.
+fn found(
+    vcx: &mut VisualTestContext,
+    dialog: &Entity<SearchDialogState>,
+    dir: &Path,
+) -> Vec<String> {
+    let mut found: Vec<String> = dialog.read_with(vcx, |d, _| {
+        let hits = d.results().iter();
+        hits.map(|hit| duet_search::relative_name(dir, &hit.shown()))
+            .collect()
+    });
+    found.sort();
+    found
+}
+
+/// Whether the list of results has the keyboard.
+fn list_has_focus(vcx: &mut VisualTestContext, dialog: &Entity<SearchDialogState>) -> bool {
+    let list = dialog.read_with(vcx, |d, cx| d.focus_handle(cx));
+    vcx.update(|window, _| list.is_focused(window))
+}
+
+/// Presses `key` on the result shown as `name`.
+#[track_caller]
+fn press_on_result(
+    vcx: &mut VisualTestContext,
+    dialog: &Entity<SearchDialogState>,
+    name: &str,
+    key: &str,
+) {
+    wait_until(vcx, |vcx| list_has_focus(vcx, dialog));
+    let row = dialog.read_with(vcx, |d, _| {
+        d.results()
+            .iter()
+            .position(|hit| hit.shown().ends_with(name))
+    });
+    vcx.simulate_keystrokes("home");
+    for _ in 0..row.expect("a result of that name") {
+        vcx.simulate_keystrokes("down");
+    }
+    vcx.simulate_keystrokes(key);
+}
+
+fn dialog_is_open(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool {
+    workspace.read_with(vcx, |ws, _| ws.search_dialog.is_some())
+}
+
+/// `disk.txt`, and `a.zip` with `docs/one.txt` and an archive in it.
+fn tree_with_archives() -> (tempfile::TempDir, PathBuf) {
+    let inner = zip(&[("deep/two.txt", b"needle two"), ("deep/x", b"x")]);
+    folder(&[
+        (
+            "a.zip",
+            zip(&[
+                ("docs/a-first.md", b"-"),
+                ("docs/one.txt", b"needle one"),
+                ("docs/inner.zip", &inner),
+            ]),
+        ),
+        ("disk.txt", b"needle".to_vec()),
+    ])
+}
+
+#[gpui::test]
+fn alt_a_searches_archives_too_and_says_what_that_costs(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        // Off unless asked for.
+        run_search(vcx, &dialog, "*.txt", "");
+        assert_eq!(found(vcx, &dialog, &dir), ["disk.txt"]);
+        assert!(!status(vcx, &dialog).contains("archive"));
+        assert!(vcx.debug_bounds("search-archive-cost").is_none());
+
+        vcx.simulate_keystrokes("alt-a");
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        assert!(vcx.debug_bounds("search-archive-cost").is_some());
+        search(vcx, &dialog, "*.txt", "needle");
+        let all = ["a.zip/docs/inner.zip/deep/two.txt", "a.zip/docs/one.txt"];
+        assert_eq!(found(vcx, &dialog, &dir), [all[0], all[1], "disk.txt"]);
+        let status = status(vcx, &dialog);
+        assert!(status.contains("3 found (2 in archives)"), "{status}");
+        assert!(status.contains(", 2 archives"), "{status}");
+        // Told apart in words.
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        assert!(vcx.debug_bounds("search-in-archive").is_some());
+
+        // Remembered like the other switches, and off again with its key.
+        press_escape(vcx);
+        wait_until(vcx, |vcx| !dialog_is_open(&workspace, vcx));
+        let dialog = open_search_dialog_state(&workspace, vcx);
+        let on = |vcx: &mut VisualTestContext, dialog: &Entity<SearchDialogState>| {
+            dialog.read_with(vcx, |d, cx| d.memory(cx).options.in_archives)
+        };
+        assert!(on(vcx, &dialog));
+        vcx.simulate_keystrokes("alt-a");
+        assert!(!on(vcx, &dialog));
+    });
+}
+
+/// What the settings allow a panel holds for a search.
+#[gpui::test]
+fn a_search_keeps_to_the_nesting_the_settings_allow(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let runtime = workspace.read_with(vcx, |ws, _| ws.tokio_handle.clone());
+        vcx.update(|_, cx| {
+            let config = duet_vfs::MountTableConfig {
+                max_nesting: 1,
+                spill_root: None,
+                ..duet_vfs::MountTableConfig::default()
+            };
+            let limits = duet_archive::ArchiveLimits::DEFAULT;
+            cx.set_global(Archives::new(config, limits, runtime));
+        });
+        let (_dir, dir) = tree_with_archives();
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "*.txt", "");
+        assert_eq!(
+            found(vcx, &dialog, &dir),
+            ["a.zip/docs/one.txt", "disk.txt"]
+        );
+        let line = dialog.read_with(vcx, |d, _| d.skipped_line());
+        assert!(line.is_some_and(|line| line.starts_with("1 archive ")));
+    });
+}
+
+#[gpui::test]
+fn enter_on_a_result_in_an_archive_goes_to_it(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        for (name, folder) in [
+            ("one.txt", "a.zip/docs"),
+            ("two.txt", "a.zip/docs/inner.zip/deep"),
+            // Held by now, and a folder on disk.
+            ("inner.zip", "a.zip/docs"),
+            ("disk.txt", ""),
+        ] {
+            let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+            search(vcx, &dialog, &format!("{name};nothing"), "");
+            press_on_result(vcx, &dialog, name, "enter");
+            assert!(!dialog_is_open(&workspace, vcx));
+            wait_at(
+                vcx,
+                &table,
+                &dir.join(folder).components().collect::<PathBuf>(),
+            );
+            assert_eq!(cursor(vcx, &table).as_deref(), Some(name));
+            assert_eq!(last_notice(vcx, &table), "");
+            let focus = table.read_with(vcx, |t, cx| t.focus_handle(cx));
+            vcx.update(|window, _| assert!(focus.is_focused(window)));
+        }
+    });
+}
+
+/// The panel already shows the archive: its other folder is listed through
+/// what is open.
+#[gpui::test]
+fn enter_on_a_result_in_the_archive_the_panel_was_left_in(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("d/f", b"f"), ("e/g", b"g")]))]);
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "g", "");
+        // Under the dialog, the panel goes into the archive.
+        table.update_in(vcx, |t, window, cx| {
+            t.go_to_typed_path(dir.join("a.zip/d"), Box::new(|_, _, _| {}), window, cx);
+        });
+        wait_at(vcx, &table, &dir.join("a.zip/d"));
+        press_on_result(vcx, &dialog, "g", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip/e"));
+        assert_eq!(cursor(vcx, &table).as_deref(), Some("g"));
+    });
+}
+
+/// Until the archive is open the panel shows the rows of the old folder: no
+/// key is meant for them. Esc gives the opening up once the footer names it.
+#[gpui::test]
+fn going_to_a_result_waits_for_the_archive_and_esc_gives_up(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "one.txt", "");
+        let held =
+            file_table::listing_gate::hold(&file_table::listing_gate::opening(&dir.join("a.zip")));
+        press_on_result(vcx, &dialog, "one.txt", "enter");
+        assert!(!dialog_is_open(&workspace, vcx));
+        assert!(table.read_with(vcx, |t, _| t.is_opening()));
+        assert_eq!(what_file_keys_do(&workspace, vcx), Vec::<String>::new());
+        // The keys were told why; the opening says nothing.
+        let told = last_notice(vcx, &table);
+        assert!(told.starts_with("Still going to the folder"), "{told}");
+        assert!(dir.join("disk.txt").exists() && dir.join("a.zip").exists());
+
+        vcx.executor().advance_clock(Duration::from_millis(400));
+        vcx.run_until_parked();
+        let footer = table.read_with(vcx, |t, _| t.archive_status_text());
+        assert!(footer.is_some_and(|text| text.contains("a.zip") && text.contains("Esc")));
+        focus_left_panel(&workspace, vcx);
+        vcx.simulate_keystrokes("escape");
+        assert!(!table.read_with(vcx, |t, _| t.is_opening()));
+        drop(held);
+        give_it_time(vcx, Duration::from_millis(100));
+        assert_eq!(where_is(vcx, &table), dir.to_string_lossy());
+        assert_eq!(last_notice(vcx, &table), told);
+        wait_all_closed(&workspace, vcx);
+    });
+}
+
+/// The archive changed since the search: the panel goes as far as there is
+/// a way, the cursor is on nothing the user did not look for, and it is said.
+#[gpui::test]
+fn what_is_gone_since_the_search_is_said(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let other_inner = zip(&[("two.txt", b"another file of that name")]);
+        let cases: [(&str, Option<Vec<u8>>, &str, &str); 6] = [
+            // The file.
+            (
+                "one.txt",
+                Some(zip(&[("docs/a-first.md", b"-")])),
+                "a.zip/docs",
+                "\u{201c}one.txt\u{201d} is no longer in \u{201c}docs\u{201d}.",
+            ),
+            // Its folder; a file of its name is elsewhere.
+            (
+                "one.txt",
+                Some(zip(&[("one.txt", b"another")])),
+                "a.zip",
+                "Folder \u{201c}docs\u{201d} is no longer in the archive; showing \
+                 \u{201c}a.zip\u{201d}.",
+            ),
+            // The folder in the inner archive.
+            (
+                "two.txt",
+                Some(zip(&[("docs/inner.zip", &other_inner)])),
+                "a.zip/docs/inner.zip",
+                "Folder \u{201c}deep\u{201d} is no longer in the archive; showing \
+                 \u{201c}inner.zip\u{201d}.",
+            ),
+            // The inner archive.
+            (
+                "two.txt",
+                Some(zip(&[("docs/one.txt", b"-")])),
+                "a.zip/docs",
+                "\u{201c}inner.zip\u{201d} no longer exists.",
+            ),
+            // The archive.
+            (
+                "one.txt",
+                None,
+                "",
+                "\u{201c}a.zip\u{201d} no longer exists.",
+            ),
+            (
+                "two.txt",
+                None,
+                "",
+                "\u{201c}a.zip\u{201d} no longer exists.",
+            ),
+        ];
+        for (name, changed, to, notice) in cases {
+            let (_dir, dir) = tree_with_archives();
+            let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+            search(vcx, &dialog, name, "");
+            match &changed {
+                Some(bytes) => std::fs::write(dir.join("a.zip"), bytes).unwrap(),
+                None => std::fs::remove_file(dir.join("a.zip")).unwrap(),
+            }
+            press_on_result(vcx, &dialog, name, "enter");
+            wait_until_no_draw(vcx, |vcx| !last_notice(vcx, &table).is_empty());
+            let to: PathBuf = dir.join(to).components().collect();
+            wait_at(vcx, &table, &to);
+            assert_eq!(last_notice(vcx, &table), notice);
+            assert_eq!(cursor(vcx, &table), None, "{notice}");
+        }
+    });
+}
+
+/// The same for a file on disk.
+#[gpui::test]
+fn a_result_on_disk_that_is_gone_is_said(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "disk.txt", "");
+        std::fs::remove_file(dir.join("disk.txt")).unwrap();
+        press_on_result(vcx, &dialog, "disk.txt", "enter");
+        wait_until_no_draw(vcx, |vcx| !last_notice(vcx, &table).is_empty());
+        assert!(last_notice(vcx, &table).starts_with("\u{201c}disk.txt\u{201d} is no longer in"));
+        assert_eq!(cursor(vcx, &table), None);
+    });
+}
+
+/// A locked tab stays; a new one goes to the result.
+#[gpui::test]
+fn enter_on_a_result_from_a_locked_tab_opens_a_new_one(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let locked = left_at(&workspace, vcx, &dir);
+        let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+        panel.update(vcx, |panel, cx| panel.toggle_lock(cx));
+        let dialog = open_search_dialog_state(&workspace, vcx);
+        search(vcx, &dialog, "one.txt", "");
+        press_on_result(vcx, &dialog, "one.txt", "enter");
+        let table = active_table_on(&workspace, vcx, PanelSide::Left);
+        assert!(table != locked);
+        wait_at(vcx, &table, &dir.join("a.zip/docs"));
+        assert_eq!(cursor(vcx, &table).as_deref(), Some("one.txt"));
+        assert_eq!(where_is(vcx, &locked), dir.to_string_lossy());
+        let focus = table.read_with(vcx, |t, cx| t.focus_handle(cx));
+        vcx.update(|window, _| assert!(focus.is_focused(window)));
+    });
+}
+
+/// F3 shows a result over the dialog, which is as it was afterwards.
+#[gpui::test]
+fn f3_views_a_result_and_comes_back_to_the_list(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "*", "");
+        for (name, text) in [
+            ("one.txt", "needle one"),
+            ("two.txt", "needle two"),
+            ("disk.txt", "needle"),
+        ] {
+            press_on_result(vcx, &dialog, name, "f3");
+            wait_until(vcx, |vcx| viewed(&workspace, vcx) == [text]);
+            assert!(dialog_is_open(&workspace, vcx));
+            // A click in the viewer is not one outside the dialog.
+            vcx.simulate_click(gpui::point(px(5.), px(300.)), gpui::Modifiers::default());
+            assert!(dialog_is_open(&workspace, vcx));
+            vcx.dispatch_action(crate::viewer::ViewerClose);
+            assert!(workspace.read_with(vcx, |ws, _| ws.viewer.is_none()));
+            assert!(list_has_focus(vcx, &dialog));
+        }
+        assert_eq!(where_is(vcx, &table), dir.to_string_lossy());
+        // Nothing keeps the archives open.
+        wait_all_closed(&workspace, vcx);
+
+        // A folder in the archive is not viewed.
+        press_on_result(vcx, &dialog, "docs", "f3");
+        assert!(said(vcx, &dialog).contains("is a folder"));
+        // Nor is what is gone.
+        std::fs::write(dir.join("a.zip"), zip(&[("docs/new", b"-")])).unwrap();
+        press_on_result(vcx, &dialog, "one.txt", "f3");
+        wait_until(vcx, |vcx| !said(vcx, &dialog).is_empty());
+        let gone = "\u{201c}one.txt\u{201d} is no longer in \u{201c}a.zip\u{201d}.";
+        assert_eq!(said(vcx, &dialog), gone);
+        std::fs::remove_file(dir.join("a.zip")).unwrap();
+        press_on_result(vcx, &dialog, "one.txt", "f3");
+        wait_until(vcx, |vcx| !said(vcx, &dialog).is_empty());
+        assert_eq!(
+            said(vcx, &dialog),
+            "\u{201c}a.zip\u{201d} no longer exists."
+        );
+        assert!(workspace.read_with(vcx, |ws, _| ws.viewer.is_none()));
+    });
+}
+
+/// Esc gives up what F3 is opening, and nothing else.
+#[gpui::test]
+fn esc_gives_up_opening_an_archive_for_the_viewer(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "one.txt", "");
+        let held =
+            file_table::listing_gate::hold(&file_table::listing_gate::opening(&dir.join("a.zip")));
+        press_on_result(vcx, &dialog, "one.txt", "f3");
+        let opening = "Opening \u{201c}a.zip\u{201d}\u{2026} (Esc cancels)";
+        assert_eq!(status(vcx, &dialog), opening);
+        vcx.simulate_keystrokes("escape");
+        assert!(status(vcx, &dialog).starts_with("Done"));
+        assert!(dialog_is_open(&workspace, vcx));
+        drop(held);
+        give_it_time(vcx, Duration::from_millis(100));
+        assert!(workspace.read_with(vcx, |ws, _| ws.viewer.is_none()));
+        wait_all_closed(&workspace, vcx);
+        vcx.simulate_keystrokes("escape");
+        assert!(!dialog_is_open(&workspace, vcx));
+    });
+}
+
+/// Archives that were not searched are counted, and listed with the reason.
+#[gpui::test]
+fn alt_s_lists_the_archives_that_were_left_out(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let mut damaged = zip(&[("x.txt", b"needle")]);
+        damaged.truncate(20);
+        let (_dir, dir) = folder(&[
+            ("bad.zip", damaged),
+            ("disk.txt", b"needle".to_vec()),
+            ("locked.zip", AES.to_vec()),
+        ]);
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        vcx.simulate_keystrokes("alt-s");
+        assert_eq!(said(vcx, &dialog), "No archive was left out of the search.");
+
+        search(vcx, &dialog, "*", "needle");
+        assert_eq!(found(vcx, &dialog, &dir), ["disk.txt"]);
+        assert_eq!(said(vcx, &dialog), "");
+        let line = |vcx: &mut VisualTestContext| {
+            dialog.read_with(vcx, |d, _| d.skipped_line().unwrap_or_default())
+        };
+        let counted = "2 archives not fully searched (Alt+S lists them)";
+        assert_eq!(line(vcx), counted);
+        // One line for all of them, and no notice.
+        assert!(workspace.read_with(vcx, |ws, _| ws.told.is_empty()));
+
+        vcx.simulate_keystrokes("alt-s");
+        assert!(list_has_focus(vcx, &dialog));
+        assert!(line(vcx).contains("Alt+S: results"));
+        let mut reasons = Vec::new();
+        for _ in 0..2 {
+            reasons.push(dialog.read_with(vcx, |d, _| d.cursor_reason().unwrap()));
+            vcx.simulate_keystrokes("down");
+        }
+        reasons.sort();
+        assert!(reasons[0].starts_with("Not searched: "), "{reasons:?}");
+        assert!(reasons[1].contains("password-protected"), "{reasons:?}");
+        // Esc goes back to the results, not away.
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(line(vcx), counted);
+        assert!(dialog_is_open(&workspace, vcx));
+
+        // Enter goes to the archive.
+        vcx.simulate_keystrokes("alt-s end enter");
+        assert!(!dialog_is_open(&workspace, vcx));
+        wait_at(vcx, &table, &dir);
+        assert!(cursor(vcx, &table).is_some_and(|name| name.ends_with(".zip")));
+    });
+}
+
+/// Feeding a panel leaves out what is in archives, and says so.
+#[gpui::test]
+fn feeding_a_panel_says_what_it_leaves_out(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "one.txt;two.txt", "");
+        vcx.dispatch_action(SearchFeedToPanel);
+        assert!(dialog_is_open(&workspace, vcx));
+        assert!(said(vcx, &dialog).starts_with("All the results are in archives"));
+
+        search(vcx, &dialog, "*.txt", "");
+        vcx.dispatch_action(SearchFeedToPanel);
+        wait_until(vcx, |vcx| !dialog_is_open(&workspace, vcx));
+        assert_eq!(table_names(vcx, &table), ["disk.txt"]);
+        let label = table.read_with(vcx, |t, _| t.fed_listing().map(|f| f.label.clone()));
+        assert_eq!(label.as_deref(), Some("*.txt (without 2 in archives)"));
+        let told = workspace.read_with(vcx, |ws, _| ws.told.clone());
+        assert_eq!(told.len(), 1);
+        assert!(told[0].starts_with("2 results are in archives and were left out"));
+    });
+}
+
+/// A search that ended because it found too much says so.
+#[gpui::test]
+fn a_cut_list_says_that_there_may_be_more(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        dialog.update(vcx, |d, _| {
+            d.limits = Some(HitLimits {
+                count: 2,
+                ..HitLimits::DEFAULT
+            })
+        });
+        search(vcx, &dialog, "*", "");
+        let status = status(vcx, &dialog);
+        assert!(status.starts_with("Done: the first 2 found"), "{status}");
+    });
+}
+
+/// Another search, or closing the dialog, does not wait for the one that
+/// runs, and nothing of that one comes into the next one's list.
+#[gpui::test]
+fn a_new_search_replaces_the_one_that_runs(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        for name in ["*", "*", "one.txt"] {
+            dialog.update_in(vcx, |d, window, cx| {
+                d.options_mut().in_archives = true;
+                d.set_field(0, name, window, cx);
+                d.focus_name_field(window, cx);
+                d.start(window, cx);
+                assert!(d.is_running());
+            });
+        }
+        wait_until(vcx, |vcx| status(vcx, &dialog).starts_with("Done"));
+        assert_eq!(found(vcx, &dialog, &dir), ["a.zip/docs/one.txt"]);
+
+        dialog.update_in(vcx, |d, window, cx| {
+            d.set_field(0, "*", window, cx);
+            d.start(window, cx);
+        });
+        // The first Esc stops the search, the second closes.
+        press_escape(vcx);
+        assert!(dialog_is_open(&workspace, vcx));
+        press_escape(vcx);
+        assert!(!dialog_is_open(&workspace, vcx));
+        give_it_time(vcx, Duration::from_millis(100));
+        assert_eq!(where_is(vcx, &table), dir.to_string_lossy());
+    });
+}
+
+/// Results whose shown paths spell real files: no key does anything to
+/// those, neither in the dialog nor after Enter.
+#[gpui::test]
+fn no_key_on_a_result_in_an_archive_reaches_a_real_file(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let decoy = Decoy::new();
+        let (table, dialog) = dialog_at(&workspace, vcx, &decoy.root);
+        search(vcx, &dialog, "a.txt", "from the archive");
+        assert_eq!(dialog.read_with(vcx, |d, _| d.results().len()), 1);
+        press_on_result(vcx, &dialog, "a.txt", "f3");
+        wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["from the archive"]);
+        vcx.dispatch_action(crate::viewer::ViewerClose);
+        for key in [
+            "f8",
+            "shift-f8",
+            "delete",
+            "f5",
+            "f6",
+            "shift-f6",
+            "ctrl-x",
+            "ctrl-c",
+            "f4",
+            "ctrl-a",
+            "ctrl-enter",
+            "f3",
+        ] {
+            assert!(list_has_focus(vcx, &dialog), "before {key}");
+            vcx.simulate_keystrokes(key);
+            vcx.run_until_parked();
+            if key == "f3" {
+                wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["from the archive"]);
+                vcx.dispatch_action(crate::viewer::ViewerClose);
+            }
+            assert_eq!(decoy.damage(), None, "after {key}");
+            assert!(dialog_is_open(&workspace, vcx), "after {key}");
+        }
+        assert!(
+            vcx.update(|_, cx| crate::clipboard::read_files(cx))
+                .is_none()
+        );
+        vcx.simulate_keystrokes("enter");
+        let inside = decoy.location();
+        wait_until_no_draw(vcx, |vcx| {
+            settled(vcx, &table) && table.read_with(vcx, |t, _| *t.location() == inside)
+        });
+        assert_eq!(cursor(vcx, &table).as_deref(), Some("a.txt"));
+        vcx.simulate_keystrokes("f8");
+        give_it_time(vcx, Duration::from_millis(100));
+        assert_eq!(decoy.damage(), None);
+        assert!(crate::launcher::fake::started().is_empty());
+    });
+}
+
+/// With every line there is, the hints and three rows still fit a small
+/// window.
+#[gpui::test]
+fn the_dialog_with_all_its_lines_fits_a_small_window(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("bad.zip", b"PK\x03\x04".to_vec())]);
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "*", "x");
+        let height = px(560.);
+        vcx.simulate_resize(gpui::size(px(1000.), height));
+        for lists_skipped in [false, true] {
+            if lists_skipped {
+                vcx.simulate_keystrokes("alt-s");
+            }
+            vcx.run_until_parked();
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let hints = vcx.debug_bounds("search-dialog-hints").expect("drawn");
+            // The card ends 16 above the window's edge.
+            assert!(
+                hints.bottom() <= height - px(16.),
+                "{lists_skipped}: {hints:?}"
+            );
+            let line = vcx.debug_bounds("search-skipped-line").expect("drawn");
+            assert!(line.bottom() < hints.top());
+        }
+    });
+}

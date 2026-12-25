@@ -612,6 +612,9 @@ pub struct FileTableDelegate {
     /// Where the cursor goes when the listing being read arrives, whichever
     /// read brings it (the navigation's, or a reread that overtook it).
     next_cursor: NextCursor,
+    /// What a [`NextCursor::Found`] was to be on, when the listing came
+    /// without it, until [`FileTable::tell_missed`] says so.
+    missed: Option<String>,
 }
 
 /// See [`FileTableDelegate::next_cursor`].
@@ -623,6 +626,9 @@ enum NextCursor {
     /// (T-4.3.1), what the cursor was on when the tab was last here. `..` when none is: the first
     /// entry is not what the user came back for.
     Named(Vec<String>),
+    /// This entry, which a search found here. `..` when it is gone, and the
+    /// user hears of it.
+    Found(String),
     /// A restored tab's entry, else the first one: opening a tab afresh.
     /// With what the user had not chosen about it.
     Restored(Option<String>, targets::Unchosen),
@@ -734,6 +740,7 @@ impl FileTableDelegate {
             left_rows: None,
             listing_epoch: 0,
             next_cursor: NextCursor::First,
+            missed: None,
         };
         delegate.rebuild_row_text();
         delegate.set_cursor_row(Some(0));
@@ -957,6 +964,7 @@ impl FileTableDelegate {
         self.set_model(model);
         self.set_has_parent_row(false);
         self.next_cursor = next;
+        self.missed = None;
         self.left_rows = left;
         self.loading = true;
     }
@@ -1032,6 +1040,7 @@ impl FileTableDelegate {
         let row = match &next {
             NextCursor::First => Some(0),
             NextCursor::Named(names) => names.iter().find_map(|name| self.model_row_of(name)),
+            NextCursor::Found(name) => self.model_row_of(name),
             NextCursor::Restored(name, _) => name
                 .as_deref()
                 .and_then(|name| self.model_row_of(name))
@@ -1041,9 +1050,11 @@ impl FileTableDelegate {
         self.cursor_on_parent = row.is_none();
         self.set_cursor_row(row);
         self.range_anchor = None;
-        // The file a restored tab was on is gone, or was not chosen then.
-        if let NextCursor::Restored(name, unchosen) = next {
-            self.restore_unchosen(name, unchosen);
+        match next {
+            // The file a restored tab was on is gone, or was not chosen then.
+            NextCursor::Restored(name, unchosen) => self.restore_unchosen(name, unchosen),
+            NextCursor::Found(name) if row.is_none() => self.missed = Some(name),
+            _ => {}
         }
     }
 
@@ -4148,6 +4159,8 @@ pub(crate) struct TabRestore {
     pub cursor_name: Option<String>,
     /// Whether the user had put the cursor there.
     pub unchosen: Unchosen,
+    /// `cursor_name` is what a search found ([`NextCursor::Found`]).
+    pub found: bool,
     pub sort: (SortColumn, bool),
     /// T-4.2.5: the view mode to open in.
     pub view: ViewMode,
@@ -4158,8 +4171,18 @@ impl Default for TabRestore {
         Self {
             cursor_name: None,
             unchosen: Unchosen::default(),
+            found: false,
             sort: (SortColumn::Name, true),
             view: ViewMode::Full,
+        }
+    }
+}
+
+impl TabRestore {
+    fn next_cursor(&self) -> NextCursor {
+        match &self.cursor_name {
+            Some(name) if self.found => NextCursor::Found(name.clone()),
+            name => NextCursor::restored(name.clone(), self.unchosen.clone()),
         }
     }
 }
@@ -4551,8 +4574,8 @@ impl FileTable {
         delegate.set_quick_search_default_mode(settings.quick_search_default_mode);
         let focus_handle = cx.focus_handle();
         delegate.set_table_focus(focus_handle.clone());
-        delegate.next_cursor =
-            NextCursor::restored(restore.cursor_name.clone(), restore.unchosen.clone());
+        let first_cursor = restore.next_cursor();
+        delegate.next_cursor = first_cursor.clone();
         let state = cx.new(|cx| TableState::new(delegate, window, cx));
         // T-4.2.4: follow the shared layout. `apply_layout` is a no-op for
         // the echo of this table's own publish (same layout already
@@ -4566,13 +4589,13 @@ impl FileTable {
             });
         })
         .detach();
-        let first = (restore.cursor_name, restore.sort, restore.unchosen);
+        let first_sort = restore.sort;
         match &location {
             PanelLocation::Local(dir) => {
-                load_folder(dir, &tokio_handle, &state, first.1, 0, cx);
+                load_folder(dir, &tokio_handle, &state, first_sort, 0, cx);
             }
             PanelLocation::Virtual(_) => state.update(cx, |state, cx| {
-                let options = SortPrefs::current(cx).options(first.1.0, first.1.1);
+                let options = SortPrefs::current(cx).options(first_sort.0, first_sort.1);
                 state.delegate_mut().model_mut().set_sort_options(options);
             }),
         }
@@ -4690,7 +4713,7 @@ impl FileTable {
                 archive::Trip {
                     to: crate::archives::Destination::Place(at),
                     history: History::Keep,
-                    next_cursor: NextCursor::restored(first.0, first.2),
+                    next_cursor: first_cursor,
                     on_failure: archive::OnFailure::Beside(this.location.clone()),
                     after: None,
                     in_place: true,
@@ -6209,23 +6232,39 @@ impl FileTable {
         self.navigate_to(dir.into(), History::Push, NextCursor::First, window, cx);
     }
 
-    /// T-5.3.7's "go to file": opens `dir` with the cursor on `name` once
-    /// the listing is in -- `navigate_to_path` plus the select-on-load
-    /// that going up a level already uses.
+    /// T-5.3.7's "go to file": opens `folder` with the cursor on `name`,
+    /// which a search found there. An archive is opened first, and as with a
+    /// typed path no key is meant for the rows shown until then. What is
+    /// gone meanwhile is said, and the panel goes as far as there is a way.
     pub(crate) fn navigate_to_and_select(
         &mut self,
-        dir: PathBuf,
+        folder: PanelLocation,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.navigate_to(
-            dir.into(),
-            History::Push,
-            NextCursor::named(Some(name)),
-            window,
-            cx,
-        );
+        let cursor = NextCursor::Found(name);
+        match folder {
+            PanelLocation::Virtual(at) if !self.holds(&at) => {
+                self.travel(archive::Trip::found(at, cursor), window, cx);
+            }
+            folder => self.navigate_to(folder, History::Push, cursor, window, cx),
+        }
+    }
+
+    /// Says that what a search found is gone from the folder now shown.
+    fn tell_missed(&mut self, cx: &mut Context<Self>) {
+        let missed = self
+            .state
+            .update(cx, |state, _| state.delegate_mut().missed.take());
+        if let Some(name) = missed {
+            let message = format!(
+                "\u{201c}{}\u{201d} is no longer in \u{201c}{}\u{201d}.",
+                crate::location::escape_for_display(&name),
+                self.location.label()
+            );
+            self.live_notice(message, Notice::Warning, cx);
+        }
     }
 
     /// Re-lists this table's own `location` in place -- no history
@@ -6497,6 +6536,9 @@ impl FileTable {
     /// waiting for it.
     fn listing_loaded(&mut self, dir: PathBuf, snap: ListingSnap, cx: &mut Context<Self>) {
         let current = self.location == dir;
+        if current {
+            self.tell_missed(cx);
+        }
         self.live.listing = Some((dir, snap));
         if current && self.unlisted.take().is_some() {
             // It can be read after all: follow it again.
@@ -6856,7 +6898,7 @@ impl FileTable {
         cx: &mut Context<Self>,
     ) -> bool {
         let message = if self.is_leaving() {
-            "Still going to the folder you entered; nothing was done."
+            "Still going to the folder you asked for; nothing was done."
         } else if self.state.read(cx).delegate().awaiting_listing() {
             "Still reading this folder; nothing was done."
         } else {
@@ -7592,6 +7634,7 @@ impl FileTable {
         let cursor = match &delegate.next_cursor {
             // Not listed yet: what the listing was to put the cursor on.
             NextCursor::Named(names) => names.first().cloned(),
+            NextCursor::Found(name) => Some(name.clone()),
             NextCursor::Restored(name, _) => name.clone(),
             _ => delegate.cursor_entry_name(),
         };
