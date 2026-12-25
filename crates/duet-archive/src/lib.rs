@@ -31,6 +31,7 @@ mod fs;
 pub mod index;
 pub mod io;
 mod limits;
+mod links;
 pub mod member;
 #[cfg(feature = "rar")]
 pub mod rar;

@@ -118,6 +118,9 @@ pub enum RejectReason {
     /// The archive does not say how large the file is, and it takes
     /// unpacking to find out.
     UnknownSize,
+    /// A file, link or device whose name ends in `/`, which only a
+    /// directory's does.
+    NamedAsDirectory,
 }
 
 impl fmt::Display for RejectReason {
@@ -154,6 +157,9 @@ impl fmt::Display for RejectReason {
                 f.write_str("it marks a file to be deleted and has no contents")
             }
             RejectReason::UnknownSize => f.write_str("the archive does not say how large it is"),
+            RejectReason::NamedAsDirectory => {
+                f.write_str("its name is a directory\u{2019}s, and it is not one")
+            }
         }
     }
 }

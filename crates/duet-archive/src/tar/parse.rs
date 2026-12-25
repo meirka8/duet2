@@ -13,8 +13,6 @@
 //! long. Everything else -- names, link targets, limits, the tree -- goes
 //! through the builder.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::sync::Arc;
 
@@ -25,7 +23,8 @@ use super::codec::SeekShared;
 use super::header::{self, BLOCK, Header, Pax};
 use crate::index::{IndexBuilder, MemberMeta, RawKind, RawMember};
 use crate::limits::{ArchiveLimits, ratio_exceeded};
-use crate::member::{MemberPath, RejectReason};
+use crate::links::Links;
+use crate::member::RejectReason;
 
 /// The largest PAX extended header (`x` or `g`) read into memory.
 pub const MAX_PAX: u64 = 1 << 20;
@@ -78,23 +77,6 @@ fn io_fatal(at: u64, e: io::Error) -> Box<VfsError> {
     fatal(at, e)
 }
 
-/// A path's identity for hard-link lookups: two independently keyed
-/// hashes of its normalised components (a collision needs both to
-/// collide; the keys are random per parse, so it cannot be crafted).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct PathKey(u64, u64);
-
-struct Keys(RandomState, RandomState);
-
-impl Keys {
-    fn key(&self, path: &MemberPath) -> PathKey {
-        PathKey(
-            self.0.hash_one(path.components()),
-            self.1.hash_one(path.components()),
-        )
-    }
-}
-
 /// What the walker learnt before the member header it applies to.
 #[derive(Default)]
 struct Pending {
@@ -123,8 +105,7 @@ pub struct Walk<'a> {
     pub cancel: &'a duet_vfs::mount::CancelToken,
     pos: u64,
     global: Pax,
-    links: HashMap<PathKey, (u64, TarData)>,
-    keys: Keys,
+    links: Links<(u64, TarData)>,
     sparse_total: usize,
 }
 
@@ -137,6 +118,7 @@ impl<'a> Walk<'a> {
         container_size: u64,
         cancel: &'a duet_vfs::mount::CancelToken,
     ) -> Self {
+        let links = Links::new(*out.name_options(), *out.limits());
         Walk {
             input,
             out,
@@ -146,8 +128,7 @@ impl<'a> Walk<'a> {
             cancel,
             pos: 0,
             global: Pax::default(),
-            links: HashMap::new(),
-            keys: Keys(RandomState::new(), RandomState::new()),
+            links,
             sparse_total: 0,
         }
     }
@@ -476,7 +457,7 @@ impl<'a> Walk<'a> {
             sparse: None,
             seek: self.seek.clone(),
         };
-        self.remember(name, size, &data);
+        self.links.remember(name, (size, data.clone()));
         self.out.add(RawMember {
             name,
             kind: RawKind::File {
@@ -486,15 +467,6 @@ impl<'a> Walk<'a> {
             },
             meta,
         })
-    }
-
-    /// Records a file for later hard links to it.
-    fn remember(&mut self, name: &[u8], size: u64, data: &TarData) {
-        let names = *self.out.name_options();
-        if let Ok(p) = MemberPath::parse(name, &names, self.out.limits()) {
-            let key = self.keys.key(&p);
-            self.links.insert(key, (size, data.clone()));
-        }
     }
 
     /// A hard link: a second name for an earlier file member (later ones,
@@ -510,13 +482,11 @@ impl<'a> Walk<'a> {
         let found = if too_long {
             None
         } else {
-            MemberPath::parse(target, self.out.name_options(), self.out.limits())
-                .ok()
-                .and_then(|p| self.links.get(&self.keys.key(&p)).cloned())
+            self.links.find(target).cloned()
         };
         match found {
             Some((size, data)) => {
-                self.remember(name, size, &data);
+                self.links.remember(name, (size, data.clone()));
                 self.out.add(RawMember {
                     name,
                     kind: RawKind::File {
@@ -558,7 +528,7 @@ impl<'a> Walk<'a> {
             sparse: Some(Arc::from(chunks)),
             seek: self.seek.clone(),
         };
-        self.remember(name, real, &data);
+        self.links.remember(name, (real, data.clone()));
         self.out.add(RawMember {
             name,
             kind: RawKind::File {

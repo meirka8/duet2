@@ -17,9 +17,11 @@
 //!
 //! Every header is checked against its checksum, read only as far as its
 //! own length, and followed by the next one strictly later in the file.
-//! Headers are at most 2 MiB; members, bytes of names and declared sizes
-//! are capped by [`ArchiveLimits`], dictionaries by [`MAX_DICTIONARY`]. Data that runs past the end of the
-//! file, and any header that contradicts itself, refuses the archive.
+//! Headers are at most 2 MiB; members, bytes of names and the ratio of
+//! declared sizes to packed ones are capped by [`ArchiveLimits`],
+//! dictionaries by [`MAX_DICTIONARY`]. (The declared sizes together are the
+//! index's to cap.) Data that runs past the end of the file, and any header
+//! that contradicts itself, refuses the archive.
 
 mod format;
 mod v4;
@@ -176,7 +178,8 @@ fn cut() -> Box<VfsError> {
 }
 
 /// Reads the headers of the archive of `size` bytes in `input`. Blocking,
-/// at most two small reads per block, fewer where files are small. `cancelled` is asked every so often.
+/// at most two small reads per block, fewer where files are small.
+/// `cancelled` is asked every so often.
 pub fn read<R: Read + Seek>(
     input: &mut R,
     size: u64,
@@ -192,7 +195,6 @@ pub fn read<R: Read + Seek>(
         cancelled,
         blocks: 0,
         names: 0,
-        total: 0,
         run: (0, 0),
     };
     let mut magic = [0u8; 8];
@@ -226,10 +228,8 @@ struct Chain<'a, R> {
     cancelled: &'a dyn Fn() -> Result<()>,
     blocks: u64,
     names: u64,
-    /// The sizes declared so far.
-    total: u64,
-    /// Those of the packed members that build on each other, and what they
-    /// take in the archive.
+    /// The declared sizes of the packed members that build on each other,
+    /// and what they take in the archive.
     run: (u64, u64),
 }
 
@@ -301,18 +301,13 @@ impl<R: Read + Seek> Chain<'_, R> {
         {
             return Err(damaged("sizes disagree"));
         }
-        let size = m.size.unwrap_or(0);
-        self.total = self.total.saturating_add(size);
-        if self.total > self.limits.max_total_size {
-            return Err(self.limits.over_total_size());
-        }
         // A copy of an earlier file takes next to nothing in a solid
         // archive, so there it is all of them together that count.
         if matches!(m.kind, Kind::File | Kind::Symlink(None)) && m.method != Method::Stored {
             if !matches!(m.method, Method::Packed { solid: true, .. }) {
                 self.run = (0, 0);
             }
-            self.run.0 = self.run.0.saturating_add(size);
+            self.run.0 = self.run.0.saturating_add(m.size.unwrap_or(0));
             self.run.1 = self.run.1.saturating_add(m.packed);
             if ratio_exceeded(self.limits, self.run.0, self.run.1) {
                 return Err(self.limits.over_ratio());

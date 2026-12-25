@@ -66,6 +66,15 @@ fn plain5() -> Vec<u8> {
     ])
 }
 
+fn plain4() -> Vec<u8> {
+    rar4(&[
+        Block4::file("a.txt", TEXT),
+        Block4::file("big", &big()),
+        Block4::file("empty", b""),
+        Block4::file("last", b"end"),
+    ])
+}
+
 fn sample4() -> Vec<u8> {
     rar4(&[
         Block4::file("a.txt", TEXT),
@@ -356,7 +365,7 @@ fn unrar_agrees() {
 
 #[test]
 fn bsdtar_agrees() {
-    for bytes in [sample5(), sample4()] {
+    for (bytes, plain) in [(sample5(), plain5()), (sample4(), plain4())] {
         let list = [text("-tf"), Arg::Archive];
         let Some((out, ok)) = ask(&["bsdtar"], &list, &bytes) else {
             return missing("bsdtar");
@@ -369,17 +378,13 @@ fn bsdtar_agrees() {
             .map(|l| l.trim_end_matches('/'))
             .collect();
         assert_eq!(theirs, names(&h));
-        // libarchive 3.8 gives up at the first directory of a RAR 5 archive
-        // when it writes to standard output.
-        let bytes = if h.version == Version::V5 {
-            plain5()
-        } else {
-            bytes
-        };
+        // Only files: when it writes to standard output, libarchive 3.7 and
+        // 3.8 give up at the first directory of a RAR 5 archive, and 3.7
+        // (Ubuntu 24.04) at the first link of a RAR 4 one ("Seek error").
         let print = [text("-xOf"), Arg::Archive];
-        let (out, ok) = ask(&["bsdtar"], &print, &bytes).unwrap();
+        let (out, ok) = ask(&["bsdtar"], &print, &plain).unwrap();
         assert!(ok);
-        assert!(out == contents(&bytes));
+        assert!(out == contents(&plain));
     }
 }
 
@@ -673,18 +678,10 @@ fn too_much_of_anything_is_refused() {
 #[test]
 fn declared_sizes_are_capped() {
     let one = |b: Block5| read_with(&rar5(&[b]), ArchiveLimits::DEFAULT);
-    let e = one(Block5::packed("a", 1 << 7, 1 << 63, b"12")).unwrap_err();
-    assert!(e.message().contains("archive_max_total_size"), "{e}");
-    // Together, and by a link that claims a size.
-    let half = Block5::packed("a", 1 << 7, 1 << 29, &[0; 1 << 20]);
-    let limits = ArchiveLimits {
-        max_total_size: (1 << 30) - 1,
-        ..ArchiveLimits::DEFAULT
-    };
-    assert!(read_with(&rar5(std::slice::from_ref(&half)), limits).is_ok());
-    assert!(read_with(&rar5(&[half.clone(), half]), limits).is_err());
-    let e = one(Block5::packed("a", 1 << 7, 1 << 30, b"12")).unwrap_err();
-    assert!(e.message().contains("archive_max_ratio"), "{e}");
+    for size in [1 << 30, 1 << 63, u64::MAX] {
+        let e = one(Block5::packed("a", 1 << 7, size, b"12")).unwrap_err();
+        assert!(e.message().contains("archive_max_ratio"), "{e}");
+    }
     let b = Block4::entry(0, 0o100_600, b"a", &[], b"12", Some((2, 1 << 30)));
     let mut b = [b];
     b[0].fields[18] = 0x33;

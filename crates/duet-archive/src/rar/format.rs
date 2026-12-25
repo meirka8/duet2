@@ -6,7 +6,6 @@
 //! is read in place there too. What cannot be read yet is listed, and says
 //! why when it is opened.
 
-use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use async_trait::async_trait;
@@ -19,6 +18,7 @@ use crate::container::open_container;
 use crate::format::{ArchiveFormat, ParseMode, Probe};
 use crate::index::{FileMember, IndexBuilder, MemberMeta, RawKind, RawMember};
 use crate::io::RangeReader;
+use crate::links::Links;
 use crate::member::{NameEncoding, NameOptions, RejectReason};
 use crate::registry::has_extension;
 use crate::zip::crypto::Body;
@@ -36,6 +36,8 @@ pub struct RarFormat;
 pub struct RarData {
     at: u64,
     crc: Option<u32>,
+    /// It has no data, and no checksum of any.
+    empty: bool,
     state: State,
 }
 
@@ -45,6 +47,9 @@ enum State {
     /// Stored, with only a checksum Duet cannot compute.
     Unverifiable,
     Packed,
+    /// Packed, without a checksum of any kind: nobody could tell whether
+    /// what an unpacking program gives is right.
+    Unchecked,
     /// By an unknown version of RAR.
     Unknown,
     /// With a dictionary that takes too much memory.
@@ -54,26 +59,45 @@ enum State {
 
 impl RarData {
     fn of(m: &Member) -> RarData {
-        let state = if m.encryption.is_some() {
-            State::Encrypted
-        } else if let Some(state) = match m.method {
-            Method::Stored => None,
-            Method::Packed { .. } => Some(State::Packed),
-            Method::Unknown => Some(State::Unknown),
-            Method::TooLarge(_) => Some(State::TooLarge),
-        } {
-            state
-        } else if m.crc.is_none() && m.blake2.is_some() {
-            State::Unverifiable
-        } else {
-            State::Stored
-        };
         RarData {
             at: m.data_at,
             crc: m.crc,
-            state,
+            empty: m.packed == 0 && m.crc.unwrap_or(0) == 0,
+            state: State::of(m),
         }
     }
+}
+
+impl State {
+    fn of(m: &Member) -> State {
+        if m.encryption.is_some() {
+            return State::Encrypted;
+        }
+        match m.method {
+            Method::Stored if m.crc.is_none() && m.blake2.is_some() => State::Unverifiable,
+            Method::Stored => State::Stored,
+            Method::Packed { .. } if m.crc.is_none() && m.blake2.is_none() => State::Unchecked,
+            Method::Packed { .. } => State::Packed,
+            Method::Unknown => State::Unknown,
+            Method::TooLarge(_) => State::TooLarge,
+        }
+    }
+}
+
+/// Whether what `m` says about itself cannot be true of the file (its size
+/// and data) that it is said to be another name of.
+///
+/// A size or checksum of 0 counts as not given: such a member has no data of
+/// its own. (Unverified: no description says what RAR writes there.)
+fn contradicts(m: &Member, size: u64, data: &RarData) -> bool {
+    let differs = |said: u64, is: u64| said != 0 && said != is;
+    // With a password they may be keyed.
+    let comparable = m.encryption.is_none() && data.state != State::Encrypted;
+    m.size.is_some_and(|said| differs(said, size))
+        || comparable
+            && m.crc
+                .zip(data.crc)
+                .is_some_and(|(said, is)| differs(said.into(), is.into()))
 }
 
 fn special(mode: Option<u32>) -> Option<EntryKind> {
@@ -170,10 +194,15 @@ impl ArchiveFormat for RarFormat {
         let headers = super::read(input, src.size, &limits, &cancelled)?;
         check(&headers)?;
         // The files so far, for later members that are the same file.
-        let mut files: HashMap<&[u8], (u64, RarData)> = HashMap::new();
+        let mut files: Links<(u64, RarData)> = Links::new(*out.name_options(), limits);
         for (i, m) in headers.members.iter().enumerate() {
             if i % 1024 == 0 {
                 cancelled()?;
+            }
+            // The index would make an empty directory of it, without a word.
+            if m.kind != Kind::Dir && m.name.ends_with(b"/") {
+                out.reject(&m.name, RejectReason::NamedAsDirectory)?;
+                continue;
             }
             let kind = match &m.kind {
                 Kind::File => {
@@ -187,7 +216,7 @@ impl ArchiveFormat for RarFormat {
                             continue;
                         }
                     };
-                    files.insert(&m.name, (size, data));
+                    files.remember(&m.name, (size, data));
                     RawKind::File {
                         size,
                         // Judged by the header reader, which knows what is
@@ -197,12 +226,14 @@ impl ArchiveFormat for RarFormat {
                     }
                 }
                 Kind::SameAs(of) => {
-                    let Some(&(size, data)) = files.get(of.as_slice()) else {
-                        // To a later member, or none: nobody can say to what.
+                    let found = files.find(of).copied();
+                    let Some((size, data)) = found.filter(|(s, d)| !contradicts(m, *s, d)) else {
+                        // To a later member, to none, or to one it says it
+                        // is not: nobody can say to what.
                         out.reject(&m.name, RejectReason::BadLinkTarget)?;
                         continue;
                     };
-                    files.insert(&m.name, (size, data));
+                    files.remember(&m.name, (size, data));
                     RawKind::File {
                         size,
                         // Counted where the data is.
@@ -264,7 +295,8 @@ impl ArchiveFormat for RarFormat {
         let data = member.data;
         match data.state {
             State::Stored => {}
-            _ if member.size == 0 => return Ok(Box::new(Cursor::new(Vec::new()))),
+            // Not by its size alone: that is only what the header claims.
+            _ if member.size == 0 && data.empty => return Ok(Box::new(Cursor::new(Vec::new()))),
             State::Encrypted => {
                 return Err(refused(
                     "it is encrypted, and Duet can\u{2019}t decrypt RAR archives yet",
@@ -283,6 +315,12 @@ impl ArchiveFormat for RarFormat {
             State::TooLarge => {
                 return Err(refused(
                     "unpacking it takes more than 1 GiB of memory, which is more than Duet allows",
+                ));
+            }
+            State::Unchecked => {
+                return Err(refused(
+                    "it is compressed and has no checksum, so Duet couldn\u{2019}t tell whether it \
+                     was unpacked right",
                 ));
             }
             State::Packed => {

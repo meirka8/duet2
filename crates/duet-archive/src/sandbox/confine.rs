@@ -19,6 +19,7 @@ use landlock::{
     ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
     RulesetAttr, RulesetCreatedAttr, Scope,
 };
+use rustix::fs::{CWD, Mode, OFlags};
 use rustix::process::Signal;
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -146,6 +147,7 @@ impl Confinement {
                 // No core dump: it could hold decrypted data. 0 would stop
                 // the kernel from writing a file, but not from handing the
                 // dump to a program such as systemd-coredump; 1 stops both.
+                // `confine` also empties the dump.
                 (libc::RLIMIT_CORE, 1),
                 (libc::RLIMIT_FSIZE, 0),
                 (libc::RLIMIT_NOFILE, 64),
@@ -171,11 +173,26 @@ impl Confinement {
         if parent != Some(self.parent) {
             return Err(io::Error::from_raw_os_error(libc::ESRCH));
         }
+        // Should its memory be dumped all the same, none of it goes into the
+        // dump. This outlives the exec, and what the program may open and
+        // call does not let it write here. Before the limits: one of them is
+        // on descriptors, of which Duet may have more open.
+        // (`NOFOLLOW` changes nothing; the tests know the call by it.)
+        let filter = rustix::fs::openat(
+            CWD,
+            c"/proc/self/coredump_filter",
+            OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+        if rustix::io::write(&filter, b"0")? != 1 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        drop(filter);
         for (resource, most) in self.limits {
             // Raising the hard limit Duet itself has is not allowed. Where
             // that is 0 for core dumps, so is the program's: the kernel then
-            // writes no file but still offers the dump to a dump handler,
-            // and the ones in use (systemd's, apport) respect the 0.
+            // writes no file but still offers a dump, of registers only (see
+            // above), to a dump handler.
             // (`rustix`'s getter takes for granted that the call exists.)
             let mut now = libc::rlimit {
                 rlim_cur: 0,

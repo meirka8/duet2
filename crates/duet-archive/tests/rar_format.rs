@@ -147,7 +147,11 @@ struct Opened {
 }
 
 async fn try_open(bytes: &[u8]) -> Result<Opened, Box<VfsError>> {
-    let w = world(MemFs::new(), ArchiveLimits::DEFAULT);
+    open_with(bytes, ArchiveLimits::DEFAULT).await
+}
+
+async fn open_with(bytes: &[u8], limits: ArchiveLimits) -> Result<Opened, Box<VfsError>> {
+    let w = world(MemFs::new(), limits);
     w.remote.put("/t.rar", bytes);
     let root = nested("rar", vp("sftp://host/t.rar"));
     let tab = w.table.mount(root.mount(), "tab").await?;
@@ -320,11 +324,8 @@ async fn what_cannot_be_read_yet_says_why() {
     key.extend([1; 32]);
     let mut hash = numbers(&[0]);
     hash.extend([9; 32]);
-    // Without its CRC-32: the file's flags are its first byte.
-    let mut blake = Block5::packed("blake", 0, 4, b"data").record(2, &hash);
-    blake.fields[0] &= !0x04;
-    let crc_at = 1 + 1 + 3 + 4;
-    blake.fields.drain(crc_at..crc_at + 4);
+    let blake = Block5::packed("blake", 0, 4, b"data").no_crc();
+    let blake = blake.record(2, &hash);
     let o = open(&rar5(&[
         Block5::packed("packed", PACKED, 100, b"??"),
         Block5::packed("packed-empty", PACKED, 0, b""),
@@ -332,6 +333,9 @@ async fn what_cannot_be_read_yet_says_why() {
         Block5::packed("large", PACKED | 14 << 10, 100, b"??"),
         Block5::file("secret", &[0; 16]).record(1, &key),
         blake,
+        Block5::packed("no-sum", PACKED, 100, b"??").no_crc(),
+        Block5::packed("no-sum-empty", PACKED, 0, b"").no_crc(),
+        Block5::packed("no-sum-stored", 0, 4, b"data").no_crc(),
         Block5::file("fine", b"x"),
     ]))
     .await;
@@ -340,6 +344,9 @@ async fn what_cannot_be_read_yet_says_why() {
     assert!(o.why_not("large").await.contains("1 GiB"));
     assert!(o.why_not("secret").await.contains("encrypted"));
     assert!(o.why_not("blake").await.contains("BLAKE2"));
+    assert!(o.why_not("no-sum").await.contains("no checksum"));
+    assert_eq!(o.read("no-sum-stored").await.unwrap(), b"data");
+    assert_eq!(o.read("no-sum-empty").await.unwrap(), b"");
     assert_eq!(o.read("packed-empty").await.unwrap(), b"");
     assert_eq!(o.read("fine").await.unwrap(), b"x");
     let t = o.w.vfs.content_traits(&o.at("secret"));
@@ -407,6 +414,139 @@ async fn hostile_names_and_links_are_left_out() {
     }
 }
 
+/// "Nothing in it" is believed only of a member that has nothing.
+#[tokio::test]
+async fn an_empty_file_has_no_data_and_no_checksum_of_any() {
+    let mut key = numbers(&[0, 0]);
+    key.push(15);
+    key.extend([1; 32]);
+    let mut hash = numbers(&[0]);
+    hash.extend([9; 32]);
+    let o = open(&rar5(&[
+        Block5::packed("data", PACKED, 0, b"??"),
+        Block5::packed("data-no-sum", PACKED, 0, b"??").no_crc(),
+        Block5::packed("sum", PACKED, 0, b"").with_crc(1),
+        Block5::packed("newer", PACKED | 2, 0, b"??"),
+        Block5::packed("secret", 0, 0, b"")
+            .with_crc(1)
+            .record(1, &key),
+        Block5::packed("secret-empty", 0, 0, b"").record(1, &key),
+        Block5::packed("stored-sum", 0, 0, b"").with_crc(1),
+        Block5::packed("stored", 0, 0, b""),
+        Block5::link("same", 4, "sum"),
+    ]))
+    .await;
+    assert_eq!(o.tab.hidden_members(), 0);
+    assert!(o.why_not("data").await.contains("compressed"));
+    assert!(o.why_not("data-no-sum").await.contains("no checksum"));
+    assert!(o.why_not("sum").await.contains("compressed"));
+    assert!(o.why_not("same").await.contains("compressed"));
+    assert!(o.why_not("newer").await.contains("version of RAR"));
+    assert!(o.why_not("secret").await.contains("encrypted"));
+    let e = o.read("stored-sum").await.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+    for name in ["secret-empty", "stored"] {
+        assert_eq!(o.read(name).await.unwrap(), b"", "{name}");
+    }
+    // RAR 4, where a member always has a checksum.
+    let mut b = Block4::entry(0, 0o100_600, b"data", &[], b"??", Some((2, 0)));
+    b.fields[18] = 0x33;
+    let o = open(&rar4(&[b])).await;
+    assert!(o.why_not("data").await.contains("compressed"));
+}
+
+#[tokio::test]
+async fn only_a_directory_is_named_like_one() {
+    let mut slash = Block5::dir("dir/");
+    slash.extra.clear();
+    let five = rar5(&[
+        Block5::file("file/", b"x"),
+        Block5::file("empty/", b""),
+        // The archive's root, were they directories.
+        Block5::file("/", b""),
+        Block5::file("./", b""),
+        Block5::link("link/", 1, "ok"),
+        Block5::file("ok", b"x"),
+        Block5::link("same/", 4, "ok"),
+        // Nor can it be meant by a later one.
+        Block5::link("to-file", 4, "file"),
+        slash,
+    ]);
+    let four = rar4(&[
+        Block4::file("file\\", b"x"),
+        Block4::file("empty/", b""),
+        Block4::link("link/", "ok"),
+        Block4::entry(0, 0o010_600, b"fifo/", &[], b"", None),
+        Block4::file("ok", b"x"),
+        Block4::dir("dir\\"),
+    ]);
+    for (bytes, hidden) in [(five, 7), (four, 4)] {
+        let o = open(&bytes).await;
+        assert_eq!(o.tab.hidden_members(), hidden);
+        for name in ["file", "empty", "link", "same", "to-file", "fifo"] {
+            let e = o.w.vfs.stat(&o.at(name), false).await.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::NotFound, "{name}");
+        }
+        let d = o.w.vfs.stat(&o.at("dir"), false).await.unwrap();
+        assert_eq!(d.kind, EntryKind::Directory);
+        assert_eq!(o.read("ok").await.unwrap(), b"x");
+    }
+}
+
+#[tokio::test]
+async fn a_hard_link_means_what_the_index_calls_so() {
+    let o = open(&rar5(&[
+        Block5::file("./d//a", b"data"),
+        Block5::file("../up", b"outside"),
+        Block5::link("one", 4, "d/a"),
+        Block5::link("two", 5, "./d/./a"),
+        Block5::link("d/./three", 4, "one"),
+        Block5::link("four", 4, "d//three"),
+        Block5::link("out", 4, "../up"),
+    ]))
+    .await;
+    // The rejected name, and the link to it.
+    assert_eq!(o.tab.hidden_members(), 2);
+    for name in ["d/a", "one", "two", "d/three", "four"] {
+        assert_eq!(o.read(name).await.unwrap(), b"data", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_hard_link_that_says_it_is_something_else() {
+    let sum = crc32fast::hash(b"data");
+    let same = |name, size, sum| Block5::link_with(name, 4, "f", size, sum);
+    let mut key = numbers(&[0, 2]);
+    key.push(15);
+    key.extend([1; 32]);
+    let o = open(&rar5(&[
+        Block5::file("f", b"data"),
+        same("nothing", 0, 0),
+        same("size", 4, 0),
+        same("sum", 0, sum),
+        same("both", 4, sum),
+        same("other-size", 5, 0),
+        same("other-sum", 0, sum ^ 1),
+        same("size-of-other-sum", 4, sum ^ 1),
+        // To one of those: it is not there.
+        Block5::link("next", 4, "other-size"),
+        // Checksums of encrypted ones may be keyed.
+        Block5::file("secret", b"data").record(1, &key),
+        Block5::link_with("secret-same", 4, "secret", 4, sum ^ 1),
+        Block5::link_with("secret-other", 4, "secret", 5, 0),
+    ]))
+    .await;
+    assert_eq!(o.tab.hidden_members(), 5);
+    for name in ["nothing", "size", "sum", "both"] {
+        assert_eq!(o.read(name).await.unwrap(), b"data", "{name}");
+    }
+    assert!(o.why_not("secret-same").await.contains("encrypted"));
+    for name in ["other-size", "other-sum", "size-of-other-sum", "next"] {
+        let e = o.w.vfs.stat(&o.at(name), false).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_member_of_unknown_size() {
     let unknown = |mut b: Block5| {
@@ -426,6 +566,16 @@ async fn a_member_of_unknown_size() {
 async fn bombs_are_refused_by_what_they_declare() {
     let bomb = Block5::packed("bomb", PACKED, 1 << 38, &[0; 1000]);
     assert!(refusal(&rar5(&[bomb])).await.contains("archive_max_ratio"));
+    // Together, though each is allowed.
+    let half = |name| Block5::packed(name, PACKED, 1 << 29, &[0; 1 << 20]);
+    let limits = ArchiveLimits {
+        max_total_size: (1 << 30) - 1,
+        ..ArchiveLimits::DEFAULT
+    };
+    assert!(open_with(&rar5(&[half("a")]), limits).await.is_ok());
+    let e = open_with(&rar5(&[half("a"), half("b")]), limits).await;
+    let e = e.err().expect("refused").to_string();
+    assert!(e.contains("archive_max_total_size"), "{e}");
     // The same file a hundred thousand times over.
     let mut links = vec![Block5::file("f", &vec![0; 1 << 20])];
     links.extend((0..100_000).map(|i| Block5::link(&format!("l{i}"), 4, "f")));

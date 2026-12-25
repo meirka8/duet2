@@ -2259,13 +2259,20 @@ is not registered yet, so none of this reaches a user so far.
   outlive Duet. `unrar` has to be told (`-mt1`). Only archives with stored
   members were tried; compressed ones have to be before RAR is registered.
 - **Where core dumps are disabled with a hard limit of 0,** the kernel still
-  offers a crashed program's memory to a dump handler such as
-  `systemd-coredump`, which is expected to respect the 0. Elsewhere Duet sets
-  a limit (1) that keeps the kernel from offering it.
+  offers a crashed program's dump to a handler such as `systemd-coredump`.
+  Duet has the kernel leave all memory out of it; processor registers stay in.
+  Elsewhere Duet sets a limit (1) that keeps the kernel from offering a dump.
 - **At most four such programs run at once,** each with up to 1 GiB of memory
   by default. A fifth waits five seconds and then says so.
 - **Members whose dictionary is over 1 GiB do not open** (RAR 5 can write up
   to 4 GiB, RAR 7 more).
+- **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
+  unchecked:** there is nothing to notice damage by. (RAR 5 allows it.) A
+  compressed one without either does not open.
+- **What RAR writes as the size and checksum of a hard link is not known
+  here.** Duet takes 0 as "not given" and leaves a link out whose size or
+  CRC-32 is not that of its file. If RAR writes something else there, such
+  links are missing from the listing (counted with the hidden members).
 
 ## T-6.1.4: what the tar family does not do yet
 

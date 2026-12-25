@@ -106,9 +106,14 @@ impl Block5 {
     }
 
     pub fn link(name: &str, kind: u64, target: &str) -> Block5 {
+        Block5::link_with(name, kind, target, 0, 0)
+    }
+
+    /// One that says something about the data it does not have.
+    pub fn link_with(name: &str, kind: u64, target: &str, size: u64, sum: u32) -> Block5 {
         let mut body = numbers(&[kind, 0, target.len() as u64]);
         body.extend(target.as_bytes());
-        Block5::entry(0, 0o120_777, name, 0, 0, 0).record(5, &body)
+        Block5::entry(0, 0o120_777, name, 0, size, sum).record(5, &body)
     }
 
     /// One that says it is compressed.
@@ -118,6 +123,23 @@ impl Block5 {
             claims: Some(data.len() as u64),
             ..Block5::entry(0, 0o100_644, name, packing, size, 0)
         }
+    }
+}
+
+impl Block5 {
+    /// Without the CRC-32. For [`Block5::packed`] with a size below 128.
+    pub fn no_crc(mut self) -> Block5 {
+        // The file's flags, its size and mode, the time.
+        let at = 1 + 1 + 3 + 4;
+        self.fields[0] &= !0x04;
+        self.fields.drain(at..at + 4);
+        self
+    }
+
+    /// With another; the same goes.
+    pub fn with_crc(mut self, sum: u32) -> Block5 {
+        self.fields[9..13].copy_from_slice(&sum.to_le_bytes());
+        self
     }
 }
 

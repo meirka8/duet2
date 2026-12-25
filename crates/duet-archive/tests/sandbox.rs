@@ -341,7 +341,8 @@ fn put(n: usize) {
 }
 
 /// Called before `main`: the test harness's runs tests in threads of their
-/// own, and a confined program has none.
+/// own, and a confined program has none. glibc only: other C libraries hand
+/// no arguments to what runs this early.
 #[used]
 #[unsafe(link_section = ".init_array")]
 static PROGRAM: extern "C" fn() = {
@@ -439,6 +440,17 @@ fn program() -> ! {
             println!("one-more={}", matches!(run(), Err(StartError::Busy)));
             all.pop();
             println!("after-one={}", run().is_ok());
+        }
+        "unread" => {
+            // Nor this.
+            let run = || try_run(&["do:nothing"], u64::MAX, Limits::default());
+            let mut all: Vec<_> = (0..MOST_AT_ONCE).map(|_| run().unwrap()).collect();
+            all.iter().for_each(|o| gone(o.pid()));
+            println!("one-more={}", matches!(run(), Err(StartError::Busy)));
+            let _ = all[0].read_to_end(&mut Vec::new());
+            println!("after-reading={}", run().is_ok());
+            drop(all.pop());
+            println!("after-dropping={}", run().is_ok());
         }
         "drip" => loop {
             put(1);
@@ -820,6 +832,39 @@ fn only_so_many_run_at_once() {
     assert_eq!((&*r["one-more"], &*r["after-one"]), ("true", "true"));
 }
 
+/// A run counts until somebody hears of its end, also when the program is
+/// long gone: whoever gets an `Output` has to read or drop it.
+#[test]
+fn an_unread_run_keeps_its_place() {
+    let r = results(&unconfined(&["do:unread"]));
+    assert_eq!(r["one-more"], "true");
+    assert_eq!(
+        (&*r["after-reading"], &*r["after-dropping"]),
+        ("true", "true")
+    );
+}
+
+/// Of its memory, nothing would be in a core dump: where the limit on dumps
+/// is a hard 0, the kernel still offers them to a dump handler.
+#[test]
+fn a_dump_would_hold_no_memory() {
+    let filter = |pid: &str| {
+        let text = fs::read_to_string(format!("/proc/{pid}/coredump_filter")).unwrap();
+        u32::from_str_radix(text.trim(), 16).unwrap()
+    };
+    assert_ne!(filter("self"), 0, "or this proves nothing");
+    let mut o = run(&["do:cling"], u64::MAX, Limits::default());
+    wait_for_mark(&mut o);
+    assert_eq!(filter(&o.pid().to_string()), 0);
+}
+
+/// More descriptors than the program may have do not get in the way.
+#[test]
+fn a_duet_with_many_open_files_can_still_start_it() {
+    let _many: Vec<_> = (0..100).map(|_| File::open("/dev/null").unwrap()).collect();
+    output(&["do:nothing"]);
+}
+
 #[test]
 fn a_program_that_dawdles_is_killed() {
     let limits = Limits {
@@ -1070,6 +1115,18 @@ fn without_a_sandbox_nothing_is_run() {
             assert!(matches!(e, StartError::NoSandbox), "{e:?}");
         });
     }
+    // Emptying core dumps, known by how the file is opened: other files are
+    // opened for writing on the way too.
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+    let flags = (libc::O_ACCMODE | libc::O_NOFOLLOW) as u64;
+    let ours = (libc::O_WRONLY | libc::O_NOFOLLOW) as u64;
+    let op = SeccompCmpOp::MaskedEq(flags);
+    let ours = SeccompCondition::new(2, SeccompCmpArgLen::Dword, op, ours).unwrap();
+    let rule = SeccompRule::new(vec![ours]).unwrap();
+    failing(libc::SYS_openat, vec![rule], libc::EACCES, || {
+        let e = try_run(&["do:nothing"], 10, Limits::default()).unwrap_err();
+        assert!(matches!(e, StartError::NoSandbox), "{e:?}");
+    });
 }
 
 /// Being short of something is not being without Landlock, and neither is a
