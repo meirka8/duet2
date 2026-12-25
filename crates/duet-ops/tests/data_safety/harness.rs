@@ -49,6 +49,11 @@ pub fn vp(path: &Path) -> VPath {
     VPath::local(UnixPathBuf::new(path.to_str().expect("utf-8 test path")).expect("absolute"))
 }
 
+/// Where the journal of a report that a test made up is not.
+pub fn no_journals() -> &'static Path {
+    Path::new("/there are no journals here")
+}
+
 /// Deterministic, incompressible-looking bytes: the same `(seed, len)`
 /// always yields the same content, and different seeds never collide, so
 /// "which file's bytes are these" always has an answer.
@@ -155,6 +160,17 @@ impl World {
         world
     }
 
+    /// `far`: a folder to make on another device.
+    pub fn with_far(far: PathBuf) -> World {
+        use std::os::unix::fs::MetadataExt;
+        let mut world = World::new();
+        std::fs::create_dir_all(&far).unwrap();
+        let dev = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        assert_ne!(dev(&far), dev(&world.root), "{far:?}");
+        world.far = Some(far);
+        world
+    }
+
     pub fn far(&self) -> &Path {
         self.far.as_deref().expect("world has no second device")
     }
@@ -194,6 +210,9 @@ pub enum Backend {
     /// `LocalFs` with a drive mounted at every `duet-mnt` folder, doing
     /// what [`crate::unmount::Device`] says.
     Device(crate::unmount::Device),
+    /// `LocalFs` with a drive that keeps no journal at every `duet-drive`
+    /// folder ([`crate::drives::DriveFs`]).
+    Drive(crate::drives::Drive),
     /// `LocalFs` that ignores case below every `nocase` folder, like a
     /// vfat or exFAT stick ([`crate::same_name::FoldCaseFs`]).
     FoldCase,
@@ -204,6 +223,9 @@ pub enum Backend {
     /// its file's size. In a child with a crash point, the flush of a file
     /// under its final name fails -- so the job takes the copy away again.
     Stick,
+    /// `LocalFs` with mounts `a` and `b` of two storages
+    /// ([`crate::second_mount::TwoMounts`]).
+    TwoMounts(crate::second_mount::Driver),
 }
 
 impl Backend {
@@ -213,8 +235,10 @@ impl Backend {
             Backend::Buffered => Arc::new(BufferedOnly { stick: false }),
             Backend::Stick => Arc::new(BufferedOnly { stick: true }),
             Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
+            Backend::Drive(drive) => Arc::new(crate::drives::DriveFs::new(drive)),
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
             Backend::Interloper => Arc::new(Interloper),
+            Backend::TwoMounts(driver) => Arc::new(crate::second_mount::TwoMounts::of_two(driver)),
         }
     }
 }
@@ -270,7 +294,7 @@ pub fn run_job(
     plan: Plan,
     concurrency: usize,
 ) -> JobReport {
-    let journal = Journal::open(JobId(job_id), state_dir).expect("open journal");
+    let journal = Journal::create(JobId(job_id), state_dir).expect("make a journal");
     block_on(async move {
         let (events, _keep) = tokio::sync::mpsc::unbounded_channel();
         execute(
@@ -456,7 +480,7 @@ pub fn resume(world: &World, backend: Backend, report: &RecoveryReport) -> Resum
 /// own state directory.
 pub fn resume_in(state_dir: &Path, backend: Backend, report: &RecoveryReport) -> Resumed {
     let fs = backend.fs();
-    let decision = block_on(prepare_resume(&*fs, report)).expect("prepare_resume");
+    let decision = block_on(prepare_resume(&*fs, report, state_dir)).expect("prepare_resume");
     let job_report = if decision.plan.steps.is_empty() {
         None
     } else {
@@ -481,7 +505,8 @@ pub fn resume_in(state_dir: &Path, backend: Backend, report: &RecoveryReport) ->
 /// The product's discard: remove the scratch files, close the journal.
 pub fn discard(world: &World, backend: Backend, report: &RecoveryReport) {
     let fs = backend.fs();
-    block_on(discard_orphaned_partials(&*fs, report)).expect("discard_orphaned_partials");
+    block_on(discard_orphaned_partials(&*fs, report, &world.state))
+        .expect("discard_orphaned_partials");
     Journal::open(report.job_id, &world.state)
         .and_then(|journal| journal.resolve(report, "discarded by the data-safety suite"))
         .expect("resolve the interrupted job's journal");
@@ -587,6 +612,9 @@ impl FileSystem for BufferedOnly {
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         LocalFs.exchange_replace_supported(p).await
     }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
+    }
 }
 
 /// `LocalFs` where, just before a copy is swapped into its destination
@@ -670,5 +698,8 @@ impl FileSystem for Interloper {
     }
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         LocalFs.exchange_replace_supported(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }

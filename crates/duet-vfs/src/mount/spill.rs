@@ -147,8 +147,48 @@ fn errno_err(e: rustix::io::Errno, what: &str, path: &Path) -> Box<VfsError> {
     io_err(io::Error::from(e), what, path)
 }
 
-fn refuse(msg: String) -> Box<VfsError> {
-    Box::new(VfsError::new(ErrorKind::Permission, msg))
+/// The folder for temporary copies is not used: the source of the
+/// `Permission` error an opening ends with, so that a caller can tell it
+/// from an archive the user may not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheDirRefused {
+    /// The folder with the problem: the one for the copies, or one above it.
+    pub dir: PathBuf,
+    pub problem: CacheDirProblem,
+}
+
+/// What is wrong with [`CacheDirRefused::dir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheDirProblem {
+    OthersCanChangeIt,
+    BelongsToAnotherUser,
+    /// A symlink, or a file.
+    NotAFolder,
+    /// It cannot be made, opened or looked at.
+    NoAccess,
+}
+
+impl std::fmt::Display for CacheDirRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let dir = self.dir.display();
+        match self.problem {
+            CacheDirProblem::OthersCanChangeIt => write!(f, "{dir} can be changed by other users"),
+            CacheDirProblem::BelongsToAnotherUser => write!(f, "{dir} belongs to another user"),
+            CacheDirProblem::NotAFolder => write!(f, "{dir} is not a plain directory"),
+            CacheDirProblem::NoAccess => write!(f, "{dir} is not accessible"),
+        }
+    }
+}
+
+impl std::error::Error for CacheDirRefused {}
+
+fn refuse(dir: &Path, problem: CacheDirProblem) -> Box<VfsError> {
+    let refused = CacheDirRefused {
+        dir: dir.to_path_buf(),
+        problem,
+    };
+    let message = format!("refusing to keep temporary copies: {refused}");
+    Box::new(VfsError::new(ErrorKind::Permission, message).with_source(refused))
 }
 
 fn me() -> u32 {
@@ -194,11 +234,7 @@ fn check_ancestors(dir: &Path) -> Result<()> {
         let st = rustix::fs::stat(a).map_err(|e| errno_err(e, "cannot inspect", a))?;
         let sticky = st.st_mode & 0o1000 != 0;
         if (st.st_uid != 0 && st.st_uid != me()) || (st.st_mode & 0o022 != 0 && !sticky) {
-            return Err(refuse(format!(
-                "{} (above the spill directory) can be changed by other users; refusing to \
-                 spill under it",
-                a.display()
-            )));
+            return Err(refuse(a, CacheDirProblem::OthersCanChangeIt));
         }
         cur = a.parent();
     }
@@ -209,11 +245,22 @@ fn check_ancestors(dir: &Path) -> Result<()> {
 /// real directories owned by this user, the parent not writable by others,
 /// every ancestor safe, the root tightened to `0700`.
 fn open_private_root(root: &Path) -> Result<OwnedFd> {
+    open_checked_root(root).map_err(|err| {
+        let told = std::error::Error::source(&*err).is_some_and(|e| e.is::<CacheDirRefused>());
+        if err.kind() != ErrorKind::Permission || told {
+            return err;
+        }
+        let refused = CacheDirRefused {
+            dir: root.to_path_buf(),
+            problem: CacheDirProblem::NoAccess,
+        };
+        Box::new(VfsError::new(ErrorKind::Permission, err.message()).with_source(refused))
+    })
+}
+
+fn open_checked_root(root: &Path) -> Result<OwnedFd> {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
-        return Err(refuse(format!(
-            "spill directory {} has no parent",
-            root.display()
-        )));
+        return Err(refuse(root, CacheDirProblem::NotAFolder));
     };
     std::fs::create_dir_all(parent).map_err(|e| io_err(e, "cannot create", parent))?;
     let parent = std::fs::canonicalize(parent).map_err(|e| io_err(e, "cannot resolve", parent))?;
@@ -221,34 +268,24 @@ fn open_private_root(root: &Path) -> Result<OwnedFd> {
     let pfd = open_dir_at(CWD, &parent).map_err(|e| errno_err(e, "cannot open", &parent))?;
     let pst = rustix::fs::fstat(&pfd).map_err(|e| errno_err(e, "cannot inspect", &parent))?;
     if pst.st_uid != me() {
-        return Err(refuse(format!(
-            "cache directory {} belongs to another user; refusing to use it",
-            parent.display()
-        )));
+        return Err(refuse(&parent, CacheDirProblem::BelongsToAnotherUser));
     }
     if pst.st_mode & 0o022 != 0 {
-        return Err(refuse(format!(
-            "cache directory {} is writable by other users; refusing to spill there",
-            parent.display()
-        )));
+        return Err(refuse(&parent, CacheDirProblem::OthersCanChangeIt));
     }
     match rustix::fs::mkdirat(&pfd, name, RMode::from_raw_mode(0o700)) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(e) => return Err(errno_err(e, "cannot create", root)),
     }
     let rfd = open_dir_at(&pfd, name).map_err(|e| match e {
-        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => refuse(format!(
-            "spill directory {} is not a plain directory (a symlink?); refusing to use it",
-            root.display()
-        )),
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => {
+            refuse(root, CacheDirProblem::NotAFolder)
+        }
         e => errno_err(e, "cannot open", root),
     })?;
     let st = rustix::fs::fstat(&rfd).map_err(|e| errno_err(e, "cannot inspect", root))?;
     if st.st_uid != me() {
-        return Err(refuse(format!(
-            "spill directory {} belongs to another user; refusing to use it",
-            root.display()
-        )));
+        return Err(refuse(root, CacheDirProblem::BelongsToAnotherUser));
     }
     if st.st_mode & 0o777 != 0o700 {
         rustix::fs::fchmod(&rfd, RMode::from_raw_mode(0o700))
@@ -997,15 +1034,29 @@ mod tests {
         std::fs::create_dir(&elsewhere).unwrap();
         let link = cache.join("linked");
         std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-        let err = area(link).instance().err().expect("symlinked root refused");
-        assert_eq!(err.kind(), ErrorKind::Permission);
+        let why = |err: Box<VfsError>| {
+            assert_eq!(err.kind(), ErrorKind::Permission);
+            let source = std::error::Error::source(&*err);
+            source.and_then(|e| e.downcast_ref()).cloned()
+        };
+        let refused = |dir: &Path, problem| {
+            let dir = std::fs::canonicalize(dir.parent().unwrap())
+                .unwrap()
+                .join(dir.file_name().unwrap());
+            Some(CacheDirRefused { dir, problem })
+        };
+        let err = area(link.clone())
+            .instance()
+            .err()
+            .expect("symlinked root refused");
+        assert_eq!(why(err), refused(&link, CacheDirProblem::NotAFolder));
 
         // A world-writable parent.
         let open = tmp.path().join("open");
         std::fs::create_dir(&open).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         let err = area(open.join("mounts")).instance().err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::Permission);
+        assert_eq!(why(err), refused(&open, CacheDirProblem::OthersCanChangeIt));
 
         // A group-writable (non-sticky) ancestor.
         let shared = tmp.path().join("shared");

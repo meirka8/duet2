@@ -289,7 +289,7 @@ impl Roots {
                     Some(Recorded {
                         dev: id.dev?,
                         ino: id.ino?,
-                        born: id.born,
+                        born: id.born(),
                         mount: id.mount,
                         lent: r.numbers_lent,
                     })
@@ -430,7 +430,14 @@ impl std::fmt::Display for NeverKnownAgain {
     }
 }
 
-impl std::error::Error for NeverKnownAgain {}
+impl std::error::Error for NeverKnownAgain {
+    /// That of every other refusal ([`refused`]).
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        static REFUSAL: std::sync::LazyLock<std::io::Error> =
+            std::sync::LazyLock::new(|| Errno::LOOP.into());
+        Some(&*REFUSAL)
+    }
+}
 
 fn refused_for_good(p: &VPath, why: &str) -> Box<VfsError> {
     Box::new(refused(p, why).with_source(NeverKnownAgain))
@@ -524,7 +531,7 @@ fn still_the_folder(root: &OwnedFd, recorded: Recorded, numbers: Numbers, p: &VP
     if !recorded.lent || same_mount == Some(false) || st.st_dev != recorded.dev {
         return Err(not_the_one(&recorded, p, ANOTHER_DRIVE));
     }
-    let same_birth = recorded.born.zip(now.born).map(|(then, now)| then == now);
+    let same_birth = recorded.born.zip(now.born()).map(|(then, now)| then == now);
     let is_it = if same_number {
         !birth_stays || same_birth != Some(false)
     } else {
@@ -642,13 +649,16 @@ pub fn regular_file_blocking(fd: &OwnedFd, p: &VPath) -> Result<()> {
     fs::fcntl_setfl(fd, flags - OFlags::NONBLOCK).map_err(|e| rustix_err("fcntl", p, e))
 }
 
+/// Its source is an `ELOOP`: a caller that has to know whether the drive itself
+/// failed (`duet_ops`) can tell from it that it was not asked for anything.
 fn refused(p: &VPath, why: &str) -> Box<VfsError> {
     Box::new(
         VfsError::new(
             ErrorKind::Fatal,
             format!("refused: {why}; nothing was done"),
         )
-        .with_path(p.clone()),
+        .with_path(p.clone())
+        .with_source(std::io::Error::from(Errno::LOOP)),
     )
 }
 
@@ -757,7 +767,7 @@ mod tests {
             dev: Some(meta.dev()),
             ino: Some(meta.ino()),
             is_dir: Some(true),
-            born: None,
+            made: None,
             mount: None,
         };
         let recorded = Roots::new(&[crate::ConfineRoot {
@@ -789,7 +799,10 @@ mod tests {
         Recorded {
             dev: is.dev.unwrap(),
             ino: is.ino.unwrap(),
-            born: Some(is.born.expect("a time of birth (tmpfs, ext4, btrfs, xfs)")),
+            born: Some(
+                is.born()
+                    .expect("a time of birth (tmpfs, ext4, btrfs, xfs)"),
+            ),
             mount: is.mount,
             lent: false,
         }
@@ -929,7 +942,8 @@ mod tests {
         // same (before Linux 6.8 all three can come back): on either side.
         for fat in [VFAT, EXFAT] {
             let e = still_the_folder(&opened(base.path()), is, fat, &p).unwrap_err();
-            assert!(e.source().is_none(), "{fat:?}: {e}");
+            let for_good = e.source().is_some_and(|why| why.is::<NeverKnownAgain>());
+            assert!(!for_good, "{fat:?}: {e}");
         }
         let recorded = Recorded { lent: true, ..is };
         still_the_folder(&opened(base.path()), recorded, Numbers::Own, &p).unwrap_err();
@@ -1062,7 +1076,7 @@ mod tests {
                     dev: Some(is.dev),
                     ino: Some(is.ino),
                     is_dir: None,
-                    born: is.born,
+                    made: is.born.map(|at| (duet_types::EntryKind::Directory, at)),
                     mount: is.mount.filter(|_| mount_is),
                 }),
             }

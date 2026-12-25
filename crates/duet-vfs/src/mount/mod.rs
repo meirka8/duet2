@@ -40,7 +40,8 @@ pub use router::Vfs;
 pub use scratch::{ScratchFile, ScratchSpace};
 pub use secrets::PasswordCache;
 pub use spill::{
-    default_spill_root, host_tag as spill_host_tag, sweep_stale as sweep_stale_spills,
+    CacheDirProblem, CacheDirRefused, default_spill_root, host_tag as spill_host_tag,
+    sweep_stale as sweep_stale_spills,
 };
 pub use table::{
     DEFAULT_INDEX_CACHE, DEFAULT_INDEX_CACHE_BYTES, DEFAULT_MAX_NESTING, LiveMount, MountLease,

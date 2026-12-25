@@ -264,6 +264,10 @@ fn a_copy_never_publishes_into_a_destination_folder_swapped_mid_job() {
             left.iter().all(|n| n.starts_with(".duet-partial-")),
             "{left:?}"
         );
+        // The drive was not asked for anything, so nothing is wrong with it.
+        let records = crate::model::read_journal(&s.world.state, JOB);
+        let failed = |record: &_| matches!(record, duet_ops::JournalRecord::DriveFailed { .. });
+        assert!(!records.iter().any(failed), "{records:?}");
     }
 }
 
@@ -534,7 +538,12 @@ fn a_drive_pulled_out_during_a_discard_leaves_no_partial_unnamed() {
         s.at("dst"),
         s.outside.path(),
     );
-    let discarded = block_on(duet_ops::discard_orphaned_partials(&*fs, &report)).unwrap();
+    let discarded = block_on(duet_ops::discard_orphaned_partials(
+        &*fs,
+        &report,
+        crate::harness::no_journals(),
+    ))
+    .unwrap();
     assert!(fs.swapped());
     let named = ["two", "three"].map(|name| crate::harness::vp(&partial(name)));
     assert_eq!(discarded.partials, named);
@@ -702,5 +711,8 @@ impl FileSystem for SwapFs {
     }
     async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
         self.inner.entry_identity(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }

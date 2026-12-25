@@ -69,18 +69,21 @@
 //!    the "discard" action uses.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
 use duet_vfs::local::NeverKnownAgain;
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use tokio::io::AsyncReadExt;
 
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
+use crate::drives::Watched;
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
-use crate::journal::RecoveryReport;
+use crate::journal::{Journal, RecoveryReport};
 use crate::plan::Plan;
 use crate::step::{Step, StepKind};
 
@@ -181,8 +184,9 @@ impl std::error::Error for ResumeError {}
 ///
 /// The caller still owns the two steps around it: enqueueing
 /// [`ResumePlan::plan`] as a fresh job (when it has any steps) and then
-/// closing the interrupted job's journal with
-/// [`crate::Journal::resolve`].
+/// closing the interrupted job's journal, once the new job is in one of its own
+/// ([`crate::QueueManager::enqueue_resumed`]). `state_dir`: where that journal
+/// is. A write or flush that fails here is noted in it.
 ///
 /// # Errors
 /// [`ResumeError`]; the caller must then leave the journal as it is.
@@ -193,25 +197,28 @@ impl std::error::Error for ResumeError {}
 pub async fn prepare_resume(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
+    state_dir: &Path,
 ) -> std::result::Result<ResumePlan, ResumeError> {
+    let watched = watched(fs, report, state_dir);
+    let fs: &dyn FileSystem = &watched;
     let report = &RecoveryReport {
         plan: report.plan.clone().with_roots_as_numbered_now(fs).await,
         ..report.clone()
     };
     roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
-    // What a rename left there decides whether it is run again.
     if let Some(refused) = cleared.refused.pop() {
         return Err(ResumeError::Partial(refused.why));
     }
+    // What a rename left there decides whether it is run again.
     if let Some((folder, error)) = cleared.unseen.pop() {
         return Err(ResumeError::Unseen { folder, error });
     }
     // Inspected under the job's own symlink-swap guard too, so a step is
     // never found done by looking through a folder swapped since: a
     // refused inspection means "redo it", and the executor refuses again.
-    let confined = report.plan.confined(fs);
-    let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
+    let guarded = report.plan.confined(fs);
+    let fs: &dyn FileSystem = guarded.as_deref().unwrap_or(fs);
     let mut looks = Looks::new();
     let asked = Asked::default();
 
@@ -317,7 +324,7 @@ pub async fn prepare_resume(
         let entries: Vec<VPath> = made.iter().map(|(_, at)| at.clone()).collect();
         let answers = crate::durability::settle_entries(
             fs,
-            confined.as_ref(),
+            guarded.as_ref(),
             &report.plan,
             &folders,
             &entries,
@@ -580,6 +587,24 @@ pub async fn prepare_resume(
     })
 }
 
+/// `fs` with failed writes and flushes remembered (`crate::drives`): for this
+/// process, and in the interrupted job's own journal. Duet can be closed before
+/// the job that goes on has one.
+fn watched<'a>(
+    fs: &'a dyn FileSystem,
+    report: &RecoveryReport,
+    state_dir: &Path,
+) -> Watched<&'a dyn FileSystem> {
+    let (job_id, state_dir) = (report.job_id, state_dir.to_path_buf());
+    let tell = move |mount| {
+        // If it can't be written, the next failure is told again; and the job
+        // that goes on cannot begin without a journal either.
+        let told = Journal::drive_failed(job_id, &state_dir, mount).is_ok();
+        Box::pin(async move { told }) as BoxFuture<'static, bool>
+    };
+    Watched::new(fs, Box::new(tell), report.plan.drives.failed.clone())
+}
+
 /// `Err` unless the job's folders can be looked at and are the ones it was
 /// planned for: each one it writes into, and at least one of those its
 /// sources are in (the user may have deleted another since).
@@ -632,20 +657,21 @@ async fn roots_are_there(
                 Some(ResumeError::NeverAgain { role, error })
             }
             Err(error) => Some(ResumeError::Away { role, error }),
-            Ok(there) => match &guard {
-                Some(guard) => refused_by(&**guard, &root.path).await.map(|error| {
-                    match ResumeError::of(role, error) {
-                        // Only covered by another drive, say.
-                        ResumeError::NeverAgain { role, error }
-                            if !root.is_gone_for_good(there.dev) =>
-                        {
-                            ResumeError::Away { role, error }
-                        }
-                        problem => problem,
+            Ok(_) => {
+                let refused = match &guard {
+                    Some(guard) => refused_by(&**guard, &root.path).await,
+                    None => None,
+                };
+                match refused.map(|error| ResumeError::of(role, error)) {
+                    // Only covered by another drive, say.
+                    Some(ResumeError::NeverAgain { role, error })
+                        if !root.is_gone_for_good(fs.device_of(&root.path).await.ok()) =>
+                    {
+                        Some(ResumeError::Away { role, error })
                     }
-                }),
-                None => None,
-            },
+                    problem => problem,
+                }
+            }
         };
         match (root.role, away) {
             (AnchorRole::Destination, away) => problems.extend(away),
@@ -930,8 +956,9 @@ async fn same_entry(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Same {
 pub async fn discard_orphaned_partials(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
+    state_dir: &Path,
 ) -> Result<Discarded> {
-    let cleared = clear_up(fs, report).await?;
+    let cleared = clear_up(&watched(fs, report, state_dir), report).await?;
     let mut unseen: Vec<VPath> = cleared.unseen.into_iter().map(|(dir, _)| dir).collect();
     for dir in cleared.gone {
         if !unseen.contains(&dir) {
@@ -990,7 +1017,9 @@ struct Cleared {
 
 /// Why nothing is to be done at `path`: the job's folder above it is not there
 /// (its drive is away, most likely), or its guard (`fs` is that of `plan`)
-/// refuses it. Not for something on the way, which the user can put right.
+/// refuses it. Not for something on the way, which the user can put right, nor
+/// if the drive answers with an error (one whose FUSE driver died, say): what is
+/// done there then fails, and the job stays.
 async fn refusal(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Option<Box<VfsError>> {
     let roots = plan.roots.iter().map(|root| &root.path);
     let root = roots
@@ -1000,7 +1029,8 @@ async fn refusal(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Option<Box<V
         Err(e) if e.kind() == ErrorKind::NotFound => return Some(e),
         _ => {}
     }
-    refused_by(fs, root).await
+    let refused = refused_by(fs, root).await?;
+    crate::drives::is_refusal(&refused).then_some(refused)
 }
 
 async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
@@ -1042,6 +1072,16 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
         }
         if !tried? {
             left.push(path);
+        }
+    }
+    // Killed before its first step, it may have left its mark.
+    if report.was_interrupted() && report.not_started_steps.len() == report.plan.steps.len() {
+        use crate::executor::one_folder::{is_mark_of, remove_mark};
+        for anchor in &report.plan.anchors {
+            let marks = siblings(fs, &anchor.path, |n| is_mark_of(n, report.job_id)).await;
+            for mark in marks.unwrap_or_default() {
+                remove_mark(fs, &mark).await;
+            }
         }
     }
     for &step_index in &report.incomplete_steps {
@@ -1170,6 +1210,7 @@ async fn settle_set_aside(
             }
             listed.insert(dir.clone(), private);
         }
+        let mut vanished = false;
         for aside in &listed[&dir] {
             let of_this_one = |n| set_aside_for(n, name);
             if !aside.inner().file_name().is_some_and(of_this_one) {
@@ -1181,9 +1222,19 @@ async fn settle_set_aside(
                 if of_moved && !of_source {
                     cleared.finished.insert(index);
                 }
-            } else if !cleared.left.contains(aside) && !is_absent(fs, aside).await {
+            } else if is_absent(fs, aside).await {
+                vanished = true;
+            } else if !cleared.left.contains(aside) {
                 cleared.left.push(aside.clone());
             }
+        }
+        // It was listed a moment ago: the drive may have gone since, and the
+        // file with it.
+        if vanished
+            && !cleared.unseen.iter().any(|(seen, _)| *seen == dir)
+            && let Some(why) = refusal(fs, plan, &source).await
+        {
+            cleared.unseen.push((dir, why));
         }
     }
     Ok(cleared)
@@ -1556,6 +1607,10 @@ mod tests {
         )
     }
 
+    fn no_journals() -> &'static Path {
+        Path::new("/there are no journals here")
+    }
+
     fn report_with(plan: Plan, incomplete_steps: Vec<u32>) -> RecoveryReport {
         RecoveryReport {
             job_id: JobId(1),
@@ -1605,7 +1660,7 @@ mod tests {
 
     /// Which side was refused, and how.
     async fn refused(report: &RecoveryReport) -> (AnchorRole, ErrorKind) {
-        match prepare_resume(&duet_vfs::LocalFs, report).await {
+        match prepare_resume(&duet_vfs::LocalFs, report, no_journals()).await {
             Err(ResumeError::Away { role, error }) => (role, error.kind()),
             other => panic!("not refused: {other:?}"),
         }
@@ -1632,7 +1687,9 @@ mod tests {
 
             std::fs::remove_dir(&folder).unwrap();
             std::fs::rename(&away, &folder).unwrap();
-            let resume = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+            let resume = prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+                .await
+                .unwrap();
             assert_eq!(resume.redo, [0]);
             assert!(!partial(&dir.path().join("dst")));
         }
@@ -1666,7 +1723,9 @@ mod tests {
         );
         assert!(dir.path().join("dst/.duet-partial-1-a").exists());
 
-        let resume = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        let resume = prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
         assert_eq!(resume.plan.roots, now, "the resumed job's own guard");
         assert!(!dir.path().join("dst/.duet-partial-1-a").exists());
     }
@@ -1688,7 +1747,7 @@ mod tests {
         std::fs::rename(dir.path().join("dst"), dir.path().join("away")).unwrap();
         let folder = vpath(dir.path().join("dst").to_str().unwrap());
         // The stick is not plugged in: nothing is there at all.
-        let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report)
+        let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report, no_journals())
             .await
             .unwrap();
         assert_eq!(discarded.partials, [vpath(partial.to_str().unwrap())]);
@@ -1696,7 +1755,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("dst")).unwrap();
         // Somebody else's, of that very name.
         std::fs::write(&partial, b"theirs").unwrap();
-        let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report)
+        let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report, no_journals())
             .await
             .unwrap();
         assert_eq!(
@@ -1716,7 +1775,7 @@ mod tests {
         let partial = dir.path().join("dst/.duet-partial-1-a");
         std::fs::remove_file(&partial).unwrap();
         std::fs::create_dir(&partial).unwrap();
-        discard_orphaned_partials(&duet_vfs::LocalFs, &report)
+        discard_orphaned_partials(&duet_vfs::LocalFs, &report, no_journals())
             .await
             .unwrap_err();
     }
@@ -1749,8 +1808,9 @@ mod tests {
         for name in ["dst", "src"] {
             std::fs::rename(dir.path().join(name), dir.path().join(name.to_uppercase())).unwrap();
         }
-        // No drive has this number.
+        // No drive has this number, nor any mount an id so far on.
         const NONE: u64 = 0xfff_0000_0000;
+        const NO_MOUNT: u64 = 1 << 40;
         let dev = report.plan.roots[0].identity.unwrap().0;
         let refused = async |kind, role: AnchorRole, dev, boot: &str, lent| {
             let mut report = report.clone();
@@ -1758,11 +1818,11 @@ mod tests {
             report.plan.roots.retain(|root| root.role == role);
             report.plan.roots[0].identity = Some((dev, 7));
             report.plan.roots[0].mount = Some(crate::plan::RootMount {
-                id: is.id,
+                id: is.id + if dev == NONE { NO_MOUNT } else { 0 },
                 boot: boot.to_string(),
                 lent,
             });
-            match prepare_resume(&duet_vfs::LocalFs, &report).await {
+            match prepare_resume(&duet_vfs::LocalFs, &report, no_journals()).await {
                 Err(ResumeError::NeverAgain { role: of, error }) => {
                     assert_eq!((of, error.kind()), (role, ErrorKind::NotFound));
                     Some(true)
@@ -1806,6 +1866,7 @@ mod tests {
         let is_lost = async |report: &RecoveryReport| match prepare_resume(
             &duet_vfs::LocalFs,
             report,
+            no_journals(),
         )
         .await
         {
@@ -1849,7 +1910,7 @@ mod tests {
         for back in [false, true] {
             let (from, to) = if back { (&away, &dst) } else { (&dst, &away) };
             std::fs::rename(from, to).unwrap();
-            let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report)
+            let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report, no_journals())
                 .await
                 .unwrap();
             assert_eq!(discarded.left, [vpath(partial.to_str().unwrap())]);
@@ -1881,13 +1942,15 @@ mod tests {
             depends_on: None,
         }];
         let unseen = async |report: &RecoveryReport| {
-            let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, report);
+            let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, report, no_journals());
             discarded.await.unwrap().unseen
         };
         assert!(unseen(&report).await.is_empty());
         std::fs::rename(dir.path().join("src"), dir.path().join("away")).unwrap();
         assert_eq!(unseen(&report).await, [at("src")]);
-        prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         assert_eq!(unseen(&report).await, [at("src")]);
     }
@@ -1907,7 +1970,9 @@ mod tests {
             depends_on: None,
         }];
         std::fs::rename(dir.path().join("src"), dir.path().join("away")).unwrap();
-        let resume = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        let resume = prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
         assert!(resume.plan.steps.is_empty());
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/a"), b"theirs").unwrap();
@@ -1953,12 +2018,16 @@ mod tests {
         ];
         let mut report = report_with(Plan::new(steps, PlanOptions::default()), Vec::new());
         report.not_started_steps = vec![3];
-        let resumed = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        let resumed = prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
         assert_eq!(resumed.redo, vec![1, 2, 3]);
         // One that ended is not looked at: it settled them, or said that it
         // could not -- or it was cancelled, and vouched for nothing.
         report.last_outcome = Some(crate::job::JobOutcome::Cancelled);
-        let resumed = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        let resumed = prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
         assert!(resumed.redo.is_empty());
     }
 
@@ -2010,7 +2079,9 @@ mod tests {
         });
         let mut report = report_with(plan, vec![2]);
         report.not_started_steps = vec![3, 4];
-        let resume = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        let resume = prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
         assert_eq!(resume.redo, vec![0, 1, 2, 3, 4]);
         let policies: Vec<_> = resume
             .plan
@@ -2217,7 +2288,9 @@ mod tests {
         );
         report.unsuccessful_steps = vec![0];
         assert!(report.was_interrupted());
-        let resume = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        let resume = prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
         assert_eq!(resume.plan.steps, vec![skip]);
     }
 }

@@ -28,8 +28,8 @@
 //! position). `Space` toggles the cursor row's membership; every action
 //! that needs "the selected rows" ([`TrashDialogState::target_indices`])
 //! follows this codebase's established "selection, or the cursor row if
-//! nothing's selected" fallback (`crate::copy_move_dialog::
-//! resolve_source_names`, reused by every F5/F6/F8-style dialog already).
+//! nothing's selected" fallback (`FileTableDelegate::
+//! file_targets`, used by every F5/F6/F8-style dialog already).
 //!
 //! No virtualization: real trash directories run from empty to a few
 //! hundred entries after a big cleanup, essentially never thousands --
@@ -413,7 +413,7 @@ impl TrashDialogState {
     }
 
     /// The "selection, or the cursor row if nothing's selected" fallback
-    /// (`crate::copy_move_dialog::resolve_source_names`'s own convention),
+    /// (`FileTableDelegate::file_targets`'s own convention),
     /// applied to `trash.restore`/`trash.delete_selected`'s own
     /// `selection.nonempty` precondition. Order matches display order
     /// (newest-first), not insertion order into [`Self::marked`].

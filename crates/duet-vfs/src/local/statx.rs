@@ -18,6 +18,7 @@
 //! its own bounded pool rather than using rayon's global default pool (which
 //! defaults to `num_cpus`, uncapped) for exactly that reason.
 
+use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::OnceLock;
 
@@ -154,6 +155,8 @@ fn statx_to_metadata(st: &rustix::fs::Statx, fields: ListFields) -> Metadata {
         xattrs: None,
         acl: None,
         selinux_label: None,
+        name_is_lossy: false,
+        number_changes: false,
     }
 }
 
@@ -165,9 +168,9 @@ fn statx_to_metadata(st: &rustix::fs::Statx, fields: ListFields) -> Metadata {
 /// `follow_symlinks` mirrors `ListOpts`/`stat`'s documented semantics:
 /// `true` resolves through a symlink target (`stat`), `false` reports the
 /// link itself (`lstat`).
-pub fn batch_stat(
+pub fn batch_stat<N: AsRef<OsStr> + Sync>(
     dir_fd: &OwnedFd,
-    names: &[&str],
+    names: &[N],
     fields: ListFields,
     follow_symlinks: bool,
 ) -> Vec<Result<Metadata, Errno>> {
@@ -190,14 +193,15 @@ pub fn batch_stat(
             .par_iter()
             .map(|name| {
                 guard::assert_not_ui_thread();
-                let st = fs::statx(fd, *name, at_flags, mask)?;
+                let name = name.as_ref();
+                let st = fs::statx(fd, name, at_flags, mask)?;
                 let mut md = statx_to_metadata(&st, fields);
                 if want_symlink_target && md.kind == EntryKind::Symlink {
                     // The link's stored text, verbatim (see
                     // `Metadata::symlink_target`): relative, dangling and
                     // un-normalised targets included. `None` only when the
                     // link cannot be read or its target is not UTF-8.
-                    md.symlink_target = fs::readlinkat(fd, *name, Vec::new())
+                    md.symlink_target = fs::readlinkat(fd, name, Vec::new())
                         .ok()
                         .and_then(|c| c.into_string().ok());
                 }
@@ -237,6 +241,9 @@ pub fn stat_one(
 /// system is up. Not named by `rustix` yet.
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 
+/// Such ids start here, above every classic one.
+const FIRST_UNIQUE: u64 = 1 << 31;
+
 /// The device (`st_dev`) and mount id of `name` (symlinks followed), from a
 /// `statx` that asks for nothing else. The mount id is the unique one where
 /// the kernel has it (6.8+), the classic one (5.8+) otherwise, and `None`
@@ -264,6 +271,56 @@ pub fn device_is_mounted(dev: u64) -> Option<bool> {
     Some(mounts.split(|b| *b == b'\n').any(of))
 }
 
+/// Whether the mount `id` ([`crate::DeviceIdentity::mount_id`]) still exists,
+/// wherever it is and whatever covers it. Unlike a device number, a unique id
+/// is never given to another drive. `None`: not known, as before Linux 6.8 and
+/// of a mount outside this process's root folder.
+pub fn mount_exists(id: u64) -> Option<bool> {
+    /// The same on every architecture `rustix` has `statx` for, but not on
+    /// Alpha and MIPS, where it is not asked.
+    #[cfg(not(any(target_arch = "mips", target_arch = "mips64")))]
+    const SYS_STATMOUNT: Option<libc::c_long> = Some(457);
+    #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+    const SYS_STATMOUNT: Option<libc::c_long> = None;
+    const STATMOUNT_MNT_BASIC: u64 = 2;
+    /// `struct mnt_id_req` in its first version.
+    #[repr(C)]
+    struct Request {
+        size: u32,
+        spare: u32,
+        mnt_id: u64,
+        param: u64,
+    }
+    guard::assert_not_ui_thread();
+    if id < FIRST_UNIQUE {
+        return None;
+    }
+    let request = Request {
+        size: size_of::<Request>() as u32,
+        spare: 0,
+        mnt_id: id,
+        param: STATMOUNT_MNT_BASIC,
+    };
+    // `struct statmount` without its strings: none are asked for.
+    let mut answer = [0u64; 64];
+    // SAFETY: `request` has the kernel's layout and outlives the call; the
+    // kernel writes no more than the given size of `answer`; flags must be 0.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_STATMOUNT?,
+            &request as *const Request,
+            answer.as_mut_ptr(),
+            size_of_val(&answer),
+            0u32,
+        )
+    };
+    match std::io::Error::last_os_error().raw_os_error() {
+        _ if rc == 0 => Some(true),
+        Some(libc::ENOENT) => Some(false),
+        _ => None,
+    }
+}
+
 fn mount_id_of(st: &rustix::fs::Statx) -> Option<u64> {
     (st.stx_mask & (STATX_MNT_ID_UNIQUE | fs::StatxFlags::MNT_ID.bits()) != 0)
         .then_some(st.stx_mnt_id)
@@ -273,7 +330,6 @@ fn mount_id_of(st: &rustix::fs::Statx) -> Option<u64> {
 /// they do not say. The unique ones start above every classic one, and those
 /// are used again: a stick mounted in another's place often gets its id.
 pub fn same_mount(a: Option<u64>, b: Option<u64>) -> Option<bool> {
-    const FIRST_UNIQUE: u64 = 1 << 31;
     match (a, b) {
         (None, None) => None,
         (Some(a), Some(b)) if a == b => (a >= FIRST_UNIQUE).then_some(true),
@@ -311,9 +367,8 @@ fn number(got: bool, ino: u64) -> Option<u64> {
     (got && ino != 0).then_some(ino)
 }
 
-/// The device and inode of `name` itself (a symlink is not followed),
-/// whether it is a directory, and when it was made, from a `statx` that asks
-/// for nothing else.
+/// Which entry `name` itself is (a symlink is not followed), from a `statx`
+/// that asks for nothing else.
 pub fn entry_identity(
     dir_fd: impl AsFd,
     name: impl rustix::path::Arg,
@@ -359,9 +414,34 @@ fn identity_of(st: &rustix::fs::Statx) -> crate::EntryIdentity {
         is_dir: got(fs::StatxFlags::TYPE).then(|| {
             fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory
         }),
-        born: crate::known_birth(got(fs::StatxFlags::BTIME).then(|| statx_ts(st.stx_btime))),
+        made: (got(fs::StatxFlags::TYPE) && got(fs::StatxFlags::BTIME))
+            .then(|| (mode_to_kind(st.stx_mode), statx_ts(st.stx_btime))),
         mount: None,
     }
+}
+
+/// See [`crate::FileSystem::file_identity`]: one `statx` that asks for nothing
+/// else.
+pub fn file_identity(
+    dir_fd: impl AsFd,
+    name: impl rustix::path::Arg,
+) -> Result<Option<crate::FileIdentity>, Errno> {
+    guard::assert_not_ui_thread();
+    let st = fs::statx(
+        dir_fd.as_fd(),
+        name,
+        AtFlags::SYMLINK_NOFOLLOW,
+        fs::StatxFlags::INO | fs::StatxFlags::TYPE | fs::StatxFlags::BTIME,
+    )?;
+    let got = |mask: fs::StatxFlags| st.stx_mask & mask.bits() != 0;
+    let is_file = got(fs::StatxFlags::TYPE)
+        && fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::RegularFile;
+    let ino = number(got(fs::StatxFlags::INO), st.stx_ino).filter(|_| is_file);
+    Ok(ino.map(|ino| crate::FileIdentity {
+        dev: fs::makedev(st.stx_dev_major, st.stx_dev_minor),
+        ino,
+        created: got(fs::StatxFlags::BTIME).then(|| statx_ts(st.stx_btime)),
+    }))
 }
 
 #[cfg(test)]

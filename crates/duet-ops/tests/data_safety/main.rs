@@ -34,11 +34,17 @@
 //!   flat list: search results, the branch view) carried into one: each
 //!   arrives under a name of its own, and a job never overwrites what it
 //!   wrote itself.
+//! - [`second_mount`] -- one storage mounted twice: a job that would put a
+//!   file onto itself changes nothing.
 //! - [`swap`] -- a folder swapped for a symbolic link between planning
 //!   and execution: the step reaching through it is refused, and nothing
 //!   outside the tree changes.
 //! - [`unmount`] -- a drive unmounted under a job: the device guard stops
 //!   it, and nothing lands on the filesystem underneath the mount point.
+//! - [`drives`] -- a drive without a journal that failed a write once, or was
+//!   mounted again since the job began: copies are made, sources stay.
+//! - [`linked_folder`] -- moves into and trashing from folders reached
+//!   through a symbolic link, to the same and to another drive.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.
 //!
@@ -48,16 +54,19 @@
 mod checklist;
 mod conflicts;
 mod drive_trash;
+mod drives;
 mod enospc;
 mod faults;
 mod foreign;
 mod harness;
+mod linked_folder;
 mod model;
 mod no_rename_flags;
 mod permissions;
 mod privileged;
 mod same_name;
 mod scenarios;
+mod second_mount;
 mod sigkill_matrix;
 mod sigkill_sweep;
 mod source_changed;

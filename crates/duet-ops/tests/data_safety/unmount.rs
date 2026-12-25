@@ -295,6 +295,13 @@ impl FileSystem for DeviceFs {
             },
         })
     }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
+    }
+    /// So a job makes its mark (`executor::one_folder`) in the destination only.
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        LocalFs.may_miss_new_names(p).await
+    }
 }
 
 /// The source tree of `scenarios::build_source_tree`, at `src`, planned for
@@ -701,7 +708,7 @@ fn a_resume_of_a_stopped_move_removes_no_source_while_the_drive_is_still_away() 
 
     // Refused before anything is decided: the journal stays as it is.
     let away = DeviceFs::new(Device::Unmounted);
-    let refused = block_on(duet_ops::prepare_resume(&away, &crashed)).unwrap_err();
+    let refused = block_on(duet_ops::prepare_resume(&away, &crashed, &world.state)).unwrap_err();
     assert!(
         matches!(
             refused,

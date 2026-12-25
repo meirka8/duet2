@@ -204,6 +204,19 @@ The fixture for both rows is a cross-device move of the source tree onto a simul
 
 Beyond the rows, `tests/data_safety/unmount.rs` drives the guard in-process (unmount mid-copy, mid-move on either side, between a move's last copy and its first removal, during a pause, during a conflict prompt; re-run while still unmounted and after a remount), and `privileged::bind_mount_unmounted_under_a_paused_copy_or_move_lands_nothing_underneath` takes a real bind mount away from under a paused job.
 
+## One folder seen twice (not a step kind)
+
+Added 2026-12-25. Two mounts of one storage have two device numbers, so a move from a folder to itself through the second mount was planned as one across devices: it replaced each file by its own copy and then removed the "source", which was that copy. Before the first step of every copy, move, re-run and resume, `crates/duet-ops/src/executor/one_folder.rs` makes an empty folder with an empty one in it (the mark) in the destination and looks for it in the source's folder; for a move from a network filesystem or FUSE it makes the outer one there as well, which no remembered listing can hide. Where one side is an rclone mount no mark is made at all; the mount table and the files the job would remove decide (by size and time, and where only the time differs by the first and last 64 KiB), and as only a few of them are compared then, such a job also replaces no file and no link later that can be the source itself (that step fails, and the source stays). If the two are one, the job is stopped through the device guard: every step is reported as "not attempted", nothing else has happened, and "re-run failed" asks again. Resumes and re-runs are why this is not part of the copy: what is left of such a job can be the removal alone. No step kind and no journal record: `JobStarted` is durable before the mark is made, its name contains the job's number, and `recovery::clear_up` removes the marks of a job that was killed before its first step. A job that is cancelled meanwhile removes them itself, and a mark that somebody else removed meanwhile proves nothing: then the files are compared.
+
+The fixture: a move of a folder between two simulated mounts of two storages (`second_mount::TwoMounts`), whose driver remembers its listings. Both rows are recovered once by resume and once by discard.
+
+| # | Interruption point | Journal state observed on recovery | Invariant | Verifying test (T-10.2.1) |
+|---|---|---|---|---|
+| 1 | The mark is in the destination | `JobStarted` only | Every source is as it was; the destination has the mark and nothing else. Resume and discard remove it; resume finishes the move. | `onefolder_sigkill_while_the_mark_is_in_the_destination_recovery_removes_it` |
+| 2 | The mark is in the source's folder too | `JobStarted` only | The same, with an empty folder more in the source's folder; both are removed. | `onefolder_sigkill_while_the_mark_is_in_the_sources_folder_too_recovery_removes_both` |
+
+Beyond the rows, `tests/data_safety/second_mount.rs` moves files and folders onto and into themselves on drivers that ask and that remember, cancels at every stage of the search and pauses in it, rounds times to seconds on either side, gives one of them other times altogether, cancels while files are read, answers conflicts, moves folders without files, and `scripts/data-safety-fuse.sh twice` does it on real mounts (libfuse, rclone, overlayfs). What is left is in `documentation/known_issues.md`.
+
 ## Items with the same name (not a step kind)
 
 Added 2026-12-24, after a UX review of the branch view found the data loss it fixes. A flat list -- Find Files results fed to a panel, the branch view -- hands F5/F6 items from many folders, and every one goes into the one destination folder under its own name: `a/mod.rs`, `b/mod.rs` and `c/mod.rs` all wanted `dst/mod.rs`. Under "overwrite all" each replaced the one before, and a move removed each source after its copy: one file survived out of three.
@@ -240,6 +253,61 @@ The fixture for the three rows: `src/a.bin` (mode 0600) copied with "auto-rename
 
 ---
 
+## Drives a source is not left to (journal record `DriveFailed`)
+
+A move removes a source once its copy was flushed. On a drive that is not
+certain to keep a journal (`FileSystem::journal_is_certain`) that is not
+enough in two cases, and no question to the drive finds out. In both the
+copies are made and the source stays (`duet_ops`'s `drives` module, asked
+before every removal of a source, first and last):
+
+1. **A write or flush there failed.** The kernel says so once. Every call of
+   a job goes through one wrapper (`Watched`), which notes the failure before
+   the caller sees the answer: in the process, for all jobs, and in the job's
+   journal (`DriveFailed`: device, mount ids, boot). `JobStarted` also has
+   what was known before (`Plan::drives`). It counts until the drive was
+   mounted again. In doubt about the mount it is the one that failed. Which
+   mount it is is asked before the call: afterwards the drive may not answer.
+   If it did not answer before either (a FUSE driver that died, `ntfs3` after
+   an error), the kernel's own knowledge of what is mounted there counts
+   (`drives::place`; `scripts/data-safety-fuse.sh dead`). Only without that the failure counts for every drive
+   without a certain journal until the computer is restarted. Once a drive
+   has failed, a thread waits for changes of `/proc/self/mountinfo` and
+   learns the ids of further places the drive is mounted in. Those belong in no
+   job's journal (a finished one is not written to any more, one that runs has
+   a writer of its own, and often no job runs): they are appended, as
+   `DriveFailed` with all ids, and fsync'd to `failed-drives.<boot>` beside
+   the folder `jobs`, which the look at the journals at the start reads too.
+   A torn line there is skipped. The file of another boot is not read, and is
+   removed after twelve weeks (it can be another computer's with the same home
+   folder). What is not a regular file, or is over 16 MB, is refused; if the
+   ids cannot be written, the log says so and this process still knows them. What
+   the backend refuses by itself, without asking the drive (a folder that is
+   now a symlink), is no failure.
+   `prepare_resume` and `discard_orphaned_partials` go through the same
+   wrapper and write `DriveFailed` to the *interrupted* job's journal: the
+   job that goes on has none yet.
+2. **A resume or re-run goes on after the drive was mounted again.**
+   `JobStarted` has the mounts the job began on. In doubt about the mount
+   (no unique id, so before Linux 6.8; a journal from before the field) it is
+   another one.
+
+| Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
+|---|---|---|---|
+| The flush has failed, `DriveFailed` is not written | No record | Every source not removed yet is there: the step waits for the record before it reports its failure. **After a restart the failure is not known.** If the drive has stayed mounted a resume can then trust it (`documentation/known_issues.md`). Failpoint `journal.drive_failed.before_write`; not covered by a test. | (none) |
+| `DriveFailed` is fsync'd, the step has no `Completion` | `DriveFailed` | As above. The look at the journals at the next start puts it back for every job, a resume of this one and a new one alike: all copies are made, no source is removed. Failpoint `journal.drive_failed.after_fsync`. | `drives::a_drive_that_failed_is_still_known_after_a_restart`, `drives::a_drive_that_failed_before_a_restart_keeps_the_sources_of_a_new_move` |
+| A flush of `prepare_resume` has failed, and Duet ends before the resumed job's `JobStarted` | `DriveFailed` in the interrupted job's journal, which stays open | The job is offered again, and the failure is known to it and to every new job: no source is removed. Between the failure and the record as in the first row. | `drives::a_flush_that_failed_in_preparing_a_resume_is_still_known_after_a_restart` |
+| The resumed job waits in the queue, or its `JobStarted` is not fsync'd | The interrupted job's journal as it was; the new one absent or empty | The interrupted job is offered again. `prepare_resume` has removed its partial files, which a second one finds gone. | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun`, `queue::tests::a_resume_that_gets_no_journal_leaves_the_interrupted_job` |
+| The resumed job's `JobStarted` is fsync'd, the interrupted job's journal is not closed (`Journal::resolve`) | Both open; the new one's `JobStarted` names the interrupted job (`Plan::goes_on_with`) | Only the new one is offered: a second resume of the old one could put old content over what was changed since. | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun` |
+| A further place of a failed drive has appeared, and Duet ends before `failed-drives.<boot>` is fsync'd | `DriveFailed` with the ids known before | If the drive is still mounted in the first place at the next start, the further one is learned then. If not, the further one is trusted (`documentation/known_issues.md`). | (none) |
+| The same, and the file is fsync'd | The same, and the file with all ids | Known in every place at the next start, also if the first is gone: no source is removed. | `drives::learned::tests::what_was_learned_is_read_again_in_this_boot_only`, `privileged::dm_flakey_a_failed_drive_is_known_under_a_mount_made_since` |
+| Killed or cut anywhere, the drive mounted again before the resume | As for the step | Finished copies count as done and missing ones are made; no source is removed. The resume's own journal still has the first job's mounts, so its re-run does the same. | `drives::a_resume_on_a_drive_mounted_again_finishes_the_copies_and_keeps_the_sources`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
+
+Without a kill: `drives::a_flush_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again`
+lets each flush of a move fail once, one after the other;
+`privileged::dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file`
+does it to real drives.
+
 ## Table coverage summary
 
 | Step kind | Interruption points enumerated |
@@ -256,11 +324,12 @@ The fixture for the three rows: `src/a.bin` (mode 0600) copied with "auto-rename
 | `WriteTrashInfo` | 5 |
 | `Skip` | 3 |
 | Device guard (not a step kind) | 2 |
+| One folder seen twice (not a step kind) | 2 |
 | Items with the same name (not a step kind) | 3 |
 | Alternate names (`Landed` record) | 3 |
-| **Total rows** | **85** |
+| **Total rows** | **87** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). The two one-folder rows came with the fix for a second mount of the same storage (2026-12-25). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
@@ -445,12 +514,22 @@ was first run, and each is now pinned by the test named:
 | 38 | On the kernel's `ntfs3` the flush of a folder was believed to write the symlinks in it. | **Every copied or moved symlink was lost when the drive was cut off right after "done",** and after a move the original was gone. The rule is turned round: `syncfs` before the folder's `fsync`, except on filesystems known not to need it. (Safety audit.) | `privileged::dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it` |
 | 39 | A copy being withdrawn (`CopyFile` 6b) and killed: recovery removed what had the partial name, also when another program had put its own file there in that moment. | **Loss of another program's file,** if two programs and a kill meet within a few microseconds. (Safety audit.) | `copyfile_sigkill_after_withdrawing_another_programs_file_it_is_left_and_reported` |
 | 40 | A file copied because it was not the hard link it was planned as was not flushed before it got its name, in a plain copy; and a source compared with an earlier job's copy went without that copy being flushed. | Not seen; found while putting the fixes for 26 to 29 and for 31 to 37 together. | `source_changed::a_copy_made_instead_of_a_link_is_flushed_like_any_other`, `mover::tests::what_a_source_is_compared_with_is_on_disk_before_it_goes` |
-| 41 | The guard knew a job's folder by its inode number alone. FAT and exFAT give a folder another one each time the kernel loads it. | No loss: under memory pressure a copy or move to, from or on such a drive stopped half way, every remaining item refused, and a killed one could not be resumed. The folder is recognised by its mount and time of birth when the job starts, and its number is then kept with an inotify watch. | `privileged::fat_jobs_finish_while_the_drive_renumbers_its_folders`, `privileged::fat_a_killed_move_is_known_again_under_another_number`, `privileged::fat_another_folder_in_a_jobs_place_is_refused`, `beneath::tests::a_folder_let_through_once_is_known_by_its_number_alone` |
-| 42 | Two entries were compared by numbers read one after the other, and a replace turn was known by a folder's number alone. | **Data loss on FAT and exFAT, if the kernel dropped its cache in between:** of two items that are one name there (`README.md`, `readme.md`; also `notes.` and `notes`), with "overwrite" the second could replace the first's copy, whose source a move had removed. Seen with simulated numbers only. | `same_name::twins_are_known_while_every_look_gives_another_number`, `same_name::a_folder_renumbered_while_its_turn_is_held_keeps_the_other_twin_out` |
-| 43 | The refusal of a move onto itself compared two such numbers as well. | **Data loss on FAT and exFAT in the same case,** through a second mount of the drive. Seen with simulated numbers only. | `same_name::an_item_onto_itself_is_refused_while_every_look_gives_another_number` |
-| 44 | On FAT and exFAT a folder with the same number, or (in the first version of the fix for 41, never released) with the same time of birth, was taken for the job's own on another stick in the first one's place. The device number is used again, and folders made without a clock all say 1980-01-01. | **Data loss:** a permanent delete planned on one stick removed the file of the same path from the next one. The mount decides now. (Safety audit of the fix for 41.) | `privileged::fat_a_job_planned_on_one_stick_touches_nothing_on_another`, `beneath::tests::a_folder_on_another_mount_is_another_where_numbers_are_lent` |
-| 45 | A rename to another spelling of the same name with "overwrite" compared two numbers read one after the other, and then took the file found under the old name for a second hard link. | **Data loss by advice, on FAT and exFAT if the kernel dropped its cache in between:** "delete one of the two" of a file that was there once. The folder's listing decides now. Seen with simulated numbers only. | `same_name::another_case_is_no_second_link_while_every_look_gives_another_number` |
-| 46 | Two numbers were taken for two entries where a driver gives every name its own (sshfs to a server that ignores case). | **Data loss:** of `README.md` and `readme.md`, with "overwrite" the second replaced the first's copy, and a move had removed that one's source. Both names now have to be listed. Seen with simulated numbers only. | `same_name::twins_are_known_where_every_name_has_a_number_of_its_own` |
+| 41 | A drive without a journal that failed a write for a moment was trusted again by the next job: its flush had nothing left to write and succeeded, and the comparison read the page cache. Three flushes after a comparison were not noted at all, also within a job. | **Data loss when the drive was pulled out later:** files lost in 18 of 43 rounds on FAT, also on exFAT, NTFS, `ext2` and `ext4` without a journal. (Safety audit.) | `drives::*`, `privileged::dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file` |
+| 42 | A move resumed after a power cut on `ext2`, `ext4` without a journal or `ntfs3` removed the sources of copies finished before the cut, which what it wrote itself could damage. | **Data loss.** (Safety audit.) | `drives::a_resume_on_a_drive_mounted_again_...`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
+| 43 | Every session numbered its jobs from 0, so that a new job could write into the journal of an earlier session's. | That journal became unreadable, and one unreadable journal failed the whole check at start: an interrupted job was not offered. | `queue::tests::every_session_has_journals_of_its_own`, `journal::tests::an_unreadable_journal_is_reported_and_left_and_the_others_are_read` |
+| 44 | A drive that did not say which one it is right after its flush had failed was not noted as failed: the mount was looked up after the call. | **Data loss when the drive was pulled out later**, as in 41: a re-run on the same mount removed sources in 35 of 35 rounds of the audit's model. (Safety audit.) | `drives::a_drive_that_does_not_answer_after_a_failure_is_known_all_the_same`, `drives::a_failure_on_an_unknown_drive_counts_for_every_drive_without_a_journal` |
+| 45 | A flush that failed while a resume was prepared was in no journal until the resumed job had one. A failed drive mounted in a second place and unmounted in the first was trusted. | **Data loss when the drive was pulled out later**, if Duet was closed in between, or for a new move to the second place. (Safety audit.) | `drives::a_flush_that_failed_in_preparing_a_resume_is_still_known_after_a_restart`, `drives::tests::the_ids_a_failed_drive_gets_later_are_learned`, `privileged::dm_flakey_a_failed_drive_is_known_under_a_mount_made_since` |
+| 46 | "Resume" closed the interrupted job's journal once the new job was in the queue, which can be long before that has a journal. | No file lost, but the job was not offered again if Duet was closed, or the waiting job cancelled, before it began. (Safety audit.) | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun`, `queue::tests::a_resume_that_gets_no_journal_leaves_the_interrupted_job` |
+| 47 | The look at the journals at the start took a journal that ended in bytes that are no text for unreadable, and waited for ever at a pipe called `*.journal`. | An interrupted job was not offered. (Safety audit.) | `journal::tests::a_tail_that_is_no_text_is_read_past_and_cut_off`, `journal::tests::what_is_not_a_regular_file_is_no_journal` |
+| 48 | A folder and itself under a second mount of the same storage (sshfs twice, rclone twice, an overlay's upper layer) counted as two folders, because the device numbers differ | A move with "overwrite" replaced each file by its own copy and then removed it: everything moved was gone, on overlayfs and rclone without an error | `second_mount::*`, `scripts/data-safety-fuse.sh twice` |
+| 49 | The guard knew a job's folder by its inode number alone. FAT and exFAT give a folder another one each time the kernel loads it. | No loss: under memory pressure a copy or move to, from or on such a drive stopped half way, every remaining item refused, and a killed one could not be resumed. The folder is recognised by its mount and time of birth when the job starts, and its number is then kept with an inotify watch. | `privileged::fat_jobs_finish_while_the_drive_renumbers_its_folders`, `privileged::fat_a_killed_move_is_known_again_under_another_number`, `privileged::fat_another_folder_in_a_jobs_place_is_refused`, `beneath::tests::a_folder_let_through_once_is_known_by_its_number_alone` |
+| 50 | Two entries were compared by numbers read one after the other, and a replace turn was known by a folder's number alone. | **Data loss on FAT and exFAT, if the kernel dropped its cache in between:** of two items that are one name there (`README.md`, `readme.md`; also `notes.` and `notes`), with "overwrite" the second could replace the first's copy, whose source a move had removed. Seen with simulated numbers only. | `same_name::twins_are_known_while_every_look_gives_another_number`, `same_name::a_folder_renumbered_while_its_turn_is_held_keeps_the_other_twin_out` |
+| 51 | The refusal of a move onto itself compared two such numbers as well. | **Data loss on FAT and exFAT in the same case,** through a second mount of the drive. Seen with simulated numbers only. | `same_name::an_item_onto_itself_is_refused_while_every_look_gives_another_number` |
+| 52 | On FAT and exFAT a folder with the same number, or (in the first version of the fix for 49, never released) with the same time of birth, was taken for the job's own on another stick in the first one's place. The device number is used again, and folders made without a clock all say 1980-01-01. | **Data loss:** a permanent delete planned on one stick removed the file of the same path from the next one. The mount decides now. (Safety audit of the fix for 49.) | `privileged::fat_a_job_planned_on_one_stick_touches_nothing_on_another`, `beneath::tests::a_folder_on_another_mount_is_another_where_numbers_are_lent` |
+| 53 | A rename to another spelling of the same name with "overwrite" compared two numbers read one after the other, and then took the file found under the old name for a second hard link. | **Data loss by advice, on FAT and exFAT if the kernel dropped its cache in between:** "delete one of the two" of a file that was there once. The folder's listing decides now. Seen with simulated numbers only. | `same_name::another_case_is_no_second_link_while_every_look_gives_another_number` |
+| 54 | Two numbers were taken for two entries where a driver gives every name its own (sshfs to a server that ignores case). | **Data loss:** of `README.md` and `readme.md`, with "overwrite" the second replaced the first's copy, and a move had removed that one's source. Both names now have to be listed. Seen with simulated numbers only. | `same_name::twins_are_known_where_every_name_has_a_number_of_its_own` |
+| 55 | Before its first step a move asks whether a folder mounted below its destination is one it takes from (as in 48), by two numbers read one after the other. | **Data loss on FAT and exFAT if the kernel dropped its cache in between,** on one drive bound to two places. Never released; found when 48 and 49 came together. Seen with simulated numbers only. | `executor::one_folder::tests::a_folder_that_gets_another_number_is_not_taken_for_two` |
+| 56 | A drive pulled out between the listing of the folder of a rename cut short and the look at what had been set aside there: "not there" was taken for "already gone". | No loss, but a discard closed the job without a word about a file it had left there, and a resume went on. The folder is named now, and a resume keeps the job. | `source_changed::a_file_set_aside_on_a_drive_that_goes_after_the_listing_is_not_forgotten` |
 
 ### What recovery does with a row's journal state
 
@@ -490,16 +569,19 @@ where it now does:
   folder that was on FAT or exFAT when the job was planned (recorded then:
   `RootMount::lent`) that is for good once the drive was taken out
   (`ResumeError::NeverAgain`), whatever is in its place now, and also if
-  nothing is; any other folder may just be on a drive that is away. While a
-  drive with the recorded device number is mounted anywhere else
-  (`/proc/self/mountinfo`) the folder may only not be found, because the
-  mount was moved or covered or a folder on the way renamed: that is
-  "away". So it is if only one of several missing folders is lost. A
+  nothing is; any other folder may just be on a drive that is away. While
+  the recorded mount exists (`statmount`, Linux 6.8 and later) the folder
+  may only not be found, because the mount was moved or covered or a folder
+  on the way renamed: that is "away". Before Linux 6.8 any mounted drive
+  with the recorded device number counts as that mount, although the next
+  drive gets the number of the one before. So it is if only one of several missing folders is lost. A
   discard is not held up by either: it touches nothing in such a folder, or
   in one that is not there, and names the partial that may be left
   (`Discarded::partials`), also if the drive goes in the middle of it. One
   that was withdrawn (`CopyFile` 6b) can be another program's file: it is
-  named among those to look at (`Discarded::left`).
+  named among those to look at (`Discarded::left`). A drive that answers
+  with an error instead (its FUSE driver died, say) does hold it up: the
+  job stays in the list, and the drive is noted as failed.
 - **Resuming replaces nothing that is there when it looks.** A step the
   journal has a record of is run again only when nothing is at its
   destination, or exactly what the step makes. Anything else stays, and so does the source, whatever the job's

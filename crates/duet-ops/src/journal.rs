@@ -43,7 +43,8 @@
 //! after it: [`JournalReader::scan`] treats an unparseable line
 //! *followed by a valid one* as real corruption (a hard error), never as a
 //! recoverable gap, because an append-only file cannot produce that shape
-//! by crashing.
+//! by crashing. Nor a whole JSON value that is no record: that was written by
+//! a newer Duet, and is neither passed over nor cut off, wherever it is.
 //!
 //! # Directory-entry durability
 //!
@@ -161,6 +162,11 @@ pub enum JournalRecord {
     /// without comparing it ([`RecoveryReport::withdrawn`]). A new `Intent`
     /// of the step ends that.
     Withdrawing { step_index: u32 },
+    /// A write to a drive that is not certain to have a journal failed, or a
+    /// flush of it: no copy there is evidence enough to remove its source, in
+    /// this job or another, until the drive is mounted again (`crate::drives`).
+    /// Not of a step, and it can come after a [`JournalRecord::JobFinished`].
+    DriveFailed { mount: crate::drives::Mount },
     /// The job reached a terminal state; no further records follow for
     /// this job id (the journal file itself is retained for audit/undo
     /// history per FR-OPS-14, not deleted).
@@ -310,6 +316,32 @@ fn corrupt(path: &Path, detail: impl std::fmt::Display) -> Box<VfsError> {
     ))
 }
 
+/// What a line of a journal is.
+enum Line {
+    Record(Box<JournalRecord>),
+    /// Whole, but not of this version's: no crash leaves that.
+    Unknown,
+    Torn,
+}
+
+impl Line {
+    fn parse(line: &[u8]) -> Line {
+        match serde_json::from_slice(line) {
+            Ok(record) => Line::Record(Box::new(record)),
+            Err(_) if serde_json::from_slice::<serde_json::Value>(line).is_ok() => Line::Unknown,
+            Err(_) => Line::Torn,
+        }
+    }
+}
+
+/// [`corrupt`] for [`Line::Unknown`].
+fn unknown(path: &Path) -> Box<VfsError> {
+    corrupt(
+        path,
+        "it holds a record this version of Duet does not know (a newer one wrote it)",
+    )
+}
+
 impl Journal {
     /// Opens (creating if necessary) the journal file for `job_id` under
     /// `state_dir`, positioned to append. Does not itself write a
@@ -325,6 +357,7 @@ impl Journal {
         std::fs::create_dir_all(&dir).map_err(io_error)?;
         let path = dir.join(format!("{}.journal", job_id.0));
 
+        crate::drives::journals_are_in(state_dir);
         let existed = path.exists();
         if existed {
             Self::repair_torn_tail(&path)?;
@@ -343,6 +376,57 @@ impl Journal {
         }
 
         Ok(Journal { job_id, path, file })
+    }
+
+    /// Makes the journal of a new job. One of that number that is there already
+    /// is another job's, and is not touched: the new one gets the next number
+    /// that is free ([`Journal::job_id`]), and records it.
+    ///
+    /// # Errors
+    /// As for [`Journal::open`].
+    pub fn create(job_id: JobId, state_dir: &Path) -> Result<Self> {
+        let dir = jobs_dir(state_dir);
+        std::fs::create_dir_all(&dir).map_err(io_error)?;
+        crate::drives::journals_are_in(state_dir);
+        let mut number = job_id.0;
+        let (path, file) = loop {
+            let path = dir.join(format!("{number}.journal"));
+            let mut options = std::fs::OpenOptions::new();
+            match options.append(true).create_new(true).open(&path) {
+                Ok(file) => break (path, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                Err(e) => return Err(io_error(e)),
+            }
+        };
+        // As in `open`.
+        let dir_handle = std::fs::File::open(&dir).map_err(io_error)?;
+        dir_handle.sync_all().map_err(io_error)?;
+        let job_id = JobId(number);
+        Ok(Journal { job_id, path, file })
+    }
+
+    /// One whose file takes nothing.
+    #[cfg(test)]
+    pub(crate) fn that_cannot_be_written(job_id: JobId, state_dir: &Path) -> Journal {
+        let mut journal = Self::open(job_id, state_dir).unwrap();
+        journal.file = std::fs::File::open(&journal.path).unwrap();
+        journal
+    }
+
+    /// Notes in the journal of `job_id`, which is not running, that a write to
+    /// `mount` failed while Duet dealt with what the job had left.
+    ///
+    /// # Errors
+    /// As for [`Journal::append`]; `NotFound` if there is no such journal: one
+    /// that began with this record could not be read.
+    pub(crate) fn drive_failed(
+        job_id: JobId,
+        state_dir: &Path,
+        mount: crate::drives::Mount,
+    ) -> Result<()> {
+        let path = jobs_dir(state_dir).join(format!("{}.journal", job_id.0));
+        std::fs::symlink_metadata(&path).map_err(io_error)?;
+        Self::open(job_id, state_dir)?.append(&JournalRecord::DriveFailed { mount })
     }
 
     /// Makes an existing journal safe to append to.
@@ -364,7 +448,8 @@ impl Journal {
     /// it belonged to never got its reply), and a final record that is
     /// whole but lost only its newline gets the newline. A bad line that
     /// already has valid records after it is real corruption, not a crash
-    /// artifact, and is left exactly as found for the reader to report.
+    /// artifact, and is left exactly as found for the reader to report. A
+    /// record of a newer version is an error: such a journal is not written to.
     fn repair_torn_tail(path: &Path) -> Result<()> {
         let contents = std::fs::read(path).map_err(io_error)?;
         let mut valid_end = 0usize;
@@ -378,7 +463,12 @@ impl Journal {
             } else {
                 line
             };
-            let parses = body.is_empty() || serde_json::from_slice::<JournalRecord>(body).is_ok();
+            let parses = body.is_empty()
+                || match Line::parse(body) {
+                    Line::Record(_) => true,
+                    Line::Unknown => return Err(unknown(path)),
+                    Line::Torn => false,
+                };
             if parses {
                 if unparseable_from.is_some() {
                     // Valid data after bad data: not a torn tail.
@@ -412,7 +502,7 @@ impl Journal {
         &self.path
     }
 
-    /// The job this journal belongs to.
+    /// The number this journal has, which its first record repeats.
     pub fn job_id(&self) -> JobId {
         self.job_id
     }
@@ -505,6 +595,19 @@ impl Journal {
     }
 }
 
+/// What [`JournalReader::scan_each`] found.
+#[derive(Debug, Default)]
+pub struct Scanned {
+    pub reports: Vec<RecoveryReport>,
+    /// The journals that could not be read, and why. Nothing is known of their
+    /// jobs, not even whether they were finished.
+    pub unreadable: Vec<(PathBuf, Box<VfsError>)>,
+    /// The file that says where else failed drives are mounted could not be
+    /// read, and why: a move can trust such a drive until the computer is
+    /// restarted.
+    pub unreadable_drives: Option<(PathBuf, Box<VfsError>)>,
+}
+
 /// Reads journal files back for crash recovery. A separate type from
 /// [`Journal`] (rather than a method on it) because a startup recovery scan
 /// is read-only and needs no write access to the state directory — it runs
@@ -526,32 +629,70 @@ impl JournalReader {
     /// A `state_dir` with no `jobs/` directory yet (nothing has ever run)
     /// yields an empty `Vec`, not an error.
     ///
+    /// An interrupted job that another one goes on with ([`Plan::goes_on_with`])
+    /// is left out if its own journal was never closed.
+    ///
+    /// What is not a regular file is no journal, whatever its name: opening a
+    /// pipe would wait for ever.
+    ///
+    /// A journal that cannot be read is left as it is, and the others are
+    /// reported all the same: see [`Scanned::unreadable`]. (One merely
+    /// truncated mid-record, the *expected* SIGKILL artifact, is read; the
+    /// partial record at its end counts as absent.)
+    ///
     /// # Errors
-    /// - `Permission`/`Fatal` — reading `state_dir` or a journal file
-    ///   failed outright (as opposed to a journal being merely truncated
-    ///   mid-record, which is an *expected* SIGKILL artifact this method
-    ///   must handle by treating the trailing partial record as absent, not
-    ///   erroring the whole scan).
-    pub fn scan(state_dir: &Path) -> Result<Vec<RecoveryReport>> {
+    /// `Permission`/`Fatal`: `state_dir` itself could not be read.
+    pub fn scan_each(state_dir: &Path) -> Result<Scanned> {
         let dir = jobs_dir(state_dir);
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Scanned::default()),
             Err(e) => return Err(io_error(e)),
         };
 
-        let mut reports = Vec::new();
+        let mut scanned = Scanned::default();
+        crate::drives::journals_are_in(state_dir);
+        if let Err((path, e)) = crate::drives::remember_learned(state_dir) {
+            scanned.unreadable_drives = Some((path, io_error(e)));
+        }
         for entry in entries {
             let entry = entry.map_err(io_error)?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("journal") {
                 continue;
             }
-            if let Some(report) = Self::replay_one(&path)? {
-                reports.push(report);
+            match entry.file_type() {
+                Ok(kind) if !kind.is_file() => continue,
+                Ok(_) => {}
+                Err(e) => {
+                    scanned.unreadable.push((path, io_error(e)));
+                    continue;
+                }
+            }
+            match Self::replay_one(&path) {
+                Ok(report) => scanned.reports.extend(report),
+                Err(e) => scanned.unreadable.push((path, e)),
             }
         }
-        Ok(reports)
+        let taken_over = |report: &RecoveryReport| report.plan.goes_on_with;
+        let taken_over: Vec<_> = scanned.reports.iter().filter_map(taken_over).collect();
+        scanned
+            .reports
+            .retain(|report| !taken_over.contains(&report.job_id) || !report.needs_attention());
+        Ok(scanned)
+    }
+
+    /// [`JournalReader::scan_each`] for a caller that wants all or nothing.
+    ///
+    /// # Errors
+    /// Also if one of the journals, or what is known of failed drives, could not
+    /// be read.
+    pub fn scan(state_dir: &Path) -> Result<Vec<RecoveryReport>> {
+        let mut scanned = Self::scan_each(state_dir)?;
+        match scanned.unreadable.pop().or(scanned.unreadable_drives) {
+            Some((_, e)) => Err(e),
+            None => Ok(scanned.reports),
+        }
     }
 
     /// Replays a single journal file. `None` means the file contained no
@@ -559,7 +700,8 @@ impl JournalReader {
     /// first `JobStarted` record's `fsync` completed) — not an error, just
     /// nothing to report.
     fn replay_one(path: &Path) -> Result<Option<RecoveryReport>> {
-        let contents = std::fs::read_to_string(path).map_err(io_error)?;
+        // (Bytes: what a power cut leaves at the end need not be UTF-8.)
+        let contents = std::fs::read(path).map_err(io_error)?;
         if contents.is_empty() {
             return Ok(None);
         }
@@ -572,24 +714,28 @@ impl JournalReader {
         // line *followed by a good one* -- bytes that failed to parse with
         // durable records after them cannot be a crash artifact of an
         // append-only file, so that is real corruption and a hard error.
-        let lines: Vec<&str> = contents.split('\n').filter(|l| !l.is_empty()).collect();
+        let lines: Vec<&[u8]> = contents
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .collect();
         let mut records = Vec::with_capacity(lines.len());
         let mut torn_from: Option<usize> = None;
         for (i, line) in lines.iter().enumerate() {
-            match serde_json::from_str::<JournalRecord>(line) {
-                Ok(record) => {
+            match Line::parse(line) {
+                Line::Record(record) => {
                     if let Some(first_bad) = torn_from {
                         return Err(corrupt(
                             path,
                             format!(
                                 "unparseable record {:?} is followed by a valid one -- not a torn tail",
-                                lines[first_bad]
+                                String::from_utf8_lossy(lines[first_bad])
                             ),
                         ));
                     }
-                    records.push(record);
+                    records.push(*record);
                 }
-                Err(_) => {
+                Line::Unknown => return Err(unknown(path)),
+                Line::Torn => {
                     torn_from.get_or_insert(i);
                 }
             }
@@ -628,6 +774,7 @@ impl JournalReader {
         let mut last_outcome = None;
         let mut landed: Vec<crate::plan::Landing> = Vec::new();
         let mut withdrawn: Vec<u32> = Vec::new();
+        let mut drives_failed = Vec::new();
 
         for record in &records[1..] {
             match record {
@@ -655,6 +802,7 @@ impl JournalReader {
                         dest: dest.clone(),
                     });
                 }
+                JournalRecord::DriveFailed { mount } => drives_failed.push(mount.clone()),
                 JournalRecord::JobFinished { outcome, .. } => {
                     last_outcome = Some(*outcome);
                 }
@@ -692,6 +840,11 @@ impl JournalReader {
         let mut plan = plan.clone();
         landed.sort_by_key(|landing| landing.step_index);
         plan.landed = landed;
+        plan.drives.failed.append(&mut drives_failed);
+        // For every job of this process, a new one too.
+        crate::drives::remember(&plan.drives.failed);
+        // (From before the field: not to be taken for a plan of this process.)
+        plan.drives.began_on.get_or_insert_default();
         Ok(Some(RecoveryReport {
             job_id: *job_id,
             kind: *kind,
@@ -962,7 +1115,9 @@ mod tests {
         let reports = JournalReader::scan(dir.path()).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].job_id, JobId(3));
-        assert_eq!(reports[0].plan, plan);
+        // (With what a later job has to know of an old journal's: nothing.)
+        assert_eq!(reports[0].plan.steps, plan.steps);
+        assert!(!reports[0].plan.drives.is_empty());
         assert!(reports[0].incomplete_steps.is_empty());
         assert!(reports[0].orphaned_partials.is_empty());
         assert_eq!(reports[0].last_outcome, Some(JobOutcome::Completed));
@@ -1360,6 +1515,130 @@ mod tests {
         assert!(
             err.to_string().contains("followed by a valid one"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// What a power cut leaves at the end need not be text.
+    #[test]
+    fn a_tail_that_is_no_text_is_read_past_and_cut_off() {
+        for tail in [
+            &b"\xff\xfe\x80"[..],
+            b"\0\0\0\0",
+            b"{\"Intent\xff\n\xc3\n\0",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+            journal.append(&started(1)).unwrap();
+            let path = journal.path().to_path_buf();
+            let mut text = std::fs::read(&path).unwrap();
+            text.extend_from_slice(tail);
+            std::fs::write(&path, text).unwrap();
+
+            let report = JournalReader::scan(dir.path()).unwrap().remove(0);
+            assert!(report.was_interrupted(), "{tail:?}");
+            let journal = Journal::open(JobId(1), dir.path()).unwrap();
+            journal.resolve(&report, "resumed").unwrap();
+            let report = JournalReader::scan(dir.path()).unwrap().remove(0);
+            assert_eq!(report.last_outcome, Some(JobOutcome::Cancelled));
+        }
+    }
+
+    /// Opening a pipe would wait until somebody writes to it.
+    #[test]
+    fn what_is_not_a_regular_file_is_no_journal() {
+        let dir = TempDir::new().unwrap();
+        let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+        journal.append(&started(1)).unwrap();
+        let named = |name: &str| dir.path().join("jobs").join(name);
+        std::fs::create_dir(named("folder.journal")).unwrap();
+        std::os::unix::fs::symlink(journal.path(), named("link.journal")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            named("pipe.journal"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = dir.path().to_path_buf();
+        std::thread::spawn(move || tx.send(JournalReader::scan_each(&state)));
+        let scanned = rx.recv_timeout(Duration::from_secs(20));
+        let scanned = scanned.expect("it does not wait for the pipe").unwrap();
+        assert_eq!(scanned.reports.len(), 1);
+        assert!(scanned.unreadable.is_empty(), "{:?}", scanned.unreadable);
+    }
+
+    /// A failed drive is noted in a journal that is there, and makes none.
+    #[test]
+    fn a_failed_drive_is_noted_only_in_a_journal_that_is_there() {
+        let dir = TempDir::new().unwrap();
+        let mount = crate::drives::Mount {
+            dev: Some(1),
+            ids: vec![2],
+            boot: "another".to_string(),
+        };
+        let note = |job| Journal::drive_failed(JobId(job), dir.path(), mount.clone());
+        note(1).unwrap_err();
+        assert!(!dir.path().join("jobs").exists());
+        let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+        journal.append(&started(1)).unwrap();
+        note(1).unwrap();
+        let report = JournalReader::scan(dir.path()).unwrap().remove(0);
+        assert_eq!(report.plan.drives.failed, [mount]);
+    }
+
+    /// A new job never writes into another one's journal.
+    #[test]
+    fn a_new_journal_takes_the_next_free_number() {
+        let dir = TempDir::new().unwrap();
+        let text = |id: u64| dir.path().join("jobs").join(format!("{id}.journal"));
+        for (asked, got) in [(5, 5), (7, 7), (5, 6), (5, 8), (9, 9)] {
+            let journal = Journal::create(JobId(asked), dir.path()).unwrap();
+            assert_eq!(journal.job_id(), JobId(got));
+            assert_eq!(journal.path(), text(got));
+            assert_eq!(std::fs::read(text(got)).unwrap(), b"");
+            std::fs::write(text(got), format!("{got}")).unwrap();
+        }
+        assert_eq!(std::fs::read(text(5)).unwrap(), b"5");
+    }
+
+    /// One journal nobody can read hides none of the others; and it is not
+    /// written to, nor cut, nor taken for finished.
+    #[test]
+    fn an_unreadable_journal_is_reported_and_left_and_the_others_are_read() {
+        let dir = TempDir::new().unwrap();
+        for job in 1..=4 {
+            let mut journal = Journal::open(JobId(job), dir.path()).unwrap();
+            journal.append(&started(job)).unwrap();
+        }
+        let path = |job: u64| dir.path().join(format!("jobs/{job}.journal"));
+        let add = |job, bytes: &[u8]| {
+            let file = std::fs::OpenOptions::new().append(true).open(path(job));
+            file.unwrap().write_all(bytes).unwrap();
+        };
+        let whole = serde_json::to_string(&finished()).unwrap();
+        add(2, format!("garbage\n{whole}\n").as_bytes());
+        // The last line of a newer Duet's: no crash leaves a whole one.
+        add(3, b"{\"RecordOfTomorrow\":{\"step_index\":0}}\n");
+        add(4, format!("\n{whole}\n").as_bytes());
+        let mut text = std::fs::read(path(4)).unwrap();
+        text.splice(0..0, *b"\xff\xfe\n");
+        std::fs::write(path(4), text).unwrap();
+        let before = [2, 3, 4].map(|job| std::fs::read(path(job)).unwrap());
+
+        let scanned = JournalReader::scan_each(dir.path()).unwrap();
+        assert_eq!(scanned.reports.len(), 1);
+        assert_eq!(scanned.reports[0].job_id, JobId(1));
+        let mut named: Vec<_> = scanned.unreadable.iter().map(|(path, _)| path).collect();
+        named.sort();
+        assert_eq!(named, [&path(2), &path(3), &path(4)]);
+        JournalReader::scan(dir.path()).unwrap_err();
+        let refused = Journal::open(JobId(3), dir.path()).unwrap_err();
+        assert!(refused.to_string().contains("newer"), "{refused}");
+        assert_eq!(
+            before,
+            [2, 3, 4].map(|job| std::fs::read(path(job)).unwrap())
         );
     }
 

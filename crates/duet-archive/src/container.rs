@@ -245,6 +245,10 @@ impl FileSystem for VerifyingFs {
         self.inner.entry_is_only_a_name(dir).await
     }
 
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        self.inner.journal_is_certain(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         self.inner.sync_fs(p).await
     }
@@ -277,8 +281,16 @@ impl FileSystem for VerifyingFs {
         self.inner.numbers_are_lent(p).await
     }
 
+    async fn file_identity(&self, p: &VPath) -> Result<Option<duet_vfs::FileIdentity>> {
+        self.inner.file_identity(p).await
+    }
+
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         self.inner.exchange_replace_supported(p).await
+    }
+
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        self.inner.may_miss_new_names(p).await
     }
 }
 

@@ -125,7 +125,9 @@ fn ctrl_l_on_an_open_path_bar_focuses_it_and_selects_its_text(cx: &mut TestAppCo
         for focus_elsewhere in [false, true] {
             if focus_elsewhere {
                 // Somewhere that does not close it.
-                workspace.update_in(vcx, |ws, window, _| window.focus(&ws.focus_handle));
+                workspace.update_in(vcx, |ws, window, cx| {
+                    ws.toggle_drive_menu(PanelSide::Left, window, cx);
+                });
                 draw(vcx);
                 assert!(!vcx.update(|window, cx| bar.read(cx).is_focused(window, cx)));
             }

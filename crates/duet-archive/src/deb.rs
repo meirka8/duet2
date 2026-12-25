@@ -31,18 +31,18 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use duet_types::{Caps, ErrorKind, Result, Timestamp, VfsError};
+use duet_types::{Caps, ErrorKind, Result};
 use duet_vfs::AsyncReadSeek;
 use duet_vfs::mount::{BlockingSource, MountSource};
 
-use crate::ar::{self, corrupt, field};
+use crate::ar::{self, HEADER, corrupt};
 use crate::format::{ArchiveFormat, ParseMode, Probe};
-use crate::index::{ArchiveIndex, FileMember, IndexBuilder, MemberMeta, RawKind, RawMember};
+use crate::index::{ArchiveIndex, FileMember, IndexBuilder, RawKind, RawMember};
 use crate::member::RejectReason;
+use crate::raw::fatal;
 use crate::registry::has_extension;
 use crate::tar::{SeekShared, TarData, TarFormat, TarState, Window, Windowed};
 
-const HEADER: u64 = 60;
 const MAGIC: &[u8] = b"!<arch>\n";
 /// What the first member is called, whatever `ar` wrote it.
 const FIRST: &[u8] = b"debian-binary";
@@ -69,10 +69,6 @@ fn is_part(name: &[u8], tar: &str) -> bool {
     // other.
     name.strip_prefix(tar.as_bytes())
         .is_some_and(|rest| matches!(rest, b"" | b".gz" | b".xz" | b".zst" | b".bz2"))
-}
-
-fn fatal(message: String) -> Box<VfsError> {
-    Box::new(VfsError::new(ErrorKind::Fatal, message))
 }
 
 const SLASH: &str = "its name contains a slash";
@@ -106,20 +102,12 @@ fn members(
             .seek(SeekFrom::Start(pos))
             .and_then(|_| input.read_exact(&mut h))
             .map_err(BlockingSource::io_error)?;
-        if &h[58..60] != b"`\n" {
-            return Err(corrupt(pos, "bad member header terminator"));
-        }
-        let len =
-            field(&h[48..58], 10, pos, "size")?.ok_or_else(|| corrupt(pos, "empty size field"))?;
-        let offset = pos + HEADER;
-        let left = size - offset;
-        if len > left {
-            return Err(corrupt(
-                pos,
-                format!("member declares {len} bytes but only {left} remain"),
-            ));
-        }
-        let name = h[..16].trim_ascii_end();
+        let ar::Header {
+            name,
+            data_start: offset,
+            len,
+            meta,
+        } = ar::header_fields(&h, pos, size)?;
         let name = name.strip_suffix(b"/").unwrap_or(name);
         if let Some(i) = PARTS.iter().position(|(_, tar)| is_part(name, tar)) {
             out.count_member()?;
@@ -147,13 +135,7 @@ fn members(
                         seek: whole.clone(),
                     },
                 },
-                meta: MemberMeta {
-                    modified: field(&h[16..28], 10, pos, "mtime")?
-                        .and_then(|s| i64::try_from(s).ok())
-                        .map(|s| Timestamp::new(s, 0)),
-                    mode: field(&h[40..48], 8, pos, "mode")?.and_then(|v| u32::try_from(v).ok()),
-                    ..MemberMeta::default()
-                },
+                meta,
             })?;
         }
         pos = ar::next(offset + len, size);
@@ -212,7 +194,7 @@ impl ArchiveFormat for DebFormat {
             let window = Window {
                 base: part.offset,
                 len: part.len,
-                stream: i as u8 + 1,
+                stream: i as u16 + 1,
             };
             out.enter_folder(folder)?;
             let mut r = Windowed::new(&mut *input, window).map_err(BlockingSource::io_error)?;

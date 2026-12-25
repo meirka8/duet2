@@ -33,6 +33,7 @@
 //! never fired is not held to "the device vanished". The window's own
 //! flush failing is tested separately ([`FaultFs::with_flush_faults`]).
 
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,7 +41,8 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use duet_ops::{
-    ExecutionControl, JobEvent, JobId, JobReport, Journal, Plan, Step, execute, plan_from_report,
+    AnchorRole, ExecutionControl, JobEvent, JobId, JobReport, Journal, Plan, Step, execute,
+    plan_from_report,
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
@@ -113,12 +115,26 @@ impl Shared {
     }
 }
 
-/// `LocalFs` with faults. `buffered` additionally refuses accelerated
-/// copies, so the executor streams every file through `open_read` /
-/// `open_write` -- which is where a transfer can fail between two chunks.
+/// What the sweeps run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drive {
+    Plain,
+    /// Refuses accelerated copies, so the executor streams every file through
+    /// `open_read` / `open_write` -- which is where a transfer can fail between
+    /// two chunks.
+    Buffered,
+    /// May miss a name made through another mount, as a server's mount: a move
+    /// from it makes a mark in the source's folder too
+    /// (`executor::one_folder`).
+    Remembers,
+}
+
+/// `LocalFs` with faults.
 pub struct FaultFs {
     shared: Arc<Shared>,
-    buffered: bool,
+    drive: Drive,
+    /// The drive has one, so that what failed once shows for good.
+    has_a_journal: bool,
     /// `Some`: this backend has a whole-filesystem flush (`LocalFs`'s),
     /// and its first `failing` calls fail with `errno`. `None`: it has
     /// none, as for the sweeps.
@@ -132,7 +148,7 @@ struct FlushFaults {
 }
 
 impl FaultFs {
-    pub fn new(fault: Fault, buffered: bool) -> Arc<FaultFs> {
+    pub fn new(fault: Fault, drive: Drive) -> Arc<FaultFs> {
         Arc::new(FaultFs {
             shared: Arc::new(Shared {
                 calls: AtomicU64::new(0),
@@ -141,7 +157,8 @@ impl FaultFs {
                 fired: AtomicBool::new(false),
                 dir_syncs: AtomicU64::new(0),
             }),
-            buffered,
+            drive,
+            has_a_journal: true,
             flush_faults: None,
         })
     }
@@ -157,7 +174,8 @@ impl FaultFs {
                 fired: AtomicBool::new(false),
                 dir_syncs: AtomicU64::new(0),
             }),
-            buffered: false,
+            drive: Drive::Plain,
+            has_a_journal: true,
             flush_faults: Some(FlushFaults {
                 failing,
                 errno,
@@ -351,7 +369,7 @@ impl FileSystem for FaultFs {
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> VfsResult<CopyOutcome> {
-        if self.buffered {
+        if self.drive == Drive::Buffered {
             return Ok(CopyOutcome::Unsupported);
         }
         // Two numbered moments: before the transfer starts, and partway
@@ -399,6 +417,10 @@ impl FileSystem for FaultFs {
     fn sync_handles_supported(&self) -> bool {
         true
     }
+    /// A device that is gone does not show what was written to it.
+    async fn confirm_flushed(&self, p: &VPath) -> VfsResult<()> {
+        self.shared.vfs_gate(p)
+    }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         let Some(faults) = &self.flush_faults else {
             return Ok(SyncFsOutcome::Unsupported);
@@ -410,6 +432,14 @@ impl FileSystem for FaultFs {
             ));
         }
         LocalFs.sync_fs(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        self.has_a_journal && LocalFs.journal_is_certain(p).await
+    }
+    /// (One mark, in the destination, is made anyway: this backend does not
+    /// say that it can swap entries, as an ordinary drive does.)
+    async fn may_miss_new_names(&self, _: &VPath) -> bool {
+        self.drive == Drive::Remembers
     }
 }
 
@@ -430,13 +460,14 @@ fn run_with(world: &World, scenario: &Scenario, fs: Arc<FaultFs>, job_id: u64) -
 fn count_calls(
     new_world: fn() -> World,
     setup: &dyn Fn(&World) -> Scenario,
-    buffered: bool,
+    drive: Drive,
 ) -> (u64, u64) {
     let world = new_world();
     let scenario = setup(&world);
     let before = world.capture();
-    let fs = FaultFs::new(Fault::None, buffered);
+    let fs = FaultFs::new(Fault::None, drive);
     let report = run_with(&world, &scenario, Arc::clone(&fs), JOB);
+    forget_marks_times(&before, &scenario, drive);
     assert!(
         report.errors.is_empty() && report.skipped.is_empty(),
         "the fixture must run cleanly with no fault: {report:?}"
@@ -519,17 +550,18 @@ fn sweep_calls(calls: u64, each: impl Fn(u64) + Sync) {
 fn single_io_error_sweep(
     new_world: fn() -> World,
     setup: impl Fn(&World) -> Scenario + Sync,
-    buffered: bool,
+    drive: Drive,
 ) {
-    let (calls, fixed) = count_calls(new_world, &setup, buffered);
+    let (calls, fixed) = count_calls(new_world, &setup, drive);
     assert!(calls > 0);
     sweep_calls(calls, |k| {
         let context = format!("EIO at backend call {k} of {calls}");
         let world = new_world();
         let scenario = setup(&world);
         let before = world.capture();
-        let fs = FaultFs::new(Fault::ErrorAt { at: k }, buffered);
+        let fs = FaultFs::new(Fault::ErrorAt { at: k }, drive);
         let report = run_with(&world, &scenario, Arc::clone(&fs), JOB);
+        forget_marks_times(&before, &scenario, drive);
         assert_fired_if_reachable(&fs, k, fixed, &context);
         let after = check_after_fault(&world, &scenario, &before, &scenario.plan, JOB, &context);
         // One failed call never strands a scratch file: every cleanup
@@ -545,12 +577,7 @@ fn single_io_error_sweep(
         // The user's "re-run failed" on the report, on a healthy backend.
         let rerun = plan_from_report(&scenario.plan, &report);
         let retry = scenario.with_plan(rerun.clone());
-        let rerun_report = run_with(
-            &world,
-            &retry,
-            FaultFs::new(Fault::None, buffered),
-            RESUME_JOB,
-        );
+        let rerun_report = run_with(&world, &retry, FaultFs::new(Fault::None, drive), RESUME_JOB);
         let finished = world.capture();
         check_no_content_lost(&before, &finished, &scenario.deletable)
             .unwrap_or_else(|why| panic!("{context}: after re-run: {why}"));
@@ -562,21 +589,56 @@ fn single_io_error_sweep(
     });
 }
 
+/// A mark that came and went in a source's folder gave that another time.
+fn forget_marks_times(before: &Tree, scenario: &Scenario, drive: Drive) {
+    let anchors = scenario.plan.anchors.iter();
+    for anchor in anchors.filter(|a| drive == Drive::Remembers && a.role == AnchorRole::Source) {
+        restore_time(before, &real(&anchor.path));
+    }
+}
+
+fn restore_time(before: &Tree, folder: &Path) {
+    let Some(crate::model::Node::Dir {
+        mtime: Some((secs, nanos)),
+        ..
+    }) = before.get(folder)
+    else {
+        return;
+    };
+    let then = std::time::UNIX_EPOCH + std::time::Duration::new(*secs as u64, *nanos);
+    let folder = std::fs::File::open(folder).unwrap();
+    folder.set_modified(then).unwrap();
+}
+
+/// The device went away while the job looked whether it had one folder
+/// twice (`executor::one_folder`): its empty mark is still there, and counts
+/// as a scratch file. Fails if anything is in it.
+fn remove_marks_left_behind(world: &World, before: &Tree) {
+    for mark in world.capture().partials() {
+        if mark.to_str().unwrap().ends_with("-duet-one-folder") {
+            let _ = std::fs::remove_dir(mark.join("in"));
+            std::fs::remove_dir(&mark).unwrap();
+            restore_time(before, mark.parent().unwrap());
+        }
+    }
+}
+
 /// The device disappears at call k and stays gone until the job has
 /// given up; then it comes back and the failed part is re-run.
 fn device_gone_sweep(
     new_world: fn() -> World,
     setup: impl Fn(&World) -> Scenario + Sync,
-    buffered: bool,
+    drive: Drive,
 ) {
-    let (calls, fixed) = count_calls(new_world, &setup, buffered);
+    let (calls, fixed) = count_calls(new_world, &setup, drive);
     sweep_calls(calls, |k| {
         let context = format!("device gone from backend call {k} of {calls}");
         let world = new_world();
         let scenario = setup(&world);
         let before = world.capture();
-        let fs = FaultFs::new(Fault::GoneFrom { from: k }, buffered);
+        let fs = FaultFs::new(Fault::GoneFrom { from: k }, drive);
         let report = run_with(&world, &scenario, Arc::clone(&fs), JOB);
+        forget_marks_times(&before, &scenario, drive);
         assert_fired_if_reachable(&fs, k, fixed, &context);
         if !fs.fired() {
             // This run made fewer calls than the clean one counted (its
@@ -588,6 +650,7 @@ fn device_gone_sweep(
             !report.errors.is_empty(),
             "{context}: a job whose device vanished cannot report a clean finish: {report:?}"
         );
+        remove_marks_left_behind(&world, &before);
         // With the device still gone: nothing lost, nothing half-made
         // under a real name. Scratch files may remain -- their cleanup
         // failed along with everything else -- but only marked ones.
@@ -619,16 +682,17 @@ fn device_gone_sweep(
 fn transient_disconnect_sweep(
     new_world: fn() -> World,
     setup: impl Fn(&World) -> Scenario + Sync,
-    buffered: bool,
+    drive: Drive,
 ) {
-    let (calls, fixed) = count_calls(new_world, &setup, buffered);
+    let (calls, fixed) = count_calls(new_world, &setup, drive);
     sweep_calls(calls, |k| {
         let context = format!("transient disconnect at backend call {k} of {calls}");
         let world = new_world();
         let scenario = setup(&world);
         let before = world.capture();
-        let fs = FaultFs::new(Fault::BlipAt { from: k, len: 2 }, buffered);
+        let fs = FaultFs::new(Fault::BlipAt { from: k, len: 2 }, drive);
         let report = run_with(&world, &scenario, Arc::clone(&fs), JOB);
+        forget_marks_times(&before, &scenario, drive);
         assert_fired_if_reachable(&fs, k, fixed, &context);
         let after = check_after_fault(&world, &scenario, &before, &scenario.plan, JOB, &context);
         assert!(
@@ -650,82 +714,122 @@ fn cross_device_move(world: &World) -> Scenario {
 
 #[test]
 fn copy_survives_an_io_error_at_every_backend_call() {
-    single_io_error_sweep(World::new, copy, false);
+    single_io_error_sweep(World::new, copy, Drive::Plain);
 }
 
 #[test]
 fn buffered_copy_survives_an_io_error_at_every_backend_call() {
-    single_io_error_sweep(World::new, copy, true);
+    single_io_error_sweep(World::new, copy, Drive::Buffered);
 }
 
 #[test]
 fn cross_device_move_survives_an_io_error_at_every_backend_call() {
-    single_io_error_sweep(World::with_second_device, cross_device_move, false);
+    single_io_error_sweep(World::with_second_device, cross_device_move, Drive::Plain);
 }
 
 #[test]
 fn buffered_cross_device_move_survives_an_io_error_at_every_backend_call() {
-    single_io_error_sweep(World::with_second_device, cross_device_move, true);
+    single_io_error_sweep(
+        World::with_second_device,
+        cross_device_move,
+        Drive::Buffered,
+    );
 }
 
 #[test]
 fn same_device_move_survives_an_io_error_at_every_backend_call() {
-    single_io_error_sweep(World::new, scenarios::move_tree_same_device, false);
+    single_io_error_sweep(World::new, scenarios::move_tree_same_device, Drive::Plain);
 }
 
 #[test]
 fn permanent_delete_survives_an_io_error_at_every_backend_call() {
-    single_io_error_sweep(World::new, scenarios::delete_tree, false);
+    single_io_error_sweep(World::new, scenarios::delete_tree, Drive::Plain);
 }
 
 #[test]
 fn delete_to_trash_survives_an_io_error_at_every_backend_call() {
-    single_io_error_sweep(World::new, scenarios::trash_tree, false);
+    single_io_error_sweep(World::new, scenarios::trash_tree, Drive::Plain);
 }
 
 #[test]
 fn copy_survives_the_device_disappearing_at_every_backend_call() {
-    device_gone_sweep(World::new, copy, false);
+    device_gone_sweep(World::new, copy, Drive::Plain);
 }
 
 #[test]
 fn buffered_copy_survives_the_device_disappearing_mid_transfer() {
-    device_gone_sweep(World::new, copy, true);
+    device_gone_sweep(World::new, copy, Drive::Buffered);
 }
 
 #[test]
 fn cross_device_move_survives_the_device_disappearing_at_every_backend_call() {
-    device_gone_sweep(World::with_second_device, cross_device_move, false);
+    device_gone_sweep(World::with_second_device, cross_device_move, Drive::Plain);
 }
 
 #[test]
 fn buffered_cross_device_move_survives_the_device_disappearing_mid_transfer() {
-    device_gone_sweep(World::with_second_device, cross_device_move, true);
+    device_gone_sweep(
+        World::with_second_device,
+        cross_device_move,
+        Drive::Buffered,
+    );
 }
 
 #[test]
 fn delete_to_trash_survives_the_device_disappearing_at_every_backend_call() {
-    device_gone_sweep(World::new, scenarios::trash_tree, false);
+    device_gone_sweep(World::new, scenarios::trash_tree, Drive::Plain);
 }
 
 #[test]
 fn copy_rides_out_a_transient_disconnect_at_every_backend_call() {
-    transient_disconnect_sweep(World::new, copy, false);
+    transient_disconnect_sweep(World::new, copy, Drive::Plain);
 }
 
 #[test]
 fn buffered_copy_rides_out_a_transient_disconnect_mid_transfer() {
-    transient_disconnect_sweep(World::new, copy, true);
+    transient_disconnect_sweep(World::new, copy, Drive::Buffered);
 }
 
 #[test]
 fn cross_device_move_rides_out_a_transient_disconnect_at_every_backend_call() {
-    transient_disconnect_sweep(World::with_second_device, cross_device_move, false);
+    transient_disconnect_sweep(World::with_second_device, cross_device_move, Drive::Plain);
 }
 
 #[test]
 fn buffered_cross_device_move_rides_out_a_transient_disconnect_mid_transfer() {
-    transient_disconnect_sweep(World::with_second_device, cross_device_move, true);
+    transient_disconnect_sweep(
+        World::with_second_device,
+        cross_device_move,
+        Drive::Buffered,
+    );
+}
+
+/// Also at the calls about the mark in the source's folder.
+#[test]
+fn a_move_from_a_server_survives_an_io_error_at_every_backend_call() {
+    single_io_error_sweep(
+        World::with_second_device,
+        cross_device_move,
+        Drive::Remembers,
+    );
+}
+
+#[test]
+fn a_move_from_a_server_survives_its_disappearing_at_every_backend_call() {
+    device_gone_sweep(
+        World::with_second_device,
+        cross_device_move,
+        Drive::Remembers,
+    );
+}
+
+#[test]
+fn a_move_from_a_server_rides_out_a_transient_disconnect_at_every_backend_call() {
+    transient_disconnect_sweep(
+        World::with_second_device,
+        cross_device_move,
+        Drive::Remembers,
+    );
 }
 
 // ------------------------------------------- the sync window's flush fails

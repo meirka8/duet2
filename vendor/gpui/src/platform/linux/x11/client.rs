@@ -206,6 +206,8 @@ pub struct X11ClientState {
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
+    /// DUET PATCH (key repeats)
+    held_key: super::held_key::HeldKey,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: HashMap<xproto::Window, CursorStyle>,
     pub(crate) cursor_cache: HashMap<CursorStyle, Option<xproto::Cursor>>,
@@ -510,6 +512,7 @@ impl X11Client {
             compose_state,
             pre_edit_text: None,
             pre_key_char_down: None,
+            held_key: Default::default(),
             composing: false,
 
             cursor_handle,
@@ -576,6 +579,10 @@ impl X11Client {
                                         || key_press.time.saturating_sub(key_release.time) > 20
                                     {
                                         events.push(Event::KeyRelease(key_release));
+                                    } else {
+                                        // DUET PATCH (key repeats)
+                                        let held_key = &mut self.0.borrow_mut().held_key;
+                                        held_key.will_repeat(key_press.detail, key_press.time);
                                     }
                                 }
                                 events.push(Event::KeyPress(key_press));
@@ -1054,10 +1061,12 @@ impl X11Client {
                     }
                     keystroke
                 };
+                // DUET PATCH (key repeats)
+                let is_held = state.held_key.press(event.detail, event.time);
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(crate::KeyDownEvent {
                     keystroke,
-                    is_held: false,
+                    is_held,
                 }));
             }
             Event::KeyRelease(event) => {
@@ -1081,6 +1090,8 @@ impl X11Client {
 
                     keystroke
                 };
+                // DUET PATCH (key repeats)
+                state.held_key.release(event.detail, event.time);
                 drop(state);
                 window.handle_input(PlatformInput::KeyUp(crate::KeyUpEvent { keystroke }));
             }

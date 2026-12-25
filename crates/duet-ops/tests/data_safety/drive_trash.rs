@@ -36,32 +36,25 @@ fn trash_and_restore_twice() {
     run_trash_twice(&world.root);
 }
 
-/// A real drive as far as the choice of the trash goes: `/dev/shm`, whose
-/// trash is its own. A file in its top folder makes that both the folder the
-/// file comes from and the one the trash is in.
+/// On a drive of its own, never on one the user has a trash on.
 #[test]
 fn a_file_goes_to_its_own_drives_trash_and_back() {
+    crate::enospc::in_namespace("a_file_goes_to_its_own_drives_trash_and_back");
+}
+
+/// `drive` is where a drive is mounted. A file in its top folder makes that
+/// both the folder the file comes from and the one the trash is in.
+pub fn own_trash(drive: &Path) {
     let world = World::new();
-    let shm = Path::new("/dev/shm");
-    let dev = |p: &Path| p.metadata().map(|m| m.dev()).ok();
-    let file = tempfile::Builder::new()
-        .prefix("duet-data-safety-")
-        .tempfile_in(shm);
-    let Ok(file) = file else {
-        eprintln!("skipped: no writable /dev/shm");
-        return;
-    };
-    if dev(shm) == dev(&world.root) {
-        eprintln!("skipped: /dev/shm is not another device");
-        return;
-    }
-    let path = file.path().to_path_buf();
+    let dev = |p: &Path| p.metadata().unwrap().dev();
+    assert_ne!(dev(drive), dev(&world.root));
+    let path = drive.join("file");
     write_file(&path, b"mine");
     let (plan, entry) = plan_trashing(&path, &world.state);
     let trash = entry.content_path.parent().unwrap().parent().unwrap();
-    assert_eq!(trash.parent(), Some(shm), "{entry:?}");
+    assert_eq!(trash.parent(), Some(drive), "{entry:?}");
     let roots: Vec<_> = plan.roots.iter().map(|r| (real(&r.path), r.role)).collect();
-    assert_eq!(roots, [(shm.to_path_buf(), AnchorRole::Destination)]);
+    assert_eq!(roots, [(drive.to_path_buf(), AnchorRole::Destination)]);
 
     clean(&run(
         Backend::Local,
@@ -69,7 +62,7 @@ fn a_file_goes_to_its_own_drives_trash_and_back() {
         plan,
     ));
     assert!(!path.exists());
-    let mounts = MountScan::Explicit(vec![shm.to_path_buf()]);
+    let mounts = MountScan::Explicit(vec![drive.to_path_buf()]);
     let listed = list_trash_entries_with_mounts(&world.state, &mounts).unwrap();
     assert!(listed.iter().any(|e| e.original_path == path), "{listed:?}");
     let cancel = CancelToken::new();
@@ -87,10 +80,6 @@ fn a_file_goes_to_its_own_drives_trash_and_back() {
     ));
     assert_eq!(std::fs::read(&path).unwrap(), b"mine");
     assert!(!entry.info_path.exists() && !entry.content_path.exists());
-    // Only if nothing else is in it.
-    for dir in [trash.join("files"), trash.join("info"), trash.into()] {
-        let _ = std::fs::remove_dir(dir);
-    }
 }
 
 /// The plan that trashes `path`, and the entry it makes.
@@ -135,7 +124,11 @@ pub fn interrupted(kind: JobKind, plan: Plan) -> RecoveryReport {
 /// Resuming is refused, and so the journal stays.
 #[track_caller]
 pub fn assert_waits_for_the_drive(report: &RecoveryReport) {
-    let resumed = block_on(duet_ops::prepare_resume(&LocalFs, report));
+    let resumed = block_on(duet_ops::prepare_resume(
+        &LocalFs,
+        report,
+        crate::harness::no_journals(),
+    ));
     assert!(
         matches!(
             resumed,
@@ -183,13 +176,22 @@ fn restore_and_purge_wait_for_a_drive_that_is_away() {
         let mut failed = report.clone();
         failed.unsuccessful_steps = std::mem::take(&mut failed.incomplete_steps);
         for report in [&report, &failed] {
-            let discarded = block_on(duet_ops::discard_orphaned_partials(&LocalFs, report));
+            let discarded = block_on(duet_ops::discard_orphaned_partials(
+                &LocalFs,
+                report,
+                crate::harness::no_journals(),
+            ));
             let expected = if purge { &[][..] } else { &unseen };
             assert_eq!(discarded.unwrap().unseen, expected);
         }
         std::fs::remove_dir(&drive).unwrap();
         std::fs::rename(&elsewhere, &drive).unwrap();
-        let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+        let resumed = block_on(duet_ops::prepare_resume(
+            &LocalFs,
+            &report,
+            crate::harness::no_journals(),
+        ))
+        .unwrap();
         clean(&run(Backend::Local, kind, resumed.plan));
         assert!(!entry.content_path.exists() && !entry.info_path.exists());
         assert_eq!(entry.original_path.exists(), !purge);

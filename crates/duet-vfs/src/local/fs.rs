@@ -155,6 +155,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.entry_is_only_a_name(dir).await
     }
 
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        UNCONFINED.journal_is_certain(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         UNCONFINED.sync_fs(p).await
     }
@@ -187,8 +191,16 @@ impl FileSystem for LocalFs {
         UNCONFINED.numbers_are_lent(p).await
     }
 
+    async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
+        UNCONFINED.file_identity(p).await
+    }
+
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         UNCONFINED.exchange_replace_supported(p).await
+    }
+
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        UNCONFINED.may_miss_new_names(p).await
     }
 }
 
@@ -463,7 +475,7 @@ impl FileSystem for Confined {
             self.sync(p).await?;
         }
         super::settle::flush(&dir, &parent)?;
-        if is_link && super::settle::a_link_needs_syncfs(statfs.f_type) {
+        if is_link && super::settle::a_link_needs_syncfs(statfs.f_type, before.st_dev) {
             rustix::fs::syncfs(&dir)
                 .map_err(|e| super::pathutil::rustix_err("syncfs", &parent, e))?;
         }
@@ -515,6 +527,22 @@ impl FileSystem for Confined {
                 rustix::fs::fstatfs(&fd)
                     .is_ok_and(|s| super::settle::entry_is_only_a_name(s.f_type))
             })
+    }
+
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        super::guard::assert_not_ui_thread();
+        let Ok(at) = self.roots.resolve(p) else {
+            return false;
+        };
+        // `O_PATH`: also of what the user may not read.
+        let flags = rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(at.dirfd(), at.name(), flags, RustixMode::empty());
+        fd.is_ok_and(|fd| {
+            let st = rustix::fs::fstat(&fd);
+            let statfs = rustix::fs::fstatfs(&fd);
+            matches!((st, statfs), (Ok(st), Ok(statfs))
+                if super::settle::journal_is_certain(statfs.f_type, st.st_dev))
+        })
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
@@ -619,11 +647,24 @@ impl FileSystem for Confined {
         numbers == Some(duet_types::Numbers::Lent)
     }
 
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        // (A folder that cannot be asked may as well.)
+        self.roots.resolve(p).map_or(true, |at| {
+            super::probe::changes_may_bypass_inotify(&at.path()).unwrap_or(true)
+        })
+    }
+
     /// One `statx` of the path itself asking for its identity only: no
     /// extended attributes, ACL or label, unlike `stat`.
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
         let at = self.roots.resolve(p)?;
         statx::entry_identity(at.dirfd(), at.name())
+            .map_err(|e| super::pathutil::rustix_err("statx", p, e))
+    }
+
+    async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
+        let at = self.roots.resolve(p)?;
+        statx::file_identity(at.dirfd(), at.name())
             .map_err(|e| super::pathutil::rustix_err("statx", p, e))
     }
 }
@@ -824,6 +865,26 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// The same as the provided implementation's, without its cost.
+    #[tokio::test]
+    async fn a_file_is_recognised_by_a_bare_statx_as_by_its_metadata() {
+        let dir = TempDir::new().unwrap();
+        let vp = |name: &str| {
+            VPath::local(UnixPathBuf::new(dir.path().join(name).to_str().unwrap()).unwrap())
+        };
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
+        let meta = LocalFs.stat(&vp("file"), false).await.unwrap();
+        let found = LocalFs.file_identity(&vp("file")).await.unwrap().unwrap();
+        assert_eq!((Some(found.dev), Some(found.ino)), (meta.dev, meta.ino));
+        assert_eq!(found.created, meta.created);
+        for other in [vp("link"), vp(".")] {
+            assert_eq!(LocalFs.file_identity(&other).await.unwrap(), None);
+        }
+        let none = LocalFs.file_identity(&vp("none")).await.unwrap_err();
+        assert_eq!(none.kind(), ErrorKind::NotFound);
+    }
 
     /// `entry_identity` names the entry itself: a file's inode, a
     /// symlink's own (not its target's), the same for two hard links.

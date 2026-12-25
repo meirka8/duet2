@@ -799,7 +799,12 @@ fn copyfile_sigkill_after_withdrawing_another_programs_file_it_is_left_and_repor
             assert_eq!(copy, std::fs::read(world.root.join("src/a.bin")).unwrap());
             done.skipped.iter().map(|s| real(&s.path)).collect()
         } else {
-            let left = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
+            let left = block_on(duet_ops::discard_orphaned_partials(
+                &LocalFs,
+                &report,
+                &world.state,
+            ))
+            .unwrap();
             discard(&world, Backend::Local, &report);
             left.left.iter().map(real).collect()
         };
@@ -1249,7 +1254,12 @@ fn rename_killed_with_old_name_set_aside(
         let skipped = resumed.report.map(|r| r.skipped).unwrap_or_default();
         skipped.iter().map(|s| real(&s.path)).collect()
     } else {
-        let left = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
+        let left = block_on(duet_ops::discard_orphaned_partials(
+            &LocalFs,
+            &report,
+            &world.state,
+        ))
+        .unwrap();
         discard(world, Backend::Local, &report);
         assert_eq!(left.unseen, []);
         left.left.iter().map(real).collect()
@@ -2177,6 +2187,18 @@ fn deviceguard_sigkill_after_the_stopped_job_is_reported_before_job_finished_res
     // `device_guard_row` checks: nothing published after the unmount, no
     // source removed, and a journal that recovery finishes.
     device_guard_row("journal.job_finished.before_write", |_| {});
+}
+
+// -- One folder seen twice (not a step kind) ---------------------------------
+
+#[test]
+fn onefolder_sigkill_while_the_mark_is_in_the_destination_recovery_removes_it() {
+    crate::second_mount::killed_at("one_folder.marked", false);
+}
+
+#[test]
+fn onefolder_sigkill_while_the_mark_is_in_the_sources_folder_too_recovery_removes_both() {
+    crate::second_mount::killed_at("one_folder.marked_source", true);
 }
 
 // -- Items with the same name (not a step kind) ------------------------------

@@ -243,17 +243,6 @@ fn detection() {
 
 // ------------------------------------------------------------ real images
 
-/// `DUET_REQUIRE_IMAGE_TOOLS` (set in CI) makes a missing one a failure.
-fn tool(name: &str, test: &str) -> bool {
-    let there = Command::new(name).arg("--version").output().is_ok();
-    let required = std::env::var_os("DUET_REQUIRE_IMAGE_TOOLS").is_some();
-    assert!(there || !required, "{name} is not installed");
-    if !there {
-        eprintln!("SKIPPED {test}: {name} is not installed");
-    }
-    there
-}
-
 /// A tree with what images are made of: mixed case, Unicode, links, a
 /// directory nine levels down.
 fn source_tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -311,7 +300,7 @@ async fn check_real_image(program: &str, args: &[&str], rock: bool) {
 
 #[tokio::test]
 async fn images_made_by_genisoimage() {
-    if !tool("genisoimage", "images_made_by_genisoimage") {
+    if !have_tool("genisoimage") {
         return;
     }
     for args in [
@@ -323,9 +312,46 @@ async fn images_made_by_genisoimage() {
     }
 }
 
+/// Long names and links in many folders, one or none per folder at worst:
+/// what is read for them is not taken for a hostile image's.
+#[tokio::test]
+async fn an_image_of_long_names_is_not_refused() {
+    if !have_tool("genisoimage") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    let target = format!("{}/end", "a folder/".repeat(66));
+    let mut entries = 0;
+    for f in 0..3000 {
+        let folder = tree.join(format!("{f:04} {}", "n".repeat(200)));
+        std::fs::create_dir_all(&folder).unwrap();
+        entries += 1;
+        for l in 0..[0, 1, 2, 9][f % 4] {
+            let link = folder.join(format!("{l} {}", "l".repeat(230)));
+            std::os::unix::fs::symlink(&target, link).unwrap();
+            entries += 1;
+        }
+    }
+    let img = dir.path().join("t.iso");
+    let mut run = Command::new("genisoimage");
+    let out = run
+        .args(["-R", "-quiet", "-o"])
+        .args([&img, &tree])
+        .output();
+    assert!(out.as_ref().unwrap().status.success(), "{out:?}");
+    let limits = ArchiveLimits {
+        max_members: entries + 1,
+        ..ArchiveLimits::DEFAULT
+    };
+    let i = parse_with(&std::fs::read(&img).unwrap(), limits).await;
+    let i = i.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((i.member_count(), i.rejected_total()), (entries, 0));
+}
+
 #[tokio::test]
 async fn images_made_by_xorriso() {
-    if !tool("xorriso", "images_made_by_xorriso") {
+    if !have_tool("xorriso") {
         return;
     }
     check_real_image("xorriso", &["-as", "mkisofs", "-R", "-quiet"], true).await;
@@ -383,7 +409,7 @@ async fn overlapping_directories_do_not_add_up() {
         ..ArchiveLimits::DEFAULT
     };
     let e = parse_with(&img, limits).await.unwrap_err();
-    assert!(e.message().contains("or overlap"), "{e}");
+    assert!(e.message().contains("they overlap"), "{e}");
 }
 
 #[tokio::test]
@@ -525,11 +551,6 @@ fn chains(files: usize, hops: u32, apart: u32, len: u32) -> Vec<u8> {
 /// Continuation areas count like directories.
 #[tokio::test]
 async fn long_chains_of_continuation_areas_are_refused() {
-    // A megabyte of directories.
-    let few = ArchiveLimits {
-        max_members: 1000,
-        ..ArchiveLimits::DEFAULT
-    };
     for (apart, len) in [
         // Little ones far apart: a sector is read for each, every time.
         (80 << 10, 100),
@@ -537,14 +558,13 @@ async fn long_chains_of_continuation_areas_are_refused() {
         // far as the zeros after the first field, which end an area).
         (32, 1000),
     ] {
-        let e = parse_with(&chains(100, 30, apart, len), few).await;
+        let e = parse_with(&chains(200, 30, apart, len), ArchiveLimits::DEFAULT).await;
         let e = e.map(|_| ()).unwrap_err();
-        assert!(e.message().contains("larger than any real"), "{e}");
+        assert!(e.message().contains("they overlap"), "{e}");
     }
-    // Nothing is read ahead for areas that do not follow one another: with
-    // it these would be 30 times 64 KiB.
-    let i = parse_with(&chains(1, 30, 66 << 10, 100), few).await;
-    assert_eq!(paths(&i.unwrap()), ["areas", "f"]);
+    // A few such files are nothing to refuse an image for.
+    let i = parse(&chains(20, 30, 80 << 10, 100)).await;
+    assert_eq!(paths(&i), ["areas", "f"]);
 }
 
 #[tokio::test]

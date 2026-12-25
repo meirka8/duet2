@@ -13,11 +13,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use duet_types::{Metadata, Timestamp, VPath};
-use duet_vfs::{ConfineRoot, EntryIdentity, FileSystem};
+use duet_types::{EntryKind, Metadata, Timestamp, VPath};
+use duet_vfs::{ConfineRoot, DeviceIdentity, EntryIdentity, FileSystem};
 
 use crate::anchor::{AnchorRole, DeviceAnchor};
 use crate::conflict::ConflictPolicy;
+use crate::drives::boot_id;
 use crate::step::Step;
 
 /// Options in effect when a [`Plan`] was produced, carried alongside the
@@ -187,6 +188,17 @@ pub struct Plan {
     /// path as they did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<JobRoot>,
+    /// The mounts the job writes to, as far as a later one has to know
+    /// (`crate::drives`). Empty for a fresh plan, and in journals written
+    /// before the field existed, which then counts as "not known".
+    #[serde(default, skip_serializing_if = "crate::drives::Drives::is_empty")]
+    pub drives: crate::drives::Drives,
+    /// The interrupted job this one goes on with, which it therefore takes the
+    /// place of from its `JobStarted` on, also if Duet ends before that job's
+    /// journal is closed: only this one is offered again
+    /// ([`crate::JournalReader::scan_each`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) goes_on_with: Option<crate::JobId>,
     /// In a resumed move, how the sources and copies looked just before
     /// they were found to be the same: the job need not read them again if
     /// they still look so. Never written to a journal, since another resume
@@ -219,15 +231,6 @@ const NO_MOUNT_IDS: u64 = 0;
 
 /// No mount has this id.
 const NO_MOUNT: u64 = u64::MAX;
-
-/// The kernel's name for this boot; empty if it does not tell.
-fn this_boot() -> &'static str {
-    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    BOOT.get_or_init(|| {
-        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id");
-        id.unwrap_or_default().trim().to_string()
-    })
-}
 
 /// One of a plan's [`Plan::roots`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,23 +273,30 @@ pub struct JobRoot {
 impl JobRoot {
     /// For a folder that is not there, or not the one recorded: whether it was
     /// on a FAT or exFAT drive and nothing will tell it again, that drive
-    /// included. `there`: the device number of what is in its place.
+    /// included. `there`: where what is in its place is.
     ///
-    /// As long as a drive with that number is mounted anywhere else it may be
-    /// the same mount, only not found under this path (a folder on the way
-    /// was renamed, the mount moved or covered, a symlink removed): undo that
-    /// and the job can go on.
-    pub(crate) fn is_gone_for_good(&self, there: Option<u64>) -> bool {
+    /// As long as its mount exists it may only not be found under this path (a
+    /// folder on the way was renamed, the mount moved or covered, a symlink
+    /// removed): undo that and the job can go on. Before Linux 6.8 the kernel
+    /// cannot be asked for a mount, and any drive with that device number,
+    /// which the next one gets as well, counts as this one.
+    pub(crate) fn is_gone_for_good(&self, there: Option<DeviceIdentity>) -> bool {
+        use duet_vfs::local::{device_is_mounted, mount_exists};
         let Some(on) = self.mount.as_ref().filter(|mount| mount.lent) else {
             return false;
         };
-        if on.boot != this_boot() {
+        if on.boot != boot_id() {
             return true;
         }
-        let Some((dev, _)) = self.identity else {
-            return false;
-        };
-        there == Some(dev) || duet_vfs::local::device_is_mounted(dev) == Some(false)
+        match (mount_exists(on.id), self.identity) {
+            (Some(false), _) => true,
+            (Some(true), _) => there.is_some_and(|there| there.mount_id == Some(on.id)),
+            (None, Some((dev, _))) => {
+                there.is_some_and(|there| there.dev == Some(dev))
+                    || device_is_mounted(dev) == Some(false)
+            }
+            (None, None) => false,
+        }
     }
 }
 
@@ -454,6 +464,8 @@ impl Plan {
             claimed: Vec::new(),
             landed: Vec::new(),
             roots: Vec::new(),
+            drives: Default::default(),
+            goes_on_with: None,
             looks: Default::default(),
         }
     }
@@ -505,7 +517,7 @@ impl Plan {
                 let id = id.or(lent.then_some(NO_MOUNT_IDS));
                 root.mount = root.identity.and(id).map(|id| RootMount {
                     id,
-                    boot: this_boot().to_string(),
+                    boot: boot_id().to_string(),
                     lent,
                 });
             }
@@ -549,9 +561,9 @@ impl Plan {
                     dev: Some(dev),
                     ino: Some(ino),
                     is_dir: None,
-                    born: r.born,
+                    made: r.born.map(|at| (EntryKind::Directory, at)),
                     mount: r.mount.as_ref().and_then(|mount| {
-                        if mount.boot != this_boot() {
+                        if mount.boot != boot_id() {
                             Some(NO_MOUNT)
                         } else {
                             Some(mount.id).filter(|id| *id != NO_MOUNT_IDS)
@@ -658,8 +670,8 @@ mod tests {
         plan.record_root_identities(&duet_vfs::LocalFs).await;
         let told = plan.confine_roots()[0].identity.unwrap();
         assert_eq!(told.dev.zip(told.ino), plan.roots[0].identity);
-        assert!(told.born.is_some(), "a filesystem with times of birth");
-        assert_eq!(told.born, plan.roots[0].born);
+        assert!(told.born().is_some(), "a filesystem with times of birth");
+        assert_eq!(told.born(), plan.roots[0].born);
         // The ids of mounts start again at every boot.
         let mount = plan.roots[0].mount.as_mut().expect("a mount id");
         assert_eq!(told.mount, Some(mount.id));
@@ -671,7 +683,7 @@ mod tests {
         // A kernel without such ids: none to compare, and lent all the same.
         plan.roots[0].mount = Some(super::RootMount {
             id: super::NO_MOUNT_IDS,
-            boot: super::this_boot().to_string(),
+            boot: crate::drives::boot_id().to_string(),
             lent: true,
         });
         let told = &plan.confine_roots()[0];
@@ -679,6 +691,45 @@ mod tests {
             (told.identity.unwrap().mount, told.numbers_lent),
             (None, true)
         );
+    }
+
+    /// Whether a job on a FAT drive can wait for it is asked of the mount: its
+    /// device number may be another drive's by now.
+    #[tokio::test]
+    async fn a_drive_whose_mount_is_gone_is_gone_although_its_number_is_in_use() {
+        let path = VPath::local(duet_types::UnixPathBuf::new("/proc").unwrap());
+        let mut plan = super::Plan::new(Vec::new(), super::PlanOptions::default());
+        plan.roots = super::roots_of(&[], Some(&path));
+        plan.record_root_identities(&duet_vfs::LocalFs).await;
+        let here = duet_vfs::LocalFs.device_of(&path).await.unwrap();
+        let mut root = plan.roots.remove(0);
+        assert!(!root.is_gone_for_good(Some(here)), "it keeps its numbers");
+        let id = {
+            let mount = root.mount.as_mut().expect("a mount id");
+            mount.lent = true;
+            mount.id
+        };
+        assert!(!root.is_gone_for_good(None), "only out of sight");
+        assert!(root.is_gone_for_good(Some(here)), "another folder");
+        let mut with_id = |id| {
+            root.mount.as_mut().unwrap().id = id;
+            root.is_gone_for_good(None)
+        };
+        // Classic ids are used again, and say nothing.
+        assert!(!with_id(1000));
+        assert!(!with_id(super::NO_MOUNT_IDS));
+        if duet_vfs::local::mount_exists(id) == Some(true) {
+            assert!(with_id(id + (1 << 40)));
+            // Covered by another folder of the same drive.
+            let covered = DeviceIdentity {
+                mount_id: Some(id + 1),
+                ..here
+            };
+            root.mount.as_mut().unwrap().id = id;
+            assert!(!root.is_gone_for_good(Some(covered)));
+        }
+        root.mount.as_mut().unwrap().boot.push('x');
+        assert!(root.is_gone_for_good(None));
     }
 
     /// A flat listing's folder replaces the source roots inside it (whole

@@ -3,7 +3,7 @@
 //! anything above `duet-vfs` addresses files through.
 
 use async_trait::async_trait;
-use duet_types::{Caps, MetaPatch, Metadata, Result, Timestamp, VPath};
+use duet_types::{Caps, EntryKind, MetaPatch, Metadata, Result, Timestamp, VPath};
 use futures_core::stream::BoxStream;
 
 use crate::{AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry};
@@ -32,21 +32,38 @@ pub struct DeviceIdentity {
 /// an entry evicted from the cache comes back with another number. To find
 /// that two paths are *not* one entry there, the first has to answer the
 /// same number before and after the second is asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct EntryIdentity {
     pub dev: Option<u64>,
     pub ino: Option<u64>,
     /// Whether the entry is a directory (a symlink to one is not); `None`:
     /// the backend did not say.
     pub is_dir: Option<bool>,
-    /// When the entry was made, where the backend says. Two entries can
-    /// share it, and exFAT sets a folder's anew when an entry is renamed in
-    /// it.
-    pub born: Option<Timestamp>,
+    /// What kind of entry it is and when it was made, if the backend says.
+    /// Two entries can have been made at the same time, and exFAT sets a
+    /// folder's anew when an entry is renamed in it.
+    pub made: Option<(EntryKind, Timestamp)>,
     /// The mount it is on ([`DeviceIdentity::mount_id`]), where the backend
     /// was asked for it: in a [`ConfineRoot`], and nowhere else.
     pub mount: Option<u64>,
 }
+
+impl EntryIdentity {
+    /// When it was made, if that says anything ([`known_birth`]).
+    pub fn born(&self) -> Option<Timestamp> {
+        known_birth(self.made.map(|(_, at)| at))
+    }
+}
+
+/// `made` and `mount` are not compared: one of the two identities may come
+/// from a call that did not ask for them.
+impl PartialEq for EntryIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.is_dir) == (other.dev, other.ino, other.is_dir)
+    }
+}
+
+impl Eq for EntryIdentity {}
 
 /// `born` unless it says nothing. A filesystem without times of birth, or a
 /// folder without one (the root folder of a FAT drive), gives the epoch; FAT
@@ -58,12 +75,21 @@ pub fn known_birth(born: Option<Timestamp>) -> Option<Timestamp> {
     born.filter(|t| t.secs >= FIRST)
 }
 
+/// What [`FileSystem::file_identity`] reports: device, number, and time of birth
+/// if there is one, since numbers are used again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub created: Option<Timestamp>,
+}
+
 /// One of the roots of [`FileSystem::confined`]: a folder a job's paths
 /// were listed from or write into, and, when known, the folder its path
 /// must still resolve to ([`EntryIdentity`] of the path with symlinks
 /// followed, recorded when the job was planned). A root whose path now
 /// resolves to another folder fails every call below it. With
-/// [`EntryIdentity::born`] and [`EntryIdentity::mount`] a folder on FAT or
+/// [`EntryIdentity::made`] and [`EntryIdentity::mount`] a folder on FAT or
 /// exFAT is known again after the kernel gave it another number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfineRoot {
@@ -665,6 +691,22 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether the filesystem `p` is on is certain to keep a journal, or to
+    /// write nothing in place (btrfs, F2FS), so that it takes no further
+    /// change once it failed to write one of its own blocks, and is
+    /// consistent when it is mounted again after a power cut. `false`: that is
+    /// not so (FAT, NTFS, `ext4` made without a journal), or cannot be told.
+    ///
+    /// Without that, a write that failed once can leave something missing
+    /// that no later flush speaks of, and after a cut the list of used blocks
+    /// can be out of date, so that new files are written over finished ones:
+    /// `duet_ops` then keeps the sources of a move (`duet_ops`'s `drives`).
+    /// The provided implementation answers `false`, the safe one.
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        let _ = p;
+        false
+    }
+
     /// Makes everything written so far to the filesystem containing `p`
     /// durable at once -- every file's content and every directory entry --
     /// the way `syncfs(2)` does. One call stands in for a `sync` per file
@@ -774,8 +816,28 @@ pub trait FileSystem: Send + Sync {
             dev: meta.dev,
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
-            born: known_birth(meta.created),
+            made: meta.created.map(|created| (meta.kind, created)),
             mount: None,
+        })
+    }
+
+    /// Which regular file `p` itself is (a symlink is not followed), so that
+    /// it can be recognised for as long as the drive is mounted: `None` if it is
+    /// something else, or the backend cannot say. Asked for every file a job
+    /// flushes; `LocalFs` answers it with one bare `statx`. The provided
+    /// implementation takes it from `stat(p, false)`.
+    ///
+    /// # Errors
+    /// As for [`Self::stat`].
+    async fn file_identity(&self, p: &VPath) -> Result<Option<FileIdentity>> {
+        let meta = self.stat(p, false).await?;
+        Ok(match (meta.kind.is_file(), meta.dev, meta.ino) {
+            (true, Some(dev), Some(ino)) => Some(FileIdentity {
+                dev,
+                ino,
+                created: meta.created,
+            }),
+            _ => None,
         })
     }
 
@@ -811,5 +873,15 @@ pub trait FileSystem: Send + Sync {
     /// names as well as numbers.
     async fn exchange_replace_supported(&self, _p: &VPath) -> bool {
         false
+    }
+
+    /// Whether the folder `p` can go on without a name that was made in it
+    /// through another mount of the same storage: a network filesystem or a
+    /// FUSE driver, which may remember what was in the folder. `duet_ops`
+    /// then makes sure in another way that two folders are not one.
+    ///
+    /// The provided implementation answers `true`, which is always safe.
+    async fn may_miss_new_names(&self, _p: &VPath) -> bool {
+        true
     }
 }

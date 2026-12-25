@@ -1700,11 +1700,16 @@ dependencies = [
  "futures-core",
  "futures-util",
  "hmac",
+ "landlock",
+ "libc",
  "libz-rs-sys",
  "lzma-rust2",
+ "lzxd",
+ "miniz_oxide",
  "pbkdf2",
  "proptest",
  "rustix 1.1.6",
+ "seccompiler",
  "sevenz-rust2",
  "sha1",
  "sha2 0.11.0",
@@ -1803,6 +1808,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3681,6 +3687,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3915,6 +3932,10 @@ checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
 dependencies = [
  "sha2 0.11.0",
 ]
+
+[[package]]
+name = "lzxd"
+version = "0.2.7"
 
 [[package]]
 name = "mac"
@@ -5852,6 +5873,15 @@ name = "seahash"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "security-framework"

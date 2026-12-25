@@ -33,6 +33,9 @@
 //! whatever a comparison relied on, is on disk before writers are held off,
 //! and only the last look and the removal come after.
 //!
+//! And the drive the copy is on has to be one it can be left to alone
+//! ([`crate::drives`]).
+//!
 //! What is left is a file renamed over the source between the last look and
 //! the removal, for which there is no call that does both, and changes that do
 //! not show (`documentation/known_issues.md`).
@@ -48,6 +51,8 @@ use super::{
     ActiveGuard, ExecutorContext, ProgressCounters, StepAttempt, copy_file_step, entry_turns_on,
     verify_step,
 };
+use crate::anchor::AnchorRole;
+use crate::drives::{self, Mount};
 use crate::durability::settle;
 use crate::job::{JobKind, StepFailure};
 use crate::journal::StepOutcome;
@@ -153,6 +158,8 @@ impl Asked {
 #[derive(Default)]
 pub(super) struct Sources {
     is_move: bool,
+    /// In a job that goes on after another: the mounts that one began on.
+    began_on: Option<Vec<Mount>>,
     /// By the step that carried it over, or compared it: how the source
     /// looked just before.
     looks: Mutex<HashMap<u32, Look>>,
@@ -164,9 +171,10 @@ pub(super) struct Sources {
 }
 
 impl Sources {
-    pub(super) fn of(kind: JobKind) -> Sources {
+    pub(super) fn of(kind: JobKind, began_on: Option<Vec<Mount>>) -> Sources {
         Sources {
             is_move: kind == JobKind::Move,
+            began_on,
             ..Sources::default()
         }
     }
@@ -246,11 +254,11 @@ pub(super) async fn copy_instead(
         let reason = format!("{source} was a file when the job was planned and is not any more");
         return Ok(Some(skipped(reason)));
     }
-    // Counted as the link it was planned as: the totals have neither its
-    // bytes nor it. It is shown as the current file.
     // On disk under its name before the step is done: no window of the job's
     // knows of this copy.
     let durable = ctx.plan.options.durability != Durability::None;
+    // Counted as the link it was planned as: the totals have neither its
+    // bytes nor it. It is shown as the current file.
     let uncounted = ExecutorContext {
         durable_publish: ctx.durable_publish || durable,
         counters: Arc::new(ProgressCounters {
@@ -375,6 +383,10 @@ pub(super) async fn before_removal(
         ));
     };
     let copy = ctx.own.follow(&ctx.plan, Some(producer), copy);
+    // Asked first: a comparison would be for nothing.
+    if let Some(why) = drive_objects(ctx, Some(&copy)).await {
+        return kept(format!("{target} was not removed: {why}"));
+    }
     let mut then = ctx.sources.look(producer);
     let mut compared = false;
     // A comparison takes minutes for a big file: the look after it counts.
@@ -411,6 +423,10 @@ pub(super) async fn before_removal(
             if hold.as_ref().is_some_and(|hold| !hold.is_undisturbed()) {
                 return kept(is_open(target));
             }
+            // And last, after every flush, also those of other copies.
+            if let Some(why) = drive_objects(ctx, Some(&copy)).await {
+                return kept(format!("{target} was not removed: {why}"));
+            }
             if let Some(number) = now.number.filter(|_| now.has_links) {
                 ctx.sources.unlinked.lock().unwrap().insert(number);
             }
@@ -434,6 +450,39 @@ pub(super) async fn before_removal(
     kept(format!(
         "{target} is being changed by another program, so it was not removed. Move it again"
     ))
+}
+
+/// Whether the drive that `copy` is on is one that it is not entrusted to
+/// ([`crate::drives`]), and why. Without a copy, any the job writes to.
+async fn drive_objects(ctx: &ExecutorContext, copy: Option<&VPath>) -> Option<String> {
+    let into: Vec<VPath> = match copy {
+        Some(_) => Vec::new(),
+        None => {
+            let roots = ctx.plan.roots.iter();
+            let into = roots.filter(|root| root.role == AnchorRole::Destination);
+            into.map(|root| root.path.clone()).collect()
+        }
+    };
+    drives::why_kept(&*ctx.fs, ctx.sources.began_on.as_deref(), copy, &into).await
+}
+
+/// [`before_removal`] for the emptied folder `target`, whose copy step `made`
+/// has made, if that is known. (That the copy is on disk has been seen to.)
+pub(super) async fn folder_kept(
+    ctx: &ExecutorContext,
+    target: &VPath,
+    made: Option<u32>,
+) -> Option<StepAttempt> {
+    if !ctx.sources.is_move {
+        return None;
+    }
+    let made = made.map(|made| producer_of(&ctx.plan, made));
+    let copy = made.and_then(|made| {
+        let copy = ctx.plan.steps.get(made as usize)?.written_path()?;
+        Some(ctx.own.follow(&ctx.plan, Some(made), copy))
+    });
+    let why = drive_objects(ctx, copy.as_ref()).await?;
+    Some(skipped(format!("{target} was not removed: {why}")))
 }
 
 /// Puts `copy` on disk, content and name, once it was found to be what the

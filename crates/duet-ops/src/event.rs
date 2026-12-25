@@ -117,7 +117,8 @@ pub enum JobEvent {
         job_id: JobId,
         totals: PlanTotals,
     },
-    /// Execution of `plan.steps` began.
+    /// Execution of `plan.steps` begins, and the job's journal has it on disk
+    /// (`JobStarted`).
     Started {
         job_id: JobId,
     },

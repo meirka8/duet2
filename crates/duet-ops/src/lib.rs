@@ -116,6 +116,7 @@ mod conflict;
 mod creators;
 mod deleter;
 mod disk_progress;
+mod drives;
 mod durability;
 mod event;
 mod executor;
@@ -124,6 +125,7 @@ mod journal;
 mod mover;
 mod plan;
 mod planner;
+mod published;
 mod queue;
 mod recovery;
 mod rerun;
@@ -146,6 +148,7 @@ pub use deleter::{
 // depends on `duet-ops`, not on `duet-platform` directly, matching the
 // crate-graph shape `documentation/design.md` §8.1 lays out (`duet-ops`
 // sits between `duet-platform`/`duet-vfs` and `duet-ui`).
+pub use drives::{Drives, Mount};
 pub use duet_platform::trash::{
     MountScan, TrashEntry, TrashError, TrashListing, list_trash_entries,
     list_trash_entries_with_mounts, list_trash_with_mounts,
@@ -155,10 +158,11 @@ pub use executor::{ControlState, ExecutionControl, execute, suggested_concurrenc
 pub use job::{
     Job, JobId, JobKind, JobOutcome, JobReport, JobState, RenamedEntry, SkipEntry, StepFailure,
 };
-pub use journal::{Journal, JournalReader, JournalRecord, RecoveryReport, StepOutcome};
+pub use journal::{Journal, JournalReader, JournalRecord, RecoveryReport, Scanned, StepOutcome};
 pub use mover::plan_move;
 pub use plan::{Durability, JobRoot, Landing, Plan, PlanOptions, PlanTotals, SameNameRename};
 pub use planner::{CancelToken, PlannerError, plan_copy};
+pub use published::Published;
 pub use queue::{QueueError, QueueManager, QueueMove};
 pub use recovery::{
     Discarded, ResumeError, ResumePlan, discard_orphaned_partials, orphaned_partial_path,

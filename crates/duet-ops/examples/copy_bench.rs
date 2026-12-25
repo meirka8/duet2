@@ -346,7 +346,16 @@ impl FileSystem for NoSyncFs {
     async fn entry_identity(&self, p: &VPath) -> Result<duet_vfs::EntryIdentity> {
         LocalFs.entry_identity(p).await
     }
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        LocalFs.numbers_are_lent(p).await
+    }
+    async fn file_identity(&self, p: &VPath) -> Result<Option<duet_vfs::FileIdentity>> {
+        LocalFs.file_identity(p).await
+    }
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         LocalFs.exchange_replace_supported(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }

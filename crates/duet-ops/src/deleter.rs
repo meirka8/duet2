@@ -259,10 +259,9 @@ async fn plan_trash_delete(
 }
 
 /// `std::path::Path` -> `VPath` for a path `duet_platform::trash` produced
-/// itself (always UTF-8: built from `Path::join`/`format!` over an
-/// already-UTF-8 `target`, never from raw OS bytes) -- `target` is only
-/// carried through for a well-attributed [`PlannerError`] in the
-/// essentially-impossible case this ever fails.
+/// itself, for `target`, whose [`PlannerError`] it is where that is not
+/// UTF-8: a drive's trash is where the target really is, and a link can lead
+/// below a folder with such a name.
 fn path_to_vpath(path: &Path, target: &VPath) -> Result<VPath, PlannerError> {
     let s = path.to_str().ok_or_else(|| PlannerError::Trash {
         target: target.clone(),

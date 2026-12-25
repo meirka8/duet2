@@ -93,6 +93,12 @@
 //! journaled for it. An unrelated program's unreported writeback error on
 //! the same filesystem can therefore fail a window of Duet's: safe, but
 //! the error names Duet's files.
+//!
+//! # Folders, links and moves
+//!
+//! The second model here is [`Folders`], with [`settle`] and
+//! [`settle_entries`]: what puts the *names* of a job on disk that no window
+//! covers, folder by folder or drive by drive, and what every removal waits for.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -1047,8 +1053,9 @@ pub(crate) struct Folders {
     /// what a filesystem without a journal is asked to read back when only
     /// names were flushed.
     witnesses: Mutex<HashMap<u64, VPath>>,
-    /// The drive failed a flush of this run.
-    failed: AtomicBool,
+    /// The drives (`st_dev`) that failed a flush of this run; `None`: one that
+    /// did not say which it is, which can be any.
+    failed: Mutex<HashSet<Option<u64>>>,
     /// What [`settle_entries`] found out, by entry: each is flushed once.
     entries: Mutex<HashMap<VPath, Option<Kept>>>,
     /// Held while it does: a second caller then finds the answers.
@@ -1103,7 +1110,7 @@ impl Folders {
                     // Nor about the other folders in this one.
                     Err(e) if !is_about_the_drive(&e) => return Err(e),
                     Err(e) => {
-                        self.failed.store(true, Ordering::Relaxed);
+                        self.note(fs, &parent, &e).await;
                         known.failure = Some((e.kind(), e.to_string()));
                     }
                 }
@@ -1165,13 +1172,19 @@ impl Folders {
     /// this run has failed, that is the answer (a failed write is reported
     /// to one flush, and not to the next).
     async fn confirm(&self, fs: &dyn FileSystem, at: &VPath) -> Result<()> {
-        if self.failed.load(Ordering::Relaxed) {
+        let drive = fs.device_of(at).await?.dev;
+        let has_failed = {
+            let failed = self.failed.lock().unwrap();
+            failed.contains(&None)
+                || failed.contains(&drive)
+                || drive.is_none() && !failed.is_empty()
+        };
+        if has_failed {
             return Err(Box::new(
                 VfsError::new(ErrorKind::Fatal, "an earlier write to this drive failed")
                     .with_path(at.clone()),
             ));
         }
-        let drive = fs.device_of(at).await?.dev;
         let witness = drive.and_then(|dev| self.witnesses.lock().unwrap().get(&dev).cloned());
         if let Some(file) = witness {
             match fs.confirm_flushed(&file).await {
@@ -1185,9 +1198,18 @@ impl Folders {
 
     /// What the flushes of something this run published at `at` said. `on`:
     /// the drive it is on, if it is a file with content.
-    pub(crate) fn published(&self, at: &VPath, on: Option<u64>, answer: &Result<()>) {
+    pub(crate) async fn published(
+        &self,
+        fs: &dyn FileSystem,
+        at: &VPath,
+        on: Option<u64>,
+        answer: &Result<()>,
+    ) {
         match answer {
-            Err(e) => self.note(e),
+            Err(e) => {
+                self.note(fs, &at.parent().unwrap_or_else(|| at.clone()), e)
+                    .await;
+            }
             Ok(()) => {
                 if let Some(dev) = on {
                     self.witnesses.lock().unwrap().insert(dev, at.clone());
@@ -1196,10 +1218,12 @@ impl Folders {
         }
     }
 
-    /// Remembers a failed flush if it was the drive that failed.
-    fn note(&self, e: &VfsError) {
+    /// Remembers a failed flush in the folder `dir` if it was the drive that
+    /// failed.
+    async fn note(&self, fs: &dyn FileSystem, dir: &VPath, e: &VfsError) {
         if is_about_the_drive(e) {
-            self.failed.store(true, Ordering::Relaxed);
+            let drive = fs.device_of(dir).await.ok().and_then(|on| on.dev);
+            self.failed.lock().unwrap().insert(drive);
         }
     }
 
@@ -1231,10 +1255,8 @@ impl Folders {
     }
 
     fn keep_answer(&self, at: &VPath, answer: &Result<()>) {
-        let kept = answer.as_ref().err().map(|e| {
-            self.note(e);
-            (e.kind(), e.message().to_string())
-        });
+        let kept = answer.as_ref().err();
+        let kept = kept.map(|e| (e.kind(), e.message().to_string()));
         self.entries.lock().unwrap().insert(at.clone(), kept);
     }
 }
@@ -1395,10 +1417,17 @@ async fn flush_together(
     for (dev, dirs) in &drives {
         let answer = match flush_drive(shared, *dev, dirs, entries.len(), cancelled).await? {
             WholeDrive::Skipped => continue,
-            WholeDrive::Failed(e) => Err(e),
+            WholeDrive::Failed(e) => {
+                folders.failed.lock().unwrap().insert(Some(*dev));
+                Err(e)
+            }
             WholeDrive::Flushed(dir) => match folders.confirm(fs, &dir).await {
                 Err(e) if !is_about_the_drive(&e) => continue,
-                answer => answer,
+                Err(e) => {
+                    folders.failed.lock().unwrap().insert(Some(*dev));
+                    Err(e)
+                }
+                Ok(()) => Ok(()),
             },
         };
         answers.insert(*dev, answer);
@@ -1523,7 +1552,9 @@ async fn settle_one_by_one(
         };
         // Before any other is asked whether its flush can be believed.
         if let Err(e) = &answer {
-            folders.note(e);
+            folders
+                .note(fs, if kind.is_dir() { at } else { &parent }, e)
+                .await;
         }
         own.push(answer);
     }
@@ -1560,6 +1591,9 @@ async fn settle_one_by_one(
                     // Only this one was taken away.
                     Err(e) if *for_links && !is_about_the_drive(&e) => return Err(e),
                     answer => {
+                        if let Err(e) = &answer {
+                            folders.note(fs, parent, e).await;
+                        }
                         let failure = answer.err().map(|e| (e.kind(), e.to_string()));
                         parents.insert(key.clone(), failure);
                     }
@@ -2447,14 +2481,51 @@ mod tests {
             ..CountingFs::default()
         };
         let folders = Folders::default();
-        folders.published(&vp("/a/file"), Some(1), &Ok(()));
-        folders.published(&vp("/b/file"), Some(2), &Ok(()));
+        folders
+            .published(&fs, &vp("/a/file"), Some(1), &Ok(()))
+            .await;
+        folders
+            .published(&fs, &vp("/b/file"), Some(2), &Ok(()))
+            .await;
         folders.settle(&fs, &[vp("/a/new")]).await.unwrap();
         folders.settle(&fs, &[vp("/b/x/new")]).await.unwrap();
         assert_eq!(
             *fs.confirmed.lock().unwrap(),
             [vp("/a/file"), vp("/b/file")]
         );
+    }
+
+    /// A drive that failed stays failed for the run, and says nothing about
+    /// another one -- unless it is not known which it was.
+    #[tokio::test]
+    async fn a_failed_flush_is_blamed_on_its_own_drive() {
+        let fs = CountingFs {
+            like_fat: true,
+            broken: vec![vp("/a")],
+            ..CountingFs::default()
+        };
+        let folders = Folders::default();
+        folders.settle(&fs, &[vp("/a/new")]).await.unwrap_err();
+        folders.settle(&fs, &[vp("/b/x/new")]).await.unwrap();
+        folders.settle(&fs, &[vp("/c/new")]).await.unwrap_err();
+        // The same of a file's own flush.
+        let failed = error(ErrorKind::Fatal);
+        let folders = Folders::default();
+        folders
+            .published(&fs, &vp("/b/file"), Some(2), &failed)
+            .await;
+        folders.settle(&fs, &[vp("/c/new")]).await.unwrap();
+        folders.settle(&fs, &[vp("/b/x/new")]).await.unwrap_err();
+        // Of one that is gone, so that nobody can say where it was.
+        let fs = CountingFs {
+            gone: Mutex::new(vec![vp("/b")]),
+            ..fs
+        };
+        let folders = Folders::default();
+        folders
+            .published(&fs, &vp("/b/file"), Some(2), &failed)
+            .await;
+        folders.settle(&fs, &[vp("/c/new")]).await.unwrap_err();
     }
 
     /// `count` folders in `/a`, their plan, and the double as a shared one.
@@ -2685,7 +2756,9 @@ mod tests {
             gone: Mutex::new(vec![vp("/a/gone")]),
             ..CountingFs::default()
         };
-        let resume = crate::prepare_resume(&fs, &report).await.unwrap();
+        let resume = crate::prepare_resume(&fs, &report, "/no journals".as_ref())
+            .await
+            .unwrap();
         assert!(resume.redo.contains(&2) && resume.redo.contains(&5));
         assert!(!resume.redo.contains(&0) && !resume.redo.contains(&1));
         let synced = fs.synced.lock().unwrap().clone();
@@ -2768,16 +2841,24 @@ mod tests {
                 ..CountingFs::default()
             };
             let folders = Folders::default();
-            folders.published(&vp("/a/empty"), None, &Ok(()));
-            folders.published(&vp("/a/file"), Some(1), &Ok(()));
+            folders.published(&fs, &vp("/a/empty"), None, &Ok(())).await;
+            folders
+                .published(&fs, &vp("/a/file"), Some(1), &Ok(()))
+                .await;
             folders.settle(&fs, &[vp("/a/new")]).await.unwrap();
             assert_eq!(*fs.confirmed.lock().unwrap(), [vp("/a/file")]);
             // Somebody took these away, or put theirs there: the drive is
             // as good as before.
-            folders.published(&vp("/a/other"), Some(1), &error(ErrorKind::NotFound));
-            folders.published(&vp("/a/other"), Some(1), &error(ErrorKind::Conflict));
+            folders
+                .published(&fs, &vp("/a/other"), Some(1), &error(ErrorKind::NotFound))
+                .await;
+            folders
+                .published(&fs, &vp("/a/other"), Some(1), &error(ErrorKind::Conflict))
+                .await;
             folders.settle(&fs, &[vp("/a/new/w")]).await.unwrap();
-            folders.published(&vp("/a/other"), Some(1), &error(ErrorKind::Fatal));
+            folders
+                .published(&fs, &vp("/a/other"), Some(1), &error(ErrorKind::Fatal))
+                .await;
             folders.settle(&fs, &[vp("/a/new/v/x")]).await.unwrap_err();
         }
     }

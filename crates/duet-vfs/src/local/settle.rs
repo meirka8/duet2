@@ -55,6 +55,8 @@
 //!   what `fsync` reported.
 //! - A device that acknowledges writes and does not keep them.
 
+use std::path::Path;
+
 use duet_types::{ErrorKind, Result, VPath, VfsError};
 use rustix::fd::OwnedFd;
 use rustix::fs::{Mode, OFlags};
@@ -125,13 +127,57 @@ fn a_folders_fsync_is_enough(f_type: i64) -> bool {
     entry_is_only_a_name(f_type) || f_type == EXFAT
 }
 
-/// Whether a symlink on this filesystem needs `syncfs` after the flush of the
-/// folder it is in ([`flush`]): without a journal (`ext2`, and `ext4` made
-/// so) that writes the link's name and not the link, which cannot be opened
-/// to be flushed itself. (With a journal both are one commit, but the two
-/// cannot be told apart here.)
-pub(super) fn a_link_needs_syncfs(f_type: i64) -> bool {
+/// Whether a symlink on this filesystem (`st_dev`) needs `syncfs` after the
+/// flush of the folder it is in ([`flush`]), which has been made: without a
+/// journal (`ext2`, and `ext4` made so) that writes the link's name and not
+/// the link, which cannot be opened to be flushed itself. With a journal both
+/// are one commit -- unless it was a "fast" one, which leaves out what it does
+/// not know of. None counted since the drive was mounted: then that was none.
+pub(super) fn a_link_needs_syncfs(f_type: i64, dev: u64) -> bool {
+    let proc = Path::new("/proc/fs");
     f_type == EXT
+        && !block_device(dev).is_some_and(|name| {
+            has_a_journal(proc, &name)
+                && std::fs::read_to_string(proc.join("ext4").join(&name).join("fc_info"))
+                    .is_ok_and(|info| info.lines().any(|line| line.trim() == "0 commits"))
+        })
+}
+
+/// See [`crate::FileSystem::journal_is_certain`]. Only the filesystems that
+/// were looked at, with the drive cut off while they were written to.
+pub(super) fn journal_is_certain(f_type: i64, dev: u64) -> bool {
+    use super::probe::FsKind;
+    match super::probe::magic_to_kind(f_type) {
+        FsKind::Xfs | FsKind::Btrfs | FsKind::F2fs => true,
+        // Nothing of it is anywhere that could be out of date.
+        FsKind::Tmpfs => true,
+        FsKind::Ext => {
+            block_device(dev).is_some_and(|name| has_a_journal(Path::new("/proc/fs"), &name))
+        }
+        FsKind::Other(_) => false,
+    }
+}
+
+/// The kernel's name for the block device `dev`, as `/proc/fs` has it.
+fn block_device(dev: u64) -> Option<String> {
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    Some(link.file_name()?.to_str()?.to_string())
+}
+
+/// Whether `ext3` or `ext4` on the block device `name` has a journal: the
+/// kernel lists it as `<name>-<inode>` while it is mounted. (A journal on a
+/// drive of its own is listed under that one's name, and not recognised.)
+fn has_a_journal(proc: &Path, name: &str) -> bool {
+    std::fs::read_dir(proc.join("jbd2")).is_ok_and(|listed| {
+        listed.flatten().any(|entry| {
+            let entry = entry.file_name();
+            let inode = entry
+                .to_str()
+                .and_then(|entry| entry.strip_prefix(name)?.strip_prefix('-'));
+            inode.is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
 }
 
 /// Flushes the open file or folder `fd`: `fsync`, and for a folder `syncfs`
@@ -154,7 +200,11 @@ pub(super) fn flush(fd: &OwnedFd, p: &VPath) -> Result<()> {
 /// What `p`'s own name is, not followed, in its open folder `dir`.
 pub(super) fn entry_in(dir: &OwnedFd, p: &VPath) -> Result<rustix::fs::Stat> {
     let name = p.inner().file_name().ok_or_else(|| {
-        Box::new(VfsError::new(ErrorKind::Fatal, "the path names no entry").with_path(p.clone()))
+        Box::new(
+            VfsError::new(ErrorKind::Fatal, "the path names no entry")
+                .with_path(p.clone())
+                .with_source(std::io::Error::from(Errno::NOENT)),
+        )
     })?;
     rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| rustix_err("statat", p, e))
@@ -190,14 +240,17 @@ pub(super) fn confirm(dir: &OwnedFd, file: Option<&Loc>, p: &VPath) -> Result<()
 }
 
 /// Always `Fatal`: a failed check must never look like something to wait
-/// out and retry, since the entry is already in place.
+/// out and retry, since the entry is already in place. What was the matter is its
+/// source: no descriptor to spare, or an entry another program has removed, says
+/// nothing about the drive.
 fn not_believed(p: &VPath, e: Errno) -> Box<VfsError> {
     Box::new(
         VfsError::new(
             ErrorKind::Fatal,
             format!("the drive no longer takes changes ({e})"),
         )
-        .with_path(p.clone()),
+        .with_path(p.clone())
+        .with_source(std::io::Error::from(e)),
     )
 }
 
@@ -396,6 +449,36 @@ mod tests {
         ] {
             assert!(!a_folders_fsync_is_enough(other), "{other:x}");
         }
+    }
+
+    /// When in doubt there is none: another device's journal, one on a drive
+    /// of its own, a kernel or a sandbox that does not say.
+    #[test]
+    fn a_journal_is_certain_only_where_the_kernel_lists_it() {
+        let proc = tempfile::tempdir().unwrap();
+        assert!(!has_a_journal(proc.path(), "sdb1"));
+        for listed in ["sdb1-8", "sdb10-8", "dm-1-8", "sdc", "md!x-131", "sdd1-"] {
+            std::fs::create_dir_all(proc.path().join("jbd2").join(listed)).unwrap();
+        }
+        for (name, has) in [
+            ("sdb1", true),
+            ("sdb10", true),
+            ("dm-1", true),
+            ("md!x", true),
+            ("sdb", false),
+            ("dm", false),
+            ("dm-10", false),
+            ("sdc", false),
+            ("sdd1", false),
+        ] {
+            assert_eq!(has_a_journal(proc.path(), name), has, "{name}");
+        }
+        // FAT, exFAT, ntfs3, FUSE, and ext on a device there is none of.
+        for unknown in [0x4d44, EXFAT, 0x7366_746e, 0x6573_5546, EXT] {
+            assert!(!journal_is_certain(unknown, 0), "{unknown:x}");
+        }
+        assert!(a_link_needs_syncfs(EXT, 0));
+        assert!(!a_link_needs_syncfs(0x9123_683e, 0));
     }
 
     /// `sysfs` takes no files: that is never "a change was accepted".

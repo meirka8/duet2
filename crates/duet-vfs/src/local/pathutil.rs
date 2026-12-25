@@ -67,7 +67,10 @@ pub fn check_local(p: &VPath) -> Result<()> {
         return Ok(());
     }
     Err(Box::new(
-        VfsError::new(ErrorKind::Fatal, "not a local path; nothing was done").with_path(p.clone()),
+        VfsError::new(ErrorKind::Fatal, "not a local path; nothing was done")
+            .with_path(p.clone())
+            // No drive was asked for anything.
+            .with_source(std::io::Error::from(rustix::io::Errno::XDEV)),
     ))
 }
 

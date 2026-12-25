@@ -286,6 +286,11 @@ const TRIES: usize = 16;
 
 /// Before the next try: on a busy machine the driver can be made to wait
 /// between its two steps, longer than all the tries take.
+///
+/// It sleeps on the thread it is called on, which for `LocalFs` is an async
+/// worker, like the calls themselves: 1 ms (the kernel may round it up a
+/// little) from the fourth try on, so 12 to 13 ms for a name that is really
+/// gone, once for each of the few loops of a rename.
 fn pause_after(tries: usize) {
     if tries >= 4 {
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -436,11 +441,20 @@ fn remove_old_name(
             Err(_) => Ok(true),
         },
     );
-    let Some(aside) = aside? else {
-        return match instead.get() {
-            None => Ok(()),
-            Some(same) => not_ours(fs, source, known, same),
-        };
+    // It can have been done whatever the answer is (a server that did it
+    // answers the repeated request with "no such file"). Then what was moved is
+    // at the private name, and that can be what another program had just saved.
+    let done = |answer: std::result::Result<(), Errno>| answer.is_ok() || fs.at_aside().is_ok();
+    let aside = match aside? {
+        Some(answer) if done(answer) => Ok(()),
+        Some(answer) => answer,
+        None if done(Err(Errno::NOENT)) => Ok(()),
+        None => {
+            return match instead.get() {
+                None => Ok(()),
+                Some(same) => not_ours(fs, source, known, same),
+            };
+        }
     };
     match aside {
         Ok(()) => {}

@@ -309,7 +309,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use duet_types::{ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
+use duet_types::{EntryKind, ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
 use duet_vfs::{FileSystem, Mode, RemoveKind, RenameFlags, WriteOpts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -318,6 +318,7 @@ use crate::anchor::{DeviceGuard, Freshness};
 use crate::conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
+use crate::drives::Watched;
 use crate::durability::{
     Durable, Folders, Participant, Published, SyncTarget, SyncWindow, folders_above,
     folders_with_copies, settle, settle_entries,
@@ -328,6 +329,7 @@ use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
+pub(crate) mod one_folder;
 pub(crate) mod sources;
 
 /// A cheaply cloneable, three-state cooperative control flag for a single
@@ -342,7 +344,7 @@ pub(crate) mod sources;
 /// module doc comment's concurrency section and [`copy_file_step`]'s
 /// per-chunk check — never pre-empts a syscall in flight.
 #[derive(Debug, Clone)]
-pub struct ExecutionControl(Arc<AtomicU8>);
+pub struct ExecutionControl(Arc<AtomicU8>, crate::Published);
 
 const RUNNING: u8 = 0;
 const PAUSED: u8 = 1;
@@ -364,7 +366,12 @@ impl Default for ExecutionControl {
 
 impl ExecutionControl {
     pub fn new() -> Self {
-        ExecutionControl(Arc::new(AtomicU8::new(RUNNING)))
+        ExecutionControl(Arc::new(AtomicU8::new(RUNNING)), Default::default())
+    }
+
+    /// What the job has put at its destinations so far.
+    pub fn published(&self) -> &crate::Published {
+        &self.1
     }
 
     pub fn pause(&self) {
@@ -492,6 +499,9 @@ struct ExecutorContext {
     folders: Arc<Folders>,
     /// How the sources looked when they were copied.
     sources: Arc<sources::Sources>,
+    /// Set before the first step if it is not certain that a source folder
+    /// is not the destination.
+    doubt: Arc<std::sync::OnceLock<one_folder::Doubt>>,
 }
 
 /// Whether `plan` contains a step that removes something *because* another
@@ -821,7 +831,7 @@ enum Identity<'a> {
     /// identify it after. The entry exists by then, so a failure must not
     /// fail the step (a retry would meet its own entry); it is recorded by
     /// path alone.
-    After(&'a VPath),
+    After { at: &'a VPath, kind: EntryKind },
 }
 
 /// Runs `create` -- the one call that makes a new entry (a `create_dir`, a
@@ -849,12 +859,14 @@ where
     F: std::future::Future<Output = Result<()>>,
 {
     let at = match &identity {
-        Identity::Before { at, .. } | Identity::After(at) => *at,
+        Identity::Before { at, .. } | Identity::After { at, .. } => *at,
     };
     let planned = planned_at(ctx, step_index, at);
     match identity {
         Identity::Before { from, .. } => {
-            let inode = inode_of(&ctx.fs.entry_identity(from).await?);
+            let file = ctx.fs.entry_identity(from).await?;
+            ctx.control.published().note(step_index, &file);
+            let inode = inode_of(&file);
             if let Some(inode) = inode {
                 ctx.own.record_inode(inode);
             }
@@ -894,17 +906,16 @@ where
                 return Err(e);
             }
         }
-        Identity::After(at) => {
+        Identity::After { at, kind } => {
             create.await?;
-            if let Some(inode) = ctx
-                .fs
-                .entry_identity(at)
-                .await
-                .ok()
-                .as_ref()
-                .and_then(inode_of)
-            {
-                ctx.own.record_inode(inode);
+            if let Ok(entry) = ctx.fs.entry_identity(at).await {
+                // Someone may have put a file of theirs there already.
+                if entry.made.is_some_and(|(made, _)| made == kind) {
+                    ctx.control.published().note(step_index, &entry);
+                }
+                if let Some(inode) = inode_of(&entry) {
+                    ctx.own.record_inode(inode);
+                }
             }
         }
     }
@@ -1227,7 +1238,7 @@ async fn flush_created(
     // Writing, not stalled, for the progress estimate.
     let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
     let made = make_published_durable(ctx, &at).await;
-    ctx.folders.published(&at, None, &made);
+    ctx.folders.published(&*ctx.fs, &at, None, &made).await;
     match made {
         Ok(()) => attempt,
         Err(e) => StepAttempt::Done(StepOutcome::Failed(StepFailure {
@@ -2552,12 +2563,21 @@ pub async fn execute(
     resolver: Option<Arc<dyn ConflictResolver>>,
 ) -> JobReport {
     let started_at = Timestamp::from(SystemTime::now());
+    // (Not always the job's: `Journal::create`.)
+    let journal_id = journal.job_id();
     let journal = JournalHandle::spawn(journal);
 
-    let _ = events.send(JobEvent::Started { job_id });
+    // For the journal, so that whoever goes on with the job knows.
+    let mut plan = plan;
+    let began_on = plan.drives.began_on.clone();
+    if began_on.is_none() {
+        plan.drives.began_on = Some(crate::drives::begins_on(&plan));
+    }
+    crate::drives::remember(&plan.drives.failed);
+    plan.drives.failed = crate::drives::known_to_have_failed();
     if let Err(e) = journal
         .append(JournalRecord::JobStarted {
-            job_id,
+            job_id: journal_id,
             started_at,
             plan: plan.clone(),
             kind,
@@ -2569,7 +2589,7 @@ pub async fn execute(
         // -- fail the whole job up front rather than run steps a crash
         // right now could never recover context for.
         let finished_at = Timestamp::from(SystemTime::now());
-        return JobReport {
+        let report = JobReport {
             files_completed: 0,
             bytes_completed: 0,
             skipped: Vec::new(),
@@ -2584,7 +2604,16 @@ pub async fn execute(
             renamed: Vec::new(),
             landed: Vec::new(),
         };
+        let _ = events.send(JobEvent::Finished {
+            job_id,
+            outcome: JobOutcome::Failed,
+            report: report.clone(),
+        });
+        return report;
     }
+    // From here on a crash finds the job: whoever hands over to it counts on
+    // that (`QueueManager::enqueue_resumed`).
+    let _ = events.send(JobEvent::Started { job_id });
 
     // The symlink-swap guard: every path below one of the plan's roots
     // is resolved without following a symlink in a folder on the way
@@ -2596,9 +2625,14 @@ pub async fn execute(
     // A root not recorded at planning time (a rebuilt plan, a root added
     // after planning) is recorded now: from here on it must stay the
     // folder it is.
-    let mut plan = plan;
     plan.record_root_identities(fs.as_ref()).await;
     let fs = plan.confined(fs.as_ref()).unwrap_or(fs);
+    // Whatever writes or flushes from here on, a failure is remembered.
+    let fs: Arc<dyn FileSystem> = Arc::new(Watched::new(
+        fs,
+        journal.tell_of_drives(),
+        plan.drives.failed.clone(),
+    ));
 
     let default_conflict = plan.options.default_conflict;
     let durable_publish =
@@ -2639,7 +2673,8 @@ pub async fn execute(
         guard,
         own: Arc::new(OwnOutputs::default()),
         folders: Arc::new(Folders::of(&plan)),
-        sources: Arc::new(sources::Sources::of(kind)),
+        sources: Arc::new(sources::Sources::of(kind, began_on)),
+        doubt: Arc::default(),
     };
 
     let totals = regime_totals(&plan.steps);
@@ -2664,6 +2699,11 @@ pub async fn execute(
         landed: Vec::new(),
     };
     let mut cancelled = false;
+
+    // Nothing is moved or copied onto itself through a second mount.
+    if let Some(reason) = one_folder::find(&ctx, kind == JobKind::Move).await {
+        ctx.guard.stop(reason);
+    }
 
     let mut index = 0usize;
     'steps: while index < plan.steps.len() {
@@ -2832,6 +2872,7 @@ pub async fn execute(
     };
     let finished_at = Timestamp::from(SystemTime::now());
     report.finished_at = Some(finished_at);
+    ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
 
@@ -3707,7 +3748,11 @@ async fn dispatch_step(
                 return Ok(stopped);
             }
             let mut _hold = None;
-            if *mode != RemoveMode::EmptyDir {
+            if *mode == RemoveMode::EmptyDir {
+                if let Some(kept) = sources::folder_kept(ctx, target, *depends_on).await {
+                    return Ok(kept);
+                }
+            } else {
                 match sources::before_removal(ctx, step_index, target, *depends_on).await? {
                     sources::Removal::Kept(attempt) => return Ok(attempt),
                     sources::Removal::Now(hold) => _hold = hold,
@@ -3783,7 +3828,10 @@ async fn create_dir_step(
     match publishing(
         ctx,
         step_index,
-        Identity::After(dest),
+        Identity::After {
+            at: dest,
+            kind: EntryKind::Directory,
+        },
         ctx.fs.create_dir(dest, mode.map(Mode::new)),
     )
     .await
@@ -3843,7 +3891,10 @@ async fn apply_create_dir_conflict_resolution(
                 publishing(
                     ctx,
                     step_index,
-                    Identity::After(dest),
+                    Identity::After {
+                        at: dest,
+                        kind: EntryKind::Directory,
+                    },
                     ctx.fs.create_dir(dest, mode.map(Mode::new)),
                 )
                 .await?;
@@ -3857,7 +3908,10 @@ async fn apply_create_dir_conflict_resolution(
                 publishing(
                     ctx,
                     step_index,
-                    Identity::After(&alt),
+                    Identity::After {
+                        at: &alt,
+                        kind: EntryKind::Directory,
+                    },
                     ctx.fs.create_dir(&alt, mode.map(Mode::new)),
                 )
                 .await?;
@@ -3871,7 +3925,10 @@ async fn apply_create_dir_conflict_resolution(
             publishing(
                 ctx,
                 step_index,
-                Identity::After(&alt),
+                Identity::After {
+                    at: &alt,
+                    kind: EntryKind::Directory,
+                },
                 ctx.fs.create_dir(&alt, mode.map(Mode::new)),
             )
             .await?;
@@ -3905,7 +3962,7 @@ async fn rename_with_conflict_resolution(
     // no-replace rename that fails first would be one more call under the
     // destination directory's lock, for every file of an "overwrite all".
     if overwrites_unasked(ctx, pre_resolved, dest) {
-        let attempt = replace_rename(ctx, step_index, from, dest, from != source).await?;
+        let attempt = replace_another(ctx, step_index, source, from, dest).await?;
         return Ok((attempt, dest.clone()));
     }
     match publishing(
@@ -3933,9 +3990,6 @@ async fn apply_rename_conflict_resolution(
     dest: &VPath,
 ) -> Result<(StepAttempt, VPath)> {
     let at_dest = |attempt: StepAttempt| (attempt, dest.clone());
-    // A copy's publish renames its staged `.duet-partial-*`; a `Rename`
-    // step renames the source itself.
-    let staged = from != source;
     match resolution.policy {
         ConflictPolicy::Skip => Ok(at_dest(skip_attempt(dest, "skip"))),
         ConflictPolicy::Abort => {
@@ -3945,14 +3999,14 @@ async fn apply_rename_conflict_resolution(
                 "abort -- user chose to stop the job at this conflict",
             )))
         }
-        ConflictPolicy::Overwrite => replace_rename(ctx, step_index, from, dest, staged)
+        ConflictPolicy::Overwrite => replace_another(ctx, step_index, source, from, dest)
             .await
             .map(at_dest),
         ConflictPolicy::OverwriteIfOlder => {
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             match (dest_meta.modified, source_meta.modified) {
-                (Some(d), Some(s)) if d < s => replace_rename(ctx, step_index, from, dest, staged)
+                (Some(d), Some(s)) if d < s => replace_another(ctx, step_index, source, from, dest)
                     .await
                     .map(at_dest),
                 _ => Ok(at_dest(skip_attempt(
@@ -3965,7 +4019,7 @@ async fn apply_rename_conflict_resolution(
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             if dest_meta.size != source_meta.size {
-                replace_rename(ctx, step_index, from, dest, staged)
+                replace_another(ctx, step_index, source, from, dest)
                     .await
                     .map(at_dest)
             } else {
@@ -3983,6 +4037,35 @@ async fn apply_rename_conflict_resolution(
             let alt = auto_rename_target(ctx, dest).await?;
             Ok((rename_to_alternate(ctx, step_index, from, &alt).await?, alt))
         }
+    }
+}
+
+/// [`replace_rename`], unless what is at `dest` can be `source` itself, seen
+/// through another mount: a move would then remove the copy as its source.
+async fn replace_another(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    source: &VPath,
+    from: &VPath,
+    dest: &VPath,
+) -> Result<StepAttempt> {
+    if let Some(doubt) = ctx.doubt.get()
+        && let Some(reason) = doubt.about(source, dest).await
+    {
+        return not_replaced(ctx, reason);
+    }
+    // A copy's publish renames its staged `.duet-partial-*`; a `Rename`
+    // step renames the source itself.
+    replace_rename(ctx, step_index, from, dest, from != source).await
+}
+
+/// Ends an attempt whose destination can be its source, for `reason` (which
+/// names the destination). A cancel ends the comparing early: then nothing was
+/// found, and nothing failed.
+fn not_replaced(ctx: &ExecutorContext, reason: String) -> Result<StepAttempt> {
+    match ctx.control.state() {
+        ControlState::Cancelled => Ok(StepAttempt::Interrupted),
+        _ => Err(Box::new(VfsError::new(ErrorKind::Conflict, reason))),
     }
 }
 
@@ -4093,10 +4176,12 @@ async fn exchange_in(
     dest: &VPath,
     occupant: (u64, u64),
 ) -> Result<Option<StepAttempt>> {
-    let Some(mine) = inode_of(&ctx.fs.entry_identity(from).await?) else {
+    let file = ctx.fs.entry_identity(from).await?;
+    let Some(mine) = inode_of(&file) else {
         return rename_over(ctx, step_index, from, dest).await.map(Some);
     };
     ctx.own.record_inode(mine);
+    ctx.control.published().note(step_index, &file);
     if let Err(e) = ctx.fs.rename(from, dest, RenameFlags::EXCHANGE).await {
         match ctx.fs.entry_identity(from).await {
             Ok(id) if inode_of(&id) == Some(mine) => {
@@ -4695,16 +4780,43 @@ async fn apply_link_conflict_resolution(
     }
 }
 
+/// What [`replace_another`] asks, for a link of either kind: how the attempt
+/// ends if `dest` must stay.
+///
+/// The comparing can take long on a slow drive, and what follows removes by
+/// path: so the folder must still be on its drive after it, or a file of the
+/// same name under the mount point would go.
+async fn not_its_own_source(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    dest: &VPath,
+) -> Result<Option<StepAttempt>> {
+    if let Some(doubt) = ctx.doubt.get() {
+        if let Some(reason) = doubt.about_link(&ctx.plan, step_index, dest).await {
+            return not_replaced(ctx, reason).map(Some);
+        }
+        ctx.guard
+            .check_paths(&*ctx.fs, &[dest], Freshness::Now)
+            .await?;
+    }
+    Ok(None)
+}
+
 /// Forces `dest` to be replaced with a hardlink to `source` -- there is no
 /// atomic "link-over-destination" primitive (unlike `rename`'s
 /// `RENAME_EXCHANGE`/plain-replace semantics), so this necessarily removes
 /// `dest` first, non-atomically, before linking.
+///
+/// Not if that can be the link's source itself ([`not_its_own_source`]).
 async fn replace_link(
     ctx: &ExecutorContext,
     step_index: u32,
     source: &VPath,
     dest: &VPath,
 ) -> Result<StepAttempt> {
+    if let Some(ended) = not_its_own_source(ctx, step_index, dest).await? {
+        return Ok(ended);
+    }
     replacing(ctx, dest, |occupied| async move {
         if occupied {
             ctx.fs.remove(dest, RemoveKind::File).await?;
@@ -4809,7 +4921,10 @@ async fn symlink_step(
     let attempt = match publishing(
         ctx,
         step_index,
-        Identity::After(link_path),
+        Identity::After {
+            at: link_path,
+            kind: EntryKind::Symlink,
+        },
         ctx.fs.symlink(target, link_path),
     )
     .await
@@ -4889,6 +5004,9 @@ async fn replace_symlink(
     target: &str,
     link_path: &VPath,
 ) -> Result<StepAttempt> {
+    if let Some(ended) = not_its_own_source(ctx, step_index, link_path).await? {
+        return Ok(ended);
+    }
     replacing(ctx, link_path, |occupied| async move {
         if occupied {
             ctx.fs.remove(link_path, RemoveKind::File).await?;
@@ -4896,7 +5014,10 @@ async fn replace_symlink(
         publishing(
             ctx,
             step_index,
-            Identity::After(link_path),
+            Identity::After {
+                at: link_path,
+                kind: EntryKind::Symlink,
+            },
             ctx.fs.symlink(target, link_path),
         )
         .await?;
@@ -4919,7 +5040,10 @@ async fn symlink_to_alternate(
     match publishing(
         ctx,
         step_index,
-        Identity::After(alt),
+        Identity::After {
+            at: alt,
+            kind: EntryKind::Symlink,
+        },
         ctx.fs.symlink(target, alt),
     )
     .await
@@ -5728,7 +5852,10 @@ async fn copy_file_step(
                 }
             }
         };
-        ctx.folders.published(&published_at, answers_for, &answer);
+        let on = answers_for;
+        ctx.folders
+            .published(&*ctx.fs, &published_at, on, &answer)
+            .await;
         if let Err(e) = answer {
             // Same as the per-file path below: reported, never retried (a
             // redo would only collide with the file just published). The
@@ -5750,7 +5877,10 @@ async fn copy_file_step(
             // Writing, not stalled, for the progress estimate.
             let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
             let made = make_published_durable(ctx, &published_at).await;
-            ctx.folders.published(&published_at, answers_for, &made);
+            let on = answers_for;
+            ctx.folders
+                .published(&*ctx.fs, &published_at, on, &made)
+                .await;
             made
         }
     {
@@ -6148,6 +6278,23 @@ impl JournalHandle {
         JournalHandle { tx }
     }
 
+    /// For [`Watched`]. It does not keep the writer going: a flush that
+    /// overran, and holds the backend, can take longer than the job.
+    fn tell_of_drives(&self) -> crate::drives::Tell {
+        let tx = self.tx.downgrade();
+        Box::new(move |mount| {
+            let journal = tx.upgrade().map(|tx| JournalHandle { tx });
+            Box::pin(async move {
+                let Some(journal) = journal else {
+                    return false;
+                };
+                // One that cannot be written fails the job by itself.
+                let record = JournalRecord::DriveFailed { mount };
+                journal.append(record).await.is_ok()
+            })
+        })
+    }
+
     /// Appends `record` and returns once it is durable.
     async fn append(&self, record: JournalRecord) -> Result<()> {
         self.append_all(vec![record]).await
@@ -6229,6 +6376,11 @@ fn journal_failpoints(records: &[JournalRecord], moment: JournalMoment) {
                 "journal.withdrawing.before_write",
                 "journal.withdrawing.after_fsync",
                 u64::from(*step_index),
+            ),
+            JournalRecord::DriveFailed { .. } => (
+                "journal.drive_failed.before_write",
+                "journal.drive_failed.after_fsync",
+                0,
             ),
             JournalRecord::JobFinished { .. } => (
                 "journal.job_finished.before_write",
@@ -6563,6 +6715,9 @@ mod tests {
         async fn sync(&self, p: &VPath) -> Result<()> {
             self.inner.sync(p).await
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     /// A read handle backed by an in-memory `tokio::io::DuplexStream`
@@ -6694,6 +6849,9 @@ mod tests {
         ) -> Result<duet_vfs::CopyOutcome> {
             Ok(duet_vfs::CopyOutcome::Unsupported)
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     /// A `FileSystem` test double wrapping a real [`LocalFs`], whose
@@ -6799,6 +6957,9 @@ mod tests {
         ) -> Result<duet_vfs::CopyOutcome> {
             Ok(duet_vfs::CopyOutcome::Unsupported)
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     /// A `FileSystem` test double wrapping a real [`LocalFs`], whose
@@ -6900,6 +7061,9 @@ mod tests {
         ) -> Result<duet_vfs::CopyOutcome> {
             Ok(duet_vfs::CopyOutcome::Unsupported)
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6937,6 +7101,54 @@ mod tests {
             "2 failures + 1 real attempt"
         );
         assert_eq!(std::fs::read(dst.path().join("a.txt")).unwrap(), b"hello");
+    }
+
+    /// Whoever says there is no memory has waited for it already: once is
+    /// enough. The file is reported, not passed over, and stays where it
+    /// is; the next one is copied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lack_of_memory_fails_the_file_at_once_and_says_so() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(src.path().join(name), b"hello").unwrap();
+        }
+        let open_read_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let fs: Arc<dyn FileSystem> = Arc::new(FlakyFs {
+            inner: LocalFs,
+            remaining_failures: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            fail_kind: ErrorKind::Memory,
+            open_read_calls: Arc::clone(&open_read_calls),
+        });
+        let copy = |name: &str| Step::CopyFile {
+            source: vpath_for(&src.path().join(name)),
+            dest: vpath_for(&dst.path().join(name)),
+            size: 5,
+            conflict: None,
+        };
+        let plan = Plan::new(vec![copy("a.txt"), copy("b.txt")], PlanOptions::default());
+
+        let (report, events) = run(fs, plan, state.path(), 1).await;
+
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.errors[0].kind, ErrorKind::Memory);
+        // Either copy may be the first to open its file.
+        let (failed, copied) = match report.errors[0].step_index {
+            0 => ("a.txt", "b.txt"),
+            _ => ("b.txt", "a.txt"),
+        };
+        assert!(report.errors[0].message.contains("injected failure"));
+        assert_eq!(report.files_completed, 1, "only the other one");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, JobEvent::StepSkipped { .. }))
+        );
+        assert_eq!(open_read_calls.load(Ordering::SeqCst), 2, "one try each");
+        assert!(src.path().join(failed).exists());
+        assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dst.path().join(copied)).unwrap(), b"hello");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7373,6 +7585,45 @@ mod tests {
         // Every step that got an Intent but no Completion should show up
         // as incomplete -- consistent with the cancellation having landed
         // mid-flight rather than between two fully-journaled steps.
+    }
+
+    /// A job that no crash could be recovered from does not begin: it ends, once,
+    /// and says why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_whose_journal_takes_nothing_fails_without_having_started() {
+        let state = TempDir::new().unwrap();
+        let made = state.path().join("made");
+        let step = Step::CreateDir {
+            dest: vpath_for(&made),
+            mode: None,
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report = execute(
+            Arc::new(LocalFs),
+            JobIdT(1),
+            JobKind::CreateDir,
+            Plan::new(vec![step], PlanOptions::default()),
+            Journal::that_cannot_be_written(JobIdT(1), state.path()),
+            1,
+            tx,
+            ExecutionControl::new(),
+            None,
+        )
+        .await;
+        assert!(report.errors[0].message.contains("JobStarted"));
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            [JobEvent::Finished {
+                job_id: JobIdT(1),
+                outcome: JobOutcome::Failed,
+                report,
+            }]
+        );
+        assert!(!made.exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8826,6 +9077,9 @@ mod tests {
             ) -> Result<duet_vfs::CopyOutcome> {
                 self.inner.server_side_copy(from, to, on_progress).await
             }
+            async fn journal_is_certain(&self, p: &VPath) -> bool {
+                LocalFs.journal_is_certain(p).await
+            }
         }
 
         let src = TempDir::new().unwrap();
@@ -9486,6 +9740,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            doubt: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -10036,6 +10291,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            doubt: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -10274,6 +10530,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            doubt: Arc::default(),
             sources: Arc::default(),
         };
         let mut report = JobReport::default();
@@ -10979,6 +11236,9 @@ mod tests {
                     fake_pending: Arc::clone(&self.fake_pending),
                 }))),
                 other => {
+                    if matches!(other, Ok(None)) {
+                        self.refused_handles.fetch_add(1, Ordering::SeqCst);
+                    }
                     self.live_handles.fetch_sub(1, Ordering::SeqCst);
                     other
                 }
@@ -11010,6 +11270,31 @@ mod tests {
             }
             LocalFs.sync_fs(p).await
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
+    }
+
+    /// A folder where copies can share flushes at all, for the tests about
+    /// that. The usual place for temporary files is not one everywhere: a
+    /// virtual machine's can be a ramfs, and there each copy is flushed on
+    /// its own, as it should be. `None`, said aloud: the test is skipped.
+    async fn dir_with_syncfs() -> Option<TempDir> {
+        for dir in [TempDir::new(), TempDir::new_in("/dev/shm")] {
+            if let Ok(dir) = dir
+                && let Ok(duet_vfs::SyncFsOutcome::Synced { .. }) =
+                    LocalFs.sync_fs(&vpath_for(dir.path())).await
+            {
+                return Some(dir);
+            }
+        }
+        eprintln!(
+            "skipping {}: no syncfs that Duet relies on, neither in {} nor in /dev/shm (a \
+             ramfs, or Linux before 5.8)",
+            std::thread::current().name().unwrap_or("a test"),
+            std::env::temp_dir().display()
+        );
+        None
     }
 
     fn small_files(dir: &Path, n: usize) -> Vec<PathBuf> {
@@ -11051,7 +11336,9 @@ mod tests {
         const FILES: usize = 600;
         let src = TempDir::new().unwrap();
         let sources = small_files(src.path(), FILES);
-        let dst = TempDir::new().unwrap();
+        let Some(dst) = dir_with_syncfs().await else {
+            return;
+        };
         let state = TempDir::new().unwrap();
         // As `main` does. At the usual soft limit of 1024 fewer files than
         // this copies get a handle of their own, and the rest are, rightly,
@@ -11061,6 +11348,7 @@ mod tests {
         let fs = FlushFs::new(&copied_into);
         let flushes = Arc::clone(&fs.flushes);
         let per_path = Arc::clone(&fs.per_path_syncs);
+        let refused = Arc::clone(&fs.refused_handles);
         let fs: Arc<dyn FileSystem> = Arc::new(fs);
         let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
         assert_eq!(plan.options.durability, Durability::Batched);
@@ -11085,7 +11373,14 @@ mod tests {
             "{} flushes for {FILES} files: the copies are not sharing flushes",
             flushes.len()
         );
-        assert_eq!(per_path.load(Ordering::SeqCst), 0, "syncfs was available");
+        // After the shared flush each file is asked through its descriptor.
+        // Where a process may have few of them open (1024: 256 for this), the
+        // others are by path.
+        assert_eq!(
+            per_path.load(Ordering::SeqCst),
+            refused.load(Ordering::SeqCst),
+            "syncfs was available"
+        );
         for record in journal_records(state.path()) {
             let JournalRecord::Completion {
                 step_index,
@@ -11118,7 +11413,9 @@ mod tests {
         const FILES: usize = 40;
         let src = TempDir::new().unwrap();
         small_files(src.path(), FILES);
-        let dst = TempDir::new().unwrap();
+        let Some(dst) = dir_with_syncfs().await else {
+            return;
+        };
         let state = TempDir::new().unwrap();
         let copied_into = dst.path().join(src.path().file_name().unwrap());
         std::fs::create_dir(&copied_into).unwrap();
@@ -11890,6 +12187,9 @@ mod tests {
             }
             LocalFs.confirm_flushed(p).await
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     /// A per-file context over `fs` for running one step directly, and its
@@ -11920,6 +12220,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            doubt: Arc::default(),
             sources: Arc::default(),
         };
         (ctx, counters)
@@ -12365,11 +12666,10 @@ mod tests {
     /// nothing: the job ends).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancel_during_the_entry_sync_returns_the_counters() {
-        let (src, dst, state) = (
-            TempDir::new().unwrap(),
-            TempDir::new().unwrap(),
-            TempDir::new().unwrap(),
-        );
+        let (src, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let Some(dst) = dir_with_syncfs().await else {
+            return;
+        };
         let step = large_copy_step(src.path(), dst.path());
         let mut fs = FlushFs::new(dst.path());
         // The content's flush passes; the entry's does not return.
@@ -12835,7 +13135,9 @@ mod tests {
         const FILES: usize = 20;
         let src = TempDir::new().unwrap();
         let sources = small_files(src.path(), FILES);
-        let dst = TempDir::new().unwrap();
+        let Some(dst) = dir_with_syncfs().await else {
+            return;
+        };
         let state = TempDir::new().unwrap();
         let copied_into = dst.path().join(src.path().file_name().unwrap());
         let mut fs = FlushFs::new(&copied_into);
@@ -12919,7 +13221,7 @@ mod tests {
         let reports = crate::journal::JournalReader::scan(state.path()).unwrap();
         let report = reports.into_iter().next().expect("the job's journal");
         assert!(report.needs_attention());
-        let resume = crate::recovery::prepare_resume(&LocalFs, &report)
+        let resume = crate::recovery::prepare_resume(&LocalFs, &report, state.path())
             .await
             .unwrap();
         let mut redone: Vec<String> = resume
