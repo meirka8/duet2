@@ -70,7 +70,10 @@ impl Formats {
             .with(crate::zip::ZipFormat)
             .with(crate::tar::TarFormat::default())
             .with(crate::deb::DebFormat::default())
+            .with(crate::rpm::RpmFormat::default())
             .with(crate::iso::IsoFormat);
+        #[cfg(feature = "cab")]
+        let formats = formats.with(crate::cab::CabFormat::default());
         #[cfg(feature = "sevenz")]
         let formats = formats.with(crate::sevenz::SevenZFormat::default());
         formats
