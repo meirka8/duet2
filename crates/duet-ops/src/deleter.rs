@@ -229,13 +229,25 @@ async fn plan_trash_delete(
             Step::Rename { dest, .. } => dest.parent(),
             _ => None,
         };
-        if let Some(folder) = written
-            && !roots.iter().any(|r| r.path == folder)
-        {
+        let drive = match step {
+            Step::WriteTrashInfo { info_path: p, .. } | Step::Rename { dest: p, .. } => {
+                crate::trash_restore::drive_root(p)
+            }
+            _ => None,
+        };
+        let Some(folder) = drive.or(written) else {
+            continue;
+        };
+        // Also the folder the files are deleted from, if it is the drive's
+        // top folder: a resume waits for a destination, not for a source.
+        if let Some(root) = roots.iter_mut().find(|r| r.path == folder) {
+            root.role = crate::AnchorRole::Destination;
+        } else {
             roots.push(crate::JobRoot {
                 path: folder,
                 role: crate::AnchorRole::Destination,
                 identity: None,
+                born: None,
             });
         }
     }

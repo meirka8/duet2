@@ -12,6 +12,13 @@
 #       lazily by the kernel after mounting (whose background writes would
 #       otherwise land in the middle of a test).
 #   loop-down   <mountpoint>
+#   ntfs-up     <image> <mountpoint> <size-mb>
+#       A small NTFS filesystem in an image file, mounted with ntfs-3g (a
+#       FUSE driver) for the caller. Taken down with loop-down.
+#   ntfs-ignore-case-up <image> <mountpoint> <size-mb>
+#       The same with lowntfs-3g, where case does not count.
+#   fat-up      <image> <mountpoint> <size-mb> <vfat|exfat>
+#       The same with the kernel's FAT or exFAT driver.
 #
 #   flakey-up   <name> <image> <mountpoint> <size-mb>
 #       The same, but through a device-mapper `flakey` target, so the
@@ -19,6 +26,9 @@
 #   flakey-up-extjournal <name> <image> <journal-image> <mountpoint> <size-mb>
 #       The same, with the ext4 journal on a separate, healthy loop device:
 #       the data device can then fail writes without the journal aborting.
+#   flakey-up-vfat <name> <image> <mountpoint> <size-mb>
+#       The same as flakey-up with FAT32, as on a memory stick: no journal,
+#       and nothing that says a flush failed after the first one that did.
 #   flakey-mode <name> allow|drop|error|error_writes
 #       allow  normal operation
 #       drop   every write from now on is silently discarded -- what a
@@ -86,6 +96,28 @@ loop-up)
     mount -o loop "$image" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
     ;;
+ntfs-up)
+    image=$1; mnt=$2; size_mb=$3
+    make_image "$image" "$size_mb"
+    mkfs.ntfs -q -F "$image" >/dev/null 2>&1 || die "mkfs.ntfs failed"
+    mkdir -p "$mnt"
+    ntfs-3g "$image" "$mnt" -o "uid=$owner_uid,gid=$owner_gid"
+    ;;
+ntfs-ignore-case-up)
+    image=$1; mnt=$2; size_mb=$3
+    make_image "$image" "$size_mb"
+    mkfs.ntfs -q -F "$image" >/dev/null 2>&1 || die "mkfs.ntfs failed"
+    mkdir -p "$mnt"
+    lowntfs-3g "$image" "$mnt" -o "uid=$owner_uid,gid=$owner_gid,ignore_case"
+    ;;
+fat-up)
+    image=$1; mnt=$2; size_mb=$3; kind=$4
+    case $kind in vfat|exfat) ;; *) die "not a FAT filesystem: $kind" ;; esac
+    make_image "$image" "$size_mb"
+    "mkfs.$kind" "$image" >/dev/null || die "mkfs.$kind failed"
+    mkdir -p "$mnt"
+    mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid" "$image" "$mnt"
+    ;;
 loop-down)
     mnt=$1
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
@@ -128,6 +160,26 @@ flakey-up-extjournal)
     mount "/dev/mapper/$name" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
     ;;
+flakey-up-vfat)
+    name=$1; image=$2; mnt=$3; size_mb=$4
+    check_name "$name"
+    command -v mkfs.vfat >/dev/null || die "mkfs.vfat is not available (try: apt-get install dosfstools)"
+    modprobe dm-flakey 2>/dev/null || true
+    dmsetup targets | grep -q '^flakey' \
+        || die "the dm-flakey target is not available (try: apt-get install linux-modules-extra-\$(uname -r))"
+    make_image "$image" "$size_mb"
+    loopdev=$(losetup --find --show "$image")
+    sectors=$(blockdev --getsz "$loopdev")
+    mkdir -p "$state_dir"
+    printf '%s %s\n' "$loopdev" "$sectors" > "$state_dir/$name"
+    dmsetup create "$name" --table "$(allow_table "$sectors" "$loopdev")"
+    # Small clusters, so that 64 MB is enough for FAT32.
+    mkfs.vfat -F 32 -s 1 "/dev/mapper/$name" >/dev/null
+    mkdir -p "$mnt"
+    # FAT has no owners: the mount says who may write.
+    mount -t vfat -o "uid=$owner_uid,gid=$owner_gid" "/dev/mapper/$name" "$mnt"
+    echo "uid=$owner_uid,gid=$owner_gid" > "$state_dir/$name.vfat"
+    ;;
 flakey-mode)
     name=$1; mode=$2
     check_name "$name"
@@ -146,6 +198,11 @@ flakey-remount)
     read -r loopdev sectors jloop < "$state_dir/$name"
     umount "$mnt" 2>/dev/null || umount -l "$mnt"
     load_table "$name" "$(allow_table "$sectors" "$loopdev")"
+    if [ -f "$state_dir/$name.vfat" ]; then
+        # As a desktop mounts a stick that is plugged in again: no repair.
+        mount -t vfat -o "$(cat "$state_dir/$name.vfat")" "/dev/mapper/$name" "$mnt"
+        exit 0
+    fi
     # A filesystem that saw I/O errors is flagged; let e2fsck replay the
     # journal and clear the flag the way a boot would, then mount.
     if [ -n "${jloop:-}" ]; then
@@ -164,7 +221,7 @@ flakey-down)
         dmsetup remove --retry "$name" 2>/dev/null || dmsetup remove --force "$name" 2>/dev/null || true
         losetup -d "$loopdev" 2>/dev/null || true
         if [ -n "${jloop:-}" ]; then losetup -d "$jloop" 2>/dev/null || true; fi
-        rm -f "$state_dir/$name"
+        rm -f "$state_dir/$name" "$state_dir/$name.vfat"
     fi
     ;;
 bind-up)
@@ -180,6 +237,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
     ;;
 esac

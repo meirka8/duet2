@@ -166,7 +166,12 @@ struct FlakeyFs {
 
 impl FlakeyFs {
     fn new(size_mb: u32) -> FlakeyFs {
-        FlakeyFs::create(size_mb, false)
+        FlakeyFs::create(size_mb, "flakey-up")
+    }
+
+    /// The same with FAT32: a memory stick.
+    fn vfat(size_mb: u32) -> FlakeyFs {
+        FlakeyFs::create(size_mb, "flakey-up-vfat")
     }
 
     /// The same, with the `ext4` journal on a separate, healthy device:
@@ -174,10 +179,10 @@ impl FlakeyFs {
     /// and the filesystem going read-only -- the case where a failed
     /// writeback is reported only through the writeback error mechanism.
     fn with_external_journal(size_mb: u32) -> FlakeyFs {
-        FlakeyFs::create(size_mb, true)
+        FlakeyFs::create(size_mb, "flakey-up-extjournal")
     }
 
-    fn create(size_mb: u32, external_journal: bool) -> FlakeyFs {
+    fn create(size_mb: u32, verb: &str) -> FlakeyFs {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let scratch = scratch();
         let name = format!(
@@ -189,24 +194,12 @@ impl FlakeyFs {
         let journal = scratch.path().join("journal.img");
         let mnt = scratch.path().join("mnt");
         let size = size_mb.to_string();
-        if external_journal {
-            device(&[
-                "flakey-up-extjournal",
-                &name,
-                image.to_str().unwrap(),
-                journal.to_str().unwrap(),
-                mnt.to_str().unwrap(),
-                &size,
-            ]);
-        } else {
-            device(&[
-                "flakey-up",
-                &name,
-                image.to_str().unwrap(),
-                mnt.to_str().unwrap(),
-                &size,
-            ]);
+        let mut args = vec![verb, &name, image.to_str().unwrap()];
+        if verb == "flakey-up-extjournal" {
+            args.push(journal.to_str().unwrap());
         }
+        args.extend([mnt.to_str().unwrap(), &size]);
+        device(&args);
         FlakeyFs {
             _scratch: scratch,
             name,
@@ -300,6 +293,210 @@ fn loop_device_a_journal_that_fills_up_mid_job_stops_the_job_cleanly_and_resumes
         "journal_filling_up_mid_job_stops_cleanly_and_resumes",
         &fs.mnt,
     );
+}
+
+/// Whether `tool` is there; if not, the case is skipped, unless
+/// `DUET_REQUIRE_DRIVE_TOOLS=1` (set in CI) says that it must run.
+#[track_caller]
+fn installed(tool: &str) -> bool {
+    let found = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+        .iter()
+        .any(|dir| Path::new(dir).join(tool).exists());
+    let required = std::env::var_os("DUET_REQUIRE_DRIVE_TOOLS").is_some_and(|v| v == "1");
+    assert!(
+        found || !required,
+        "DUET_REQUIRE_DRIVE_TOOLS=1 but {tool} is not installed"
+    );
+    found
+}
+
+/// Every kind of job on a real NTFS filesystem mounted with ntfs-3g, which
+/// refuses `renameat2`'s flags: before the fallback every copy there failed
+/// at its last step. Skipped where ntfs-3g is not installed; the same cases
+/// run everywhere against `LocalFs` told to act like it
+/// (`no_rename_flags`).
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ntfs_3g_every_kind_of_job_works() {
+    if !installed("ntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: ntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let scratch = scratch();
+    let image = scratch.path().join("fs.img");
+    let mnt = scratch.path().join("mnt");
+    device(&[
+        "ntfs-up",
+        image.to_str().unwrap(),
+        mnt.to_str().unwrap(),
+        "128",
+    ]);
+    // Unmounted on drop, like any other.
+    let fs = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+    // The premise: a flag is refused, a plain rename is not.
+    let (a, b) = (fs.mnt.join("a"), fs.mnt.join("b"));
+    std::fs::write(&a, b"a").unwrap();
+    let cwd = rustix::fs::CWD;
+    let flag = rustix::fs::RenameFlags::NOREPLACE;
+    let refused = rustix::fs::renameat_with(cwd, &a, cwd, &b, flag);
+    assert_eq!(refused, Err(rustix::io::Errno::INVAL));
+    std::fs::remove_file(&a).unwrap();
+    crate::no_rename_flags::run_all(&fs.mnt);
+    crate::drive_trash::run_hostile_trash(&fs.mnt);
+}
+
+/// The trash of a drive that is pulled out before the job got to it, with the
+/// file in the drive's top folder, which then is the job's only folder: a
+/// resume waits, also when the mount point is gone as well.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn trashing_from_a_drives_top_folder_waits_for_the_drive() {
+    let world = World::new();
+    let fs = LoopFs::new(16);
+    let file = fs.mnt.join("file");
+    std::fs::write(&file, b"mine").unwrap();
+    let (plan, entry) = crate::drive_trash::plan_trashing(&file, &world.state);
+    assert!(entry.content_path.starts_with(&fs.mnt), "{entry:?}");
+    let kind = JobKind::Delete { permanent: false };
+    let report = crate::drive_trash::interrupted(kind, plan);
+    assert!(block_on(duet_ops::prepare_resume(&LocalFs, &report)).is_ok());
+    device(&["loop-down", fs.mnt.to_str().unwrap()]);
+    assert!(!file.exists());
+    crate::drive_trash::assert_waits_for_the_drive(&report);
+    std::fs::remove_dir(&fs.mnt).unwrap();
+    crate::drive_trash::assert_waits_for_the_drive(&report);
+    std::fs::create_dir(&fs.mnt).unwrap();
+}
+
+/// lowntfs-3g with `ignore_case`, where `a.txt` and `A.txt` are one entry
+/// that may count two links (a short name): F2 from one to the other, told
+/// to overwrite, must not call it a second hard link to delete, and must not
+/// claim to have done what it has not.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn lowntfs_3g_another_case_is_not_another_file() {
+    if !installed("lowntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: lowntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let scratch = scratch();
+    let image = scratch.path().join("fs.img");
+    let mnt = scratch.path().join("mnt");
+    device(&[
+        "ntfs-ignore-case-up",
+        image.to_str().unwrap(),
+        mnt.to_str().unwrap(),
+        "64",
+    ]);
+    let fs = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+    for name in ["a.txt", "a rather long name.txt"] {
+        let (from, to) = (fs.mnt.join(name), fs.mnt.join(name.to_uppercase()));
+        std::fs::write(&from, b"mine").unwrap();
+        let options = PlanOptions {
+            default_conflict: duet_ops::ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let step = Step::Rename {
+            source: vp(&from),
+            dest: vp(&to),
+            conflict: Some(duet_ops::ConflictPolicy::Overwrite),
+            depends_on: None,
+        };
+        let state = World::new();
+        let report = crate::harness::run_job(
+            std::sync::Arc::new(LocalFs),
+            &state.state,
+            JOB,
+            JobKind::Move,
+            duet_ops::Plan::new(vec![step], options),
+            1,
+        );
+        let names: Vec<_> = std::fs::read_dir(&fs.mnt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        eprintln!("{name}: {names:?} {report:?}");
+        assert_eq!(names.len(), 1, "{names:?}");
+        let renamed = names[0] == to.file_name().unwrap();
+        let said = format!("{:?} {:?}", report.errors, report.skipped);
+        assert_eq!(
+            report.errors.is_empty() && report.skipped.is_empty(),
+            renamed
+        );
+        assert!(!said.contains("delete one"), "{said}");
+        assert_eq!(std::fs::read(&from).unwrap(), b"mine");
+        std::fs::remove_file(&from).unwrap();
+    }
+}
+
+/// The trash of an ext4 drive: made, used again, listed; and one that
+/// somebody prepared.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ext4_trash_works_and_a_prepared_one_reaches_nothing() {
+    let fs = LoopFs::new(64);
+    crate::drive_trash::run_trash_twice(&fs.mnt);
+    crate::drive_trash::run_hostile_trash(&fs.mnt);
+    // Swapped in where Duet's own trash was: refused, and nothing outside
+    // gets another mode.
+    let world = World::new();
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    let before = mode(&world.root);
+    let trash = fs
+        .mnt
+        .join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
+    std::fs::remove_dir(trash.join("files")).unwrap();
+    std::os::unix::fs::symlink(&world.root, trash.join("files")).unwrap();
+    std::fs::write(fs.mnt.join("f"), b"f").unwrap();
+    let mode_home = duet_ops::DeleteMode::Trash {
+        data_home: vp(&world.state),
+    };
+    let planned = block_on(duet_ops::plan_delete(
+        &LocalFs,
+        &[vp(&fs.mnt.join("f"))],
+        mode_home,
+        PlanOptions::default(),
+        &duet_ops::CancelToken::new(),
+    ));
+    assert!(planned.is_err(), "{planned:?}");
+    assert_eq!(mode(&world.root), before);
+    assert!(fs.mnt.join("f").exists());
+}
+
+/// The trash of a drive that keeps no permissions and ignores `chmod`:
+/// used a second time and listed, though it cannot be made private.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_trash_works_more_than_once() {
+    for kind in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{kind}")) {
+            eprintln!("skipped: mkfs.{kind} is not installed");
+            continue;
+        }
+        let scratch = scratch();
+        let image = scratch.path().join("fs.img");
+        let mnt = scratch.path().join("mnt");
+        device(&[
+            "fat-up",
+            image.to_str().unwrap(),
+            mnt.to_str().unwrap(),
+            "64",
+            kind,
+        ]);
+        let fs = LoopFs {
+            _scratch: scratch,
+            mnt,
+        };
+        eprintln!("case {kind}");
+        crate::drive_trash::run_trash_twice(&fs.mnt);
+    }
 }
 
 /// Reads `path` as the device has it, not as the page cache does: a page
@@ -694,10 +891,111 @@ fn assert_every_file_survives(before: &Tree, world: &World, dst: &Path, context:
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_device_disappearing_mid_move_loses_no_file() {
-    // The device goes away before the job starts (0), and at three
-    // different depths into it.
+    device_disappears_mid_move(|| FlakeyFs::new(64), true);
+}
+
+/// The same with a FAT32 memory stick. FAT keeps a file's size and first
+/// block in its directory entry and writes an empty one on a rename, does
+/// not commit a new folder with the files in it, and forgets a failed
+/// flush once it was reported: until 2026-12-24 every run of this lost
+/// files.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_memory_stick_disappearing_mid_move_loses_no_file() {
+    device_disappears_mid_move(|| FlakeyFs::vfat(64), false);
+}
+
+/// The kernel behaviour both tests above meet by chance, met on purpose:
+/// a file is renamed, the device goes, and *another* flush is told so. The
+/// next flush of the same folder finds nothing left to wait for, and on
+/// `ext4` succeeds. Asked whether the new name is durable, `LocalFs` must
+/// still say no.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_a_flush_answered_from_a_failed_commit_is_not_believed() {
+    for fs in [FlakeyFs::new(64), FlakeyFs::vfat(64)] {
+        let (staged, published) = (fs.mnt.join("staged"), fs.mnt.join("published"));
+        write_file(&staged, &pattern(77, 64 * 1024));
+        std::fs::File::open(&staged).unwrap().sync_all().unwrap();
+        fs.settle();
+        std::fs::rename(&staged, &published).unwrap();
+        fs.mode("error");
+        let flush = || std::fs::File::open(&fs.mnt).unwrap().sync_all();
+        let first = flush();
+        assert!(
+            first.is_err(),
+            "the device was not gone: this proves nothing"
+        );
+        println!("the next flush of the folder answers {:?}", flush());
+        let answer = block_on(LocalFs.sync_published(&vp(&published)));
+        assert!(
+            answer.is_err(),
+            "a name that never reached the device was called durable"
+        );
+    }
+}
+
+/// A rename on FAT writes the new name into another sector than the old one
+/// was in, or not, depending on what else is in the folder. Whichever it
+/// is: once `LocalFs` calls the name durable, a stick pulled out has the
+/// file under that name and no other. (A folder's `fsync` alone left it
+/// under the scratch name.)
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_a_name_called_durable_on_a_stick_is_the_only_one_there() {
+    let fs = FlakeyFs::vfat(64);
+    for others in 0..10 {
+        let dir = fs.mnt.join(format!("d{others}"));
+        let staged = dir.join(".duet-partial-1391-1798140469389940969-0-f39.bin");
+        let published = dir.join("a rather long name, over several slots.bin");
+        let content = pattern(79, 64 * 1024);
+        write_file(&staged, &content);
+        for i in 0..others {
+            write_file(&dir.join(format!("P{i}")), b"");
+        }
+        assert!(Command::new("sync").status().unwrap().success());
+        std::fs::rename(&staged, &published).unwrap();
+        block_on(LocalFs.sync_published(&vp(&published))).unwrap();
+        fs.mode("error");
+        fs.remount();
+        assert_eq!(
+            std::fs::read(&published).ok().as_ref(),
+            Some(&content),
+            "with {others} other files in the folder"
+        );
+        assert!(!staged.exists(), "with {others} other files in the folder");
+    }
+}
+
+/// [`assert_every_file_survives`] for [`move_onto`]'s files on a
+/// filesystem without a journal: every one is whole at its source or at
+/// its destination. There, a file that was being written or flushed when
+/// the device went -- a scratch file, or one that had just got its final
+/// name -- can come back with a broken block chain, which reads as an error
+/// (and cannot even be removed). That is a file which is not there; what
+/// must hold is that it is never the only copy.
+#[track_caller]
+fn assert_every_file_is_whole_somewhere(world: &World, dst: &Path, context: &str) {
+    for i in 0..40u64 {
+        let name = format!("src/d{}/f{i:02}.bin", i % 4);
+        let content = pattern(700 + i, 256 * 1024);
+        let whole = |root: &Path| std::fs::read(root.join(&name)).is_ok_and(|got| got == content);
+        assert!(
+            whole(&world.root) || whole(dst),
+            "{context}: {name} is whole at neither its source (there: {}) nor its destination \
+             (there: {})",
+            world.root.join(&name).exists(),
+            dst.join(&name).exists()
+        );
+    }
+}
+
+/// Moves files onto the device `make` creates and takes it away before the
+/// job starts (0) and at three different depths into it. `journal`: whether
+/// its filesystem has one, and so must come back with every file readable.
+fn device_disappears_mid_move(make: impl Fn() -> FlakeyFs, journal: bool) {
     for records in [0, 20, 60, 120] {
-        let fs = FlakeyFs::new(64);
+        let fs = make();
         let world = World::new();
         let (scenario, dst) = move_onto(&world, &fs.mnt);
         fs.settle();
@@ -724,7 +1022,11 @@ fn dm_error_device_disappearing_mid_move_loses_no_file() {
         // With the device still gone: nothing that was at the source and
         // is no longer there may be missing from the page cache's view.
         fs.remount();
-        assert_every_file_survives(&before, &world, &dst, &context);
+        if journal {
+            assert_every_file_survives(&before, &world, &dst, &context);
+        } else {
+            assert_every_file_is_whole_somewhere(&world, &dst, &context);
+        }
         // A job that lost its device must not have reported a clean
         // finish unless everything really arrived.
         if report.errors.is_empty() && report.skipped.is_empty() {

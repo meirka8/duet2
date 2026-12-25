@@ -122,10 +122,11 @@
 use std::collections::HashSet;
 use std::ffi::c_char;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use rustix::fs::{self, AtFlags, CWD, FileType, Mode};
+use rustix::fs::{self, AtFlags, CWD, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 /// Tracks trash-content destinations already claimed by an earlier
@@ -188,17 +189,18 @@ pub enum TrashError {
     /// at all, e.g. This is a genuine, surfaced failure per this
     /// codebase's "no silent failure" convention (never silently falls
     /// back to copying into the home trash instead).
-    NoUsableTrash { topdir: PathBuf },
+    /// `reason` is why method 2, the one that can be created, was not.
+    NoUsableTrash { topdir: PathBuf, reason: String },
 }
 
 impl std::fmt::Display for TrashError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TrashError::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            TrashError::NoUsableTrash { topdir } => write!(
+            TrashError::NoUsableTrash { topdir, reason } => write!(
                 f,
                 "{}: no usable trash directory (neither .Trash/$uid with the sticky bit set \
-                 nor .Trash-$uid could be used)",
+                 nor .Trash-$uid could be used): {reason}",
                 topdir.display()
             ),
         }
@@ -371,7 +373,8 @@ fn resolve_trash_location(
             topdir: Some(topdir),
         });
     }
-    Err(TrashError::NoUsableTrash { topdir })
+    let reason = why_method_two_failed(&topdir, uid);
+    Err(TrashError::NoUsableTrash { topdir, reason })
 }
 
 /// Walks up from `path`'s parent directory, comparing `st_dev` to `path`'s
@@ -422,19 +425,66 @@ fn dev_of(path: &Path) -> io::Result<u64> {
 /// [`find_existing_safe_trash_root`] (the read side's "must already exist"
 /// variant) so the sticky-bit/symlink/ownership safety logic itself lives
 /// in exactly one place.
-fn is_safe_trash_root_dir(st: &fs::Stat, uid: u32) -> bool {
+///
+/// Where the filesystem keeps no modes, `chmod` cannot make a folder
+/// private: every folder of an NTFS or FAT drive looks like the drive's top
+/// folder, `.Trash-$uid` included, right after Duet itself made it. There
+/// (`others_at_top`, from [`others_mode_at_top`]) a trash no more open than
+/// the drive is as private as anything on it.
+fn is_safe_trash_root_dir(st: &fs::Stat, uid: u32, others_at_top: Option<u32>) -> bool {
     FileType::from_raw_mode(st.st_mode) == FileType::Directory
         && st.st_uid == uid
-        && st.st_mode & 0o077 == 0
+        && st.st_mode & 0o077 & !others_at_top.unwrap_or(0) == 0
+}
+
+/// The group's and others' permissions on `topdir`, if its filesystem may be
+/// one that keeps no modes; `None` where a mode means what it says.
+fn others_mode_at_top(topdir: &Path) -> Option<u32> {
+    if !may_keep_no_modes(topdir) {
+        return None;
+    }
+    others_mode(topdir)
+}
+
+/// Follows a symlink: a drive may be reached through one, whose own mode is
+/// always 0777.
+fn others_mode(topdir: &Path) -> Option<u32> {
+    let st = fs::statat(CWD, topdir, AtFlags::empty()).ok()?;
+    Some(st.st_mode & 0o077)
+}
+
+/// FAT, exFAT, NTFS (the kernel's drivers), and FUSE, behind which ntfs-3g
+/// is one of many: some keep modes, and there `chmod` still makes the trash
+/// private.
+fn may_keep_no_modes(path: &Path) -> bool {
+    const MSDOS: u64 = 0x4d44;
+    const EXFAT: u64 = 0x2011_bab0;
+    const NTFS: u64 = 0x5346_544e;
+    const NTFS3: u64 = 0x7366_746e;
+    const FUSE: u64 = 0x6573_5546;
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::cast_sign_loss,
+        reason = "the field's type differs between architectures; magics are 32 bits"
+    )]
+    fs::statfs(path).is_ok_and(|st| {
+        matches!(
+            st.f_type as u64 & 0xffff_ffff,
+            MSDOS | EXFAT | NTFS | NTFS3 | FUSE
+        )
+    })
 }
 
 /// Bytes that make an existing directory entry unsafe to reuse as a
 /// per-user trash root -- see [`is_safe_trash_root_dir`]. Shared by
 /// [`try_method_one`]/[`try_method_two`]'s "does an existing entry still
 /// qualify" check.
-fn existing_dir_is_safe_trash_root(path: &Path, uid: u32) -> bool {
+fn existing_dir_is_safe_trash_root(path: &Path, uid: u32, topdir: &Path) -> bool {
     match fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => is_safe_trash_root_dir(&st, uid),
+        Ok(st) => {
+            is_safe_trash_root_dir(&st, uid, others_mode_at_top(topdir))
+                && open_folder(CWD, path).is_ok_and(|root| check_inside(&root, path, uid).is_ok())
+        }
         // Doesn't exist (or can't be stat'd) -- not "unsafe", just "not
         // there yet", which the caller creates fresh.
         Err(_) => true,
@@ -447,10 +497,92 @@ fn existing_dir_is_safe_trash_root(path: &Path, uid: u32) -> bool {
 /// per-mount trash *browser*, which must never create anything -- see
 /// those functions' own doc comments), where "doesn't exist" means "no
 /// trash here to read", not "safe to go ahead and create".
-fn find_existing_safe_trash_root(path: &Path, uid: u32) -> bool {
+fn find_existing_safe_trash_root(path: &Path, uid: u32, topdir: &Path) -> bool {
     match fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => is_safe_trash_root_dir(&st, uid),
+        Ok(st) => is_safe_trash_root_dir(&st, uid, others_mode_at_top(topdir)),
         Err(_) => false,
+    }
+}
+
+/// Opens the folder `name` of `dir`, never through a symlink there.
+fn open_folder(dir: impl AsFd, name: impl rustix::path::Arg) -> Result<OwnedFd, Errno> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    fs::openat(dir, name, flags, Mode::empty())
+}
+
+/// Whether `files` and `info` of a drive's trash (`root`, at `path`) are
+/// what they should be: missing, or real folders of `uid`'s own on the
+/// trash's own filesystem. A drive can come from anybody, with `files` a
+/// symlink to a folder of the user's: emptying that trash would then empty
+/// that folder.
+fn check_inside(root: &OwnedFd, path: &Path, uid: u32) -> Result<(), TrashError> {
+    let dev = fs::fstat(root).map_err(|e| io_err_at(path, e))?.st_dev;
+    for name in ["files", "info"] {
+        match fs::statat(root, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(io_err_at(&path.join(name), e)),
+            Ok(st) => is_own_folder(&st, uid, dev, &path.join(name))?,
+        }
+    }
+    Ok(())
+}
+
+fn is_own_folder(st: &fs::Stat, uid: u32, dev: u64, path: &Path) -> Result<(), TrashError> {
+    if FileType::from_raw_mode(st.st_mode) == FileType::Directory
+        && st.st_uid == uid
+        && st.st_dev == dev
+    {
+        return Ok(());
+    }
+    Err(TrashError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::other(
+            "not a folder of your own on this drive (a symbolic link?); this trash is not used",
+        ),
+    })
+}
+
+/// [`create_trash_root`] for a drive's trash, where what is there already
+/// may be anybody's work: every folder is opened without following a
+/// symlink, and looked at and made private through that descriptor.
+fn create_drive_trash(root: &Path, uid: u32) -> Result<(), TrashError> {
+    let mode = Mode::from_raw_mode(0o700);
+    let make = |dir: BorrowedFd<'_>, name: &Path, at: &Path| -> Result<OwnedFd, TrashError> {
+        match fs::mkdirat(dir, name, mode) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(io_err_at(at, e)),
+        }
+        open_folder(dir, name).map_err(|e| io_err_at(at, e))
+    };
+    let private = |fd: &OwnedFd, dev: Option<u64>, at: &Path| -> Result<u64, TrashError> {
+        let st = fs::fstat(fd).map_err(|e| io_err_at(at, e))?;
+        is_own_folder(&st, uid, dev.unwrap_or(st.st_dev), at)?;
+        fs::fchmod(fd, mode).map_err(|e| io_err_at(at, e))?;
+        Ok(st.st_dev)
+    };
+    let fd = make(CWD, root, root)?;
+    let dev = private(&fd, None, root)?;
+    for name in ["files", "info"] {
+        let at = root.join(name);
+        private(&make(fd.as_fd(), Path::new(name), &at)?, Some(dev), &at)?;
+    }
+    Ok(())
+}
+
+/// The top folder of the drive whose own trash (`.Trash-<uid>`, or
+/// `.Trash/<uid>`) holds `path`, an entry directly in its `files` or
+/// `info`. `None` for the home trash. Jobs on such an entry resolve it from
+/// there without following symlinks.
+pub fn drive_of_trashed(path: &Path) -> Option<&Path> {
+    let root = path.parent()?.parent()?;
+    let above = root.parent()?;
+    if above.file_name().is_some_and(|n| n == ".Trash") {
+        above.parent()
+    } else {
+        root.file_name()?
+            .to_str()?
+            .starts_with(".Trash-")
+            .then_some(above)
     }
 }
 
@@ -483,10 +615,10 @@ fn method_one_dot_trash_dir(topdir: &Path) -> Option<PathBuf> {
 fn try_method_one(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let dot_trash = method_one_dot_trash_dir(topdir)?;
     let user_dir = dot_trash.join(uid.to_string());
-    if !existing_dir_is_safe_trash_root(&user_dir, uid) {
+    if !existing_dir_is_safe_trash_root(&user_dir, uid, topdir) {
         return None;
     }
-    create_trash_root(&user_dir).ok()?;
+    create_drive_trash(&user_dir, uid).ok()?;
     Some(user_dir)
 }
 
@@ -494,11 +626,32 @@ fn try_method_one(topdir: &Path, uid: u32) -> Option<PathBuf> {
 /// `$topdir/.Trash-$uid`, created at mode `0700` if missing.
 fn try_method_two(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let user_dir = topdir.join(format!(".Trash-{uid}"));
-    if !existing_dir_is_safe_trash_root(&user_dir, uid) {
+    if !existing_dir_is_safe_trash_root(&user_dir, uid, topdir) {
         return None;
     }
-    create_trash_root(&user_dir).ok()?;
+    create_drive_trash(&user_dir, uid).ok()?;
     Some(user_dir)
+}
+
+/// Why [`try_method_two`] did not work, in words for the user: the same
+/// looks once more.
+fn why_method_two_failed(topdir: &Path, uid: u32) -> String {
+    let user_dir = topdir.join(format!(".Trash-{uid}"));
+    if let Ok(st) = fs::statat(CWD, &user_dir, AtFlags::SYMLINK_NOFOLLOW)
+        && !is_safe_trash_root_dir(&st, uid, others_mode_at_top(topdir))
+    {
+        return format!("{} is not a private folder of your own", user_dir.display());
+    }
+    // Before trying to make it: this names a symlink for what it is.
+    if let Ok(root) = open_folder(CWD, &user_dir)
+        && let Err(e) = check_inside(&root, &user_dir, uid)
+    {
+        return e.to_string();
+    }
+    match create_drive_trash(&user_dir, uid) {
+        Err(e) => e.to_string(),
+        Ok(()) => "it could not be used a moment ago; try again".to_string(),
+    }
 }
 
 /// The read-only counterpart to [`try_method_one`]: `Some(root)` only if
@@ -511,7 +664,7 @@ fn try_method_two(topdir: &Path, uid: u32) -> Option<PathBuf> {
 fn find_method_one_root(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let dot_trash = method_one_dot_trash_dir(topdir)?;
     let user_dir = dot_trash.join(uid.to_string());
-    if !find_existing_safe_trash_root(&user_dir, uid) {
+    if !find_existing_safe_trash_root(&user_dir, uid, topdir) {
         return None;
     }
     Some(user_dir)
@@ -522,7 +675,7 @@ fn find_method_one_root(topdir: &Path, uid: u32) -> Option<PathBuf> {
 /// `$topdir/.Trash-$uid`.
 fn find_method_two_root(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let user_dir = topdir.join(format!(".Trash-{uid}"));
-    if !find_existing_safe_trash_root(&user_dir, uid) {
+    if !find_existing_safe_trash_root(&user_dir, uid, topdir) {
         return None;
     }
     Some(user_dir)
@@ -960,11 +1113,16 @@ fn list_candidate_topdirs(candidates: &[PathBuf]) -> TrashListing {
     let uid = rustix::process::getuid().as_raw();
     let mut listing = TrashListing::default();
     for topdir in candidates {
-        let root = find_method_one_root(topdir, uid).or_else(|| find_method_two_root(topdir, uid));
-        let Some(root) = root else { continue };
-        match list_trash_root(&root, Some(topdir)) {
-            Ok(found) => listing.entries.extend(found),
-            Err(err) => listing.unreadable.push(err),
+        // Both: with the first one unusable, trashing goes to the second.
+        let roots = [
+            find_method_one_root(topdir, uid),
+            find_method_two_root(topdir, uid),
+        ];
+        for root in roots.into_iter().flatten() {
+            match list_trash_root(&root, Some(topdir)) {
+                Ok(found) => listing.entries.extend(found),
+                Err(err) => listing.unreadable.push(err),
+            }
         }
     }
     listing
@@ -1146,16 +1304,28 @@ fn unescape_octal(s: &str) -> Option<String> {
 fn list_trash_root(root: &Path, topdir: Option<&Path>) -> Result<Vec<TrashEntry>, TrashError> {
     let info_dir = root.join("info");
     let files_dir = root.join("files");
-    let read_dir = match std::fs::read_dir(&info_dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(TrashError::Io {
-                path: info_dir,
-                source: e,
-            });
-        }
+    // A drive's trash is opened without following a symlink; the home trash
+    // is the user's own, wherever they put it.
+    let info_fd = match topdir {
+        Some(_) => open_folder(CWD, root)
+            .map_err(|e| io_err_at(root, e))
+            .and_then(|fd| {
+                check_inside(&fd, root, rustix::process::getuid().as_raw())?;
+                Ok(open_folder(&fd, "info"))
+            })?,
+        None => fs::openat(
+            CWD,
+            &info_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ),
     };
+    let info_fd = match info_fd {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(io_err_at(&info_dir, e)),
+    };
+    let read_dir = fs::Dir::read_from(&info_fd).map_err(|e| io_err_at(&info_dir, e))?;
 
     let mut entries = Vec::new();
     for dir_entry in read_dir {
@@ -1164,19 +1334,30 @@ fn list_trash_root(root: &Path, topdir: Option<&Path>) -> Result<Vec<TrashEntry>
         // listing -- same "tolerate garbage" stance as a malformed
         // `.trashinfo` file below.
         let Ok(dir_entry) = dir_entry else { continue };
-        let info_path = dir_entry.path();
+        let Ok(file_name) = dir_entry.file_name().to_str() else {
+            continue;
+        };
+        let info_path = info_dir.join(file_name);
         if info_path.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
             continue;
         }
         let Some(name) = info_path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some(parsed) = parse_trash_info_file(&info_path) else {
+        // `...trashinfo` would make the trash folder itself its content, and
+        // deleting that entry would delete the trash.
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        let Some(parsed) = parse_trash_info_file(&info_fd, file_name) else {
             continue;
         };
         let original_path = match topdir {
             None => PathBuf::from(&parsed.decoded_path),
-            Some(topdir) => topdir.join(&parsed.decoded_path),
+            Some(topdir) => match below_topdir(topdir, &parsed.decoded_path) {
+                Some(path) => path,
+                None => continue,
+            },
         };
         entries.push(TrashEntry {
             content_path: files_dir.join(name),
@@ -1186,6 +1367,36 @@ fn list_trash_root(root: &Path, topdir: Option<&Path>) -> Result<Vec<TrashEntry>
         });
     }
     Ok(entries)
+}
+
+/// Where on its drive an entry of the drive's trash came from; `None` for a
+/// path that leads off the drive (absolute, or with `..`). The drive may be
+/// anybody's, and the entry is restored to where this says.
+fn below_topdir(topdir: &Path, decoded: &str) -> Option<PathBuf> {
+    let relative = Path::new(decoded);
+    let mut components = relative.components().peekable();
+    components.peek()?;
+    components
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+        .then(|| topdir.join(relative))
+}
+
+/// The text of a `.trashinfo`, if it is a regular file of a sane size: a
+/// drive's trash may hold anything under that name, a pipe that never
+/// answers or a symlink to `/dev/zero` included.
+fn read_trash_info(info_dir: &OwnedFd, name: &str) -> Option<String> {
+    use std::io::Read as _;
+
+    const MAX: u64 = 64 * 1024;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = std::fs::File::from(fs::openat(info_dir, name, flags, Mode::empty()).ok()?);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 /// A `.trashinfo` file's two fields, already decoded/parsed -- see
@@ -1203,10 +1414,15 @@ struct ParsedTrashInfo {
 /// skip this entry, keep scanning. Deliberately not a `Result`: there is
 /// exactly one caller, and it never needs to distinguish *why* a
 /// `.trashinfo` didn't parse, only *whether* it did.
-fn parse_trash_info_file(info_path: &Path) -> Option<ParsedTrashInfo> {
-    let content = std::fs::read_to_string(info_path).ok()?;
+fn parse_trash_info_file(info_dir: &OwnedFd, name: &str) -> Option<ParsedTrashInfo> {
+    let content = read_trash_info(info_dir, name)?;
     let (path_field, date_field) = parse_trashinfo_fields(&content)?;
     let decoded_path = percent_decode_path(&path_field)?;
+    // No file has such a name, and no plan takes it: one such entry would
+    // fail the restore of all.
+    if decoded_path.contains('\0') {
+        return None;
+    }
     let (y, mo, d, hh, mm, ss) = parse_deletion_date(&date_field)?;
     let secs = local_civil_time_to_unix(y, mo, d, hh, mm, ss)?;
     Some(ParsedTrashInfo {
@@ -1564,6 +1780,160 @@ mod tests {
             try_method_one(topdir.path(), uid).is_none(),
             "a symlinked .Trash is a known spec attack vector and must never be trusted"
         );
+    }
+
+    /// A stick can be anybody's: what its sidecars say must not lead off it,
+    /// nor may reading them hang.
+    #[test]
+    fn a_drives_trash_cannot_name_a_place_off_the_drive() {
+        let drive = TempDir::new().unwrap();
+        let root = drive.path().join(".Trash-1000");
+        std::fs::create_dir_all(root.join("info")).unwrap();
+        std::fs::create_dir_all(root.join("files")).unwrap();
+        let info = |name: &str, path: &str| {
+            let text = format!("[Trash Info]\nPath={path}\nDeletionDate=2026-01-02T03:04:05\n");
+            std::fs::write(root.join("info").join(format!("{name}.trashinfo")), text).unwrap();
+        };
+        info("good", "docs/a..b.txt");
+        info("absolute", "/etc/cron.d/x");
+        info("encoded", "%2Fetc%2Fcron.d%2Fx");
+        info("up", "../../home/x");
+        info("inside", "docs/../../x");
+        info("up-encoded", "docs/%2E%2E/%2E%2E/x");
+        info("empty", "");
+        info("nul", "docs/a%00b");
+        // Sidecars whose content would be `files/..` and `files/.`.
+        info("..", "docs/b");
+        info(".", "docs/c");
+        info("huge", "docs/huge");
+        let huge = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("info/huge.trashinfo"))
+            .unwrap();
+        huge.set_len(100_000).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("info/good.trashinfo"),
+            root.join("info/link.trashinfo"),
+        )
+        .unwrap();
+        let pipe = root.join("info/pipe.trashinfo");
+        fs::mknodat(CWD, &pipe, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+
+        let entries = list_trash_root(&root, Some(drive.path())).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| &e.original_path).collect();
+        assert_eq!(names, [&drive.path().join("docs/a..b.txt")]);
+        // The user's own trash names absolute paths, as ever.
+        let home = list_trash_root(&root, None).unwrap();
+        let absolute = Path::new("/etc/cron.d/x");
+        assert!(home.iter().any(|e| e.original_path == absolute));
+        let files = root.join("files");
+        assert!(home.iter().all(
+            |e| e.content_path.parent() == Some(&files) && e.content_path.file_name().is_some()
+        ));
+    }
+
+    /// `files` or `info` of a drive's trash linked to a folder of the
+    /// user's: neither listed nor written to, and that folder's mode stays.
+    #[test]
+    fn a_drives_trash_with_a_symlinked_folder_inside_is_not_used() {
+        let uid = rustix::process::getuid().as_raw();
+        for shared in [false, true] {
+            for linked in ["files", "info"] {
+                let mine = TempDir::new().unwrap();
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(mine.path(), mode).unwrap();
+                let text = "[Trash Info]\nPath=x\nDeletionDate=2026-01-02T03:04:05\n";
+                std::fs::write(mine.path().join("x.trashinfo"), text).unwrap();
+                let drive = TempDir::new().unwrap();
+                let root = if shared {
+                    let dot = drive.path().join(".Trash");
+                    std::fs::create_dir(&dot).unwrap();
+                    let sticky = std::fs::Permissions::from_mode(0o1777);
+                    std::fs::set_permissions(&dot, sticky).unwrap();
+                    dot.join(uid.to_string())
+                } else {
+                    drive.path().join(format!(".Trash-{uid}"))
+                };
+                std::fs::create_dir(&root).unwrap();
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+                for name in ["files", "info"] {
+                    if name == linked {
+                        std::os::unix::fs::symlink(mine.path(), root.join(name)).unwrap();
+                    } else {
+                        std::fs::create_dir(root.join(name)).unwrap();
+                    }
+                }
+                std::fs::write(root.join("info/x.trashinfo"), text).unwrap();
+
+                let what = format!("shared {shared}, {linked}");
+                let listing = list_candidate_topdirs(&[drive.path().to_path_buf()]);
+                assert!(listing.entries.is_empty(), "{what}: {:?}", listing.entries);
+                assert_eq!(listing.unreadable.len(), 1, "{what}: it is said");
+                let used = if shared {
+                    try_method_one(drive.path(), uid)
+                } else {
+                    try_method_two(drive.path(), uid)
+                };
+                assert_eq!(used, None, "{what}");
+                if !shared {
+                    let why = why_method_two_failed(drive.path(), uid);
+                    assert!(
+                        why.contains(linked) && why.contains("symbolic link"),
+                        "{why}"
+                    );
+                }
+                // Even swapped in after that check.
+                assert!(create_drive_trash(&root, uid).is_err(), "{what}");
+                let now = std::fs::metadata(mine.path()).unwrap().permissions();
+                assert_eq!(now.mode() & 0o777, 0o755, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_drive_of_a_trashed_entry() {
+        let of = |p: &'static str| drive_of_trashed(Path::new(p)).map(|p| p.to_str().unwrap());
+        assert_eq!(of("/mnt/d/.Trash-1000/files/x"), Some("/mnt/d"));
+        assert_eq!(of("/mnt/d/.Trash/1000/info/x.trashinfo"), Some("/mnt/d"));
+        assert_eq!(of("/home/u/.local/share/Trash/files/x"), None);
+        assert_eq!(of("/x"), None);
+    }
+
+    /// On NTFS and FAT every folder has the drive's own mode, whatever
+    /// `chmod` said (tested on the real thing by `duet-ops`'
+    /// `data_safety::privileged`); elsewhere a trash open to others is
+    /// refused as ever.
+    #[test]
+    fn a_trash_as_open_as_its_drive_is_safe_only_where_modes_are_not_kept() {
+        let dir = TempDir::new().unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let safe = |mode: u32, uid: u32, others_at_top: Option<u32>| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            let st = fs::statat(CWD, dir.path(), AtFlags::empty()).unwrap();
+            is_safe_trash_root_dir(&st, uid, others_at_top)
+        };
+        assert!(safe(0o700, uid, None));
+        assert!(!safe(0o777, uid, None));
+        assert!(!safe(0o750, uid, None));
+        assert!(safe(0o777, uid, Some(0o077)));
+        assert!(safe(0o755, uid, Some(0o055)));
+        // More open than the drive: somebody opened it.
+        assert!(!safe(0o777, uid, Some(0o055)));
+        assert!(!safe(0o755, uid, Some(0)));
+        assert!(!safe(0o700, uid + 1, Some(0o077)));
+        // Through a symlink it is the drive's mode that counts.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let link = elsewhere.path().join("stick");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert_eq!(others_mode(&link), Some(0o050));
+        let trash = dir.path().join(format!(".Trash-{uid}"));
+        std::fs::create_dir(&trash).unwrap();
+        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let why = why_method_two_failed(dir.path(), uid);
+        assert!(why.contains("not a private folder"), "{why}");
+        // The filesystem tests run on keeps modes.
+        assert_eq!(others_mode_at_top(dir.path()), None);
     }
 
     #[test]

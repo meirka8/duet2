@@ -7,6 +7,44 @@ it's deferred rather than fixed immediately, and what fixing it would
 take. Not a place for design questions or TODOs with no confirmed impact
 — see `task.md` for the WBS instead.
 
+## FR-OPS-07: what a move cannot know about a destination without a journal
+
+**Found during:** the file lost in CI's data-safety job on 2026-12-24
+(`docs/crash-safety.md`, defects 15 to 17, all fixed).
+
+**Behavior:** a move removes a source once the destination filesystem has
+flushed the copy and has then shown that it still works
+(`docs/crash-safety.md`, "Power loss"). On `ext4` with its journal, XFS,
+btrfs and F2FS that is asked of the filesystem itself. On one without a
+journal (FAT, exFAT, `ext4` or `ext2` made without one) two cases remain:
+
+- a drive that fails a single write, reports it to one of the two copies
+  running, and then works again: the other copy's flush succeeds and its
+  source is removed;
+- a drive pulled out in the instant an *empty* file, a hard link or a
+  symlink is flushed: there is no content to read back, so its name can be
+  lost. On `ext4` or `ext2` without a journal nothing is read back, and
+  the same applies to a file with content.
+
+Also, a *plain copy* to FAT is reported done after its content and its
+folder are flushed, but not the size kept in its directory entry, nor the
+entry of a folder the copy created. Pulling the stick out within about
+half a minute of "done" without unmounting it can leave empty files. The
+source is still there.
+
+And when a FAT drive is pulled out during a move, a file that had just got
+its final name can be unreadable afterwards. The move reported it as
+failed and its source is still there, but nothing marks the broken copy.
+
+**Why deferred:** the kernel offers no way to ask in the first two cases,
+and the drive has to fail in the same milliseconds. The third loses no
+source, and ejecting the drive first (Duet's drive menu, or the desktop's)
+avoids it.
+
+**To close this out:** for the plain copy, let the window's entry requests
+carry the file, and flush files and new folders under their final names on
+filesystems where `settle::entry_is_only_a_name` is false.
+
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 
 **Found during:** T-4.3.3 (quick search / quick filter), UAT.
@@ -797,6 +835,102 @@ the entry used to describe is now only `operations.copy_durability =
   recognises those files as done (`CopyFile` row 6a). The flush itself
   cannot be interrupted and finishes in the background.
 
+## FR-OPS-04: drives whose driver takes no rename flags (NTFS with ntfs-3g, sshfs, NFS)
+
+Duet renames with "do not replace" (`RENAME_NOREPLACE`), so that nothing is
+overwritten that appeared after it looked. ntfs-3g and other FUSE drivers
+without the call, NFS and 9p refuse that flag (`EINVAL`). Until 2026-12-24
+every copy, move, rename and move to the trash onto such a drive failed at
+its last step; the sources stayed. Now:
+
+- **Files and symlinks** get a second hard link under the new name; then the
+  old name is renamed to a hidden one (`.duet-partial-…renamed`), looked at,
+  and removed. That never replaces anything either, and a file that another
+  program saves over the old name meanwhile gets the name back. Only for a
+  name too long to be extended (above some 215 bytes) is the old name looked
+  at and removed directly; a file saved over it between those two calls is
+  lost.
+- **Folders, and files on a drive without hard links** (or a file that may
+  not be linked), are looked up and then renamed plainly. So are files where
+  the driver gives every *name* its own inode number, as sshfs does: there
+  Duet could not tell a second link from another file. It finds that out with
+  two empty scratch files and takes its link back. A folder still cannot
+  replace anything but an empty folder. For a **file** there is a gap between
+  the look and the rename, one system call to the next (tens of microseconds
+  on a local driver, about one round trip on a network one): a file that
+  another program creates there under the same name in that gap is replaced.
+  The same gap is there before a link is taken back. No safer way exists on
+  such a drive, so Duet does not refuse.
+- **Overwriting** goes the way it always did without `RENAME_EXCHANGE`: one
+  atomic rename over the old file, one at a time per folder.
+- **If the old name cannot be removed** because it is not allowed, nothing has
+  changed: the kernel checks that before the driver refuses the flag. After
+  another error (I/O, a drive pulled out) the step fails and says which two
+  names the file has now. Nothing is lost.
+- **Killed right after the link**, a file being moved has both names, whole
+  under each. Two hard links that were there before the job look exactly the
+  same, so neither a resumed job nor "discard" removes one: the resumed job
+  skips the item and reports it. Delete the old name by hand. Killed any
+  later, a resume finds the item done.
+- **Killed while another program's save was set aside**, that save stays under
+  the hidden name. Duet does not rename it back, because a file of that name
+  may be anybody's: the resumed job, or the notice after "discard", names it.
+  If the folder cannot be looked at (its drive is away), the job is
+  discarded all the same, and the notice names the folder instead.
+- **Case-only renames where case does not count** (lowntfs-3g with
+  `ignore_case`): the driver treats both spellings as one file and may do
+  nothing. The job then reports the item as skipped and asks to rename it to a
+  different name first.
+- **Before Linux 6.8** Duet does not remember what it found out about a
+  drive's links (there is no mount number that is never reused). On sshfs that
+  means a link, two scratch files and their removal for every moved file.
+
+Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
+the refusals simulated, once with links, once without, and once with an inode
+number per name; and on a small libfuse driver of that last kind. sshfs itself,
+NFS and SMB have not been tried.
+
+## FR-CFG-07 / T-5.3.1, T-5.3.2: the trash of a drive
+
+A drive's trash (`.Trash-<uid>`, or `.Trash/<uid>`) can be anybody's work: a
+stick may come with one. Until 2026-12-24 Duet checked that folder but not
+`files` and `info` inside it. With `files` a symbolic link to one of your
+folders, "Empty trash" deleted what was in that folder, and trashing something
+on the drive changed the folder's permissions. Now a drive's trash is not
+trusted:
+
+- `files` and `info` must be real folders of yours on that drive. With a
+  symbolic link there the trash is not used, and the listing reports it as
+  unreadable.
+- An entry whose recorded path leads off the drive (absolute, or with `..`),
+  or is no possible path, is not listed.
+- Restoring, deleting and trashing follow no symbolic link between the drive's
+  top folder and the entry. An entry that came from below a symlinked folder
+  of the drive therefore cannot be restored there; copy it out of
+  `.Trash-<uid>/files` instead.
+
+What is not covered: a bind mount of the same drive at `files` is followed
+(only root can make one), and another filesystem mounted inside a trashed
+folder is emptied with it, as by any deletion. The home trash is yours and may
+be, or contain, symbolic links.
+
+**Drives without permissions.** On FAT, exFAT and NTFS the trash cannot be
+made private and is as readable as the rest of the drive. Duet used to refuse
+its own trash folder for that from the second time on, and did not list it. It
+is accepted there now if it is yours and no more open than the drive's top
+folder; on other filesystems an open trash folder is refused as before. That
+includes SMB shares: where the server keeps no permissions the trash may still
+be refused from the second time on.
+
+Suspected, not tested: on sshfs, where files show the server's user numbers,
+the trash of another person who has your number on the server may be listed as
+yours.
+
+**A move into the trash that fails** (a file you may not move, a name taken
+meanwhile) removes the `.trashinfo` written for it. One can stay behind if the
+drive goes away at that moment, or if Duet is killed and the job then
+discarded; it describes a file that is not in the trash, and is harmless.
+
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 
 **Found during:** T-10.2.1, the I/O-error tier (`faults.rs`).
@@ -841,6 +975,42 @@ compares that.)
   job listed as interrupted at the next start. Resuming both is safe --
   the second finds the first's work done or collides with it and
   reports skips -- but confusing.
+
+## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
+
+**Found during:** the safety audit of the resumed move, 2026-12-24. A
+resume never replaces what it finds at the destination of a step the
+interrupted job had begun or finished
+(`docs/crash-safety.md`, "Resuming replaces nothing that is there").
+
+- **An "overwrite" caught in the middle is not finished.** The few files
+  that were being copied over existing ones at the moment of the crash are
+  listed in the resumed job's report as skipped; the user copies or moves
+  them again. The rest of the job overwrites as asked.
+- **A damaged copy is reported, not repaired.** A FAT memory stick pulled
+  out during a move can leave an empty or damaged file under a final name.
+  It cannot be told from a file the user put there, so both it and the
+  source are kept; the user deletes the damaged one and moves the file
+  again.
+- **After a reboot some jobs cannot be resumed.** If the drive got another
+  device number, its folder is recognised by inode number and time of
+  birth. A journal from before 2026-12-24, a filesystem that keeps no birth
+  times, and the root folder of a FAT drive give nothing to recognise it
+  by: the resume is refused, nothing is changed, and the job stays in the
+  list until the drive has its old number again or the job is discarded
+  (the files are then copied or moved anew). If the job left a partial file
+  there, discarding it is refused as well, and it is offered at every start.
+- **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs
+  rollback or a block-level clone at the same path can look like the same
+  folder. A move compares every source with its copy before removing it, so
+  none is lost; a copy job does not look again at files it had finished.
+- **A hard link or symlink can still replace a file**, when the job
+  overwrites and somebody puts the file there between the resume's check
+  and the moment the link is made. Copies and renames cannot.
+- **What changes after the comparison is not noticed**: a source edited,
+  or a copy deleted, between the resume and the removal of that source --
+  or before a *second* resume, whose removals no longer say which copy they
+  stood on.
 
 ## FR-OPS-07: what the device guard does not catch
 
@@ -1814,7 +1984,7 @@ flat listing, and the destination folder). The executor runs the job on
 (where `openat2` is missing or refused, one `openat(O_PATH | O_DIRECTORY
 | O_NOFOLLOW)` per folder) and acts on the name relative to it. A
 symlink or a non-folder in place of a folder on the way fails the step
-("refused: a folder on the way to it is no longer a folder ...; nothing
+("refused: a folder on the way to it is a symbolic link ...; nothing
 was done", `Fatal`, not retried). Each root's folder is recorded at
 planning (`JobRoot::identity`, `(st_dev, st_ino)` with symlinks followed)
 and a root that resolves to another folder by the time a step runs fails

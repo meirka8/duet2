@@ -43,6 +43,54 @@
 //! how a root-only test freezes the process at a point while it does
 //! something to the device underneath it.
 
+/// The system calls `local` acts as if the filesystem refused, below a
+/// folder of one of these names: a mount of a filesystem without them needs
+/// root, and the fallbacks are worth testing without.
+#[cfg(any(test, feature = "failpoints"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Refused {
+    /// Every flag of `renameat2` (`EINVAL`), as ntfs-3g does: below
+    /// [`NO_RENAME_FLAGS`] or [`NO_FLAGS_NO_LINKS`].
+    pub flags: bool,
+    /// `linkat` made in place of a flagged rename (`ENOSYS`): below
+    /// [`NO_FLAGS_NO_LINKS`].
+    pub links: bool,
+    /// Nothing, but every name has an inode number of its own as far as
+    /// such a rename can tell, as libfuse does it unless the driver opts
+    /// out (sshfs): below [`NO_FLAGS_OWN_NUMBERS`].
+    pub numbers: bool,
+}
+
+/// See [`Refused::flags`].
+#[cfg(any(test, feature = "failpoints"))]
+pub const NO_RENAME_FLAGS: &str = "duet-no-rename-flags";
+
+/// See [`Refused::links`].
+#[cfg(any(test, feature = "failpoints"))]
+pub const NO_FLAGS_NO_LINKS: &str = "duet-no-flags-no-links";
+
+/// See [`Refused::numbers`].
+#[cfg(any(test, feature = "failpoints"))]
+pub const NO_FLAGS_OWN_NUMBERS: &str = "duet-no-flags-own-numbers";
+
+/// What is refused at `p`: decided by its folders' names, so tests that
+/// share a process do not meet.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn refused_calls(p: &duet_types::VPath) -> Refused {
+    let path = crate::local::local_path(p).ok();
+    let below = |folder: &str| {
+        path.as_ref()
+            .is_some_and(|p| p.iter().any(|name| name == folder))
+    };
+    let links = below(NO_FLAGS_NO_LINKS);
+    let numbers = below(NO_FLAGS_OWN_NUMBERS);
+    Refused {
+        flags: links || numbers || below(NO_RENAME_FLAGS),
+        links,
+        numbers,
+    }
+}
+
 /// Marks a crash point. A no-op unless the crate was built with the
 /// `failpoints` feature *and* `DUET_FAILPOINT` selects this `name`/`key`;
 /// in that case the process `SIGKILL`s itself and this never returns.

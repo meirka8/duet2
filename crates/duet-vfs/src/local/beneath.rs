@@ -313,8 +313,8 @@ fn folder_err(p: &VPath, e: Errno) -> Box<VfsError> {
         // `EXDEV`.
         Errno::LOOP | Errno::NOTDIR | Errno::XDEV => refused(
             p,
-            "a folder on the way to it is no longer a folder (replaced by a \
-             symbolic link or a file since it was listed)",
+            "a folder on the way to it is a symbolic link or a file, not a folder \
+             (it may have been replaced since it was listed)",
         ),
         other => rustix_err("openat2(beneath)", p, other),
     }
