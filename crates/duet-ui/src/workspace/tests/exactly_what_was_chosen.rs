@@ -778,7 +778,7 @@ fn permissions_that_were_not_edited_stay_as_they_are(cx: &mut TestAppContext) {
         told(&workspace, vcx);
         vcx.dispatch_action(enter.clone());
         assert_eq!(dialogs(&workspace, vcx), ["attributes"]);
-        assert!(told(&workspace, vcx)[0].starts_with("No field was edited"));
+        assert!(told(&workspace, vcx)[0].starts_with("Nothing was edited"));
         assert_eq!(jobs(&workspace, vcx), 0);
 
         dialog.update_in(vcx, |d, window, cx| {
@@ -799,13 +799,30 @@ fn permissions_that_were_not_edited_stay_as_they_are(cx: &mut TestAppContext) {
         settle(vcx);
         assert_eq!((mode(&inside), mode(&secret)), (0o755, 0o600));
 
-        // Written out as the message says, they go to everything inside.
-        let dialog = open(vcx);
-        dialog.update_in(vcx, |d, window, cx| {
-            d.set_mode_octal_value("0755", window, cx)
-        });
-        vcx.dispatch_action(enter);
-        wait_until(vcx, |_| mode(&secret) == 0o755);
-        wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+        // Typed as the message says, they go to everything inside.
+        for shown in ["755", "2755", "1777"] {
+            let bits = u32::from_str_radix(shown, 8).unwrap();
+            set(&inside, bits);
+            set(&secret, 0o600);
+            at(&workspace, vcx, dir.path(), "full");
+            let dialog = open(vcx);
+            let value = dialog.read_with(vcx, |d, cx| d.mode_octal_value(cx));
+            assert_eq!(value, shown);
+            told(&workspace, vcx);
+            vcx.dispatch_action(enter.clone());
+            let advice = told(&workspace, vcx).remove(0);
+            let typed = advice.split("type ").nth(1).unwrap();
+            let typed = typed.split(' ').next().unwrap();
+            assert_eq!(typed, format!("0{shown}"), "{advice}");
+            dialog.update_in(vcx, |d, window, cx| {
+                d.set_mode_octal_value(typed, window, cx)
+            });
+            vcx.dispatch_action(enter.clone());
+            wait_until(vcx, |vcx| {
+                mode(&secret) == bits && dialogs(&workspace, vcx).is_empty()
+            });
+            settle(vcx);
+            assert_eq!(mode(&inside), bits);
+        }
     });
 }

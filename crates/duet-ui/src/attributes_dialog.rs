@@ -226,9 +226,12 @@ pub(crate) struct AttributesDialogState {
 
 /// Enter with "inside too" and every field as it was. The permissions shown
 /// can still be given to everything inside: `755` is shown, `0755` is an edit.
-const NOTHING_EDITED: &str = "No field was edited, so nothing was changed. To give the \
-                              permissions shown to everything inside, write them with a 0 in \
-                              front (0755).";
+fn nothing_edited(shown: &str) -> String {
+    format!(
+        "Nothing was edited, so nothing was changed. To give everything inside the \
+         permissions shown, type 0{shown} in the Permissions field."
+    )
+}
 
 /// See [`AttributesDialogState::shown`].
 #[derive(Default)]
@@ -540,7 +543,7 @@ impl AttributesDialogState {
     ///
     /// A patch that ends up empty -- every field blank, nothing edited --
     /// says so with "inside too", where the user may have meant the
-    /// permissions shown ([`NOTHING_EDITED`]); without it, it
+    /// permissions shown ([`nothing_edited`]); without it, it
     /// closes the dialog without enqueuing anything, mirroring
     /// `crate::rename_dialog`'s own "confirming with nothing changed just
     /// closes" precedent. `plan_attributes` would produce a valid zero-step
@@ -627,7 +630,7 @@ impl AttributesDialogState {
             ..MetaPatch::default()
         };
         if patch.is_empty() && self.recursive && !octal_text.is_empty() {
-            self.reject(NOTHING_EDITED.to_string(), cx);
+            self.reject(nothing_edited(&self.shown.octal), cx);
             return;
         }
         if patch.is_empty() {
@@ -742,13 +745,14 @@ fn write_if_different(
 // -- the four mode parse/format helpers, all GPUI-free ---------------------
 
 /// `"644"`/`"4755"` -> the mode bits. `None` for anything that isn't one to
-/// four octal digits, or that would exceed `0o7777` (the permission bits
-/// `chmod` owns -- the nine `rwx` bits plus setuid/setgid/sticky).
+/// four octal digits, with one more `0` in front allowed (`02755`, as
+/// [`nothing_edited`] advises), or that would exceed `0o7777` (the permission
+/// bits `chmod` owns -- the nine `rwx` bits plus setuid/setgid/sticky).
 ///
 /// Leading/trailing whitespace is *not* tolerated here: callers trim first,
 /// so accepting it again would just be a second, redundant policy.
 pub(crate) fn parse_octal_mode(text: &str) -> Option<u32> {
-    if text.is_empty() || text.len() > 4 {
+    if text.is_empty() || text.len() > 5 || (text.len() == 5 && !text.starts_with('0')) {
         return None;
     }
     if !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
@@ -913,8 +917,7 @@ impl Render for AttributesDialogState {
             ),
         };
         let recursive_hint = if self.recursive {
-            "Recursive: on (Ctrl+R) \u{2014} applies to everything inside the selected \
-             director\u{200b}ies too"
+            "Recursive: on (Ctrl+R): what you edit also applies to everything inside"
         } else if self.has_directory_target {
             "Recursive: off (Ctrl+R) \u{2014} only the selected entries themselves"
         } else {
@@ -993,6 +996,9 @@ mod tests {
         assert_eq!(parse_octal_mode("2775"), Some(0o2775));
         assert_eq!(parse_octal_mode("1777"), Some(0o1777));
         assert_eq!(parse_octal_mode("7777"), Some(0o7777));
+        assert_eq!(parse_octal_mode("02755"), Some(0o2755));
+        assert_eq!(parse_octal_mode("01777"), Some(0o1777));
+        assert_eq!(parse_octal_mode("07777"), Some(0o7777));
     }
 
     /// A shorter spec is a legitimate thing to type mid-edit (and `chmod`
@@ -1007,17 +1013,18 @@ mod tests {
     #[test]
     fn rejects_malformed_octal_input() {
         for bad in [
-            "",      // blank means "unchanged", never a mode
-            "8",     // not an octal digit
-            "9",     //
-            "64a",   // not a digit at all
-            "rw-",   // symbolic text in the octal field
-            "07777", // five digits: past the 0o7777 chmod owns
-            "12345", //
-            " 644",  // callers trim; this function does not
-            "644 ",  //
-            "-644",  //
-            "6.4",   //
+            "",       // blank means "unchanged", never a mode
+            "8",      // not an octal digit
+            "9",      //
+            "64a",    // not a digit at all
+            "rw-",    // symbolic text in the octal field
+            "12345",  // past the 0o7777 chmod owns
+            "10000",  //
+            "002755", // one 0 more, not two
+            " 644",   // callers trim; this function does not
+            "644 ",   //
+            "-644",   //
+            "6.4",    //
         ] {
             assert_eq!(parse_octal_mode(bad), None, "{bad:?} must not parse");
         }
