@@ -144,6 +144,10 @@ pub struct ArchiveIndex<L> {
     rejected_total: u64,
     members: u64,
     total_size: u64,
+    /// See [`IndexBuilder::mark_confidential`].
+    confidential: bool,
+    /// See [`IndexBuilder::enter_folder`].
+    folders_are_roots: bool,
     /// The container file this index was built from (`container.rs`).
     container: Option<crate::container::ContainerIdentity>,
 }
@@ -167,6 +171,9 @@ struct Resolved {
 #[derive(Debug)]
 struct WalkState<'a> {
     cur: NodeId,
+    /// Where `..` ends: the root, or the top-level folder that stands for
+    /// it ([`IndexBuilder::enter_folder`]).
+    top: NodeId,
     path: &'a str,
     /// Where the next component starts; past `path.len()` when done.
     pos: usize,
@@ -356,6 +363,12 @@ impl<L> ArchiveIndex<L> {
         }
     }
 
+    /// Whether the names were encrypted
+    /// ([`IndexBuilder::mark_confidential`]).
+    pub fn is_confidential(&self) -> bool {
+        self.confidential
+    }
+
     /// Metadata of node `id` itself (a link is not followed).
     pub fn metadata(&self, id: NodeId) -> Metadata {
         let node = self.node(id);
@@ -383,6 +396,7 @@ impl<L> ArchiveIndex<L> {
     pub fn lookup(&self, path: &UnixPathBuf, follow_last: bool) -> Result<NodeId, LookupError> {
         let mut st = WalkState {
             cur: ROOT,
+            top: ROOT,
             path: path.as_str(),
             // Past the leading `/`.
             pos: 1,
@@ -413,15 +427,31 @@ impl<L> ArchiveIndex<L> {
         self.node(id).parent
     }
 
+    /// Where an absolute target of link `id` starts, and `..` ends.
+    fn root_for(&self, id: NodeId) -> NodeId {
+        let mut cur = id;
+        while self.folders_are_roots && self.node(cur).parent != ROOT {
+            cur = self.node(cur).parent;
+        }
+        // A link in the archive's root is in no folder.
+        if cur == id || !self.folders_are_roots {
+            ROOT
+        } else {
+            cur
+        }
+    }
+
     /// The walk of link `id`'s own target, from where the link is.
     fn link_walk(&self, id: NodeId) -> WalkState<'_> {
         let target: &str = match &self.node(id).kind {
             NodeKind::Symlink { target } => target,
             _ => unreachable!("link_walk is only called for links"),
         };
+        let top = self.root_for(id);
         WalkState {
+            top,
             cur: if target.starts_with('/') {
-                ROOT
+                top
             } else {
                 self.node(id).parent
             },
@@ -450,6 +480,10 @@ impl<L> ArchiveIndex<L> {
                 continue;
             }
             if c == ".." {
+                if st.cur == st.top && st.top != ROOT {
+                    // As at `/` of the system it was packed for.
+                    continue;
+                }
                 if st.cur == ROOT {
                     return Step::Done(Err(LookupError::NotFound));
                 }
@@ -600,6 +634,8 @@ pub struct IndexBuilder<L> {
     container_size: u64,
     index: ArchiveIndex<L>,
     name_bytes: u64,
+    /// See [`Self::enter_folder`].
+    folder: Option<(Box<str>, NodeId)>,
 }
 
 impl<L> IndexBuilder<L> {
@@ -623,14 +659,24 @@ impl<L> IndexBuilder<L> {
                 rejected_total: 0,
                 members: 0,
                 total_size: 0,
+                confidential: false,
+                folders_are_roots: false,
                 container: None,
             },
             name_bytes: 0,
+            folder: None,
         }
     }
 
     pub fn limits(&self) -> &ArchiveLimits {
         &self.limits
+    }
+
+    /// The names themselves were encrypted: the index and everything it
+    /// leads to is confidential, whether a member's data is encrypted or
+    /// not.
+    pub fn mark_confidential(&mut self) {
+        self.index.confidential = true;
     }
 
     pub fn name_options(&self) -> &NameOptions {
@@ -640,6 +686,12 @@ impl<L> IndexBuilder<L> {
     /// Members counted so far.
     pub fn member_count(&self) -> u64 {
         self.index.members
+    }
+
+    /// The names in the root so far.
+    pub(crate) fn top_names(&self) -> impl Iterator<Item = &str> {
+        let children = self.index.children(ROOT);
+        children.into_iter().flatten().map(|(name, _)| name)
     }
 
     /// Nodes created so far, the root included.
@@ -696,6 +748,18 @@ impl<L> IndexBuilder<L> {
         Ok(id)
     }
 
+    /// Puts the members added from now on into the top-level folder `name`
+    /// (`data` of a `.deb`), each name sanitised on its own first. The
+    /// folder stands for the root those members were packed from: its own
+    /// entry (`./`) describes it, and no link leads out of it: absolute
+    /// ones start there, and `..` ends there.
+    pub fn enter_folder(&mut self, name: &str) -> Result<()> {
+        let id = self.ensure_dir(ROOT, name, || name.to_owned())?;
+        self.index.folders_are_roots = true;
+        self.folder = Some((name.into(), id));
+        Ok(())
+    }
+
     /// Every file member's locator, mutably: for formats that learn a
     /// member's bounds only once the whole directory is read (zip: where
     /// the next member's local header starts).
@@ -745,9 +809,17 @@ impl<L> IndexBuilder<L> {
     pub fn add(&mut self, m: RawMember<'_, L>) -> Result<()> {
         self.count_member()?;
         let path = match MemberPath::parse(m.name, &self.names, &self.limits) {
-            Ok(p) => p,
+            Ok(p) => match &self.folder {
+                Some((folder, _)) => p.below(folder),
+                None => p,
+            },
             // The root's own entry (`tar -c .`): it is there already.
-            Err(RejectReason::Empty) if is_root_dir(&m) => return Ok(()),
+            Err(RejectReason::Empty) if is_root_dir(&m) => {
+                if let Some((_, id)) = self.folder {
+                    self.index.nodes[id as usize].meta = m.meta;
+                }
+                return Ok(());
+            }
             Err(reason) => {
                 self.record_rejected(m.name, reason);
                 return Ok(());

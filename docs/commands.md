@@ -170,7 +170,7 @@ Total entries: **313**, across 23 categories. Every id named in `design.md` §9.
 | ops.conflict_skip | Resolve conflict: skip | File operations | `dialog.conflict` | FR-OPS-04 |
 | ops.conflict_overwrite | Resolve conflict: overwrite | File operations | `dialog.conflict` | FR-OPS-04 |
 | ops.conflict_overwrite_if_older | Resolve conflict: overwrite if source is newer | File operations | `dialog.conflict` | FR-OPS-04 |
-| ops.conflict_overwrite_if_size_differs | Resolve conflict: overwrite if size differs | File operations | `dialog.conflict` | FR-OPS-04 |
+| ops.conflict_overwrite_if_size_differs | Resolve conflict: overwrite if different size | File operations | `dialog.conflict` | FR-OPS-04 |
 | ops.conflict_rename | Resolve conflict: rename target | File operations | `dialog.conflict` | FR-OPS-04 |
 | ops.conflict_auto_rename | Resolve conflict: auto-rename | File operations | `dialog.conflict` | FR-OPS-04 |
 | ops.conflict_apply_to_all | Apply the chosen resolution to all remaining conflicts | File operations | `dialog.conflict` | FR-OPS-04 |

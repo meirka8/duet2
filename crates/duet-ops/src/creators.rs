@@ -297,6 +297,7 @@ pub async fn plan_hardlink(
         vec![Step::Link {
             source: source.clone(),
             dest: dest.clone(),
+            original: None,
             depends_on: None,
         }],
         PlanOptions::default(),

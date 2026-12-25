@@ -8,11 +8,11 @@ use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 
 use super::canon::canonical_path;
-use super::leased::{LeasedReader, LeasedSyncHandle, LeasedWriter, drive};
+use super::leased::{LeasedHold, LeasedReader, LeasedSyncHandle, LeasedWriter, drive};
 use super::table::{MountLease, MountTable};
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
+    Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts, Writers,
 };
 
 /// Label of the leases the router takes for the duration of one call.
@@ -170,10 +170,9 @@ impl FileSystem for Vfs {
                 roots
                     .iter()
                     .filter_map(|r| {
-                        canonical_path(&r.path).ok().map(|path| crate::ConfineRoot {
-                            path,
-                            identity: r.identity,
-                        })
+                        canonical_path(&r.path)
+                            .ok()
+                            .map(|path| crate::ConfineRoot { path, ..r.clone() })
                     })
                     .collect(),
             ),
@@ -235,6 +234,17 @@ impl FileSystem for Vfs {
                 _lease: lease,
             }) as Box<dyn AsyncReadSeek>
         }))
+    }
+
+    async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {
+        let (p, lease) = self.lease(p).await?;
+        Ok(match self.on(&lease).hold_off_writers(&p).await? {
+            Writers::HeldOff(inner) => Writers::HeldOff(Box::new(LeasedHold {
+                inner,
+                _lease: lease,
+            })),
+            other => other,
+        })
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
@@ -361,6 +371,13 @@ impl FileSystem for Vfs {
         self.on(&lease).confirm_flushed(p).await
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        match self.lease(dir).await {
+            Ok((dir, lease)) => self.on(&lease).entry_is_only_a_name(&dir).await,
+            Err(_) => false,
+        }
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
@@ -407,6 +424,13 @@ impl FileSystem for Vfs {
         self.on(&lease).entry_identity(p).await
     }
 
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        let Ok((p, lease)) = self.lease(p).await else {
+            return false;
+        };
+        lease.fs().numbers_are_lent(&p).await
+    }
+
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         let Ok((p, lease)) = self.lease(p).await else {
             return false;
@@ -417,6 +441,39 @@ impl FileSystem for Vfs {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// What the guard is told of a root goes through the router whole: a
+    /// flag it leaves out would call a drive that is lost for good "away".
+    #[tokio::test]
+    async fn a_confined_view_is_told_everything_about_its_roots() {
+        use std::error::Error;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = duet_types::UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap();
+        let path = VPath::local(path);
+        let fs = crate::LocalFs;
+        let meta = fs.stat(&path, true).await.unwrap();
+        let root = crate::ConfineRoot {
+            path: path.clone(),
+            identity: Some(crate::EntryIdentity {
+                dev: meta.dev,
+                ino: meta.ino,
+                ..Default::default()
+            }),
+            numbers_lent: true,
+        };
+        let table = MountTable::new(Default::default());
+        table.register_root(duet_types::MountId::local(), Arc::new(fs));
+        let router = Vfs::new(table);
+        let guard = router.confined(&[root]).unwrap();
+        let e = guard
+            .entry_identity(&path.join("x").unwrap())
+            .await
+            .unwrap_err();
+        let why = e.source().unwrap_or_else(|| panic!("{e:?}"));
+        assert!(why.is::<crate::local::NeverKnownAgain>(), "{e}");
+    }
+
     /// Each method forwards to the backend serving the path, or answers
     /// for the whole router on purpose, as `caps` does.
     #[test]

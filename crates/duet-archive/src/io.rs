@@ -71,6 +71,17 @@ impl RangeReader {
         })
     }
 
+    /// Continues with another range of the same container, at `pos` in it.
+    pub(crate) fn move_to(&mut self, base: u64, len: u64, pos: u64) {
+        self.base = base;
+        self.len = len;
+        self.pos = pos;
+        // Nothing is known of `inner` in the new range, nor is a seek that
+        // was started in the old one of any use.
+        self.inner_pos = None;
+        self.moving = Moving::Settle;
+    }
+
     pub fn len(&self) -> u64 {
         self.len
     }
@@ -163,22 +174,97 @@ impl RangeReader {
     }
 }
 
+/// Where a seek leads, in a stream of `len` bytes read up to `current`.
+/// Past the end is allowed, as for files.
+pub(crate) fn seek_target(position: io::SeekFrom, current: u64, len: u64) -> io::Result<u64> {
+    match position {
+        io::SeekFrom::Start(n) => Some(n),
+        io::SeekFrom::End(d) => len.checked_add_signed(d),
+        io::SeekFrom::Current(d) => current.checked_add_signed(d),
+    }
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "seek to a negative or overflowing position",
+        )
+    })
+}
+
 impl AsyncSeek for RangeReader {
     fn start_seek(self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
         let this = self.get_mut();
-        let target = match position {
-            io::SeekFrom::Start(n) => Some(n),
-            io::SeekFrom::End(d) => this.len.checked_add_signed(d),
-            io::SeekFrom::Current(d) => this.pos.checked_add_signed(d),
-        }
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to a negative or overflowing position",
-            )
-        })?;
+        let target = seek_target(position, this.pos, this.len)?;
         this.pos = target;
         this.inner_pos = None;
+        Ok(())
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Poll::Ready(Ok(self.pos))
+    }
+}
+
+/// A file kept in several places of the container, read as one.
+pub(crate) struct Pieces {
+    inner: RangeReader,
+    /// Where each piece starts in the file, its offset in the container and
+    /// its length; in order, without gaps.
+    pieces: Arc<[Piece]>,
+    /// The piece `inner` is at.
+    at: Option<usize>,
+    pos: u64,
+    len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Piece {
+    pub start: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl Pieces {
+    pub async fn new(container: Box<dyn AsyncReadSeek>, pieces: Arc<[Piece]>) -> io::Result<Self> {
+        Ok(Pieces {
+            inner: RangeReader::new(container, 0, 0).await?,
+            at: None,
+            pos: 0,
+            len: pieces.last().map_or(0, |p| p.start.saturating_add(p.len)),
+            pieces,
+        })
+    }
+}
+
+impl AsyncRead for Pieces {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos >= this.len || buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        // The last piece that starts at or before `pos`: an empty one has
+        // the next one's start and is never the last.
+        let i = this.pieces.partition_point(|p| p.start <= this.pos) - 1;
+        if this.at != Some(i) {
+            let p = this.pieces[i];
+            this.inner.move_to(p.offset, p.len, this.pos - p.start);
+            this.at = Some(i);
+        }
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        this.pos += (buf.filled().len() - before) as u64;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncSeek for Pieces {
+    fn start_seek(self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
+        let this = self.get_mut();
+        this.pos = seek_target(position, this.pos, this.len)?;
+        this.at = None;
         Ok(())
     }
 

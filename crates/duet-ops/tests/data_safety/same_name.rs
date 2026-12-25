@@ -86,6 +86,17 @@ pub struct FoldCaseFs {
     pub shown_as: Option<(&'static str, &'static str)>,
     /// `stat` numbers every name apart, two links to one file as well.
     pub number_apart: bool,
+    /// `stat` numbers all files alike.
+    pub one_number: bool,
+    /// `stat` has no number for a path that ends so ("": for any).
+    pub no_number: Option<&'static str>,
+    /// Right after the first rename another program saves a file of the same
+    /// size at the old name.
+    pub saved_after: bool,
+    /// Just before the first rename into a [`NOCASE`] folder, another job
+    /// makes that very rename, or (`true`) has made it with another file that
+    /// had the old name for a while.
+    pub same_job_twice: Option<bool>,
     /// A rename that replaces what is at its destination (no `NO_REPLACE`)
     /// waits this long first: widens the window in which two replacing
     /// twins could both decide.
@@ -162,10 +173,19 @@ impl FoldCaseFs {
     }
 
     fn renumbered(&self, p: &VPath, mut meta: Metadata) -> Metadata {
+        if self.one_number {
+            meta.ino = Some(7);
+        }
         if self.number_apart {
             let name = blake3::hash(p.inner().as_str().as_bytes());
             let first = name.as_bytes().first_chunk().unwrap();
             meta.ino = Some(u64::from_le_bytes(*first));
+        }
+        if self
+            .no_number
+            .is_some_and(|end| p.inner().as_str().ends_with(end))
+        {
+            meta.ino = None;
         }
         let after = self.renumber_after_renames.unwrap_or(usize::MAX);
         if self.renames.load(std::sync::atomic::Ordering::SeqCst) >= after
@@ -273,6 +293,22 @@ impl FileSystem for FoldCaseFs {
         LocalFs.remove(&fold(p), kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
+        if self.saved_after && !self.lost.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let size = std::fs::metadata(real(from)).unwrap().len();
+            LocalFs.rename(&fold(from), &fold(to), flags).await?;
+            write_file(&real(from), &vec![b's'; size as usize]);
+            return Ok(());
+        }
+        if let Some(another) = self.same_job_twice
+            && to.inner().as_str().contains(&format!("/{NOCASE}/"))
+            && !self.lost.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            if another {
+                write_file(&real(&fold(to)), b"theirs");
+            } else {
+                std::fs::rename(real(from), real(&fold(to))).expect("the other job");
+            }
+        }
         if let Some(outsider) = self.before_exchange
             && flags.contains(RenameFlags::EXCHANGE)
             && to.inner().as_str().contains(&format!("/{NOCASE}/"))
@@ -405,6 +441,9 @@ impl FileSystem for FoldCaseFs {
             )));
         }
         LocalFs.sync(&fold(p)).await
+    }
+    async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
+        true
     }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         LocalFs.sync_fs(&fold(p)).await
@@ -2869,6 +2908,7 @@ fn a_resumed_rename_removes_neither_of_two_names_of_one_file() {
                     plan: Plan::new(vec![step], options),
                     incomplete_steps: vec![0],
                     orphaned_partials: Vec::new(),
+                    withdrawn: Vec::new(),
                     unsuccessful_steps: Vec::new(),
                     not_started_steps: Vec::new(),
                     last_outcome: None,
@@ -2931,6 +2971,7 @@ fn a_planted_private_file_is_neither_moved_nor_removed() {
                 plan: Plan::new(vec![step], options),
                 incomplete_steps: vec![0],
                 orphaned_partials: Vec::new(),
+                withdrawn: Vec::new(),
                 unsuccessful_steps: Vec::new(),
                 not_started_steps: Vec::new(),
                 last_outcome: None,
@@ -2981,6 +3022,8 @@ fn an_overwrite_that_changed_nothing_is_not_called_done() {
         let plan = Plan::new(vec![step], PlanOptions::default());
         let fs = Arc::new(FoldCaseFs {
             number_apart: numbered_apart,
+            // (Numbers are good on every drive that has it.)
+            no_exchange: numbered_apart,
             ..FoldCaseFs::default()
         });
         let job = crate::harness::run_job(fs, &world.state, 1, JobKind::Move, plan, 1);
@@ -3016,4 +3059,267 @@ fn the_sidecar_of_a_file_that_did_get_into_the_trash_stays() {
         let found = block_on(fs.stat(&vp(path), false)).is_ok();
         assert!(found, "{}", path.display());
     }
+}
+
+/// Two jobs with the same trash entry, one step of each in turn: the first
+/// has written the `.trashinfo`, the second one finds it and moves the file.
+/// The first then finds the file gone, or its name in the trash taken; the
+/// `.trashinfo` belongs to what is in the trash.
+#[test]
+fn a_sidecar_that_another_job_has_used_stays() {
+    for another in [false, true] {
+        let world = World::new();
+        let file = world.root.join("file");
+        write_file(&file, b"mine");
+        let home = world.root.join(NOCASE);
+        let (plan, entry) = crate::drive_trash::plan_trashing(&file, &home);
+        // As the folder that ignores case has it.
+        std::fs::rename(home.join("Trash"), home.join("trash")).unwrap();
+        let fs = Arc::new(FoldCaseFs {
+            same_job_twice: Some(another),
+            ..FoldCaseFs::default()
+        });
+        let kind = JobKind::Delete { permanent: false };
+        let report = crate::harness::run_job(fs.clone(), &world.state, 1, kind, plan, 1);
+        // (That very file is in the trash: done, whoever did it.)
+        let failed = report.errors.len() + report.skipped.len();
+        assert_eq!(failed, usize::from(another), "{report:?}");
+        for path in [&entry.content_path, &entry.info_path] {
+            let found = block_on(fs.stat(&vp(path), false)).is_ok();
+            assert!(found, "another file: {another}, {}", path.display());
+        }
+    }
+}
+
+/// Onto itself through a symlink on another drive, where the driver has no
+/// numbers: the source would be copied over itself and then removed.
+#[test]
+fn a_file_without_a_number_is_not_moved_onto_itself() {
+    use duet_ops::PlannerError;
+
+    let world = World::with_second_device();
+    let (dir, other) = (world.root.join("dir"), world.root.join("other"));
+    write_file(&dir.join("f"), b"the only copy");
+    write_file(&other.join("f"), b"old");
+    let link = |name: &str, to: &Path| {
+        let at = world.far().join(name);
+        std::os::unix::fs::symlink(to, &at).unwrap();
+        at
+    };
+    let fs = FoldCaseFs {
+        no_number: Some(""),
+        ..FoldCaseFs::default()
+    };
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let sources = [vp(&dir.join("f"))];
+    let cancel = CancelToken::new();
+    for to in [dir.clone(), link("same", &dir)] {
+        let moved = block_on(plan_move(&fs, &sources, &vp(&to), options, &cancel));
+        let copied = block_on(plan_copy(&fs, &sources, &vp(&to), options, &cancel));
+        for plan in [moved, copied] {
+            assert!(
+                matches!(plan, Err(PlannerError::SameFile { .. })),
+                "{plan:?}"
+            );
+        }
+    }
+    // Another file of that name is still overwritten as asked.
+    let to = link("another", &other);
+    let plan = block_on(plan_move(&fs, &sources, &vp(&to), options, &cancel)).unwrap();
+    let job = crate::harness::run_job(Arc::new(fs), &world.state, 1, JobKind::Move, plan, 1);
+    assert!(job.errors.is_empty() && job.skipped.is_empty(), "{job:?}");
+    assert_eq!(std::fs::read(other.join("f")).unwrap(), b"the only copy");
+    assert!(!dir.join("f").exists());
+}
+
+/// The job's own output, whose number is missing when it is looked at again:
+/// no number does not make it another file.
+#[test]
+fn an_output_without_a_number_is_still_the_jobs_own() {
+    let world = World::new();
+    let sources = [
+        world.root.join("a/README.md"),
+        world.root.join("b/readme.md"),
+    ];
+    write_file(&sources[0], b"one");
+    write_file(&sources[1], b"two");
+    let to = world.root.join(NOCASE);
+    std::fs::create_dir(&to).unwrap();
+    let fs = Arc::new(FoldCaseFs {
+        number_apart: true,
+        no_number: Some("/README.md"),
+        no_exchange: true,
+        ..FoldCaseFs::default()
+    });
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let sources = sources.map(|s| vp(&s));
+    let cancel = CancelToken::new();
+    let plan = block_on(plan_move(&*fs, &sources, &vp(&to), options, &cancel)).unwrap();
+    let job = crate::harness::run_job(fs, &world.state, 1, JobKind::Move, plan, 1);
+    assert_eq!(job.errors.len() + job.skipped.len(), 1, "{job:?}");
+    assert_eq!(std::fs::read(real(&sources[1])).unwrap(), b"two");
+    assert_eq!(std::fs::read(to.join("readme.md")).unwrap(), b"one");
+}
+
+/// A driver that numbers all files alike: two files are not one, nor is the
+/// user told to delete either.
+#[test]
+fn files_with_one_number_are_overwritten_all_the_same() {
+    use duet_ops::{Plan, PlanOptions, Step};
+
+    for saved_after in [false, true] {
+        let world = World::new();
+        let dir = world.root.join(NOCASE);
+        let (from, to) = (dir.join("a.txt"), dir.join("b.txt"));
+        write_file(&from, b"new");
+        write_file(&to, b"old");
+        let step = Step::Rename {
+            source: vp(&from),
+            dest: vp(&to),
+            conflict: Some(ConflictPolicy::Overwrite),
+            depends_on: None,
+        };
+        let plan = Plan::new(vec![step], PlanOptions::default());
+        let fs = Arc::new(FoldCaseFs {
+            one_number: true,
+            saved_after,
+            ..FoldCaseFs::default()
+        });
+        let job = crate::harness::run_job(fs, &world.state, 1, JobKind::Move, plan, 1);
+        assert!(job.errors.is_empty(), "{job:?}");
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        let left = std::fs::read(&from).ok();
+        assert_eq!(left, saved_after.then(|| b"sss".to_vec()));
+        // It looks as if nothing had happened, but not certainly so.
+        assert_eq!(job.skipped.len(), usize::from(saved_after));
+        let advice = |s: &duet_ops::SkipEntry| s.reason.contains("delete one of the two");
+        assert!(!job.skipped.iter().any(advice), "{job:?}");
+    }
+}
+
+/// Killed with another program's save set aside, and the drive has another
+/// device number when the job is discarded or resumed. Where the folders can
+/// be known again by their time of birth, nothing changes; where not, the
+/// discard goes through all the same, and names the save, or its folder if
+/// that is refused as not being the one it was. The save stays.
+#[test]
+fn a_discard_on_a_drive_with_other_numbers_names_the_file_or_its_folder() {
+    use duet_ops::{AnchorRole, JobRoot, Plan, PlanOptions, RecoveryReport, ResumeError, Step};
+
+    for folder in ["src", "src/below"] {
+        let world = World::new();
+        let folder = world.root.join(folder);
+        let (source, dest) = (folder.join("a"), world.root.join("dst/a"));
+        let aside = folder.join(".duet-partial-1f-a.renamed");
+        write_file(&dest, b"moved");
+        write_file(&aside, b"saved");
+        let step = Step::Rename {
+            source: vp(&source),
+            dest: vp(&dest),
+            conflict: None,
+            depends_on: None,
+        };
+        let mut plan = Plan::new(vec![step], PlanOptions::default());
+        plan.roots = [
+            ("src", AnchorRole::Source),
+            ("dst", AnchorRole::Destination),
+        ]
+        .map(|(name, role)| JobRoot {
+            path: vp(&world.root.join(name)),
+            identity: None,
+            born: None,
+            mount: None,
+            role,
+        })
+        .to_vec();
+        block_on(plan.record_root_identities(&LocalFs));
+        let births_known = plan.roots.iter().all(|root| root.born.is_some());
+        for root in &mut plan.roots {
+            root.identity = root.identity.map(|(dev, ino)| (dev + 1, ino));
+        }
+        let known_again = RecoveryReport {
+            job_id: duet_ops::JobId(1),
+            kind: JobKind::Move,
+            plan,
+            incomplete_steps: vec![0],
+            orphaned_partials: Vec::new(),
+            withdrawn: Vec::new(),
+            unsuccessful_steps: Vec::new(),
+            not_started_steps: Vec::new(),
+            last_outcome: None,
+        };
+        let mut unknown = known_again.clone();
+        for root in &mut unknown.plan.roots {
+            root.born = None;
+        }
+        let discarded = |report| {
+            let found = block_on(duet_ops::discard_orphaned_partials(&LocalFs, report)).unwrap();
+            (found.left, found.unseen)
+        };
+        let the_file = (vec![vp(&aside)], vec![]);
+        if births_known {
+            assert_eq!(discarded(&known_again), the_file);
+        }
+        let expected = if folder.ends_with("below") {
+            (vec![], vec![vp(&folder)])
+        } else {
+            the_file
+        };
+        assert_eq!(discarded(&unknown), expected);
+        let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &unknown));
+        let away = matches!(resumed, Err(ResumeError::Away { .. }));
+        assert!(away, "{resumed:?}");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"saved");
+    }
+}
+
+/// A scratch file that cannot be removed does not hide a save set aside
+/// beside it; a folder that cannot be listed stops the resume and is named.
+#[test]
+fn a_save_set_aside_is_found_beside_a_scratch_file_that_stays() {
+    use duet_ops::{Plan, PlanOptions, RecoveryReport, ResumeError, Step};
+
+    let world = World::new();
+    let folder = world.root.join("src");
+    // (A folder in its place: `remove` of a file fails for anybody, root
+    // too, and the name comes first or last as the filesystem likes.)
+    let scratch = folder.join(".duet-partial-1f-duet-link-numbers");
+    std::fs::create_dir_all(scratch.join("x")).unwrap();
+    let aside = folder.join(".duet-partial-1f-a.renamed");
+    write_file(&aside, b"saved");
+    write_file(&world.root.join("dst/a"), b"moved");
+    let step = Step::Rename {
+        source: vp(&folder.join("a")),
+        dest: vp(&world.root.join("dst/a")),
+        conflict: None,
+        depends_on: None,
+    };
+    let report = RecoveryReport {
+        job_id: duet_ops::JobId(1),
+        kind: JobKind::Move,
+        plan: Plan::new(vec![step], PlanOptions::default()),
+        incomplete_steps: vec![0],
+        orphaned_partials: Vec::new(),
+        withdrawn: Vec::new(),
+        unsuccessful_steps: Vec::new(),
+        not_started_steps: Vec::new(),
+        last_outcome: None,
+    };
+    let found = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
+    assert_eq!((found.left, found.unseen), (vec![vp(&aside)], vec![]));
+
+    // A file where the folder was cannot be listed.
+    std::fs::remove_dir_all(&folder).unwrap();
+    write_file(&folder, b"");
+    let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report));
+    let Err(ResumeError::Unseen { folder: named, .. }) = resumed else {
+        panic!("{resumed:?}");
+    };
+    assert_eq!(named, vp(&folder));
 }

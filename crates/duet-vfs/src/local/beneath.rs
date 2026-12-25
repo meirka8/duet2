@@ -170,6 +170,8 @@ struct Recorded {
     ino: u64,
     born: Option<Timestamp>,
     mount: Option<u64>,
+    /// [`crate::ConfineRoot::numbers_lent`].
+    lent: bool,
 }
 
 /// What the first call below a root found out, for the later ones.
@@ -289,6 +291,7 @@ impl Roots {
                         ino: id.ino?,
                         born: id.born,
                         mount: id.mount,
+                        lent: r.numbers_lent,
                     })
                 }),
                 known: Arc::default(),
@@ -414,9 +417,10 @@ const ANOTHER_DRIVE: &str = "the drive with the folder the job works in was take
 const UNKNOWN: &str = "the drive does not say whether the folder the job works in is still the \
                        one it was planned for";
 
-/// The source of an error that refuses a job's folder for good: on FAT and
-/// exFAT nothing will tell that folder again, whichever drive is connected.
-/// (Where numbers are a folder's own, the right drive may just be away.)
+/// The source of an error that refuses a job's folder for good: it was on FAT
+/// or exFAT when the job was planned, and nothing will tell it again, whichever
+/// drive is connected. (A folder with a number of its own may just be on a
+/// drive that is away, also if a FAT drive is in its place now.)
 #[derive(Debug)]
 pub struct NeverKnownAgain;
 
@@ -430,6 +434,15 @@ impl std::error::Error for NeverKnownAgain {}
 
 fn refused_for_good(p: &VPath, why: &str) -> Box<VfsError> {
     Box::new(refused(p, why).with_source(NeverKnownAgain))
+}
+
+/// For good only if the folder had but a lent number when it was recorded.
+fn not_the_one(recorded: &Recorded, p: &VPath, why: &str) -> Box<VfsError> {
+    if recorded.lent {
+        refused_for_good(p, why)
+    } else {
+        refused(p, why)
+    }
 }
 
 /// `Err` unless the opened `root` is the folder the job was planned for.
@@ -495,7 +508,10 @@ fn still_the_folder(root: &OwnedFd, recorded: Recorded, numbers: Numbers, p: &VP
     let st = fs::fstat(root).map_err(|e| rustix_err("fstat(root)", p, e))?;
     let same_number = st.st_ino == recorded.ino;
     let Numbers::Lent { birth_stays } = numbers else {
-        return if same_number && st.st_dev == recorded.dev {
+        return if recorded.lent {
+            // Another kind of drive; that the numbers are equal says nothing.
+            Err(refused_for_good(p, ANOTHER_DRIVE))
+        } else if same_number && st.st_dev == recorded.dev {
             Ok(())
         } else {
             Err(refused(p, REPLACED))
@@ -504,7 +520,7 @@ fn still_the_folder(root: &OwnedFd, recorded: Recorded, numbers: Numbers, p: &VP
     let now = super::statx::opened_identity(root).map_err(|e| rustix_err("statx(root)", p, e))?;
     let same_mount = super::statx::same_mount(recorded.mount, now.mount);
     if same_mount == Some(false) || st.st_dev != recorded.dev {
-        return Err(refused_for_good(p, ANOTHER_DRIVE));
+        return Err(not_the_one(&recorded, p, ANOTHER_DRIVE));
     }
     let same_birth = recorded.born.zip(now.born).map(|(then, now)| then == now);
     let is_it = if same_number {
@@ -516,7 +532,7 @@ fn still_the_folder(root: &OwnedFd, recorded: Recorded, numbers: Numbers, p: &VP
     if is_it {
         Ok(())
     } else {
-        Err(refused_for_good(p, UNKNOWN))
+        Err(not_the_one(&recorded, p, UNKNOWN))
     }
 }
 
@@ -744,6 +760,7 @@ mod tests {
         };
         let recorded = Roots::new(&[crate::ConfineRoot {
             path: vp(&root),
+            numbers_lent: false,
             identity: Some(identity),
         }]);
         assert!(recorded.resolve(&vp(&root.join("x"))).unwrap().is_beneath());
@@ -772,6 +789,7 @@ mod tests {
             ino: is.ino.unwrap(),
             born: Some(is.born.expect("a time of birth (tmpfs, ext4, btrfs, xfs)")),
             mount: is.mount,
+            lent: false,
         }
     }
 
@@ -870,6 +888,33 @@ mod tests {
             }
             assert!(check(Numbers::Own).is_ok());
         }
+    }
+
+    /// Whether a folder is refused for good is a matter of the drive the job
+    /// was planned on, not of the one that is in its place now.
+    #[test]
+    fn a_folder_is_given_up_for_good_only_if_its_own_drive_lends_numbers() {
+        use std::error::Error;
+        let base = TempDir::new().unwrap();
+        let p = vp(&base.path().join("x"));
+        let is = recorded(&opened(base.path()));
+        let elsewhere = Recorded {
+            mount: is.mount.map(|id| id + 1),
+            dev: is.dev + 1,
+            ..is
+        };
+        for lent in [false, true] {
+            for now in [Numbers::Own, VFAT, EXFAT] {
+                let recorded = Recorded { lent, ..elsewhere };
+                let e = still_the_folder(&opened(base.path()), recorded, now, &p).unwrap_err();
+                let for_good = e.source().is_some_and(|why| why.is::<NeverKnownAgain>());
+                assert_eq!(for_good, lent, "{now:?}: {e}");
+            }
+        }
+        // Another kind of drive, although device and number are the same.
+        let recorded = Recorded { lent: true, ..is };
+        still_the_folder(&opened(base.path()), recorded, Numbers::Own, &p).unwrap_err();
+        still_the_folder(&opened(base.path()), recorded, VFAT, &p).unwrap();
     }
 
     #[test]
@@ -992,6 +1037,7 @@ mod tests {
             let is = recorded(&opened(&at(name)));
             crate::ConfineRoot {
                 path: vp(&at(name)),
+                numbers_lent: true,
                 identity: Some(crate::EntryIdentity {
                     dev: Some(is.dev),
                     ino: Some(is.ino),

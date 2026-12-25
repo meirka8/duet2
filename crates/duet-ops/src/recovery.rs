@@ -78,6 +78,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
+use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
 use crate::journal::RecoveryReport;
 use crate::plan::Plan;
@@ -108,10 +109,10 @@ pub struct ResumePlan {
     /// turned out to have taken effect already -- there is then nothing to
     /// enqueue, only the old journal to close out.
     pub plan: Plan,
-    /// Original step indices `plan` was built from, ascending; `plan.
-    /// steps[i]` is the original plan's step `redo[i]`. Any after those are
-    /// `Skip`s that report a file left behind
-    /// ([`discard_orphaned_partials`]).
+    /// Original step indices `plan` was built from, ascending and in
+    /// `plan`'s order. `plan` has more: a `Verify` before each removal whose
+    /// copy is not made again, and at the end `Skip`s that report a file left
+    /// behind ([`discard_orphaned_partials`]).
     pub redo: Vec<u32>,
     /// Dangling steps found to have already taken effect on disk, and so
     /// left out of `plan`. Ascending.
@@ -139,6 +140,9 @@ pub enum ResumeError {
     /// An orphaned partial could not be removed
     /// ([`discard_orphaned_partials`]). No step was run.
     Partial(Box<VfsError>),
+    /// A folder in which an unfinished rename may have left a file under a
+    /// private name could not be listed. No step was run.
+    Unseen { folder: VPath, error: Box<VfsError> },
 }
 
 impl ResumeError {
@@ -157,7 +161,8 @@ impl std::fmt::Display for ResumeError {
         match self {
             ResumeError::Away { error, .. }
             | ResumeError::NeverAgain { error, .. }
-            | ResumeError::Partial(error) => error.fmt(f),
+            | ResumeError::Partial(error)
+            | ResumeError::Unseen { error, .. } => error.fmt(f),
         }
     }
 }
@@ -196,21 +201,28 @@ pub async fn prepare_resume(
     roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
     // What a rename left there decides whether it is run again.
-    if let Some((_, e)) = cleared.refused.pop().or_else(|| cleared.unseen.pop()) {
+    if let Some((_, e)) = cleared.refused.pop() {
         return Err(ResumeError::Partial(e));
+    }
+    if let Some((folder, error)) = cleared.unseen.pop() {
+        return Err(ResumeError::Unseen { folder, error });
     }
     // Inspected under the job's own symlink-swap guard too, so a step is
     // never found done by looking through a folder swapped since: a
     // refused inspection means "redo it", and the executor refuses again.
     let confined = report.plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
+    let mut looks = Looks::new();
+    let asked = Asked::default();
 
-    // A job that removes sources: a step left out as done takes the gate
-    // off the removal that depends on it, so it must be on disk, not merely
-    // visible -- the process may have died between the rename and its
-    // flush, with everything still in the page cache.
-    let removes_sources = crate::executor::needs_durable_publish(&report.plan);
-    let folders = crate::durability::Folders::default();
+    // A step left out as done must be on disk, not merely visible: the
+    // process may have died between the rename and its flush, with
+    // everything still in the page cache. In a job that removes sources it
+    // takes the gate off the removal that depends on it; in any other the
+    // resumed job would say "done" of a copy no flush has covered.
+    let durable = report.plan.options.durability != crate::plan::Durability::None
+        || crate::executor::needs_durable_publish(&report.plan);
+    let folders = crate::durability::Folders::of(&report.plan);
     let is_durable = async |step: &Step| {
         let (published, content) = match step {
             Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } => (dest, true),
@@ -225,18 +237,98 @@ pub async fn prepare_resume(
                 .is_ok()
     };
 
+    let landed = landings(&report.plan);
+
     let mut redo: BTreeSet<u32> = BTreeSet::new();
     let mut already_applied: Vec<u32> = Vec::new();
     for &index in &report.incomplete_steps {
-        let Some(step) = where_it_landed(&report.plan, index) else {
+        let Some(step) = where_it_landed(&report.plan, &landed, index) else {
             continue;
         };
         if cleared.finished.contains(&index)
-            || already_took_effect(fs, &step).await && (!removes_sources || is_durable(&step).await)
+            || already_took_effect(fs, &step).await && (!durable || is_durable(&step).await)
         {
             already_applied.push(index);
         } else {
             redo.insert(index);
+        }
+    }
+    let open: BTreeSet<u32> = [
+        &report.incomplete_steps,
+        &report.not_started_steps,
+        &report.unsuccessful_steps,
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+    .collect();
+    // The links and folders the job did finish: a job flushes those at its
+    // very end (`executor::settle_what_no_file_settled`), which this one
+    // never reached. One that a power cut took, or that cannot be flushed
+    // now, is made again. In a job that ended (cancelled while it flushed
+    // them, say) nobody vouched for them either, but only the folders whose
+    // originals are to be removed matter: that removal would otherwise be
+    // run with nothing to wait for.
+    if durable {
+        let gates: BTreeSet<u32> = redo
+            .iter()
+            .filter_map(|&index| match report.plan.steps.get(index as usize)? {
+                step @ Step::Remove { .. } => step.depends_on(),
+                _ => None,
+            })
+            .collect();
+        let mut made: Vec<(u32, VPath)> = Vec::new();
+        let mut copied: Vec<VPath> = Vec::new();
+        for (index, step) in report.plan.steps.iter().enumerate() {
+            let index = index as u32;
+            let (Step::CreateDir { dest: at, .. }
+            | Step::Link { dest: at, .. }
+            | Step::Symlink { link_path: at, .. }
+            | Step::CopyFile { dest: at, .. }
+            | Step::Reflink { dest: at, .. }) = step
+            else {
+                continue;
+            };
+            let wanted = match step {
+                Step::CreateDir { .. } => report.was_interrupted() || gates.contains(&index),
+                _ => report.was_interrupted(),
+            };
+            if open.contains(&index) || !wanted {
+                continue;
+            }
+            let at = (*landed.get(&index).unwrap_or(&at)).clone();
+            match step {
+                Step::CopyFile { .. } | Step::Reflink { .. } => copied.push(at),
+                _ => made.push((index, at)),
+            }
+        }
+        // A finished copy was reported done only once the folders above it
+        // were on disk too: those only have to be there still.
+        let covered = crate::durability::folders_with_copies(fs, &report.plan, copied).await;
+        let mut unsettled = Vec::new();
+        for (index, at) in made {
+            if !covered.contains(&at) {
+                unsettled.push((index, at));
+            } else if fs.stat(&at, false).await.is_err() {
+                redo.insert(index);
+            }
+        }
+        let made = unsettled;
+        let entries: Vec<VPath> = made.iter().map(|(_, at)| at.clone()).collect();
+        let answers = crate::durability::settle_entries(
+            fs,
+            confined.as_ref(),
+            &report.plan,
+            &folders,
+            &entries,
+            &|| false,
+        )
+        .await
+        .expect("nothing cancels it");
+        for ((index, _), answer) in made.into_iter().zip(answers) {
+            if answer.is_err() {
+                redo.insert(index);
+            }
         }
     }
     // The steps the job never reached are remaining work too -- for a
@@ -298,15 +390,6 @@ pub async fn prepare_resume(
     let mut kept: BTreeMap<u32, Kept> = BTreeMap::new();
     let mut stands: BTreeSet<u32> = BTreeSet::new();
     let steps = &report.plan.steps;
-    let open: BTreeSet<u32> = [
-        &report.incomplete_steps,
-        &report.not_started_steps,
-        &report.unsuccessful_steps,
-    ]
-    .into_iter()
-    .flatten()
-    .copied()
-    .collect();
     // A link about to be made is to another copy of the file that is to be
     // removed (`target`): that one has to be as good, whether the link was
     // never there or is gone again.
@@ -352,7 +435,7 @@ pub async fn prepare_resume(
         });
         for (_, producer, target) in &removals {
             let producer = *producer;
-            let Some(step) = where_it_landed(&report.plan, producer) else {
+            let Some(step) = where_it_landed(&report.plan, &landed, producer) else {
                 continue;
             };
             let Some(at) = step.written_path().filter(|_| is_copy_or_link(&step)) else {
@@ -364,9 +447,17 @@ pub async fn prepare_resume(
                 }
                 continue;
             }
+            let before = (
+                Look::take_to_read(fs, target, &asked).await,
+                Look::take(fs, at).await,
+            );
             if let Some(why) = same_entry(fs, target, at).await.objection() {
                 kept.insert(producer, Kept::new(why, at, true));
             } else if !is_absent(fs, at).await && is_durable(&step).await {
+                if let (Ok((source, _)), Ok((copy, _))) = before {
+                    looks.insert(target.clone(), source);
+                    looks.insert(at.clone(), copy);
+                }
                 stands.insert(producer);
                 continue;
             } else if let Some(objection) = link_objection(&step, target, &redo).await {
@@ -415,8 +506,24 @@ pub async fn prepare_resume(
             continue;
         };
         if started && !kept.contains_key(&index) {
-            let landed = report.plan.landed.iter().any(|l| l.step_index == index);
-            if landed && let Some(conflict) = conflict_of(step) {
+            // Free when it was chosen: what is there now, the rename made
+            // (`duet_vfs`' `local::norepl` links it first).
+            let made = match (&*step, landed.get(&index)) {
+                (Step::Rename { source, .. }, Some(at)) if !is_absent(fs, at).await => {
+                    Some((source.clone(), (*at).clone()))
+                }
+                _ => None,
+            };
+            if let Some((source, at)) = made {
+                let why = if second_name(fs, &source, &at).await {
+                    Why::TwoNames(source)
+                } else {
+                    Why::InTheWay
+                };
+                kept.insert(index, Kept::new(why, &at, true));
+            } else if landed.contains_key(&index)
+                && let Some(conflict) = conflict_of(step)
+            {
                 // It was to go under another name, which is free again.
                 *conflict = Some(ConflictPolicy::AutoRename);
             } else {
@@ -449,12 +556,19 @@ pub async fn prepare_resume(
     }
 
     let redo_list: Vec<u32> = redo.iter().copied().collect();
-    let mut plan = crate::rerun::rebuild_subset(&plan, redo, &[]);
+    let copies = if report.kind == JobKind::Move {
+        crate::rerun::copies_of_ungated(&plan, &redo, &[])
+    } else {
+        Default::default()
+    };
+    let rebuilt = crate::rerun::rebuild_subset(&plan, redo, &[]);
+    let mut plan = crate::rerun::compare_before_removal(rebuilt, &copies);
+    plan.looks = looks;
     plan.steps.extend(cleared.left.into_iter().map(|path| {
         Step::Skip {
-            reason: "left there by an interrupted rename: it can be what another program saved \
-                     under the old name in that moment, so it was neither removed nor renamed. \
-                     Look at it, then rename or delete it."
+            reason: "left there by the interrupted job: it can be what another program saved in \
+                     the moment Duet renamed a file, so it was neither removed nor renamed. Look \
+                     at it, then rename or delete it."
                 .to_string(),
             path,
         }
@@ -479,13 +593,18 @@ async fn roots_are_there(
         Box::new(VfsError::new(kind, message).with_path(path.clone()))
     };
     if let Some(anchor) = crate::anchor::unmounted_destination(fs, &plan.anchors).await {
+        let error = |path| wrong(path, ErrorKind::NotFound, "the drive is not mounted");
+        for root in plan.roots.iter().filter(|root| root.role == anchor.role) {
+            if root.is_gone_for_good(fs).await {
+                return Err(ResumeError::NeverAgain {
+                    role: root.role,
+                    error: error(&root.path),
+                });
+            }
+        }
         return Err(ResumeError::Away {
             role: anchor.role,
-            error: wrong(
-                &anchor.path,
-                ErrorKind::NotFound,
-                "the drive is not mounted",
-            ),
+            error: error(&anchor.path),
         });
     }
     // The guard refuses every call below a root that is another folder.
@@ -495,14 +614,21 @@ async fn roots_are_there(
         if out_of_reach(fs, &root.path) {
             continue;
         }
-        let problem = match fs.stat(&root.path, true).await {
-            Err(e) => Some(e),
+        let role = root.role;
+        let away = match fs.stat(&root.path, true).await {
+            Err(error)
+                if error.kind() == ErrorKind::NotFound && root.is_gone_for_good(fs).await =>
+            {
+                Some(ResumeError::NeverAgain { role, error })
+            }
+            Err(error) => Some(ResumeError::Away { role, error }),
             Ok(_) => match &guard {
-                Some(guard) => refused_by(&**guard, &root.path).await,
+                Some(guard) => refused_by(&**guard, &root.path)
+                    .await
+                    .map(|error| ResumeError::of(role, error)),
                 None => None,
             },
         };
-        let away = problem.map(|error| ResumeError::of(root.role, error));
         match (root.role, away) {
             (AnchorRole::Destination, Some(away)) => return Err(away),
             (AnchorRole::Destination, None) => {}
@@ -552,6 +678,9 @@ enum Why {
     InTheWay,
     /// One of the two cannot be read.
     CannotTell(String),
+    /// A rename to an alternate name was killed on the way: it is there, and
+    /// this, its source, too.
+    TwoNames(VPath),
 }
 
 impl Kept {
@@ -592,6 +721,10 @@ impl Kept {
             (Why::InTheWay, false) => {
                 "something else is there now; it was not overwritten".to_string()
             }
+            (Why::TwoNames(old), _) => format!(
+                "the job was stopped halfway through a rename. This is the same file as {old}, \
+                 under both its new name and its old one; neither was removed"
+            ),
             (Why::CannotTell(e), true) => format!(
                 "could not be compared with the original ({e}); nothing was changed and the \
                  source was kept"
@@ -605,7 +738,7 @@ impl Kept {
 
 /// The step that made what `gate` -- itself, or a `Verify` of it -- vouches
 /// for.
-fn producer_of(plan: &Plan, gate: u32) -> u32 {
+pub(crate) fn producer_of(plan: &Plan, gate: u32) -> u32 {
     let mut producer = gate;
     while let Some(Step::Verify {
         depends_on: Some(verified),
@@ -793,8 +926,9 @@ pub struct Discarded {
     pub left: Vec<VPath>,
     /// Folders that could not be searched for private files.
     pub unseen: Vec<VPath>,
-    /// Partial files that may be left: what is in the place of the job's
-    /// folder is another one, or cannot be told to be the same.
+    /// Partial files that may be left: the job's folder is not there (its
+    /// drive is away, most likely), or what is in its place is another one or
+    /// cannot be told to be the same.
     pub partials: Vec<VPath>,
 }
 
@@ -817,20 +951,23 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
     let plan = report.plan.clone().with_roots_as_numbered_now(fs).await;
     let confined = plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
-    // Why the job's folder above `path` is refused, if it is, and not just
-    // something on the way, which the user can put right.
+    // Why nothing is to be done at `path`: the job's folder above it is not
+    // there (its drive is away, most likely), or its guard refuses it. Not
+    // for something on the way, which the user can put right.
     let refusal = async |path: &VPath| {
         let roots = plan.roots.iter().map(|root| &root.path);
         let root = roots
             .filter(|root| crate::plan::is_within(path, root))
-            .max_by_key(|root| root.inner().as_str().len());
-        match (&confined, root) {
-            (Some(guard), Some(root)) => refused_by(&**guard, root).await,
-            _ => None,
+            .max_by_key(|root| root.inner().components().count())?;
+        match fs.stat(root, true).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Some(e),
+            _ => {}
         }
+        refused_by(&**confined.as_ref()?, root).await
     };
     let mut refused = Vec::new();
     let mut unseen = Vec::new();
+    let mut left = Vec::new();
     for (step_index, partial_name) in &report.orphaned_partials {
         // A stale or foreign step index names nothing to delete --
         // `orphaned_partial_path` degrades to `None` for it.
@@ -840,16 +977,21 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
         if out_of_reach(fs, &path) {
             continue;
         }
-        let removed = async {
-            remove_if_present(fs, &path).await?;
-            match path.parent() {
-                Some(parent) => remove_staging_siblings(fs, &parent, partial_name).await,
-                None => Ok(()),
+        if let Some(e) = refusal(&path).await {
+            refused.push((path, e));
+            continue;
+        }
+        if report.withdrawn.contains(step_index)
+            && !is_a_whole_copy(fs, report, *step_index, &path).await
+        {
+            if !is_absent(fs, &path).await {
+                left.push(path);
             }
-        };
-        match removed.await {
-            Err(e) if refusal(&path).await.is_some() => refused.push((path, e)),
-            removed => removed?,
+            continue;
+        }
+        remove_if_present(fs, &path).await?;
+        if let Some(parent) = path.parent() {
+            remove_staging_siblings(fs, &parent, partial_name).await?;
         }
     }
     for &step_index in &report.incomplete_steps {
@@ -870,7 +1012,29 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
     unseen.retain(|(dir, _)| !cleared.unseen.iter().any(|(seen, _)| seen == dir));
     cleared.unseen.append(&mut unseen);
     cleared.refused = refused;
+    left.append(&mut cleared.left);
+    cleared.left = left;
     Ok(cleared)
+}
+
+/// Whether what is at `partial` is what `step_index` copied, whole: then
+/// nothing is lost with it. The source is still there, as it is until the
+/// step has succeeded. `false` if that cannot be found out.
+async fn is_a_whole_copy(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+    step_index: u32,
+    partial: &VPath,
+) -> bool {
+    let source = match report.plan.steps.get(step_index as usize) {
+        Some(Step::CopyFile { source, .. } | Step::Reflink { source, .. }) => source,
+        Some(Step::Link {
+            original: Some(original),
+            ..
+        }) => original,
+        _ => return false,
+    };
+    compare_content(fs, source, partial).await.unwrap_or(false)
 }
 
 /// Clears up after renames cut short while their old name was set aside, as
@@ -878,8 +1042,10 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
 /// ([`duet_vfs::local::set_aside_for`]).
 ///
 /// A private file is removed if it is certainly a second name: of the moved
-/// file, or of what is at the old name again. Then the rename had finished,
-/// whatever was saved at the old name since. In every other case the file is
+/// file, or of what is at the old name again. In the first case the rename
+/// had finished, whatever was saved at the old name since, unless the old
+/// name leads to that file as well; the second says nothing about it (a link
+/// to the source can have been there before). In every other case the file is
 /// left where it is: the name alone does not say that it is Duet's, nor that
 /// nobody wants it.
 ///
@@ -894,9 +1060,13 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
         finished: BTreeSet::new(),
     };
     let mut listed: HashMap<VPath, Vec<VPath>> = HashMap::new();
+    let landed = landings(&report.plan);
     let failed = report.unsuccessful_steps.iter();
     for &index in report.incomplete_steps.iter().chain(failed) {
-        let Some(Step::Rename { source, dest, .. }) = where_it_landed(&report.plan, index) else {
+        // Only a rename step leaves any: a copy goes from and to its own
+        // staging name, which is never set aside.
+        let Some(Step::Rename { source, dest, .. }) = where_it_landed(&report.plan, &landed, index)
+        else {
             continue;
         };
         let (Some(dir), Some(name)) = (source.parent(), source.inner().file_name()) else {
@@ -922,10 +1092,12 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
             if !aside.inner().file_name().is_some_and(of_this_one) {
                 continue;
             }
-            let second = second_name(fs, aside, &dest).await
-                || second_name(fs, aside, &source).await && !is_absent(fs, &dest).await;
-            if second && remove_if_present(fs, aside).await.is_ok() {
-                cleared.finished.insert(index);
+            let of_moved = second_name(fs, aside, &dest).await;
+            let of_source = second_name(fs, aside, &source).await;
+            if (of_moved || of_source) && remove_if_present(fs, aside).await.is_ok() {
+                if of_moved && !of_source {
+                    cleared.finished.insert(index);
+                }
             } else if !cleared.left.contains(aside) && !is_absent(fs, aside).await {
                 cleared.left.push(aside.clone());
             }
@@ -935,12 +1107,25 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
 }
 
 /// The files set aside in `dir`; the scratch files beside them are removed.
+/// One that cannot be is empty and stays: what was set aside matters more.
 async fn private_files(fs: &dyn FileSystem, dir: &VPath) -> Result<Vec<VPath>> {
-    remove_staging_siblings(fs, dir, duet_vfs::local::LINK_NUMBERS_SCRATCH).await?;
-    siblings(fs, dir, |n| {
-        n.starts_with(".duet-partial-") && n.ends_with(".renamed")
-    })
-    .await
+    let scratch = format!("-{}", duet_vfs::local::LINK_NUMBERS_SCRATCH);
+    let ours = |n: &str| {
+        n.starts_with(".duet-partial-") && (n.ends_with(".renamed") || n.ends_with(&scratch))
+    };
+    let mut private = Vec::new();
+    for path in siblings(fs, dir, ours).await? {
+        if path
+            .inner()
+            .file_name()
+            .is_some_and(|n| n.ends_with(&scratch))
+        {
+            let _ = remove_if_present(fs, &path).await;
+        } else {
+            private.push(path);
+        }
+    }
+    Ok(private)
 }
 
 /// Whether `a` and `b` are certainly two names of one file. Equal inode
@@ -1021,16 +1206,19 @@ pub(crate) async fn siblings(
     Ok(found)
 }
 
+/// Where each output published under an alternate name is, by step.
+fn landings(plan: &Plan) -> HashMap<u32, &VPath> {
+    plan.landed
+        .iter()
+        .map(|landing| (landing.step_index, &landing.dest))
+        .collect()
+}
+
 /// Step `index`, with its paths where the journal says they are: an output
-/// published under an alternate name ([`Plan::landed`]) is looked for
+/// published under an alternate name (`landed`: [`landings`]) is looked for
 /// there, its own and the one it follows.
-fn where_it_landed(plan: &Plan, index: u32) -> Option<Step> {
-    let landed = |index: u32| {
-        plan.landed
-            .iter()
-            .rfind(|landing| landing.step_index == index)
-            .map(|landing| landing.dest.clone())
-    };
+fn where_it_landed(plan: &Plan, landed: &HashMap<u32, &VPath>, index: u32) -> Option<Step> {
+    let landed = |index: u32| landed.get(&index).map(|at| (*at).clone());
     let mut step = plan.steps.get(index as usize)?.clone();
     if let Some(producer) = step.depends_on()
         && let Some(alternate) = landed(producer)
@@ -1077,14 +1265,25 @@ async fn already_took_effect(fs: &dyn FileSystem, step: &Step) -> bool {
         Step::Rename { source, dest, .. } => {
             is_absent(fs, source).await && fs.stat(dest, false).await.is_ok()
         }
-        // `dest` is another name for `source`'s inode.
-        Step::Link { source, dest, .. } => {
-            match (fs.stat(source, false).await, fs.stat(dest, false).await) {
+        // `dest` is another name for `source`'s inode, or a copy of what the
+        // link stands for.
+        Step::Link {
+            source,
+            dest,
+            original,
+            ..
+        } => {
+            let linked = match (fs.stat(source, false).await, fs.stat(dest, false).await) {
                 (Ok(a), Ok(b)) => {
                     a.dev.is_some() && a.dev == b.dev && a.ino.is_some() && a.ino == b.ino
                 }
                 _ => false,
-            }
+            };
+            linked
+                || match original {
+                    Some(original) => same_file_content(fs, original, dest).await,
+                    None => false,
+                }
         }
         // A symlink at `link_path` storing exactly `target` -- the text
         // as written, so a relative or dangling target compares as readily
@@ -1199,7 +1398,8 @@ pub fn orphaned_partial_path(
 ) -> Option<VPath> {
     let step = report.plan.steps.get(step_index as usize)?;
     let dest = match step {
-        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } => dest,
+        // (A link copies the file itself if it turns out to be another one.)
+        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. } => dest,
         _ => return None,
     };
     let parent = dest.parent()?;
@@ -1280,6 +1480,7 @@ mod tests {
             plan,
             incomplete_steps,
             orphaned_partials: Vec::new(),
+            withdrawn: Vec::new(),
             unsuccessful_steps: Vec::new(),
             not_started_steps: Vec::new(),
             last_outcome: None,
@@ -1402,6 +1603,13 @@ mod tests {
         });
         report.incomplete_steps.push(1);
         std::fs::rename(dir.path().join("dst"), dir.path().join("away")).unwrap();
+        let folder = vpath(dir.path().join("dst").to_str().unwrap());
+        // The stick is not plugged in: nothing is there at all.
+        let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report)
+            .await
+            .unwrap();
+        assert_eq!(discarded.partials, [vpath(partial.to_str().unwrap())]);
+        assert_eq!(discarded.unseen, std::slice::from_ref(&folder));
         std::fs::create_dir(dir.path().join("dst")).unwrap();
         // Somebody else's, of that very name.
         std::fs::write(&partial, b"theirs").unwrap();
@@ -1413,7 +1621,6 @@ mod tests {
             [vpath(partial.to_str().unwrap())],
             "{discarded:?}"
         );
-        let folder = vpath(dir.path().join("dst").to_str().unwrap());
         assert_eq!(discarded.unseen, [folder]);
         assert_eq!(std::fs::read(&partial).unwrap(), b"theirs");
         assert_eq!(
@@ -1442,6 +1649,60 @@ mod tests {
             of(error().with_source(NeverKnownAgain)),
             ResumeError::NeverAgain { .. }
         ));
+    }
+
+    /// A folder that is not there is given up only if it was on a FAT or
+    /// exFAT drive that is certainly not mounted any more: that drive plugged
+    /// in again would be refused as well.
+    #[tokio::test]
+    async fn a_missing_folder_is_given_up_only_if_its_drive_cannot_be_known_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let report = interrupted_copy(dir.path()).await;
+        let Some(is) = report.plan.roots[0].mount.clone() else {
+            eprintln!("skipped: no mount ids");
+            return;
+        };
+        assert!(!is.lent, "not on FAT");
+        for name in ["dst", "src"] {
+            std::fs::rename(dir.path().join(name), dir.path().join(name.to_uppercase())).unwrap();
+        }
+        let refused = async |kind, role: AnchorRole, id, boot: &str, lent| {
+            let mut report = report.clone();
+            report.kind = kind;
+            report.plan.roots.retain(|root| root.role == role);
+            report.plan.roots[0].mount = Some(crate::plan::RootMount {
+                id,
+                boot: boot.to_string(),
+                lent,
+            });
+            match prepare_resume(&duet_vfs::LocalFs, &report).await {
+                Err(ResumeError::NeverAgain { role: of, error }) => {
+                    assert_eq!((of, error.kind()), (role, ErrorKind::NotFound));
+                    Some(true)
+                }
+                Err(ResumeError::Away { .. }) => Some(false),
+                Ok(_) => None,
+                Err(other) => panic!("{other:?}"),
+            }
+        };
+        let (dst, src) = (AnchorRole::Destination, AnchorRole::Source);
+        let delete = JobKind::Delete { permanent: true };
+        for (lent, id, boot, given_up) in [
+            (true, is.id + 1, &*is.boot, true),
+            (true, is.id, "another boot", true),
+            // Renamed or deleted: the drive is there.
+            (true, is.id, &*is.boot, false),
+            (false, is.id + 1, "another boot", false),
+        ] {
+            let case = format!("lent {lent}, {id} for {}, {boot}", is.id);
+            for (kind, role) in [(JobKind::Copy, dst), (JobKind::Move, src)] {
+                let found = refused(kind, role, id, boot, lent).await;
+                assert_eq!(found, Some(given_up), "{case}");
+            }
+            // A delete can have removed its folder itself, not its drive.
+            let found = refused(delete, src, id, boot, lent).await;
+            assert_eq!(found, given_up.then_some(true), "{case}");
+        }
     }
 
     /// A delete or a rename may have taken its folder away itself, so one
@@ -1484,6 +1745,36 @@ mod tests {
         }
     }
 
+    /// Links and folders are flushed at the very end of a job. An
+    /// interrupted one never got there, so a power cut may have taken one
+    /// its journal calls done: it is made again, and what is there is not.
+    #[tokio::test]
+    async fn a_link_or_folder_lost_after_its_completion_is_made_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| vpath(dir.path().join(name).to_str().unwrap());
+        let link = |name: &str| Step::Symlink {
+            target: "nowhere".into(),
+            link_path: at(name),
+            depends_on: None,
+        };
+        std::os::unix::fs::symlink("nowhere", dir.path().join("kept")).unwrap();
+        let steps = vec![
+            link("kept"),
+            link("lost"),
+            create_dir(at("lost-folder").inner().as_str()),
+            link("never-reached"),
+        ];
+        let mut report = report_with(Plan::new(steps, PlanOptions::default()), Vec::new());
+        report.not_started_steps = vec![3];
+        let resumed = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        assert_eq!(resumed.redo, vec![1, 2, 3]);
+        // One that ended is not looked at: it settled them, or said that it
+        // could not -- or it was cancelled, and vouched for nothing.
+        report.last_outcome = Some(crate::job::JobOutcome::Cancelled);
+        let resumed = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        assert!(resumed.redo.is_empty());
+    }
+
     /// The user may act between this and the resumed job, too: what is
     /// made again goes to a free name or nowhere, however the plan answers
     /// conflicts, and a removal that was carried out is not repeated.
@@ -1515,6 +1806,7 @@ mod tests {
                 Step::Link {
                     source: to("f"),
                     dest: to("g"),
+                    original: None,
                     depends_on: Some(0),
                 },
                 copy("h"),       // 2: was to go under another name
@@ -1645,6 +1937,25 @@ mod tests {
         let path = orphaned_partial_path(&report, 0, ".duet-partial-456-b.txt").unwrap();
 
         assert_eq!(path, vpath("/dst/.duet-partial-456-b.txt"));
+    }
+
+    #[test]
+    fn a_link_that_was_copying_leaves_a_partial_that_is_found() {
+        let link = Step::Link {
+            source: vpath("/dst/a"),
+            dest: vpath("/dst/b"),
+            original: Some(vpath("/src/b")),
+            depends_on: None,
+        };
+        // A journal from before `original` says no more than this.
+        let mut old = serde_json::to_value(&link).unwrap();
+        old["Link"].as_object_mut().unwrap().remove("original");
+        let read: Step = serde_json::from_value(old).unwrap();
+        assert!(matches!(read, Step::Link { original: None, .. }));
+
+        let report = report_with(Plan::new(vec![link], PlanOptions::default()), vec![0]);
+        let path = orphaned_partial_path(&report, 0, ".duet-partial-789-b").unwrap();
+        assert_eq!(path, vpath("/dst/.duet-partial-789-b"));
     }
 
     #[test]

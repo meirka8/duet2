@@ -187,6 +187,12 @@ pub struct Plan {
     /// path as they did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<JobRoot>,
+    /// In a resumed move, how the sources and copies looked just before
+    /// they were found to be the same: the job need not read them again if
+    /// they still look so. Never written to a journal, since another resume
+    /// compares again.
+    #[serde(skip)]
+    pub(crate) looks: crate::executor::sources::Looks,
 }
 
 /// When `meta`'s entry was made, if that says anything.
@@ -201,6 +207,11 @@ pub struct RootMount {
     pub id: u64,
     /// The boot it is an id of: the next one counts from the start again.
     pub boot: String,
+    /// Folders there have but a lent number
+    /// (`duet_vfs::FileSystem::numbers_are_lent`): once unmounted, this one
+    /// is never known again.
+    #[serde(default)]
+    pub lent: bool,
 }
 
 /// No mount has this id.
@@ -251,6 +262,29 @@ pub struct JobRoot {
     /// Which side of the job the folder is on: [`Plan::list_sources_from`]
     /// replaces source roots only.
     pub role: AnchorRole,
+}
+
+impl JobRoot {
+    /// For a folder that is not there: whether it was on a FAT or exFAT drive
+    /// that is certainly not mounted any more, so that nothing will tell it
+    /// again, that drive included.
+    pub(crate) async fn is_gone_for_good(&self, fs: &dyn FileSystem) -> bool {
+        let Some(on) = self.mount.as_ref().filter(|mount| mount.lent) else {
+            return false;
+        };
+        if on.boot != this_boot() {
+            return true;
+        }
+        let mut at = Some(self.path.clone());
+        while let Some(path) = at {
+            match fs.device_of(&path).await {
+                Ok(now) => return now.mount_id.is_some_and(|now| now != on.id),
+                Err(e) if e.kind() == duet_types::ErrorKind::NotFound => at = path.parent(),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
 }
 
 /// The roots of a job on `sources` writing into `dest`: each source's
@@ -417,6 +451,7 @@ impl Plan {
             claimed: Vec::new(),
             landed: Vec::new(),
             roots: Vec::new(),
+            looks: Default::default(),
         }
     }
 
@@ -458,6 +493,7 @@ impl Plan {
             // The mount first: if another drive takes its place in between,
             // what is recorded is on no mount that is there.
             let mount = fs.device_of(&root.path).await.ok();
+            let lent = fs.numbers_are_lent(&root.path).await;
             if let Ok(meta) = fs.stat(&root.path, true).await {
                 root.identity = meta.dev.zip(meta.ino);
                 root.born = root.identity.and(birth_of(&meta));
@@ -465,6 +501,7 @@ impl Plan {
                     Some(RootMount {
                         id: on.mount_id?,
                         boot: this_boot().to_string(),
+                        lent,
                     })
                 });
             }
@@ -503,6 +540,7 @@ impl Plan {
             .iter()
             .map(|r| ConfineRoot {
                 path: r.path.clone(),
+                numbers_lent: r.mount.as_ref().is_some_and(|mount| mount.lent),
                 identity: r.identity.map(|(dev, ino)| EntryIdentity {
                     dev: Some(dev),
                     ino: Some(ino),
@@ -621,9 +659,11 @@ mod tests {
         // The ids of mounts start again at every boot.
         let mount = plan.roots[0].mount.as_mut().expect("a mount id");
         assert_eq!(told.mount, Some(mount.id));
+        mount.lent = true;
         mount.boot.push('x');
         let told = plan.confine_roots()[0].identity.unwrap();
         assert_eq!(told.mount, Some(super::NO_MOUNT));
+        assert!(plan.confine_roots()[0].numbers_lent);
     }
 
     /// A flat listing's folder replaces the source roots inside it (whole

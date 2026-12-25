@@ -29,7 +29,7 @@ use duet_vfs::{FileSystem, LocalFs};
 
 use crate::harness::{
     Backend, Child, ChildEnd, JOB, Resumed, World, assert_nothing_left_to_recover, block_on,
-    crash_at, discard, resume, vp,
+    crash_at, discard, resume, vp, write_file,
 };
 use crate::model::{
     Node, StepStatus, Tree, check_carried_over, check_finished, check_interrupted,
@@ -510,8 +510,17 @@ fn copy_rows_before_publish(opts: fn() -> CopyOpts) {
 /// (`copy.data_synced`). Under `SIGKILL` the three look the same on disk;
 /// they differ in what a power cut would keep, which `privileged::` tests.
 fn copy_rows_staged_not_renamed(opts: fn() -> CopyOpts, failpoint: &str, backends: &[Backend]) {
+    copy_rows_staged(opts, failpoint, backends, &[false, true]);
+}
+
+fn copy_rows_staged(
+    opts: fn() -> CopyOpts,
+    failpoint: &str,
+    backends: &[Backend],
+    replacing: &[bool],
+) {
     for &backend in backends {
-        for replacing in [false, true] {
+        for &replacing in replacing {
             row(
                 |w| {
                     let opts = opts();
@@ -711,6 +720,110 @@ fn copyfile_sigkill_after_rename_before_entry_sync_dest_correct_recovery_treats_
     for backend in [Backend::Local, Backend::Buffered] {
         copy_rows_renamed(CopyOpts::small, "copy.awaiting_entry_sync@0", backend);
     }
+}
+
+/// The published copy could not be flushed on a drive where that can leave
+/// it unreadable: it has just been given its scratch name back, on its way
+/// out. Nothing is under the final name, and recovery clears up and copies
+/// again.
+#[test]
+fn copyfile_sigkill_while_withdrawing_a_copy_leaves_a_marked_partial() {
+    copy_rows_staged(
+        CopyOpts::small,
+        "copy.withdrawn@0",
+        &[Backend::Stick],
+        &[false],
+    );
+}
+
+/// The same on a filesystem that takes no rename flags (ntfs-3g). The copy
+/// goes back to the name the journal has in one step: a private name on the
+/// way, which no record has, would keep a whole copy after a crash.
+#[test]
+fn copyfile_sigkill_while_withdrawing_without_rename_flags_takes_no_private_name() {
+    let setup = |w: &World| scenarios::copy_file(w, CopyOpts::small());
+    row_in(
+        world_without_rename_flags,
+        setup,
+        Backend::Stick,
+        "copy.withdrawn@0",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_absent("dst/a.bin");
+            c.assert_unchanged("src/a.bin");
+            let report = c.report();
+            let [(0, name)] = &report.orphaned_partials[..] else {
+                panic!("{:?}", report.orphaned_partials);
+            };
+            assert_eq!(c.partials(), [c.path("dst").join(name)]);
+        },
+        |_| {},
+    );
+    withdrawn_without_a_trace(&world_without_rename_flags());
+}
+
+/// The withdrawal is journaled before the name goes: killed right after, the
+/// copy still has its final name.
+#[test]
+fn copyfile_sigkill_before_a_withdrawal_leaves_the_copy_under_its_name() {
+    row(
+        |w| scenarios::copy_file(w, CopyOpts::small()),
+        Backend::Stick,
+        "journal.withdrawing.after_fsync@0",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_content_of("dst/a.bin", "src/a.bin");
+            c.assert_unchanged("src/a.bin");
+            assert_eq!(c.report().withdrawn, [0]);
+            assert!(c.partials().is_empty());
+        },
+    );
+}
+
+/// Another program had put its own file under the final name in the moment
+/// the copy was withdrawn, and that has the scratch name now: neither a
+/// resume nor a discard removes it, and the user is told where it is.
+#[test]
+fn copyfile_sigkill_after_withdrawing_another_programs_file_it_is_left_and_reported() {
+    for resume_it in [true, false] {
+        let world = World::new();
+        let spec = scenarios::copy_file(&world, CopyOpts::small()).spec(&world, Backend::Stick);
+        crash_at(&world, &spec, "copy.withdrawn@0");
+        let partial = world.capture().partials().remove(0);
+        std::fs::write(&partial, b"theirs").unwrap();
+        let report = world.scan(JOB).unwrap();
+        let left: Vec<PathBuf> = if resume_it {
+            let done = resume(&world, Backend::Local, &report).report.unwrap();
+            assert!(done.errors.is_empty(), "{done:?}");
+            let copy = std::fs::read(world.root.join("dst/a.bin")).unwrap();
+            assert_eq!(copy, std::fs::read(world.root.join("src/a.bin")).unwrap());
+            done.skipped.iter().map(|s| real(&s.path)).collect()
+        } else {
+            let left = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
+            discard(&world, Backend::Local, &report);
+            left.left.iter().map(real).collect()
+        };
+        assert_eq!(left, std::slice::from_ref(&partial));
+        assert_eq!(std::fs::read(&partial).unwrap(), b"theirs");
+        assert_nothing_left_to_recover(&world);
+    }
+}
+
+/// Copies onto a drive (`world.root` is on it) whose flush of the finished
+/// copy fails: the copy is taken away again, by way of no private name.
+pub fn withdrawn_without_a_trace(world: &World) {
+    let spec = scenarios::copy_file(world, CopyOpts::small()).spec(world, Backend::Stick);
+    // The crash point of a name on its way to a private one: not reached.
+    let child = Child::spawn(world, &spec, Some("vfs.rename.set_aside"));
+    let ChildEnd::Finished(report) = child.wait() else {
+        panic!("the withdrawal went through a private name");
+    };
+    let [error] = &report.errors[..] else {
+        panic!("{report:?}");
+    };
+    assert!(error.message.contains("removed again"), "{error:?}");
+    assert!(world.capture().partials().is_empty());
+    assert!(!world.root.join("dst/a.bin").exists());
 }
 
 #[test]
@@ -1052,6 +1165,50 @@ fn rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names() {
     }
 }
 
+/// The same on the way to a name "auto-rename" chose, which nothing had then:
+/// the resume makes no third name, and says which two there are.
+#[test]
+fn rename_sigkill_between_link_and_unlink_to_an_alternate_name_is_reported() {
+    use duet_ops::{CancelToken, ConflictPolicy, JobKind, PlanOptions, plan_move};
+    for saved_over in [false, true] {
+        let world = world_without_rename_flags();
+        let (old, theirs) = (world.root.join("src/a.bin"), world.root.join("dst/a.bin"));
+        write_file(&old, b"mine");
+        write_file(&theirs, b"theirs");
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::AutoRename,
+            ..PlanOptions::default()
+        };
+        let (from, to) = ([vp(&old)], vp(&world.root.join("dst")));
+        let plan = block_on(plan_move(
+            &LocalFs,
+            &from,
+            &to,
+            options,
+            &CancelToken::new(),
+        ));
+        let spec = Scenario::planned(JobKind::Move, plan.unwrap()).spec(&world, Backend::Local);
+        crash_at(&world, &spec, "vfs.rename.linked");
+        if saved_over {
+            std::fs::remove_file(&old).unwrap();
+            write_file(&old, b"saved since");
+        }
+        let before = world.capture();
+        let report = world.scan(JOB).unwrap();
+        let alternate = real(&report.plan.landed[0].dest);
+        assert_eq!(std::fs::read(&alternate).unwrap(), b"mine");
+        let resumed = resume(&world, Backend::Local, &report).report.unwrap();
+        assert_eq!(world.capture(), before);
+        let [skipped] = &resumed.skipped[..] else {
+            panic!("{resumed:?}");
+        };
+        assert_eq!(real(&skipped.path), alternate);
+        let two_names = skipped.reason.contains("the same file as");
+        assert_eq!(two_names, !saved_over, "{skipped:?}");
+        assert_nothing_left_to_recover(&world);
+    }
+}
+
 #[test]
 fn rename_sigkill_with_old_name_set_aside_resume_finds_it_done_and_cleans_up() {
     row_in(
@@ -1150,8 +1307,18 @@ fn rename_sigkill_after_the_old_name_was_given_back_only_the_private_name_goes()
                     std::fs::hard_link(old, aside).unwrap();
                 }
             };
-            let left = rename_killed_with_old_name_set_aside(&world, resume_it, true, then);
-            assert_eq!(left, [] as [PathBuf; 0], "given back: {given_back}");
+            // A link to what is at the old name can have been there before
+            // the job, so it does not say that the rename was finished.
+            let finished = !given_back;
+            let left = rename_killed_with_old_name_set_aside(&world, resume_it, finished, then);
+            // Then something is at the new name, and that is reported.
+            let new = world.root.join("dst/a.bin");
+            let told = if resume_it && given_back {
+                vec![new]
+            } else {
+                vec![]
+            };
+            assert_eq!(left, told, "given back: {given_back}");
             assert!(world.capture().partials().is_empty());
             let old = std::fs::read(world.root.join("src/a.bin")).unwrap();
             assert_eq!(old, b"saved");
@@ -2346,19 +2513,16 @@ fn rename_sigkill_in_a_folder_that_cannot_be_listed_is_settled() {
     }
 }
 
-/// The scratch files that tell how links are numbered, from a kill between
-/// making and removing them.
+/// The scratch files that show whether inode numbers can be trusted, from a
+/// kill between making and removing them: nothing has been renamed yet.
 #[test]
-fn rename_sigkill_while_looking_at_link_numbers_leaves_no_scratch_file() {
+fn rename_sigkill_while_looking_at_inode_numbers_leaves_no_scratch_file() {
     for resume_it in [true, false] {
-        let mut world = World::new();
-        let folder = duet_vfs::failpoint::NO_FLAGS_OWN_NUMBERS;
-        world.root = world.root.join(folder);
-        std::fs::create_dir(&world.root).unwrap();
+        let world = world_without_rename_flags();
         let scenario = scenarios::rename(&world);
         let spec = scenario.spec(&world, Backend::Local);
         crash_at(&world, &spec, "vfs.rename.numbers");
-        assert_eq!(world.capture().partials().len(), 2);
+        assert_eq!(world.capture().partials().len(), 3);
         let report = world.scan(JOB).unwrap();
         if resume_it {
             resume(&world, Backend::Local, &report);
@@ -2367,11 +2531,49 @@ fn rename_sigkill_while_looking_at_link_numbers_leaves_no_scratch_file() {
         }
         assert!(world.capture().partials().is_empty());
         let names = ["src/a.bin", "dst/a.bin"].map(|n| world.root.join(n).exists());
-        assert_eq!(
-            names,
-            [true, true],
-            "as in the row for the kill after the link"
-        );
+        assert_eq!(names, [!resume_it, resume_it]);
         assert_nothing_left_to_recover(&world);
+    }
+}
+
+/// A private-looking name that is a hard link to the source from before the
+/// job, and a kill before the rename: the name goes, but the rename has not
+/// been done, whether or not something is at the new name.
+#[test]
+fn rename_sigkill_before_the_rename_beside_a_planted_link_is_not_called_done() {
+    for resume_it in [true, false] {
+        for taken in ["", "other", "same file"] {
+            let world = world_without_rename_flags();
+            let scenario = scenarios::rename(&world);
+            let spec = scenario.spec(&world, Backend::Local);
+            crash_at(&world, &spec, "step.before_effect@0");
+            let (old, new) = (world.root.join("src/a.bin"), world.root.join("dst/a.bin"));
+            let planted = world.root.join("src/.duet-partial-1f-a.bin.renamed");
+            std::fs::hard_link(&old, &planted).unwrap();
+            match taken {
+                "other" => std::fs::write(&new, b"other").unwrap(),
+                "same file" => std::fs::hard_link(&old, &new).unwrap(),
+                _ => {}
+            }
+            let mine = std::fs::read(&old).unwrap();
+            let report = world.scan(JOB).unwrap();
+            if resume_it {
+                let resumed = resume(&world, Backend::Local, &report);
+                assert_eq!(resumed.decision.already_applied, [] as [u32; 0], "{taken}");
+                let report = resumed.report.expect("the rename is still to be done");
+                assert_eq!(report.skipped.is_empty(), taken.is_empty(), "{report:?}");
+            } else {
+                discard(&world, Backend::Local, &report);
+            }
+            assert!(!planted.exists());
+            let moved = resume_it && taken.is_empty();
+            assert_eq!(std::fs::read(&old).ok(), (!moved).then(|| mine.clone()));
+            if moved {
+                assert_eq!(std::fs::read(&new).unwrap(), mine);
+            } else if taken == "other" {
+                assert_eq!(std::fs::read(&new).unwrap(), b"other");
+            }
+            assert_nothing_left_to_recover(&world);
+        }
     }
 }

@@ -46,7 +46,7 @@ use duet_vfs::mount::MountSource;
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, ConfineRoot, CopyOutcome, DeviceIdentity,
     DirEntry, FileSystem, ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle,
-    VolumeStats, WriteOpts,
+    VolumeStats, WriteOpts, Writers,
 };
 use futures_core::stream::BoxStream;
 
@@ -184,6 +184,10 @@ impl FileSystem for VerifyingFs {
         self.verified(p, self.inner.open_regular(p)).await
     }
 
+    async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {
+        self.inner.hold_off_writers(p).await
+    }
+
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
         self.inner.open_write(p, o).await
     }
@@ -237,6 +241,10 @@ impl FileSystem for VerifyingFs {
         self.inner.confirm_flushed(p).await
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        self.inner.entry_is_only_a_name(dir).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         self.inner.sync_fs(p).await
     }
@@ -263,6 +271,10 @@ impl FileSystem for VerifyingFs {
 
     async fn entry_identity(&self, p: &VPath) -> Result<duet_vfs::EntryIdentity> {
         self.inner.entry_identity(p).await
+    }
+
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        self.inner.numbers_are_lent(p).await
     }
 
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {

@@ -79,8 +79,9 @@ pub struct ProgressSnapshot {
     pub stalled_ms: Option<u64>,
     /// Every copy has been handed over in full (or will never be: skipped,
     /// failed) and the job is still running -- batched copies waiting for
-    /// their flush, metadata steps: milliseconds since then. `None` while
-    /// there is copying left. Keeps counting while the job is paused: the
+    /// their flush, metadata steps, the flush of its links and folders
+    /// (also in a job that copies nothing): milliseconds since then. `None`
+    /// while there is copying left. Keeps counting while the job is paused: the
     /// flush a pause starts runs on.
     #[serde(default)]
     pub finishing_ms: Option<u64>,

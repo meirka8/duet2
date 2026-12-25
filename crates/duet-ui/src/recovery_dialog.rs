@@ -136,7 +136,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{
-    AnchorRole, ConflictResolver, Discarded, JobId, Journal, QueueManager, RecoveryReport,
+    AnchorRole, ConflictResolver, Discarded, JobId, JobKind, Journal, QueueManager, RecoveryReport,
     ResumeError, Step, discard_orphaned_partials, prepare_resume,
 };
 use duet_types::VPath;
@@ -350,7 +350,7 @@ impl RecoveryDialogState {
             let resume = match prepare_resume(&*fs, &report).await {
                 Ok(resume) => resume,
                 Err(e) => {
-                    let _ = tx.send(Err(not_resumed(&e)));
+                    let _ = tx.send(Err(not_resumed(report.kind, &e)));
                     return;
                 }
             };
@@ -443,7 +443,7 @@ impl RecoveryDialogState {
     fn finish_action(
         &mut self,
         job_id: JobId,
-        rx: tokio::sync::oneshot::Receiver<Result<Option<String>, String>>,
+        rx: tokio::sync::oneshot::Receiver<Result<Option<(NoticeLevel, String)>, String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -457,9 +457,9 @@ impl RecoveryDialogState {
                     match outcome {
                         Ok(Ok(notice)) => {
                             this.retire(job_id, window, cx);
-                            if let Some(notice) = notice {
+                            if let Some((level, notice)) = notice {
                                 let _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.push_pending_notice(NoticeLevel::Warning, notice, cx);
+                                    workspace.push_pending_notice(level, notice, cx);
                                 });
                             }
                         }
@@ -736,8 +736,9 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
         .children(step_lines)
 }
 
-/// What the user is told about files a discard did not remove.
-fn left_behind(discarded: &Discarded) -> Option<String> {
+/// What the user is told about files a discard did not remove, and how
+/// loudly: that something may be left on a drive stays until it is read.
+fn left_behind(discarded: &Discarded) -> Option<(NoticeLevel, String)> {
     let named = |paths: &[VPath]| {
         let first = path_str(paths.first()?);
         Some(match paths.len() - 1 {
@@ -751,20 +752,36 @@ fn left_behind(discarded: &Discarded) -> Option<String> {
              file was being renamed, so it wasn't removed. Look at it, then rename or delete it."
         )
     });
+    let partials = named(&discarded.partials).map(|files| {
+        if discarded.partials.len() == 1 {
+            format!(
+                "An unfinished file may be left on the drive: {files}. Duet didn't remove it \
+                 because it can't tell whether this is the same drive. You can delete it."
+            )
+        } else {
+            format!(
+                "Unfinished files may be left on the drive: {files}. Duet didn't remove them \
+                 because it can't tell whether this is the same drive. You can delete them."
+            )
+        }
+    });
     let unseen = named(&discarded.unseen).map(|folders| {
         format!(
-            "The job was discarded, but Duet couldn't look into {folders}. Files whose names \
-             start with “.duet-partial-” may be left there."
+            "Duet couldn't look into {folders}. Files whose names start with “.duet-partial-” \
+             may be left there."
         )
     });
-    let partials = named(&discarded.partials).map(|files| {
-        format!(
-            "The job was discarded, but Duet can't tell whether its folder is still the one it \
-             was working in, so it removed nothing there. A partial file may be left: {files}."
-        )
-    });
-    let told: Vec<String> = [left, unseen, partials].into_iter().flatten().collect();
-    (!told.is_empty()).then(|| told.join(" "))
+    let level = if partials.is_some() {
+        NoticeLevel::Error
+    } else {
+        NoticeLevel::Warning
+    };
+    let done = (partials.is_some() || unseen.is_some()).then(|| "Job discarded.".to_string());
+    let told: Vec<String> = [done, partials, unseen, left]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!told.is_empty()).then(|| (level, told.join(" ")))
 }
 
 fn folder_in(role: AnchorRole) -> &'static str {
@@ -774,17 +791,38 @@ fn folder_in(role: AnchorRole) -> &'static str {
     }
 }
 
-/// What the user is told when a resume was refused and nothing was run.
-fn not_resumed(error: &ResumeError) -> String {
+/// How to finish a job of this `kind` that can never be resumed.
+///
+/// "Overwrite", not "Overwrite if different size": a file that is on the drive
+/// with its full size can be the older one the job was to replace, or, where
+/// the job did not flush its copies (`copy_durability` is `none`), one whose
+/// content never got there.
+fn how_to_finish(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::Copy => {
+            "Your originals are untouched. To finish: press D to discard this job, then F5 \
+             again and choose “Overwrite”."
+        }
+        JobKind::Move => {
+            "Files not yet moved are still in the source folder. To finish: press D to discard \
+             this job, then F6 on what is left and choose “Overwrite”."
+        }
+        _ => "Press D to discard this job, check the folder, then start the operation again.",
+    }
+}
+
+/// What the user is told when a resume of a job of this `kind` was refused
+/// and nothing was run.
+fn not_resumed(kind: JobKind, error: &ResumeError) -> String {
     match error {
         ResumeError::NeverAgain { role, error } => {
             let at = error.path().map(path_str).unwrap_or_default();
             format!(
-                "Duet can't tell whether {} ({at}) is still the one this job was working in: FAT \
-                 and exFAT drives don't say once they were taken out or the computer was \
-                 restarted. The job can't be resumed: discard it, then start the operation \
-                 again. Nothing was changed.",
+                "Can't resume: Duet can't tell whether {} ({at}) is on the same drive as before. \
+                 FAT and exFAT drives can't be recognised after replugging or restarting. \
+                 Nothing was changed. {}",
                 folder_in(*role).to_lowercase(),
+                how_to_finish(kind),
             )
         }
         ResumeError::Away { role, error } => {
@@ -798,6 +836,11 @@ fn not_resumed(error: &ResumeError) -> String {
             "The job wasn't resumed: a partial file it left couldn't be removed ({error}). You \
              can try again later."
         ),
+        ResumeError::Unseen { folder, error } => format!(
+            "The job wasn't resumed: Duet couldn't look into {} for files that an unfinished \
+             rename may have left there ({error}). You can try again later.",
+            path_str(folder)
+        ),
     }
 }
 
@@ -810,7 +853,7 @@ fn not_resolved(error: &duet_types::VfsError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use duet_ops::{JobId, JobKind, Plan, PlanOptions};
+    use duet_ops::{JobId, Plan, PlanOptions};
     use duet_types::{MountId, UnixPathBuf, VPath};
 
     use super::*;
@@ -836,7 +879,7 @@ mod tests {
                 role,
                 error: Box::new(error),
             };
-            let text = not_resumed(&error);
+            let text = not_resumed(JobKind::Copy, &error);
             assert!(text.starts_with(folder), "{text}");
             assert!(text.contains("/mnt/stick"), "{text}");
             assert!(
@@ -848,25 +891,67 @@ mod tests {
 
     #[test]
     fn a_job_that_can_never_be_resumed_is_not_put_off() {
-        let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
-            .with_path(vpath("/mnt/stick/dst"));
-        let text = not_resumed(&ResumeError::NeverAgain {
-            role: AnchorRole::Destination,
-            error: Box::new(error),
-        });
-        assert!(text.contains("can't be resumed: discard it"), "{text}");
-        assert!(text.contains("the destination folder (/mnt/stick/dst)"));
-        assert!(!text.contains("later") && !text.contains("connected?"));
+        let told = |role, kind| {
+            let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
+                .with_path(vpath("/mnt/stick/dst"));
+            let error = Box::new(error);
+            not_resumed(kind, &ResumeError::NeverAgain { role, error })
+        };
+        let copy = told(AnchorRole::Destination, JobKind::Copy);
+        assert_eq!(
+            copy,
+            "Can't resume: Duet can't tell whether the destination folder (/mnt/stick/dst) is on \
+             the same drive as before. FAT and exFAT drives can't be recognised after replugging \
+             or restarting. Nothing was changed. Your originals are untouched. To finish: press D \
+             to discard this job, then F5 again and choose “Overwrite”."
+        );
+        let moved = told(AnchorRole::Source, JobKind::Move);
+        assert!(moved.contains("whether the folder the files come from (/mnt/stick/dst)"));
+        assert!(!moved.contains("originals are untouched"), "{moved}");
+        assert!(moved.ends_with("then F6 on what is left and choose “Overwrite”."));
+        let delete = told(AnchorRole::Source, JobKind::Delete { permanent: true });
+        assert!(!delete.contains("F5") && !delete.contains("F6"), "{delete}");
+        for text in [copy, moved, delete] {
+            assert!(
+                text.contains("press D") || text.contains("Press D"),
+                "{text}"
+            );
+            assert!(!text.contains("later") && !text.contains("connected?"));
+        }
     }
 
     #[test]
-    fn a_partial_file_that_may_be_left_is_named() {
-        let discarded = Discarded {
-            partials: vec![vpath("/mnt/stick/.duet-partial-1-a")],
+    fn a_partial_file_that_may_be_left_is_named_until_it_is_read() {
+        let partial = || vpath("/mnt/stick/.duet-partial-1-a");
+        let mut discarded = Discarded {
+            partials: vec![partial()],
             ..Discarded::default()
         };
-        let text = left_behind(&discarded).unwrap();
-        assert!(text.contains("/mnt/stick/.duet-partial-1-a"), "{text}");
+        let one = left_behind(&discarded).unwrap();
+        assert_eq!(
+            one,
+            (
+                NoticeLevel::Error,
+                "Job discarded. An unfinished file may be left on the drive: \
+                 /mnt/stick/.duet-partial-1-a. Duet didn't remove it because it can't tell \
+                 whether this is the same drive. You can delete it."
+                    .to_string()
+            )
+        );
+        discarded.unseen = vec![vpath("/mnt/stick")];
+        discarded.partials.push(partial());
+        let (level, text) = left_behind(&discarded).unwrap();
+        assert_eq!(level, NoticeLevel::Error);
+        assert!(text.contains("-1-a and 1 more"), "{text}");
+        assert_eq!(text.matches("discarded").count(), 1, "{text}");
+        assert!(
+            text.contains("Duet couldn't look into /mnt/stick."),
+            "{text}"
+        );
+        discarded.partials.clear();
+        let (level, text) = left_behind(&discarded).unwrap();
+        assert_eq!(level, NoticeLevel::Warning);
+        assert!(text.starts_with("Job discarded. Duet couldn't"), "{text}");
         assert!(left_behind(&Discarded::default()).is_none());
     }
 
@@ -896,6 +981,7 @@ mod tests {
             ),
             incomplete_steps: incomplete,
             orphaned_partials: partials,
+            withdrawn: Vec::new(),
             unsuccessful_steps: Vec::new(),
             not_started_steps: Vec::new(),
             last_outcome: None,

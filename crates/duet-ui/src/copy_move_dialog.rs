@@ -225,7 +225,7 @@ impl ConflictChoice {
             Self::Policy(ConflictPolicy::Skip) => "Skip",
             Self::Policy(ConflictPolicy::Overwrite) => "Overwrite",
             Self::Policy(ConflictPolicy::OverwriteIfOlder) => "Overwrite if older",
-            Self::Policy(ConflictPolicy::OverwriteIfDifferentSize) => "Overwrite if size differs",
+            Self::Policy(ConflictPolicy::OverwriteIfDifferentSize) => "Overwrite if different size",
             Self::Policy(ConflictPolicy::RenameTarget) => "Rename",
             Self::Policy(ConflictPolicy::AutoRename) => "Auto-rename",
             Self::Policy(ConflictPolicy::Abort) => "Stop the job",

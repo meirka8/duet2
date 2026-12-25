@@ -35,7 +35,7 @@ use crate::location::escape_for_display;
 /// What Enter opens as a folder by its name. Everything else is launched,
 /// the documents and packages that happen to be zip or ar files included
 /// (`.docx`, `.jar`, `.epub`, `.deb`, ...); Ctrl+PgDn enters those.
-const ENTER_EXTENSIONS: &[&str] = &["zip", "a", "ar"];
+const ENTER_EXTENSIONS: &[&str] = &["zip", "7z", "iso", "a", "ar"];
 
 /// Whether Enter opens a file of this name as a folder.
 pub(crate) fn enter_opens(name: &str) -> bool {
@@ -708,6 +708,7 @@ mod tests {
         for name in [
             "a.zip",
             "A.ZIP",
+            "a.7z",
             "lib.a",
             "x.ar",
             "a.tar",
@@ -716,6 +717,7 @@ mod tests {
             "a.tar.bz2",
             "a.tar.xz",
             "a.tar.zst",
+            "a.iso",
         ] {
             assert!(enter_opens(name), "{name}");
         }
@@ -725,6 +727,7 @@ mod tests {
             "a.odt",
             "a.epub",
             "a.cbz",
+            "a.cb7",
             "a.apk",
             "a.deb",
             "a.gz",

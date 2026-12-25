@@ -233,7 +233,8 @@ pub async fn plan_move(
     // (phase 2.5) instead of a second `CopyFile` -- see `HardlinkGraph`'s
     // own doc comment.
     let mut queue: VecDeque<PendingDir> = VecDeque::new();
-    let mut source_dirs: Vec<VPath> = Vec::new();
+    // Each with the step that makes its counterpart.
+    let mut source_dirs: Vec<(VPath, u32)> = Vec::new();
     let mut deferred_meta: Vec<DeferredMeta> = Vec::new();
     let mut deferred_links: Vec<DeferredLink> = Vec::new();
     let mut hardlinks = HardlinkGraph::default();
@@ -264,7 +265,7 @@ pub async fn plan_move(
                     dest: entry.dest.clone(),
                     meta: entry.meta.clone(),
                 });
-                source_dirs.push(entry.source.clone());
+                source_dirs.push((entry.source.clone(), (steps.len() - 1) as u32));
                 queue.push_back(PendingDir {
                     source: entry.source.clone(),
                     dest: entry.dest.clone(),
@@ -343,7 +344,7 @@ pub async fn plan_move(
                             dest: dest.clone(),
                             meta: entry.metadata.clone(),
                         });
-                        source_dirs.push(source.clone());
+                        source_dirs.push((source.clone(), (steps.len() - 1) as u32));
                         queue.push_back(PendingDir { source, dest });
                     }
                     EntryKind::File => {
@@ -399,6 +400,7 @@ pub async fn plan_move(
         steps.push(Step::Link {
             source: link.link_source,
             dest: link.dest,
+            original: Some(link.entry_source.clone()),
             depends_on: Some(link.depends_on),
         });
         file_sources.push((link.entry_source, dest, (steps.len() - 1) as u32));
@@ -460,15 +462,16 @@ pub async fn plan_move(
     // Phase 4: remove now-hopefully-empty source directories, deepest
     // first -- reversing BFS discovery order puts every depth-N directory
     // before any depth-(N-1) one, which is exactly "children before
-    // parents." No `depends_on` needed: `executor::remove_step` already
-    // treats `ENOTEMPTY` (a directory that still has something left
-    // inside it, because a contained copy failed or was skipped) as a
-    // self-explanatory `Skipped`, not an error.
-    for dir_source in source_dirs.into_iter().rev() {
+    // parents." One that still has something in it (a contained copy failed
+    // or was skipped) refuses to go: `executor::remove_step` reports the
+    // `ENOTEMPTY` as `Skipped`. An empty one would not refuse, so each is
+    // gated on the step that makes its counterpart, which the executor
+    // flushes before the removal (`executor::settle_made_entry`).
+    for (dir_source, made_by) in source_dirs.into_iter().rev() {
         steps.push(Step::Remove {
             target: dir_source,
             mode: RemoveMode::EmptyDir,
-            depends_on: None,
+            depends_on: Some(made_by),
         });
     }
 
@@ -559,9 +562,17 @@ mod tests {
         /// classification; later ones, and `confirm_flushed`, succeed.
         fail_first_sync_of: Option<(String, ErrorKind)>,
         failed_first: std::sync::atomic::AtomicBool,
-        /// Another program replaces each file just after it got its final
-        /// name, on a filesystem whose inode numbers are stable.
-        replaced_after_rename: bool,
+        /// Optional: the first `sync` of exactly this path cancels the job.
+        cancel_at_sync_of: Option<(String, ExecutionControl)>,
+        /// Another program replaces each file `"after its rename"` or
+        /// `"while it is flushed"`, on a filesystem whose inode numbers are
+        /// stable.
+        replaced: Option<&'static str>,
+        /// Another program takes the first file away right after its rename,
+        /// as one that watches the folder does.
+        takes_first: bool,
+        /// It has a flush for the whole filesystem.
+        whole: bool,
         /// `sync_published` flushes the folder only, as on `ext4`.
         entry_is_only_a_name: bool,
         /// Optional: once this many copies were renamed into place, the
@@ -589,7 +600,10 @@ mod tests {
                 fail_sync_containing: None,
                 fail_first_sync_of: None,
                 failed_first: Default::default(),
-                replaced_after_rename: false,
+                cancel_at_sync_of: None,
+                replaced: None,
+                takes_first: false,
+                whole: false,
                 entry_is_only_a_name: false,
                 dies_after_renames: None,
                 renames: Default::default(),
@@ -615,6 +629,12 @@ mod tests {
                     .iter()
                     .any(|call| call == "died ")
         }
+    }
+
+    fn replace(at: &VPath) {
+        let at = Path::new(at.inner().as_str());
+        std::fs::write(at.with_extension("theirs"), b"theirs").unwrap();
+        std::fs::rename(at.with_extension("theirs"), at).unwrap();
     }
 
     #[async_trait::async_trait]
@@ -665,10 +685,11 @@ mod tests {
         async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
             self.inner.rename(from, to, flags).await?;
             self.note("rename", to);
-            if self.replaced_after_rename {
-                let to = Path::new(to.inner().as_str());
-                std::fs::write(to.with_extension("theirs"), b"theirs").unwrap();
-                std::fs::rename(to.with_extension("theirs"), to).unwrap();
+            if self.replaced == Some("after its rename") {
+                replace(to);
+            }
+            if self.takes_first && self.renames.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.inner.remove(to, RemoveKind::File).await?;
             }
             let count = 1 + self
                 .renames
@@ -694,6 +715,11 @@ mod tests {
         }
         async fn sync(&self, p: &VPath) -> Result<()> {
             self.note("sync", p);
+            if let Some((path, control)) = &self.cancel_at_sync_of
+                && p.inner().as_str() == path
+            {
+                control.cancel();
+            }
             if let Some(needle) = &self.fail_sync_containing
                 && p.inner().as_str().contains(needle.as_str())
             {
@@ -722,14 +748,24 @@ mod tests {
             }
             self.inner.sync(p).await
         }
+        async fn sync_fs(&self, p: &VPath) -> Result<duet_vfs::SyncFsOutcome> {
+            if !self.whole {
+                return Ok(duet_vfs::SyncFsOutcome::Unsupported);
+            }
+            self.note("sync_fs", p);
+            Ok(duet_vfs::SyncFsOutcome::Synced { device: None })
+        }
         async fn exchange_replace_supported(&self, _: &VPath) -> bool {
-            self.replaced_after_rename
+            self.replaced.is_some()
         }
         async fn sync_published(&self, p: &VPath) -> Result<()> {
             if !self.entry_is_only_a_name && !self.stat(p, false).await?.kind.is_symlink() {
                 self.sync(p).await?;
             }
             self.sync(&p.parent().unwrap()).await?;
+            if self.replaced == Some("while it is flushed") {
+                replace(p);
+            }
             self.confirm_flushed(p).await
         }
         async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
@@ -1082,18 +1118,178 @@ mod tests {
     /// the place of.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_copy_replaced_before_it_was_flushed_does_not_cost_its_source() {
-        let src = TempDir::new().unwrap();
-        std::fs::write(src.path().join("f"), b"content").unwrap();
-        let dst = TempDir::new().unwrap();
+        for when in ["after its rename", "while it is flushed"] {
+            let src = TempDir::new().unwrap();
+            std::fs::write(src.path().join("f"), b"content").unwrap();
+            let dst = TempDir::new().unwrap();
+            let state = TempDir::new().unwrap();
+            let mut fake = FakeDeviceFs::new(dst.path());
+            fake.replaced = Some(when);
+            let fs: Arc<dyn FileSystem> = Arc::new(fake);
+            let plan = plan(&fs, &[vpath_for(&src.path().join("f"))], dst.path()).await;
+            let report = run(fs, 38, plan, state.path()).await;
+            assert_eq!(report.errors.len(), 1, "{when}: {:?}", report.errors);
+            assert!(report.errors[0].message.contains("another entry is there"));
+            assert!(!report.errors[0].message.contains("damaged"));
+            assert_eq!(std::fs::read(src.path().join("f")).unwrap(), b"content");
+        }
+    }
+
+    /// One copy taken away the moment it has its name costs that file, and
+    /// not the ten others: nothing is wrong with the drive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_taken_away_does_not_cost_the_others() {
+        use crate::plan::Durability;
+        for (durability, only_a_name) in [
+            (Durability::Batched, true),
+            (Durability::Batched, false),
+            (Durability::PerFile, true),
+            (Durability::PerFile, false),
+        ] {
+            let src = TempDir::new().unwrap();
+            std::fs::write(src.path().join("first"), b"content").unwrap();
+            for i in 0..10 {
+                let dir = src.path().join(format!("d{}/e{i}", i % 3));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("f"), b"content").unwrap();
+            }
+            let (dst, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let mut fake = FakeDeviceFs::new(dst.path());
+            fake.takes_first = true;
+            fake.entry_is_only_a_name = only_a_name;
+            let fs: Arc<dyn FileSystem> = Arc::new(fake);
+            let mut plan = plan(&fs, &[vpath_for(src.path())], dst.path()).await;
+            plan.options.durability = durability;
+            let report = run(fs, 41, plan, state.path()).await;
+            let case = format!("{durability:?}, only a name: {only_a_name}");
+            // The file, and the folders that could not go for want of it.
+            let files = report
+                .errors
+                .iter()
+                .filter(|e| e.message.contains("removed or renamed"))
+                .count();
+            assert_eq!(files, 1, "{case}: {:?}", report.errors);
+            let left = |dir: &Path| {
+                let mut files = 0;
+                let mut open = vec![dir.to_path_buf()];
+                while let Some(dir) = open.pop() {
+                    for entry in std::fs::read_dir(dir).unwrap() {
+                        let entry = entry.unwrap().path();
+                        if entry.is_dir() {
+                            open.push(entry);
+                        } else {
+                            files += 1;
+                        }
+                    }
+                }
+                files
+            };
+            assert_eq!(left(src.path()), 1, "{case}: {:?}", report.errors);
+            assert_eq!(left(dst.path()), 10, "{case}: {:?}", report.errors);
+        }
+    }
+
+    /// Nor does somebody else's file cost the link whose place it took.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_replaced_while_it_is_flushed_does_not_cost_its_source() {
+        let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let state = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("x", src.path().join("link")).unwrap();
         let mut fake = FakeDeviceFs::new(dst.path());
-        fake.replaced_after_rename = true;
+        fake.replaced = Some("while it is flushed");
         let fs: Arc<dyn FileSystem> = Arc::new(fake);
-        let plan = plan(&fs, &[vpath_for(&src.path().join("f"))], dst.path()).await;
-        let report = run(fs, 38, plan, state.path()).await;
-        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        let plan = plan(&fs, &[vpath_for(&src.path().join("link"))], dst.path()).await;
+        let report = run(fs, 44, plan, state.path()).await;
+        assert_eq!(report.errors.len(), 1, "{report:?}");
         assert!(report.errors[0].message.contains("another entry is there"));
-        assert_eq!(std::fs::read(src.path().join("f")).unwrap(), b"content");
+        assert!(src.path().join("link").is_symlink());
+    }
+
+    /// The links and empty folders of a move are flushed once for all of
+    /// them, before the first of their sources goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn links_and_empty_folders_are_flushed_together_before_any_goes() {
+        let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let state = TempDir::new().unwrap();
+        for i in 0..20 {
+            std::fs::create_dir(src.path().join(format!("empty{i}"))).unwrap();
+            std::os::unix::fs::symlink("x", src.path().join(format!("link{i}"))).unwrap();
+        }
+        let mut fake = FakeDeviceFs::new(dst.path());
+        fake.whole = true;
+        let fake = Arc::new(fake);
+        let fs: Arc<dyn FileSystem> = fake.clone();
+        let plan = plan(&fs, &[vpath_for(src.path())], dst.path()).await;
+        let report = run(fs, 43, plan, state.path()).await;
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert!(!src.path().exists());
+        let calls = fake.calls.lock().unwrap().clone();
+        let flushes: Vec<usize> = (0..calls.len())
+            .filter(|&i| calls[i].starts_with("sync"))
+            .collect();
+        assert_eq!(flushes.len(), 1, "{calls:#?}");
+        let first = calls.iter().position(|c| c.starts_with("remove")).unwrap();
+        assert!(flushes[0] < first, "{calls:#?}");
+    }
+
+    /// An empty folder merged into one that is there and may not be read:
+    /// nothing is wrong with that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_folder_merges_into_one_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        for count in [1, 10] {
+            let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let state = TempDir::new().unwrap();
+            let names: Vec<String> = (0..count).map(|i| format!("empty{i}")).collect();
+            for name in &names {
+                std::fs::create_dir(src.path().join(name)).unwrap();
+                std::fs::create_dir(dst.path().join(name)).unwrap();
+                let mode = std::fs::Permissions::from_mode(0o300);
+                std::fs::set_permissions(dst.path().join(name), mode).unwrap();
+            }
+            let fs: Arc<dyn FileSystem> = Arc::new(FakeDeviceFs::new(dst.path()));
+            let sources: Vec<VPath> = names
+                .iter()
+                .map(|n| vpath_for(&src.path().join(n)))
+                .collect();
+            let plan = plan(&fs, &sources, dst.path()).await;
+            let report = run(fs, 42, plan, state.path()).await;
+            assert!(report.errors.is_empty(), "{report:?}");
+            assert_eq!(std::fs::read_dir(src.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// An empty source folder goes once its counterpart is on disk, and
+    /// stays when the device went away before that, like a file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_source_folder_goes_only_once_its_counterpart_is_on_disk() {
+        for gone in [false, true] {
+            let src = TempDir::new().unwrap();
+            let dst = TempDir::new().unwrap();
+            let state = TempDir::new().unwrap();
+            let top = src.path().join("top");
+            std::fs::create_dir_all(top.join("empty")).unwrap();
+            std::fs::write(top.join("f"), b"content").unwrap();
+            let fake = Arc::new(FakeDeviceFs::new(dst.path()));
+            let fs: Arc<dyn FileSystem> = fake.clone();
+            let plan = plan(&fs, &[vpath_for(&top)], dst.path()).await;
+            if gone {
+                fake.calls.lock().unwrap().push("died ".to_string());
+            }
+            let report = run(fs, 40, plan, state.path()).await;
+            assert_eq!(report.errors.is_empty(), !gone, "{report:?}");
+            assert_eq!(top.join("empty").is_dir(), gone, "{report:?}");
+            assert_eq!(top.join("f").is_file(), gone, "{report:?}");
+            if !gone {
+                let calls = fake.calls.lock().unwrap().clone();
+                let at = |call: String| calls.iter().position(|c| *c == call).unwrap();
+                assert!(
+                    at(format!("sync {}", dst.path().join("top").display()))
+                        < at(format!("remove {}", top.join("empty").display())),
+                    "{calls:#?}"
+                );
+            }
+        }
     }
 
     /// A copy, a hard link and a symlink that a conflict answer put under
@@ -1196,6 +1392,7 @@ mod tests {
                     plan,
                     incomplete_steps: Vec::new(),
                     orphaned_partials: Vec::new(),
+                    withdrawn: Vec::new(),
                     unsuccessful_steps: Vec::new(),
                     last_outcome: None,
                 };
@@ -1210,7 +1407,12 @@ mod tests {
                     .steps
                     .iter()
                     .filter(|step| step.kind() == StepKind::Remove)
-                    .all(|step| step.depends_on().is_some());
+                    .all(|step| {
+                        let gate = step.depends_on().expect("no removal without a gate");
+                        let gate = crate::recovery::producer_of(&resume.plan, gate);
+                        resume.plan.steps[gate as usize].kind() != StepKind::Verify
+                    });
+                // By the copy made again, or by a comparison with the one found.
                 assert_eq!(gated, !whole, "{context}");
                 if whole {
                     let content = format!("sync {}", there.display());
@@ -1234,6 +1436,7 @@ mod tests {
             plan,
             incomplete_steps: Vec::new(),
             orphaned_partials: Vec::new(),
+            withdrawn: Vec::new(),
             unsuccessful_steps: Vec::new(),
             not_started_steps: Vec::new(),
             last_outcome: None,
@@ -1364,6 +1567,55 @@ mod tests {
         }
     }
 
+    /// A removal that waits for a comparison with what an earlier job made
+    /// waits for that to be on disk, too: first the flush, then the look at
+    /// the source, then the removal. If it cannot be flushed the source stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_source_is_compared_with_is_on_disk_before_it_goes() {
+        for fails in [false, true] {
+            let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let state = TempDir::new().unwrap();
+            let mut steps = Vec::new();
+            for name in ["file", "link"] {
+                let (from, to) = (src.path().join(name), dst.path().join(name));
+                for at in [&from, &to] {
+                    if name == "link" {
+                        std::os::unix::fs::symlink("nowhere", at).unwrap();
+                    } else {
+                        std::fs::write(at, b"content").unwrap();
+                    }
+                }
+                steps.push(Step::Verify {
+                    source: vpath_for(&from),
+                    dest: vpath_for(&to),
+                    algorithm: crate::VerifyAlgorithm::Blake3,
+                    depends_on: None,
+                });
+                steps.push(Step::Remove {
+                    target: vpath_for(&from),
+                    mode: RemoveMode::File,
+                    depends_on: Some(steps.len() as u32 - 1),
+                });
+            }
+            let mut fake = FakeDeviceFs::new(dst.path());
+            fake.fail_sync_containing = fails.then(|| dst.path().to_str().unwrap().into());
+            let fake = Arc::new(fake);
+            let plan = Plan::new(steps, PlanOptions::default());
+            let report = run(fake.clone(), 46, plan, state.path()).await;
+            let calls = fake.calls.lock().unwrap().clone();
+            let at = |call: String| calls.iter().position(|c| *c == call);
+            let flushed = at(format!("sync {}", dst.path().display())).unwrap();
+            for name in ["file", "link"] {
+                let from = src.path().join(name);
+                assert_eq!(from.symlink_metadata().is_ok(), fails, "{report:?}");
+                if !fails {
+                    assert!(flushed < at(format!("remove {}", from.display())).unwrap());
+                }
+            }
+            assert_eq!(report.errors.len(), if fails { 2 } else { 0 }, "{report:?}");
+        }
+    }
+
     /// A job that was cancelled left a copy and a link in flight and never
     /// reached their removals: resumed, it is a move all the same. A link is
     /// still compared with what it is made to.
@@ -1419,6 +1671,65 @@ mod tests {
             assert_eq!(std::fs::read(to("f")).unwrap(), content);
             assert_eq!(from("g").exists(), edited, "{report:?}");
             assert_eq!(report.skipped.len(), usize::from(edited), "{report:?}");
+        }
+    }
+
+    /// Cancelled while the new folder is flushed for the removal of the old
+    /// one: the job ended with that removal begun, and nobody has vouched
+    /// for the folder. The resume does, or makes it again, before it removes
+    /// anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_cancelled_while_it_flushes_a_folder_flushes_it_when_resumed() {
+        for case in ["there", "lost", "not flushed"] {
+            let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let (state, again) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let (old, new) = (src.path().join("empty"), dst.path().join("empty"));
+            std::fs::create_dir(&old).unwrap();
+            let control = ExecutionControl::new();
+            let mut fake = FakeDeviceFs::new(dst.path());
+            fake.cancel_at_sync_of = Some((new.to_str().unwrap().into(), control.clone()));
+            let fs: Arc<dyn FileSystem> = Arc::new(fake);
+            let plan = plan(&fs, &[vpath_for(&old)], dst.path()).await;
+            let journal = Journal::open(JobId(44), state.path()).unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (id, kind) = (JobId(44), JobKind::Move);
+            execute(fs, id, kind, plan, journal, 2, tx, control, None).await;
+            let report = crate::JournalReader::scan(state.path()).unwrap().remove(0);
+            assert_eq!(report.last_outcome, Some(crate::JobOutcome::Cancelled));
+            assert_eq!(report.incomplete_steps.len(), 1, "{report:?}");
+            assert!(old.is_dir() && new.is_dir());
+
+            if case == "lost" {
+                std::fs::remove_dir(&new).unwrap();
+            }
+            let mut fake = FakeDeviceFs::new(dst.path());
+            if case == "not flushed" {
+                fake.fail_sync_containing = Some(new.to_str().unwrap().into());
+            }
+            let fake = Arc::new(fake);
+            let fs: Arc<dyn FileSystem> = fake.clone();
+            let resume = crate::prepare_resume(&*fs, &report).await.unwrap();
+            let made_again = resume
+                .plan
+                .steps
+                .iter()
+                .any(|s| s.kind() == StepKind::CreateDir);
+            assert_eq!(made_again, case != "there", "{case}: {resume:?}");
+            let report = run(fs, 45, resume.plan, again.path()).await;
+            assert_eq!(
+                report.errors.is_empty(),
+                case != "not flushed",
+                "{report:?}"
+            );
+            assert_eq!(old.exists(), case == "not flushed", "{case}: {report:?}");
+            assert!(new.is_dir());
+            let calls = fake.calls.lock().unwrap().clone();
+            let at = |call: String| calls.iter().position(|c| *c == call);
+            let flushed = at(format!("sync {}", new.display()));
+            assert!(flushed.is_some(), "{case}: {calls:#?}");
+            if let Some(removed) = at(format!("remove {}", old.display())) {
+                assert!(flushed.unwrap() < removed, "{case}: {calls:#?}");
+            }
         }
     }
 
@@ -1537,6 +1848,7 @@ mod tests {
                 plan,
                 incomplete_steps: vec![0],
                 orphaned_partials: Vec::new(),
+                withdrawn: Vec::new(),
                 unsuccessful_steps: Vec::new(),
                 last_outcome: None,
             };
@@ -1554,10 +1866,12 @@ mod tests {
             if durable {
                 assert!(fake.calls.lock().unwrap().contains(&synced));
                 assert_eq!(resume.already_applied, vec![0]);
-                assert_eq!(gates, vec![None]);
+                assert_eq!(gates, vec![Some(0)]);
+                assert_eq!(resume.plan.steps[0].kind(), StepKind::Verify);
             } else {
                 assert!(resume.already_applied.is_empty());
                 assert_eq!(gates, vec![Some(0)], "the removal keeps its gate");
+                assert_eq!(resume.plan.steps[0].kind(), StepKind::CopyFile);
             }
         }
     }
@@ -1944,7 +2258,22 @@ mod tests {
             }
             let fs: Arc<dyn FileSystem> = Arc::new(fake);
             let plan = plan(&fs, &[vpath_for(&src.path().join("link"))], dst.path()).await;
-            let report = run(fs, 23, plan, state.path()).await;
+            let report = run(fs, 23, plan.clone(), state.path()).await;
+            // "Re-run failed" does not remove it without looking either.
+            let again = crate::plan_from_report(&plan, &report);
+            assert!(
+                again
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s, Step::Symlink { .. }))
+            );
+            assert!(again.steps.iter().all(|s| !matches!(
+                s,
+                Step::Remove {
+                    depends_on: None,
+                    ..
+                }
+            )));
 
             assert_eq!(
                 std::fs::read_link(src.path().join("link")).unwrap(),

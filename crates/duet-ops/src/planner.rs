@@ -189,26 +189,30 @@ pub enum PlannerError {
 /// stat'ed, is left to the executor's own conflict handling. `lstat` on
 /// both sides: a destination that is a symlink *to* the source is
 /// replaced, not followed, by an overwrite.
+///
+/// On a drive that does not number its files the folders decide, since both
+/// entries have the same name; if they cannot be told apart either, the plan
+/// is refused too.
 pub(crate) async fn refuse_same_file(
     fs: &dyn FileSystem,
     source: &VPath,
     source_meta: &Metadata,
     dest: &VPath,
 ) -> Result<(), PlannerError> {
-    let mut source_ino = source_meta.ino;
+    let same_file = || PlannerError::SameFile {
+        source: Box::new(source.clone()),
+        dest: Box::new(dest.clone()),
+    };
+    let (dev, mut ino) = (source_meta.dev, source_meta.ino);
     for _ in 0..SAME_FILE_TRIES {
         let Ok(dest_meta) = fs.stat(dest, false).await else {
             return Ok(());
         };
-        let known = source_ino.is_some() && source_meta.dev.is_some();
-        if known && (source_meta.dev, source_ino) == (dest_meta.dev, dest_meta.ino) {
-            return Err(PlannerError::SameFile {
-                source: Box::new(source.clone()),
-                dest: Box::new(dest.clone()),
-            });
-        }
-        if !known || source_meta.dev != dest_meta.dev {
-            return Ok(());
+        match same_inode((dev, ino), (dest_meta.dev, dest_meta.ino)) {
+            Some(false) if dev != dest_meta.dev => return Ok(()),
+            Some(false) => {}
+            Some(true) => return Err(same_file()),
+            None => return without_numbers(source, dest, same_file),
         }
         // FAT and exFAT give an entry another number when it is loaded
         // again, which can happen between the two answers. Two numbers are
@@ -217,17 +221,17 @@ pub(crate) async fn refuse_same_file(
             Ok(id) => id.ino,
             // Gone since it was listed: the job reports it, like any other
             // item that is, and the rest goes on.
-            Err(e) if e.kind() == duet_types::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(PlannerError::Vfs(e)),
         };
-        if now == source_ino {
+        if now == ino {
             return Ok(());
         }
-        source_ino = now;
+        ino = now;
     }
     Err(PlannerError::Vfs(Box::new(
-        duet_types::VfsError::new(
-            duet_types::ErrorKind::Retryable,
+        VfsError::new(
+            ErrorKind::Retryable,
             "the drive did not say whether this is the same file as the one it would replace",
         )
         .with_path(source.clone()),
@@ -237,6 +241,42 @@ pub(crate) async fn refuse_same_file(
 /// How often [`refuse_same_file`] asks again because the source's number
 /// changed while it compared.
 const SAME_FILE_TRIES: usize = 16;
+
+/// [`refuse_same_file`] where a number is missing: the folders decide.
+fn without_numbers(
+    source: &VPath,
+    dest: &VPath,
+    same_file: impl Fn() -> PlannerError,
+) -> Result<(), PlannerError> {
+    if source.mount() != dest.mount() {
+        return Ok(());
+    }
+    let folders = source.parent().zip(dest.parent());
+    match folders.and_then(|(a, b)| duet_vfs::local::same_folder(&a, &b)) {
+        Some(false) => Ok(()),
+        Some(true) => Err(same_file()),
+        None => {
+            let message = format!(
+                "this drive does not number its files, so it cannot be told whether {source} is \
+                 the same file; nothing was done. Remove or rename one of the two first"
+            );
+            let e = VfsError::new(ErrorKind::Fatal, message).with_path(dest.clone());
+            Err(PlannerError::Vfs(Box::new(e)))
+        }
+    }
+}
+
+/// Whether two entries, given as device and number, are the same inode.
+/// `None`: a number is missing (some FUSE drivers, a backend that reports
+/// none), and nothing says that they are not.
+fn same_inode(a: (Option<u64>, Option<u64>), b: (Option<u64>, Option<u64>)) -> Option<bool> {
+    let same = |a: Option<u64>, b: Option<u64>| Some(a? == b?);
+    match (same(a.0, b.0), same(a.1, b.1)) {
+        (Some(false), _) => Some(false),
+        (Some(true), same_number) => same_number,
+        (None, _) => None,
+    }
+}
 
 /// A top-level source of a copy or move, with the destination the job gives
 /// it and its own (`lstat`) metadata -- see [`top_level_destinations`].
@@ -523,6 +563,8 @@ pub(crate) fn non_regular_step(source: &VPath, dest: VPath, meta: &Metadata, car
 /// (like every other `SetMeta`) is deferred to the end of the plan --
 /// see [`DeferredLink`]'s own doc comment.
 struct DeferredLink {
+    /// This occurrence itself, in the source tree.
+    entry_source: VPath,
     /// The already-planned `CopyFile` destination this hardlinks to.
     source: VPath,
     /// This occurrence's own destination.
@@ -559,20 +601,26 @@ struct DeferredLink {
 /// -- the graph's semantics don't depend on which planner is driving it.
 #[derive(Default)]
 pub(crate) struct HardlinkGraph {
-    seen: std::collections::HashMap<(u64, u64), (VPath, u32)>,
+    seen: std::collections::HashMap<LinkKey, (VPath, u32)>,
 }
+
+/// Device, inode, size, time of the last write.
+type LinkKey = (u64, u64, u64, Option<duet_types::Timestamp>);
 
 impl HardlinkGraph {
     /// `Some((dev, ino))` only for entries that could possibly collide with
     /// another later in the walk -- `nlink <= 1` (or an unknown dev/ino,
     /// e.g. a backend that can't report inode identity) never can, and is
     /// deliberately excluded so [`insert`](Self::insert) never grows the
-    /// map for them.
-    fn key(meta: &Metadata) -> Option<(u64, u64)> {
+    /// map for them. Size and time as well, because a FUSE driver can give
+    /// every file one number: a link in place of another file's copy would
+    /// lose that file once a move deletes its source. (Links for which they
+    /// differ are copied apart.)
+    fn key(meta: &Metadata) -> Option<LinkKey> {
         if meta.nlink.unwrap_or(1) <= 1 {
             return None;
         }
-        Some((meta.dev?, meta.ino?))
+        Some((meta.dev?, meta.ino?, meta.size, meta.modified))
     }
 
     /// If `meta`'s inode has already been recorded (a hardlink to a file
@@ -685,6 +733,7 @@ pub async fn plan_copy(
             EntryKind::File => {
                 if let Some((link_source, link_depends_on)) = hardlinks.lookup(&meta) {
                     deferred_links.push(DeferredLink {
+                        entry_source: source.clone(),
                         source: link_source,
                         dest,
                         depends_on: link_depends_on,
@@ -758,6 +807,7 @@ pub async fn plan_copy(
                             hardlinks.lookup(&entry.metadata)
                         {
                             deferred_links.push(DeferredLink {
+                                entry_source: source,
                                 source: link_source,
                                 dest,
                                 depends_on: link_depends_on,
@@ -804,6 +854,7 @@ pub async fn plan_copy(
         steps.push(Step::Link {
             source: link.source,
             dest: link.dest,
+            original: Some(link.entry_source),
             depends_on: Some(link.depends_on),
         });
     }
@@ -916,6 +967,29 @@ pub(crate) mod tests {
             s,
             Step::CopyFile { dest, size: 1, .. } if dest.inner().as_str() == expected_nested_dest
         )));
+    }
+
+    /// A driver can number all files alike: another file is not a link to
+    /// the first one, or a move would lose it.
+    #[test]
+    fn files_that_only_share_a_number_are_not_hard_links() {
+        let file = |size, secs| Metadata {
+            size,
+            modified: Some(duet_types::Timestamp::new(secs, 0)),
+            dev: Some(1),
+            ino: Some(7),
+            nlink: Some(2),
+            ..Metadata::minimal(EntryKind::File)
+        };
+        let mut links = HardlinkGraph::default();
+        links.insert(
+            &file(5, 100),
+            VPath::local(duet_types::UnixPathBuf::new("/dst/a").unwrap()),
+            0,
+        );
+        assert!(links.lookup(&file(5, 100)).is_some());
+        assert!(links.lookup(&file(6, 100)).is_none());
+        assert!(links.lookup(&file(5, 101)).is_none());
     }
 
     /// T-5.1.7's own AC, verbatim: "copying an rsnapshot-style tree

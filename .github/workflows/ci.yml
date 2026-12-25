@@ -63,6 +63,11 @@ jobs:
       # reporting -- see .config/nextest.toml. It cannot run doctests, so
       # those still go through `cargo test --doc`.
       - uses: taiki-e/install-action@nextest
+      # T-6.1.6: images made by these are compared with what Duet reads;
+      # without them the tests skip, which DUET_REQUIRE_IMAGE_TOOLS below
+      # turns into a failure. (dpkg-deb is there.) Tests only.
+      - name: Install programs that make disc images
+        run: sudo apt-get install -y --no-install-recommends genisoimage xorriso
       # The data-safety suite's ENOSPC cases (T-10.2.1) fill a size-limited
       # tmpfs mounted in a private user+mount namespace. Ubuntu 24.04
       # restricts unprivileged user namespaces through AppArmor; lift that
@@ -76,6 +81,7 @@ jobs:
       - run: cargo nextest run --workspace
         env:
           DUET_REQUIRE_XATTRS: "1"
+          DUET_REQUIRE_IMAGE_TOOLS: "1"
       - run: cargo test --workspace --doc
 
   data-safety-privileged:
@@ -105,15 +111,16 @@ jobs:
           }
           sudo dmsetup targets
           sudo dmsetup targets | grep -q '^flakey'
-      # Real NTFS, FAT and exFAT images, one of them a memory stick unplugged
-      # in the middle of a move; without the tools those cases skip,
+      # Real NTFS, FAT, exFAT and XFS images, among them memory sticks
+      # unplugged in the middle of a job; without the tools those cases skip,
       # which DUET_REQUIRE_DRIVE_TOOLS below turns into a failure.
-      - name: Install the NTFS and exFAT tools
+      - name: Install the NTFS, FAT, exFAT and XFS tools
         run: |
-          command -v ntfs-3g && command -v mkfs.ntfs && command -v mkfs.exfat && command -v mkfs.vfat || {
+          command -v ntfs-3g && command -v mkfs.ntfs && command -v mkfs.exfat && command -v mkfs.vfat && command -v mkfs.xfs || {
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ntfs-3g exfatprogs dosfstools
+            sudo apt-get install -y --no-install-recommends ntfs-3g exfatprogs dosfstools xfsprogs
           }
+          sudo modprobe exfat
       # One at a time: each case owns a loop device and a device-mapper
       # target.
       - run: cargo nextest run -p duet-ops --test data_safety --run-ignored ignored-only --test-threads 1 --no-fail-fast

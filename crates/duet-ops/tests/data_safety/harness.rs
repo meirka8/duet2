@@ -26,7 +26,7 @@ use duet_ops::{
     ExecutionControl, JobId, JobKind, JobReport, Journal, JournalReader, Plan, RecoveryReport,
     ResumePlan, discard_orphaned_partials, execute, prepare_resume,
 };
-use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, UnixPathBuf, VPath};
+use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, UnixPathBuf, VPath, VfsError};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
     LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
@@ -200,13 +200,18 @@ pub enum Backend {
     /// `LocalFs` where another program links the copy itself onto its
     /// destination just before it is swapped in ([`Interloper`]).
     Interloper,
+    /// `Buffered` on a drive like FAT: no whole flush, and an entry holds
+    /// its file's size. In a child with a crash point, the flush of a file
+    /// under its final name fails -- so the job takes the copy away again.
+    Stick,
 }
 
 impl Backend {
     pub fn fs(self) -> Arc<dyn FileSystem> {
         match self {
             Backend::Local => Arc::new(LocalFs),
-            Backend::Buffered => Arc::new(BufferedOnly),
+            Backend::Buffered => Arc::new(BufferedOnly { stick: false }),
+            Backend::Stick => Arc::new(BufferedOnly { stick: true }),
             Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
             Backend::Interloper => Arc::new(Interloper),
@@ -497,7 +502,10 @@ pub fn assert_nothing_left_to_recover(world: &World) {
 }
 
 /// `LocalFs` that never accelerates a copy.
-pub struct BufferedOnly;
+pub struct BufferedOnly {
+    /// See [`Backend::Stick`].
+    pub stick: bool,
+}
 
 #[async_trait]
 impl FileSystem for BufferedOnly {
@@ -552,9 +560,25 @@ impl FileSystem for BufferedOnly {
         Ok(CopyOutcome::Unsupported)
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
+        let name = p.inner().file_name().unwrap_or_default();
+        if self.stick
+            && std::env::var_os("DUET_FAILPOINT").is_some()
+            && name.ends_with(".bin")
+            && !name.starts_with(".duet-partial-")
+        {
+            return Err(Box::new(VfsError::from_io(
+                std::io::Error::from_raw_os_error(5),
+            )));
+        }
         LocalFs.sync(p).await
     }
+    async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
+        !self.stick
+    }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        if self.stick {
+            return Ok(SyncFsOutcome::Unsupported);
+        }
         LocalFs.sync_fs(p).await
     }
     async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {

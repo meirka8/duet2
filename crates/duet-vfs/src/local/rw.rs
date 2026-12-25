@@ -310,7 +310,6 @@ impl AsyncWriteCommit for LocalWriteHandle {
                     from: &this.temp_name,
                     to_dir: this.dir.as_fd(),
                     to: &this.dest_name,
-                    same_folder: true,
                 },
                 "renameat2(commit)",
                 &this.dest_vpath,

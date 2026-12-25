@@ -12,12 +12,14 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]
+default = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd", "sevenz"]
 # The tar family's codecs (T-6.1.4). The tar parser itself needs none.
 tar-gz = ["dep:libz-rs-sys", "dep:zlib-rs"]
 tar-bz2 = ["dep:bzip2"]
 tar-xz = ["dep:lzma-rust2", "dep:sha2"]
 tar-zstd = ["dep:zstd"]
+# 7z (T-6.1.5).
+sevenz = ["dep:sevenz-rust2"]
 
 [dependencies]
 # The framework and the `ar` format are built on what `duet-vfs` already
@@ -26,7 +28,7 @@ tar-zstd = ["dep:zstd"]
 duet-types = { path = "../duet-types" }
 duet-vfs = { path = "../duet-vfs" }
 async-trait.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt"] }
+tokio = { workspace = true, features = ["io-util", "rt", "sync"] }
 futures-core.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
@@ -59,6 +61,11 @@ bzip2 = { version = "0.6", optional = true }
 lzma-rust2 = { version = "0.27", optional = true, default-features = false, features = ["std", "xz", "optimization"] }
 # zstd: libzstd; legacy (pre-v0.8) frame formats left out.
 zstd = { version = "0.14", optional = true, default-features = false }
+# 7z headers and decoders (T-6.1.5): the one maintained pure-Rust reader,
+# Apache-2.0. Without Deflate, Brotli and LZ4 blocks, which 7-Zip itself
+# makes only on request (or not at all). Pinned: it parses untrusted bytes,
+# so every new version is read before it is taken.
+sevenz-rust2 = { version = "=0.30.0", optional = true, default-features = false, features = ["aes256", "bzip2", "ppmd", "zstd"] }
 # SHA-256 xz block checks; the same version lzma-rust2 already builds.
 sha2 = { version = "0.11", optional = true }
 
@@ -76,6 +83,7 @@ bzip2 = "0.6"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 zstd = { version = "0.14", default-features = false }
 tar = { version = "0.4", default-features = false }
+sevenz-rust2 = { version = "=0.30.0", default-features = false, features = ["compress"] }
 # Captures log output: no password in it.
 tracing-subscriber.workspace = true
 duet-vfs = { path = "../duet-vfs", features = ["test-backends", "conformance"] }
@@ -88,3 +96,19 @@ harness = false
 [[test]]
 name = "tar"
 required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]
+
+[[test]]
+name = "sevenz"
+required-features = ["sevenz"]
+
+[[test]]
+name = "sevenz_memory"
+required-features = ["sevenz"]
+
+[[test]]
+name = "deb"
+required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]
+
+[[test]]
+name = "containers_cost"
+required-features = ["tar-gz"]

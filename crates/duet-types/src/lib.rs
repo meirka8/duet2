@@ -18,6 +18,7 @@ mod entry;
 mod error;
 mod meta;
 mod mount;
+mod numbers;
 mod path;
 mod pct;
 
@@ -26,4 +27,5 @@ pub use entry::EntryId;
 pub use error::{ErrorKind, Result, VfsError, errno};
 pub use meta::{EntryKind, MetaPatch, Metadata, Timestamp};
 pub use mount::{Authority, MountId, Scheme};
+pub use numbers::{Numbers, numbers_last, numbers_on};
 pub use path::{MAX_PARSE_NESTING, PathParseError, UnixPathBuf, VPath};

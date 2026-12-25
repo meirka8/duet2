@@ -91,12 +91,14 @@ use crate::step::Step;
 /// One line in a job's append-only journal file.
 ///
 /// Every [`Step`] produces exactly one [`JournalRecord::Intent`] before it
-/// starts and exactly one [`JournalRecord::Completion`] after it ends
-/// (successfully, skipped, or failed) — a recovery reader replays the
-/// sequence, and any `Intent` without a matching `Completion` is exactly
-/// the crash window FR-OPS-07 has to cover: "an interrupted operation
-/// leaves either the old file intact or a clearly-marked partial file,
-/// never a silently truncated destination."
+/// starts and a [`JournalRecord::Completion`] after it ends
+/// (successfully, skipped, or failed). There can be a second one: a link or
+/// folder that was made, and that the flush at the end of the job could not
+/// confirm to be on disk, is then `Failed`, and the last one counts. A
+/// recovery reader replays the sequence, and any `Intent` without a
+/// matching `Completion` is exactly the crash window FR-OPS-07 has to
+/// cover: "an interrupted operation leaves either the old file intact or a
+/// clearly-marked partial file, never a silently truncated destination."
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JournalRecord {
     /// First record in the file: the job started, with the full plan it is
@@ -151,6 +153,14 @@ pub enum JournalRecord {
     /// step's own `Intent`/`Completion` say whether it finished. Last one
     /// for a step wins.
     Landed { step_index: u32, dest: VPath },
+    /// The copy of `step_index` had its final name, could not be confirmed on
+    /// the drive under it, and is about to be renamed back to the partial
+    /// name of its `Intent` (`executor::withdraw`). Another program can have
+    /// put its own file there in that moment, which then gets the partial
+    /// name: after this record recovery no longer takes that for Duet's
+    /// without comparing it ([`RecoveryReport::withdrawn`]). A new `Intent`
+    /// of the step ends that.
+    Withdrawing { step_index: u32 },
     /// The job reached a terminal state; no further records follow for
     /// this job id (the journal file itself is retained for audit/undo
     /// history per FR-OPS-14, not deleted).
@@ -191,6 +201,10 @@ pub struct RecoveryReport {
     /// "discard" should clean up and "resume" should either continue
     /// writing to or replace.
     pub orphaned_partials: Vec<(u32, String)>,
+    /// Those of these steps whose partial name may have been given to
+    /// another program's file ([`JournalRecord::Withdrawing`]).
+    #[serde(default)]
+    pub withdrawn: Vec<u32>,
     /// Steps whose durable `Completion` is [`StepOutcome::Failed`] or
     /// [`StepOutcome::Skipped`]: finished as far as Intent/Completion
     /// pairing goes, so absent from `incomplete_steps`, but *without having
@@ -613,6 +627,7 @@ impl JournalReader {
         let mut succeeded: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
         let mut last_outcome = None;
         let mut landed: Vec<crate::plan::Landing> = Vec::new();
+        let mut withdrawn: Vec<u32> = Vec::new();
 
         for record in &records[1..] {
             match record {
@@ -622,7 +637,9 @@ impl JournalReader {
                     ..
                 } => {
                     intents.insert(*step_index, partial_name.clone());
+                    withdrawn.retain(|step| step != step_index);
                 }
+                JournalRecord::Withdrawing { step_index } => withdrawn.push(*step_index),
                 JournalRecord::Completion {
                     step_index,
                     outcome,
@@ -681,6 +698,7 @@ impl JournalReader {
             plan,
             incomplete_steps,
             orphaned_partials,
+            withdrawn,
             unsuccessful_steps,
             not_started_steps,
             last_outcome,

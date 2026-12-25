@@ -149,7 +149,7 @@ fn statx_to_metadata(st: &rustix::fs::Statx, fields: ListFields) -> Metadata {
         dev: fields
             .contains(ListFields::INODE)
             .then(|| fs::makedev(st.stx_dev_major, st.stx_dev_minor)),
-        ino: fields.contains(ListFields::INODE).then_some(st.stx_ino),
+        ino: number(fields.contains(ListFields::INODE), st.stx_ino),
         symlink_target: None,
         xattrs: None,
         acl: None,
@@ -288,9 +288,15 @@ pub fn rename_source(
     Ok((
         got(STATX_MNT_ID_UNIQUE).then_some(st.stx_mnt_id),
         fs::makedev(st.stx_dev_major, st.stx_dev_minor),
-        got(fs::StatxFlags::INO.bits()).then_some(st.stx_ino),
+        number(got(fs::StatxFlags::INO.bits()), st.stx_ino),
         fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory,
     ))
+}
+
+/// An inode number, if one was `got`. 0 is none: some FUSE drivers give it to
+/// every file, and two files must not be taken for one.
+fn number(got: bool, ino: u64) -> Option<u64> {
+    (got && ino != 0).then_some(ino)
 }
 
 /// The device and inode of `name` itself (a symlink is not followed),
@@ -337,7 +343,7 @@ fn identity_of(st: &rustix::fs::Statx) -> crate::EntryIdentity {
     let got = |flag: fs::StatxFlags| st.stx_mask & flag.bits() != 0;
     crate::EntryIdentity {
         dev: Some(fs::makedev(st.stx_dev_major, st.stx_dev_minor)),
-        ino: got(fs::StatxFlags::INO).then_some(st.stx_ino),
+        ino: number(got(fs::StatxFlags::INO), st.stx_ino),
         is_dir: got(fs::StatxFlags::TYPE).then(|| {
             fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory
         }),
@@ -363,6 +369,13 @@ mod tests {
             Mode::empty(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn inode_number_zero_is_none() {
+        assert_eq!(number(true, 0), None);
+        assert_eq!(number(true, 7), Some(7));
+        assert_eq!(number(false, 7), None);
     }
 
     #[test]

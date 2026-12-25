@@ -10,7 +10,7 @@ take. Not a place for design questions or TODOs with no confirmed impact
 ## FR-OPS-07: what a move cannot know about a destination without a journal
 
 **Found during:** the file lost in CI's data-safety job on 2026-12-24
-(`docs/crash-safety.md`, defects 15 to 17, all fixed).
+(`docs/crash-safety.md`, defects 15 to 18, 31 to 36 and 38, all fixed).
 
 **Behavior:** a move removes a source once the destination filesystem has
 flushed the copy and has then shown that it still works
@@ -23,27 +23,83 @@ journal (FAT, exFAT, `ext4` or `ext2` made without one) two cases remain:
   source is removed;
 - a drive pulled out in the instant an *empty* file, a hard link or a
   symlink is flushed: there is no content to read back, so its name can be
-  lost. On `ext4` or `ext2` without a journal nothing is read back, and
-  the same applies to a file with content.
+  lost. The same
+  goes for an empty folder on FAT or exFAT when the job has not yet put a
+  file there that could be read back instead.
 
-Also, a *plain copy* to FAT is reported done after its content and its
-folder are flushed, but not the size kept in its directory entry, nor the
-entry of a folder the copy created. Pulling the stick out within about
-half a minute of "done" without unmounting it can leave empty files. The
-source is still there.
+**Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
+and network filesystems a read past the page cache is answered by the
+driver or the server from a cache of its own. Everything is flushed there
+as everywhere, and an error the flush reports keeps the source; but a
+flush that wrongly reports success is believed. In the audit's runs, a
+device pulled out during a move lost 12 of 1,398 file names on `ntfs-3g`.
+The job's report does not say that such a drive could not be asked.
 
-And when a FAT drive is pulled out during a move, a file that had just got
-its final name can be unreadable afterwards. The move reported it as
-failed and its source is still there, but nothing marks the broken copy.
+**NTFS with the kernel's `ntfs3`.** A folder's own flush leaves out every
+symlink there, and in the audit's runs (3 of 52 rounds) names of files. Since
+2026-12-25 the whole drive is flushed instead (`syncfs`): cut off right after
+"done", all of a copy or move was there on Linux 6.6, 6.12 and 6.18. The
+driver does not replay a journal of its own, though: a drive cut off *during*
+a job can be left with folders whose names are there and which cannot be
+opened ("Invalid argument"). A resume then reports them, or refuses because it
+cannot remove a partial file. The index of a folder can be damaged as well
+(seen on Linux 6.6 and 6.18 right after the cut, before any resume): a file is listed
+but not found under its name, until the folder has been listed since the
+drive was mounted. The resume can then call the job done, and a program that
+opens the file by name is told that there is none. The file is there; `chkdsk`
+is to mend the index. Run it on such a drive first, before resuming.
 
-**Why deferred:** the kernel offers no way to ask in the first two cases,
-and the drive has to fail in the same milliseconds. The third loses no
-source, and ejecting the drive first (Duet's drive menu, or the desktop's)
-avoids it.
+And when a FAT or exFAT drive is pulled out during a copy or move, a file
+that had just got its final name can be unreadable when the drive comes
+back. The job reports that file as failed and its source is still there.
+Duet removes such a file when the drive still answers; on one that is gone
+it cannot, and the report says a damaged file may be left.
 
-**To close this out:** for the plain copy, let the window's entry requests
-carry the file, and flush files and new folders under their final names on
-filesystems where `settle::entry_is_only_a_name` is false.
+A *rename* on a FAT drive, or a move within one, is not flushed at all:
+pulled out within about half a minute, the file can have its old name, or
+both names. Its content is not lost, but `fsck` is needed before one of
+two such names is deleted. The same goes for NTFS with `ntfs-3g`: a drive
+cut off right after 1,000 such moves had every file under its old name, and
+one cut off while the names are being written can lose some of them. (Copies
+and moves *to* such a drive are flushed: cut off right after "done", all of
+it was there, on Linux 6.6, 6.12 and 6.18.)
+
+**A destination folder swapped for a symlink while the job runs.** Duet
+refuses to follow it, and the file in question is reported as failed. If the
+swap falls between a file getting its name and its flush, Duet cannot tell
+the refusal from a failed drive: every link and every file in a new folder
+that comes after it can then be reported as failed too, with "an earlier
+write to this drive failed", although the drive is fine. Nothing is lost, and
+a move keeps those sources; run the job again.
+
+**Why deferred:** in the first two cases there is nothing on such a drive
+that could be asked, and it has to fail in the same milliseconds. (Where a
+file has content, it is read back: also on `ext2` and on `ext4` without a
+journal, which an earlier version of this entry said was not possible.)
+Ejecting the drive first (Duet's drive menu, or the desktop's) avoids the
+others.
+
+**To close this out:** for renames within a drive, flush at the end of the
+job where `FileSystem::entry_is_only_a_name` is false. For FUSE and network
+drives: say in the report when a drive could not be asked.
+
+## T-5.1.10: a move to an NTFS drive that fails waits for free space
+
+**Found during:** the safety audit, 2026-12-24 (a move to `ntfs3` still
+running two minutes after its device was gone).
+
+**Behavior:** when the device under the kernel's `ntfs3` driver stops
+answering, the driver cannot read its map of free clusters and answers a
+write with "no space left" (`ENOSPC`). Duet then does what it does for a
+full drive: the job pauses and the window shows that it waits for space,
+naming the drive. Nothing hangs and nothing is lost. Resuming tries again
+and pauses again; cancelling ends the job with its sources in place.
+
+**Why deferred:** the message is wrong, the behavior is safe.
+
+**To close this out:** before pausing, ask for the free space
+(`FileSystem::volume_stats`); when there is plenty, or the question fails,
+report the error instead.
 
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 
@@ -487,7 +543,7 @@ are the remaining differences from `cp -a` / `mv`.
 - **A name conflict on a symlink is asked about with less to go on.**
   The existing conflict machinery handles it (skip, overwrite, rename,
   auto-rename, abort all work), but the prompt shows the destination's
-  metadata on both sides, and "overwrite if older" / "if size differs"
+  metadata on both sides, and "overwrite if older" / "if different size"
   decline to overwrite: a link has no content to date or measure. This
   is how the create-symlink command (T-5.2.7) already behaved.
 
@@ -592,8 +648,22 @@ source: the only copy.
 **Now:** the planner compares each top-level source's `(dev, ino)` with
 its destination's and refuses the whole plan with "… are the same file;
 nothing can be copied or moved onto itself" (the dialog stays open), as
-Total Commander does. What this changes and what is left:
+Total Commander does. On a drive that does not number its files (inode number
+0, some FUSE drivers) the folders decide, with every symlink resolved. Where
+they cannot be told apart either (two paths that differ only in case, or on
+different mounts of one drive), the plan is refused with "it cannot be told
+whether … is the same file", also when it is another file. What this changes
+and what is left:
 
+- **On a drive without file numbers one folder can pass for two.** Paths on one
+  mount that differ in more than case count as two folders. That is wrong where
+  the driver itself shows a folder under two names: DOS short names
+  (`PROGRA~1`), or a driver that follows links itself. The file is then not
+  recognised as the same one. No driver that does both is known.
+- **Before Linux 5.8 the kernel does not say which mount a path is on.** There
+  every copy or move within a drive without file numbers is refused if its
+  destination has an entry of that name already, whatever is chosen for
+  conflicts. Remove or rename that entry first.
 - **Duplicating a file in its own directory is refused.** F5 with both
   panels on one directory used to reach the conflict prompt, where
   Auto-rename made a copy named `a (2).txt`; it is now an error. TC
@@ -727,7 +797,9 @@ keeps its source. What is left:
   - A stick that was taken out, or only mounted again, since the job was
     planned is refused, also when it is the same one: a waiting or paused
     job, "Re-run failed" and a resume. The files have to be copied or moved
-    anew. An interrupted job can be discarded; a partial file it left is then
+    anew, with "Overwrite": "Overwrite if different size" would keep an older
+    file of the same size that the first job was to replace. An interrupted
+    job can be discarded; a partial file it left is then
     not removed, but named. This goes for jobs in the drive's top folder too.
     Duet does not look at a drive's own id (volume ID) yet, which could tell.
   - A job in the journal of an older Duet has no mount recorded and is
@@ -831,21 +903,23 @@ the entry used to describe is now only `operations.copy_durability =
   does for `verify_after_copy`. Wiring both needs the dialog to receive
   the loaded settings from the workspace (owner of `copy_move_dialog.rs`'s
   other branch).
-- **Symlinks, hard links, and the metadata a copy applies afterwards,
-  are not flushed on their own.** A `syncfs` flushes them with the next
-  window, and directories created before the copies are always flushed
-  that way, but after the job's last window nothing is: after a power cut
-  a symlink, a preserved hard link or a timestamp applied in the job's
-  last moments can be missing while the journal says it was done. The
-  content of every file is not affected (a hard link's content is its
-  copied first name's). Closing it: park `Symlink`, `Link` and the final
-  `SetMeta`s in the window too, or one closing flush before
-  `JobFinished`.
-- **Without `syncfs`** (a kernel older than 5.8; NFS, FUSE, FAT, NTFS; a
-  remote backend) the window falls back to one `fsync` per file and per
-  directory entry. The directories a copy creates are then not `fsync`'d
-  into their parents -- the same gap the per-file path of a cross-device
-  move has had since T-5.1.5.
+- **The metadata a copy applies afterwards is not flushed on its own:**
+  after a power cut a timestamp or permission applied in the job's last
+  moments can be missing while the journal says it was done. (Links and
+  empty folders are flushed, or reported, at the end of the job since
+  2026-12-24.) Closing it: include the final `SetMeta`s in that flush.
+- **A power cut in the instant between a job's last step and its closing
+  record** can take a link or an empty folder with it, and since every
+  step has its `Completion`, the job is not offered for recovery.
+- **Without `syncfs`** (a kernel older than 5.8; NFS, FUSE, NTFS; a remote
+  backend) the window falls back to one `fsync` per file, per renamed file
+  where the filesystem needs it, and per folder: slower, not weaker. So
+  does a memory stick whose `syncfs` always takes longer than its budget:
+  1,000 small files took 16.6 s instead of about 13 s in the model of one
+  (`docs/perf-baseline.md`).
+- **The flush of a job's links and empty folders** shows as "Finishing…"
+  with the time, not with a count. On a drive without `syncfs` it goes one
+  by one and can take a while; it can be cancelled.
 - **Whose writeback error it is.** `syncfs` reports a writeback error
   once, to whoever asks first, so it is not what decides a file's fate:
   after it, each file is `fdatasync`'d through a descriptor held since it
@@ -898,14 +972,15 @@ its last step; the sources stayed. Now:
   lost.
 - **Folders, and files on a drive without hard links** (or a file that may
   not be linked), are looked up and then renamed plainly. So are files where
-  the driver gives every *name* its own inode number, as sshfs does: there
-  Duet could not tell a second link from another file. It finds that out with
-  two empty scratch files and takes its link back. A folder still cannot
+  the driver's inode numbers do not say which file is which (sshfs gives
+  every *name* its own, others one for all): there Duet could not tell a second
+  link from another file. It finds that out beforehand with three empty scratch
+  files, once per mount. A folder still cannot
   replace anything but an empty folder. For a **file** there is a gap between
   the look and the rename, one system call to the next (tens of microseconds
   on a local driver, about one round trip on a network one): a file that
   another program creates there under the same name in that gap is replaced.
-  The same gap is there before a link is taken back. No safer way exists on
+  No safer way exists on
   such a drive, so Duet does not refuse.
 - **Overwriting** goes the way it always did without `RENAME_EXCHANGE`: one
   atomic rename over the old file, one at a time per folder.
@@ -913,11 +988,23 @@ its last step; the sources stayed. Now:
   changed: the kernel checks that before the driver refuses the flag. After
   another error (I/O, a drive pulled out) the step fails and says which two
   names the file has now. Nothing is lost.
+- **A file without a number** (0) on a drive that numbers others is renamed
+  plainly as well. Two files without one are never taken for the same.
+- **If a driver's numbers stop telling files apart** after Duet looked at the
+  scratch files, or a file has no number any more, the first file moved there
+  keeps both names, and the step fails saying so. Delete the old name by hand.
+  The files after it are renamed plainly.
 - **Killed right after the link**, a file being moved has both names, whole
   under each. Two hard links that were there before the job look exactly the
   same, so neither a resumed job nor "discard" removes one: the resumed job
-  skips the item and reports it. Delete the old name by hand. Killed any
-  later, a resume finds the item done.
+  skips the item and reports it. Delete the old name by hand. The same goes
+  for a file that was being given another name ("Rename automatically"); there
+  the report says that the two are one file. Killed any later, a resume finds
+  the item done.
+- **Killed while a copy that could not be confirmed was being taken back**:
+  what is under the partial name then may be another program's file. Resume
+  and "discard" remove it only if it has the source's content; otherwise it
+  stays, and is reported by name. A damaged copy stays too.
 - **Killed while another program's save was set aside**, that save stays under
   the hidden name. Duet does not rename it back, because a file of that name
   may be anybody's: the resumed job, or the notice after "discard", names it.
@@ -927,13 +1014,41 @@ its last step; the sources stayed. Now:
   `ignore_case`): the driver treats both spellings as one file and may do
   nothing. The job then reports the item as skipped and asks to rename it to a
   different name first.
+- **A driver that gives every file the same inode number** (none is known; a
+  small one was made to test it): a job refuses to overwrite there after its
+  first file, saying that it "was already written by this job", because it
+  knows its own files by number. Nothing is lost. The number 0 counts as none.
+- **A power cut, or a drive pulled out without unmounting it, soon after a
+  move within the drive** can cost the moved files on ntfs-3g: it keeps no
+  journal, and the removal of the old name can reach the disk before the new
+  one. Any program's rename has that weakness there (`mv` as well), and the job
+  reports a move done before it is on the disk. A flush between the two would
+  prevent it, at some 25 ms a file on an SSD (2000 files: 49 s instead of
+  0.3 s), so Duet does without. Unmount the drive before you unplug it. A move
+  from another drive is flushed before anything is removed.
+- **DATA LOSS, not fixed yet: a file moved onto itself through a second mount
+  of the same storage is deleted** (safety audit, 2026-12-25; older than the
+  renames above). Example: one server folder mounted twice with sshfs, a file
+  moved from one mount to the same folder in the other, and "Overwrite"
+  chosen. The two mounts have different device numbers, so Duet takes the
+  file for another one, replaces it with its own copy and removes the
+  "source", which is that copy. The same happens on overlayfs from the upper
+  layer into the merged folder. Copies, "Overwrite if older" and "Rename
+  automatically" lose nothing. Until it is fixed: do not move between two
+  mounts of the same storage.
+- **Search on a drive whose driver follows links itself** can go round in a
+  tree with two links that point upwards, practically without end. Cancel
+  works. No such driver is known.
 - **Before Linux 6.8** Duet does not remember what it found out about a
-  drive's links (there is no mount number that is never reused). On sshfs that
-  means a link, two scratch files and their removal for every moved file.
+  drive's links (there is no mount number that is never reused), and makes the
+  scratch files for every file moved within such a drive: about 0.2 ms on
+  ntfs-3g, several round trips on sshfs.
 
 Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
 the refusals simulated, once with links, once without, and once with an inode
-number per name; and on a small libfuse driver of that last kind. sshfs itself,
+number per name, one for all files, or a new one at every look; and on a small
+libfuse driver of each of these kinds (`scripts/data-safety-fuse.sh`; not run
+in CI). sshfs itself,
 NFS and SMB have not been tried.
 
 ## FR-CFG-07 / T-5.3.1, T-5.3.2: the trash of a drive
@@ -974,8 +1089,8 @@ yours.
 
 **A move into the trash that fails** (a file you may not move, a name taken
 meanwhile) removes the `.trashinfo` written for it. One can stay behind if the
-drive goes away at that moment, or if Duet is killed and the job then
-discarded; it describes a file that is not in the trash, and is harmless.
+drive goes away at that moment, if Duet is killed and the job then discarded
+or resumed, or if another job wrote it; it describes a file that is not in the trash, and is harmless.
 
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 
@@ -1046,6 +1161,11 @@ interrupted job had begun or finished
   list until the drive has its old number again or the job is discarded
   (the files are then copied or moved anew). Discarding it does not touch
   what is in that folder: it names the partial file that may be left there.
+- **Another drive can be taken for the right one** (not on FAT and exFAT,
+  where the mount decides): one mounted at the same path that got the same device number, when the job wrote into its root
+  folder (whose inode number is the same on every drive of a kind). A
+  resumed move then puts the remaining files on that drive, without an
+  error; none is lost.
 - **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs
   rollback or a block-level clone at the same path can look like the same
   folder. A move compares every source with its copy before removing it, so
@@ -1053,10 +1173,77 @@ interrupted job had begun or finished
 - **A hard link or symlink can still replace a file**, when the job
   overwrites and somebody puts the file there between the resume's check
   and the moment the link is made. Copies and renames cannot.
-- **What changes after the comparison is not noticed**: a source edited,
-  or a copy deleted, between the resume and the removal of that source --
-  or before a *second* resume, whose removals no longer say which copy they
-  stood on.
+- **A copy deleted or damaged between its comparison and the removal of its
+  source is not noticed.** (A source edited then is, and stays.)
+- **A move first resumed by a version before 2026-12-25 and killed again**
+  does not say any more where its files were copied to. They are not removed;
+  the report says so, and they are moved again.
+
+## FR-OPS-01/05: files saved while they are copied or moved
+
+**Found during:** the review of the renames without flags, 2026-12-25. A
+move to another drive removes a source only if it still looks as it did when
+it was copied, or still has the copy's content.
+
+- **A file saved after its copy stays** and is listed as skipped; the
+  destination has the older content. The user moves it again.
+- **A hard link that is another file by then is copied itself**, so the names
+  are no longer links of each other at the destination.
+- **A source that a program has open for writing stays**, and the report says
+  so: the program would go on writing into the removed file. Close it there and
+  re-run the skipped items in the report. So stay databases, torrent
+  downloads, virtual machines and documents some editors keep open, where they
+  were removed before. Programs that only read (players, running programs,
+  libraries, fonts) are no reason.
+  From the last look until the file is gone, a program that opens it for writing
+  has to wait, for well under a millisecond as a rule (at most about 45 s,
+  `lease-break-time`, if Duet is stopped or the drive hangs at that moment; what
+  it writes then is lost), and not while files are compared; one that asks not to wait (`O_NONBLOCK`) gets an error in that
+  moment. If one is waiting already, the file stays.
+  This is known on ext2/3/4, btrfs, XFS, F2FS, tmpfs, FAT, exFAT, NTFS (ntfs3)
+  and FUSE drives (ntfs-3g, sshfs), for programs on this machine and files of
+  one's own. (Of two hard links on a FUSE drive only the one that was opened
+  may stay; what is written then goes there.) Elsewhere (NFS, SMB, ZFS,
+  overlayfs) and for other users' files a program that has the file open goes
+  on writing into the removed one, as with `mv`.
+  Asking opens the file twice more. That is some 2 s for 100,000 files on a
+  local drive, but on a slow network drive behind FUSE (sshfs, rclone) two
+  more answers from the server for every file moved off it.
+- **A moment remains.** A file *renamed* over the source, as many editors save,
+  between the last look and the removal right after it is lost, and so is what
+  a program writes that opened the file for writing in the instant between the
+  two last calls: no call does both.
+- **Changes that do not show are not noticed.** On ext2/3/4, btrfs, XFS, F2FS
+  and tmpfs a look compares size, modification time, change time and file
+  number, and a save escapes it only within the same clock tick (some
+  milliseconds) as the look. On all others -- FAT, exFAT, NTFS, ZFS, overlayfs,
+  NFS, SMB, squashfs, ISO 9660, every FUSE driver -- numbers and change times
+  are not relied on: a save that keeps the size and puts the time back is not
+  noticed. A file changed less than 2 s before its copy (FAT counts in steps
+  of 2 s) is compared by content there. So is every file where there are no
+  modification times at all; there a save of the same size while its file is
+  being compared is not noticed.
+- **Two saves within 2 s on a FAT drive**: a file saved, moved at once and
+  saved again with the same length while Duet compares it has the same time
+  both times, and the second save is lost (safety audits, up to 3 of 12 with a
+  150 MB file). exFAT and ext4 were not affected.
+- **A program that keeps a file mapped into memory** (databases, some editors
+  and virtual machines) can go on writing to it without the time changing,
+  until the system has written the pages out, which can take half a minute.
+  Where it can be told that a file is open for writing (above), such a file
+  stays, and one that was open so when it was copied is compared before it is
+  removed. Elsewhere such a write after the copy is not noticed: close the
+  program first.
+- **Another hard link of the same file**: once the job has removed one name,
+  the change time says nothing about the others, only size, time and number.
+- **Hard links are read again on those other drives**: each is compared with the copy
+  before it is linked, which costs as much as copying it.
+- **The first resume of a move compares before the job starts**: every copied
+  file whose source is still there, without showing progress and without
+  Cancel. A move of 50 GB reads up to 100 GB then. A later resume compares
+  while the job runs.
+- **A plain copy does not say that a file changed after it was copied**, as
+  before.
 
 ## FR-OPS-07: what the device guard does not catch
 
@@ -1842,6 +2029,8 @@ that does not do yet is the next section.
   archive changed" until it is refreshed (F2). No wrong data is read.
 - **While a tar is open its file is held open,** so another program's
   unmount of that drive can be refused. Duet's own unmount closes it first.
+  A 7z's is held for a minute after a file in it was read, and for as long
+  as the viewer shows one.
 - **Zip times without a time zone are shown as stored,** times on disk as
   UTC, so the same file can differ by the zone's offset.
 - **A command typed while `cd` is still on its way waits for it** and runs
@@ -2085,10 +2274,14 @@ listings add at planning; forward `confined` through the test wrappers.
   listing itself never looks. An inner archive that was copied to the cache
   folder (inside a deflated or ZipCrypto member) keeps showing the copy,
   which was checked.
-- **Decrypted data can stay on the disk.** An archive inside a deflated or
-  ZipCrypto member is copied, decrypted, to `$XDG_CACHE_HOME/duet/mounts`
-  while it is open; a compressed tar keeps parts of its data there too. The
-  files have no name and are freed when the archive is closed or Duet
+- **Decrypted data can stay on the disk.** An archive inside an encrypted
+  member is copied whole, decrypted, to `$XDG_CACHE_HOME/duet/mounts` while
+  it is open, unless that member is stored with AES in a zip: only there can
+  it be read in place. That holds for encrypted members of a 7z too. The
+  spill caches add nothing to it: files in a compressed tar or a 7z that a
+  password protects, at whatever level, are not kept there, so reading
+  backwards in them unpacks the archive again (about once per 768 KiB). The
+  copies have no name and are freed when the archive is closed or Duet
   exits, but freed blocks are not overwritten, and swap or hibernation can
   hold the data and keys. If the cache folder is on NFS, a `.nfs*` file
   with the data is visible there until the archive is closed.
@@ -2129,6 +2322,90 @@ listings add at planning; forward `confined` through the test wrappers.
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
 
+## T-6.1.6: what the disc image and Debian package backends do not do
+
+**Found during:** T-6.1.6, first half (branch `feature/phase-6-containers`,
+2026-12-25, Phase 6 plan B9). rpm and cab are the second half.
+
+- **Opening a large `.deb` takes as long as unpacking it once.** The files
+  are in a compressed tar, which has no table of contents. A package with an
+  uncompressed one (`dpkg-deb -Znone`) is listed without being read whole.
+- **A `.deb` whose `data.tar` or `control.tar` is compressed with `.lzma`**
+  (dpkg wrote these until about 2011) does not open: it is said to have no
+  `data.tar`.
+- **Links in `data/` lead where they would on an installed system:** `/` and
+  any `..` too many end at `data/`, so none leads into `control/`.
+- **Discs with only a UDF file system do not open** (most DVD and Blu-ray
+  images, Windows installation images). The message says so. Where a disc
+  has both file systems, the ISO 9660 one is shown, even if it holds fewer
+  files, unless it is empty or only has a `README.TXT`.
+- **Raw CD images** (2352-byte sectors, `.bin`), a second session of a
+  multi-session disc and the boot image of a bootable one are not shown.
+- **Files compressed with zisofs, stored interleaved, or on another disc of
+  a set are listed but do not open.** The message names the reason.
+- **An image that is cut short** (a download that did not finish) does not
+  open at all if a file reaches past its end.
+- **Names without Rock Ridge or Joliet** are shown as they are stored,
+  mostly in capitals, without the version (`;1`).
+- **An empty folder `rr_moved`** is shown in images that genisoimage made of
+  deeply nested folders. What was in it is where it belongs.
+- **A folder that is in an image twice is shown once,** the second one is
+  counted as left out. That is what ends a folder that contains itself.
+
+## T-6.1.5 (read): what the 7z backend does not do yet
+
+**Found during:** T-6.1.5 read part, 7z half (branch
+`feature/phase-6-7z-rar-read`, 2026-12-25, Phase 6 plan B8). RAR is the
+second half; writing 7z is B13.
+
+- **There is no password prompt yet,** as for zip. An archive whose names
+  are encrypted (`7z -mhe=on`) does not open at all and says it is
+  password-protected; in the others, the encrypted files do.
+- **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
+  They are listed, and opening one names the method. 7-Zip uses these in a
+  7z only when told to (Brotli and LZ4 come from modified versions). The
+  list does not show beforehand which files that concerns. A block that
+  needs more than 1152 MiB of memory to unpack is refused the same way
+  (`-md=1536m`), and so is a zstd one with a window over 128 MiB.
+- **Split archives (`.7z.001`) and self-extracting ones (`.exe`) do not
+  open.** The first part of a split one says what it is.
+- **The first look at a file deep in a large solid block takes a while:**
+  everything before it in the block is unpacked first. A file read again,
+  or backwards, is kept in the cache folder as it is unpacked (T-6.1.4, up
+  to 256 MiB per file). One that a password protects never is, be it by
+  itself, by the archive's encrypted names, or as part of an encrypted
+  archive further out: reading backwards in that unpacks its block again
+  about once per 768 KiB, and jumping back does each time.
+- **Reading many files is one pass per block only in the archive's own
+  order** (`read_locality`), and nothing asks for that order yet: the copy
+  planner takes files by name. 7-Zip sorts large blocks by file type, so
+  there the two differ. Measured in name order on one block: 200 files of
+  8 types unpack it 4.5 times, 800 files of 20 types 26.7 times. Copying
+  out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
+- **A hostile archive can waste time and memory** (safety audit,
+  2026-12-25; nothing is lost and nothing wrong is shown). A small archive
+  whose header passes through dozens of filters kept one processor core busy
+  for 39 s, and leaving the archive does not stop that. With a password
+  entered, many encryption layers cost about half a second each. The memory
+  limits count per open archive: four hostile ones together took 4 GB. To
+  come: a cap on filters per block, cancel while a header is read, and one
+  limit for the whole program.
+- **How soon a wrong password shows.** 7z has no quick check. A new
+  password is tried on the file that takes the least unpacking, up to
+  16 MiB, before the first file is read. If there is none, the verdict
+  comes at the end of the file as "wrong password or damaged file", and the
+  password is asked for again. An archive whose files have different
+  passwords takes one at a time; where a large block and a small one
+  differ, the large one's password can be refused because it does not open
+  the small one.
+- **Symbolic links whose target cannot be read cheaply are not shown** and
+  count as hidden: encrypted ones, those in a block Duet cannot unpack, and
+  those behind more than 256 MiB of other data (or of decoder memory, all
+  in all).
+- **A name that is not valid UTF-16 refuses the whole archive.** Windows
+  allows such names; they are very rare.
+- **Times are exact, owners are not stored** (a limit of the format).
+
 ## T-6.1.4: what the tar family does not do yet
 
 **Found during:** T-6.1.4 (branch `feature/phase-6-tar-family`,
@@ -2150,7 +2427,8 @@ listings add at planning; forward `confined` through the test wrappers.
   as that read decodes it (at most **512 MiB and 128 files per mount**,
   least recently used evicted); later reads and backward seeks in it come
   from the spill. A plain forward read of every member (a copy-out)
-  spills nothing. **Still slow:** the first read of a member before the
+  spills nothing, and neither does anything in an archive inside an
+  encrypted one. **Still slow:** the first read of a member before the
   ring decompresses from the start of the stream (forward reads reuse the
   decoder, so reading in order stays O(n)), and so does the second (it
   fills the spill); a member under 1 MiB or over 256 MiB outside the ring,
