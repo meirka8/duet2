@@ -18902,7 +18902,7 @@ mod tests {
 
             run_search(vcx, &dialog, "*.rs", "");
             let mut found: Vec<PathBuf> = dialog.read_with(vcx, |d, _| {
-                d.results().iter().map(|h| h.path.clone()).collect()
+                d.results().iter().map(|h| h.shown().into_owned()).collect()
             });
             found.sort();
             assert_eq!(
@@ -18913,7 +18913,7 @@ mod tests {
             // Content, case-insensitive by default, across both extensions.
             run_search(vcx, &dialog, "*", "todo");
             let mut found: Vec<PathBuf> = dialog.read_with(vcx, |d, _| {
-                d.results().iter().map(|h| h.path.clone()).collect()
+                d.results().iter().map(|h| h.shown().into_owned()).collect()
             });
             found.sort();
             assert_eq!(
@@ -18925,7 +18925,7 @@ mod tests {
             dialog.update(vcx, |d, _| d.options_mut().case_sensitive = true);
             run_search(vcx, &dialog, "*", "TODO");
             let found: Vec<PathBuf> = dialog.read_with(vcx, |d, _| {
-                d.results().iter().map(|h| h.path.clone()).collect()
+                d.results().iter().map(|h| h.shown().into_owned()).collect()
             });
             assert_eq!(found, [dir.path().join("a.rs")]);
         });

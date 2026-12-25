@@ -414,6 +414,8 @@ pub(crate) struct Shortfall {
     pub(crate) needed: u64,
     pub(crate) limit: u64,
     pub(crate) used: u64,
+    /// It is the disk that has no room, and `limit` what may be used of it.
+    pub(crate) disk: bool,
 }
 
 /// Bytes reserved for a spill in progress. Its budget share moves to the
@@ -567,6 +569,7 @@ impl SpillArea {
                 needed: size,
                 limit: if fits_budget { room } else { limit },
                 used: c.used,
+                disk: fits_budget,
             }));
         }
         c.used += size;
@@ -1092,6 +1095,11 @@ mod tests {
         assert_eq!(taken(&a, 1000), 50, "a twentieth of the volume");
         assert_eq!(taken(&a, 130), 30, "a tenth stays free");
         assert_eq!(taken(&a, 100), 0);
+        let short = a.reserve_blocking(1).unwrap().err().unwrap();
+        assert!(short.disk);
+        *a.disk.lock().unwrap() = Some((1000, 1000));
+        let short = a.reserve_blocking(51).unwrap().err().unwrap();
+        assert_eq!((short.disk, short.limit), (false, 50));
         let panels = Arc::new(SpillArea::new(root, None, None, false));
         assert_eq!(taken(&panels, 100), 50);
     }

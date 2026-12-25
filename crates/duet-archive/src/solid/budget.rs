@@ -101,9 +101,22 @@ impl Gate {
         (st.used <= held && !self.strict) || st.used.saturating_add(more) <= self.limit
     }
 
+    fn never_fits(&self, n: u64) -> bool {
+        self.strict && n > self.limit
+    }
+
     fn add(st: &mut GateState, n: u64) {
         st.used += n;
         st.peak = st.peak.max(st.used);
+    }
+
+    /// For the message that there is no room for `n`: what others use, if
+    /// that is why.
+    fn in_use(&self, n: u64, used: u64) -> String {
+        if self.never_fits(n) {
+            return String::new();
+        }
+        format!(", {} of which are in use", used.div_ceil(1 << 20))
     }
 
     /// `more` bytes for a holder of `held`, if they are there.
@@ -378,6 +391,10 @@ impl MemBudget {
         let cancelled =
             || cancelled.is_some_and(|c| c()) || self.cancelled.get().is_some_and(|c| c());
         let lane = self.process.lane(n);
+        if lane.never_fits(n) {
+            // Neither waiting nor ending an idle decoder makes room for it.
+            return Err(self.failure(n, &Full::Program(lane.state().used)).io());
+        }
         while let Err(full) = self.take(n) {
             if cancelled() {
                 return Err(abandoned());
@@ -400,9 +417,7 @@ impl MemBudget {
                     (seen, until) = (Some(now), Instant::now() + patience);
                 }
             }
-            // Waiting makes no room for one that never fits.
-            let never = lane.strict && n > lane.limit;
-            if never || Instant::now() >= until {
+            if Instant::now() >= until {
                 return Err(self.failure(n, &full).io());
             }
             match full {
@@ -424,11 +439,12 @@ impl MemBudget {
                 used >> 20,
                 self.limit() >> 20
             ),
-            Full::Program(_) if self.process.lane(n).strict => format!(
+            Full::Program(used) if self.process.lane(n).strict => format!(
                 "unpacking this takes {} MiB of memory, and a search through archives may use \
-                 {} MiB",
+                 {} MiB{}",
                 n.div_ceil(1 << 20),
-                self.process.lane(n).limit >> 20
+                self.process.lane(n).limit >> 20,
+                self.process.lane(n).in_use(n, *used)
             ),
             Full::Program(used) => format!(
                 "unpacking this takes {} MiB of memory, and the open archives together are \
@@ -553,9 +569,10 @@ impl IndexCharge {
         if lane.strict {
             return NoMemory(format!(
                 "its list of files takes {} MiB of memory or more, and a search through archives \
-                 may use {} MiB for that",
+                 may use {} MiB for that{}",
                 n.div_ceil(1 << 20),
-                lane.limit >> 20
+                lane.limit >> 20,
+                lane.in_use(n, lane.state().used.saturating_sub(mine))
             ));
         }
         NoMemory(format!(
@@ -622,6 +639,12 @@ mod tests {
         assert!(now(&mounts[1], 30).is_ok());
     }
 
+    fn e_text(b: &Arc<MemBudget>, n: u64) -> String {
+        b.charge_until(n * MIB, Instant::now(), None)
+            .unwrap_err()
+            .to_string()
+    }
+
     /// Whatever a search takes, a panel finds as much as before; and it
     /// never takes more than its own share, not even for one large archive.
     #[test]
@@ -638,15 +661,34 @@ mod tests {
         let e = mount.charge_patiently(101 * MIB, patience, &|| begun.elapsed() > patience / 4);
         assert!(NoMemory::is(&e.unwrap_err()));
         assert_eq!(mount.used(), 0);
+        assert!(!e_text(&mount, 101).contains("in use"));
         let all = now(&mount, 100).unwrap();
-        assert!(now(&mount, 1).is_err());
+        let e = e_text(&mount, 1);
+        assert!(e.contains("takes 1 MiB"), "{e}");
+        assert!(e.contains("100 MiB, 100 of which are in use"), "{e}");
         drop(all);
+        // Nothing is ended for one that never fits.
+        let warm = idle(&p, &[60]);
+        assert!(!e_text(&mount, 101).contains("in use"));
+        assert_eq!(warm.used(), 60 * MIB);
+        assert!(mount.charge(50 * MIB, None).is_ok());
+        assert_eq!(warm.used(), 0);
 
         let mut list = IndexCharge::within(p.clone());
         let e = list.set(101 * MIB).unwrap_err();
         assert!(e.to_string().contains("may use 100 MiB"), "{e}");
         list.set(60 * MIB).unwrap();
-        assert!(IndexCharge::within(p.clone()).set(41 * MIB).is_err());
+        let mut other = IndexCharge::within(p.clone());
+        let e = other.set(41 * MIB).unwrap_err().to_string();
+        assert!(
+            e.contains("100 MiB for that, 60 of which are in use"),
+            "{e}"
+        );
+        other.set(30 * MIB).unwrap();
+        let e = other.set(50 * MIB).unwrap_err().to_string();
+        assert!(e.contains("60 of which are in use"), "its own: {e}");
+        let e = other.set(101 * MIB).unwrap_err().to_string();
+        assert!(!e.contains("in use"), "{e}");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use regex::bytes::{Regex, RegexBuilder};
 use crate::archives::ArchiveSearch;
 use crate::content::{ContentError, ContentMatcher, ContentSpec};
 use crate::mask::{MaskError, NameMask};
+use crate::walk::HitLimits;
 
 /// Which kinds of entry may be reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -127,6 +128,13 @@ impl NameMatcher {
             NameMatcher::Regex(_) => false,
         }
     }
+
+    pub fn excludes_archive(&self, name: &[u8]) -> bool {
+        match self {
+            NameMatcher::Mask(mask) => mask.excludes_archive(name),
+            NameMatcher::Regex(_) => false,
+        }
+    }
 }
 
 /// A validated, compiled [`SearchSpec`] -- what [`crate::start`] runs.
@@ -143,6 +151,7 @@ pub struct CompiledSearch {
     pub(crate) one_filesystem: bool,
     pub(crate) max_depth: Option<u32>,
     pub(crate) archives: Option<ArchiveSearch>,
+    pub(crate) limits: HitLimits,
 }
 
 impl CompiledSearch {
@@ -150,6 +159,12 @@ impl CompiledSearch {
     /// search: all files in them are unpacked.
     pub fn in_archives(mut self, archives: ArchiveSearch) -> Self {
         self.archives = Some(archives);
+        self
+    }
+
+    /// Instead of [`HitLimits::DEFAULT`].
+    pub fn with_limits(mut self, limits: HitLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -209,6 +224,7 @@ impl SearchSpec {
             one_filesystem: self.one_filesystem,
             max_depth: self.max_depth,
             archives: None,
+            limits: HitLimits::DEFAULT,
         })
     }
 }

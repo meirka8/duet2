@@ -43,6 +43,7 @@
 //! files and can hang a reader. Searching *from* such a mount still
 //! works -- only crossing into one is skipped.
 
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata as StdMetadata};
@@ -53,7 +54,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use duet_types::{EntryKind, Metadata, Timestamp, VPath};
+use duet_types::{EntryKind, Metadata, MountId, Timestamp, VPath};
 
 use crate::archives::{self, SkippedArchive};
 use crate::content::FileVerdict;
@@ -68,17 +69,91 @@ const FLUSH_COUNT: usize = 256;
 /// Error events beyond this many are counted, not sent.
 const MAX_ERROR_EVENTS: u64 = 100;
 
-/// One found entry: its absolute path and the same metadata a panel
-/// listing would hold for it (kind, size, mtime, mode -- see
+/// One found entry: where it is, and the same metadata a panel listing
+/// would hold for it (kind, size, mtime, mode -- see
 /// [`metadata_from_std`]).
 #[derive(Debug, Clone)]
 pub struct SearchHit {
-    /// For an entry of an archive, its path as if the archive was a folder:
-    /// `/home/u/a.zip/docs/x`.
-    pub path: PathBuf,
+    pub place: Place,
     pub metadata: Metadata,
-    /// Where an entry of an archive really is; `None` for a file on disk.
-    pub in_archive: Option<VPath>,
+}
+
+/// Where a hit is. What acts on one goes by this, never by
+/// [`SearchHit::shown`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Disk(PathBuf),
+    Archive {
+        /// The archive on disk that it is in, maybe in others in that.
+        file: Arc<Path>,
+        at: VPath,
+    },
+}
+
+impl SearchHit {
+    /// The path of an entry on disk.
+    pub fn on_disk(&self) -> Option<&Path> {
+        match &self.place {
+            Place::Disk(path) => Some(path),
+            Place::Archive { .. } => None,
+        }
+    }
+
+    pub fn in_archive(&self) -> Option<&VPath> {
+        match &self.place {
+            Place::Disk(_) => None,
+            Place::Archive { at, .. } => Some(at),
+        }
+    }
+
+    /// The path to show. For an entry of an archive that is as if the
+    /// archive was a folder, `/home/u/a.zip/docs/x`: there is no such file.
+    pub fn shown(&self) -> Cow<'_, Path> {
+        let (file, at) = match &self.place {
+            Place::Disk(path) => return Cow::Borrowed(path),
+            Place::Archive { file, at } => (file, at),
+        };
+        let mut inside = vec![at.inner()];
+        let mut mount = at.mount();
+        while let MountId::Nested { parent, .. } = mount
+            && let MountId::Nested { .. } = parent.mount()
+        {
+            inside.push(parent.inner());
+            mount = parent.mount();
+        }
+        let mut shown = file.to_path_buf();
+        for path in inside.into_iter().rev() {
+            shown.extend(path.components());
+        }
+        Cow::Owned(shown)
+    }
+
+    /// What it takes to keep it.
+    fn bytes(&self) -> u64 {
+        let path = match &self.place {
+            Place::Disk(path) => path.as_os_str().len(),
+            Place::Archive { at, .. } => at.inner().as_str().len(),
+        };
+        let link = self.metadata.symlink_target.as_ref().map_or(0, String::len);
+        (size_of::<SearchHit>() + path + link) as u64
+    }
+}
+
+/// How much a search may find before it ends by itself
+/// ([`SearchProgress::more`]): whoever shows the hits keeps them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HitLimits {
+    pub count: u64,
+    /// Of the hits in memory, their paths included.
+    pub bytes: u64,
+}
+
+impl HitLimits {
+    /// More than anybody reads, and what a desktop can spare.
+    pub const DEFAULT: HitLimits = HitLimits {
+        count: 1_000_000,
+        bytes: 512 << 20,
+    };
 }
 
 /// Counters, as of one moment.
@@ -90,6 +165,9 @@ pub struct SearchProgress {
     /// Content bytes read.
     pub bytes: u64,
     pub hits: u64,
+    /// The search ended because it had found as much as it may
+    /// ([`HitLimits`]): there may be more.
+    pub more: bool,
     pub errors: u64,
     /// The directory a worker most recently started on.
     pub current: Option<PathBuf>,
@@ -97,7 +175,9 @@ pub struct SearchProgress {
     pub archives: u64,
     /// Archives left out, or searched in part.
     pub archives_skipped: u64,
-    /// The archive being searched, as [`SearchHit::path`].
+    /// Archives found on disk so far whose search has not begun.
+    pub archives_waiting: u64,
+    /// The archive being searched, as [`SearchHit::shown`].
     pub archive: Option<PathBuf>,
 }
 
@@ -176,6 +256,7 @@ pub fn run(search: CompiledSearch, sink: SearchSink, cancel: Arc<AtomicBool>) ->
         finished: Condvar::new(),
         visited: Mutex::default(),
         cancel,
+        full: AtomicBool::new(false),
         stats: Stats::default(),
         current: Mutex::new(None),
         archive: Mutex::new(None),
@@ -259,6 +340,7 @@ pub(crate) struct Stats {
     pub(crate) entries: AtomicU64,
     pub(crate) bytes: AtomicU64,
     hits: AtomicU64,
+    hit_bytes: AtomicU64,
     errors: AtomicU64,
     pub(crate) archives: AtomicU64,
     archives_skipped: AtomicU64,
@@ -305,6 +387,8 @@ pub(crate) struct Shared {
     finished: Condvar,
     visited: Mutex<HashSet<DirId>>,
     pub(crate) cancel: Arc<AtomicBool>,
+    /// The [`HitLimits`] are reached.
+    full: AtomicBool,
     pub(crate) stats: Stats,
     current: Mutex<Option<PathBuf>>,
     archive: Mutex<Option<PathBuf>>,
@@ -369,10 +453,17 @@ impl Shared {
 
     fn snapshot(&self) -> SearchProgress {
         let archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+        let archive = archive.clone();
+        // After that: the one being searched does not count as waiting.
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let archives_waiting = queue.archives.len() as u64;
+        drop(queue);
         SearchProgress {
             archives: self.stats.archives.load(Ordering::Relaxed),
             archives_skipped: self.stats.archives_skipped.load(Ordering::Relaxed),
-            archive: archive.clone(),
+            archives_waiting,
+            more: self.full.load(Ordering::Relaxed),
+            archive,
             dirs: self.stats.dirs.load(Ordering::Relaxed),
             entries: self.stats.entries.load(Ordering::Relaxed),
             bytes: self.stats.bytes.load(Ordering::Relaxed),
@@ -386,8 +477,9 @@ impl Shared {
         }
     }
 
+    /// Whether to stop: because somebody said so, or enough was found.
     pub(crate) fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::Relaxed) || self.full.load(Ordering::Relaxed)
     }
 
     /// The next directory or archive, or `None` once there is nothing left (or the
@@ -554,6 +646,7 @@ impl<'a> Worker<'a> {
 
             if let Some(archives) = &search.archives
                 && (followed.is_some() || file_type.is_file())
+                && !search.name.excludes_archive(name_bytes)
                 && archives.opens(&name.to_string_lossy())
                 && let Some(meta) = followed
                     .clone()
@@ -647,13 +740,22 @@ impl<'a> Worker<'a> {
         }
         self.hit(SearchHit {
             metadata: metadata_from_std(&own),
-            path,
-            in_archive: None,
+            place: Place::Disk(path),
         });
     }
 
     pub(crate) fn hit(&mut self, hit: SearchHit) {
-        self.shared.stats.hits.fetch_add(1, Ordering::Relaxed);
+        let (stats, limits) = (&self.shared.stats, self.shared.search.limits);
+        let bytes = hit.bytes();
+        if stats.hit_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > limits.bytes {
+            self.shared.full.store(true, Ordering::Relaxed);
+            return;
+        }
+        if stats.hits.fetch_add(1, Ordering::Relaxed) >= limits.count {
+            stats.hits.fetch_sub(1, Ordering::Relaxed);
+            self.shared.full.store(true, Ordering::Relaxed);
+            return;
+        }
         self.hits.push(hit);
         if self.hits.len() >= FLUSH_COUNT || self.last_flush.elapsed() >= FLUSH_INTERVAL {
             self.flush();
@@ -765,7 +867,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|h| relative_name(&root, &h.path))
+            .map(|h| relative_name(&root, &h.shown()))
             .collect();
         names.sort();
         (names, progress)

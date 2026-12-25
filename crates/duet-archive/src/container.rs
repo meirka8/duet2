@@ -153,6 +153,10 @@ impl FileSystem for VerifyingFs {
         self.inner.read_locality(p)
     }
 
+    fn left_out(&self, p: &VPath) -> u64 {
+        self.inner.left_out(p)
+    }
+
     /// The confined view checks the container as well.
     fn confined(&self, roots: &[ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
         let inner = self.inner.confined(roots)?;

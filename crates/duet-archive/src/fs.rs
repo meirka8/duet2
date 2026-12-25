@@ -157,30 +157,30 @@ impl<F: ArchiveFormat> FileSystem for ArchiveFs<F> {
         self.format.locality(self.index.file(id)?.data)
     }
 
+    fn left_out(&self, _: &VPath) -> u64 {
+        self.index.rejected_total()
+    }
+
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
         let listing = (|| {
             let dir = self.lookup(p, true)?;
-            let children = self
+            let mut children = self
                 .index
                 .children(dir)
                 .ok_or_else(|| self.err(ErrorKind::Conflict, "not a directory", p))?;
-            let mut chunks: Vec<Result<Vec<DirEntry>>> = Vec::new();
-            let mut chunk = Vec::new();
-            for (name, id) in children {
-                let meta = if opts.follow_symlinks {
-                    self.entry_metadata(id, true)
-                } else {
-                    self.index.metadata(id)
+            // Made as they are asked for: a folder can have a million.
+            Ok(std::iter::from_fn(move || {
+                let entry = |(name, id)| {
+                    let meta = if opts.follow_symlinks {
+                        self.entry_metadata(id, true)
+                    } else {
+                        self.index.metadata(id)
+                    };
+                    DirEntry::new(name, meta)
                 };
-                chunk.push(DirEntry::new(name, meta));
-                if chunk.len() == CHUNK {
-                    chunks.push(Ok(std::mem::take(&mut chunk)));
-                }
-            }
-            if !chunk.is_empty() {
-                chunks.push(Ok(chunk));
-            }
-            Ok(chunks)
+                let chunk: Vec<_> = children.by_ref().take(CHUNK).map(entry).collect();
+                (!chunk.is_empty()).then_some(Ok(chunk))
+            }))
         })();
         match listing {
             Ok(chunks) => Box::pin(futures_util::stream::iter(chunks)),

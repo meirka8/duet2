@@ -1180,6 +1180,20 @@ impl MountTable {
                 self.drop_cached_spills().await?;
                 match area.reserve(size).await? {
                     Ok(r) => r,
+                    Err(short) if short.disk => {
+                        return Err(Box::new(
+                            VfsError::new(
+                                ErrorKind::Space,
+                                format!(
+                                    "this container must be copied locally to be opened, but \
+                                     the disk for local copies is nearly full: its {} bytes \
+                                     do not fit into the {} that may be used",
+                                    short.needed, short.limit
+                                ),
+                            )
+                            .with_path(path.clone()),
+                        ));
+                    }
                     Err(short) => {
                         return Err(Box::new(
                             VfsError::new(

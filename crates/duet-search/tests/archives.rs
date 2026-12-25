@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use duet_archive::{ArchiveLimits, Formats};
 use duet_search::{
-    ArchiveSearch, ContentSpec, KindFilter, SearchEvent, SearchHit, SearchProgress, SearchSink,
-    SearchSpec, SkippedArchive, run,
+    ArchiveSearch, ContentSpec, HitLimits, KindFilter, SearchEvent, SearchHit, SearchProgress,
+    SearchSink, SearchSpec, SkippedArchive, run, start,
 };
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, MountId, Result, Scheme, VPath};
 use duet_vfs::{
@@ -227,7 +227,7 @@ struct Outcome {
 
 impl Outcome {
     fn names(&self) -> Vec<String> {
-        let name = |h: &SearchHit| duet_search::relative_name(&self.root, &h.path);
+        let name = |h: &SearchHit| duet_search::relative_name(&self.root, &h.shown());
         let mut names: Vec<String> = self.hits.iter().map(name).collect();
         names.sort();
         names
@@ -289,7 +289,7 @@ impl World {
         self.archives_that(opens)
     }
 
-    fn archives_that(&self, opens: fn(&str) -> bool) -> ArchiveSearch {
+    fn archives_that(&self, opens: impl Fn(&str) -> bool + Send + Sync + 'static) -> ArchiveSearch {
         let config = MountTableConfig {
             spill_root: Some(self.dir.path().join("mounts")),
             ..MountTableConfig::default()
@@ -388,9 +388,13 @@ fn archives_are_searched_when_asked_for() {
     assert_eq!(found.names(), ["a.zip/docs/x.txt", "x.txt"]);
     assert_eq!(found.skips(), []);
     assert_eq!(found.progress.archives, 1);
-    let inside = found.hits.iter().find(|h| h.in_archive.is_some()).unwrap();
+    let inside = found
+        .hits
+        .iter()
+        .find(|h| h.in_archive().is_some())
+        .unwrap();
     let at = nested("zip", local(&archive), "/docs/x.txt");
-    assert_eq!(inside.in_archive, Some(at.clone()));
+    assert_eq!(inside.in_archive(), Some(&at));
     assert_eq!(inside.metadata.size, 6);
     // And it is there for whoever goes to it.
     let meta = w
@@ -517,9 +521,9 @@ fn archives_in_archives_up_to_the_nesting_limit() {
     let deepest = found
         .hits
         .iter()
-        .max_by_key(|h| h.path.as_os_str().len())
+        .max_by_key(|h| h.shown().as_os_str().len())
         .unwrap();
-    assert_eq!(deepest.in_archive.as_ref().unwrap().mount().depth(), 5);
+    assert_eq!(deepest.in_archive().unwrap().mount().depth(), 5);
 }
 
 /// Stored in the opposite order of their names, so that reading them by
@@ -581,7 +585,8 @@ fn what_cannot_be_searched_is_named_and_the_rest_is_searched() {
         "broken.zip",
         &zip_of(&[broken, file("fine.txt", b"needle")]),
     );
-    // What tries to get out is not there, for a panel neither.
+    // What tries to get out is not there, for a panel neither; that is
+    // said.
     w.put(
         "hostile.zip",
         &zip(&[
@@ -609,18 +614,22 @@ fn what_cannot_be_searched_is_named_and_the_rest_is_searched() {
             skip("cut.tar.gz", ErrorKind::Fatal, false),
             skip("cut.zip", ErrorKind::Fatal, false),
             skip("empty.zip", ErrorKind::Fatal, false),
+            skip("hostile.zip", ErrorKind::Fatal, true),
             skip("locked.zip", ErrorKind::NeedsPassword, true),
             skip("not-one.zip", ErrorKind::Fatal, false),
         ]
     );
     assert!(found.skipped.iter().all(|s| !s.message.is_empty()));
+    let hostile = |s: &&SkippedArchive| s.path.ends_with("hostile.zip");
+    let hostile = found.skipped.iter().find(hostile).unwrap();
+    assert!(hostile.message.starts_with("2 of"), "{}", hostile.message);
     // Names are no secret there: nothing is left out of a search for them.
     let found = w.search(w.spec("secret.txt broken.txt", None));
     assert_eq!(
         found.names(),
         ["broken.zip/broken.txt", "locked.zip/secret.txt"]
     );
-    assert_eq!(found.progress.archives_skipped, 4);
+    assert_eq!(found.progress.archives_skipped, 5);
 }
 
 /// Each damaged file may cost a pass over the archive.
@@ -729,11 +738,120 @@ fn the_content_decides_what_kind_of_archive_it_is() {
 }
 
 #[test]
+fn an_excluded_archive_is_not_entered() {
+    let w = World::new();
+    let old = zip(&[("n.txt", b"needle")]);
+    let both: [(&str, &[u8]); 2] = [("old.zip", &old), ("new.zip", &old)];
+    w.put("old.zip", &old);
+    w.put("a.zip", &zip(&both));
+    for (mask, old_too) in [
+        ("*.txt", true),
+        ("*.txt | old", false),
+        ("*.txt | old.zip", false),
+        ("*.txt | OLD.zip/ d/", false),
+        // A folder is named in full.
+        ("*.txt | old/", true),
+    ] {
+        for content in [None, Some("needle")] {
+            let found = w.search(w.spec(mask, content));
+            let mut names = vec!["a.zip/new.zip/n.txt"];
+            if old_too {
+                names.extend(["a.zip/old.zip/n.txt", "old.zip/n.txt"]);
+            }
+            assert_eq!(found.names(), names, "{mask}");
+            assert_eq!(found.skips(), []);
+            assert_eq!(found.progress.archives, names.len() as u64 + 1);
+        }
+    }
+}
+
+/// Each deletes the other when it is looked into.
+#[test]
+fn an_archive_that_is_gone_is_no_news() {
+    let w = World::new();
+    let inner = zip(&[("n.txt", b"needle")]);
+    let mut paths = Vec::new();
+    for name in ["a", "b"] {
+        let inside = format!("in-{name}.zip");
+        paths.push(w.put(&format!("{name}.zip"), &zip(&[(&inside, &inner)])));
+    }
+    let archives = w.archives_that(move |name| {
+        match name {
+            "in-a.zip" => std::fs::remove_file(&paths[1]).unwrap(),
+            "in-b.zip" => std::fs::remove_file(&paths[0]).unwrap(),
+            _ => {}
+        }
+        opens(name)
+    });
+    let found = w.search_with(w.spec("*.txt", Some("needle")), archives);
+    assert_eq!(found.names().len(), 1);
+    assert_eq!(found.skips(), []);
+    assert_eq!(found.progress.archives, 2);
+    assert_eq!(found.progress.archives_waiting, 0);
+}
+
+#[test]
+fn a_skipped_archive_says_where_it_is() {
+    let w = World::new();
+    let broken = Member {
+        crc: Some(1),
+        ..file("n.txt", b"hay")
+    };
+    let partly = zip_of(&[broken]);
+    let outer = w.put(
+        "a.zip",
+        &zip(&[("d/bad.zip", b"no archive"), ("d/partly.zip", &partly)]),
+    );
+    w.put("bad.zip", b"no archive");
+    let mut found = w.search(w.spec("*.txt", Some("needle")));
+    found.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    let at = |path| Some(nested("zip", local(&outer), path));
+    let places: Vec<_> = found.skipped.iter().map(|s| s.in_archive.clone()).collect();
+    assert_eq!(places, [at("/d/bad.zip"), at("/d/partly.zip"), None]);
+}
+
+/// Its temporary folder is removed by the runtime.
+#[test]
+fn a_search_dropped_on_the_ui_thread_does_not_block_it() {
+    let mut w = World::new();
+    w.rt = Some(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    // A copy of the inner one is made: its list is at its end.
+    let inner = zip(&[("n.txt", b"needle")]);
+    w.put("a.7z", &sevenz(&[("b.zip".into(), inner)]));
+    let archives = w.archives();
+    let found = w.search_with(w.spec("*.txt", Some("needle")), archives.clone());
+    assert_eq!(found.names(), ["a.7z/b.zip/n.txt"]);
+    let mounts = w.dir.path().join("mounts");
+    let left = || std::fs::read_dir(&mounts).unwrap().count();
+    assert!(left() > 0);
+    let (go, wait) = mpsc::channel::<()>();
+    w.rt().spawn_blocking(move || wait.recv());
+    std::thread::spawn(move || {
+        duet_vfs::local::mark_ui_thread();
+        drop(archives);
+    })
+    .join()
+    .unwrap();
+    assert!(left() > 0, "it was done on the spot");
+    go.send(()).unwrap();
+    // The only thread there is does one thing after the other.
+    w.rt().block_on(w.rt().spawn_blocking(|| {})).unwrap();
+    assert_eq!(left(), 0);
+}
+
+#[test]
 fn cabinets_and_packages_if_the_caller_says_so() {
     let w = World::new();
     w.put("a.cab", &cab("in/a.txt", b"a needle"));
     w.put("b.rpm", &rpm("./usr/share/b.txt", b"b needle"));
-    let search = |opens| {
+    let search = |opens: fn(&str) -> bool| {
         let spec = w.spec("*.txt", Some("needle"));
         w.search_with(spec, w.archives_that(opens))
     };
@@ -746,7 +864,7 @@ fn cabinets_and_packages_if_the_caller_says_so() {
     assert_eq!(found.names(), ["a.cab/in/a.txt", "b.rpm/usr/share/b.txt"]);
     assert_eq!((found.skips(), found.progress.archives), (vec![], 2));
     let schemes = found.hits.iter().map(|h| {
-        let at = h.in_archive.as_ref().unwrap().mount().clone();
+        let at = h.in_archive().unwrap().mount().clone();
         let MountId::Nested { scheme, .. } = at else {
             panic!("{at:?}")
         };
@@ -817,7 +935,7 @@ fn paths_that_are_not_what_their_text_says() {
     let found = w.search(spec);
     assert_eq!(found.names(), ["a.zip/n.txt"]);
     let at = nested("zip", local(&archive), "/n.txt");
-    assert_eq!(found.hits[0].in_archive, Some(at));
+    assert_eq!(found.hits[0].in_archive(), Some(&at));
 
     let name = std::ffi::OsStr::from_bytes(b"\xff.zip");
     std::fs::copy(&archive, w.root().join(name)).unwrap();
@@ -925,6 +1043,154 @@ fn a_panic_costs_one_archive() {
     assert_eq!(found.skips(), [("a.zip".into(), ErrorKind::Fatal, true)]);
 }
 
+/// In an archive as on disk; and it does not count as cancelled.
+#[test]
+fn a_search_ends_when_it_has_found_enough() {
+    let w = World::new();
+    let names: Vec<String> = (0..5000).map(|n| format!("{n}.txt")).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (&**n, &b"x"[..])).collect();
+    w.put("in/a.zip", &zip(&files));
+    for name in &names[..2000] {
+        w.put(&format!("on/{name}"), b"x");
+    }
+    let find = |folder: &str, limits: HitLimits| {
+        let spec = SearchSpec {
+            roots: vec![w.root().join(folder)],
+            ..w.spec("*.txt", None)
+        };
+        let compiled = spec.compile().unwrap().in_archives(w.archives());
+        let sent = Arc::new(AtomicU64::new(0));
+        let sink: SearchSink = Arc::new({
+            let sent = sent.clone();
+            move |event| match event {
+                SearchEvent::Hits(hits) => {
+                    sent.fetch_add(hits.len() as u64, Ordering::SeqCst);
+                }
+                SearchEvent::Finished { cancelled, .. } => assert!(!cancelled),
+                SearchEvent::ArchiveSkipped(s) => panic!("{s:?}"),
+                _ => {}
+            }
+        });
+        let end = run(compiled.with_limits(limits), sink, Arc::default());
+        assert_eq!(sent.load(Ordering::SeqCst), end.hits);
+        end
+    };
+    let all = HitLimits::DEFAULT;
+    for (folder, there) in [("in", 5000), ("on", 2000)] {
+        let end = find(folder, all);
+        assert_eq!((end.hits, end.more), (there, false));
+        let end = find(
+            folder,
+            HitLimits {
+                count: there,
+                ..all
+            },
+        );
+        assert_eq!((end.hits, end.more), (there, false), "exactly as many");
+        let end = find(folder, HitLimits { count: 100, ..all });
+        assert_eq!((end.hits, end.more), (100, true));
+        let end = find(
+            folder,
+            HitLimits {
+                bytes: 100_000,
+                ..all
+            },
+        );
+        assert!(end.more && (100..1000).contains(&end.hits), "{}", end.hits);
+    }
+    assert!(find("in", HitLimits { count: 100, ..all }).entries < 5000);
+}
+
+/// Listed as a file, it is a pipe by the time it is opened: nobody writes
+/// into it.
+#[test]
+fn a_pipe_in_the_place_of_an_archive_does_not_hold_the_search_up() {
+    let w = World::new();
+    let inner = zip(&[("n.txt", b"needle")]);
+    let mut paths = Vec::new();
+    for name in ["a", "b"] {
+        let inside = format!("in-{name}.zip");
+        paths.push(w.put(&format!("{name}.zip"), &zip(&[(&inside, &inner)])));
+    }
+    let archives = w.archives_that(move |name| {
+        let other = match name {
+            "in-a.zip" => &paths[1],
+            "in-b.zip" => &paths[0],
+            _ => return opens(name),
+        };
+        std::fs::remove_file(other).unwrap();
+        let mode = rustix::fs::Mode::RWXU;
+        rustix::fs::mknodat(rustix::fs::CWD, other, rustix::fs::FileType::Fifo, mode, 0).unwrap();
+        true
+    });
+    let found = w.search_with(w.spec("*.txt", Some("needle")), archives);
+    assert_eq!(found.names().len(), 1);
+    let skips = found.skips();
+    assert!(
+        matches!(skips[..], [(_, ErrorKind::Fatal, false)]),
+        "{skips:?}"
+    );
+}
+
+/// Of a drive that is gone, for instance.
+#[test]
+fn another_search_does_not_wait_for_one_that_hangs() {
+    let w = World::new();
+    w.put("a.zip", &zip(&[("n.txt", b"needle")]));
+    let archives = w.archives();
+    let watched = Watched::new(0);
+    archives
+        .table()
+        .register_root(MountId::local(), watched.clone());
+    let compiled = w.spec("*.txt", Some("needle")).compile().unwrap();
+    let (tx, hangs) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let sink: SearchSink = Arc::new(move |event| match event {
+        SearchEvent::Progress(p) if p.archive.is_some() => {
+            let _ = tx.lock().unwrap().send(());
+        }
+        SearchEvent::Finished { .. } => panic!("it should hang"),
+        _ => {}
+    });
+    let old = start(compiled.in_archives(archives), sink);
+    hangs.recv_timeout(Duration::from_secs(60)).unwrap();
+    let found = w.search(w.spec("*.txt", Some("needle")));
+    assert_eq!(found.names(), ["a.zip/n.txt"]);
+    assert!(!old.is_cancelled());
+    // It ends unheard.
+    std::mem::forget(old);
+}
+
+/// None of the three can be read.
+#[test]
+fn the_progress_says_how_many_archives_wait() {
+    let w = World::new();
+    for name in ["a.zip", "b.zip", "c.zip"] {
+        w.put(name, &zip(&[("n.txt", b"needle")]));
+    }
+    let archives = w.archives();
+    archives
+        .table()
+        .register_root(MountId::local(), Watched::new(0));
+    let compiled = w.spec("*.txt", None).compile().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let waiting = Arc::new(AtomicU64::new(u64::MAX));
+    let sink: SearchSink = Arc::new({
+        let (cancel, waiting) = (cancel.clone(), waiting.clone());
+        move |event| {
+            if let SearchEvent::Progress(p) = event
+                && p.archive.is_some()
+            {
+                waiting.store(p.archives_waiting, Ordering::SeqCst);
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    let end = run(compiled.in_archives(archives), sink, cancel);
+    assert_eq!(waiting.load(Ordering::SeqCst), 2);
+    assert_eq!(end.archives_waiting, 0);
+}
+
 /// While its archive is being opened, or read, and does not answer.
 #[test]
 fn cancelling_does_not_wait_for_the_archive() {
@@ -970,7 +1236,7 @@ fn cancelling_does_not_wait_for_the_archive() {
         }
         // What was found before does not wait for the file being read.
         let before = path.join("a big.txt");
-        let is_there = hits.iter().any(|h| h.path == before);
+        let is_there = hits.iter().any(|h| h.shown() == before);
         assert_eq!(is_there, name == "a.zip");
         let asked = Instant::now();
         cancel.store(true, Ordering::Relaxed);

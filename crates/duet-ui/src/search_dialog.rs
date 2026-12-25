@@ -655,7 +655,8 @@ impl SearchDialogState {
         let entries: Vec<(String, duet_types::Metadata)> = self
             .results
             .iter()
-            .map(|hit| (relative_name(&root, &hit.path), hit.metadata.clone()))
+            // (What is in an archive comes with T-6.1.11, step 3.)
+            .filter_map(|hit| Some((relative_name(&root, hit.on_disk()?), hit.metadata.clone())))
             .collect();
         let label = self.results_label.clone();
         let memory = self.memory(cx);
@@ -670,7 +671,10 @@ impl SearchDialogState {
         let Some(hit) = self.results.get(self.cursor) else {
             return;
         };
-        let path = hit.path.clone();
+        // (What is in an archive comes with T-6.1.11, step 2.)
+        let Some(path) = hit.on_disk().map(Path::to_path_buf) else {
+            return;
+        };
         self.stop(cx);
         let memory = self.memory(cx);
         let workspace = self.workspace.clone();
@@ -745,6 +749,7 @@ impl SearchDialogState {
     fn status_text(&self) -> String {
         let p = &self.progress;
         let found = match self.results.len() {
+            n if p.more => format!("the first {} found", group_digits(n as u64)),
             1 => "1 found".to_string(),
             n => format!("{} found", group_digits(n as u64)),
         };
@@ -788,7 +793,7 @@ impl SearchDialogState {
     fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let tokens = TokenPalette::current(cx);
         let hit = &self.results[ix];
-        let mut name = relative_name(&self.results_root, &hit.path);
+        let mut name = relative_name(&self.results_root, &hit.shown());
         if hit.metadata.kind == EntryKind::Directory {
             name.push('/');
         }

@@ -18,7 +18,8 @@
 //!   mask ending in `/` names *directories* to skip altogether, contents
 //!   included -- `| .git/ node_modules/` (TC writes `.git\`). Directory
 //!   masks are taken literally (no "contains" widening), so
-//!   `node_modules/` does not also skip `old_node_modules_backup`.
+//!   `node_modules/` does not also skip `old_node_modules_backup`. An
+//!   archive that would be searched like a folder is kept out by either.
 //!
 //! Matching is case-insensitive unless asked otherwise (TC's default, and
 //! a Linux user typing `*.jpg` wants `IMG_0001.JPG` too). Names are
@@ -114,6 +115,13 @@ impl NameMask {
     /// Whether a directory called `name` is excluded with its contents.
     pub fn prunes_dir(&self, name: &[u8]) -> bool {
         self.prune_dirs.as_ref().is_some_and(|re| re.is_match(name))
+    }
+
+    /// Whether an archive called `name` is excluded, be it as a file or
+    /// as a folder: it is not looked into. That the name is not among
+    /// those looked for is no exclusion.
+    pub fn excludes_archive(&self, name: &[u8]) -> bool {
+        self.prunes_dir(name) || self.exclude.as_ref().is_some_and(|re| re.is_match(name))
     }
 
     /// Whether this mask matches every name (and so costs nothing).

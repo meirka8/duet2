@@ -473,7 +473,9 @@ FR-TOOL-05's saved definitions on top of `SearchSpec`.
   going to a result come with the next steps.
 - **Only files that Enter opens as a folder are looked into,** by name.
   Packages and documents that are zip or ar files inside (`.deb`, `.jar`,
-  `.docx`, `.epub`) are not, nor is an archive without its extension.
+  `.docx`, `.epub`) are not, nor is an archive without its extension. One
+  that is excluded, as a file (`| old.zip`) or as a folder (`| old.zip/`),
+  is not either.
 - **Archives with a password are left out,** and counted. The names in
   them are searched unless those are encrypted too.
 - **A few archives that a panel opens are left out:** those that take more
@@ -495,6 +497,13 @@ FR-TOOL-05's saved definitions on top of `SearchSpec`.
 - **Links inside an archive are never followed,** also with "follow
   symlinks": what they lead to is in the same archive.
 - **A damaged archive is given up after 16 files that cannot be read.**
+- **An archive with entries Duet does not list is reported as searched in
+  part,** with their number: names that are absolute or lead out of it
+  (`../`), and names that occur twice. The last is common in `.tar` files
+  that were appended to, where only the newest version is searched.
+- **A search ends after a million hits, or 512 MiB of them** (with their
+  paths and details), on disk as in archives, since the dialog keeps them
+  all. It then says "the first ... found". A narrower mask finds the rest.
 - **Archives are searched one at a time, after all folders,** so results
   from them come last.
 
