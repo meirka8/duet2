@@ -2130,10 +2130,6 @@ that does not do yet is the next section.
   not on the archive, so that a key pressed at that moment hits no file.
   The same when the history leads to an archive that cannot be opened (any
   more). Leaving with Backspace puts the cursor on the archive.
-- **If the archive (or folder) shown goes away while another place is being
-  opened,** the panel goes up as above and the opening is dropped without a
-  word: the place has to be opened again. Found 2026-12-25 by a test that
-  failed now and then; not fixed yet.
 - **When an archive is replaced by another version, its marked files are
   unmarked,** also those that did not change: only the names could be
   compared. A notice says so. The cursor stays on its name. A new mode or
