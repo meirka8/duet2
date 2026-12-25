@@ -152,6 +152,8 @@ impl Walk<'_> {
         let mut files: HashMap<(u64, u32), Links> = HashMap::new();
         let mut by_name: HashMap<&[u8], usize> = HashMap::new();
         let mut missing: Vec<bool> = self.listed.iter().map(|f| !f.ghost).collect();
+        // Files a stripped stream already had.
+        let mut seen = vec![false; self.listed.len()];
         for (i, f) in self.listed.iter().enumerate() {
             if let Some(same) = by_name.insert(bare(&f.name), i) {
                 missing[same] = false;
@@ -161,6 +163,12 @@ impl Walk<'_> {
         let (mut waiting, mut waiting_bytes) = (0u64, 0u64);
         while let Some(e) = self.entry()? {
             let at = self.pos;
+            // A few bytes can name a file with a long name: once is enough.
+            if let Some(i) = e.listed
+                && std::mem::replace(&mut seen[i], true)
+            {
+                return Err(corrupt(at, "the same file comes twice"));
+            }
             let listed = e.listed.or_else(|| by_name.get(bare(&e.name)).copied());
             if let Some(i) = listed {
                 missing[i] = false;

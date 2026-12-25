@@ -442,8 +442,7 @@ async fn a_stripped_payload_is_held_against_the_header() {
     wrong[13] = b'2';
     fatal(&package(&file_tags(&files), &wrong), "does not list").await;
     let again = [&payload[..20], &payload[..]].concat();
-    let i = parse(&package(&file_tags(&files), &again)).await;
-    assert_eq!(i.rejected_total(), 1);
+    fatal(&package(&file_tags(&files), &again), "comes twice").await;
     let damaged = "list of files is damaged";
     for tag in 0..file_tags(&files).len() {
         // Without it (but for the sizes, whose absence is the case above),
@@ -659,6 +658,27 @@ async fn files_that_are_missing_are_noticed() {
     let mut tags = old_file_tags(&files);
     tags.retain(|t| ![1034, 1037, 1095, 1096].contains(&t.0));
     parse(&package(&tags, &cpio(&plain))).await;
+}
+
+/// A small package that names one file over and over; and two files the
+/// header gives the same name, which are not that.
+#[tokio::test]
+async fn a_stripped_payload_has_each_file_once() {
+    let long = [F::file(&format!("./{}", "n".repeat(16_000)), b"")];
+    let entry = &stripped(&long)[..16];
+    let mut flood = entry.repeat(3_000_000);
+    flood.extend(&stripped(&long)[16..]);
+    let small = signed(&file_tags(&long), &compress(Comp::Zst, &flood));
+    assert!(small.len() < 100_000, "{}", small.len());
+    fatal(&small, "comes twice").await;
+
+    let same = [F::file("./a", b"1"), F::file("./a", b"2")];
+    let i = parse(&rpm_stripped(&same, Comp::Plain)).await;
+    assert_eq!((names(&i).len(), i.rejected_total()), (1, 1));
+    // A file that is not to be there does no harm if it is, once.
+    let mut tags = file_tags(&same[..1]);
+    tags[3] = ints(1037, [1 << 6]);
+    parse(&package(&tags, &stripped(&same[..1]))).await;
 }
 
 /// Lists of names that would take a lot of memory or time.

@@ -2242,7 +2242,9 @@ listings add at planning; forward `confined` through the test wrappers.
   wrong names or contents instead of an error: it has no SHA-256 of its
   header and none of its files. With them, both are checked when the package
   is opened, for which the whole package is read, also if it is not
-  compressed. Who signed a package is not checked.
+  compressed. Who signed a package is not checked. Nor is a digest of the
+  files in an algorithm other than SHA-256, and two damages at once (the tag
+  of a digest and what it is for) can go unnoticed.
 - **Discs with only a UDF file system do not open** (most DVD and Blu-ray
   images, Windows installation images). The message says so. Where a disc
   has both file systems, the ISO 9660 one is shown, even if it holds fewer
