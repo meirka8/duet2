@@ -1282,8 +1282,11 @@ impl Folders {
         if !fs.entry_is_only_a_name(&dir).await {
             return true;
         }
-        // Another flush can succeed there. But a folder above that is not on
-        // disk by now never will be for this run ([`Folders::confirm`]).
+        // Another flush can succeed there, but not for this run where the name
+        // of a folder above is known not to be on disk ([`Folders::settle`]). One
+        // whose name no flush of its own has asked for says nothing: a flush of
+        // the whole drive has perhaps put it there, and if not, what is at `at`
+        // now is lost with the folder just as something new would be.
         let Ok(folders) = folders_above(fs, plan, at).await else {
             return true;
         };
@@ -1291,12 +1294,11 @@ impl Folders {
             let known = folder
                 .parent()
                 .and_then(|parent| self.parents.lock().unwrap().get(&parent).map(Arc::clone));
-            let is_named = match known {
-                Some(known) => known.lock().await.named.contains(&folder),
-                None => false,
-            };
-            if !is_named {
-                return true;
+            if let Some(known) = known {
+                let known = known.lock().await;
+                if known.failure.is_some() && !known.named.contains(&folder) {
+                    return true;
+                }
             }
         }
         false
@@ -2927,6 +2929,14 @@ mod tests {
             assert!(!folders.is_in_vain(&fs, &plan, &at).await);
             let e = Err(Box::new(VfsError::new(ErrorKind::Fatal, "failed")));
             folders.published(&fs, &vp("/dst/made/y"), None, &e).await;
+            // Nobody has asked for the folder's name yet.
+            assert_eq!(folders.is_in_vain(&fs, &plan, &at).await, !only_a_name);
+            assert!(
+                folders
+                    .settle(&fs, std::slice::from_ref(&to))
+                    .await
+                    .is_err()
+            );
             assert!(folders.is_in_vain(&fs, &plan, &at).await);
             folders.is_named(vp("/dst/made")).await;
             assert_eq!(folders.is_in_vain(&fs, &plan, &at).await, !only_a_name);
@@ -2938,6 +2948,38 @@ mod tests {
                 .await;
             assert!(!folders.is_in_vain(&fs, &plan, &at).await);
         }
+    }
+
+    /// While a group is flushed nobody enters it, although it has places left:
+    /// what is given up then would be given up before the answer is known.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nobody_enters_a_group_that_is_being_flushed() {
+        let hold = Arc::new(AtomicBool::new(true));
+        let counting = Arc::new(CountingFs {
+            slow: Some(vp("/a")),
+            hold: Arc::clone(&hold),
+            ..CountingFs::default()
+        });
+        let fs: Arc<dyn FileSystem> = counting.clone();
+        let window = SyncWindow::spawn_with(Arc::clone(&fs), LONG).unwrap();
+        let groups = Arc::new(crate::groups::Groups::default());
+        let member = groups.enter(Some(1), 1).unwrap();
+        let waits = groups.join(&fs, &window).unwrap();
+        let answer = waits.park(entry("/a/x"), 0, None);
+        let started = Instant::now();
+        while !counting.synced.lock().unwrap().contains(&vp("/a")) {
+            assert!(started.elapsed() < Duration::from_secs(10), "no flush");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(groups.enter(Some(1), 1).is_none(), "during the flush");
+        hold.store(false, Ordering::SeqCst);
+        answer.await.unwrap();
+        assert!(
+            groups.enter(Some(1), 1).is_none(),
+            "before it is dealt with"
+        );
+        drop(member);
+        assert!(groups.enter(Some(1), 1).is_some());
     }
 
     /// Files going to other folders do not wait for a slow flush of one; two

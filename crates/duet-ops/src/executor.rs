@@ -641,6 +641,9 @@ struct OwnOutputs {
     /// and the running steps that have a place there ([`enter_group`]).
     groups: Arc<Groups>,
     in_group: Mutex<HashMap<u32, Member>>,
+    /// Steps that left what was there because a write failed before
+    /// ([`not_given_up`]).
+    left_alone: Mutex<HashSet<u32>>,
     /// Every entry this run created, by [`own_key`]: the step that
     /// created it at its planned destination. Inode numbers are not always
     /// stable (vfat and exFAT number an inode when it is loaded, so one
@@ -1004,6 +1007,7 @@ async fn not_given_up(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> O
     let is_refused = ctx.folders.is_in_vain(&*ctx.fs, &ctx.plan, dest).await
         || drives::is_broken(&*ctx.fs, &folder).await;
     is_refused.then(|| {
+        ctx.own.left_alone.lock().unwrap().insert(step_index);
         StepAttempt::Refused(StepFailure {
             step_index,
             path: Some(dest.clone()),
@@ -3756,7 +3760,7 @@ fn dependency_block_reason(ctx: &ExecutorContext, step: &Step) -> Option<Blocked
                 failure.message
             ),
             // Said once for each file, not again for its time or its source.
-            follows_skip: failure.message.starts_with(NOT_GIVEN_UP),
+            follows_skip: ctx.own.left_alone.lock().unwrap().contains(&dep),
         }),
         Some(StepOutcome::Skipped { reason }) => Some(Blocked {
             reason: format!(
@@ -3891,6 +3895,19 @@ enum StepAttempt {
     Interrupted,
 }
 
+/// Takes a step out of its group ([`enter_group`]) however its attempt ends, by a
+/// panic too: the others would wait for it for ever.
+struct LeavesGroup<'a>(&'a OwnOutputs, u32);
+
+impl Drop for LeavesGroup<'_> {
+    fn drop(&mut self) {
+        let mut in_group = self.0.in_group.lock().unwrap_or_else(|e| e.into_inner());
+        let member = in_group.remove(&self.1);
+        drop(in_group);
+        drop(member);
+    }
+}
+
 /// Runs one attempt of `step`. An alternate name the attempt chose stays
 /// reserved only if the attempt succeeded (module doc comment, "A job never
 /// overwrites its own output").
@@ -3901,10 +3918,12 @@ async fn dispatch(
     partial_name: Option<&str>,
     lane: Option<&CopyLane>,
 ) -> Result<StepAttempt> {
-    let attempt = dispatch_step(ctx, step_index, step, partial_name, lane).await;
-    // Flushed, and a failure remembered; or nothing was replaced. (A `Rename`
-    // step's is not flushed at all.)
-    ctx.own.in_group.lock().unwrap().remove(&step_index);
+    let attempt = {
+        // At its end it is flushed, and a failure remembered; or nothing was
+        // replaced. (A `Rename` step's is not flushed at all.)
+        let _leaves = LeavesGroup(&ctx.own, step_index);
+        dispatch_step(ctx, step_index, step, partial_name, lane).await
+    };
     if !matches!(attempt, Ok(StepAttempt::Done(StepOutcome::Succeeded))) {
         ctx.own.forget_alternate(step_index);
     } else if ctx.own.landed_then_came_home(step_index)
@@ -5122,10 +5141,14 @@ where
     let replaced = replace_and_say_how(ctx, step_index, &partial, dest, true).await;
     let (attempt, renamed_over) = match replaced {
         // The kernel names the scratch file, and only says "is a directory".
-        Err(_) if ctx.fs.stat(dest, false).await.is_ok_and(|it| it.is_dir()) => {
-            let message = format!(
+        Err(e) if ctx.fs.stat(dest, false).await.is_ok_and(|it| it.is_dir()) => {
+            let mut message = format!(
                 "{dest} is a folder, and a file does not replace one; it was left as it is"
             );
+            // Perhaps it was something else that failed.
+            if drives::errno(&e) != Some(libc::EISDIR) {
+                message.push_str(&format!(" ({})", e.message()));
+            }
             return Err(Box::new(
                 VfsError::new(ErrorKind::Conflict, message).with_path(dest.clone()),
             ));

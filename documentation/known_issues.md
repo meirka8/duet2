@@ -185,7 +185,9 @@ of up to eight files that were being replaced at that moment can be gone; the
 new versions are still where they were copied from. To keep it at eight, files
 that replace others there are flushed in groups of eight, which makes replacing
 many small files on a USB stick slower than copying new ones
-(`docs/perf-baseline.md`).
+(`docs/perf-baseline.md`). If the job pauses because the drive is full, the
+copies that wait for their group keep the space their unfinished files take
+until the job goes on or is cancelled.
 
 **To close this out:** keep the old file under a private name until the new one
 is confirmed. That needs a journal record, room for both, and recovery that puts

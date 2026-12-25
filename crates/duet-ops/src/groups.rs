@@ -56,7 +56,8 @@ pub(crate) struct Member {
 
 impl Drop for Member {
     fn drop(&mut self) {
-        let mut open = self.groups.open.lock().unwrap();
+        // (A step can panic, and must not take the job with it here.)
+        let mut open = self.groups.open.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(group) = open.get_mut(&self.drive) {
             group.members -= 1;
             if group.members == 0 {
@@ -119,8 +120,9 @@ impl Groups {
                 max_wait: MAX_WAIT,
                 ..Limits::DEFAULT
             };
-            // What is flushed now is a group: nothing is given up any more
-            // before its answer is there.
+            // What is flushed now is a group, full or not: one that came to it
+            // after its time was up would give up something before the answer is
+            // there. (Never more than `MAX` in all, with or without this.)
             let begins = move || {
                 if let Some(groups) = groups.upgrade() {
                     for group in groups.open.lock().unwrap().values_mut() {

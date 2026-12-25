@@ -876,8 +876,10 @@ there:
   Such a copy may have replaced a file by then. So once a flush of the run has
   failed, nothing more is replaced on that drive: every replace, by a copy, a
   link, a rename or a folder, asks just before it acts (`executor::not_given_up`)
-  and leaves what is there. Not on a drive where an entry is only a name, unless a
-  folder above is not on disk: another flush can succeed there. Where an entry is
+  and leaves what is there. Not on a drive where an entry is only a name, unless the
+  flush of a folder's name above it has failed: another flush can succeed there. (A
+  folder no flush of its own has reached is no reason: were its name not on disk,
+  the old file would be lost with it as well.) Where an entry is
   more than a name, a write that failed in an earlier job counts too, until the
   drive is mounted again. What was replaced before the failure and not flushed yet
   is not covered. Where an entry is more than a name that is at most eight files,
