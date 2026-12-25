@@ -1033,6 +1033,12 @@ mod tests {
         IndexBuilder::new(ArchiveLimits::DEFAULT, NameOptions::UNIX, 1 << 30)
     }
 
+    #[test]
+    fn a_lack_of_memory_keeps_its_kind() {
+        let e = no_memory(NoMemory("close one".into()));
+        assert_eq!((e.kind(), e.message()), (ErrorKind::Memory, "close one"));
+    }
+
     fn file(b: &mut IndexBuilder<u32>, name: &str, data: u32) {
         b.add(RawMember {
             name: name.as_bytes(),

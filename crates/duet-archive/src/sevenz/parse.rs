@@ -562,9 +562,10 @@ fn read_table<L>(
             let capacity = (buf.capacity() * 2).clamp(at + n, size);
             out.hold((at + capacity) as u64).map_err(Stop::Open)?;
             buf.try_reserve_exact(capacity - at).map_err(|_| {
-                Stop::Open(fatal(
+                Stop::Open(Box::new(VfsError::new(
+                    ErrorKind::Memory,
                     "there is not enough memory for its table of contents",
-                ))
+                )))
             })?;
         }
         buf.resize(at + n, 0);

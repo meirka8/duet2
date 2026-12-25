@@ -176,6 +176,12 @@ impl TarState {
         self.spills.files()
     }
 
+    /// Test hook: what the budget does when it needs room.
+    #[doc(hidden)]
+    pub fn evict_one(&self, which: &dyn Fn(u64) -> bool) -> bool {
+        self.pool.evict_one(which)
+    }
+
     /// Test hook: makes member spill writes fail (as a full disk).
     #[doc(hidden)]
     pub fn fail_spill_writes(&self, on: bool) {
@@ -563,4 +569,28 @@ pub fn seek_index_of(index: &ArchiveIndex<TarData>) -> Option<Arc<SeekShared>> {
     (0..index.node_count())
         .filter_map(|i| u32::try_from(i).ok())
         .find_map(|id| index.file(id).map(|f| f.data.seek.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lack_of_memory_keeps_its_kind() {
+        let e = || io::Error::new(io::ErrorKind::OutOfMemory, NoMemory("close one".into()));
+        let damage = || io::Error::new(io::ErrorKind::InvalidData, "bad");
+        for (none, bad) in [
+            (
+                codec_error(Codec::Plain, e()),
+                codec_error(Codec::Plain, damage()),
+            ),
+            (parse::io_fatal(7, e()), parse::io_fatal(7, damage())),
+        ] {
+            assert_eq!(
+                (none.kind(), none.message()),
+                (ErrorKind::Memory, "close one")
+            );
+            assert_eq!(bad.kind(), ErrorKind::Fatal);
+        }
+    }
 }

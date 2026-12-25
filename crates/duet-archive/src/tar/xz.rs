@@ -29,9 +29,12 @@ use super::codec::{Decode, InBuf, Recorder, Restart, corrupt, truncated};
 use crate::solid::budget::{Charge, MemBudget};
 use crate::solid::source::Caller;
 
-/// The most memory one block's decoder may need: 128 MiB (`xz -9` and
-/// `-9e` need 65 MiB; larger dictionaries are custom settings).
+/// The largest dictionary a block may have: 128 MiB (`xz -9` and `-9e` have
+/// 64 MiB; larger ones are custom settings).
 pub const MEM_LIMIT_KB: u32 = 128 * 1024;
+
+/// What the decoder counts on top of the dictionary (40 KiB), and some.
+const OVERHEAD_KB: u32 = 1024;
 
 const MAGIC: [u8; 6] = [0xfd, b'7', b'z', b'X', b'Z', 0];
 
@@ -396,7 +399,7 @@ impl<'a, R: io::Read + Send> Xz<'a, R> {
             Some(b) => Some(b.charge(u64::from(dict), Some(&|| self.caller.gone()))?),
             None => None,
         };
-        let mut lz = Lzma2Stream::new_mem_limit(dict, MEM_LIMIT_KB);
+        let mut lz = Lzma2Stream::new_mem_limit(dict, MEM_LIMIT_KB + OVERHEAD_KB);
         if let Some(f) = pre {
             lz.set_filters(&[f])
                 .map_err(|e| unsupported(&e.to_string()))?;

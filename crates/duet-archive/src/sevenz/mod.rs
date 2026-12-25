@@ -250,6 +250,12 @@ impl SevenZState {
         &self.shared.budget
     }
 
+    /// Test hook: what the budget does when it needs room.
+    #[doc(hidden)]
+    pub fn evict_one(&self, which: &dyn Fn(u64) -> bool) -> bool {
+        self.shared.pool.evict_one(which)
+    }
+
     /// Member spill files held.
     pub fn spill_files(&self) -> usize {
         self.shared.spills.files()

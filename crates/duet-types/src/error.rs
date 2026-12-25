@@ -60,7 +60,8 @@ pub mod errno {
 }
 
 /// The classification every VFS/ops failure is bucketed into: the six
-/// buckets above plus the three mount-table kinds.
+/// buckets above plus the three mount-table kinds and
+/// [`Memory`](ErrorKind::Memory).
 ///
 /// `Serialize`/`Deserialize` (added for T-2.3.1) are load-bearing, not
 /// decorative: `duet-ops`'s crash-safe journal and `JobReport` persist a

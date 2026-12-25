@@ -485,6 +485,19 @@ async fn the_decoder_budget_bounds_how_many_there_are() {
 }
 
 #[tokio::test]
+async fn only_the_decoder_asked_for_is_ended() {
+    let raw = Raw::new(&solid(&many(2, 1000))).await;
+    raw.read(&many(2, 1000)[0].0).await;
+    let used = raw.state.decoder_memory().used();
+    assert_eq!((raw.state.idle_decoders(), used), (1, MIN_CHARGE));
+    assert!(!raw.state.evict_one(&|_| false));
+    assert_eq!(raw.state.idle_decoders(), 1);
+    assert!(raw.state.evict_one(&|n| n == used));
+    assert_eq!(raw.state.idle_decoders(), 0);
+    assert_eq!(raw.state.decoder_memory().used(), 0);
+}
+
+#[tokio::test]
 async fn links_beyond_the_budget_are_hidden() {
     // A zstd block counts 130 MiB: two of them are over it.
     let zstd = |n: &str| {

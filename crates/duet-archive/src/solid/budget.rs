@@ -33,7 +33,7 @@ pub const CHARGE_WAIT: Duration = Duration::from_secs(10);
 /// There is no memory left for this now. Kept recognisable, so that it is
 /// not taken for damage.
 #[derive(Debug, Clone)]
-pub struct NoMemory(String);
+pub struct NoMemory(pub(crate) String);
 
 impl std::fmt::Display for NoMemory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -70,7 +70,7 @@ fn fatal(at: u64, msg: impl std::fmt::Display) -> Box<VfsError> {
     ))
 }
 
-fn io_fatal(at: u64, e: io::Error) -> Box<VfsError> {
+pub(super) fn io_fatal(at: u64, e: io::Error) -> Box<VfsError> {
     if e.get_ref()
         .is_some_and(|inner| inner.is::<duet_vfs::mount::Cancelled>())
     {
