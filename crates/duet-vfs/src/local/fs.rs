@@ -847,8 +847,6 @@ mod tests {
 
     use super::*;
 
-    /// `entry_identity` names the entry itself: a file's inode, a
-    /// symlink's own (not its target's), the same for two hard links.
     /// The same as the provided implementation's, without its cost.
     #[tokio::test]
     async fn a_file_is_recognised_by_a_bare_statx_as_by_its_metadata() {
@@ -869,6 +867,8 @@ mod tests {
         assert_eq!(none.kind(), ErrorKind::NotFound);
     }
 
+    /// `entry_identity` names the entry itself: a file's inode, a
+    /// symlink's own (not its target's), the same for two hard links.
     #[tokio::test]
     async fn entry_identity_is_the_entry_itself_never_a_symlinks_target() {
         let dir = TempDir::new().unwrap();

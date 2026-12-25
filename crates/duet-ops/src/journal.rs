@@ -602,6 +602,10 @@ pub struct Scanned {
     /// The journals that could not be read, and why. Nothing is known of their
     /// jobs, not even whether they were finished.
     pub unreadable: Vec<(PathBuf, Box<VfsError>)>,
+    /// The file that says where else failed drives are mounted could not be
+    /// read, and why: a move can trust such a drive until the computer is
+    /// restarted.
+    pub unreadable_drives: Option<(PathBuf, Box<VfsError>)>,
 }
 
 /// Reads journal files back for crash recovery. A separate type from
@@ -649,7 +653,7 @@ impl JournalReader {
         let mut scanned = Scanned::default();
         crate::drives::journals_are_in(state_dir);
         if let Err((path, e)) = crate::drives::remember_learned(state_dir) {
-            scanned.unreadable.push((path, io_error(e)));
+            scanned.unreadable_drives = Some((path, io_error(e)));
         }
         for entry in entries {
             let entry = entry.map_err(io_error)?;
@@ -681,10 +685,11 @@ impl JournalReader {
     /// [`JournalReader::scan_each`] for a caller that wants all or nothing.
     ///
     /// # Errors
-    /// Also if one of the journals could not be read.
+    /// Also if one of the journals, or what is known of failed drives, could not
+    /// be read.
     pub fn scan(state_dir: &Path) -> Result<Vec<RecoveryReport>> {
         let mut scanned = Self::scan_each(state_dir)?;
-        match scanned.unreadable.pop() {
+        match scanned.unreadable.pop().or(scanned.unreadable_drives) {
             Some((_, e)) => Err(e),
             None => Ok(scanned.reports),
         }

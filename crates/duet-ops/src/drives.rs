@@ -274,8 +274,9 @@ pub(crate) fn remember_learned(state_dir: &Path) -> Result<(), (PathBuf, std::io
     Ok(())
 }
 
-/// Writes down what was learned. What cannot be written is tried again the next
-/// time something is.
+/// Writes down what was learned. What cannot be written is tried again whenever
+/// the mounts change or a move asks about a drive that failed, and until then is
+/// known to this process only.
 fn write_learned() {
     // (One at a time, so that none is taken for written too early.)
     static WRITING: Mutex<()> = Mutex::new(());
@@ -285,7 +286,16 @@ fn write_learned() {
     if mounts.is_empty() || state_dirs.is_empty() {
         return;
     }
-    let write = |state_dir: &PathBuf| learned::write(state_dir, &mounts).is_ok();
+    let write = |state_dir: &PathBuf| match learned::write(state_dir, &mounts) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                "where else a failed drive is mounted can't be kept in {state_dir:?}, and is \
+                 forgotten when Duet is closed: {e}"
+            );
+            false
+        }
+    };
     // (More than one state folder there is only in tests.)
     if state_dirs.iter().filter(|dir| write(dir)).count() > 0 {
         failed(|failed| failed.unwritten.retain(|mount| !mounts.contains(mount)));

@@ -265,7 +265,10 @@ before every removal of a source, first and last):
    a writer of its own, and often no job runs): they are appended, as
    `DriveFailed` with all ids, and fsync'd to `failed-drives.<boot>` beside
    the folder `jobs`, which the look at the journals at the start reads too.
-   A torn line there is skipped, and the file of another boot removed. What
+   A torn line there is skipped. The file of another boot is not read, and is
+   removed after twelve weeks (it can be another computer's with the same home
+   folder). What is not a regular file, or is over 16 MB, is refused; if the
+   ids cannot be written, the log says so and this process still knows them. What
    the backend refuses by itself, without asking the drive (a folder that is
    now a symlink), is no failure.
    `prepare_resume` and `discard_orphaned_partials` go through the same

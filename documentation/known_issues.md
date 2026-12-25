@@ -24,9 +24,13 @@ journal (FAT, exFAT, NTFS, `ext4` or `ext2` made without one):
   restart (`docs/crash-safety.md`, "Drives a source is not left to"): copies
   are made, sources stay, and the report asks to mount the drive again.
   What is left: a copy whose source was removed in the moments before the
-  failure was reported; a failure only another program was told of (Duet's
-  own flush of a *file* still finds out, that of a folder does not); and Duet
-  killed between the kernel's answer and its note in the journal;
+  failure was reported; a failure only another program was told of, because it
+  flushed the drive first (Duet's own flush of a *file* still finds out on most
+  drives, that of a folder does not, and on NTFS with `ntfs3` neither does: with
+  a program calling `syncfs` all the time, 1 of 33 rounds of an audit ended with
+  the source removed and a copy of 2,000 bytes that was all zeroes, and nothing
+  said so); and Duet killed between the kernel's answer and its note in the
+  journal;
 - another program that deletes or changes the copy after it was flushed, and
   before or after the source is removed: Duet looks once more just before the
   removal, on every kind of drive, and not after it;
@@ -52,7 +56,12 @@ although something can be missing, if
 - it is still mounted in another mount namespace (a container, a sandboxed
   program, a service with a view of its own) and is mounted again in Duet's;
 - the second place appears and the first goes within the same instant, or
-  while Duet is not running.
+  while Duet is not running, or Duet ends, or cannot write to its state folder,
+  right after the second place appeared;
+- the second place could not be written down for the next start, because the disk
+  with Duet's state folder is full or read-only, or something that is not Duet's
+  is there under the name `failed-drives.<boot>`. The log says so. Until Duet is
+  closed it knows the place all the same.
 
 After a failed write the safe way is to unplug the drive, or to restart the
 computer.
@@ -1165,7 +1174,8 @@ compares that.)
   two was replaced (21 of 1,491 rounds of an audit). Since 2026-12-25 the new
   job's journal names the old job, and only the new one is offered. Journals
   from before do not have that name: of two such jobs, resume only the newer
-  one and discard the other.
+  one and discard the other. The same after going back to an older Duet, which
+  does not look at the name and offers a job left out here again.
 
 ## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
 

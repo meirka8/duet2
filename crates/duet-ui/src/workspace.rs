@@ -7861,7 +7861,8 @@ fn load_session_with_notice(path: &Path) -> (Option<duet_config::Session>, Optio
 /// ordinary case: an empty list, no notice. A journal that cannot be read hides
 /// none of the others, and is named in the notice, meant for
 /// `Workspace::pending_notice`: nobody can say whether its operation was
-/// finished. Nothing is done to it.
+/// finished. Nothing is done to it. That it is not known which drives failed is
+/// said there as well, and first.
 fn scan_startup_recovery_reports(dir: &Path) -> (Vec<RecoveryReport>, Option<String>) {
     let scanned = match JournalReader::scan_each(dir) {
         Ok(scanned) => scanned,
@@ -7877,7 +7878,13 @@ fn scan_startup_recovery_reports(dir: &Path) -> (Vec<RecoveryReport>, Option<Str
     for (path, err) in &scanned.unreadable {
         tracing::warn!(target: "duet_ui::workspace", "unreadable journal {path:?}: {err}");
     }
-    let notice = scanned.unreadable.first().map(|(path, _)| {
+    let drives = scanned.unreadable_drives.map(|(path, err)| {
+        tracing::warn!(target: "duet_ui::workspace", "unreadable: {path:?}: {err}");
+        "Duet can't read which drives failed since the computer was started. Restart the computer \
+         before you move files to a drive that had errors."
+            .to_string()
+    });
+    let journals = scanned.unreadable.first().map(|(path, _)| {
         let more = match scanned.unreadable.len() - 1 {
             0 => String::new(),
             more => format!(" (and {more} more in that folder)"),
@@ -7889,6 +7896,8 @@ fn scan_startup_recovery_reports(dir: &Path) -> (Vec<RecoveryReport>, Option<Str
             path.display()
         )
     });
+    let notices: Vec<String> = drives.into_iter().chain(journals).collect();
+    let notice = (!notices.is_empty()).then(|| notices.join(" "));
     let mut reports = scanned.reports;
     reports.retain(RecoveryReport::needs_attention);
     (reports, notice)
@@ -8664,6 +8673,27 @@ mod tests {
                 );
             });
         });
+    }
+
+    /// Which drives failed is not a record that can be moved away, and is not
+    /// told as one.
+    #[test]
+    fn unreadable_failed_drives_are_told_apart_from_unreadable_operations() {
+        let state = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(state.path().join("jobs")).unwrap();
+        let notice = || super::scan_startup_recovery_reports(state.path()).1;
+        assert_eq!(notice(), None);
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let name = format!("failed-drives.{}", boot.trim());
+        std::os::unix::fs::symlink("elsewhere", state.path().join(name)).unwrap();
+        let drives = notice().unwrap();
+        assert!(drives.contains("Restart the computer"), "{drives}");
+        assert!(!drives.contains("Move the file away"), "{drives}");
+        std::fs::write(state.path().join("jobs/1.journal"), b"{}\n{}\n").unwrap();
+        std::fs::write(state.path().join("jobs/2.journal"), b"{\"New\":{}}\n").unwrap();
+        let both = notice().unwrap();
+        assert!(both.starts_with(&drives), "{both}");
+        assert!(both.contains("Move the file away"), "{both}");
     }
 
     #[test]
