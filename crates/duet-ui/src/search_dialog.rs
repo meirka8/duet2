@@ -309,6 +309,17 @@ pub(crate) fn listing_label(spec: &SearchSpec) -> String {
     label
 }
 
+/// [`listing_label`] for a panel fed with `count` results, which has no
+/// other place to say that there are `more`. That comes first: a tab cuts
+/// the end off.
+fn fed_label(label: &str, more: bool, count: usize) -> String {
+    if more {
+        format!("first {} of {label}", group_digits(count as u64))
+    } else {
+        label.to_string()
+    }
+}
+
 /// The folder results are named relative to: the root itself, or the
 /// deepest folder every root is under.
 pub(crate) fn common_root(roots: &[PathBuf]) -> PathBuf {
@@ -593,6 +604,8 @@ impl SearchDialogState {
                         self.first_error = Some(format!("{}: {message}", path.display()));
                     }
                 }
+                // The dialog has no switch for archives yet (T-6.1.11).
+                SearchEvent::ArchiveSkipped(_) => {}
                 SearchEvent::Finished {
                     progress,
                     elapsed,
@@ -653,9 +666,10 @@ impl SearchDialogState {
         let entries: Vec<(String, duet_types::Metadata)> = self
             .results
             .iter()
-            .map(|hit| (relative_name(&root, &hit.path), hit.metadata.clone()))
+            // (What is in an archive comes with T-6.1.11, step 3.)
+            .filter_map(|hit| Some((relative_name(&root, hit.on_disk()?), hit.metadata.clone())))
             .collect();
-        let label = self.results_label.clone();
+        let label = fed_label(&self.results_label, self.progress.more, entries.len());
         let memory = self.memory(cx);
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
@@ -668,7 +682,10 @@ impl SearchDialogState {
         let Some(hit) = self.results.get(self.cursor) else {
             return;
         };
-        let path = hit.path.clone();
+        // (What is in an archive comes with T-6.1.11, step 2.)
+        let Some(path) = hit.on_disk().map(Path::to_path_buf) else {
+            return;
+        };
         self.stop(cx);
         let memory = self.memory(cx);
         let workspace = self.workspace.clone();
@@ -743,6 +760,7 @@ impl SearchDialogState {
     fn status_text(&self) -> String {
         let p = &self.progress;
         let found = match self.results.len() {
+            n if p.more => format!("the first {} found", group_digits(n as u64)),
             1 => "1 found".to_string(),
             n => format!("{} found", group_digits(n as u64)),
         };
@@ -786,7 +804,7 @@ impl SearchDialogState {
     fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let tokens = TokenPalette::current(cx);
         let hit = &self.results[ix];
-        let mut name = relative_name(&self.results_root, &hit.path);
+        let mut name = relative_name(&self.results_root, &hit.shown());
         if hit.metadata.kind == EntryKind::Directory {
             name.push('/');
         }
@@ -1336,6 +1354,9 @@ mod tests {
         let o = SearchOptions::default();
         let spec = build_spec(&fields("*.rs", "/x"), &o, Path::new("/"), None, 0).unwrap();
         assert_eq!(listing_label(&spec), "*.rs");
+        assert_eq!(fed_label("*.rs", false, 1234), "*.rs");
+        let cut = "first 1,234 of *.rs";
+        assert_eq!(fed_label("*.rs", true, 1234), cut);
         let spec = build_spec(
             &SearchFields {
                 content: "todo".into(),

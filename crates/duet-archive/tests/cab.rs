@@ -812,6 +812,9 @@ async fn the_largest_table_is_listed() {
 /// taken.
 #[tokio::test]
 async fn folders_count_as_memory() {
+    if !own_process() {
+        return;
+    }
     let folders: Vec<Fo> = (0..60_000).map(|_| Fo::new(Method::Stored, &[])).collect();
     let bytes = cab(&folders, false);
     parse(&bytes).await;

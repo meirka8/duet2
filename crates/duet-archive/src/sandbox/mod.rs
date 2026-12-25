@@ -295,39 +295,66 @@ pub const RATE: u64 = 4096;
 /// Programs running at the same time. Each may take [`Limits::memory`].
 pub const MOST_AT_ONCE: usize = 4;
 
+/// And how many of them may work for background mounts (a search): one for
+/// an archive, one for the archive that it is in.
+pub const BACKGROUND_AT_ONCE: usize = 2;
+
 /// How often a read that waits asks whether it is still wanted.
 pub const LOOK: Duration = Duration::from_millis(100);
 
 /// How long [`start`] waits for one of the others to end.
 const TURN: Duration = Duration::from_secs(5);
 
-static RUNNING: Mutex<usize> = Mutex::new(0);
+#[derive(Debug)]
+struct Running {
+    all: usize,
+    background: usize,
+}
+
+impl Running {
+    fn has_room(&self, background: bool) -> bool {
+        self.all < MOST_AT_ONCE && !(background && self.background >= BACKGROUND_AT_ONCE)
+    }
+}
+
+static RUNNING: Mutex<Running> = Mutex::new(Running {
+    all: 0,
+    background: 0,
+});
 static ENDED: Condvar = Condvar::new();
 
 /// The right to run a program: one of [`MOST_AT_ONCE`].
 #[derive(Debug)]
-pub struct Turn(());
+pub struct Turn {
+    background: bool,
+}
 
 impl Turn {
-    /// Waits for one for at most `at_most`. Blocking.
-    pub fn wait(at_most: Duration) -> Option<Turn> {
+    /// Waits for one for at most `at_most`; `background` as in the mount's
+    /// `MountOptions`. Blocking.
+    pub fn wait(at_most: Duration, background: bool) -> Option<Turn> {
         assert_not_ui_thread();
         let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut running, _) = ENDED
-            .wait_timeout_while(running, at_most, |n| *n >= MOST_AT_ONCE)
+            .wait_timeout_while(running, at_most, |r| !r.has_room(background))
             .unwrap_or_else(PoisonError::into_inner);
-        if *running >= MOST_AT_ONCE {
+        if !running.has_room(background) {
             return None;
         }
-        *running += 1;
-        Some(Turn(()))
+        running.all += 1;
+        running.background += usize::from(background);
+        Some(Turn { background })
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        ENDED.notify_one();
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        running.all -= 1;
+        running.background -= usize::from(self.background);
+        drop(running);
+        // Not just one: that may be who still has no room.
+        ENDED.notify_all();
     }
 }
 
@@ -384,7 +411,7 @@ pub fn start_heard(
     limits: Limits,
     messages: Option<PipeWriter>,
 ) -> Result<Output, StartError> {
-    let turn = Turn::wait(TURN).ok_or(StartError::Busy)?;
+    let turn = Turn::wait(TURN, false).ok_or(StartError::Busy)?;
     run(turn, tool, args, archive, size, limits, messages)
 }
 
@@ -724,5 +751,29 @@ impl Read for Output {
     /// exited with success, else an error.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.read_while(buf, &|| true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The only test in here that takes any: they are the program's.
+    #[test]
+    fn a_search_leaves_places_to_the_panels() {
+        let get = |background| Turn::wait(Duration::ZERO, background);
+        let search: Vec<_> = (0..BACKGROUND_AT_ONCE)
+            .map(|_| get(true).unwrap())
+            .collect();
+        assert!(get(true).is_none());
+        let panels = MOST_AT_ONCE - BACKGROUND_AT_ONCE;
+        let mut panels: Vec<_> = (0..panels).map(|_| get(false).unwrap()).collect();
+        assert!(!panels.is_empty() && get(false).is_none());
+        drop(search);
+        panels.extend((0..BACKGROUND_AT_ONCE).map(|_| get(false).unwrap()));
+        // Its own share is of no use where all are taken.
+        assert!(get(true).is_none());
+        panels.pop();
+        assert!(get(true).is_some());
     }
 }

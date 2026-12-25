@@ -464,6 +464,7 @@ impl ArchiveFormat for RarFormat {
             self.decoder_memory,
             [self.patience, self.silence, self.forget],
             MemberSpills::new(src.options.scratch.clone(), self.spill),
+            src.options.background,
         ))
     }
 

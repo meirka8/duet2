@@ -463,8 +463,8 @@ begin-move`) before the application sees it. F9 opens the same dialog
 (design.md Appendix A.4) -- TC's F9 opens a menu bar Duet does not have
 -- as does the palette's `tool.search` row; the palette lists only the
 TC chord. (2)
-Search walks the local filesystem only -- not inside archives (that is
-T-6.1.11) and not through other VFS backends. (3) A regex content search
+Search walks the local filesystem only, not other VFS backends; for
+archives see the next section. (3) A regex content search
 is UTF-8 only (the dialog refuses a regex with another encoding chosen);
 the UTF-16 and code-page encodings apply to literal text. Whole words
 use ASCII word boundaries and apply to the UTF-8 form only. A match
@@ -497,10 +497,55 @@ because its entries resolve through the same `current_dir.join(name)`
 as a listed directory's.
 
 **To close this out:** show Duet's own additions (F9) in the
-palette next to the TC chords; T-6.1.11 for archives; a `FileSystem`-based walker
+palette next to the TC chords; a `FileSystem`-based walker
 for remote backends; per-encoding regex translation for the common
 subset (literal runs plus classes); a `fed` record in `session.json`;
 FR-TOOL-05's saved definitions on top of `SearchSpec`.
+
+## FR-TOOL-04 / T-6.1.11: searching inside archives
+
+**Found during:** T-6.1.11, step 1 (branch `feature/phase-6-archive-search`),
+2026-12-25.
+
+- **The search dialog cannot turn it on yet.** The engine is there; the
+  switch, the line on what it costs, the list of archives left out and
+  going to a result come with the next steps.
+- **Only files that Enter opens as a folder are looked into,** by name.
+  Packages and documents that are zip or ar files inside (`.deb`, `.jar`,
+  `.docx`, `.epub`) are not, nor is an archive without its extension. One
+  that is excluded, as a file (`| old.zip`) or as a folder (`| old.zip/`),
+  is not either.
+- **Archives with a password are left out,** and counted. The names in
+  them are searched unless those are encrypted too.
+- **A few archives that a panel opens are left out:** those that take more
+  than 288 MiB to unpack, or 256 MiB for their list of files (some 900,000
+  entries), so that a search never takes the memory of an open panel; and
+  those whose temporary copy needs the last tenth of the disk.
+- **`.rar` files are not searched** (RAR is not registered). What to know
+  before it is: a search runs at most two of the four programs, for an
+  archive and for one that it is in, and never ends a panel's. But what
+  such a program could take is counted as it is for a panel, and a search
+  has 288 MiB: compressed files of RAR 4 archives (388 MiB each) and those
+  with a dictionary over 160 MiB would be left out, and a RAR archive in
+  another only read if both dictionaries are small.
+- **An archive that unpacks to too much is searched in part:** the limits on
+  size and expansion (`[vfs]` in `settings.toml`) apply to all archives
+  inside one file together.
+- **An archive with two names** (a hard link, or a followed symbolic link)
+  is searched once, under the name found first.
+- **Links inside an archive are never followed,** also with "follow
+  symlinks": what they lead to is in the same archive.
+- **A damaged archive is given up after 16 files that cannot be read.**
+- **An archive with entries Duet does not list is reported as searched in
+  part,** with their number: names that are absolute or lead out of it
+  (`../`), and names that occur twice. The last is common in `.tar` files
+  that were appended to, where only the newest version is searched.
+- **A search ends after a million hits, or 512 MiB of them** (with their
+  paths and details), on disk as in archives, since the dialog keeps them
+  all. It then says "the first ... found", and a panel fed with them
+  "first ... of ...". A narrower mask finds the rest.
+- **Archives are searched one at a time, after all folders,** so results
+  from them come last.
 
 ## FR-OPS-01: what a copy or move does not carry over, and says so
 

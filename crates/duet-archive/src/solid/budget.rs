@@ -18,6 +18,11 @@
 //! mount: in the decoders' they would starve every read. One of up to
 //! [`SMALL_LIST`] is always let in, full or not (and counted): an ordinary
 //! archive opens whatever the others hold.
+//!
+//! Mounts of a background table (`MountOptions::background`: a search
+//! through archives) take nothing of either. They have [`BACKGROUND`] and
+//! [`BACKGROUND_LISTS`] on top of the table above, and what needs more than
+//! that is refused at once, larger ones included.
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +76,8 @@ struct GateState {
 /// when nothing else is.
 struct Gate {
     limit: u64,
+    /// Not even then.
+    strict: bool,
     state: Mutex<GateState>,
     cv: Condvar,
 }
@@ -79,6 +86,7 @@ impl Gate {
     fn new(limit: u64) -> Self {
         Gate {
             limit,
+            strict: false,
             state: Mutex::default(),
             cv: Condvar::new(),
         }
@@ -90,12 +98,25 @@ impl Gate {
 
     /// Whether a holder of `held` bytes may have `more`.
     fn fits(&self, st: &GateState, held: u64, more: u64) -> bool {
-        st.used <= held || st.used.saturating_add(more) <= self.limit
+        (st.used <= held && !self.strict) || st.used.saturating_add(more) <= self.limit
+    }
+
+    fn never_fits(&self, n: u64) -> bool {
+        self.strict && n > self.limit
     }
 
     fn add(st: &mut GateState, n: u64) {
         st.used += n;
         st.peak = st.peak.max(st.used);
+    }
+
+    /// For the message that there is no room for `n`: what others use, if
+    /// that is why.
+    fn in_use(&self, n: u64, used: u64) -> String {
+        if self.never_fits(n) {
+            return String::new();
+        }
+        format!(", {} of which are in use", used.div_ceil(1 << 20))
     }
 
     /// `more` bytes for a holder of `held`, if they are there.
@@ -138,6 +159,9 @@ pub struct Process {
     mounts: Mutex<Vec<Weak<MemBudget>>>,
 }
 
+/// Goes up with that of every [`Process`].
+static MOVES: AtomicU64 = AtomicU64::new(0);
+
 static DECODERS: LazyLock<Arc<Process>> =
     LazyLock::new(|| Arc::new(Process::new(768 << 20, 1152 << 20, 288 << 20, 0)));
 
@@ -147,7 +171,27 @@ const SMALL_LIST: u64 = 8 << 20;
 static INDEXES: LazyLock<Arc<Process>> =
     LazyLock::new(|| Arc::new(Process::new(192 << 20, 832 << 20, 64 << 20, SMALL_LIST)));
 
+/// Decoder memory for all background mounts together: what counts as an
+/// ordinary archive, so one compressed with `7z -mx=9` or `xz -9e` is read.
+pub const BACKGROUND: u64 = 288 << 20;
+
+/// And for their lists of files: some 900,000 of them.
+pub const BACKGROUND_LISTS: u64 = 256 << 20;
+
+static BACKGROUND_DECODERS: LazyLock<Arc<Process>> =
+    LazyLock::new(|| Arc::new(Process::background(BACKGROUND)));
+
+static BACKGROUND_INDEXES: LazyLock<Arc<Process>> =
+    LazyLock::new(|| Arc::new(Process::background(BACKGROUND_LISTS)));
+
 impl Process {
+    /// One lane, and nothing gets by its limit.
+    fn background(limit: u64) -> Self {
+        let mut process = Self::new(limit, 0, u64::MAX, 0);
+        process.small.strict = true;
+        process
+    }
+
     fn new(small: u64, large: u64, large_from: u64, always: u64) -> Self {
         Process {
             small: Gate::new(small),
@@ -221,9 +265,20 @@ impl std::fmt::Debug for MemBudget {
 }
 
 impl MemBudget {
-    /// A mount's budget of `limit` bytes within the program's.
+    /// A mount's budget of `limit` bytes within the program's; `background`
+    /// as in the mount's `MountOptions`.
+    pub fn for_mount(limit: u64, background: bool) -> Arc<Self> {
+        let process = match background {
+            true => &BACKGROUND_DECODERS,
+            false => &DECODERS,
+        };
+        Self::within(limit, LazyLock::force(process).clone())
+    }
+
+    /// Only for tests: a format says whom its mount is for.
+    #[cfg(test)]
     pub fn new(limit: u64) -> Arc<Self> {
-        Self::within(limit, DECODERS.clone())
+        Self::for_mount(limit, false)
     }
 
     fn within(limit: u64, process: Arc<Process>) -> Arc<Self> {
@@ -236,6 +291,11 @@ impl MemBudget {
         });
         budget.process.mounts().push(Arc::downgrade(&budget));
         budget
+    }
+
+    #[cfg(any(test, feature = "rar"))]
+    pub fn is_background(&self) -> bool {
+        Arc::ptr_eq(&self.process, LazyLock::force(&BACKGROUND_DECODERS))
     }
 
     /// What frees charged memory not in use: it ends one idle decoder among
@@ -300,11 +360,14 @@ impl MemBudget {
     pub fn moved(&self) {
         self.moves.fetch_add(1, Ordering::Relaxed);
         self.process.moves.fetch_add(1, Ordering::Relaxed);
+        MOVES.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Changes when anybody in the program got on.
-    pub fn moves(&self) -> u64 {
-        self.process.moves.load(Ordering::Relaxed)
+    /// Changes when anybody got on, in a background mount or another: for
+    /// what they share.
+    #[cfg(feature = "rar")]
+    pub fn moves_of_all() -> u64 {
+        MOVES.load(Ordering::Relaxed)
     }
 
     fn charge_until(
@@ -328,6 +391,10 @@ impl MemBudget {
         let cancelled =
             || cancelled.is_some_and(|c| c()) || self.cancelled.get().is_some_and(|c| c());
         let lane = self.process.lane(n);
+        if lane.never_fits(n) {
+            // Neither waiting nor ending an idle decoder makes room for it.
+            return Err(self.failure(n, &Full::Program(lane.state().used)).io());
+        }
         while let Err(full) = self.take(n) {
             if cancelled() {
                 return Err(abandoned());
@@ -344,7 +411,7 @@ impl MemBudget {
             if let Some(patience) = patience {
                 let now = match full {
                     Full::Mount(_) => (true, self.moves.load(Ordering::Relaxed)),
-                    Full::Program(_) => (false, self.moves()),
+                    Full::Program(_) => (false, self.process.moves.load(Ordering::Relaxed)),
                 };
                 if seen != Some(now) {
                     (seen, until) = (Some(now), Instant::now() + patience);
@@ -371,6 +438,13 @@ impl MemBudget {
                  Duet allows for one archive. Try again when they are done",
                 used >> 20,
                 self.limit() >> 20
+            ),
+            Full::Program(used) if self.process.lane(n).strict => format!(
+                "unpacking this takes {} MiB of memory, and a search through archives may use \
+                 {} MiB{}",
+                n.div_ceil(1 << 20),
+                self.process.lane(n).limit >> 20,
+                self.process.lane(n).in_use(n, *used)
             ),
             Full::Program(used) => format!(
                 "unpacking this takes {} MiB of memory, and the open archives together are \
@@ -439,17 +513,31 @@ impl std::fmt::Debug for IndexCharge {
 
 impl Default for IndexCharge {
     fn default() -> Self {
-        Self::within(INDEXES.clone())
+        Self::for_mount(false)
     }
 }
 
 impl IndexCharge {
+    /// `background` as in the mount's `MountOptions`.
+    pub fn for_mount(background: bool) -> Self {
+        let process = match background {
+            true => &BACKGROUND_INDEXES,
+            false => &INDEXES,
+        };
+        Self::within(LazyLock::force(process).clone())
+    }
+
     fn within(process: Arc<Process>) -> Self {
         IndexCharge { process, n: 0 }
     }
 
     pub fn bytes(&self) -> u64 {
         self.n
+    }
+
+    #[cfg(all(test, feature = "sevenz"))]
+    pub fn is_background(&self) -> bool {
+        Arc::ptr_eq(&self.process, LazyLock::force(&BACKGROUND_INDEXES))
     }
 
     /// Makes it `n` bytes. On failure it stays as it was.
@@ -478,6 +566,15 @@ impl IndexCharge {
 
     /// `mine`: what this one holds in `lane`.
     fn full(n: u64, lane: &Gate, mine: u64) -> NoMemory {
+        if lane.strict {
+            return NoMemory(format!(
+                "its list of files takes {} MiB of memory or more, and a search through archives \
+                 may use {} MiB for that{}",
+                n.div_ceil(1 << 20),
+                lane.limit >> 20,
+                lane.in_use(n, lane.state().used.saturating_sub(mine))
+            ));
+        }
         NoMemory(format!(
             "its list of files takes {} MiB of memory or more, and those of other open archives \
              are using {} of the {} MiB Duet allows for all of them together. Close one and try \
@@ -540,6 +637,58 @@ mod tests {
         drop((huge, small, other));
         assert_eq!(used(&p), (0, 0));
         assert!(now(&mounts[1], 30).is_ok());
+    }
+
+    fn e_text(b: &Arc<MemBudget>, n: u64) -> String {
+        b.charge_until(n * MIB, Instant::now(), None)
+            .unwrap_err()
+            .to_string()
+    }
+
+    /// Whatever a search takes, a panel finds as much as before; and it
+    /// never takes more than its own share, not even for one large archive.
+    #[test]
+    fn background_mounts_have_a_budget_of_their_own() {
+        let p = Arc::new(Process::background(100 * MIB));
+        let mount = MemBudget::within(1000 * MIB, p.clone());
+        let e = mount.charge(101 * MIB, None).unwrap_err();
+        assert!(NoMemory::is(&e));
+        assert!(e.to_string().contains("101 MiB"), "{e}");
+        assert!(e.to_string().contains("may use 100 MiB"), "{e}");
+        // Nor is patience of use.
+        let begun = Instant::now();
+        let patience = Duration::from_secs(60);
+        let e = mount.charge_patiently(101 * MIB, patience, &|| begun.elapsed() > patience / 4);
+        assert!(NoMemory::is(&e.unwrap_err()));
+        assert_eq!(mount.used(), 0);
+        assert!(!e_text(&mount, 101).contains("in use"));
+        let all = now(&mount, 100).unwrap();
+        let e = e_text(&mount, 1);
+        assert!(e.contains("takes 1 MiB"), "{e}");
+        assert!(e.contains("100 MiB, 100 of which are in use"), "{e}");
+        drop(all);
+        // Nothing is ended for one that never fits.
+        let warm = idle(&p, &[60]);
+        assert!(!e_text(&mount, 101).contains("in use"));
+        assert_eq!(warm.used(), 60 * MIB);
+        assert!(mount.charge(50 * MIB, None).is_ok());
+        assert_eq!(warm.used(), 0);
+
+        let mut list = IndexCharge::within(p.clone());
+        let e = list.set(101 * MIB).unwrap_err();
+        assert!(e.to_string().contains("may use 100 MiB"), "{e}");
+        list.set(60 * MIB).unwrap();
+        let mut other = IndexCharge::within(p.clone());
+        let e = other.set(41 * MIB).unwrap_err().to_string();
+        assert!(
+            e.contains("100 MiB for that, 60 of which are in use"),
+            "{e}"
+        );
+        other.set(30 * MIB).unwrap();
+        let e = other.set(50 * MIB).unwrap_err().to_string();
+        assert!(e.contains("60 of which are in use"), "its own: {e}");
+        let e = other.set(101 * MIB).unwrap_err().to_string();
+        assert!(!e.contains("in use"), "{e}");
     }
 
     #[test]
