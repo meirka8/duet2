@@ -185,8 +185,24 @@ impl Tail {
 /// earlier (`Enter passphrase for key 'k':`). `[sudo] …:` is `sudo`'s in
 /// any language. Colours and other escape sequences don't count.
 pub fn is_secret_prompt(prompt: &str) -> bool {
+    in_either_reading(prompt, asks_in_words)
+}
+
+/// Whether an output line says that a secret was asked for, or could not be:
+/// a prompt left behind (`Password:`), or any message of `sudo` or `doas`,
+/// whatever its language. Lines that only mention a password don't count.
+fn is_missed_secret_prompt(line: &str) -> bool {
+    in_either_reading(line, |line| {
+        let line = line.trim();
+        (line.ends_with(':') && asks_in_words(line))
+            || line.starts_with("sudo:")
+            || line.starts_with("doas:")
+    })
+}
+
+/// [`is_secret_prompt`] for plain text.
+fn asks_in_words(prompt: &str) -> bool {
     const WORDS: [&str; 4] = ["password", "passphrase", "pin", "token"];
-    let prompt = without_escapes(prompt);
     let trimmed = prompt.trim_end();
     let colon = trimmed.ends_with(':');
     let lower = trimmed.trim_end_matches(':').trim_end().to_lowercase();
@@ -204,50 +220,83 @@ pub fn is_secret_prompt(prompt: &str) -> bool {
     }
 }
 
-/// `text` without terminal escape sequences and other control characters: a
-/// coloured `Password:` is one too.
-fn without_escapes(text: &str) -> String {
+/// `judge` of `text` as a terminal would show it. An escape sequence or
+/// another control character may stand inside a word (a colour) or between
+/// two (moving the cursor): it is left out in one reading, a blank in the
+/// other.
+fn in_either_reading(text: &str, judge: impl Fn(&str) -> bool) -> bool {
+    if !text.contains(char::is_control) {
+        return judge(text);
+    }
+    judge(&without_escapes(text, "")) || judge(&without_escapes(text, " "))
+}
+
+/// `text` with `gap` for each escape sequence and control character; a
+/// backspace takes the character before it away.
+fn without_escapes(text: &str, gap: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            if !c.is_control() || c == '\t' {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        rest = match c {
+            '\x1b' => after_escape(after),
+            '\u{9b}' => after_csi(after),
+            '\x08' => {
+                out.pop();
+                rest = after;
+                continue;
+            }
+            c if c == '\t' || !c.is_control() => {
                 out.push(c);
+                rest = after;
+                continue;
             }
-            continue;
-        }
-        match chars.next() {
-            // CSI (colours, cursor): up to its final byte.
-            Some('[') => {
-                chars.by_ref().find(|c| ('\x40'..='\x7e').contains(c));
-            }
-            // OSC and the like (titles, links): up to BEL or ESC \.
-            Some(']' | 'P' | '_' | '^' | 'X') => {
-                while let Some(c) = chars.next() {
-                    if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
-                        break;
-                    }
-                }
-            }
-            // A character set takes one more; the rest is two characters.
-            Some(' '..='/') => {
-                chars.next();
-            }
-            _ => {}
-        }
+            _ => after,
+        };
+        out.push_str(gap);
     }
     out
 }
 
-/// Whether an output line says that a secret was asked for, or could not be:
-/// a prompt left behind (`Password:`), or any message of `sudo` or `doas`,
-/// whatever its language. Lines that only mention a password don't count.
-fn is_missed_secret_prompt(line: &str) -> bool {
-    let line = without_escapes(line);
-    let line = line.trim();
-    (line.ends_with(':') && is_secret_prompt(line))
-        || line.starts_with("sudo:")
-        || line.starts_with("doas:")
+/// What follows the escape sequence whose ESC came just before `text`. An
+/// ESC inside one starts the next.
+fn after_escape(text: &str) -> &str {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some('[') => after_csi(chars.as_str()),
+        // OSC and the like (titles, links): up to BEL, ST or ESC \. One that
+        // doesn't end hides nothing: only its start is dropped.
+        Some(']' | 'P' | '_' | '^' | 'X') => {
+            let body = chars.as_str();
+            match body.find(['\x07', '\u{9c}', '\x1b']) {
+                Some(end) => {
+                    let end = &body[end..];
+                    end.strip_prefix("\x1b\\")
+                        .or_else(|| end.strip_prefix(['\x07', '\u{9c}']))
+                        .unwrap_or(body)
+                }
+                None => body,
+            }
+        }
+        // A character set and the like: one more character.
+        Some(' '..='/') => {
+            let end = text.trim_start_matches(|c| (' '..='/').contains(&c));
+            end.strip_prefix(|c| c != '\x1b').unwrap_or(end)
+        }
+        Some('\x1b') | None => text,
+        Some(_) => chars.as_str(),
+    }
+}
+
+/// What follows a CSI sequence (colours, cursor): it goes up to its final
+/// character.
+fn after_csi(text: &str) -> &str {
+    match text.find(|c| ('@'..='~').contains(&c) || c == '\x1b') {
+        Some(end) => text[end..]
+            .strip_prefix(|c| c != '\x1b')
+            .unwrap_or(&text[end..]),
+        None => "",
+    }
 }
 
 /// Whether `bytes`, a line `ended` by a line break or not yet, asks for a

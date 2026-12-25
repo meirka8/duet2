@@ -1862,12 +1862,15 @@ impl CommandLineState {
 
     /// Ctrl+D in the field while a command runs: end of its input.
     pub(crate) fn end_input(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(control) = self.control.as_ref() else {
+        if self.control.is_none() {
             return false;
-        };
-        control.close_input();
+        }
+        // First the prompt: a quick command's next output would join it.
         self.finish_partial();
         self.push_output_line(SharedString::new_static("^D"));
+        if let Some(control) = self.control.as_ref() {
+            control.close_input();
+        }
         cx.notify();
         true
     }
@@ -2417,6 +2420,18 @@ mod tests {
             "\u{1b}[1;33mEnter PIN\u{1b}[m",
             "\u{1b}]0;title\u{7}\u{1b}(B[sudo] Kennwort f\u{fc}r ich:\u{1b}[K",
             "\u{1b}]8;;http://x\u{1b}\\API\u{1b}]8;;\u{1b}\\ token",
+            "\u{1b}]8;;http://x\u{9c}Password\u{1b}]8;;\u{9c}:",
+            "Pass\u{1b}[1mword:\u{1b}[",
+            // A sequence that never ends, or stands where a blank would.
+            "\u{1b}]0;title Password:",
+            "\u{1b}]0;title \u{1b}[1mPassword:",
+            "done\u{7}Password:",
+            "ok\u{1b}[1GPassword:",
+            // Bold by overstriking, 8-bit sequences, one cut off by the next.
+            "P\u{8}Pa\u{8}as\u{8}ss\u{8}sw\u{8}wo\u{8}or\u{8}rd\u{8}d:",
+            "\u{9b}1mPassword:\u{9b}m",
+            "\u{1b}\u{1b}[1mPassword:",
+            "\u{1b}[1\u{1b}[1mPassword:",
         ] {
             assert!(is_secret_prompt(prompt), "{prompt:?}");
         }
