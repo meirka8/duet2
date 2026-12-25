@@ -573,16 +573,21 @@ fn a_mode_that_makes_no_sense_is_refused(cx: &mut TestAppContext) {
                 ["attributes"],
                 "several: {several}"
             );
+            assert_eq!(told(&workspace, vcx), Vec::<String>::new());
             assert_eq!(
-                told(&workspace, vcx),
-                [
+                dialog.update(vcx, |d, _| d.planning().failure().map(str::to_string)),
+                Some(
                     "\u{201c}rwxr-xr\u{201d} isn't a valid symbolic permission value (nine \
                      characters, e.g. rwxr-xr-x)."
-                ]
+                        .to_string()
+                )
             );
             assert_eq!(jobs(&workspace, vcx), usize::from(several));
 
             mode(vcx, "rwxr-x---");
+            vcx.run_until_parked();
+            assert!(dialog.update(vcx, |d, _| d.planning().failure().is_none()));
+            vcx.executor().advance_clock(Duration::from_millis(310));
             vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
             wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
             wait_until(vcx, |_| {
@@ -781,7 +786,10 @@ fn permissions_that_were_not_edited_stay_as_they_are(cx: &mut TestAppContext) {
         told(&workspace, vcx);
         vcx.dispatch_action(enter.clone());
         assert_eq!(dialogs(&workspace, vcx), ["attributes"]);
-        assert!(told(&workspace, vcx)[0].starts_with("Nothing was edited"));
+        let said = dialog.update(vcx, |d, _| d.planning().failure().map(str::to_string));
+        assert!(said.unwrap().starts_with("Nothing was edited"));
+        assert_eq!(told(&workspace, vcx), Vec::<String>::new());
+        vcx.executor().advance_clock(Duration::from_millis(310));
         assert_eq!(jobs(&workspace, vcx), 0);
 
         dialog.update_in(vcx, |d, window, cx| {
@@ -811,15 +819,16 @@ fn permissions_that_were_not_edited_stay_as_they_are(cx: &mut TestAppContext) {
             let dialog = open(vcx);
             let value = dialog.read_with(vcx, |d, cx| d.mode_octal_value(cx));
             assert_eq!(value, shown);
-            told(&workspace, vcx);
             vcx.dispatch_action(enter.clone());
-            let advice = told(&workspace, vcx).remove(0);
+            let advice = dialog.update(vcx, |d, _| d.planning().failure().map(str::to_string));
+            let advice = advice.unwrap();
             let typed = advice.split("type ").nth(1).unwrap();
             let typed = typed.split(' ').next().unwrap();
             assert_eq!(typed, format!("0{shown}"), "{advice}");
             dialog.update_in(vcx, |d, window, cx| {
                 d.set_mode_octal_value(typed, window, cx)
             });
+            vcx.executor().advance_clock(Duration::from_millis(310));
             vcx.dispatch_action(enter.clone());
             wait_until(vcx, |vcx| {
                 mode(&secret) == bits && dialogs(&workspace, vcx).is_empty()

@@ -315,7 +315,7 @@ impl FileTable {
         let root = self.local_dir().map(Path::to_path_buf);
         let delegate = self.state.read(cx).delegate();
         let since = delegate.listed_since;
-        let jobs = root.map(|root| OwnJobs::since(since, &root, cx));
+        let jobs = root.map(|root| OwnJobs::since(since, &root, self.state.entity_id(), cx));
         let mut selected = if keep_selection {
             delegate.selected_names()
         } else {
@@ -498,7 +498,7 @@ impl FileTable {
         if !self.is_last_chunk(chunk) || !asks {
             return None;
         }
-        let jobs = OwnJobs::since(since, self.local_dir()?, cx);
+        let jobs = OwnJobs::since(since, self.local_dir()?, self.state.entity_id(), cx);
         Some((jobs, self.tokio_handle.clone()))
     }
 
@@ -1038,6 +1038,7 @@ mod tests {
             generation: 0,
             jump_match: None,
             filter_match_count: None,
+            before: None,
         });
         delegate.apply_quick_search();
         let more = [

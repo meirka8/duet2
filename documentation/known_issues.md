@@ -1969,8 +1969,8 @@ does not do:
   works on either of them (Duet says why). Enter on such a search result leaves the cursor on no
   file when several look the same.
 - **A folder whose path is not valid UTF-8** can't be added to the
-  hotlist or copied or inserted as text, and while a tab is on one, the
-  session (all tabs of both panels) is not saved.
+  hotlist or copied or inserted as text, and a tab on one comes back after a
+  restart in the nearest folder above it whose path is.
 - **Not refreshed live:** the Tree view's own directory tree, a fed search
   listing (it is not the directory's listing; F2 re-stats its entries),
   and hidden tabs (each compares what it shows with the disk when shown
@@ -1990,8 +1990,12 @@ or views or opens the file; if the lost file comes back before that, the
 cursor goes back to it. The same when all the marked files are gone: F8 would
 then be about the file under the cursor. After the user's own delete or move
 there is no question, and after Shift+F6 the cursor stays on the renamed
-file. What that leaves:
+file. A delete or move started from the other panel counts as another
+program's in this one. The quick filter puts the cursor on the first name that
+matches, or on nothing; Esc brings it back. What that leaves:
 
+- **A job that is not started from one panel** (a paste, Shift+F6, "Re-run
+  failed and skipped") counts as the user's own in both.
 - **A job that failed or was cancelled part of the way asks once more than
   needed.** Its files do not count as removed by the user, not even those it
   did remove, unless the panel saw them go while the job was still running.
@@ -2015,7 +2019,8 @@ file. What that leaves:
   (Alt+Left, Alt+Right, going up and a reopened tab do know the file: F8
   asks if another one has its place, or if it is gone.)
 - **Back from search results or a branch view** the cursor is on the folder
-  the file was in, and F8 asks before it deletes the whole of it. The same
+  the file was in, and F8 asks before it deletes the whole of it, however
+  one gets out (Alt+Left, up, a path, `cd`). The same
   for an archive the tab was inside at the last start. Backspace out of an
   archive or a folder leads onto it as ever, and F8 is about it.
 - **A folder returned to asks once more than needed** when the user's own
@@ -2080,7 +2085,9 @@ compared. The panel uses the same rule. What is left:
   the old job's steps again. A paste of files cut in Duet compares and moves
   nothing if one was replaced: then none of them is cut any more. It does not
   compare if something else was copied since and the cut was picked again
-  from a clipboard manager.
+  from a clipboard manager. After such a refusal the cut is taken off the
+  clipboard; that is so too if another program has cut exactly the same
+  paths in the meantime, since the clipboard then says the same.
 - Reading the clipboard of another program has no time limit: while a
   program that owns it does not answer, Ctrl+V waits for it.
 - Of a selected folder only the folder itself is compared, not its contents.
