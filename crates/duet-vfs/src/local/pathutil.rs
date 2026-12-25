@@ -35,6 +35,24 @@ pub fn local_path(p: &VPath) -> Result<PathBuf> {
     Ok(PathBuf::from(p.inner().as_str()))
 }
 
+/// Whether the local folders `a` and `b` are one, told by their paths alone,
+/// for a drive that does not number its files. They are if they have one path
+/// once every symlink is resolved, and are not if those paths are on one mount
+/// and differ in more than case. `None`: it cannot be told (a folder can be at
+/// two paths of different mounts, by a bind mount). Blocks on the filesystem.
+pub fn same_folder(a: &VPath, b: &VPath) -> Option<bool> {
+    super::guard::assert_not_ui_thread();
+    let real = |p: &VPath| std::fs::canonicalize(local_path(p).ok()?).ok();
+    let (a, b) = (real(a)?, real(b)?);
+    if a == b {
+        return Some(true);
+    }
+    let mount = |p: &PathBuf| super::statx::device_of(rustix::fs::CWD, p).ok()?.1;
+    let folded = |p: &PathBuf| Some(p.to_str()?.to_lowercase());
+    let two = mount(&a)? == mount(&b)? && folded(&a)? != folded(&b)?;
+    two.then_some(false)
+}
+
 /// [`local_path`]'s refusal alone, for a call that must refuse a foreign
 /// path before it does (or declines) anything else.
 ///
@@ -147,6 +165,31 @@ mod tests {
     fn local_path_maps_local_vpath_directly() {
         let vp = VPath::local(UnixPathBuf::new("/a/b/c").unwrap());
         assert_eq!(local_path(&vp).unwrap(), PathBuf::from("/a/b/c"));
+    }
+
+    #[test]
+    fn folders_are_told_apart_only_if_their_paths_prove_it() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| {
+            let path = temp.path().join(name);
+            VPath::local(UnixPathBuf::new(path.to_str().unwrap()).unwrap())
+        };
+        for name in ["a", "A", "b"] {
+            std::fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink("a", temp.path().join("link")).unwrap();
+        // (Before Linux 5.8 there is no mount id, and so no proof.)
+        let known = super::super::statx::device_of(rustix::fs::CWD, temp.path())
+            .unwrap()
+            .1
+            .is_some();
+        let two = known.then_some(false);
+        assert_eq!(same_folder(&at("a"), &at("b")), two);
+        assert_eq!(same_folder(&at("a"), &at("link")), Some(true));
+        assert_eq!(same_folder(&at("a"), &at("A")), None);
+        assert_eq!(same_folder(&at("a"), &at("missing")), None);
+        let proc = VPath::local(UnixPathBuf::new("/proc").unwrap());
+        assert_eq!(same_folder(&at("a"), &proc), None);
     }
 
     #[test]

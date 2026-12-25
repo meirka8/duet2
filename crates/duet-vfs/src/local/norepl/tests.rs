@@ -651,6 +651,28 @@ fn a_new_name_replaced_meanwhile_costs_nothing() {
     assert_eq!((f.at("from"), f.at("to")), (Some(1), Some(70)));
 }
 
+/// A driver whose numbers stop telling files apart once Duet has relied on
+/// them: the file ends up with both names, and that is an error, not "the
+/// new name is taken" and not a success.
+#[test]
+fn numbers_that_stop_telling_are_noticed_and_said() {
+    for set_aside in [Ok(()), Err(Errno::NAMETOOLONG)] {
+        let f = Fake {
+            own_numbers: true,
+            set_aside,
+            ..Fake::new()
+        };
+        let known = Known::new();
+        known.learn(Some(7), |links| links.numbers = Some(true));
+        let r = run(&f, &known);
+        assert_eq!(r, Err(Failed::BothNames(Errno::EXIST)), "{set_aside:?}");
+        assert!(f.at("from").is_some() && f.at("to").is_some());
+        assert_eq!(f.at("aside"), None);
+        // The next file there is renamed without a link.
+        assert_eq!(known.get(Some(7)).numbers, Some(false));
+    }
+}
+
 #[test]
 fn a_set_aside_name_is_recognised_for_its_own_file_only() {
     let mut name = partial_sibling_name("a-b.txt".as_ref());

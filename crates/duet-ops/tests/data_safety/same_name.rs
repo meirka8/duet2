@@ -73,6 +73,8 @@ pub struct FoldCaseFs {
     pub number_apart: bool,
     /// `stat` numbers all files alike.
     pub one_number: bool,
+    /// `stat` has no number for a path that ends so ("": for any).
+    pub no_number: Option<&'static str>,
     /// Right after the first rename another program saves a file of the same
     /// size at the old name.
     pub saved_after: bool,
@@ -163,6 +165,12 @@ impl FoldCaseFs {
             let name = blake3::hash(p.inner().as_str().as_bytes());
             let first = name.as_bytes().first_chunk().unwrap();
             meta.ino = Some(u64::from_le_bytes(*first));
+        }
+        if self
+            .no_number
+            .is_some_and(|end| p.inner().as_str().ends_with(end))
+        {
+            meta.ino = None;
         }
         let after = self.renumber_after_renames.unwrap_or(usize::MAX);
         if self.renames.load(std::sync::atomic::Ordering::SeqCst) >= after
@@ -2870,6 +2878,82 @@ fn a_sidecar_that_another_job_has_used_stays() {
             assert!(found, "another file: {another}, {}", path.display());
         }
     }
+}
+
+/// Onto itself through a symlink on another drive, where the driver has no
+/// numbers: the source would be copied over itself and then removed.
+#[test]
+fn a_file_without_a_number_is_not_moved_onto_itself() {
+    use duet_ops::PlannerError;
+
+    let world = World::with_second_device();
+    let (dir, other) = (world.root.join("dir"), world.root.join("other"));
+    write_file(&dir.join("f"), b"the only copy");
+    write_file(&other.join("f"), b"old");
+    let link = |name: &str, to: &Path| {
+        let at = world.far().join(name);
+        std::os::unix::fs::symlink(to, &at).unwrap();
+        at
+    };
+    let fs = FoldCaseFs {
+        no_number: Some(""),
+        ..FoldCaseFs::default()
+    };
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let sources = [vp(&dir.join("f"))];
+    let cancel = CancelToken::new();
+    for to in [dir.clone(), link("same", &dir)] {
+        let moved = block_on(plan_move(&fs, &sources, &vp(&to), options, &cancel));
+        let copied = block_on(plan_copy(&fs, &sources, &vp(&to), options, &cancel));
+        for plan in [moved, copied] {
+            assert!(
+                matches!(plan, Err(PlannerError::SameFile { .. })),
+                "{plan:?}"
+            );
+        }
+    }
+    // Another file of that name is still overwritten as asked.
+    let to = link("another", &other);
+    let plan = block_on(plan_move(&fs, &sources, &vp(&to), options, &cancel)).unwrap();
+    let job = crate::harness::run_job(Arc::new(fs), &world.state, 1, JobKind::Move, plan, 1);
+    assert!(job.errors.is_empty() && job.skipped.is_empty(), "{job:?}");
+    assert_eq!(std::fs::read(other.join("f")).unwrap(), b"the only copy");
+    assert!(!dir.join("f").exists());
+}
+
+/// The job's own output, whose number is missing when it is looked at again:
+/// no number does not make it another file.
+#[test]
+fn an_output_without_a_number_is_still_the_jobs_own() {
+    let world = World::new();
+    let sources = [
+        world.root.join("a/README.md"),
+        world.root.join("b/readme.md"),
+    ];
+    write_file(&sources[0], b"one");
+    write_file(&sources[1], b"two");
+    let to = world.root.join(NOCASE);
+    std::fs::create_dir(&to).unwrap();
+    let fs = Arc::new(FoldCaseFs {
+        number_apart: true,
+        no_number: Some("/README.md"),
+        no_exchange: true,
+        ..FoldCaseFs::default()
+    });
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let sources = sources.map(|s| vp(&s));
+    let cancel = CancelToken::new();
+    let plan = block_on(plan_move(&*fs, &sources, &vp(&to), options, &cancel)).unwrap();
+    let job = crate::harness::run_job(fs, &world.state, 1, JobKind::Move, plan, 1);
+    assert_eq!(job.errors.len() + job.skipped.len(), 1, "{job:?}");
+    assert_eq!(std::fs::read(real(&sources[1])).unwrap(), b"two");
+    assert_eq!(std::fs::read(to.join("readme.md")).unwrap(), b"one");
 }
 
 /// A driver that numbers all files alike: two files are not one, nor is the

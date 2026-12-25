@@ -292,7 +292,8 @@ mod cases {
         assert_eq!(std::fs::read(dir.join("c")).unwrap(), b"a");
         assert_eq!(std::fs::read(dir.join("folder 2/x")).unwrap(), b"x");
         for from in ["c", "folder 2"] {
-            assert_eq!(rename(from, "b").skipped.len(), 1, "{from}");
+            let report = rename(from, "b");
+            assert_eq!(report.skipped.len(), 1, "{from}: {report:?}");
             assert!(dir.join(from).exists());
             assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"b");
         }

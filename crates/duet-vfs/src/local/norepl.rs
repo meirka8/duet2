@@ -39,7 +39,10 @@
 //! empty files of its own ([`SCRATCH`]): one, a link to it, and another. If
 //! the first two do not have one number, or the third has it as well, files
 //! are renamed by 2 there. Only a staging file is linked all the same: its
-//! old name is Duet's alone and goes without a look.
+//! old name is Duet's alone and goes without a look. If the file to remove
+//! then does not seem to be the one that was linked, it is looked at again:
+//! where the numbers have stopped telling, it probably is, and is left under
+//! both names, with an error that says so.
 //!
 //! **Durability**: nothing is flushed. After a power cut a file renamed by 1
 //! can have both names or, where the driver keeps no journal (ntfs-3g), none,
@@ -313,7 +316,7 @@ fn run(fs: &impl Calls, known: &Known) -> std::result::Result<(), Failed> {
             _ => {
                 // T-10.2.1 crash point: the entry has both names.
                 crate::failpoint::hit("vfs.rename.linked", 0);
-                return remove_old_name(fs, &source);
+                return remove_old_name(fs, &source, known);
             }
         }
     }
@@ -353,7 +356,11 @@ fn while_replaced(
 
 /// The second half of a rename by link: `source` was at the old name before
 /// it, and whatever was there at the link has the new name as well.
-fn remove_old_name(fs: &impl Calls, source: &Source) -> std::result::Result<(), Failed> {
+fn remove_old_name(
+    fs: &impl Calls,
+    source: &Source,
+    known: &Known,
+) -> std::result::Result<(), Failed> {
     if fs.is_staged() {
         return match fs.unlink() {
             Ok(()) | Err(Errno::NOENT) => Ok(()),
@@ -367,19 +374,29 @@ fn remove_old_name(fs: &impl Calls, source: &Source) -> std::result::Result<(), 
         Err(Errno::NOENT) => return Err(Errno::NOENT.into()),
         Err(e) => return Err(Failed::BothNames(e)),
     };
+    let gone = std::cell::Cell::new(false);
     let aside = while_replaced(
         || fs.set_aside(),
         || match fs.source() {
             // Gone, or another file: the old name is not ours any more.
-            Err(Errno::NOENT) => Ok(false),
+            Err(Errno::NOENT) => {
+                gone.set(true);
+                Ok(false)
+            }
             Ok(now) => Ok(now.id() == linked),
             Err(_) => Ok(true),
         },
     );
-    let Some(aside) = aside? else { return Ok(()) };
+    let Some(aside) = aside? else {
+        return if gone.get() {
+            Ok(())
+        } else {
+            not_ours(fs, source, known)
+        };
+    };
     match aside {
         Ok(()) => {}
-        Err(Errno::NAMETOOLONG) => return unlink_old(fs, linked),
+        Err(Errno::NAMETOOLONG) => return unlink_old(fs, linked, source, known),
         Err(e @ (Errno::PERM | Errno::ACCESS)) => return Err(undo_link(fs, linked, e)),
         Err(e) => return Err(Failed::BothNames(e)),
     }
@@ -397,6 +414,9 @@ fn remove_old_name(fs: &impl Calls, source: &Source) -> std::result::Result<(), 
             Ok(()) | Err(Errno::NOENT) => {}
             Err(e) => return Err(Failed::Aside(e)),
         }
+    }
+    if aside != linked {
+        not_ours(fs, source, known)?;
     }
     if aside == source.id() && aside != linked {
         // The new name is not ours any more, and the file is where it was.
@@ -417,6 +437,19 @@ fn numbers_tell_files(fs: &impl Calls, source: &Source, known: &Known) -> bool {
     };
     known.learn(source.mount, |links| links.numbers = Some(answer));
     answer
+}
+
+/// What is at the old name is another file than the one that was linked, by
+/// its number, and stays. An error if the numbers no longer tell files apart:
+/// then it can be the same one, under two names.
+fn not_ours(fs: &impl Calls, source: &Source, known: &Known) -> std::result::Result<(), Failed> {
+    match fs.numbers_tell_files() {
+        Ok(false) => {
+            known.learn(source.mount, |links| links.numbers = Some(false));
+            Err(Failed::BothNames(Errno::EXIST))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Gives what was set aside its old name again, without replacing. Whether
@@ -440,10 +473,16 @@ fn give_back(fs: &impl Calls) -> std::result::Result<bool, Errno> {
 }
 
 /// Removes the old name where it is, if `linked` is still there.
-fn unlink_old(fs: &impl Calls, linked: Id) -> std::result::Result<(), Failed> {
+fn unlink_old(
+    fs: &impl Calls,
+    linked: Id,
+    source: &Source,
+    known: &Known,
+) -> std::result::Result<(), Failed> {
     match fs.source() {
         Ok(now) if now.id() == linked => {}
-        Ok(_) | Err(Errno::NOENT) => return Ok(()),
+        Ok(_) => return not_ours(fs, source, known),
+        Err(Errno::NOENT) => return Ok(()),
         Err(e) => return Err(Failed::BothNames(e)),
     }
     match fs.unlink() {

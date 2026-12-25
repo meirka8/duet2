@@ -592,7 +592,12 @@ source: the only copy.
 **Now:** the planner compares each top-level source's `(dev, ino)` with
 its destination's and refuses the whole plan with "… are the same file;
 nothing can be copied or moved onto itself" (the dialog stays open), as
-Total Commander does. What this changes and what is left:
+Total Commander does. On a drive that does not number its files (inode number
+0, some FUSE drivers) the folders decide, with every symlink resolved. Where
+they cannot be told apart either (two paths that differ only in case, or on
+different mounts of one drive), the plan is refused with "it cannot be told
+whether … is the same file", also when it is another file. What this changes
+and what is left:
 
 - **Duplicating a file in its own directory is refused.** F5 with both
   panels on one directory used to reach the conflict prompt, where
@@ -868,6 +873,10 @@ its last step; the sources stayed. Now:
   changed: the kernel checks that before the driver refuses the flag. After
   another error (I/O, a drive pulled out) the step fails and says which two
   names the file has now. Nothing is lost.
+- **If a driver's numbers stop telling files apart** after Duet looked at the
+  scratch files, the first file moved there keeps both names, and the step
+  fails saying so. Delete the old name by hand. The files after it are renamed
+  plainly.
 - **Killed right after the link**, a file being moved has both names, whole
   under each. Two hard links that were there before the job look exactly the
   same, so neither a resumed job nor "discard" removes one: the resumed job
@@ -902,7 +911,8 @@ its last step; the sources stayed. Now:
 Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
 the refusals simulated, once with links, once without, and once with an inode
 number per name, one for all files, or a new one at every look; and on a small
-libfuse driver of each of these kinds. sshfs itself,
+libfuse driver of each of these kinds (`scripts/data-safety-fuse.sh`; not run
+in CI). sshfs itself,
 NFS and SMB have not been tried.
 
 ## FR-CFG-07 / T-5.3.1, T-5.3.2: the trash of a drive

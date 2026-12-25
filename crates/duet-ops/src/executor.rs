@@ -1215,7 +1215,7 @@ async fn same_entry(
         return Ok(true);
     };
     match ctx.fs.entry_identity(candidate).await {
-        Ok(id) => Ok(inode_of(&id) == Some(dest_inode)),
+        Ok(id) => Ok(inode_of(&id).is_none_or(|inode| inode == dest_inode)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }

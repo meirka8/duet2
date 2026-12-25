@@ -189,6 +189,10 @@ pub enum PlannerError {
 /// stat'ed, is left to the executor's own conflict handling. `lstat` on
 /// both sides: a destination that is a symlink *to* the source is
 /// replaced, not followed, by an overwrite.
+///
+/// On a drive that does not number its files the folders decide, since both
+/// entries have the same name; if they cannot be told apart either, the plan
+/// is refused too.
 pub(crate) async fn refuse_same_file(
     fs: &dyn FileSystem,
     source: &VPath,
@@ -198,22 +202,45 @@ pub(crate) async fn refuse_same_file(
     let Ok(dest_meta) = fs.stat(dest, false).await else {
         return Ok(());
     };
-    if same_inode(source_meta, &dest_meta) {
-        return Err(PlannerError::SameFile {
-            source: Box::new(source.clone()),
-            dest: Box::new(dest.clone()),
-        });
+    match same_inode(source_meta, &dest_meta) {
+        Some(false) => return Ok(()),
+        Some(true) => {}
+        None => {
+            if source.mount() != dest.mount() {
+                return Ok(());
+            }
+            let folders = source.parent().zip(dest.parent());
+            match folders.and_then(|(a, b)| duet_vfs::local::same_folder(&a, &b)) {
+                Some(false) => return Ok(()),
+                Some(true) => {}
+                None => {
+                    let message = format!(
+                        "this drive does not number its files, so it cannot be told whether \
+                         {source} is the same file; nothing was done. Remove or rename one of \
+                         the two first"
+                    );
+                    let e = VfsError::new(ErrorKind::Fatal, message).with_path(dest.clone());
+                    return Err(PlannerError::Vfs(Box::new(e)));
+                }
+            }
+        }
     }
-    Ok(())
+    Err(PlannerError::SameFile {
+        source: Box::new(source.clone()),
+        dest: Box::new(dest.clone()),
+    })
 }
 
-/// Whether `a` and `b` describe the same inode. Unknown `dev`/`ino` (a
-/// backend that does not report them) never matches.
-pub(crate) fn same_inode(a: &Metadata, b: &Metadata) -> bool {
-    matches!(
-        (a.dev, a.ino, b.dev, b.ino),
-        (Some(ad), Some(ai), Some(bd), Some(bi)) if ad == bd && ai == bi
-    )
+/// Whether `a` and `b` describe the same inode. `None`: a number is missing
+/// (some FUSE drivers, a backend that reports none), and nothing says that
+/// they do not.
+fn same_inode(a: &Metadata, b: &Metadata) -> Option<bool> {
+    let same = |a: Option<u64>, b: Option<u64>| Some(a? == b?);
+    match (same(a.dev, b.dev), same(a.ino, b.ino)) {
+        (Some(false), _) => Some(false),
+        (Some(true), same_number) => same_number,
+        (None, _) => None,
+    }
 }
 
 /// A top-level source of a copy or move, with the destination the job gives
