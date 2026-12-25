@@ -173,8 +173,9 @@ pub async fn plan_move(
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
     let mut steps: Vec<Step> = Vec::new();
+    // Of the folder itself: a link to it can be on another drive.
     let dest_dev = fs
-        .stat(dest_dir, false)
+        .stat(dest_dir, true)
         .await
         .map_err(PlannerError::Vfs)?
         .dev;
@@ -1226,7 +1227,9 @@ mod tests {
         let report = run(fs, 43, plan, state.path()).await;
         assert!(report.errors.is_empty(), "{report:?}");
         assert!(!src.path().exists());
-        let calls = fake.calls.lock().unwrap().clone();
+        let mut calls = fake.calls.lock().unwrap().clone();
+        // Nothing of the user's (`executor::one_folder`).
+        calls.retain(|call| !call.contains("-duet-one-folder"));
         let flushes: Vec<usize> = (0..calls.len())
             .filter(|&i| calls[i].starts_with("sync"))
             .collect();

@@ -337,12 +337,10 @@ mod cases {
         let report = run(Backend::Local, JobKind::Move, plan);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.skipped.len(), 1, "{report:?}");
-        // (The second where the drive's numbers do not show it.)
-        let said = |what| report.skipped[0].reason.contains(what);
-        assert!(
-            said("hard link") || said("one file with two names"),
-            "{report:?}"
-        );
+        // The second where the drive's numbers do not tell.
+        let reason = &report.skipped[0].reason;
+        let says = ["a second hard link", "one file with two names"];
+        assert!(says.iter().any(|s| reason.contains(s)), "{report:?}");
         assert!(dir.join("a").exists() && dir.join("to/a").exists());
     }
 

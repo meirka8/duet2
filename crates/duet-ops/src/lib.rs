@@ -125,6 +125,7 @@ mod journal;
 mod mover;
 mod plan;
 mod planner;
+mod published;
 mod queue;
 mod recovery;
 mod rerun;
@@ -161,6 +162,7 @@ pub use journal::{Journal, JournalReader, JournalRecord, RecoveryReport, Scanned
 pub use mover::plan_move;
 pub use plan::{Durability, JobRoot, Landing, Plan, PlanOptions, PlanTotals, SameNameRename};
 pub use planner::{CancelToken, PlannerError, plan_copy};
+pub use published::Published;
 pub use queue::{QueueError, QueueManager, QueueMove};
 pub use recovery::{
     Discarded, ResumeError, ResumePlan, discard_orphaned_partials, orphaned_partial_path,

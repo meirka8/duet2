@@ -160,6 +160,17 @@ impl World {
         world
     }
 
+    /// `far`: a folder to make on another device.
+    pub fn with_far(far: PathBuf) -> World {
+        use std::os::unix::fs::MetadataExt;
+        let mut world = World::new();
+        std::fs::create_dir_all(&far).unwrap();
+        let dev = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        assert_ne!(dev(&far), dev(&world.root), "{far:?}");
+        world.far = Some(far);
+        world
+    }
+
     pub fn far(&self) -> &Path {
         self.far.as_deref().expect("world has no second device")
     }
@@ -212,6 +223,9 @@ pub enum Backend {
     /// its file's size. In a child with a crash point, the flush of a file
     /// under its final name fails -- so the job takes the copy away again.
     Stick,
+    /// `LocalFs` with mounts `a` and `b` of two storages
+    /// ([`crate::second_mount::TwoMounts`]).
+    TwoMounts(crate::second_mount::Driver),
 }
 
 impl Backend {
@@ -224,6 +238,7 @@ impl Backend {
             Backend::Drive(drive) => Arc::new(crate::drives::DriveFs::new(drive)),
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
             Backend::Interloper => Arc::new(Interloper),
+            Backend::TwoMounts(driver) => Arc::new(crate::second_mount::TwoMounts::of_two(driver)),
         }
     }
 }

@@ -5,12 +5,14 @@
 //! dual-pane splitter, a function-key bar, a status bar, and a
 //! command-line row, all themed by [`crate::theme_controller`].
 
+mod file_keys;
+
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duet_commands::keymap::{self, tc_csv};
 use duet_commands::palette::PaletteIndex;
@@ -40,6 +42,12 @@ use gpui::{
     WindowOptions, actions, px, size,
 };
 
+#[cfg(test)]
+use self::file_keys::PANEL_CHANGED;
+use self::file_keys::{
+    DeleteOf, GoingFiles, NOT_AS_SHOWN, PreparingDialog, ShownThen, StartingDelete,
+    WRITE_PROTECTED, some_going,
+};
 use crate::archives::{Archives, OpenError};
 use crate::attributes_dialog::{
     AttributesDialogState, AttributesPrefill, bind_attributes_dialog_keys,
@@ -52,7 +60,9 @@ use crate::conflict_dialog::{
     ConflictDialogState, ConflictRequest, InteractiveConflictResolver, bind_conflict_dialog_keys,
 };
 use crate::copy_move_dialog::{ConflictChoice, CopyMoveDialogState, bind_copy_move_dialog_keys};
-use crate::delete_dialog::{DeleteDialogState, bind_delete_dialog_keys};
+use crate::delete_dialog::{
+    DeleteDialogState, DeleteStart, ENTER_HELD, Known, Listed, bind_delete_dialog_keys,
+};
 use crate::drive_menu::{
     DriveAction, DriveBackend, DriveMenu, DriveMenuEvent, bind_drive_menu_keys,
 };
@@ -397,16 +407,21 @@ fn bind_workspace_keys(cx: &mut App) {
             Some("Workspace && !PopupMenu"),
         ),
         KeyBinding::new("f8", DeleteDialog, Some("Workspace && !PopupMenu")),
-        KeyBinding::new("delete", DeleteDialog, Some("Workspace && !PopupMenu")),
+        KeyBinding::new(
+            "delete",
+            DeleteDialog,
+            Some("Workspace && !PopupMenu && !Input"),
+        ),
         KeyBinding::new(
             "shift-f8",
             DeletePermanentDialog,
             Some("Workspace && !PopupMenu"),
         ),
         KeyBinding::new(
+            // Cut, in a text field.
             "shift-delete",
             DeletePermanentDialog,
-            Some("Workspace && !PopupMenu"),
+            Some("Workspace && !PopupMenu && !Input"),
         ),
         KeyBinding::new("f7", MkdirDialog, Some("Workspace && !PopupMenu")),
         KeyBinding::new("shift-f6", RenameDialog, Some("Workspace && !PopupMenu")),
@@ -1042,7 +1057,8 @@ const QUICK_VIEW_DEBOUNCE: std::time::Duration = std::time::Duration::from_milli
 
 pub struct Workspace {
     demo: DemoState,
-    focus_handle: FocusHandle,
+    /// See [`Self::focus_lost`].
+    _focus_lost: Subscription,
     /// Re-renders when the window's decoration mode changes (GPUI
     /// reports an xdg-decoration reconfigure as an appearance change), so
     /// Duet's own title bar comes and goes with it -- see
@@ -1321,6 +1337,14 @@ pub struct Workspace {
     delete_dialog: Option<Entity<DeleteDialogState>>,
     /// A file key was pressed and what its dialog needs is being read.
     preparing_dialog: Option<PreparingDialog>,
+    /// Deletes Esc can still stop. They hold up no key: the next F8 need
+    /// not wait for the last one's plan.
+    starting_deletes: Vec<StartingDelete>,
+    /// See [`GoingFiles`].
+    files_going: Vec<GoingFiles>,
+    /// F8 opened no dialog and said why. The Enter for that dialog may be on
+    /// its way: until then it is not for the file under the cursor.
+    enter_held_until: Option<Instant>,
     /// How many were prepared: tells one [`PreparingDialog`] from the next.
     dialogs_prepared: u64,
     /// Saved by `open_delete_dialog`, restored and cleared by
@@ -1597,52 +1621,6 @@ pub(crate) enum NoticeLevel {
     Warning,
     Error,
 }
-
-/// What a panel showed when a file key was pressed.
-#[derive(Clone)]
-struct ShownThen {
-    table: gpui::WeakEntity<FileTable>,
-    listing: file_table::MenuListing,
-}
-
-impl ShownThen {
-    fn of(table: &Entity<FileTable>, cx: &mut App) -> Self {
-        let state = table.read(cx).state().clone();
-        let listing = state.update(cx, |state, cx| {
-            file_table::MenuListing::of(state.delegate(), cx)
-        });
-        Self {
-            table: table.downgrade(),
-            listing,
-        }
-    }
-
-    /// Whether a panel of `workspace` shows it still.
-    fn is_shown(&self, workspace: &Workspace, cx: &App) -> bool {
-        let tabs = [&workspace.left_panel, &workspace.right_panel];
-        let mut tabs = tabs
-            .map(|panel| panel.read(cx).active_table().downgrade())
-            .into_iter();
-        tabs.any(|table| table == self.table) && self.listing.is_current(cx)
-    }
-}
-
-/// See `Workspace::preparing_dialog`.
-struct PreparingDialog {
-    seq: u64,
-    shown: ShownThen,
-    /// What is being read, for the notice: a name, unless there are several.
-    what: Option<String>,
-    since: std::time::Instant,
-    /// When a key was last told to wait for it.
-    told: Option<std::time::Instant>,
-}
-
-/// A read that takes longer than this has a refused key say why.
-const PREPARING_IS_SLOW: Duration = Duration::from_millis(300);
-
-/// Marks the notice of [`Workspace::file_key_refused`].
-struct StillPreparingNotice;
 
 /// The toast after copy names / copy paths. Whole sentences per count
 /// (one message id each once Fluent lands, T-9.1.14), never assembled
@@ -1955,6 +1933,8 @@ impl Workspace {
             queue_events_tx,
             tokio_handle.clone(),
         ));
+        crate::own_removals::register(&queue, cx);
+        duet_widgets::compat::track_key_repeats(cx);
 
         // T-5.2.5: the startup interrupted-operation recovery scan
         // (FR-OPS-07), run by `StartupConfig::load` before the window
@@ -2130,7 +2110,7 @@ impl Workspace {
 
         Self {
             demo: DemoState::Loading,
-            focus_handle: cx.focus_handle(),
+            _focus_lost: cx.on_focus_lost(window, Self::focus_lost),
             trash_mount_scan: MountScan::System,
             #[cfg(test)]
             trash_scan_gate: None,
@@ -2179,6 +2159,9 @@ impl Workspace {
             #[cfg(test)]
             told: Vec::new(),
             preparing_dialog: None,
+            starting_deletes: Vec::new(),
+            files_going: Vec::new(),
+            enter_held_until: None,
             dialogs_prepared: 0,
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
@@ -2404,21 +2387,9 @@ impl Workspace {
         } else {
             PanelSide::Left
         };
-        if let Some(qv) = &self.quick_view
-            && qv.side == target_side
-        {
-            // T-5.3.8: the other side is the quick view; Tab lands there
-            // so its keys (scroll, hex, wrap) work.
-            let handle = qv.viewer.read(cx).focus_handle(cx);
-            window.focus(&handle);
-            return;
-        }
-        let target = match target_side {
-            PanelSide::Left => &self.left_panel,
-            PanelSide::Right => &self.right_panel,
-        };
-        let handle = target.read(cx).active_focus_handle(cx);
-        window.focus(&handle);
+        // T-5.3.8: if the other side is the quick view, Tab lands there so
+        // its keys (scroll, hex, wrap) work.
+        self.focus_side(target_side, window, cx);
     }
 
     /// `Ctrl+Shift+P` (`OpenCommandPalette`, T-4.3.6): opens the command
@@ -2538,16 +2509,21 @@ impl Workspace {
                 true
             }
             "cmdline.clear" => {
-                self.command_line
-                    .update(cx, |cl, cx| cl.replace_text(String::new(), window, cx));
+                update_after(&self.command_line, window, cx, |cl, window, cx| {
+                    cl.replace_text(String::new(), window, cx);
+                });
                 true
             }
             "cmdline.interrupt" => {
-                self.command_line.update(cx, |cl, cx| cl.interrupt(cx));
+                update_after(&self.command_line, window, cx, |cl, window, cx| {
+                    let _ = cl.interrupt(cx) || cl.interrupt_waiting(window, cx);
+                });
                 true
             }
             "cmdline.end_input" => {
-                self.command_line.update(cx, |cl, cx| cl.end_input(cx));
+                update_after(&self.command_line, window, cx, |cl, _, cx| {
+                    cl.end_input(cx);
+                });
                 true
             }
             "clipboard.copy" => {
@@ -2559,7 +2535,11 @@ impl Workspace {
                 true
             }
             "clipboard.paste" => {
-                self.paste_files_from_clipboard(self.palette_target_panel, window, cx);
+                // Not behind the open palette.
+                let side = self.palette_target_panel;
+                cx.defer_in(window, move |this, window, cx| {
+                    this.paste_files_from_clipboard(side, window, cx);
+                });
                 true
             }
             "clipboard.copy_path" => {
@@ -2579,7 +2559,8 @@ impl Workspace {
                 true
             }
             "panel.quick_view" => {
-                self.toggle_quick_view(window, cx);
+                // Once the palette is closed.
+                cx.defer_in(window, Self::quick_view_key);
                 true
             }
             "panel.toggle_horizontal_split" => {
@@ -2603,15 +2584,7 @@ impl Workspace {
                 true
             }
             "trash.open_browser" => {
-                // The palette restores its saved focus when it closes,
-                // right after this returns, so the browser must keep the
-                // keyboard; Esc on the browser goes back to that panel
-                // rather than to the closed palette.
-                let was_open = self.trash_dialog.is_some();
-                self.open_trash_dialog(window, cx);
-                if !was_open && self.trash_dialog.is_some() {
-                    self.trash_dialog_previous_focus = self.palette_previous_focus.take();
-                }
+                cx.defer_in(window, Self::open_trash_dialog);
                 true
             }
             "tool.search" => {
@@ -2920,6 +2893,12 @@ impl Workspace {
             PanelSide::Right => &self.right_panel,
         };
         let table = panel.read(cx).active_table().clone();
+        if table.update(cx, |table, cx| table.tell_still_reading(window, cx)) {
+            return;
+        }
+        if table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
+            return;
+        }
         let paths = table.read(cx).clipboard_targets(cx);
         if paths.is_empty() {
             Self::notice_nothing_to_act_on(&table, "Nothing to copy.", window, cx);
@@ -2968,6 +2947,13 @@ impl Workspace {
             PanelSide::Right => &self.right_panel,
         };
         let table = panel.read(cx).active_table().clone();
+        if table.update(cx, |table, cx| table.tell_still_reading(window, cx)) {
+            return;
+        }
+        // Its name is only text; its path would lead to nothing.
+        if !names_only && table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
+            return;
+        }
         let paths = table.read(cx).clipboard_locations(cx);
         if paths.is_empty() {
             Self::notice_nothing_to_act_on(&table, "Nothing to copy.", window, cx);
@@ -3143,6 +3129,13 @@ impl Workspace {
             .require_local(side, LocalAction::Open, window, cx)
             .is_none()
         {
+            return;
+        }
+        let table = self.table_on(side, cx);
+        if table.update(cx, |table, cx| table.tell_still_reading(window, cx)) {
+            return;
+        }
+        if table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
             return;
         }
         let paths = self.focused_open_targets(window, cx);
@@ -3356,9 +3349,14 @@ impl Workspace {
     /// for carry on and still report; a mount that finishes later no
     /// longer moves the panel.
     pub(crate) fn close_drive_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.drive_menu = None;
+        let menu = self.drive_menu.take();
         self.drive_menu_events = None;
-        if let Some(handle) = self.drive_menu_previous_focus.take() {
+        let previous = self.drive_menu_previous_focus.take();
+        // A click beside the menu closes it and may have put the focus
+        // where it landed already: it stays there.
+        if let Some(handle) = previous
+            && menu.is_none_or(|menu| menu.read(cx).focus_handle(cx).is_focused(window))
+        {
             window.focus(&handle);
         }
         cx.notify();
@@ -3536,7 +3534,7 @@ impl Workspace {
     }
 
     /// The tab `side` shows.
-    fn table_on(&self, side: PanelSide, cx: &App) -> Entity<FileTable> {
+    pub(crate) fn table_on(&self, side: PanelSide, cx: &App) -> Entity<FileTable> {
         let panel = match side {
             PanelSide::Left => &self.left_panel,
             PanelSide::Right => &self.right_panel,
@@ -3925,110 +3923,20 @@ impl Workspace {
             || self.conflict_dialog.is_some()
     }
 
-    /// Whether a file key does nothing now: a dialog is open, or on its way
-    /// for what the panel in use still shows. Dialogs do not stack. The
-    /// other panel is free, and when the read takes long the key says so.
-    fn file_key_refused(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.a_dialog_is_open() {
-            return true;
-        }
-        let table = self.table_on(self.focused_panel_side(window, cx), cx);
-        let Some(preparing) = &mut self.preparing_dialog else {
-            return false;
-        };
-        if preparing.shown.table != table.downgrade() || !preparing.shown.listing.is_current(cx) {
-            return false;
-        }
-        let now = cx.background_executor().now();
-        let slow = now.saturating_duration_since(preparing.since) >= PREPARING_IS_SLOW;
-        let last = preparing.told;
-        if slow {
-            preparing.told = Some(now);
-        }
-        // Once per key held down.
-        if slow
-            && last.is_none_or(|last| {
-                now.saturating_duration_since(last) > crate::file_table::KEY_HELD
-            })
-        {
-            let message = match &preparing.what {
-                Some(name) => format!(
-                    "Still reading \u{201c}{}\u{201d}; nothing was done. Esc gives up.",
-                    crate::location::escape_for_display(name)
-                ),
-                None => "Still reading the selected folders; nothing was done. Esc gives up."
-                    .to_string(),
-            };
-            #[cfg(test)]
-            self.told.push(message.clone());
-            window.push_notification(toast::info(message).id::<StillPreparingNotice>(), cx);
-        }
-        true
-    }
-
-    /// [`Self::file_key_refused`] for a key that opens a dialog (or the
-    /// viewer). One that may go ahead takes the place of whatever was still
-    /// being prepared, for the other panel or for a listing that is gone:
-    /// that one never opens, so two are never open together.
-    fn dialog_key_refused(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let refused = self.file_key_refused(window, cx);
-        if !refused {
-            self.preparing_dialog = None;
-        }
-        refused
-    }
-
-    /// Esc: the dialog being prepared does not open. Whether there was one.
-    fn give_up_preparing(&mut self) -> bool {
-        self.preparing_dialog.take().is_some()
-    }
-
-    /// What a dialog for `shown` needs is about to be read off the UI
-    /// thread, from `what`; [`Self::prepared_dialog_may_open`] takes the
-    /// number.
-    fn prepare_dialog(&mut self, shown: ShownThen, what: Option<String>, cx: &App) -> u64 {
-        self.dialogs_prepared += 1;
-        let seq = self.dialogs_prepared;
-        self.preparing_dialog = Some(PreparingDialog {
-            seq,
-            shown,
-            what,
-            since: cx.background_executor().now(),
-            told: None,
-        });
-        seq
-    }
-
-    /// What dialog `seq` needs is there. It opens only if it is still
-    /// wanted, over what it was asked for, and over no other dialog.
-    fn prepared_dialog_may_open(&mut self, seq: u64, cx: &mut Context<Self>) -> bool {
-        // Given up, or another took its place.
-        let Some(preparing) = self.preparing_dialog.take_if(|p| p.seq == seq) else {
-            return false;
-        };
-        if !preparing.shown.is_shown(self, cx) {
-            self.push_pending_notice(
-                NoticeLevel::Warning,
-                "The listing changed before the dialog could open; nothing was done.",
-                cx,
-            );
-            return false;
-        }
-        if self.a_dialog_is_open() {
-            // One that no key asked for: a conflict, a job's report.
-            self.push_pending_notice(
-                NoticeLevel::Warning,
-                "Another dialog opened first; nothing was done.",
-                cx,
-            );
-            return false;
-        }
-        true
+    /// Whether something else than a dialog covers the panels and has the
+    /// keyboard.
+    fn an_overlay_is_open(&self) -> bool {
+        self.viewer.is_some()
+            || self.command_palette.is_some()
+            || self.hotlist.is_some()
+            || self.open_with.is_some()
+            || self.operation_manager.is_some()
+            || self.drive_menu.is_some()
     }
 
     /// F5 (`CopyDialog`) / F6 (`MoveDialog`), T-5.2.1: resolves what to
     /// operate on from whichever panel currently has focus (selection, or
-    /// the cursor row if nothing's selected -- `resolve_source_names`),
+    /// the cursor row if nothing's selected -- `FileTable::file_targets`),
     /// defaults the destination to the *other* panel's current directory
     /// (`docs/keymap-tc.csv`'s own "F5 ... to the other panel's
     /// directory"), and opens the dialog. A no-op (with an explanatory
@@ -4043,7 +3951,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -4069,13 +3977,17 @@ impl Workspace {
         };
 
         let source_table = source_panel.read(cx).active_table().clone();
-        let names = {
-            let table_state = source_table.read(cx).state().read(cx);
-            crate::copy_move_dialog::resolve_source_names(table_state.delegate())
-        };
+        let chosen = source_table.read(cx).file_targets(cx);
+        let names = chosen.names();
         if names.is_empty() {
             Self::notice_nothing_to_act_on(&source_table, "Nothing selected.", window, cx);
             return;
+        }
+        if source_table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
+            return;
+        }
+        if kind == JobKind::Move {
+            source_table.update(cx, |table, cx| table.expect_next(cx));
         }
         let sources: Vec<VPath> = names
             .iter()
@@ -4123,17 +4035,25 @@ impl Workspace {
                 cx,
             );
             state.set_flat_source(flat);
+            state.set_why(chosen.why());
             state
         });
-        self.copy_move_dialog = Some(state);
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.copy_move_dialog, state, cx);
     }
 
     /// Closes the copy/move dialog (Escape, or a click outside it) and
     /// restores keyboard focus to whatever had it before it opened.
     /// Mirrors `close_hotlist` exactly -- always has a live `Window`.
     pub(crate) fn close_copy_move_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.copy_move_dialog = None;
+        if let Some(dialog) = self.copy_move_dialog.take() {
+            // It may be the dialog itself that is closing it.
+            let workspace = cx.entity();
+            cx.defer(move |cx| {
+                if dialog.read(cx).kind() == JobKind::Move {
+                    workspace.update(cx, |this, cx| this.nothing_goes(cx));
+                }
+            });
+        }
         if let Some(handle) = self.copy_move_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -4152,7 +4072,7 @@ impl Workspace {
 
     /// F8 (`DeleteDialog`) / Shift+F8 (`DeletePermanentDialog`), T-5.2.6:
     /// resolves what to delete from whichever panel has focus (the same
-    /// `resolve_source_names` selection-or-cursor-fallback F5/F6 use), then
+    /// `FileTable::file_targets` F5/F6 use), then
     /// applies `operations.confirm_delete`:
     ///
     /// - `"never"` -- no dialog at all; the job starts immediately.
@@ -4188,7 +4108,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_key_refused(window, cx) {
+        // F8 held down is one F8.
+        if duet_widgets::compat::key_is_held(cx) || self.file_key_refused(window, cx) {
             return;
         }
 
@@ -4202,86 +4123,97 @@ impl Workspace {
         };
         let source_table = source_panel.read(cx).active_table().clone();
         let flat = crate::flat_source::FlatSource::of(source_table.read(cx));
-        let (names, dir_names) = {
-            let table_state = source_table.read(cx).state().read(cx);
-            let delegate = table_state.delegate();
-            let names = crate::copy_move_dialog::resolve_source_names(delegate);
-            // Every directory in the *already-loaded* model -- no I/O:
-            // `EntryKind` is part of the listing this panel is already
-            // showing, the same data `resolve_source_names` itself reads.
-            let model = delegate.model();
-            let dir_names: std::collections::HashSet<String> = model
-                .ordered_names()
-                .filter(|(id, _)| model.entries().kind(*id) == duet_types::EntryKind::Directory)
-                .map(|(_, name)| name.to_string())
-                .collect();
-            (names, dir_names)
-        };
-        if names.is_empty() {
+        let chosen = source_table.read(cx).file_targets(cx);
+        if chosen.files.is_empty() {
             Self::notice_nothing_to_act_on(&source_table, "Nothing selected.", window, cx);
             return;
         }
+        if source_table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
+            return;
+        }
 
-        let mut targets: Vec<VPath> = Vec::with_capacity(names.len());
+        let since = source_table.read(cx).listed_since(cx);
+        let going = self.going_files(since);
+        let mut targets: Vec<VPath> = Vec::with_capacity(chosen.files.len());
+        let mut listed = HashMap::with_capacity(chosen.files.len());
         let mut dir_targets: Vec<(String, VPath)> = Vec::new();
-        for name in &names {
-            let Ok(vpath) = crate::file_table::local_vpath(&current_dir.join(name)) else {
+        let mut left_out: Vec<&str> = Vec::new();
+        for file in &chosen.files {
+            let Ok(vpath) = crate::file_table::local_vpath(&current_dir.join(&file.name)) else {
                 continue;
             };
-            if dir_names.contains(name) {
-                dir_targets.push((name.clone(), vpath.clone()));
+            if going.contains(&vpath) {
+                left_out.push(&file.name);
+                continue;
+            }
+            let folder = file.kind == duet_types::EntryKind::Directory;
+            listed.insert(
+                vpath.clone(),
+                Listed {
+                    id: file.id,
+                    folder,
+                },
+            );
+            if folder {
+                dir_targets.push((file.name.clone(), vpath.clone()));
             }
             targets.push(vpath);
         }
         if targets.is_empty() {
-            window.push_notification(toast::warning(NOT_UTF8), cx);
+            if let Some(name) = left_out.first() {
+                let message = if chosen.files.len() == 1 {
+                    format!(
+                        "\u{201c}{}\u{201d} is already being deleted or moved; nothing was done.",
+                        crate::location::escape_for_display(name)
+                    )
+                } else {
+                    "The marked items are already being deleted or moved; nothing was done."
+                        .to_string()
+                };
+                self.push_pending_notice(NoticeLevel::Warning, message, cx);
+                self.enter_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+            } else {
+                window.push_notification(toast::warning(NOT_UTF8), cx);
+            }
             return;
         }
+        let some_going = some_going(left_out.len(), chosen.files.len());
+        source_table.update(cx, |table, cx| table.expect_next(cx));
 
-        let shown = ShownThen::of(&source_table, cx);
+        let shown = ShownThen::of(self, &source_table, window, cx);
         let permanent = permanent_forced || self.delete_default_permanent;
         // T-6.1.13: while a branch view is still listing, the row under the
         // cursor can change from one batch to the next -- always confirm,
-        // naming what goes, whatever `confirm_delete` says.
-        let policy = if flat.as_ref().is_some_and(|f| f.still_listing) {
+        // naming what goes, whatever `confirm_delete` says. FR-SEL-04: the
+        // same for a file the user did not choose.
+        let still_listing = flat.as_ref().is_some_and(|f| f.still_listing);
+        // In the dialog, if there is one.
+        let why: Vec<String> = chosen.why().into_iter().chain(some_going.clone()).collect();
+        let policy = if still_listing || !chosen.are_the_users_choice() {
             "always".to_string()
         } else {
             self.confirm_delete.clone()
         };
 
+        let delete = DeleteOf {
+            targets,
+            listed: Arc::new(listed),
+            permanent,
+            permanent_forced,
+            flat,
+            full_unsaid: self.confirm_delete == "never",
+        };
         if policy == "never" {
-            self.start_delete_job(
-                targets,
-                permanent,
-                permanent_forced,
-                flat,
-                shown,
-                window,
-                cx,
-            );
+            self.tell_some_going(some_going, cx);
+            self.start_delete_job(delete, shown, window, cx);
             return;
         }
         if dir_targets.is_empty() {
             if policy == "non_empty_dirs" {
-                self.start_delete_job(
-                    targets,
-                    permanent,
-                    permanent_forced,
-                    flat,
-                    shown,
-                    window,
-                    cx,
-                );
+                self.tell_some_going(some_going, cx);
+                self.start_delete_job(delete, shown, window, cx);
             } else {
-                self.show_delete_dialog(
-                    targets,
-                    permanent,
-                    permanent_forced,
-                    Vec::new(),
-                    flat,
-                    window,
-                    cx,
-                );
+                self.show_delete_dialog(delete, Vec::new(), why, window, cx);
             }
             return;
         }
@@ -4308,30 +4240,23 @@ impl Workspace {
                 // silently swallowed delete request.
                 let non_empty = rx.await.unwrap_or_default();
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
-                    let may_open = this.prepared_dialog_may_open(seq, cx);
-                    if !may_open {
+                    let Some(shown) = this.take_prepared(seq, cx) else {
                         return;
-                    }
+                    };
                     if non_empty.is_empty() && policy == "non_empty_dirs" {
-                        this.start_delete_job(
-                            targets,
-                            permanent,
-                            permanent_forced,
-                            flat,
-                            shown,
-                            window,
-                            cx,
-                        );
-                    } else {
-                        this.show_delete_dialog(
-                            targets,
-                            permanent,
-                            permanent_forced,
-                            non_empty,
-                            flat,
-                            window,
-                            cx,
-                        );
+                        this.tell_some_going(some_going, cx);
+                        this.start_delete_job(delete, shown, window, cx);
+                    } else if this.dialog_still_fits(&shown, window, cx) {
+                        this.show_delete_dialog(delete, non_empty, why, window, cx);
+                        if let Some(dialog) = this.delete_dialog.clone() {
+                            dialog.update(cx, |dialog, cx| {
+                                if shown.early_enter {
+                                    dialog.ignore_early_enter(cx);
+                                } else if shown.is_late(cx) {
+                                    dialog.hold_enter(cx);
+                                }
+                            });
+                        }
                     }
                 });
             })
@@ -4345,14 +4270,11 @@ impl Workspace {
     /// rather than in `open_delete_dialog` itself: the paths that never
     /// show a dialog never take focus away, so they have nothing to
     /// restore.
-    #[allow(clippy::too_many_arguments)]
     fn show_delete_dialog(
         &mut self,
-        targets: Vec<VPath>,
-        permanent: bool,
-        permanent_forced: bool,
+        delete: DeleteOf,
         non_empty_dir_names: Vec<String>,
-        flat: Option<crate::flat_source::FlatSource>,
+        why: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4366,9 +4288,9 @@ impl Workspace {
         let state_dir = self.state_dir.clone();
         let state = cx.new(|cx| {
             let mut state = DeleteDialogState::new(
-                targets,
-                permanent,
-                permanent_forced,
+                delete.targets,
+                delete.permanent,
+                delete.permanent_forced,
                 non_empty_dir_names,
                 workspace,
                 tokio_handle,
@@ -4377,11 +4299,12 @@ impl Workspace {
                 window,
                 cx,
             );
-            state.set_flat_source(flat);
+            state.set_flat_source(delete.flat);
+            state.set_listed(delete.listed, delete.full_unsaid);
+            state.set_why(why);
             state
         });
-        self.delete_dialog = Some(state);
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.delete_dialog, state, cx);
     }
 
     /// The no-confirmation delete path (`confirm_delete = "never"`, and
@@ -4394,13 +4317,9 @@ impl Workspace {
     /// job; a failure still surfaces as a toast. Write-protected files in
     /// a permanent delete still get asked about (T-5.1.8): the dialog then
     /// opens straight onto that question.
-    #[allow(clippy::too_many_arguments)]
     fn start_delete_job(
         &mut self,
-        targets: Vec<VPath>,
-        permanent: bool,
-        permanent_forced: bool,
-        flat: Option<crate::flat_source::FlatSource>,
+        delete: DeleteOf,
         shown: ShownThen,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4409,68 +4328,131 @@ impl Workspace {
             self.push_pending_notice(NoticeLevel::Error, crate::dialog_job::NO_STATE_DIR, cx);
             return;
         };
+        let cancel = duet_ops::CancelToken::new();
+        self.dialogs_prepared += 1;
+        let seq = self.dialogs_prepared;
+        self.starting_deletes.push(StartingDelete {
+            seq,
+            targets: delete.targets.clone(),
+            shown: shown.clone(),
+            cancel: cancel.clone(),
+        });
         let rx = crate::delete_dialog::spawn_delete_job(
             &self.tokio_handle,
-            targets.clone(),
-            permanent,
+            crate::delete_dialog::DeleteRequest {
+                targets: delete.targets.clone(),
+                permanent: delete.permanent,
+                flat: delete.flat.clone(),
+                known: Known {
+                    listed: delete.listed.clone(),
+                    // Nobody was told of any.
+                    said_full: (!delete.full_unsaid).then(HashSet::new),
+                    ..Known::default()
+                },
+            },
             self.queue.clone(),
             state_dir,
-            // Nothing to cancel it from: no dialog is open on this path.
-            duet_ops::CancelToken::new(),
-            flat.clone(),
+            cancel,
         );
         let workspace = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let outcome = match rx.await {
-                    Ok(Ok(crate::delete_dialog::DeleteStart::WriteProtected {
+                let started = rx.await;
+                let given_up = workspace
+                    .update(cx, |this: &mut Workspace, cx| {
+                        let before = this.starting_deletes.len();
+                        this.starting_deletes.retain(|delete| delete.seq != seq);
+                        let given_up = this.starting_deletes.len() == before;
+                        // Esc can come after the job had started.
+                        if given_up && !matches!(started, Ok(Ok(DeleteStart::Enqueued(_)))) {
+                            this.push_pending_notice(
+                                NoticeLevel::Warning,
+                                "Delete cancelled; nothing was deleted.",
+                                cx,
+                            );
+                        }
+                        given_up
+                    })
+                    .unwrap_or(true);
+                let outcome = match started {
+                    Ok(Ok(DeleteStart::WriteProtected { .. } | DeleteStart::Replaced(_)))
+                        if given_up =>
+                    {
+                        return;
+                    }
+                    Ok(Ok(DeleteStart::WriteProtected {
                         plan,
                         paths,
                         permanent,
                     })) => {
                         let _ = workspace.update_in(cx, |this: &mut Workspace, window, cx| {
-                            let why_not = if this.a_dialog_is_open() {
-                                Some(
-                                    "Nothing was deleted: the selection includes \
-                                     write-protected files, and another dialog is open.",
-                                )
-                            } else if !shown.is_shown(this, cx) {
-                                Some(
-                                    "Nothing was deleted: the selection includes \
-                                     write-protected files, and the listing has changed.",
-                                )
-                            } else {
-                                None
+                            let ask = |dialog: &mut DeleteDialogState, cx: &mut Context<_>| {
+                                dialog.ask_about_write_protected(*plan, paths, permanent, cx);
                             };
-                            if let Some(message) = why_not {
-                                this.push_pending_notice(NoticeLevel::Warning, message, cx);
-                                return;
-                            }
-                            this.show_delete_dialog(
-                                targets,
-                                permanent,
-                                permanent_forced,
-                                Vec::new(),
-                                flat,
-                                window,
-                                cx,
-                            );
-                            if let Some(dialog) = this.delete_dialog.clone() {
-                                dialog.update(cx, |dialog, cx| {
-                                    dialog.ask_about_write_protected(*plan, paths, permanent, cx);
-                                });
-                            }
+                            this.ask_after_all(delete, &shown, WRITE_PROTECTED, ask, window, cx);
                         });
                         return;
                     }
-                    Ok(Ok(crate::delete_dialog::DeleteStart::Cancelled)) => return,
-                    Ok(Ok(crate::delete_dialog::DeleteStart::Enqueued(job))) => Ok(Ok(job)),
+                    Ok(Ok(DeleteStart::Replaced(replaced))) => {
+                        let _ = workspace.update_in(cx, |this: &mut Workspace, window, cx| {
+                            let ask = |dialog: &mut DeleteDialogState, cx: &mut Context<_>| {
+                                dialog.ask_about_replaced(replaced, cx);
+                            };
+                            this.ask_after_all(delete, &shown, NOT_AS_SHOWN, ask, window, cx);
+                        });
+                        return;
+                    }
+                    // `give_up_preparing` has seen to it.
+                    Ok(Ok(DeleteStart::Cancelled)) => return,
+                    Ok(Ok(DeleteStart::Enqueued(job))) => {
+                        let _ = workspace.update(cx, |this: &mut Workspace, cx| {
+                            this.files_go(&delete.targets, job, cx)
+                        });
+                        Ok(Ok(job))
+                    }
                     Ok(Err(message)) => Ok(Err(message)),
                     Err(e) => Err(e),
                 };
+                if !matches!(outcome, Ok(Ok(_))) {
+                    let _ = workspace.update(cx, |this: &mut Workspace, cx| this.nothing_goes(cx));
+                }
                 let _ = crate::dialog_job::report_job_outcome(outcome, &workspace, cx);
             })
             .detach();
+    }
+
+    /// A delete that asks nothing has something to ask after all: opens its
+    /// dialog and has it `ask` -- unless the user has gone on to something
+    /// else, which is said (`why_not`: nothing was deleted because, for a
+    /// dialog, a listing or a cursor that is in the way).
+    fn ask_after_all(
+        &mut self,
+        delete: DeleteOf,
+        shown: &ShownThen,
+        why_not: [&'static str; 3],
+        ask: impl FnOnce(&mut DeleteDialogState, &mut Context<DeleteDialogState>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let [dialog_open, listing_changed, user_went_on] = why_not;
+        let why_not = if self.a_dialog_is_open() || self.an_overlay_is_open() {
+            Some(dialog_open)
+        } else if !shown.is_shown(self, cx) {
+            Some(listing_changed)
+        } else if !shown.is_untouched(self, window, cx) {
+            Some(user_went_on)
+        } else {
+            None
+        };
+        if let Some(message) = why_not {
+            self.nothing_goes(cx);
+            self.push_pending_notice(NoticeLevel::Warning, message, cx);
+            return;
+        }
+        self.show_delete_dialog(delete, Vec::new(), Vec::new(), window, cx);
+        if let Some(dialog) = &self.delete_dialog {
+            dialog.update(cx, ask);
+        }
     }
 
     /// Closes the delete confirmation (Escape, or a click outside it) and
@@ -4479,6 +4461,7 @@ impl Workspace {
     /// `Window`.
     pub(crate) fn close_delete_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.delete_dialog = None;
+        self.nothing_goes(cx);
         if let Some(handle) = self.delete_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -4515,7 +4498,7 @@ impl Workspace {
     /// synthetic ".." row -- see `FileTableDelegate::cursor_entry_name`'s
     /// own doc comment). Shift+F6 and both link commands resolve their
     /// single target this way, deliberately *not* through
-    /// `copy_move_dialog::resolve_source_names`' selection-or-cursor
+    /// `FileTable::file_targets`' selection-or-cursor
     /// fallback: each of them acts on exactly one entry (see
     /// `crate::rename_dialog`/`crate::link_dialog`'s module doc comments).
     fn focused_cursor_entry_name(&self, window: &Window, cx: &App) -> Option<String> {
@@ -4541,7 +4524,7 @@ impl Workspace {
     /// different feature). The viewer also gets the listing's file names,
     /// so Ctrl+PgDn/PgUp can walk them without coming back here.
     fn open_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewer.is_some() || self.dialog_key_refused(window, cx) {
+        if self.viewer.is_some() || self.file_key_refused(window, cx) {
             return;
         }
         let side = self.focused_panel_side(window, cx);
@@ -4559,6 +4542,9 @@ impl Workspace {
             );
             return;
         };
+        if table.update(cx, |t, cx| t.tell_lossy_names(true, window, cx)) {
+            return;
+        }
         let Some(place) = table.read(cx).view_place() else {
             return;
         };
@@ -4566,14 +4552,14 @@ impl Workspace {
         let Some(file_ix) = crate::viewer::file_index(&files, &name) else {
             return;
         };
+        table.update(cx, |table, cx| table.accept_cursor(cx));
         self.viewer_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
         let state =
             cx.new(|cx| ViewerState::new(place, files, file_ix, side, workspace, window, cx));
         let handle = state.read(cx).focus_handle(cx);
         window.focus(&handle);
-        self.viewer = Some(state);
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.viewer, state, cx);
     }
 
     pub(crate) fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4606,14 +4592,19 @@ impl Workspace {
             .map(|qv| &qv.viewer)
     }
 
+    /// Ctrl+Q: nothing changes behind a dialog, the viewer or anything else
+    /// that covers the panels.
+    fn quick_view_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.a_dialog_is_open() && !self.an_overlay_is_open() {
+            self.toggle_quick_view(window, cx);
+        }
+    }
+
     /// Ctrl+Q (`QuickViewToggle`, `panel.quick_view`, T-5.3.8): the panel
     /// opposite the focused one becomes a live preview of the cursor
     /// entry; pressing it again (or Esc in the preview) restores the
-    /// panel. Ignored while the F3 viewer is open.
+    /// panel.
     fn toggle_quick_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewer.is_some() {
-            return;
-        }
         if let Some(qv) = &self.quick_view {
             let focused = qv.viewer.read(cx).focus_handle(cx).is_focused(window);
             self.close_quick_view(focused, window, cx);
@@ -4702,6 +4693,7 @@ impl Workspace {
         };
         Some(match table.cursor_entry_name(cx) {
             None => QuickTarget::Nothing,
+            Some(_) if table.refuse_lossy_names(true, cx).is_some() => QuickTarget::Nothing,
             Some(name) => {
                 if table.cursor_file_name(cx).is_some() {
                     QuickTarget::File(ViewTarget { place, name })
@@ -4755,7 +4747,7 @@ impl Workspace {
     /// "reopening shouldn't stack a second one" convention every sibling
     /// overlay follows).
     fn open_mkdir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -4786,8 +4778,7 @@ impl Workspace {
                 cx,
             )
         });
-        self.mkdir_dialog = Some(state);
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.mkdir_dialog, state, cx);
     }
 
     /// Num + / Num − (FR-SEL-03): opens the mask dialog on the focused
@@ -4799,7 +4790,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
         let panel = match self.focused_panel_side(window, cx) {
@@ -4813,8 +4804,7 @@ impl Workspace {
         let state = cx.new(|cx| {
             MaskDialogState::new(mode, include_dirs, history, target, workspace, window, cx)
         });
-        self.mask_dialog = Some(state);
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.mask_dialog, state, cx);
     }
 
     pub(crate) fn close_mask_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4878,7 +4868,7 @@ impl Workspace {
     /// no-op with an explanatory toast if there is no cursor entry to
     /// rename, and silently if the dialog is already open.
     fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -4891,6 +4881,10 @@ impl Workspace {
             Self::notice_nothing_to_act_on(&table, "Nothing to rename.", window, cx);
             return;
         };
+        let table = self.focused_table(window, cx);
+        if table.update(cx, |t, cx| t.tell_lossy_names(true, window, cx)) {
+            return;
+        }
         let Ok(source) = crate::file_table::local_vpath(&dir.join(&name)) else {
             window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
@@ -4922,8 +4916,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state
         });
-        self.rename_dialog = Some(state);
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.rename_dialog, state, cx);
     }
 
     pub(crate) fn close_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4951,7 +4944,7 @@ impl Workspace {
     /// comment for both the unverified-by-TC keybindings and the disclosed
     /// "one entry, not a selection" scope boundary.
     fn open_link_dialog(&mut self, kind: LinkKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -4970,6 +4963,10 @@ impl Workspace {
             Self::notice_nothing_to_act_on(&table, "Nothing to link to.", window, cx);
             return;
         };
+        let table = self.focused_table(window, cx);
+        if table.update(cx, |t, cx| t.tell_lossy_names(true, window, cx)) {
+            return;
+        }
         let Ok(source) = crate::file_table::local_vpath(&source_dir.join(&name)) else {
             window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
@@ -5006,8 +5003,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state
         });
-        self.link_dialog = Some(state);
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.link_dialog, state, cx);
     }
 
     pub(crate) fn close_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5027,7 +5023,7 @@ impl Workspace {
     /// `Ctrl+A` (`AttributesDialog`), T-5.2.8: opens the attributes/
     /// permissions dialog on the focused panel's selection -- or the cursor
     /// row, if nothing is selected, via the same
-    /// `copy_move_dialog::resolve_source_names` fallback F5/F6/F8 use and
+    /// `FileTable::file_targets` rule F5/F6/F8 use and
     /// that `docs/commands.md`'s own `panel && selection.nonempty`
     /// precondition for `file.attributes` implies. Deliberately *not* the
     /// "exactly one entry" scope T-5.2.7's link dialogs chose: changing
@@ -5055,7 +5051,7 @@ impl Workspace {
     /// `AttributesDialogState::new`), so that path skips the `stat` and
     /// shows the dialog synchronously.
     fn open_attributes_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
 
@@ -5072,33 +5068,25 @@ impl Workspace {
         // With the names, not when the dialog opens: the panel may show
         // another listing by then, and the check would be against that.
         let flat = crate::flat_source::FlatSource::of(source_table.read(cx));
-        let (names, dir_names) = {
-            let table_state = source_table.read(cx).state().read(cx);
-            let delegate = table_state.delegate();
-            let names = crate::copy_move_dialog::resolve_source_names(delegate);
-            // Directory-ness comes free out of the already-loaded model --
-            // no I/O, exactly as `open_delete_dialog` reads it. Only used
-            // to make the recursive hint line honest.
-            let model = delegate.model();
-            let dir_names: std::collections::HashSet<String> = model
-                .ordered_names()
-                .filter(|(id, _)| model.entries().kind(*id) == duet_types::EntryKind::Directory)
-                .map(|(_, name)| name.to_string())
-                .collect();
-            (names, dir_names)
-        };
+        let chosen = source_table.read(cx).file_targets(cx);
+        let names = chosen.names();
         if names.is_empty() {
             Self::notice_nothing_to_act_on(&source_table, "Nothing selected.", window, cx);
             return;
         }
 
+        if source_table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
+            return;
+        }
         let mut targets: Vec<VPath> = Vec::with_capacity(names.len());
         let mut has_directory_target = false;
-        for name in &names {
-            let Ok(vpath) = crate::file_table::local_vpath(&current_dir.join(name)) else {
+        for file in &chosen.files {
+            let Ok(vpath) = crate::file_table::local_vpath(&current_dir.join(&file.name)) else {
                 continue;
             };
-            has_directory_target |= dir_names.contains(name);
+            // Known from the listing, no I/O. Only used to make the
+            // recursive hint line honest.
+            has_directory_target |= file.kind == duet_types::EntryKind::Directory;
             targets.push(vpath);
         }
         if targets.is_empty() {
@@ -5121,7 +5109,7 @@ impl Workspace {
         }
 
         let target = targets[0].clone();
-        let shown = ShownThen::of(&source_table, cx);
+        let shown = ShownThen::of(self, &source_table, window, cx);
         let seq = self.prepare_dialog(shown, single_name.clone(), cx);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
@@ -5149,7 +5137,10 @@ impl Workspace {
                 // silently swallowed Ctrl+A.
                 let prefill = rx.await.unwrap_or(None);
                 let _ = weak_workspace.update_in(cx, |this: &mut Workspace, window, cx| {
-                    if !this.prepared_dialog_may_open(seq, cx) {
+                    let Some(shown) = this.take_prepared(seq, cx) else {
+                        return;
+                    };
+                    if !this.dialog_still_fits(&shown, window, cx) {
                         return;
                     }
                     this.show_attributes_dialog(
@@ -5161,6 +5152,15 @@ impl Workspace {
                         window,
                         cx,
                     );
+                    if let Some(dialog) = this.attributes_dialog.clone() {
+                        dialog.update(cx, |dialog, cx| {
+                            if shown.early_enter {
+                                dialog.ignore_early_enter(cx);
+                            } else if shown.is_late(cx) {
+                                dialog.hold_enter(cx);
+                            }
+                        });
+                    }
                 });
             })
             .detach();
@@ -5210,8 +5210,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state
         });
-        self.attributes_dialog = Some(state);
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.attributes_dialog, state, cx);
     }
 
     pub(crate) fn close_attributes_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5255,7 +5254,7 @@ impl Workspace {
     /// again on a failed scan); a result that arrives after the user
     /// closed the dialog is dropped.
     fn open_trash_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
         let xdg_data_home = match duet_config::paths::xdg_data_home() {
@@ -5339,8 +5338,7 @@ impl Workspace {
                 cx,
             )
         });
-        self.trash_dialog = Some(state.clone());
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.trash_dialog, state.clone(), cx);
         state
     }
 
@@ -5361,7 +5359,7 @@ impl Workspace {
     /// everything else as the last search left it. A no-op if it is
     /// already open. See `crate::search_dialog`.
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_key_refused(window, cx) {
+        if self.file_key_refused(window, cx) {
             return;
         }
         let side = self.focused_panel_side(window, cx);
@@ -5373,8 +5371,7 @@ impl Workspace {
         let memory = self.search_memory.clone();
         let workspace = cx.entity().downgrade();
         let state = cx.new(|cx| SearchDialogState::new(memory, base, workspace, window, cx));
-        self.search_dialog = Some(state);
-        cx.notify();
+        self.show_dialog(|ws| &mut ws.search_dialog, state, cx);
     }
 
     /// Closes the Find Files dialog (Escape with no search running),
@@ -5720,6 +5717,13 @@ impl Workspace {
         }
     }
 
+    /// Whether `side`'s footer says that something is being opened there;
+    /// `None` when nothing is.
+    pub(crate) fn opening_is_shown(&self, side: PanelSide, cx: &App) -> Option<bool> {
+        let table = self.table_on(side, cx).read(cx);
+        table.is_opening().then(|| !table.is_leaving())
+    }
+
     /// Esc in the path bar while the archive it asked for is being opened.
     pub(crate) fn cancel_opening(&mut self, side: PanelSide, cx: &mut Context<Self>) {
         let panel = match side {
@@ -6057,6 +6061,7 @@ impl Workspace {
                 quick_view_pane(viewer, window, cx, tokens, theme.border).into_any_element()
             }
             None => panel_view(
+                "left",
                 &self.left_panel,
                 left_header,
                 left_footer,
@@ -6071,6 +6076,7 @@ impl Workspace {
                 quick_view_pane(viewer, window, cx, tokens, theme.border).into_any_element()
             }
             None => panel_view(
+                "right",
                 &self.right_panel,
                 right_header,
                 right_footer,
@@ -6098,6 +6104,9 @@ impl Workspace {
                             .size_full()
                             .relative()
                             .debug_selector(|| "workspace-left-panel".into())
+                            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                                this.focus_side(PanelSide::Left, window, cx);
+                            }))
                             .child(left_content)
                             .children(self.drive_menu_anchor(PanelSide::Left, cx)),
                     ),
@@ -6111,6 +6120,9 @@ impl Workspace {
                             .size_full()
                             .relative()
                             .debug_selector(|| "workspace-right-panel".into())
+                            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                                this.focus_side(PanelSide::Right, window, cx);
+                            }))
                             .child(right_content)
                             .children(self.drive_menu_anchor(PanelSide::Right, cx)),
                     ),
@@ -6122,16 +6134,42 @@ impl Workspace {
             )
     }
 
-    /// T-5.3.5: the command line entity, in a wrapper that stops the
-    /// workspace root's focus-on-mouse-down from stealing the click (the
-    /// same `prevent_default` the titlebar needed, PR #60).
+    /// The keyboard to `side`: its files, or the quick view in their place.
+    ///
+    /// Called for every press in a panel ([`Self::dual_pane`]), before what
+    /// is under the pointer hears of it, and so the one rule for what a
+    /// click does to the focus: the clicked panel gets it, whichever part
+    /// was clicked, unless a field there then takes it. A menu above a
+    /// panel is not part of it, and the table's scroll bars and column
+    /// edges keep their presses to themselves: the focus stays. A click outside the panels leaves the focus
+    /// where it is, which is why the workspace's root element must not be
+    /// focusable: it would take the focus from every click that nothing
+    /// else wants, and the panels' keys do not work there.
+    fn focus_side(&self, side: PanelSide, window: &mut Window, cx: &App) {
+        let handle = match self.quick_view_on(side) {
+            Some(viewer) => viewer.read(cx).focus_handle(cx),
+            None => match side {
+                PanelSide::Left => &self.left_panel,
+                PanelSide::Right => &self.right_panel,
+            }
+            .read(cx)
+            .active_focus_handle(cx),
+        };
+        window.focus(&handle);
+    }
+
+    /// Nothing on the screen has the focus any more: the active panel gets
+    /// it, so that Tab, Esc and the arrows always do something. Not under
+    /// a dialog, where they would act on files behind it.
+    fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.a_dialog_is_open() && !self.an_overlay_is_open() {
+            self.focus_side(self.last_active_side, window, cx);
+        }
+    }
+
+    /// T-5.3.5: the command line entity.
     fn command_line_row(&self, _cx: &Context<Self>) -> impl IntoElement {
-        gpui::div()
-            .w_full()
-            .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
-                window.prevent_default();
-            })
-            .child(self.command_line.clone())
+        gpui::div().w_full().child(self.command_line.clone())
     }
 
     /// Which panel currently holds keyboard focus, if either does.
@@ -6185,6 +6223,11 @@ impl Workspace {
             PanelSide::Right => self.right_panel.read(cx).active_table().clone(),
         };
         let (source_table, target_table) = (panel(source), panel(target));
+        if source_table.read(cx).transfers_by_name(cx)
+            && source_table.update(cx, |t, cx| t.tell_lossy_names(true, window, cx))
+        {
+            return;
+        }
         let dir = source_table.read(cx).transfer_dir(cx);
         // A running quick search or filter ends, as on any navigation.
         source_table.update(cx, |table, cx| table.exit_quick_search(cx));
@@ -6276,7 +6319,8 @@ impl Workspace {
 
     /// `cmdline.insert_name` / `cmdline.insert_path` (Ctrl+Enter /
     /// Ctrl+Shift+Enter): the cursor entry's name or full path, shell-
-    /// quoted, appended to the command line. Focus stays where it is, as
+    /// quoted, appended to the command line; always the path while a `cd` is
+    /// on its way. Focus stays where it is, as
     /// in TC -- the user is either typing a command or picking files.
     pub(crate) fn insert_cursor_name_into_command_line(
         &mut self,
@@ -6285,12 +6329,28 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let (side, _, name) = self.command_line_context(cx);
+        let table = self.table_on(side, cx);
+        let line = self.command_line.read(cx);
+        let elsewhere = line.may_run_elsewhere();
+        // While a `cd` is on its way the panel's keys do nothing, but into a
+        // line being typed a name goes, with its folder (below).
+        let typing = elsewhere && line.has_focus(window, cx);
+        if !(typing && table.read(cx).is_leaving())
+            && table.update(cx, |table, cx| table.tell_still_reading(window, cx))
+        {
+            return;
+        }
+        if table.update(cx, |t, cx| t.tell_lossy_names(true, window, cx)) {
+            return;
+        }
         let Some(name) = name else {
             return;
         };
         let Some(dir) = self.require_local(side, LocalAction::InsertName, window, cx) else {
             return;
         };
+        // The name alone would be another file where the line runs.
+        let full_path = full_path || elsewhere;
         let text = if full_path {
             dir.join(&name).to_string_lossy().into_owned()
         } else {
@@ -6427,12 +6487,6 @@ impl Workspace {
     }
 }
 
-impl Focusable for Workspace {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -6507,11 +6561,17 @@ impl Render for Workspace {
         v_flex()
             .id("workspace-root")
             .key_context("Workspace")
-            .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .capture_action(
+                cx.listener(|this, _: &file_table::EnterDirectory, window, cx| {
+                    if this.enter_is_early(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &TransferLeft, window, cx| {
                 this.transfer_to(PanelSide::Left, window, cx);
             }))
@@ -6633,7 +6693,7 @@ impl Render for Workspace {
                 this.open_viewer(window, cx);
             }))
             .on_action(cx.listener(|this, _: &QuickViewToggle, window, cx| {
-                this.toggle_quick_view(window, cx);
+                this.quick_view_key(window, cx);
             }))
             .on_action(cx.listener(|this, _: &SymlinkDialog, window, cx| {
                 this.open_link_dialog(LinkKind::Symlink, window, cx);
@@ -6662,7 +6722,17 @@ impl Render for Workspace {
             // Before the panel's own Esc: one press gives up one thing.
             .capture_action(
                 cx.listener(|this, _: &file_table::QuickSearchCancel, _window, cx| {
-                    if this.give_up_preparing() {
+                    if this.give_up_preparing(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            // The command line has an Esc of its own.
+            .capture_action(
+                cx.listener(|this, _: &duet_widgets::input::Escape, window, cx| {
+                    if this.command_line.read(cx).has_focus(window, cx)
+                        && this.give_up_preparing(cx)
+                    {
                         cx.stop_propagation();
                     }
                 }),
@@ -6678,50 +6748,30 @@ impl Render for Workspace {
             // resizing comes from `Root`'s own decoration-aware
             // `window_border()` edges (`duet_widgets::layout`'s doc
             // comment has the full story).
-            // UAT regression (PR #60): this root's own `.track_focus(..)`
-            // above makes GPUI register an automatic "focus me on
-            // mouse-down" listener for the whole root, and the titlebar is
-            // a plain child of it with no focus story of its own -- so
-            // every click on the drag region (a window move, or the
-            // double-click that maximizes on Linux) bubbled up and handed
-            // keyboard focus to the workspace root, silently deactivating
-            // whichever panel had it. GPUI's documented opt-out is
-            // `prevent_default()` from a mouse-down listener that runs
-            // before the root's (bubble phase runs innermost-first, so
-            // this wrapper's listener does). It only suppresses that focus
-            // transfer: `TitleBar`'s own listeners (drag-to-move,
-            // double-click-to-maximize) and its control icons' `on_click`
-            // handlers are explicit listeners, unaffected.
             .when(self.draws_own_title_bar(window), |this| {
                 this.child(
-                    gpui::div()
-                        .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
-                            window.prevent_default();
-                        })
-                        .child(
-                            TitleBar::new().child(
-                                // A long path is cut at the end with "…",
-                                // never pushing the window buttons off the
-                                // bar. `flex_1().w_0()` gives the text the
-                                // bar's free width instead of its own
-                                // (TitleBar's inner row cannot shrink below
-                                // its content); `line_clamp(1)` is what
-                                // truncates. Not `whitespace_nowrap`: GPUI
-                                // then keeps the first, unconstrained
-                                // measurement and never applies the
-                                // ellipsis.
-                                gpui::div()
-                                    .debug_selector(|| "own-title".into())
-                                    .px_2()
-                                    .flex_1()
-                                    .w_0()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .line_clamp(1)
-                                    .child(self.window_title_text.clone()),
-                            ),
-                        ),
+                    TitleBar::new().child(
+                        // A long path is cut at the end with "…",
+                        // never pushing the window buttons off the
+                        // bar. `flex_1().w_0()` gives the text the
+                        // bar's free width instead of its own
+                        // (TitleBar's inner row cannot shrink below
+                        // its content); `line_clamp(1)` is what
+                        // truncates. Not `whitespace_nowrap`: GPUI
+                        // then keeps the first, unconstrained
+                        // measurement and never applies the
+                        // ellipsis.
+                        gpui::div()
+                            .debug_selector(|| "own-title".into())
+                            .px_2()
+                            .flex_1()
+                            .w_0()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .line_clamp(1)
+                            .child(self.window_title_text.clone()),
+                    ),
                 )
             })
             .child(
@@ -7667,6 +7717,11 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
         text.push_str(&format!(" \u{2014} {indicator}"));
     }
 
+    if let Some(order) = table.unseen_order_text(cx) {
+        text.push_str(" \u{2014} ");
+        text.push_str(order);
+    }
+
     // T-6.1.13: the branch view's progress while it streams in, and the
     // folders it could not read.
     if let Some(status) = table.branch_status_text() {
@@ -7698,6 +7753,7 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
 /// doesn't depend on the theme's brightness contrast being strong enough
 /// on its own.
 fn panel_chrome(
+    side_tag: &'static str,
     header: gpui::AnyElement,
     footer_text: impl Into<SharedString>,
     active: bool,
@@ -7735,9 +7791,54 @@ fn panel_chrome(
                 .bg(tokens.color.statusbar_bg)
                 .border_t_1()
                 .border_color(tokens.color.border_default)
-                .truncate()
-                .child(footer_text.into()),
+                .debug_selector(|| format!("panel-footer-{side_tag}"))
+                .child(ellipsized(footer_text.into())),
         )
+}
+
+/// One line of text, as wide as there is room, ending in an ellipsis when
+/// it is longer.
+///
+/// `truncate()` alone cuts it off without one here: gpui measures the text
+/// first with no limit to its width, for the panels' own sizes, and keeps
+/// that. So the line is made when it is painted, and its place is known.
+fn ellipsized(text: SharedString) -> impl IntoElement {
+    gpui::div()
+        .relative()
+        .w_full()
+        // As high as a line.
+        .child("\u{a0}")
+        .child(
+            gpui::canvas(
+                move |bounds, window, cx| {
+                    let (text, runs) = shortened(text, bounds.size.width, window, cx);
+                    let size = window.text_style().font_size.to_pixels(window.rem_size());
+                    window.text_system().shape_line(text, size, &runs, None)
+                },
+                |bounds, line, window, cx| {
+                    let _ = line.paint(bounds.origin, bounds.size.height, window, cx);
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+}
+
+/// `text` with an ellipsis for what is too much for `width`.
+fn shortened(
+    text: SharedString,
+    width: Pixels,
+    window: &Window,
+    cx: &App,
+) -> (SharedString, Vec<gpui::TextRun>) {
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    let mut runs = vec![style.to_run(text.len())];
+    let mut wrapper = cx.text_system().line_wrapper(style.font(), size);
+    let text = wrapper.truncate_line(text, width, "\u{2026}", &mut runs);
+    (text, runs)
 }
 
 /// Reads whichever `FileTable` is currently `panel`'s active tab and
@@ -7775,6 +7876,7 @@ struct PanelHeader {
 /// sides: nothing here is left/right-specific, only which `Entity<Panel>`
 /// and pre-computed header/footer/active values the caller passes in.
 fn panel_view(
+    side_tag: &'static str,
     panel: &Entity<Panel>,
     header: gpui::AnyElement,
     footer_text: impl Into<SharedString>,
@@ -7801,6 +7903,7 @@ fn panel_view(
         })
         .rounded_md()
         .child(panel_chrome(
+            side_tag,
             header,
             footer_text,
             active,
@@ -7869,7 +7972,8 @@ fn scan_startup_recovery_reports(dir: &Path) -> (Vec<RecoveryReport>, Option<Str
         Err(err) => {
             tracing::warn!(
                 target: "duet_ui::workspace",
-                "startup recovery scan failed ({dir:?}): {err}"
+                err = ?err.to_string(),
+                "startup recovery scan failed ({dir:?})"
             );
             let notice = format!("Couldn't check for interrupted operations: {err}");
             return (Vec::new(), Some(notice));
@@ -7936,6 +8040,7 @@ fn resolve_panel_session(
             locked: false,
             lock_dir_change: false,
             cursor_name: None,
+            cursor_moved_from: None,
             sort_column: duet_config::SessionSortColumn::Name,
             sort_ascending: true,
             unsorted: false,
@@ -8307,7 +8412,12 @@ mod tests {
 
     use super::*;
 
+    mod command_lines;
+    mod cursor_nobody_placed;
+    mod delete_question;
+    mod exactly_what_was_chosen;
     mod fast_keys;
+    mod focus_after_clicks;
     mod path_bar_leaves;
     mod stale_rows;
 
@@ -10734,9 +10844,8 @@ mod tests {
     /// T-5.3.4 end to end: with a fixture MIME database and one desktop
     /// entry in the test's own XDG directories, Enter on a `.txt` runs
     /// that entry's `Exec` with the file's path, and "Open With" lists
-    /// it (and launches it when chosen). Real desktop-entry lookup, real
-    /// process launch -- the entry is a shell script that records its
-    /// argument.
+    /// it (and launches it when chosen). Real desktop-entry lookup; the
+    /// launch is `launcher::fake`'s.
     #[gpui::test]
     fn enter_on_a_file_launches_its_association_and_open_with_lists_it(cx: &mut TestAppContext) {
         use crate::file_table::EnterDirectory;
@@ -10745,7 +10854,6 @@ mod tests {
             // test's data dir, injected as the launch tables (the
             // machine's own apps stay out; no environment change).
             let fixture = OpenerFixture::install(data_dir, vcx);
-            let marker = fixture.marker.clone();
 
             let dir = tempfile::tempdir().unwrap();
             let note = dir.path().join("note.txt");
@@ -10764,11 +10872,8 @@ mod tests {
             );
 
             vcx.dispatch_action(EnterDirectory);
-            wait_until(vcx, |_| marker.exists());
-            assert_eq!(
-                std::fs::read_to_string(&marker).unwrap().trim_end(),
-                note.to_string_lossy()
-            );
+            wait_until(vcx, |_| fixture.launches() == 1);
+            assert_eq!(fixture.recorded(), std::slice::from_ref(&note));
             assert_eq!(
                 table.read_with(vcx, |t, _| t.current_dir().to_path_buf()),
                 dir.path().to_path_buf(),
@@ -10777,7 +10882,6 @@ mod tests {
 
             // Open With: the chooser lists the fixture entry; choosing it
             // launches the same way.
-            std::fs::remove_file(&marker).unwrap();
             vcx.dispatch_action(OpenWith);
             wait_until(vcx, |vcx| {
                 workspace.read_with(vcx, |ws, _| ws.open_with.is_some())
@@ -10805,11 +10909,10 @@ mod tests {
                 workspace.read_with(vcx, |ws, _| ws.open_with.is_none()),
                 "chooser closed"
             );
-            wait_until(vcx, |_| marker.exists());
+            wait_until(vcx, |_| fixture.launches() == 2);
 
             // A selection that includes the cursor: "Open" launches the
             // %F entry once with every selected file.
-            std::fs::remove_file(&marker).unwrap();
             let other = dir.path().join("other.txt");
             std::fs::write(&other, b"more").unwrap();
             focus_left_panel_at(&workspace, vcx, dir.path());
@@ -10828,24 +10931,23 @@ mod tests {
             let targets = table.read_with(vcx, |t, cx| t.open_targets(cx));
             assert_eq!(targets.len(), 2, "both selected files");
             vcx.dispatch_action(OpenDefault);
-            wait_until(vcx, |_| marker.exists());
-            let recorded = std::fs::read_to_string(&marker).unwrap();
-            assert!(
-                recorded.contains(&*note.to_string_lossy())
-                    && recorded.contains(&*other.to_string_lossy()),
-                "one instance got both files: {recorded:?}"
+            wait_until(vcx, |_| fixture.launches() == 3);
+            assert_eq!(
+                fixture.recorded(),
+                [note, other],
+                "one instance, both files"
             );
+            assert!(!fixture.marker.exists(), "the real program was started");
         });
     }
 
     /// A `text/plain` association confined to `data_dir`, injected into
     /// the app as its launch tables (`launcher::TestLaunchTables`), so no
     /// environment variable changes and the process-wide table cache is
-    /// never touched: "Fixture Opener", a `%F` script writing its
-    /// arguments, one per line, to [`Self::marker`] -- atomically (a
-    /// temporary file renamed into place), so a test that sees the
-    /// marker never reads it half-written.
+    /// never touched: "Fixture Opener", a `%F` script. It is not run
+    /// (`launcher::fake`); [`Self::marker`] is there if it was.
     struct OpenerFixture {
+        script: PathBuf,
         marker: PathBuf,
     }
 
@@ -10857,10 +10959,7 @@ mod tests {
             let script = data_dir.join("opener.sh");
             std::fs::write(
                 &script,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{m}.tmp' && mv '{m}.tmp' '{m}'\n",
-                    m = marker.display()
-                ),
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
             )
             .unwrap();
             {
@@ -10888,17 +10987,24 @@ mod tests {
             vcx.update(|_, cx| {
                 cx.set_global(launcher::TestLaunchTables(std::sync::Arc::new(tables)));
             });
-            Self { marker }
+            Self { script, marker }
         }
 
-        /// The launched files, sorted; empty while nothing was launched
-        /// (or the marker cannot be read).
+        fn plans(&self) -> Vec<duet_meta::LaunchPlan> {
+            let mut plans = launcher::fake::started();
+            plans.retain(|plan| Path::new(&plan.argv[0]) == self.script);
+            plans
+        }
+
+        fn launches(&self) -> usize {
+            self.plans().len()
+        }
+
+        /// The files launched last, sorted; empty while nothing was.
         fn recorded(&self) -> Vec<PathBuf> {
-            let mut paths: Vec<PathBuf> = std::fs::read_to_string(&self.marker)
-                .unwrap_or_default()
-                .lines()
-                .map(PathBuf::from)
-                .collect();
+            let last = self.plans().pop();
+            let args = last.iter().flat_map(|plan| &plan.argv[1..]);
+            let mut paths: Vec<PathBuf> = args.map(PathBuf::from).collect();
             paths.sort();
             paths
         }
@@ -12025,7 +12131,8 @@ mod tests {
             wait_until_no_draw(vcx, |vcx| {
                 cl.read_with(vcx, |cl, _| {
                     cl.run_info().is_some_and(|r| r.status.is_some())
-                        && cl.output_lines().any(|l| l == "done")
+                        // On the prompt's line if it came quickly.
+                        && cl.output_lines().any(|l| l.ends_with("done"))
                 })
             });
             if cl.read_with(vcx, |cl, _| cl.answer_ended()) {
@@ -12153,19 +12260,6 @@ mod tests {
     fn command_line_shift_enter_never_runs_an_answer(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let dir = tempfile::tempdir().unwrap();
-            // A "terminal" that leaves a marker if anything launches it.
-            let marker = dir.path().join("launched");
-            let terminal = dir.path().join("term.sh");
-            std::fs::write(
-                &terminal,
-                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-            )
-            .unwrap();
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o755)).unwrap();
-            // SAFETY: nextest runs each test in its own process.
-            unsafe { std::env::set_var("TERMINAL", &terminal) };
-
             focus_left_panel_at(&workspace, vcx, dir.path());
             let _ = vcx.update(|window, cx| window.draw(cx));
             let line = "printf 'Password: '; cat >/dev/null";
@@ -12184,7 +12278,10 @@ mod tests {
                 assert_eq!(cl.history().len(), history_before);
             });
             assert_eq!(history_file_text(), file_before);
-            assert!(!marker.exists(), "no terminal was launched");
+            let in_terminal = |plan: &duet_meta::LaunchPlan| {
+                plan.terminal && plan.cwd.as_deref() == Some(dir.path())
+            };
+            assert!(!launcher::fake::started().iter().any(in_terminal));
         });
     }
 
@@ -12237,10 +12334,16 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             focus_left_panel_at(&workspace, vcx, dir.path());
             let _ = vcx.update(|window, cx| window.draw(cx));
-            let line = "printf 'Password: '; sleep 0.3; echo noise; sleep 0.3";
+            // Each step waits for the test: on a busy machine the prompt used
+            // to be over before the first look at it, which then waited for
+            // it in vain.
+            let line = "printf 'Password: '; until [ -e go1 ]; do sleep 0.02; done; \
+                        echo noise; until [ -e go2 ]; do sleep 0.02; done";
+            let step = |name| std::fs::write(dir.path().join(name), "").unwrap();
             let cl = start_prompting(&workspace, vcx, line, "Password: ", true);
             let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
             vcx.simulate_input("hun");
+            step("go1");
             wait_until_no_draw(vcx, |vcx| {
                 cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l.ends_with("noise")))
             });
@@ -12248,6 +12351,7 @@ mod tests {
                 cl.read_with(vcx, |cl, _| cl.is_masked()),
                 "a line keeps the mask"
             );
+            step("go2");
             wait_until_no_draw(vcx, |vcx| {
                 cl.read_with(vcx, |cl, _| {
                     cl.run_info().is_some_and(|r| r.status.is_some())
@@ -12503,6 +12607,7 @@ mod tests {
             locked,
             lock_dir_change: false,
             cursor_name: None,
+            cursor_moved_from: None,
             sort_column: duet_config::SessionSortColumn::Name,
             sort_ascending: true,
             unsorted: false,
@@ -14992,7 +15097,7 @@ mod tests {
     /// Points the left panel at `dir`, focuses it, and draws -- the shared
     /// preamble of every delete test below (each of which then dispatches
     /// `DeleteDialog`/`DeletePermanentDialog` with the cursor on `dir`'s
-    /// sole entry, exercising `resolve_source_names`' cursor fallback).
+    /// sole entry, exercising `file_targets`' cursor fallback).
     fn focus_left_panel_at(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, dir: &Path) {
         let left_table =
             workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
@@ -15136,6 +15241,11 @@ mod tests {
         wait_until(vcx, |vcx| {
             state.read_with(vcx, |s, _| s.write_protected_paths().is_some())
         });
+        // No Enter that came with it is the answer.
+        state.update_in(vcx, |s, window, cx| {
+            assert!(s.confirm_for_test(window, cx).is_none(), "taken at once");
+        });
+        vcx.executor().advance_clock(Duration::from_millis(310));
         state
     }
 
@@ -20635,6 +20745,70 @@ mod tests {
             text,
             "0 of 0 files and 0 of 1 directory selected, 0 B of 0 B"
         );
+    }
+
+    /// Too long for its panel, the footer ends in an ellipsis.
+    #[gpui::test]
+    fn a_long_footer_ends_in_an_ellipsis(cx: &mut TestAppContext) {
+        let vcx = cx.add_empty_window();
+        let mut shown = |text: &'static str, width: f32| {
+            vcx.update(|window, cx| {
+                let (text, runs) = shortened(text.into(), px(width), window, cx);
+                assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), text.len());
+                text
+            })
+        };
+        let long =
+            "0 of 3 files selected \u{2014} 10 GB free of 20 GB \u{2014} sorted by extension";
+        assert_eq!(shown("3 files", 300.), "3 files");
+        assert_eq!(shown(long, 5000.), long);
+        let cut = shown(long, 300.);
+        assert!(cut.starts_with("0 of 3"), "{cut}");
+        assert!(cut.ends_with('\u{2026}') && cut.len() < long.len(), "{cut}");
+    }
+
+    /// Ctrl+F4 with no Ext column: the footer says the order; with the
+    /// column there is an arrow, and nothing to say.
+    #[gpui::test]
+    fn the_footer_says_an_order_no_column_header_shows(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            let footer = |vcx: &mut VisualTestContext| {
+                vcx.update(|_, cx| panel_footer_text(table.read(cx), cx))
+            };
+            let order =
+                |vcx: &mut VisualTestContext| table.read_with(vcx, |t, cx| t.unseen_order_text(cx));
+            assert_eq!(order(vcx), None);
+            for (keys, text) in [
+                ("ctrl-f4", Some("sorted by extension, A to Z")),
+                ("ctrl-f4", Some("sorted by extension, Z to A")),
+                ("ctrl-f6", None),
+                ("ctrl-f7", Some("unsorted")),
+                ("ctrl-f3", None),
+                // No headers at all.
+                ("ctrl-1", None),
+                ("ctrl-f6", Some("sorted by size, largest first")),
+            ] {
+                vcx.simulate_keystrokes(keys);
+                assert_eq!(order(vcx), text, "{keys}");
+                if let Some(text) = text {
+                    assert!(footer(vcx).contains(text), "{keys}");
+                }
+            }
+            vcx.simulate_keystrokes("ctrl-2");
+            vcx.simulate_keystrokes("ctrl-f4");
+            assert!(order(vcx).is_some());
+            table.update(vcx, |t, cx| {
+                t.state().clone().update(cx, |state, cx| {
+                    state
+                        .delegate_mut()
+                        .toggle_column(crate::columns::ColumnKind::Extension, cx);
+                });
+            });
+            assert_eq!(order(vcx), None);
+        });
     }
 
     // -- Num + / Num - mask dialog (FR-SEL-03) ---------------------------------

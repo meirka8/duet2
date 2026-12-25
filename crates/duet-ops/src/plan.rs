@@ -486,6 +486,7 @@ impl Plan {
                     dev: Some(dev),
                     ino: Some(ino),
                     is_dir: None,
+                    made: None,
                 }),
             })
             .collect()

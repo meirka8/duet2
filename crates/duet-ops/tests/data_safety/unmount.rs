@@ -298,6 +298,10 @@ impl FileSystem for DeviceFs {
     async fn journal_is_certain(&self, p: &VPath) -> bool {
         LocalFs.journal_is_certain(p).await
     }
+    /// So a job makes its mark (`executor::one_folder`) in the destination only.
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        LocalFs.may_miss_new_names(p).await
+    }
 }
 
 /// The source tree of `scenarios::build_source_tree`, at `src`, planned for

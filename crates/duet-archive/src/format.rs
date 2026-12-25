@@ -289,6 +289,9 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
             }
         }
         index.set_container(identity);
+        index
+            .measured(self.format.locator_bytes(&index))
+            .map_err(|e| in_archive(describe, &shown, e))?;
         Ok(Arc::new(index))
     }
 
@@ -301,7 +304,7 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
     }
 
     fn index_bytes(&self, index: &Self::Index) -> u64 {
-        index.heap_bytes() + self.format.locator_bytes(index)
+        index.bytes()
     }
 
     fn index_confidential(&self, index: &Self::Index) -> bool {
@@ -323,6 +326,9 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
                 shown: user_path(&src),
             });
         }
+        let charge = index
+            .mount_charge()
+            .map_err(|e| in_archive(self.format.describe(), &user_path(&src), e))?;
         let state = self
             .format
             .mount_state(&src, &index)
@@ -332,6 +338,7 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
             src,
             index,
             state,
+            charge,
         )))
     }
 }

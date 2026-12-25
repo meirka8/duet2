@@ -269,7 +269,9 @@ impl FileSystem for DriveFs {
                 let e = std::io::Error::from_raw_os_error(1);
                 return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
             }
-            if !self.drive.journal && self.faults.failed.load(Ordering::SeqCst) {
+            // (A mark is an empty folder of the job's own.)
+            let is_mark = p.to_string().contains("-duet-one-folder");
+            if !self.drive.journal && !is_mark && self.faults.failed.load(Ordering::SeqCst) {
                 self.gone_too_late.lock().unwrap().push(p.to_string());
             }
         }
@@ -342,8 +344,9 @@ impl FileSystem for DriveFs {
         }
         Ok(entry)
     }
+    /// (Like FAT, so that a job makes a mark there before its first step.)
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
-        LocalFs.exchange_replace_supported(p).await
+        !on_drive(p) && LocalFs.exchange_replace_supported(p).await
     }
     async fn entry_is_only_a_name(&self, p: &VPath) -> bool {
         !on_drive(p)

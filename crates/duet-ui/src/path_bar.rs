@@ -656,6 +656,11 @@ impl Render for PathBarState {
         v_flex()
             .w_full()
             .key_context("PathBar")
+            // A click beside the field (on what is wrong with the path, on
+            // a completion) leaves the keyboard in it.
+            .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                this.input.update(cx, |state, cx| state.focus(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 this.try_complete(window, cx);
@@ -714,6 +719,7 @@ pub(crate) fn breadcrumb_header(
     let on_edit_for_bar = on_edit.clone();
     h_flex()
         .id(SharedString::from(format!("path-bar-{side_tag}")))
+        .debug_selector(move || format!("path-bar-{side_tag}"))
         .w_full()
         .items_center()
         .gap_0()
@@ -729,6 +735,7 @@ pub(crate) fn breadcrumb_header(
                 .child(
                     div()
                         .id(SharedString::from(format!("crumb-{side_tag}-{i}")))
+                        .debug_selector(move || format!("crumb-{side_tag}-{i}"))
                         .px_1()
                         .rounded_sm()
                         .cursor_pointer()

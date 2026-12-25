@@ -34,11 +34,12 @@ use crate::format::{ArchiveFormat, Probe};
 use crate::index::{FileMember, IndexBuilder, MemberMeta, RawKind, RawMember};
 use crate::io::RangeReader;
 use crate::member::RejectReason;
+use crate::raw;
 use crate::registry::has_extension;
 
 pub const MAGIC: &[u8; 8] = b"!<arch>\n";
 pub const THIN_MAGIC: &[u8; 8] = b"!<thin>\n";
-const HEADER: u64 = 60;
+pub(crate) const HEADER: u64 = 60;
 
 /// The `ar` format.
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,10 +52,7 @@ pub struct ArLocator {
 }
 
 pub(crate) fn corrupt(offset: u64, what: impl std::fmt::Display) -> Box<VfsError> {
-    Box::new(VfsError::new(
-        ErrorKind::Fatal,
-        format!("corrupt archive at byte {offset}: {what}"),
-    ))
+    raw::fatal(format!("corrupt archive at byte {offset}: {what}"))
 }
 
 fn io_err(e: std::io::Error) -> Box<VfsError> {
@@ -63,7 +61,7 @@ fn io_err(e: std::io::Error) -> Box<VfsError> {
 
 /// A decimal (or octal) header field: digits, then only spaces. Empty is
 /// `None`.
-pub(crate) fn field(raw: &[u8], radix: u32, offset: u64, name: &str) -> Result<Option<u64>> {
+fn field(raw: &[u8], radix: u32, offset: u64, name: &str) -> Result<Option<u64>> {
     let text =
         std::str::from_utf8(raw).map_err(|_| corrupt(offset, format!("bad {name} field")))?;
     let digits = text.trim_end_matches(' ');
@@ -79,6 +77,51 @@ pub(crate) fn field(raw: &[u8], radix: u32, offset: u64, name: &str) -> Result<O
     u64::from_str_radix(digits, radix)
         .map(Some)
         .map_err(|_| corrupt(offset, format!("bad {name} field '{digits}'")))
+}
+
+/// What a member's header says.
+pub(crate) struct Header<'a> {
+    /// Without the spaces that fill it up.
+    pub name: &'a [u8],
+    pub data_start: u64,
+    /// The data's length: it ends within the archive.
+    pub len: u64,
+    pub meta: MemberMeta,
+}
+
+/// The header `h` at `pos` of an archive of `size` bytes, checked.
+pub(crate) fn header_fields(h: &[u8; HEADER as usize], pos: u64, size: u64) -> Result<Header<'_>> {
+    if &h[58..60] != b"`\n" {
+        return Err(corrupt(pos, "bad member header terminator"));
+    }
+    let len =
+        field(&h[48..58], 10, pos, "size")?.ok_or_else(|| corrupt(pos, "empty size field"))?;
+    let data_start = pos + HEADER;
+    let left = size.saturating_sub(data_start);
+    if len > left {
+        return Err(corrupt(
+            pos,
+            format!("member declares {len} bytes but only {left} remain"),
+        ));
+    }
+    let name_len = h[..16]
+        .iter()
+        .rposition(|&b| b != b' ')
+        .map_or(0, |i| i + 1);
+    let small = |v: Option<u64>| v.and_then(|v| u32::try_from(v).ok());
+    Ok(Header {
+        name: &h[..name_len],
+        data_start,
+        len,
+        meta: MemberMeta {
+            modified: field(&h[16..28], 10, pos, "mtime")?
+                .and_then(|s| i64::try_from(s).ok())
+                .map(|s| Timestamp::new(s, 0)),
+            uid: small(field(&h[28..34], 10, pos, "uid")?),
+            gid: small(field(&h[34..40], 10, pos, "gid")?),
+            mode: small(field(&h[40..48], 8, pos, "mode")?),
+        },
+    })
 }
 
 impl ArFormat {
@@ -123,38 +166,10 @@ impl ArFormat {
                 .await
                 .map_err(io_err)?;
             r.read_exact(&mut header).await.map_err(io_err)?;
-            if &header[58..60] != b"`\n" {
-                return Err(corrupt(pos, "bad member header terminator"));
-            }
-            let len = field(&header[48..58], 10, pos, "size")?
-                .ok_or_else(|| corrupt(pos, "empty size field"))?;
-            let data_start = pos + HEADER;
-            if len > size - data_start {
-                return Err(corrupt(
-                    pos,
-                    format!(
-                        "member declares {len} bytes but only {} remain",
-                        size - data_start
-                    ),
-                ));
-            }
+            let h = header_fields(&header, pos, size)?;
+            let (len, data_start, meta) = (h.len, h.data_start, h.meta);
             let data_end = data_start + len;
-            let raw_name = &header[0..16];
-            let trimmed = {
-                let end = raw_name
-                    .iter()
-                    .rposition(|&b| b != b' ')
-                    .map_or(0, |i| i + 1);
-                &raw_name[..end]
-            };
-            let meta = MemberMeta {
-                modified: field(&header[16..28], 10, pos, "mtime")?
-                    .and_then(|s| i64::try_from(s).ok())
-                    .map(|s| Timestamp::new(s, 0)),
-                uid: field(&header[28..34], 10, pos, "uid")?.and_then(|v| u32::try_from(v).ok()),
-                gid: field(&header[34..40], 10, pos, "gid")?.and_then(|v| u32::try_from(v).ok()),
-                mode: field(&header[40..48], 8, pos, "mode")?.and_then(|v| u32::try_from(v).ok()),
-            };
+            let trimmed = h.name;
 
             let name_buf: Vec<u8>;
             let mut start = data_start;

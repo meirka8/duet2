@@ -450,6 +450,10 @@ where
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         self.fs.exchange_replace_supported(p).await
     }
+
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        self.fs.may_miss_new_names(p).await
+    }
 }
 
 struct WatchedWriter {

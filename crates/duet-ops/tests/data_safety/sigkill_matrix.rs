@@ -2189,6 +2189,18 @@ fn deviceguard_sigkill_after_the_stopped_job_is_reported_before_job_finished_res
     device_guard_row("journal.job_finished.before_write", |_| {});
 }
 
+// -- One folder seen twice (not a step kind) ---------------------------------
+
+#[test]
+fn onefolder_sigkill_while_the_mark_is_in_the_destination_recovery_removes_it() {
+    crate::second_mount::killed_at("one_folder.marked", false);
+}
+
+#[test]
+fn onefolder_sigkill_while_the_mark_is_in_the_sources_folder_too_recovery_removes_both() {
+    crate::second_mount::killed_at("one_folder.marked_source", true);
+}
+
 // -- Items with the same name (not a step kind) ------------------------------
 
 /// The index of the step of `plan` that writes `name` in the destination.

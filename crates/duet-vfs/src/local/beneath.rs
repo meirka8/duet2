@@ -464,6 +464,7 @@ mod tests {
             dev: Some(meta.dev()),
             ino: Some(meta.ino()),
             is_dir: Some(true),
+            made: None,
         };
         let recorded = Roots::new(&[crate::ConfineRoot {
             path: vp(&root),

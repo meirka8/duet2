@@ -10,8 +10,9 @@ use std::ops::ControlFlow;
 
 use duet_types::{EntryKind, Result, Timestamp};
 
-use super::{For, Image, SECTOR, Volume, corrupt, le32};
+use super::{For, Image, SECTOR, Volume, corrupt};
 use crate::index::MemberMeta;
+use crate::raw::le32;
 
 /// Continuation areas followed for one file. A name of 255 bytes and a
 /// link target of 4096 fit in three.
@@ -166,8 +167,6 @@ pub(super) fn read(image: &mut Image<'_>, block: u64, area: &[u8]) -> Result<Roc
         if len > SECTOR {
             return Err(corrupt(at, "a Rock Ridge continuation area is too large"));
         }
-        // Also when it is in memory: it is gone through again.
-        image.count(len as u64)?;
         area = image.read(For::Continuation, at, len)?.to_vec();
     }
     Err(corrupt(0, "Rock Ridge continuation areas lead on and on"))

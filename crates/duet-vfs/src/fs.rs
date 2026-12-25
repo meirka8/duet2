@@ -26,14 +26,25 @@ pub struct DeviceIdentity {
 /// `st_ino`. Two paths with the same identity are one entry (two hard
 /// links, or two names a filesystem folds together). `None` in either
 /// field: the backend cannot say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct EntryIdentity {
     pub dev: Option<u64>,
     pub ino: Option<u64>,
     /// Whether the entry is a directory (a symlink to one is not); `None`:
     /// the backend did not say.
     pub is_dir: Option<bool>,
+    /// What kind of entry it is and when it was made, if the backend says.
+    /// Not compared: one identity may come from a call that did not ask.
+    pub made: Option<(duet_types::EntryKind, duet_types::Timestamp)>,
 }
+
+impl PartialEq for EntryIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.is_dir) == (other.dev, other.ino, other.is_dir)
+    }
+}
+
+impl Eq for EntryIdentity {}
 
 /// What [`FileSystem::file_identity`] reports: device, number, and time of birth
 /// if there is one, since numbers are used again.
@@ -768,6 +779,7 @@ pub trait FileSystem: Send + Sync {
             dev: meta.dev,
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
+            made: meta.created.map(|created| (meta.kind, created)),
         })
     }
 
@@ -809,5 +821,15 @@ pub trait FileSystem: Send + Sync {
     /// the caller then replaces one entry per folder at a time.
     async fn exchange_replace_supported(&self, _p: &VPath) -> bool {
         false
+    }
+
+    /// Whether the folder `p` can go on without a name that was made in it
+    /// through another mount of the same storage: a network filesystem or a
+    /// FUSE driver, which may remember what was in the folder. `duet_ops`
+    /// then makes sure in another way that two folders are not one.
+    ///
+    /// The provided implementation answers `true`, which is always safe.
+    async fn may_miss_new_names(&self, _p: &VPath) -> bool {
+        true
     }
 }

@@ -419,6 +419,7 @@ impl FileSystem for FoldCaseFs {
             dev: meta.dev,
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
+            made: None,
         })
     }
     /// What the folder underneath answers -- unless this one renumbers

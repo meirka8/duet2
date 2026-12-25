@@ -204,6 +204,19 @@ The fixture for both rows is a cross-device move of the source tree onto a simul
 
 Beyond the rows, `tests/data_safety/unmount.rs` drives the guard in-process (unmount mid-copy, mid-move on either side, between a move's last copy and its first removal, during a pause, during a conflict prompt; re-run while still unmounted and after a remount), and `privileged::bind_mount_unmounted_under_a_paused_copy_or_move_lands_nothing_underneath` takes a real bind mount away from under a paused job.
 
+## One folder seen twice (not a step kind)
+
+Added 2026-12-25. Two mounts of one storage have two device numbers, so a move from a folder to itself through the second mount was planned as one across devices: it replaced each file by its own copy and then removed the "source", which was that copy. Before the first step of every copy, move, re-run and resume, `crates/duet-ops/src/executor/one_folder.rs` makes an empty folder with an empty one in it (the mark) in the destination and looks for it in the source's folder; for a move from a network filesystem or FUSE it makes the outer one there as well, which no remembered listing can hide. Where one side is an rclone mount no mark is made at all; the mount table and the files the job would remove decide (by size and time, and where only the time differs by the first and last 64 KiB), and as only a few of them are compared then, such a job also replaces no file and no link later that can be the source itself (that step fails, and the source stays). If the two are one, the job is stopped through the device guard: every step is reported as "not attempted", nothing else has happened, and "re-run failed" asks again. Resumes and re-runs are why this is not part of the copy: what is left of such a job can be the removal alone. No step kind and no journal record: `JobStarted` is durable before the mark is made, its name contains the job's number, and `recovery::clear_up` removes the marks of a job that was killed before its first step. A job that is cancelled meanwhile removes them itself, and a mark that somebody else removed meanwhile proves nothing: then the files are compared.
+
+The fixture: a move of a folder between two simulated mounts of two storages (`second_mount::TwoMounts`), whose driver remembers its listings. Both rows are recovered once by resume and once by discard.
+
+| # | Interruption point | Journal state observed on recovery | Invariant | Verifying test (T-10.2.1) |
+|---|---|---|---|---|
+| 1 | The mark is in the destination | `JobStarted` only | Every source is as it was; the destination has the mark and nothing else. Resume and discard remove it; resume finishes the move. | `onefolder_sigkill_while_the_mark_is_in_the_destination_recovery_removes_it` |
+| 2 | The mark is in the source's folder too | `JobStarted` only | The same, with an empty folder more in the source's folder; both are removed. | `onefolder_sigkill_while_the_mark_is_in_the_sources_folder_too_recovery_removes_both` |
+
+Beyond the rows, `tests/data_safety/second_mount.rs` moves files and folders onto and into themselves on drivers that ask and that remember, cancels at every stage of the search and pauses in it, rounds times to seconds on either side, gives one of them other times altogether, cancels while files are read, answers conflicts, moves folders without files, and `scripts/data-safety-fuse.sh twice` does it on real mounts (libfuse, rclone, overlayfs). What is left is in `documentation/known_issues.md`.
+
 ## Items with the same name (not a step kind)
 
 Added 2026-12-24, after a UX review of the branch view found the data loss it fixes. A flat list -- Find Files results fed to a panel, the branch view -- hands F5/F6 items from many folders, and every one goes into the one destination folder under its own name: `a/mod.rs`, `b/mod.rs` and `c/mod.rs` all wanted `dst/mod.rs`. Under "overwrite all" each replaced the one before, and a move removed each source after its copy: one file survived out of three.
@@ -311,11 +324,12 @@ does it to real drives.
 | `WriteTrashInfo` | 5 |
 | `Skip` | 3 |
 | Device guard (not a step kind) | 2 |
+| One folder seen twice (not a step kind) | 2 |
 | Items with the same name (not a step kind) | 3 |
 | Alternate names (`Landed` record) | 3 |
-| **Total rows** | **85** |
+| **Total rows** | **87** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). The two one-folder rows came with the fix for a second mount of the same storage (2026-12-25). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
@@ -507,6 +521,7 @@ was first run, and each is now pinned by the test named:
 | 45 | A flush that failed while a resume was prepared was in no journal until the resumed job had one. A failed drive mounted in a second place and unmounted in the first was trusted. | **Data loss when the drive was pulled out later**, if Duet was closed in between, or for a new move to the second place. (Safety audit.) | `drives::a_flush_that_failed_in_preparing_a_resume_is_still_known_after_a_restart`, `drives::tests::the_ids_a_failed_drive_gets_later_are_learned`, `privileged::dm_flakey_a_failed_drive_is_known_under_a_mount_made_since` |
 | 46 | "Resume" closed the interrupted job's journal once the new job was in the queue, which can be long before that has a journal. | No file lost, but the job was not offered again if Duet was closed, or the waiting job cancelled, before it began. (Safety audit.) | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun`, `queue::tests::a_resume_that_gets_no_journal_leaves_the_interrupted_job` |
 | 47 | The look at the journals at the start took a journal that ended in bytes that are no text for unreadable, and waited for ever at a pipe called `*.journal`. | An interrupted job was not offered. (Safety audit.) | `journal::tests::a_tail_that_is_no_text_is_read_past_and_cut_off`, `journal::tests::what_is_not_a_regular_file_is_no_journal` |
+| 48 | A folder and itself under a second mount of the same storage (sshfs twice, rclone twice, an overlay's upper layer) counted as two folders, because the device numbers differ | A move with "overwrite" replaced each file by its own copy and then removed it: everything moved was gone, on overlayfs and rclone without an error | `second_mount::*`, `scripts/data-safety-fuse.sh twice` |
 
 ### What recovery does with a row's journal state
 

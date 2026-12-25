@@ -444,6 +444,13 @@ impl FileSystem for Vfs {
         };
         lease.fs().exchange_replace_supported(&p).await
     }
+
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        let Ok((p, lease)) = self.lease(p).await else {
+            return true;
+        };
+        lease.fs().may_miss_new_names(&p).await
+    }
 }
 
 #[cfg(test)]

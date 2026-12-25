@@ -194,6 +194,10 @@ impl FileSystem for LocalFs {
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         UNCONFINED.exchange_replace_supported(p).await
     }
+
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        UNCONFINED.may_miss_new_names(p).await
+    }
 }
 
 #[async_trait]
@@ -630,17 +634,19 @@ impl FileSystem for Confined {
         )
     }
 
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        // (A folder that cannot be asked may as well.)
+        self.roots.resolve(p).map_or(true, |at| {
+            super::probe::changes_may_bypass_inotify(&at.path()).unwrap_or(true)
+        })
+    }
+
     /// One `statx` of the path itself asking for the inode only: no
     /// extended attributes, ACL or label, unlike `stat`.
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
         let at = self.roots.resolve(p)?;
-        let (dev, ino, is_dir) = statx::entry_identity(at.dirfd(), at.name())
-            .map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
-        Ok(crate::EntryIdentity {
-            dev: Some(dev),
-            ino,
-            is_dir,
-        })
+        statx::entry_identity(at.dirfd(), at.name())
+            .map_err(|e| super::pathutil::rustix_err("statx", p, e))
     }
 
     async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {

@@ -429,6 +429,43 @@ so the rest of the keystrokes never run as a command. Esc drops typed
 text (a fresh field), then hides the pane; if it hid the pane, the next
 Enter shows it again. What the pane still cannot do:
 
+- **Lines entered while a `cd` is on its way wait and then run one by
+  one**, and so do lines entered while others still wait ("Next: …" at
+  the end of the field). Once none waits, what is typed while a command
+  runs is that command's input again, as in a terminal: a line typed just
+  after the last waiting one started goes to it, not into the queue. The
+  waiting lines don't start by themselves once something was typed since
+  the last Enter, even if it was cleared again, because a command takes the
+  keyboard for its input: the label says so, and Enter (also in the empty
+  field) starts them. Tab completes nothing while a `cd` or lines wait.
+- **A password typed ahead**, straight after a slow `cd` and before the
+  command that will ask for it even runs, is a waiting line like any other
+  at first, and shown as one. As soon as a command before it shows a
+  password prompt (the words above), or leaves one behind, or `sudo` or
+  `doas` prints any message of its own, all the lines still waiting are
+  dropped: not run, not in the history, and no longer shown ("2 lines were
+  not run: …"). That is a guess from the output, and in these cases the
+  password does run as a command, or is kept in the history:
+  - other programs that ask in other words or another language, or fail
+    without a prompt that Duet can see (`ssh`, which wants a terminal);
+  - a program left in the background (`… &`) that asks after its command
+    line has ended: the next line has started by then;
+  - `sudo` that still remembers the password and doesn't ask: the line runs
+    as a command, as it would in a terminal;
+  - the `cd` fails, or Esc or Ctrl+C gives the lines up before the command
+    has asked: they are listed as "Not run", and Up recalls them.
+
+  The history file is readable to its owner only (`0600`).
+- **The command line holds one line.** Pasting several is refused with a
+  notice, in the answer field too; line breaks at the ends are dropped. A
+  file name with a line break in it can't be inserted. Undo and Redo work
+  within the line being typed and put the cursor at its end; they don't
+  bring back a line that was entered (Up does).
+- **A line that can't run leaves the field** (its `cd` failed or was
+  given up, Ctrl+C on a command before it, the panel shows another folder
+  by then, or the panel is in an archive). It is shown above the field as
+  "Not run" and Up recalls it. It doesn't go back into the field: the next
+  line typed would be joined to it.
 - An answer typed **before its prompt arrives** is not masked (the mask
   follows the prompt), and a prompt that ends in a newline, or that
   doesn't match the words above, never masks: such a password shows on
@@ -462,7 +499,9 @@ Enter shows it again. What the pane still cannot do:
   first instant of a command (before the shell has started the
   program) can be absorbed by dash, which catches SIGINT in `-c` mode;
   the second press (SIGKILL) always works. Any terminal running dash
-  has the same race.
+  has the same race, and `fish` can lose a Ctrl+C that comes while it is
+  just being started. The lines waiting behind the command are given up
+  on the first press all the same.
 - Output is plain text (no colours, no cursor control): the last 2000
   lines, each cut at 4 KiB; a `\r` progress bar shows only its latest
   state.
@@ -1062,16 +1101,88 @@ its last step; the sources stayed. Now:
   prevent it, at some 25 ms a file on an SSD (2000 files: 49 s instead of
   0.3 s), so Duet does without. Unmount the drive before you unplug it. A move
   from another drive is flushed before anything is removed.
-- **DATA LOSS, not fixed yet: a file moved onto itself through a second mount
-  of the same storage is deleted** (safety audit, 2026-12-25; older than the
-  renames above). Example: one server folder mounted twice with sshfs, a file
-  moved from one mount to the same folder in the other, and "Overwrite"
-  chosen. The two mounts have different device numbers, so Duet takes the
-  file for another one, replaces it with its own copy and removes the
-  "source", which is that copy. The same happens on overlayfs from the upper
-  layer into the merged folder. Copies, "Overwrite if older" and "Rename
-  automatically" lose nothing. Until it is fixed: do not move between two
-  mounts of the same storage.
+- **One folder mounted twice** (two sshfs, NFS, SMB or rclone mounts of one
+  storage; the upper layer of an overlay and the merged folder): until
+  2026-12-25 a move from one mount to the same folder in the other, with
+  "Overwrite", deleted the files. Now such a job is stopped before its first
+  step, with nothing changed, also when it is resumed or re-run. To find out,
+  Duet makes an empty folder `.duet-partial-...-duet-one-folder` in the
+  destination, and for a move from a network or FUSE drive one in the source's
+  folder too, and removes both at once. That takes about 20 round trips for a
+  job (0.4 s at 20 ms each), and about 10 for every further folder that items
+  come from, 4 folders at a time: some 4 minutes for 5000 folders. Pause and
+  Cancel work meanwhile, but the job only shows that nothing is copied yet.
+  Nothing is made between two ordinary local drives (ext4, btrfs, XFS, F2FS,
+  tmpfs). **FAT, exFAT and NTFS sticks and disks are not among them**: a job to
+  or from one makes the folder, though it is gone again at once. The times of
+  the folders it was made in change, also when the job is then refused.
+  **Where one side is an rclone mount, nothing is made on either side.** The
+  mount table names the remote and the path: if they are the same, it is one
+  folder. If not, a move compares up to 8 files per source folder that it
+  could replace with what the destination has under the same names, by size
+  and time (up to 2 seconds apart: many servers count in seconds), and is
+  refused if one is the same. If only the time differs, it reads the first and
+  the last 64 KiB of both files: two mounts can show two times for one file
+  (S3 with and without `--use-server-modtime`; old times of the folder that
+  the kernel remembers, with `--no-modtime`). A file that was not compared, or
+  that you are asked about, is not replaced either if it is the same; the job
+  goes on with the others. On a slow connection the reading takes its time,
+  for each file that would be replaced by one of the same size but another
+  time; Cancel ends it at once. What is left:
+  - **A move between rclone mounts of different names or paths is refused if one
+    of these files is there already, the same**, though they can be two
+    accounts, or two versions of a file that differ only in the middle. The
+    message names one; rename it, or choose "Skip", and move again. ("Overwrite
+    if older" helps only where both show the same times.) (Not between a local
+    disk and a remote whose size is not that of any disk of this machine; but
+    there too if the local folder is one bound to another place, `mount --bind`,
+    as a quota above it cannot be seen.) The same for a folder without any files
+    if the destination has it too, and nothing else tells the two apart; there
+    only another name helps.
+  - **Two empty files always count as the same** (`.gitkeep`, `__init__.py`):
+    between two accounts, one that is in both is not replaced, but stays and is
+    reported; everything else is moved. It is the same for a symbolic link that
+    points to the same place in both, whatever the times, but that one stops a
+    move with "Overwrite" if it is one of those compared before: rename it, or
+    choose "Skip".
+  - **A move that was interrupted while it removed its sources is refused when
+    it is resumed**, between the same mounts: the copies it made look the same.
+    Everything is there. If you know that the two are different storages,
+    remove the sources that are left yourself; if they are one, that would
+    delete the only copy.
+  - **Files can still be lost** if none of the compared files looks the same
+    although the folders are one: a mount remembers an older state of all of
+    them, with another size or other content (rclone's `--dir-cache-time` and
+    its cache), after they were changed through the other one or elsewhere: for
+    example edits that are not uploaded yet (`--vfs-write-back`). The same with
+    a local folder and an rclone `union` or `combine` that has it in it, or a
+    mount with `--vfs-disk-space-total-size`, whose size says nothing, or a disk
+    that was made bigger after the remote was mounted: the mount can go on
+    giving the old size. Where files have no times of their own (`--no-modtime`,
+    or a remote that gives the present time) the size alone counts, without a
+    look into the files. Duet takes a mount to have times once a folder of it
+    has two files that were changed at different times, more than a day ago. In
+    a folder with one file, or only new ones, files of the same size count as
+    the same. Do not move between two mounts of one storage.
+  - Two rclone mounts with the same remote name and path from two different
+    configuration files, or with the same `--devname` with a colon in it, count
+    as one folder, and a move between them is refused.
+  - A copy onto itself is refused where the mount table or a plain look shows
+    it. Otherwise the files are replaced by their own copies; nothing is lost,
+    but hard links come apart.
+  - Another driver than rclone that remembers a folder's names *and* has no
+    empty folders is not noticed at all. None has been tried.
+  - Where Duet cannot make a folder in the destination itself (only the ones
+    below can be written to), it compares files as with rclone.
+  - A second mount *below* the two folders is found by its path in the mount
+    table. If the panel's path goes through a symbolic link, it is not.
+  - If the drive goes away in that moment, the empty folder stays. It can be
+    deleted. During this search Cancel ends the job after 2 seconds, also if the
+    drive does not answer at all. A job that is copying already waits for the
+    drive.
+  - Where the kernel's mount table cannot be read, nothing is made anywhere and
+    files are compared, as with rclone; a second mount *below* the folders is
+    not noticed then.
 - **Search on a drive whose driver follows links itself** can go round in a
   tree with two links that point upwards, practically without end. Cancel
   works. No such driver is known.
@@ -1102,9 +1213,25 @@ trusted:
 - An entry whose recorded path leads off the drive (absolute, or with `..`),
   or is no possible path, is not listed.
 - Restoring, deleting and trashing follow no symbolic link between the drive's
-  top folder and the entry. An entry that came from below a symlinked folder
-  of the drive therefore cannot be restored there; copy it out of
-  `.Trash-<uid>/files` instead.
+  top folder and the entry. An entry whose recorded path leads through a
+  symlinked folder of the drive therefore cannot be restored there; copy it
+  out of `.Trash-<uid>/files` instead. (Duet itself records the path without
+  symbolic links since 2026-12-25.)
+
+Until 2026-12-25 the drive was looked for along the path as it was given, and
+a symbolic link counted as being where it points. What was trashed from a
+linked folder on another drive, and a link to something on another drive, went
+to a `.Trash-<uid>` in the linked folder or beside the link, which the trash
+does not list: such folders can still be there, with the files in `files`. A
+link that leads nowhere could not be trashed at all. What is really in a folder
+of such a drive whose name is not valid UTF-8 is not trashed: the trash could
+not restore it.
+
+Moves into a linked folder have used the folder's drive, not the link's, since
+the same day. Two that worked before are refused now, as they are without the
+link, and the sources stay: onto a folder of the same name that is not empty,
+on the source's drive ("Directory not empty"; copy and delete to merge them),
+and into a bind mount of the source's drive ("Invalid cross-device link").
 
 What is not covered: a bind mount of the same drive at `files` is followed
 (only root can make one), and another filesystem mounted inside a trashed
@@ -1644,9 +1771,9 @@ PR #101 (both merged 2026-12-18).
   Duet's rules: the active sort's key reverses it; date and size start
   newest / largest first, name, extension and attributes A to Z (header
   clicks too); Ctrl+F7 always selects unsorted and never reverses.
-- **Brief and Thumbnails do not show the sort.** Only Full view has a
-  header, and its arrow is the only indicator; in the other two modes
-  nothing on screen says which column or direction is active.
+- **Brief and Thumbnails show the sort in the footer only,** in words, and
+  so does Full view when the sorted column is hidden (Ext and Attr are by
+  default). By name, A to Z, nothing is said.
 - **Unsorted keeps directories first** when `sort_directories_first` is
   on. A Duet choice, not checked against TC. It is the order the
   filesystem returned, not creation order, and shows no header arrow.
@@ -1772,16 +1899,88 @@ does not do:
   settings; changing it takes effect at the next start. With it off the
   footer says "auto-refresh off".
 
-## T-3.2.5: the cursor takes the place of a file another program deleted
+## T-3.2.5: when the file under the cursor is deleted by another program
 
-When the file the cursor is on is deleted by another program, the cursor
-stays on its row, which is then another file, as after a delete in Duet.
-A folder emptied and filled again in two steps leaves the cursor on a file
-nobody pointed at, and F8 with `confirm_delete = "never"` deletes that
-one. Two ignored tests in `workspace/tests/fast_keys.rs`
-(`f8_after_files_were_replaced_...`, `f8_while_files_are_replaced_...`)
-show it. A folder that is itself replaced is not affected: there the cursor
-goes to `..`.
+The cursor moves to the neighbour, as after a delete in Duet. F8 and Shift+F8
+without a selection ask there and name the file, even with
+`confirm_delete = "never"`, until the user moves the cursor, marks something,
+or views or opens the file; if the lost file comes back before that, the
+cursor goes back to it. The same when all the marked files are gone: F8 would
+then be about the file under the cursor. After the user's own delete or move
+there is no question, and after Shift+F6 the cursor stays on the renamed
+file. What that leaves:
+
+- **A job that failed or was cancelled part of the way asks once more than
+  needed.** Its files do not count as removed by the user, not even those it
+  did remove, unless the panel saw them go while the job was still running.
+- **Search results do not get a lost file back.** A reread only drops
+  entries from them, so the cursor cannot return.
+- **Marks do not come back** with a marked file that disappears and returns.
+- **With `restore_selection_after_operation = false`** F8 asks after every
+  finished copy that ended the marks, since it is then about another file.
+- **Only delete asks.** F5, F6, Shift+F6 and Ctrl+A open a dialog that names
+  the file in any case (F5 and F6 also say why it is this one); Ctrl+X takes
+  the file under the cursor without one.
+- **A program that saves by writing a new file over the old one** (many
+  editors do) makes another file of it: F8 on it asks once more and says that
+  it was replaced, until the user moves the cursor or marks it again. Not
+  so for the very file the user's own copy or move put there -- unless the
+  drive does not say when a file was made, or the job failed: then it is
+  asked about as well. An older file that another program moves there
+  (`mv`) is another file, whatever its time says.
+- **After a restart** the file under a tab's cursor is known by its name
+  only: one that was replaced while Duet was not running is not noticed.
+  The same for a folder returned to through the history.
+
+## T-5.2.6: what the delete question does and does not notice
+
+If a file is replaced by another of its name while its delete dialog is
+open, Enter does not delete the new one but asks again, and takes no Enter
+for the first 300 ms. What the panel showed counts, not only what was there
+when the dialog opened, and every policy compares: with `never` the question
+then comes after all. A folder that was empty when asked and has something in
+it on Enter is asked about again as well, except with `never`. Compared are
+the file's device, inode, kind and time of creation; a file that is only written
+to is still the one asked about. On a filesystem that keeps no time of
+creation, its modification time and size are compared as well, so a file
+that has been written to is asked about again. FAT, exFAT and FUSE drives
+give a file another inode number now and then, so there the number is not
+compared. The panel uses the same rule. What is left:
+
+- On FAT, exFAT and FUSE, where the time of creation is kept, a file made in
+  the same step of it as the old one (10 ms on FAT) passes for that one.
+- Without a time of creation (rclone, many network drives) a file replaced by
+  one of the same time and size passes for it, and a replaced folder is
+  noticed by its inode number alone: its modification time says only that
+  something in it changed. On FAT, exFAT and FUSE (ntfs-3g) both must differ,
+  so one with the old one's modification time (`cp -a`) passes for it, and so
+  does any on a drive that makes the number from the path (rclone).
+- What the user was asked about again and confirmed goes even if it is being
+  written to. One that a program keeps replacing by a new file is asked about
+  each time, on a drive that keeps times of creation; stop the program first.
+  Without a time of creation
+  that takes a second Enter, after which another replacement under the same
+  inode number passes as well; on FAT, exFAT and FUSE, any without a time of
+  creation, or with the same one.
+- Other drives that change their numbers ask once more than needed: CIFS with
+  `noserverino`, overlayfs in some set-ups, vboxsf.
+- Files without a date on FAT (cameras: it reads as 1 January 1980) are
+  compared by modification time and size.
+- On X11 a key held down while the window is without the keyboard for over a
+  second counts as pressed anew when it comes back.
+- The check is made right before the job is queued. A file replaced after
+  that, while the job waits or runs, goes: the job's steps carry paths, not
+  files (`delete_dialog::Checked` is what they would need).
+- With `never` a full folder is deleted without a word, as it says; so is
+  one that was empty in the panel and has been filled since.
+- F5, F6 and the other dialogs act on whatever has the name on Enter.
+- Of a selected folder only the folder itself is compared, not its contents.
+- Spaces that are not the ordinary one (no-break, em, ideographic) are
+  written out in the questions (`[U+00A0]`) but look like it in the panel;
+  macOS writes such spaces in the names of its screenshots. Names look the
+  same in the questions too when they differ only in look-alike letters of
+  different scripts, in a joiner in Arabic script where the letters would
+  not join anyway, or in variants of Chinese characters the font lacks.
 
 ## FR-CFG-04: `theme_follow_system = false` has no effect
 
@@ -2084,13 +2283,22 @@ that does not do yet is the next section.
 - **A command typed while `cd` is still on its way waits for it** and runs
   in the new folder. If the `cd` fails, is cancelled with Esc or another
   navigation takes over, or the user has gone to the other panel or tab,
-  the command is not run and stays typed. A line changed meanwhile is
-  not run either.
+  the command is not run, but shown above the field as "Not run"; Up
+  recalls it (FR-TOOL-06 above).
+- **Esc right after `cd` goes back to the panel and the `cd` goes on.** Once
+  the footer says that the folder is being opened (after 300 ms), or when a
+  command was entered or begun after the `cd`, Esc cancels it instead, and
+  the commands are shown as "Not run". Until the panel is there, file keys
+  do nothing.
 - **When an archive goes away by itself** (deleted, or its drive is
   unmounted) the panel shows the folder it was in with the cursor on `..`,
   not on the archive, so that a key pressed at that moment hits no file.
   The same when the history leads to an archive that cannot be opened (any
   more). Leaving with Backspace puts the cursor on the archive.
+- **If the archive (or folder) shown goes away while another place is being
+  opened,** the panel goes up as above and the opening is dropped without a
+  word: the place has to be opened again. Found 2026-12-25 by a test that
+  failed now and then; not fixed yet.
 - **When an archive is replaced by another version, its marked files are
   unmarked,** also those that did not change: only the names could be
   compared. A notice says so. The cursor stays on its name. A new mode or
@@ -2145,9 +2353,12 @@ the same day.
   ("N folders not listed: their names are not valid UTF-8"). The check is
   for U+FFFD in the decoded name, so a folder whose real name contains
   U+FFFD (valid UTF-8) is skipped the same way. A *file* with
-  such a name is listed under its lossily decoded name, as in any panel,
-  and operations on it fail (or, should a file with the decoded name exist
-  beside it, act on that one). Fixing this needs
+  such a name is listed under its lossily decoded name, as in any panel, and
+  every command on it is refused with a notice (copying its name as text is
+  not); so is one on marks that include such a file. What is *inside* a
+  copied, moved or deleted folder is not checked: there the job fails on it,
+  or, should a file with the decoded name exist beside it, takes that one
+  twice. F2 drops such files from search results. Fixing this needs
   `VPath` to carry raw bytes.
 - **The entry cap.** A branch view stops at
   `navigation.branch_view_max_entries` (default 2,000,000, roughly
@@ -2370,19 +2581,49 @@ listings add at planning; forward `confined` through the test wrappers.
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
 
-## T-6.1.6: what the disc image and Debian package backends do not do
+## T-6.1.6: what the disc image, package and cabinet backends do not do
 
-**Found during:** T-6.1.6, first half (branch `feature/phase-6-containers`,
-2026-12-25, Phase 6 plan B9). rpm and cab are the second half.
+**Found during:** T-6.1.6 (branches `feature/phase-6-containers` and
+`feature/phase-6-rpm-cab`, 2026-12-25, Phase 6 plan B9).
 
-- **Opening a large `.deb` takes as long as unpacking it once.** The files
-  are in a compressed tar, which has no table of contents. A package with an
-  uncompressed one (`dpkg-deb -Znone`) is listed without being read whole.
+- **Opening a large `.deb` or `.rpm` takes as long as unpacking it once.**
+  The files are in a compressed tar or cpio stream, which has no table of
+  contents. Measured (release build, a `.deb` of 38 000 files, 925 MB
+  unpacked): 9 to 12 s in xz, just under 2 s in zstd. Nothing shows how far
+  it is. A package with an uncompressed tar (`dpkg-deb -Znone`) is listed
+  without being read whole.
 - **A `.deb` whose `data.tar` or `control.tar` is compressed with `.lzma`**
   (dpkg wrote these until about 2011) does not open: it is said to have no
   `data.tar`.
 - **Links in `data/` lead where they would on an installed system:** `/` and
   any `..` too many end at `data/`, so none leads into `control/`.
+- **An `.rpm` compressed with lzma** (some distributions did this around
+  2009, before xz) and delta packages (`.drpm`) do not open. The message
+  says which it is.
+- **An `.rpm` shows the files it installs,** not its scripts and other
+  metadata. Files it only names (`%ghost`) are not shown.
+- **Files in a cabinet that are compressed with Quantum** are listed but do
+  not open, and **split cabinets** (parts of a set) do not open at all. The
+  messages say so. No Rust crate reads Quantum.
+- **Reading one file near the end of a large cabinet folder** unpacks what
+  is before it: the format has no place to start in the middle.
+- **Names in a cabinet that are not UTF-8** are taken for Windows-1252,
+  the code page of Western European Windows. The cabinet does not say which
+  it was: names from, say, a Russian or Japanese one look wrong.
+- **Damage in a cabinet whose blocks have no checksums** may show as wrong
+  contents instead of an error. Cabinets normally have them.
+- **Damage in a cabinet's table of files** may show as wrong names or
+  contents instead of an error: the format has no checksum for it.
+- **Damage in an old RPM package** (from before rpm 4.14, 2017) may show as
+  wrong names or contents instead of an error: it has no SHA-256 of its
+  header and none of its files. With them, both are checked when the package
+  is opened, for which the whole package is read, also if it is not
+  compressed. Who signed a package is not checked. Nor is a digest of the
+  files in an algorithm other than SHA-256, and two damages at once (the tag
+  of a digest and what it is for) can go unnoticed.
+- **Very old RPM packages** (rpm 3, early rpm 4) with a `Prefix:` may be
+  refused ("... is missing"), if the names in their two lists of files
+  differ by it. Not confirmed: there was no such package to try.
 - **Discs with only a UDF file system do not open** (most DVD and Blu-ray
   images, Windows installation images). The message says so. Where a disc
   has both file systems, the ISO 9660 one is shown, even if it holds fewer
@@ -2397,6 +2638,8 @@ listings add at planning; forward `confined` through the test wrappers.
   mostly in capitals, without the version (`;1`).
 - **An empty folder `rr_moved`** is shown in images that genisoimage made of
   deeply nested folders. What was in it is where it belongs.
+- **Images with very deep folders open slowly:** 80 000 files 200 levels
+  down take about 2 s, since each is looked up from the top.
 - **A folder that is in an image twice is shown once,** the second one is
   counted as left out. That is what ends a folder that contains itself.
 
@@ -2430,14 +2673,34 @@ second half; writing 7z is B13.
   there the two differ. Measured in name order on one block: 200 files of
   8 types unpack it 4.5 times, 800 files of 20 types 26.7 times. Copying
   out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
-- **A hostile archive can waste time and memory** (safety audit,
-  2026-12-25; nothing is lost and nothing wrong is shown). A small archive
-  whose header passes through dozens of filters kept one processor core busy
-  for 39 s, and leaving the archive does not stop that. With a password
-  entered, many encryption layers cost about half a second each. The memory
-  limits count per open archive: four hostile ones together took 4 GB. To
-  come: a cap on filters per block, cancel while a header is read, and one
-  limit for the whole program.
+- **What a hostile archive can still cost** (after the safety audit of
+  2026-12-25). Leaving an archive while it opens stops the work within
+  64 KiB of unpacked data, except for two things that run to their end:
+  making a key from the password (under a second), and parsing a table of
+  contents that is already unpacked (about a second for a million files).
+  A file nobody reads any more stops as soon, or after another 1 MiB of the
+  archive when nothing comes out of it. A block or table of contents that
+  passes through more than 8 methods, needs more than one key made from the
+  password, or is compressed twice, is refused; 7-Zip's own archives need 8
+  and 1 at most (an encrypted executable), and compress twice only when told
+  to by hand (`-m0=lzma2 -m1=bzip2`).
+- **All open archives share one memory limit.** Unpacking may take 768 MiB
+  for ordinary archives and 1152 MiB for ones that need more than 288 MiB
+  each, or a single larger one; lists of files 192 MiB, and 832 MiB for
+  lists over 64 MiB each (some 200,000 files). The two kinds do not take
+  from each other, so a huge archive in one panel leaves an ordinary one in
+  the other readable. A second huge one may have to wait up to 10 s for the
+  first to finish, and then says so (a copy waits that long once per file,
+  reports the file as not copied and goes on); a list of files that does not
+  fit is refused at once, with the advice to close another archive, except
+  one of up to 8 MiB (some 30,000 files), which always opens. That can also
+  happen with harmless archives of a million files each: the third did not
+  open in a test. Lists kept for closed archives (up to 256 MiB) are not
+  counted. The limits are the same whatever memory the computer has.
+- **An encrypted file without a checksum does not open** unless another file
+  in its block has one and is reached within 16 MiB: Duet could not tell
+  its contents from the noise a wrong password gives. 7-Zip always writes
+  checksums.
 - **How soon a wrong password shows.** 7z has no quick check. A new
   password is tried on the file that takes the least unpacking, up to
   16 MiB, before the first file is read. If there is none, the verdict
@@ -2453,6 +2716,42 @@ second half; writing 7z is B13.
 - **A name that is not valid UTF-16 refuses the whole archive.** Windows
   allows such names; they are very rare.
 - **Times are exact, owners are not stored** (a limit of the format).
+
+## T-6.1.5 (read): the sandbox for RAR unpacking programs
+
+**Found during:** T-6.1.5 read part, RAR half (branch
+`feature/phase-6-rar-read`, 2026-12-25; safety audit of the same day). RAR
+is not registered yet, so none of this reaches a user so far.
+
+- **A program taken over by an archive can still look around.** It reads the
+  contents of no file but the archive, itself and the system's libraries, but
+  it can tell which paths exist, sizes and times of files and which processes
+  run: Landlock does not cover that, and `unrar` and `7z` do not work without
+  `stat`. It has no way to send this anywhere except into the file it
+  unpacks, which it could also falsify as far as the checksum lets it.
+  Looking up a path below a network mount reaches that server.
+- **Kernels other than 6.18 are untested.** Landlock is there from 5.13 on.
+  Before 6.2 (truncating), 6.7 (TCP) and 6.12 (signals, abstract sockets)
+  the list of system calls is the only thing in the way; the tests show that
+  it refuses these calls, not how such a kernel behaves.
+- **Threads are not available to the programs,** because one could be used to
+  outlive Duet. `unrar` has to be told (`-mt1`). Only archives with stored
+  members were tried; compressed ones have to be before RAR is registered.
+- **Where core dumps are disabled with a hard limit of 0,** the kernel still
+  offers a crashed program's dump to a handler such as `systemd-coredump`.
+  Duet has the kernel leave all memory out of it; processor registers stay in.
+  Elsewhere Duet sets a limit (1) that keeps the kernel from offering a dump.
+- **At most four such programs run at once,** each with up to 1 GiB of memory
+  by default. A fifth waits five seconds and then says so.
+- **Members whose dictionary is over 1 GiB do not open** (RAR 5 can write up
+  to 4 GiB, RAR 7 more).
+- **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
+  unchecked:** there is nothing to notice damage by. (RAR 5 allows it.) A
+  compressed one without either does not open.
+- **What RAR writes as the size and checksum of a hard link is not known
+  here.** Duet takes 0 as "not given" and leaves a link out whose size or
+  CRC-32 is not that of its file. If RAR writes something else there, such
+  links are missing from the listing (counted with the hidden members).
 
 ## T-6.1.4: what the tar family does not do yet
 

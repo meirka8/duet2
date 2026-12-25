@@ -94,6 +94,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use duet_ops::{ConflictResolver, JobKind, QueueManager, plan_attributes};
 use duet_types::{MetaPatch, Timestamp, VPath};
@@ -105,6 +106,7 @@ use gpui::{
     Window, actions, div, px,
 };
 
+use crate::delete_dialog::{ENTER_HELD, hint_line};
 use crate::dialog_job::{report_job_outcome, spawn_plan_and_enqueue};
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
 use crate::flat_source::FlatSource;
@@ -166,7 +168,7 @@ pub(crate) struct AttributesPrefill {
 /// and has already resolved everything below.
 pub(crate) struct AttributesDialogState {
     /// Every selected entry (or the cursor row, if nothing is selected) --
-    /// `crate::copy_move_dialog::resolve_source_names`' own
+    /// `FileTableDelegate::file_targets`' own
     /// selection-or-cursor fallback, the same one F5/F6/F8 use, matching
     /// `docs/commands.md`'s `panel && selection.nonempty` precondition for
     /// `file.attributes`.
@@ -212,7 +214,31 @@ pub(crate) struct AttributesDialogState {
     /// T-6.1.13: the flat listing the target comes from, if any: its
     /// folders are checked before planning (`crate::flat_source`).
     flat: Option<FlatSource>,
+    /// The fields as they were filled in: one that still says the same was
+    /// not edited, and is not written. A time is shown without its seconds.
+    shown: ShownFields,
+    /// See [`Self::hold_enter`].
+    enter_held_until: Option<Instant>,
+    /// An Enter was not taken; the dialog says so.
+    enter_ignored: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Enter with "inside too" and every field as it was. The permissions shown
+/// can still be given to everything inside: `755` is shown, `0755` is an edit.
+fn nothing_edited(shown: &str) -> String {
+    format!(
+        "Nothing was edited, so nothing was changed. To give everything inside the \
+         permissions shown, type 0{shown} in the Permissions field."
+    )
+}
+
+/// See [`AttributesDialogState::shown`].
+#[derive(Default)]
+struct ShownFields {
+    octal: String,
+    modified: String,
+    accessed: String,
 }
 
 impl AttributesDialogState {
@@ -255,6 +281,12 @@ impl AttributesDialogState {
             .accessed_secs
             .map(format_date_time)
             .unwrap_or_default();
+
+        let shown = ShownFields {
+            octal: octal_initial.clone(),
+            modified: modified_initial.clone(),
+            accessed: accessed_initial.clone(),
+        };
 
         let mode_octal = cx.new(|cx| {
             InputState::new(window, cx)
@@ -308,7 +340,34 @@ impl AttributesDialogState {
             state_dir,
             conflict_resolver,
             flat: None,
+            shown,
+            enter_held_until: None,
+            enter_ignored: false,
             _subscriptions,
+        }
+    }
+
+    /// The dialog came late: an Enter on its way was meant for something
+    /// else, and is not taken for a moment.
+    pub(crate) fn hold_enter(&mut self, cx: &App) {
+        self.enter_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+    }
+
+    /// An Enter was pressed for this dialog before it was there. It is not
+    /// taken, nor is another for a moment, and the dialog says so -- as the
+    /// delete question does.
+    pub(crate) fn ignore_early_enter(&mut self, cx: &mut Context<Self>) {
+        self.hold_enter(cx);
+        self.enter_ignored = true;
+        cx.notify();
+    }
+
+    /// What Enter and Esc do, and that an Enter was not taken.
+    pub(crate) fn hint(&self) -> &'static str {
+        if self.enter_ignored {
+            "A field you do not edit, or leave blank, is left unchanged. Press Enter again to confirm, Esc to cancel."
+        } else {
+            "A field you do not edit, or leave blank, is left unchanged. Enter to confirm, Esc to cancel."
         }
     }
 
@@ -483,6 +542,8 @@ impl AttributesDialogState {
     /// it -- but that is exactly when a clear message matters.)
     ///
     /// A patch that ends up empty -- every field blank, nothing edited --
+    /// says so with "inside too", where the user may have meant the
+    /// permissions shown ([`nothing_edited`]); without it, it
     /// closes the dialog without enqueuing anything, mirroring
     /// `crate::rename_dialog`'s own "confirming with nothing changed just
     /// closes" precedent. `plan_attributes` would produce a valid zero-step
@@ -492,10 +553,37 @@ impl AttributesDialogState {
         if self.planning_in_progress {
             return;
         }
+        let too_soon = self
+            .enter_held_until
+            .is_some_and(|until| cx.background_executor().now() < until);
+        if too_soon || duet_widgets::compat::key_is_held(cx) {
+            self.enter_ignored = true;
+            cx.notify();
+            return;
+        }
+        self.enter_ignored = false;
+        cx.notify();
 
         let octal_text = self.mode_octal.read(cx).value().trim().to_string();
         let symbolic_text = self.mode_symbolic.read(cx).value().trim().to_string();
-        let mode = if !octal_text.is_empty() {
+        // Before anything is taken for unedited: while this field makes no
+        // sense, the octal one still says what it said.
+        if !symbolic_text.is_empty() && parse_symbolic_mode(&symbolic_text).is_none() {
+            self.reject(
+                format!(
+                    "\u{201c}{symbolic_text}\u{201d} isn't a valid symbolic permission value \
+                     (nine characters, e.g. rwxr-xr-x)."
+                ),
+                cx,
+            );
+            return;
+        }
+        // With "inside too" as well: what is inside has permissions of its
+        // own, and a private file must not get the folder's.
+        let mode_unedited = octal_text == self.shown.octal;
+        let mode = if mode_unedited {
+            None
+        } else if !octal_text.is_empty() {
             match parse_octal_mode(&octal_text) {
                 Some(bits) => Some(bits),
                 None => {
@@ -509,29 +597,25 @@ impl AttributesDialogState {
                     return;
                 }
             }
-        } else if !symbolic_text.is_empty() {
-            match parse_symbolic_mode(&symbolic_text) {
-                Some(bits) => Some(bits),
-                None => {
-                    self.reject(
-                        format!(
-                            "\u{201c}{symbolic_text}\u{201d} isn't a valid symbolic permission \
-                             value (nine characters, e.g. rwxr-xr-x)."
-                        ),
-                        cx,
-                    );
-                    return;
-                }
-            }
         } else {
-            None
+            parse_symbolic_mode(&symbolic_text)
         };
 
-        let modified = match self.parse_timestamp_field(&self.modified, "Modified", cx) {
+        let modified = match self.parse_timestamp_field(
+            &self.modified,
+            &self.shown.modified,
+            "Modified",
+            cx,
+        ) {
             Ok(t) => t,
             Err(()) => return,
         };
-        let accessed = match self.parse_timestamp_field(&self.accessed, "Accessed", cx) {
+        let accessed = match self.parse_timestamp_field(
+            &self.accessed,
+            &self.shown.accessed,
+            "Accessed",
+            cx,
+        ) {
             Ok(t) => t,
             Err(()) => return,
         };
@@ -545,6 +629,10 @@ impl AttributesDialogState {
             // "leave unchanged", which is exactly right.
             ..MetaPatch::default()
         };
+        if patch.is_empty() && self.recursive && !octal_text.is_empty() {
+            self.reject(nothing_edited(&self.shown.octal), cx);
+            return;
+        }
         if patch.is_empty() {
             let workspace = self.workspace.clone();
             let _ = workspace.update(cx, |workspace, cx| {
@@ -594,17 +682,19 @@ impl AttributesDialogState {
         .detach();
     }
 
-    /// `Ok(None)` for a blank field ("leave it alone"), `Ok(Some(t))` for a
+    /// `Ok(None)` for a blank field or one still as `shown` ("leave it
+    /// alone"), `Ok(Some(t))` for a
     /// parseable one, `Err(())` after toasting an unparseable one -- in
     /// which case the caller returns and the dialog stays open.
     fn parse_timestamp_field(
         &self,
         field: &Entity<InputState>,
+        shown: &str,
         label: &str,
         cx: &mut Context<Self>,
     ) -> Result<Option<Timestamp>, ()> {
         let text = field.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() || text == shown {
             return Ok(None);
         }
         match parse_date_time(&text) {
@@ -655,13 +745,14 @@ fn write_if_different(
 // -- the four mode parse/format helpers, all GPUI-free ---------------------
 
 /// `"644"`/`"4755"` -> the mode bits. `None` for anything that isn't one to
-/// four octal digits, or that would exceed `0o7777` (the permission bits
-/// `chmod` owns -- the nine `rwx` bits plus setuid/setgid/sticky).
+/// four octal digits, with one more `0` in front allowed (`02755`, as
+/// [`nothing_edited`] advises), or that would exceed `0o7777` (the permission
+/// bits `chmod` owns -- the nine `rwx` bits plus setuid/setgid/sticky).
 ///
 /// Leading/trailing whitespace is *not* tolerated here: callers trim first,
 /// so accepting it again would just be a second, redundant policy.
 pub(crate) fn parse_octal_mode(text: &str) -> Option<u32> {
-    if text.is_empty() || text.len() > 4 {
+    if text.is_empty() || text.len() > 5 || (text.len() == 5 && !text.starts_with('0')) {
         return None;
     }
     if !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
@@ -815,7 +906,10 @@ impl Render for AttributesDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let title = match &self.single_name {
-            Some(name) => format!("Change attributes of \u{201c}{name}\u{201d}:"),
+            Some(name) => format!(
+                "Change attributes of \u{201c}{}\u{201d}:",
+                crate::location::escape_for_display(name)
+            ),
             None => format!(
                 "Change attributes of {} item{}:",
                 self.targets.len(),
@@ -823,8 +917,7 @@ impl Render for AttributesDialogState {
             ),
         };
         let recursive_hint = if self.recursive {
-            "Recursive: on (Ctrl+R) \u{2014} applies to everything inside the selected \
-             director\u{200b}ies too"
+            "Recursive: on (Ctrl+R): what you edit also applies to everything inside"
         } else if self.has_directory_target {
             "Recursive: off (Ctrl+R) \u{2014} only the selected entries themselves"
         } else {
@@ -851,13 +944,7 @@ impl Render for AttributesDialogState {
                     .text_color(tokens.color.statusbar_fg)
                     .child(recursive_hint),
             )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .min_w(px(0.))
-                    .text_color(tokens.color.statusbar_fg)
-                    .child("A blank field is left unchanged. Enter to confirm, Esc to cancel."),
-            )
+            .child(hint_line(self.hint(), self.enter_ignored, tokens))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleRecursiveApply, _window, cx| {
                 this.toggle_recursive(cx);
@@ -909,6 +996,9 @@ mod tests {
         assert_eq!(parse_octal_mode("2775"), Some(0o2775));
         assert_eq!(parse_octal_mode("1777"), Some(0o1777));
         assert_eq!(parse_octal_mode("7777"), Some(0o7777));
+        assert_eq!(parse_octal_mode("02755"), Some(0o2755));
+        assert_eq!(parse_octal_mode("01777"), Some(0o1777));
+        assert_eq!(parse_octal_mode("07777"), Some(0o7777));
     }
 
     /// A shorter spec is a legitimate thing to type mid-edit (and `chmod`
@@ -923,17 +1013,18 @@ mod tests {
     #[test]
     fn rejects_malformed_octal_input() {
         for bad in [
-            "",      // blank means "unchanged", never a mode
-            "8",     // not an octal digit
-            "9",     //
-            "64a",   // not a digit at all
-            "rw-",   // symbolic text in the octal field
-            "07777", // five digits: past the 0o7777 chmod owns
-            "12345", //
-            " 644",  // callers trim; this function does not
-            "644 ",  //
-            "-644",  //
-            "6.4",   //
+            "",       // blank means "unchanged", never a mode
+            "8",      // not an octal digit
+            "9",      //
+            "64a",    // not a digit at all
+            "rw-",    // symbolic text in the octal field
+            "12345",  // past the 0o7777 chmod owns
+            "10000",  //
+            "002755", // one 0 more, not two
+            " 644",   // callers trim; this function does not
+            "644 ",   //
+            "-644",   //
+            "6.4",    //
         ] {
             assert_eq!(parse_octal_mode(bad), None, "{bad:?} must not parse");
         }

@@ -88,7 +88,7 @@
 //! [`crate::MemberPath`], the declared-ratio and total-size limits, member
 //! and node counts.
 
-mod cd;
+pub(crate) mod cd;
 pub(crate) mod crypto;
 pub(crate) mod stream;
 
