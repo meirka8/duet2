@@ -2087,10 +2087,14 @@ listings add at planning; forward `confined` through the test wrappers.
   listing itself never looks. An inner archive that was copied to the cache
   folder (inside a deflated or ZipCrypto member) keeps showing the copy,
   which was checked.
-- **Decrypted data can stay on the disk.** An archive inside a deflated or
-  ZipCrypto member is copied, decrypted, to `$XDG_CACHE_HOME/duet/mounts`
-  while it is open; a compressed tar keeps parts of its data there too. The
-  files have no name and are freed when the archive is closed or Duet
+- **Decrypted data can stay on the disk.** An archive inside an encrypted
+  member is copied whole, decrypted, to `$XDG_CACHE_HOME/duet/mounts` while
+  it is open, unless that member is stored with AES in a zip: only there can
+  it be read in place. That holds for encrypted members of a 7z too. The
+  spill caches add nothing to it: files in a compressed tar or a 7z that a
+  password protects, at whatever level, are not kept there, so reading
+  backwards in them unpacks the archive again (about once per 768 KiB). The
+  copies have no name and are freed when the archive is closed or Duet
   exits, but freed blocks are not overwritten, and swap or hibernation can
   hold the data and keys. If the cache folder is on NFS, a `.nfs*` file
   with the data is visible there until the archive is closed.
@@ -2234,7 +2238,8 @@ second half; writing 7z is B13.
   as that read decodes it (at most **512 MiB and 128 files per mount**,
   least recently used evicted); later reads and backward seeks in it come
   from the spill. A plain forward read of every member (a copy-out)
-  spills nothing. **Still slow:** the first read of a member before the
+  spills nothing, and neither does anything in an archive inside an
+  encrypted one. **Still slow:** the first read of a member before the
   ring decompresses from the start of the stream (forward reads reuse the
   decoder, so reading in order stays O(n)), and so does the second (it
   fills the spill); a member under 1 MiB or over 256 MiB outside the ring,

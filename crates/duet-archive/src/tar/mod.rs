@@ -381,7 +381,8 @@ impl TarFormat {
     ) -> Result<()> {
         let mut rec = Recorder::default();
         let ring = match &src.options.scratch {
-            Some(space) if self.spill.tail > 0 => Some(RingWriter::new(
+            // Nothing a password protects goes to the disk.
+            Some(space) if self.spill.tail > 0 && !src.confidential => Some(RingWriter::new(
                 space.clone(),
                 self.spill.tail,
                 rec.accepted.clone(),
