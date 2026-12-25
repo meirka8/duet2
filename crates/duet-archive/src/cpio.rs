@@ -131,11 +131,6 @@ impl Walk<'_> {
         let (mut waiting, mut waiting_bytes) = (0u64, 0u64);
         while let Some(e) = self.entry()? {
             let at = self.pos;
-            if let Some(size) = self.plain
-                && at.checked_add(e.size).is_none_or(|end| end > size)
-            {
-                return Err(corrupt(at, format!("an entry declares {} bytes", e.size)));
-            }
             let meta = MemberMeta {
                 modified: Some(Timestamp::new(e.mtime, 0)),
                 mode: Some(e.mode),

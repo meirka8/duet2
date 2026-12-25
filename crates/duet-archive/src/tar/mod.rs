@@ -78,7 +78,9 @@ use duet_vfs::mount::{BlockingSource, MountSource};
 use tokio::runtime::Handle;
 
 pub use codec::{Checkpoint, Codec, Restart, SeekIndex, SeekShared};
-pub(crate) use codec::{Decode, InBuf, Window, Windowed, corrupt};
+pub(crate) use codec::{Decode, Window, Windowed};
+#[cfg(feature = "cab")]
+pub(crate) use codec::{InBuf, corrupt};
 pub use header::{Chunk, MAX_SPARSE_ENTRIES};
 pub use parse::{MAX_EXTENSIONS, MAX_PAX, MAX_SPARSE_TOTAL};
 pub use stream::{POOL_MAX_MEMORY, POOL_SIZE};
@@ -392,7 +394,8 @@ impl TarFormat {
     ) -> Result<()> {
         let mut rec = Recorder::default();
         let ring = match &src.options.scratch {
-            Some(space) if self.spill.tail > 0 => Some(RingWriter::new(
+            // Nothing a password protects goes to the disk.
+            Some(space) if self.spill.tail > 0 && !src.confidential => Some(RingWriter::new(
                 space.clone(),
                 self.spill.tail,
                 rec.accepted.clone(),
@@ -455,7 +458,7 @@ impl ArchiveFormat for TarFormat {
             .sum();
         // One seek index, shared by all members of a stream (a `.deb` has
         // a few streams, a cabinet up to 65535).
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<*const SeekShared> = HashSet::new();
         let seek: usize = files()
             .filter(|f| seen.insert(Arc::as_ptr(&f.data.seek)))
             .filter_map(|f| f.data.seek.index())

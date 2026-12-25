@@ -171,6 +171,9 @@ struct Resolved {
 #[derive(Debug)]
 struct WalkState<'a> {
     cur: NodeId,
+    /// Where `..` ends: the root, or the top-level folder that stands for
+    /// it ([`IndexBuilder::enter_folder`]).
+    top: NodeId,
     path: &'a str,
     /// Where the next component starts; past `path.len()` when done.
     pos: usize,
@@ -393,6 +396,7 @@ impl<L> ArchiveIndex<L> {
     pub fn lookup(&self, path: &UnixPathBuf, follow_last: bool) -> Result<NodeId, LookupError> {
         let mut st = WalkState {
             cur: ROOT,
+            top: ROOT,
             path: path.as_str(),
             // Past the leading `/`.
             pos: 1,
@@ -423,7 +427,7 @@ impl<L> ArchiveIndex<L> {
         self.node(id).parent
     }
 
-    /// Where an absolute target of link `id` starts.
+    /// Where an absolute target of link `id` starts, and `..` ends.
     fn root_for(&self, id: NodeId) -> NodeId {
         let mut cur = id;
         while self.folders_are_roots && self.node(cur).parent != ROOT {
@@ -443,9 +447,11 @@ impl<L> ArchiveIndex<L> {
             NodeKind::Symlink { target } => target,
             _ => unreachable!("link_walk is only called for links"),
         };
+        let top = self.root_for(id);
         WalkState {
+            top,
             cur: if target.starts_with('/') {
-                self.root_for(id)
+                top
             } else {
                 self.node(id).parent
             },
@@ -474,6 +480,10 @@ impl<L> ArchiveIndex<L> {
                 continue;
             }
             if c == ".." {
+                if st.cur == st.top && st.top != ROOT {
+                    // As at `/` of the system it was packed for.
+                    continue;
+                }
                 if st.cur == ROOT {
                     return Step::Done(Err(LookupError::NotFound));
                 }
@@ -741,7 +751,8 @@ impl<L> IndexBuilder<L> {
     /// Puts the members added from now on into the top-level folder `name`
     /// (`data` of a `.deb`), each name sanitised on its own first. The
     /// folder stands for the root those members were packed from: its own
-    /// entry (`./`) describes it, and absolute links start there.
+    /// entry (`./`) describes it, and no link leads out of it: absolute
+    /// ones start there, and `..` ends there.
     pub fn enter_folder(&mut self, name: &str) -> Result<()> {
         let id = self.ensure_dir(ROOT, name, || name.to_owned())?;
         self.index.folders_are_roots = true;

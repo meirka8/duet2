@@ -38,6 +38,7 @@ pub enum Codec {
     Zstd,
     /// Not a tar's: a folder of a cabinet, whose files are read by the same
     /// streams.
+    #[cfg(feature = "cab")]
     Cabinet(crate::cab::Folder),
 }
 
@@ -69,6 +70,7 @@ impl Codec {
             Codec::Bzip2 => "bzip2",
             Codec::Xz => "xz",
             Codec::Zstd => "zstd",
+            #[cfg(feature = "cab")]
             Codec::Cabinet(_) => "cabinet",
         }
     }

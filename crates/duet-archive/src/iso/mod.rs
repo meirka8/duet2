@@ -22,7 +22,7 @@
 //!   parent, itself, one of a million aliases) is left out;
 //! - **sizes**: a directory or file that reaches past the image's end fails
 //!   the open. All directories together are read up to
-//!   [`max_directory_bytes`], so overlapping ones do not add up;
+//!   an allowance per entry (`ALLOWED`), so overlapping ones do not add up;
 //! - **bombs**: many files may share the same bytes (that is how hard links
 //!   are stored); what they add up to is the index's to limit;
 //! - **names** with a slash, or `..` from Rock Ridge, are left out: each
@@ -46,7 +46,6 @@ use crate::index::{
     ArchiveIndex, FileMember, IndexBuilder, MemberMeta, NodeId, RawKind, RawMember,
 };
 use crate::io::{Piece, Pieces, RangeReader};
-use crate::limits::ArchiveLimits;
 use crate::member::{MemberPath, NameEncoding, RejectReason, decode_name};
 use crate::raw::{self, fatal, le16, le32};
 use crate::registry::has_extension;
@@ -67,11 +66,13 @@ const LOOP: &str = "its folder is in the image a second time, or contains itself
 const SLASH: &str = "its name contains a slash";
 const NO_NAME: &str = "its name is \u{201c}.\u{201d} or \u{201c}..\u{201d}, or it has none";
 
-/// The bytes of directories one image may have read: what the most members
-/// allowed can fill, with records twice as long as they get.
-pub fn max_directory_bytes(limits: &ArchiveLimits) -> u64 {
-    limits.max_members.saturating_mul(512).max(1 << 20)
-}
+/// The bytes that may be read of an image's directories and of the
+/// continuation areas of their records: some to begin with, and then as
+/// many per entry listed so far as an honest image can need. A directory
+/// has at least a sector, and is an entry; the areas for a name of 255
+/// bytes and a link of some thousand fit in two.
+const ALLOWED: u64 = 4 << 20;
+const ALLOWED_PER_ENTRY: [u64; 2] = [SECTOR as u64, 2 * SECTOR as u64];
 
 /// Where a file of the image is.
 #[derive(Debug, Clone)]
@@ -100,6 +101,9 @@ struct Image<'a> {
     size: u64,
     /// The bytes last read, for directories and for continuation areas.
     recent: [(u64, Vec<u8>); 2],
+    /// The bytes of each that were gone through so far, those that were read
+    /// or gone through again included.
+    used: [u64; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -109,8 +113,9 @@ enum For {
 }
 
 impl Image<'_> {
-    /// Read ahead when the bytes wanted follow the last ones.
-    const AHEAD: u64 = 64 * 1024;
+    /// How much is read when the bytes wanted follow the last ones, or soon
+    /// after. Continuation areas are short and mostly between directories.
+    const AHEAD: [u64; 2] = [64 * 1024, 2 * SECTOR as u64];
 
     /// `len` (a sector at most) bytes at `at`.
     fn read(&mut self, what: For, at: u64, len: usize) -> Result<&[u8]> {
@@ -121,8 +126,9 @@ impl Image<'_> {
             .filter(|&e| e <= self.size)
             .ok_or_else(|| corrupt(at, "the image ends here, in a directory (is it complete?)"))?;
         if at < *start || wanted_end > end {
-            let near = !buf.is_empty() && at >= *start && at <= end + Self::AHEAD;
-            let n = if near { Self::AHEAD } else { SECTOR as u64 };
+            let ahead = Self::AHEAD[what as usize];
+            let near = !buf.is_empty() && at >= *start && at <= end + ahead;
+            let n = if near { ahead } else { SECTOR as u64 };
             let n = n.max(len as u64).min(self.size - at) as usize;
             buf.clear();
             buf.resize(n, 0);
@@ -135,6 +141,14 @@ impl Image<'_> {
                 return Err(BlockingSource::io_error(e));
             }
             *start = at;
+            // Areas anywhere in the image: what they make it read. Of
+            // directories that would count what is read ahead for the next.
+            self.used[what as usize] += match what {
+                For::Directory => len,
+                For::Continuation => n,
+            } as u64;
+        } else {
+            self.used[what as usize] += len as u64;
         }
         let from = (at - *start) as usize;
         Ok(&buf[from..from + len])
@@ -159,10 +173,13 @@ impl Volume {
         }
         // The root's own directory record is part of the descriptor.
         let root = &d[156..190];
+        let first = le32(root, 2)
+            .checked_add(u32::from(root[1]))
+            .ok_or_else(|| corrupt(at, "a block number is too large"))?;
         Ok(Volume {
             block,
             disc: (le16(d, 120) > 1).then(|| le16(d, 124)),
-            root: (le32(root, 2) + u32::from(root[1]), le32(root, 10)),
+            root: (first, le32(root, 10)),
             joliet,
         })
     }
@@ -206,7 +223,7 @@ fn volumes(image: &mut Image<'_>) -> Result<Volumes> {
 }
 
 const UDF_ONLY: &str = "its files are in a UDF file system, which Duet can\u{2019}t read. Mount the \
-     image to see them";
+     image, or use Open With, to see them";
 
 /// A directory record, without the parts this reader has no use for.
 struct Record<'a> {
@@ -294,7 +311,6 @@ struct Walk<'a, 'b> {
     rock: Option<usize>,
     out: &'b mut IndexBuilder<IsoData>,
     seen: HashSet<u32>,
-    directory_bytes: u64,
     /// The path of the directory being read, with a `/` after it.
     path: String,
     /// Directories a Rock Ridge image keeps elsewhere because they are too
@@ -368,16 +384,25 @@ impl Walk<'_, '_> {
         Ok(ok)
     }
 
+    /// Whether the directories and continuation areas read so far go with the
+    /// entries they had.
+    fn check_used(&self) -> Result<()> {
+        let entries = self.out.member_count();
+        for (used, per_entry) in self.image.used.into_iter().zip(ALLOWED_PER_ENTRY) {
+            if used > ALLOWED + per_entry * entries {
+                return Err(fatal(
+                    "its directories take far more room than what is in them: they overlap, \
+                     or it is damaged",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Lists one directory; returns the ones in it.
     fn directory(&mut self, folder: &Folder) -> Result<Vec<Folder>> {
         let start = u64::from(folder.block) * self.volume.block;
         let size = u64::from(folder.size);
-        self.directory_bytes += size;
-        if self.directory_bytes > max_directory_bytes(self.out.limits()) {
-            return Err(fatal(
-                "its directories are larger than any real image\u{2019}s, or overlap",
-            ));
-        }
         let mut below = Vec::new();
         let mut partial: Option<Partial> = None;
         let mut done = 0;
@@ -386,6 +411,7 @@ impl Walk<'_, '_> {
             let mut sector = [0u8; SECTOR];
             let at = start + done;
             sector[..n].copy_from_slice(self.image.read(For::Directory, at, n)?);
+            self.check_used()?;
             if done.is_multiple_of(1 << 20) {
                 self.src.options.cancel.check()?;
             }
@@ -425,7 +451,10 @@ impl Walk<'_, '_> {
         let rock = match self.rock {
             Some(skip) if partial.is_none() => {
                 let area = r.system.get(skip..).unwrap_or(&[]);
-                rock::read(&mut self.image, self.volume.block, area)?
+                let rock = rock::read(&mut self.image, self.volume.block, area)?;
+                // One entry's areas are few: soon enough.
+                self.check_used()?;
+                rock
             }
             _ => Rock::default(),
         };
@@ -640,6 +669,7 @@ impl ArchiveFormat for IsoFormat {
             input,
             size: src.size,
             recent: Default::default(),
+            used: [0; 2],
         };
         let found = volumes(&mut image)?;
         let Some(plain) = found.plain else {
@@ -666,7 +696,6 @@ impl ArchiveFormat for IsoFormat {
             volume,
             rock,
             out,
-            directory_bytes: 0,
             path: String::new(),
             moved: Vec::new(),
             moved_bytes: 0,

@@ -63,6 +63,12 @@ jobs:
       # reporting -- see .config/nextest.toml. It cannot run doctests, so
       # those still go through `cargo test --doc`.
       - uses: taiki-e/install-action@nextest
+      # T-6.1.6: images and packages made by these are compared with what
+      # Duet reads (cabextract and bsdtar read what the tests made);
+      # without them the tests skip, which DUET_REQUIRE_IMAGE_TOOLS below
+      # turns into a failure. (dpkg-deb is there.) Tests only.
+      - name: Install programs that make disc images and packages
+        run: sudo apt-get install -y --no-install-recommends genisoimage xorriso rpm cabextract libarchive-tools
       # The data-safety suite's ENOSPC cases (T-10.2.1) fill a size-limited
       # tmpfs mounted in a private user+mount namespace. Ubuntu 24.04
       # restricts unprivileged user namespaces through AppArmor; lift that
@@ -76,6 +82,7 @@ jobs:
       - run: cargo nextest run --workspace
         env:
           DUET_REQUIRE_XATTRS: "1"
+          DUET_REQUIRE_IMAGE_TOOLS: "1"
       - run: cargo test --workspace --doc
 
   data-safety-privileged:

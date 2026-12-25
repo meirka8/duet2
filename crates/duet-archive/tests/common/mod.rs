@@ -445,19 +445,44 @@ impl ReadOnlyBackend for ArBackend {
     }
 }
 
-/// Whether a test that needs `program` can run. With
-/// `DUET_REQUIRE_IMAGE_TOOLS=1` (CI) a missing one is a failure.
+/// Whether a test that needs `program` can run. `DUET_REQUIRE_IMAGE_TOOLS`
+/// (set in CI) makes a missing one a failure.
 pub fn have_tool(program: &str) -> bool {
-    let found = std::process::Command::new(program)
+    let there = std::process::Command::new(program)
         .arg("--version")
         .output()
         .is_ok();
-    if !found {
-        assert!(
-            std::env::var_os("DUET_REQUIRE_IMAGE_TOOLS").is_none_or(|v| v != "1"),
-            "{program} is not installed"
-        );
+    let required = std::env::var_os("DUET_REQUIRE_IMAGE_TOOLS").is_some();
+    assert!(there || !required, "{program} is not installed");
+    if !there {
         eprintln!("SKIPPED: {program} is not installed");
     }
-    found
+    there
+}
+
+/// `one`, with `x`s in its file `a`, is replaced by `two`, with `y`s there,
+/// while it is open: nothing of `two` is read by `one`'s table.
+pub async fn replaced_while_open(scheme: &str, one: &[u8], two: &[u8]) {
+    async fn read(fs: &dyn FileSystem, p: &VPath) -> Result<Vec<u8>, String> {
+        use tokio::io::AsyncReadExt;
+        let mut r = fs.open_read(p).await.map_err(|e| e.to_string())?;
+        let mut v = Vec::new();
+        r.read_to_end(&mut v).await.map_err(|e| e.to_string())?;
+        Ok(v)
+    }
+    let w = World::plain();
+    let path = w.dir.path().join("container");
+    std::fs::write(&path, one).unwrap();
+    let on_disk = VPath::local(UnixPathBuf::new(path.to_str().unwrap()).unwrap());
+    let a = nested(scheme, on_disk).join("a").unwrap();
+    let old = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert_eq!(read(&**old.fs(), &a).await.unwrap(), [b'x'; 3000]);
+    let new = path.with_extension("new");
+    std::fs::write(&new, two).unwrap();
+    std::fs::rename(&new, &path).unwrap();
+    let e = read(&**old.fs(), &a).await.unwrap_err();
+    assert!(e.contains("the archive changed"), "{e}");
+    assert!(!w.table.refresh(&old).await.unwrap());
+    let new = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert_eq!(read(&**new.fs(), &a).await.unwrap(), [b'y'; 3000]);
 }

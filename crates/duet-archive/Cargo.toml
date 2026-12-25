@@ -69,8 +69,7 @@ zstd = { version = "0.14", optional = true, default-features = false }
 # so every new version is read before it is taken.
 sevenz-rust2 = { version = "=0.30.0", optional = true, default-features = false, features = ["aes256", "bzip2", "ppmd", "zstd"] }
 # Cabinets (T-6.1.6); their headers are read by hand (`src/cab.rs`). LZX:
-# the only decoder there is in Rust, no `unsafe`, no dependencies. It can
-# panic on damaged data, which is caught. MSZIP blocks refer back to the ones before
+# the only decoder there is in Rust, no `unsafe`, no dependencies. MSZIP blocks refer back to the ones before
 # them, which takes miniz_oxide's own interface rather than `flate2`'s; it
 # is `flate2`'s backend here, so no new crate.
 lzxd = { version = "=0.2.7", optional = true }

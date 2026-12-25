@@ -7,3 +7,8 @@
 pub(crate) mod budget;
 pub(crate) mod source;
 pub(crate) mod spill;
+
+/// Bytes fetched from before the wanted ones when a stream without a spill
+/// goes back. A solid stream is unpacked from its start then, so they cost
+/// nothing, and the next steps back find them in the buffer.
+pub(crate) const BEHIND: usize = 768 * 1024;

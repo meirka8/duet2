@@ -14,12 +14,13 @@ use async_trait::async_trait;
 use common::*;
 use duet_archive::index::ROOT;
 use duet_archive::rpm::RpmFormat;
-use duet_archive::tar::TarData;
-use duet_archive::{ArchiveIndex, ArchiveLimits, ArchiveProvider, Formats};
-use duet_types::{Caps, EntryKind, ErrorKind, VPath};
+use duet_archive::tar::{SpillConfig, TarData, TarFormat};
+use duet_archive::{ArchiveFormat, ArchiveIndex, ArchiveLimits, ArchiveProvider, Formats};
+use duet_types::{Caps, EntryKind, ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::TypedProvider;
 use duet_vfs::conformance::{Features, Mounted, ReadOnlyBackend, Tree, TreeEntry};
 use duet_vfs::memfs::MemFs;
+use duet_vfs::mount::ScratchSpace;
 use rpm_util::*;
 use tar_util::{Comp, compress, pattern};
 use tokio::io::AsyncReadExt;
@@ -238,6 +239,59 @@ async fn packages_made_by_rpmbuild() {
     }
 }
 
+/// A package in an encrypted archive leaves nothing of its files on disk.
+#[tokio::test]
+async fn nothing_confidential_is_spilled() {
+    let files: Vec<F> = (0..8)
+        .map(|i| F::file(&format!("./f{i}"), pattern(3 << 20, i)))
+        .collect();
+    // One frame, as rpm writes it.
+    let bytes = package(&[text(1124, "cpio")], &tar_util::zst(&cpio(&files)));
+    for confidential in [false, true] {
+        let mem = MemFs::new();
+        mem.put("/t.rpm", &bytes);
+        let mut src = source(mem, "/t.rpm", "rpm");
+        let tmp = tempfile::tempdir().unwrap();
+        let space = ScratchSpace::standalone(tmp.path().join("mounts"), None);
+        src.options.scratch = Some(space);
+        src.confidential = confidential;
+        let format = RpmFormat {
+            tar: TarFormat {
+                spill: SpillConfig {
+                    tail: 4 << 20,
+                    ..SpillConfig::DEFAULT
+                },
+                ..TarFormat::default()
+            },
+        };
+        let p = ArchiveProvider::new(format, ArchiveLimits::DEFAULT);
+        let i = TypedProvider::open_index(&p, &src).await.unwrap();
+        let id = i.lookup(&UnixPathBuf::new("/f1").unwrap(), true).unwrap();
+        let m = i.file(id).unwrap();
+        assert_eq!(m.data.seek.ring().is_none(), confidential);
+        let state = format.mount_state(&src, &i).unwrap();
+        for _ in 0..2 {
+            let r = format.open_member(&src, &state, m.clone()).await;
+            let mut v = Vec::new();
+            r.unwrap().read_to_end(&mut v).await.unwrap();
+            assert!(v == pattern(3 << 20, 1));
+        }
+        assert_eq!(state.spill_files(), usize::from(!confidential));
+    }
+}
+
+/// Another package in its place, with the files the other way round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_replaced_while_open_is_not_read() {
+    let package = |[a, b]: [&str; 2]| {
+        rpm(
+            &[F::file(a, [b'x'; 3000]), F::file(b, [b'y'; 3000])],
+            Comp::Gz,
+        )
+    };
+    replaced_while_open("rpm", &package(["./a", "./b"]), &package(["./b", "./a"])).await;
+}
+
 // ------------------------------------------------------------ hostile
 
 #[tokio::test]
@@ -254,6 +308,30 @@ async fn hostile_names_are_left_out() {
     let i = parse(&rpm(&files, Comp::Gz)).await;
     assert_eq!(names(&i), ["ok", "z"]);
     assert_eq!(i.rejected_total(), 5);
+}
+
+/// Links lead to files of the package or nowhere: `/` is its root.
+#[tokio::test]
+async fn links_stay_in_the_package() {
+    let files = [
+        F::file("./etc/passwd", b"the package's"),
+        F::link("./abs", "/etc/passwd"),
+        F::link("./usr/rel", "../etc/passwd"),
+        F::link("./usr/out", "../../../etc/passwd"),
+        F::link("./shadow", "/etc/shadow"),
+        F::link("./l", "/etc"),
+        F::link("./loop", "loop"),
+    ];
+    for bytes in [rpm(&files, Comp::Gz), rpm_stripped(&files, Comp::Gz)] {
+        let (k, root) = open(&bytes).await;
+        for name in ["abs", "usr/rel", "l/passwd"] {
+            assert_eq!(read(&k, &below(&root, name)).await, b"the package's");
+        }
+        for name in ["usr/out", "shadow", "loop"] {
+            let e = k.world.vfs.stat(&below(&root, name), true).await;
+            assert!(e.is_err(), "{name}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -287,6 +365,8 @@ async fn damaged_headers_are_refused() {
         bad[at] = value;
         fatal(&bad, "corrupt package").await;
     }
+    let many = vec![text(1, "x"); 70_000];
+    fatal(&package(&many, b""), "too large").await;
 }
 
 #[tokio::test]
@@ -356,6 +436,9 @@ async fn a_stripped_payload_is_held_against_the_header() {
 async fn bombs_and_floods_are_refused() {
     let zeros = [F::file("./zeros", vec![0; 80 << 20])];
     fatal(&rpm(&zeros, Comp::Zst), "bomb").await;
+    // The same where it does not show in any file's size.
+    let hidden = [F::new("./fifo", 0o010_600, vec![0; 80 << 20])];
+    fatal(&rpm(&hidden, Comp::Zst), "bomb").await;
     let limits = ArchiveLimits {
         max_members: 50,
         ..ArchiveLimits::DEFAULT
@@ -366,6 +449,13 @@ async fn bombs_and_floods_are_refused() {
         let e = parse_with(&flood, limits).await.unwrap_err();
         assert!(e.message().contains("50"), "{e}");
     }
+    // Without a name to count: noticed before the stream's end.
+    let mut waiting = cpio(&vec![F::hard("", 3, b""); 60]);
+    waiting.truncate(waiting.len() - 130);
+    let e = parse_with(&package(&[], &waiting), limits)
+        .await
+        .unwrap_err();
+    assert!(e.message().contains("50"), "{e}");
     let limits = ArchiveLimits {
         max_name_bytes: 1000,
         ..ArchiveLimits::DEFAULT

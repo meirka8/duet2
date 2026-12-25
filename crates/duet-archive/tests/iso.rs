@@ -243,14 +243,6 @@ fn detection() {
 
 // ------------------------------------------------------------ real images
 
-fn tool(name: &str, test: &str) -> bool {
-    let there = Command::new(name).arg("--version").output().is_ok();
-    if !there {
-        eprintln!("SKIPPED {test}: {name} is not installed");
-    }
-    there
-}
-
 /// A tree with what images are made of: mixed case, Unicode, links, a
 /// directory nine levels down.
 fn source_tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -308,7 +300,7 @@ async fn check_real_image(program: &str, args: &[&str], rock: bool) {
 
 #[tokio::test]
 async fn images_made_by_genisoimage() {
-    if !tool("genisoimage", "images_made_by_genisoimage") {
+    if !have_tool("genisoimage") {
         return;
     }
     for args in [
@@ -320,9 +312,46 @@ async fn images_made_by_genisoimage() {
     }
 }
 
+/// Long names and links in many folders, one or none per folder at worst:
+/// what is read for them is not taken for a hostile image's.
+#[tokio::test]
+async fn an_image_of_long_names_is_not_refused() {
+    if !have_tool("genisoimage") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    let target = format!("{}/end", "a folder/".repeat(66));
+    let mut entries = 0;
+    for f in 0..3000 {
+        let folder = tree.join(format!("{f:04} {}", "n".repeat(200)));
+        std::fs::create_dir_all(&folder).unwrap();
+        entries += 1;
+        for l in 0..[0, 1, 2, 9][f % 4] {
+            let link = folder.join(format!("{l} {}", "l".repeat(230)));
+            std::os::unix::fs::symlink(&target, link).unwrap();
+            entries += 1;
+        }
+    }
+    let img = dir.path().join("t.iso");
+    let mut run = Command::new("genisoimage");
+    let out = run
+        .args(["-R", "-quiet", "-o"])
+        .args([&img, &tree])
+        .output();
+    assert!(out.as_ref().unwrap().status.success(), "{out:?}");
+    let limits = ArchiveLimits {
+        max_members: entries + 1,
+        ..ArchiveLimits::DEFAULT
+    };
+    let i = parse_with(&std::fs::read(&img).unwrap(), limits).await;
+    let i = i.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((i.member_count(), i.rejected_total()), (entries, 0));
+}
+
 #[tokio::test]
 async fn images_made_by_xorriso() {
-    if !tool("xorriso", "images_made_by_xorriso") {
+    if !have_tool("xorriso") {
         return;
     }
     check_real_image("xorriso", &["-as", "mkisofs", "-R", "-quiet"], true).await;
@@ -380,7 +409,7 @@ async fn overlapping_directories_do_not_add_up() {
         ..ArchiveLimits::DEFAULT
     };
     let e = parse_with(&img, limits).await.unwrap_err();
-    assert!(e.message().contains("or overlap"), "{e}");
+    assert!(e.message().contains("they overlap"), "{e}");
 }
 
 #[tokio::test]
@@ -408,6 +437,15 @@ async fn sizes_past_the_end_are_refused() {
         let e = parse_with(&img[..cut], ArchiveLimits::DEFAULT).await;
         assert_eq!(e.unwrap_err().kind(), ErrorKind::Fatal, "cut at {cut}");
     }
+}
+
+#[tokio::test]
+async fn a_root_past_the_last_block_is_refused() {
+    let mut img = iso(Names::Plain, &[]);
+    let root = 16 * SECTOR + 156;
+    img[root + 1] = 1;
+    img[root + 2..root + 6].fill(0xff);
+    fatal(&img, "a block number is too large").await;
 }
 
 #[tokio::test]
@@ -488,6 +526,45 @@ async fn continuation_areas_that_lead_in_circles_are_refused() {
         ..N::file("a", "")
     };
     fatal(&iso(Names::Rock, &[far]), "the image ends here").await;
+}
+
+/// An image whose `files` records each go through `hops` continuation areas
+/// of `len` bytes, each `apart` bytes after the last.
+fn chains(files: usize, hops: u32, apart: u32, len: u32) -> Vec<u8> {
+    let start = 19 + files as u32;
+    let first = N {
+        fields: ce(start, 0, len),
+        ..N::file("f", "x")
+    };
+    let mut nodes = vec![first; files];
+    let mut areas = vec![0; (hops * apart + len) as usize];
+    for hop in 1..hops {
+        let to = hop * apart;
+        let next = ce(start + to / 2048, to % 2048, len);
+        let at = (to - apart) as usize;
+        areas[at..at + next.len()].copy_from_slice(&next);
+    }
+    nodes.push(N::file("areas", areas));
+    iso(Names::Rock, &nodes)
+}
+
+/// Continuation areas count like directories.
+#[tokio::test]
+async fn long_chains_of_continuation_areas_are_refused() {
+    for (apart, len) in [
+        // Little ones far apart: a sector is read for each, every time.
+        (80 << 10, 100),
+        // Large ones in one sector: read once, gone through every time (as
+        // far as the zeros after the first field, which end an area).
+        (32, 1000),
+    ] {
+        let e = parse_with(&chains(200, 30, apart, len), ArchiveLimits::DEFAULT).await;
+        let e = e.map(|_| ()).unwrap_err();
+        assert!(e.message().contains("they overlap"), "{e}");
+    }
+    // A few such files are nothing to refuse an image for.
+    let i = parse(&chains(20, 30, 80 << 10, 100)).await;
+    assert_eq!(paths(&i), ["areas", "f"]);
 }
 
 #[tokio::test]

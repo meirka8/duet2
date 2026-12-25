@@ -16,12 +16,10 @@
 //! Hostile input: offsets and sizes are checked against the cabinet and
 //! the folder, a name has at most 4095 bytes, a block at most what the
 //! format allows, and what comes out of one is as long as it says or an
-//! error; checksums, where there are any, are verified. The LZX decoder
-//! panics on some damaged data: caught, and an error like the others.
+//! error; checksums, where there are any, are verified. A panic of the LZX
+//! decoder would be an error like the others.
 
-#[cfg(feature = "cab")]
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-#[cfg(feature = "cab")]
 use std::sync::Arc;
 
 /// How a folder is stored.
@@ -37,7 +35,6 @@ pub struct Folder {
 /// The bytes a block unpacks to, but for a folder's last.
 const BLOCK: usize = 32 * 1024;
 /// The most a block may take: LZX may add this to what it cannot compress.
-#[cfg(feature = "cab")]
 const MAX_PACKED: usize = BLOCK + 6144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,12 +74,9 @@ impl Folder {
     }
 }
 
-#[cfg(feature = "cab")]
 pub use format::CabFormat;
-#[cfg(feature = "cab")]
 pub(crate) use unpack::Unpack;
 
-#[cfg(feature = "cab")]
 mod format {
     use async_trait::async_trait;
     use duet_types::{Caps, Result, VfsError};
@@ -309,7 +303,6 @@ mod format {
     }
 }
 
-#[cfg(feature = "cab")]
 mod unpack {
     use std::io;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -347,6 +340,17 @@ mod unpack {
 
     fn bad(what: impl std::fmt::Display) -> io::Error {
         corrupt("cabinet", what)
+    }
+
+    /// Runs the LZX decoder, which is made for data that is what it should
+    /// be. None is known that makes it panic (see `Cargo.toml`), so one that
+    /// does is a mistake worth the crash file Duet writes of it, but not
+    /// worth more than this file. The decoder is not used again after it.
+    fn guarded(f: impl FnOnce() -> Result<(), lzxd::DecompressError>) -> Result<(), String> {
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(_) => Err("the LZX data makes no sense".to_owned()),
+        }
     }
 
     impl<R: Read> Unpack<R> {
@@ -439,20 +443,12 @@ mod unpack {
                 State::Lzx(lzx) => {
                     let packed = &self.packed;
                     let block = &mut self.block;
-                    // Not used again after an error, whatever state it is in.
-                    let r = catch_unwind(AssertUnwindSafe(|| {
+                    let r = guarded(|| {
                         let data = lzx.decompress_next(packed, size)?;
                         block.extend_from_slice(data);
                         Ok(())
-                    }));
-                    let e = match r {
-                        Ok(Ok(())) => None,
-                        Ok(Err(e)) => Some(lzxd::DecompressError::to_string(&e)),
-                        Err(_) => Some("the LZX data makes no sense".to_owned()),
-                    };
-                    if let Some(e) = e {
-                        return Err(bad(e));
-                    }
+                    });
+                    r.map_err(bad)?;
                 }
             }
             if self.block.len() != size {
@@ -498,5 +494,16 @@ mod unpack {
         words.fold(seed, |n, w| {
             n ^ u32::from_le_bytes([w[0], w[1], w[2], w[3]])
         }) ^ rest
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_panic_of_the_decoder_is_an_error() {
+            let e = guarded(|| panic!("a mistake in the decoder")).unwrap_err();
+            assert_eq!(e, "the LZX data makes no sense");
+        }
     }
 }

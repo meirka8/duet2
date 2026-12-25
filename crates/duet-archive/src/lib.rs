@@ -24,6 +24,7 @@
 //! No `gpui` here (ADR-002); parsing runs on the core runtime.
 
 pub mod ar;
+#[cfg(feature = "cab")]
 pub mod cab;
 pub mod container;
 mod cpio;

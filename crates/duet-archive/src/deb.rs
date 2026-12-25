@@ -38,6 +38,7 @@ use duet_vfs::mount::{BlockingSource, MountSource};
 use crate::ar::{self, HEADER, corrupt};
 use crate::format::{ArchiveFormat, ParseMode, Probe};
 use crate::index::{ArchiveIndex, FileMember, IndexBuilder, RawKind, RawMember};
+use crate::member::RejectReason;
 use crate::raw::fatal;
 use crate::registry::has_extension;
 use crate::tar::{SeekShared, TarData, TarFormat, TarState, Window, Windowed};
@@ -69,6 +70,8 @@ fn is_part(name: &[u8], tar: &str) -> bool {
     name.strip_prefix(tar.as_bytes())
         .is_some_and(|rest| matches!(rest, b"" | b".gz" | b".xz" | b".zst" | b".bz2"))
 }
+
+const SLASH: &str = "its name contains a slash";
 
 /// Reads the `ar` headers: the tars go to the result, everything else into
 /// `out`.
@@ -116,6 +119,10 @@ fn members(
             if parts[i].replace(part).is_some() {
                 return Err(corrupt(pos, format!("a second {}", PARTS[i].1)));
             }
+        } else if name.contains(&b'/') {
+            // `data/bin/sh` would pass for a file of `data.tar`. (Also the
+            // long names of BSD, `#1/20`, which `dpkg` does not know.)
+            out.reject(name, RejectReason::Other(SLASH))?;
         } else {
             out.add(RawMember {
                 name,

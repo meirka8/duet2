@@ -20,7 +20,7 @@ use duet_types::{Caps, ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::TypedProvider;
 use duet_vfs::conformance::{Features, Mounted, ReadOnlyBackend, Tree, TreeEntry};
 use duet_vfs::memfs::MemFs;
-use duet_vfs::mount::MountSource;
+use duet_vfs::mount::{MountSource, ScratchSpace};
 use tar_util::pattern;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -253,12 +253,37 @@ async fn a_folder_is_unpacked_once() {
             assert!(got == Ok(pattern(20_000, seed + n)), "{seed} {n}");
         }
     }
+    // Members at the same place of two folders are not the same.
+    let place = |seed: u32| {
+        let p = UnixPathBuf::new(&format!("/{seed}/f7")).unwrap();
+        let id = i.lookup(&p, true).unwrap();
+        CabFormat::default().locality(i.file(id).unwrap().data)
+    };
+    assert_ne!(place(100), place(200));
+    // A folder's part of the index is counted once, not once per file.
+    let counted = CabFormat::default().locator_bytes(&i);
+    assert!(counted < 4096, "{counted} bytes");
     for seed in [100, 200] {
         let p = UnixPathBuf::new(&format!("/{seed}/f0")).unwrap();
         let id = i.lookup(&p, true).unwrap();
         let shared = &i.file(id).unwrap().data.seek;
         assert_eq!(shared.decoded_bytes(), 50 * 20_000);
     }
+}
+
+/// The window of a decoder that waits for the next read is accounted for.
+#[tokio::test]
+async fn decoders_are_charged_for_their_window() {
+    let data = text(300_000);
+    let bytes = cab(&[Fo::new(Method::Lzx(21), &[("f", &data)])], false);
+    let i = parse(&bytes).await;
+    let id = i.lookup(&UnixPathBuf::new("/f").unwrap(), true).unwrap();
+    let (state, src) = (TarState::default(), raw_source(&bytes));
+    let format = CabFormat::default();
+    let r = format.open_member(&src, &state, i.file(id).unwrap());
+    let mut r = r.await.unwrap();
+    r.read_exact(&mut [0; 100]).await.unwrap();
+    assert!(state.decoder_memory().used() >= 2 << 20);
 }
 
 #[tokio::test]
@@ -280,6 +305,45 @@ async fn reading_backwards_works() {
         r.read_exact(&mut got).await.unwrap();
         assert_eq!(got, data[at..at + 20]);
     }
+}
+
+/// Of a cabinet in an encrypted archive, nothing goes to the disk.
+#[tokio::test]
+async fn nothing_confidential_is_spilled() {
+    let data = [pattern(1 << 20, 1), pattern(3 << 20, 2)];
+    let bytes = cab(
+        &[Fo::new(Method::MsZip, &[("a", &data[0]), ("b", &data[1])])],
+        false,
+    );
+    for confidential in [false, true] {
+        let mut src = raw_source(&bytes);
+        let tmp = tempfile::tempdir().unwrap();
+        let space = ScratchSpace::standalone(tmp.path().join("mounts"), None);
+        src.options.scratch = Some(space);
+        src.confidential = confidential;
+        let format = CabFormat::default();
+        let i = parse(&bytes).await;
+        let id = i.lookup(&UnixPathBuf::new("/b").unwrap(), true).unwrap();
+        let state = format.mount_state(&src, &i).unwrap();
+        for _ in 0..2 {
+            let m = i.file(id).unwrap();
+            let r = format.open_member(&src, &state, m).await;
+            let mut v = Vec::new();
+            r.unwrap().read_to_end(&mut v).await.unwrap();
+            assert!(v == data[1]);
+        }
+        assert_eq!(state.spill_files(), usize::from(!confidential));
+    }
+}
+
+/// Another cabinet in its place, with the files the other way round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cabinet_replaced_while_open_is_not_read() {
+    let with = |[a, b]: [&str; 2]| {
+        let files = [(a, &[b'x'; 3000][..]), (b, &[b'y'; 3000][..])];
+        cab(&[Fo::new(Method::MsZip, &files)], false)
+    };
+    replaced_while_open("cab", &with(["a", "b"]), &with(["b", "a"])).await;
 }
 
 #[test]
@@ -388,6 +452,23 @@ async fn blocks_that_lie_are_errors() {
     }
 }
 
+/// A block that says it has more than there is room for, with others before
+/// it, which is when it would not fit.
+#[tokio::test]
+async fn a_block_larger_than_the_format_allows() {
+    for method in METHODS {
+        let mut bad = cab(&[Fo::new(method, &[("f", &text(70_000))])], false);
+        let mut at = data_start(&bad);
+        for _ in 0..2 {
+            at += 8 + usize::from(u16::from_le_bytes([bad[at + 4], bad[at + 5]]));
+        }
+        bad[at..at + 4].fill(0);
+        bad[at + 6..at + 8].fill(0xff);
+        let e = read(&bad, "f").await.unwrap_err();
+        assert!(e.contains("bytes for 65535"), "{method:?}: {e}");
+    }
+}
+
 /// Every bit of a compressed block changed, without a checksum to tell: an
 /// error or other data of the right length, never a panic that gets out.
 #[tokio::test]
@@ -403,7 +484,7 @@ async fn any_bit_of_a_block_changed() {
                 bad[i] ^= 1 << bit;
                 match read(&bad, "f").await {
                     Ok(got) => assert_eq!(got.len(), data.len()),
-                    Err(e) => assert!(!e.contains("panic"), "{e}"),
+                    Err(e) => assert!(!e.contains("makes no sense"), "{e}"),
                 }
             }
         }
@@ -428,7 +509,7 @@ async fn damaged_blocks_of_every_kind() {
             Ok(got) => assert_eq!(got.len(), data.len()),
             Err(e) => {
                 errors += 1;
-                assert!(!e.contains("panic"), "{e}");
+                assert!(!e.contains("makes no sense"), "{e}");
             }
         }
     }
@@ -436,9 +517,11 @@ async fn damaged_blocks_of_every_kind() {
 }
 
 /// An uncompressed block sets the distances the next ones may repeat: here
-/// farther than there is anything, on which the decoder panics.
+/// farther than there is anything. What comes out is as wrong as with any
+/// other damage a block has no checksum against, but the decoder must not
+/// panic on it (nor on the changed bits above).
 #[tokio::test]
-async fn a_decoder_that_panics_is_an_error() {
+async fn distances_past_the_window_do_not_panic() {
     let data = text(70_000);
     let mut bad = cab(&[Fo::new(Method::Lzx(15), &[("f", &data)])], false);
     let mut at = data_start(&bad);
@@ -448,9 +531,12 @@ async fn a_decoder_that_panics_is_an_error() {
     }
     let distances = |b: &[u8]| (0..12).all(|i| (b[i] == 0) == (i % 4 != 0));
     let at = bad.windows(12).rposition(distances).unwrap();
-    bad[at..at + 12].fill(0x7f);
-    let e = read(&bad, "f").await.unwrap_err();
-    assert!(e.contains("the LZX data makes no sense"), "{e}");
+    for value in [0, 0x7f, 0xff] {
+        bad[at..at + 12].fill(value);
+        let got = read(&bad, "f").await.unwrap();
+        assert_eq!(got.len(), data.len());
+        assert!(got != data);
+    }
 }
 
 #[tokio::test]
@@ -479,6 +565,27 @@ async fn overlapping_files_count_in_full() {
         let e = parse_with(&bytes, l).await.map(|_| ()).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
     }
+}
+
+/// As many folders and files as there can be, in one place: listed from the
+/// table alone.
+#[tokio::test]
+async fn the_largest_table_is_listed() {
+    let one = |i: u32| Fo::new(Method::Lzx(21), &[(&format!("f{i:05}"), b"x")]);
+    let folders: Vec<Fo> = (0..65_535).map(one).collect();
+    let mut bytes = cab(&folders, false);
+    let first = data_start(&bytes) as u32;
+    for i in 0..65_535 {
+        // The same block for all, and as many as it says.
+        bytes[36 + 8 * i..40 + 8 * i].copy_from_slice(&first.to_le_bytes());
+        bytes[40 + 8 * i..42 + 8 * i].copy_from_slice(&[0xff; 2]);
+    }
+    let i = parse(&bytes).await;
+    assert_eq!(i.total_size(), 65_535);
+    let format = CabFormat::default();
+    let memory = format.locator_bytes(&i);
+    assert!(memory < 64 << 20, "{memory} bytes");
+    assert_eq!(read(&bytes, "f65534").await.unwrap(), b"x");
 }
 
 #[tokio::test]

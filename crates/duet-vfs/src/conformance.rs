@@ -34,7 +34,7 @@ use duet_types::{Caps, EntryKind, ErrorKind, MetaPatch, Result, VPath, VfsError}
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-use crate::{DirEntry, FileSystem, ListOpts, RemoveKind, RenameFlags, WriteOpts};
+use crate::{DirEntry, FileSystem, ListOpts, RemoveKind, RenameFlags, WriteOpts, Writers};
 
 /// One entry of a fixture tree. Paths are relative to the fixture root,
 /// `/`-separated, without a leading `/`.
@@ -473,6 +473,25 @@ pub async fn open_read_on_a_directory_is_conflict_not_a_hang(b: &dyn ReadOnlyBac
     assert_eq!(err.kind(), ErrorKind::NotFound);
 }
 
+/// Nobody writes to it: a backend may not know, but may not say otherwise,
+/// and a hold is on the file it was asked for.
+pub async fn a_file_nobody_writes_to_has_no_writers(b: &dyn ReadOnlyBackend) {
+    let m = b.build(&Tree::new().file("d/x", b"x")).await;
+    let p = m.path("d/x");
+    match m.fs.hold_off_writers(&p).await.unwrap() {
+        Writers::Present => panic!("a writer that is not there"),
+        Writers::Unknown | Writers::Unsupported => {}
+        Writers::HeldOff(hold) => {
+            assert!(hold.is_undisturbed());
+            assert_eq!(hold.entry(), m.fs.entry_identity(&p).await.unwrap());
+            assert_eq!(read_all(&m, &p).await, b"x");
+            assert!(hold.is_undisturbed());
+        }
+    }
+    let folder = m.fs.hold_off_writers(&m.path("d")).await.unwrap();
+    assert!(matches!(folder, Writers::Unknown | Writers::Unsupported));
+}
+
 pub async fn concurrent_readers_are_independent(b: &dyn ReadOnlyBackend) {
     let m = b
         .build(&Tree::new().file("a", b"aaaa").file("b", b"bbbb"))
@@ -743,6 +762,7 @@ pub const READ_ONLY_CHECKS: &[&str] = &[
     "unicode_filenames_list_and_stat",
     "long_filename_255_bytes_lists_and_reads",
     "names_with_spaces_and_punctuation_survive",
+    "a_file_nobody_writes_to_has_no_writers",
     "deeply_nested_unicode_path_round_trips",
     "stat_symlink_no_follow_reports_symlink_kind",
     "stat_symlink_follow_reports_target_kind",
@@ -814,6 +834,7 @@ macro_rules! read_only_conformance {
             unicode_filenames_list_and_stat,
             long_filename_255_bytes_lists_and_reads,
             names_with_spaces_and_punctuation_survive,
+            a_file_nobody_writes_to_has_no_writers,
             deeply_nested_unicode_path_round_trips,
             caps_watch_absent_or_honest,
             read_only_backend_refuses_every_mutation,

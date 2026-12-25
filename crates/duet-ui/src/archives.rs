@@ -717,6 +717,7 @@ mod tests {
             "a.tar.bz2",
             "a.tar.xz",
             "a.tar.zst",
+            "a.iso",
         ] {
             assert!(enter_opens(name), "{name}");
         }

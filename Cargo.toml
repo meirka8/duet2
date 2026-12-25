@@ -147,6 +147,12 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+# LZX in cabinets. Without overflow checks, as in a release build: the one
+# way damaged data makes it panic is a distance that is too large, which it
+# otherwise masks to its window (`duet-archive/src/cab.rs`).
+[profile.dev.package.lzxd]
+opt-level = 3
+overflow-checks = false
 # Encrypted zip members: a PBKDF2 per open, an HMAC-SHA1 over every byte.
 [profile.dev.package.sha1]
 opt-level = 3
