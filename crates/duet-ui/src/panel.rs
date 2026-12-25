@@ -623,15 +623,15 @@ impl Panel {
         cx.notify();
     }
 
-    /// T-5.3.7's "feed to panel": shows a search result set (entries named
-    /// relative to `root`) in the active tab, which then has keyboard
+    /// T-5.3.7's "feed to panel": shows a search result set
+    /// (`file_table::fed_model`, named relative to `root`) in the active tab, which then has keyboard
     /// focus. A locked tab is not changed: the results open in a new tab,
     /// the same redirect its navigation would get.
     pub(crate) fn feed_listing(
         &mut self,
         root: PathBuf,
         label: String,
-        entries: Vec<(String, duet_types::Metadata)>,
+        model: duet_index::DirectoryModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -640,7 +640,7 @@ impl Panel {
         }
         let table = self.active_table().clone();
         table.update(cx, |table, cx| {
-            table.show_fed_listing(root, label, entries, cx);
+            table.show_fed_listing(root, label, model, cx);
         });
         self.focus_active_tab(window, cx);
         cx.notify();

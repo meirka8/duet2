@@ -3909,6 +3909,12 @@ impl Workspace {
 
     /// Whether a dialog that takes the keyboard is open.
     fn a_dialog_is_open(&self) -> bool {
+        self.search_dialog.is_some() || self.another_dialog_is_open()
+    }
+
+    /// The same, but for the search dialog: a job's question, say, that
+    /// came up over it.
+    fn another_dialog_is_open(&self) -> bool {
         self.copy_move_dialog.is_some()
             || self.delete_dialog.is_some()
             || self.mkdir_dialog.is_some()
@@ -3918,7 +3924,6 @@ impl Workspace {
             || self.attributes_dialog.is_some()
             || self.recovery_dialog.is_some()
             || self.trash_dialog.is_some()
-            || self.search_dialog.is_some()
             || self.job_report_dialog.is_some()
             || self.conflict_dialog.is_some()
     }
@@ -5433,7 +5438,7 @@ impl Workspace {
     }
 
     /// Alt+L in the dialog ("feed to panel"): closes it and shows
-    /// `entries` -- named relative to `root` -- as a synthetic listing in
+    /// `model` -- named relative to `root` -- as a synthetic listing in
     /// the panel it was opened from (`Panel::feed_listing`, which also
     /// focuses that panel). A quick view on that side is closed first: the
     /// results are meant to be seen.
@@ -5442,7 +5447,7 @@ impl Workspace {
         memory: SearchMemory,
         root: PathBuf,
         label: String,
-        entries: Vec<(String, duet_types::Metadata)>,
+        model: duet_index::DirectoryModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5452,7 +5457,7 @@ impl Workspace {
         }
         let panel = self.search_target_panel();
         panel.update(cx, |panel, cx| {
-            panel.feed_listing(root, label, entries, window, cx)
+            panel.feed_listing(root, label, model, window, cx)
         });
         cx.notify();
     }
@@ -5478,18 +5483,32 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Whether the search dialog has nothing above it. What it was asked for
+    /// and took a while must not take the keyboard from there.
+    pub(crate) fn search_dialog_is_on_top(&self) -> bool {
+        !self.another_dialog_is_open() && !self.an_overlay_is_open()
+    }
+
+    /// How the panel the dialog acts on sorts.
+    pub(crate) fn search_target_sort(&self, cx: &App) -> duet_index::SortOptions {
+        let table = self.search_target_panel().read(cx).active_table().read(cx);
+        table.state().read(cx).delegate().model().sort_options()
+    }
+
     /// F3 on a search result: the viewer opens over the dialog, which is
-    /// there again when it closes.
+    /// there again when it closes. `false` if something else is above it.
     pub(crate) fn view_search_result(
         &mut self,
         place: crate::viewer::ViewPlace,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if self.viewer.is_none() {
+    ) -> bool {
+        let free = self.search_dialog_is_on_top();
+        if free {
             self.show_viewer(place, vec![name], 0, self.search_target_side, window, cx);
         }
+        free
     }
 
     /// [`crate::copy_move_dialog::CopyMoveDialogState::try_complete_destination`]'s
@@ -6914,7 +6933,9 @@ fn search_dialog_overlay(
         .child(
             gpui::div()
                 .id("search-dialog-card")
+                .debug_selector(|| "search-dialog-card".into())
                 .occlude()
+                .overflow_hidden()
                 .w(px(820.))
                 .max_w(gpui::relative(0.95))
                 .h(height)

@@ -60,6 +60,7 @@ use std::time::Duration;
 use duet_archive::{ArchiveLimits, Formats};
 use duet_types::{EntryKind, ErrorKind, Metadata, MountId, Scheme, UnixPathBuf, VPath, VfsError};
 use duet_vfs::local::is_ui_thread;
+use duet_vfs::mount::CacheDirRefused;
 use duet_vfs::{
     AsyncReadSeek, ListFields, ListOpts, LocalFs, MountLease, MountTable, MountTableConfig,
 };
@@ -109,6 +110,9 @@ pub struct SkippedArchive {
     /// at all in spite of its name.
     pub reason: ErrorKind,
     pub message: String,
+    /// The reason is not the archive but the folder for Duet's temporary
+    /// copies, which is not used.
+    pub cache_dir: Option<CacheDirRefused>,
     /// Some of its files were searched, or their names were.
     pub partly: bool,
 }
@@ -377,6 +381,9 @@ impl Dive<'_, '_> {
                 in_archive: at,
                 reason: e.kind(),
                 message: e.message().to_string(),
+                cache_dir: std::error::Error::source(e)
+                    .and_then(|source| source.downcast_ref())
+                    .cloned(),
                 partly,
             },
             MAX_SKIPPED_EVENTS,

@@ -559,6 +559,10 @@ FR-TOOL-05's saved definitions on top of `SearchSpec`.
   paths and details), on disk as in archives, since the dialog keeps them
   all. It then says "the first ... found", and a panel fed with them
   "first ... of ...". A narrower mask finds the rest.
+- **Feeding a panel a million results holds the window for about 0.6 s**
+  (measured in release), while the panel makes the text of its rows, as it
+  does for any folder of that size. The list itself is made and sorted
+  beside it (about 1 s; Esc gives up).
 - **Archives are searched one at a time, after all folders,** so results
   from them come last.
 

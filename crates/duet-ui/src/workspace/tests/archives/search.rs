@@ -303,21 +303,59 @@ fn what_is_gone_since_the_search_is_said(cx: &mut TestAppContext) {
                 "\u{201c}a.zip\u{201d} no longer exists.",
             ),
         ];
-        for (name, changed, to, notice) in cases {
+        // From a locked tab, a new one goes there.
+        for ((name, changed, to, notice), locked) in cases
+            .into_iter()
+            .flat_map(|c| [(c.clone(), false), (c, true)])
+        {
             let (_dir, dir) = tree_with_archives();
-            let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+            let (first, dialog) = dialog_at(&workspace, vcx, &dir);
+            if locked {
+                let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+                panel.update(vcx, |panel, cx| panel.toggle_lock(cx));
+            }
             search(vcx, &dialog, name, "");
             match &changed {
                 Some(bytes) => std::fs::write(dir.join("a.zip"), bytes).unwrap(),
                 None => std::fs::remove_file(dir.join("a.zip")).unwrap(),
             }
             press_on_result(vcx, &dialog, name, "enter");
+            let table = active_table_on(&workspace, vcx, PanelSide::Left);
+            assert_eq!(table != first, locked);
             wait_until_no_draw(vcx, |vcx| !last_notice(vcx, &table).is_empty());
             let to: PathBuf = dir.join(to).components().collect();
             wait_at(vcx, &table, &to);
-            assert_eq!(last_notice(vcx, &table), notice);
+            assert_eq!(last_notice(vcx, &table), notice, "locked: {locked}");
             assert_eq!(cursor(vcx, &table), None, "{notice}");
         }
+    });
+}
+
+/// Back to a folder that is gone from an archive that still opens: said, and
+/// the cursor is not on what has the name of the entry it was on there.
+#[gpui::test]
+fn alt_left_to_a_folder_gone_from_an_archive_is_said(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("d/x", b"x"), ("top", b"t")]))]);
+        std::fs::create_dir(dir.join("other")).unwrap();
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        press_on(vcx, &table, "d", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip/d"));
+        table.update(vcx, |t, cx| t.select_file_by_name("x", cx));
+        navigate_panel_to(vcx, &table, dir.join("other"));
+        wait_at(vcx, &table, &dir.join("other"));
+        wait_all_closed(&workspace, vcx);
+
+        std::fs::write(dir.join("a.zip"), zip(&[("x", b"another"), ("top", b"t")])).unwrap();
+        focus_left_panel(&workspace, vcx);
+        vcx.simulate_keystrokes("alt-left");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        let notice = "Folder \u{201c}d\u{201d} is no longer in the archive; showing \
+                      \u{201c}a.zip\u{201d}.";
+        assert_eq!(last_notice(vcx, &table), notice);
+        assert_eq!(cursor(vcx, &table), None);
     });
 }
 
@@ -463,6 +501,155 @@ fn esc_gives_up_opening_an_archive_for_the_viewer(cx: &mut TestAppContext) {
     });
 }
 
+/// A copy's question comes up while F3 opens an archive, or Alt+L makes a
+/// long list: it keeps the keyboard, and the dialog says what did not happen.
+#[gpui::test]
+fn a_question_that_comes_up_meanwhile_keeps_the_keyboard(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "one.txt", "");
+        let question = |vcx: &mut VisualTestContext| {
+            let at = |name| crate::file_table::local_vpath(&dir.join(name)).unwrap();
+            let prompt = sample_conflict_prompt(at("disk.txt"), at("other"), 1, 2);
+            let (question, answer) = open_conflict_dialog_directly(&workspace, vcx, prompt);
+            let focus = question.read_with(vcx, |q, cx| q.focus_handle(cx));
+            (focus, answer)
+        };
+        let opening = file_table::listing_gate::opening(&dir.join("a.zip"));
+        let held = file_table::listing_gate::hold(&opening);
+        press_on_result(vcx, &dialog, "one.txt", "f3");
+        let (focus, _answer) = question(vcx);
+        drop(held);
+        wait_until(vcx, |vcx| !said(vcx, &dialog).is_empty());
+        assert!(said(vcx, &dialog).contains("was not shown, because another dialog"));
+        assert!(workspace.read_with(vcx, |ws, _| ws.viewer.is_none()));
+        vcx.update(|window, _| assert!(focus.is_focused(window)));
+        wait_all_closed(&workspace, vcx);
+
+        // Once it is answered, F3 does it.
+        workspace.update_in(vcx, |ws, window, cx| ws.close_conflict_dialog(window, cx));
+        dialog.update_in(vcx, |d, window, cx| window.focus(&d.focus_handle(cx)));
+        vcx.simulate_keystrokes("f3");
+        wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["needle one"]);
+        vcx.dispatch_action(crate::viewer::ViewerClose);
+
+        dialog.update(vcx, |d, _| d.set_results(&dir, many_results(&dir, 3_000)));
+        let held = file_table::listing_gate::hold(&dir);
+        vcx.dispatch_action(SearchFeedToPanel);
+        let (focus, _answer) = question(vcx);
+        drop(held);
+        wait_until(vcx, |vcx| said(vcx, &dialog).contains("Alt+L tries again"));
+        assert!(table.read_with(vcx, |t, _| t.fed_listing().is_none()));
+        vcx.update(|window, _| assert!(focus.is_focused(window)));
+    });
+}
+
+/// `count` files below `root` that are not there.
+fn many_results(root: &Path, count: usize) -> Vec<duet_search::SearchHit> {
+    let hit = |n: usize| duet_search::SearchHit {
+        place: duet_search::walk::Place::Disk(root.join(format!("folder {}/file {n}.txt", n % 97))),
+        metadata: duet_types::Metadata::minimal(EntryKind::File),
+    };
+    (0..count).map(hit).collect()
+}
+
+/// A long list for a panel is made off the UI thread: the dialog says so,
+/// Esc gives it up and keeps the results, and it arrives sorted.
+#[gpui::test]
+fn a_long_list_is_made_off_the_ui_thread(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        dialog.update_in(vcx, |d, window, cx| {
+            d.set_results(&dir, many_results(&dir, 3_000));
+            window.focus(&d.focus_handle(cx));
+        });
+        let held = file_table::listing_gate::hold(&dir);
+        vcx.simulate_keystrokes("alt-l");
+        assert!(status(vcx, &dialog).starts_with("Making the list"));
+        vcx.simulate_keystrokes("escape");
+        drop(held);
+        give_it_time(vcx, Duration::from_millis(200));
+        assert!(dialog_is_open(&workspace, vcx));
+        assert_eq!(dialog.read_with(vcx, |d, _| d.results().len()), 3_000);
+        assert!(table.read_with(vcx, |t, _| t.fed_listing().is_none()));
+
+        vcx.simulate_keystrokes("alt-l");
+        wait_until(vcx, |vcx| !dialog_is_open(&workspace, vcx));
+        let listed = names(vcx, &table);
+        assert_eq!(listed.len(), 3_000);
+        assert_eq!(listed[0], "folder 0/file 0.txt");
+        assert_eq!(listed[1], "folder 0/file 97.txt");
+    });
+}
+
+/// How long the UI thread is held with a million results. By hand, in
+/// release: `cargo test --release -p duet-ui --lib million_results -- --ignored --nocapture`.
+#[gpui::test]
+#[ignore = "a measurement"]
+fn the_ui_thread_with_a_million_results(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        let million = || many_results(&dir, 1_000_000);
+        let timed = |what: &str, f: &mut dyn FnMut()| {
+            let started = std::time::Instant::now();
+            f();
+            println!("{what}: {:?}", started.elapsed());
+        };
+        let mut results = Some(million());
+        timed("to free the results where they are", &mut || {
+            drop(results.take())
+        });
+
+        dialog.update(vcx, |d, _| d.set_results(&dir, million()));
+        dialog.update_in(vcx, |d, window, cx| {
+            timed("to start another search", &mut || d.start(window, cx));
+        });
+        wait_until(vcx, |vcx| status(vcx, &dialog).starts_with("Done"));
+
+        dialog.update(vcx, |d, _| d.set_results(&dir, million()));
+        dialog.update_in(vcx, |d, window, cx| {
+            timed("Alt+L", &mut || d.feed_to_panel(window, cx));
+        });
+        // The longest turn of the UI thread until the panel has the list.
+        let mut longest = Duration::ZERO;
+        while dialog_is_open(&workspace, vcx) {
+            std::thread::sleep(Duration::from_millis(1));
+            let started = std::time::Instant::now();
+            vcx.run_until_parked();
+            longest = longest.max(started.elapsed());
+        }
+        println!("the panel takes the list over in {longest:?}");
+        assert_eq!(names(vcx, &table).len(), 1_000_000);
+
+        let results = million();
+        let entries = results.iter().map(|hit| {
+            let name = duet_search::relative_name(&dir, hit.on_disk().unwrap());
+            (name, &hit.metadata)
+        });
+        let mut entries = Some(entries);
+        let mut model = None;
+        timed("to make the list", &mut || {
+            model = Some(file_table::fed_model(
+                entries.take().unwrap(),
+                Default::default(),
+            ));
+        });
+
+        let dialog = open_search_dialog_state(&workspace, vcx);
+        dialog.update(vcx, |d, _| d.set_results(&dir, million()));
+        drop(dialog);
+        timed("to close the dialog", &mut || {
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.close_search_dialog(Default::default(), window, cx)
+            });
+        });
+        assert!(!dialog_is_open(&workspace, vcx));
+    });
+}
+
 /// Archives that were not searched are counted, and listed with the reason.
 #[gpui::test]
 fn alt_s_lists_the_archives_that_were_left_out(cx: &mut TestAppContext) {
@@ -543,7 +730,7 @@ fn feeding_a_panel_says_what_it_leaves_out(cx: &mut TestAppContext) {
         wait_until(vcx, |vcx| !dialog_is_open(&workspace, vcx));
         assert_eq!(table_names(vcx, &table), ["disk.txt"]);
         let label = table.read_with(vcx, |t, _| t.fed_listing().map(|f| f.label.clone()));
-        assert_eq!(label.as_deref(), Some("*.txt (without 2 in archives)"));
+        assert_eq!(label.as_deref(), Some("without 2 in archives: *.txt"));
         let told = workspace.read_with(vcx, |ws, _| ws.told.clone());
         assert_eq!(told.len(), 1);
         assert!(told[0].starts_with("2 results are in archives and were left out"));
@@ -698,30 +885,68 @@ fn no_key_on_a_result_in_an_archive_reaches_a_real_file(cx: &mut TestAppContext)
     });
 }
 
-/// With every line there is, the hints and three rows still fit a small
-/// window.
+/// With every line there is, nothing is drawn outside the dialog in a small
+/// window, and three results stay in sight.
 #[gpui::test]
 fn the_dialog_with_all_its_lines_fits_a_small_window(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
     with_workspace(cx, |workspace, vcx| {
-        let (_dir, dir) = folder(&[("bad.zip", b"PK\x03\x04".to_vec())]);
+        let (_dir, dir) = tree_with_archives();
+        std::fs::write(dir.join("bad.zip"), b"PK\x03\x04").unwrap();
+        let locked = dir.join("noaccess");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         let (_, dialog) = dialog_at(&workspace, vcx, &dir);
-        search(vcx, &dialog, "*", "x");
-        let height = px(560.);
-        vcx.simulate_resize(gpui::size(px(1000.), height));
-        for lists_skipped in [false, true] {
-            if lists_skipped {
-                vcx.simulate_keystrokes("alt-s");
+        search(vcx, &dialog, "*", "needle");
+        for (width, height) in [(1000., 560.), (640., 560.), (480., 480.)] {
+            vcx.simulate_resize(gpui::size(px(width), px(height)));
+            for lists_skipped in [false, true] {
+                if lists_skipped {
+                    vcx.simulate_keystrokes("alt-s");
+                }
+                vcx.run_until_parked();
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                let card = vcx.debug_bounds("search-dialog-card").expect("drawn");
+                assert!(card.bottom() <= px(height), "{card:?}");
+                let list = vcx.debug_bounds("search-results").expect("drawn");
+                let hints = vcx.debug_bounds("search-dialog-hints").expect("drawn");
+                let line = vcx.debug_bounds("search-skipped-line").expect("drawn");
+                let at = format!("{width}x{height} {lists_skipped}");
+                assert!(list.size.height >= px(60.), "{at}: {list:?}");
+                assert!(line.bottom() <= list.top(), "{at}: {line:?} {list:?}");
+                assert!(list.bottom() <= hints.top(), "{at}: {list:?} {hints:?}");
+                assert!(hints.bottom() <= card.bottom(), "{at}: {hints:?} {card:?}");
+                assert!(hints.right() <= card.right(), "{at}: {hints:?} {card:?}");
             }
+            vcx.simulate_keystrokes("alt-s");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    });
+}
+
+/// However long the names, the columns are in one line and in the list.
+#[gpui::test]
+fn the_columns_of_the_results_line_up(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let long = format!("{}.txt", "a long name ".repeat(20));
+        let (_dir, dir) = folder(&[
+            ("a.zip", zip(&[(long.as_str(), b"x"), ("b.txt", b"x")])),
+            ("c.txt", b"x".to_vec()),
+        ]);
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "*.txt", "");
+        assert_eq!(dialog.read_with(vcx, |d, _| d.results().len()), 3);
+        for width in [1000., 640.] {
+            vcx.simulate_resize(gpui::size(px(width), px(700.)));
             vcx.run_until_parked();
             let _ = vcx.update(|window, cx| window.draw(cx));
-            let hints = vcx.debug_bounds("search-dialog-hints").expect("drawn");
-            // The card ends 16 above the window's edge.
-            assert!(
-                hints.bottom() <= height - px(16.),
-                "{lists_skipped}: {hints:?}"
-            );
-            let line = vcx.debug_bounds("search-skipped-line").expect("drawn");
-            assert!(line.bottom() < hints.top());
+            let list = vcx.debug_bounds("search-results").expect("drawn");
+            let dates = ["search-date-0", "search-date-1", "search-date-2"]
+                .map(|date| vcx.debug_bounds(date).expect("drawn"));
+            for date in dates {
+                assert_eq!(date.left(), dates[0].left(), "{dates:?}");
+                assert!(date.right() <= list.right() && date.right() > list.right() - px(20.));
+            }
         }
     });
 }

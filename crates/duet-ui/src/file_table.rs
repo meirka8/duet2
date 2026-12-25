@@ -4065,6 +4065,20 @@ pub(crate) struct FedListing {
     pub(crate) kind: FedKind,
 }
 
+/// The rows of a [`FedListing`], sorted by `sort`. For many of them this
+/// takes too long for the UI thread.
+pub(crate) fn fed_model<'a>(
+    entries: impl Iterator<Item = (String, &'a duet_types::Metadata)>,
+    sort: SortOptions,
+) -> DirectoryModel {
+    let mut model = DirectoryModel::new();
+    for (name, metadata) in entries {
+        model.entries_mut().push(&name, metadata);
+    }
+    model.set_sort_options(sort);
+    model
+}
+
 /// What a [`FedListing`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FedKind {
@@ -7040,8 +7054,8 @@ impl FileTable {
         }
     }
 
-    /// T-5.3.7's "feed to panel": shows `entries` -- search hits named by
-    /// their path relative to `root` -- as this tab's listing, with `root`
+    /// T-5.3.7's "feed to panel": shows `model` -- search hits named by
+    /// their path relative to `root`, from [`fed_model`] -- as this tab's listing, with `root`
     /// as `location` (see [`FedListing`]). A navigation like any other:
     /// the previous directory goes onto the history and a quick search
     /// ends. A locked tab is `Panel::feed_listing`'s business (it opens a
@@ -7050,7 +7064,7 @@ impl FileTable {
         &mut self,
         root: PathBuf,
         label: String,
-        entries: Vec<(String, duet_types::Metadata)>,
+        mut model: DirectoryModel,
         cx: &mut Context<Self>,
     ) {
         // As `navigate_in_place` does: an archive being opened no longer
@@ -7081,11 +7095,10 @@ impl FileTable {
             let delegate = state.delegate_mut();
             let generation = delegate.bump_nav_generation();
             let sort = delegate.model().sort_options();
-            let mut model = DirectoryModel::new();
-            for (name, metadata) in &entries {
-                model.entries_mut().push(name, metadata);
+            // (Sorting takes long, and is mostly done already.)
+            if model.sort_options() != sort {
+                model.set_sort_options(sort);
             }
-            model.set_sort_options(sort);
             delegate.set_model(model);
             delegate.set_has_parent_row(true);
             delegate.set_loading(false);
