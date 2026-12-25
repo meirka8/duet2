@@ -257,6 +257,10 @@ impl Walk<'_> {
                             return Err(corrupt(at, "too many links without a file"));
                         }
                         let size = listed.map_or(0, |i| self.listed[i].size);
+                        if links.waiting.is_empty() {
+                            // A first push makes room for four.
+                            links.waiting.reserve_exact(1);
+                        }
                         links.waiting.push((e.name, size, meta));
                     }
                     self.finish_entry(e.size)?;

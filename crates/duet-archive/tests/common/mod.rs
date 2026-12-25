@@ -446,6 +446,7 @@ impl ReadOnlyBackend for ArBackend {
 }
 
 /// Other open archives whose lists of files leave room for small ones only.
+/// Needs a process of its own (nextest): the limits are shared.
 pub fn no_room_for_lists() -> Vec<duet_archive::IndexBuilder<()>> {
     let full = || {
         let mut b = duet_archive::IndexBuilder::new(
