@@ -921,7 +921,13 @@ keeps its source. What is left:
     not removed, but named. This goes for jobs in the drive's top folder too.
     Duet does not look at a drive's own id (volume ID) yet, which could tell.
   - A job in the journal of an older Duet has no mount recorded and is
-    refused on such a drive.
+    refused on such a drive, for good. (The same is said of one that was on
+    another kind of drive, if a FAT one is in its place now.)
+  - While the drive stays mounted, a folder in the job's place that is another
+    one is taken for something to put right (the old one renamed, say), and
+    the user is told that the job can be resumed later. If it is the right
+    one with another number and no time of birth, that never comes true, and
+    the job is to be discarded.
   - Before Linux 6.8 the kernel can give a mount the id of an earlier one.
     There a folder that has another number when the job starts is always
     refused (after a wait in the queue with little memory free, say, or on a
@@ -1372,15 +1378,17 @@ interrupted job had begun or finished
   again.
 - **After a reboot some jobs cannot be resumed.** If the drive got another
   device number, its folder is recognised by inode number and time of
-  birth. A journal from before 2026-12-24, a filesystem that keeps no birth
-  times, and the root folder of a FAT drive give nothing to recognise it
-  by: the resume is refused, nothing is changed, and the job stays in the
-  list until the drive has its old number again or the job is discarded
-  (the files are then copied or moved anew). Discarding it does not touch
+  birth. A journal from before 2026-12-24 and a filesystem that keeps no
+  birth times give nothing to recognise it by: the resume is refused,
+  nothing is changed, and the job stays in the list until the drive has its
+  old number again or the job is discarded (the files are then copied or
+  moved anew). On FAT and exFAT waiting does not help: see "Which folder a
+  job works in, on FAT and exFAT". Discarding it does not touch
   what is in that folder: it names the partial file that may be left there.
-- **Another drive can be taken for the right one** (not on FAT and exFAT,
-  where the mount decides): one mounted at the same path that got the same device number, when the job wrote into its root
-  folder (whose inode number is the same on every drive of a kind). A
+- **Another drive can be taken for the right one** (not on FAT and exFAT from
+  Linux 6.8 on, where the mount decides): one mounted at the same path that
+  got the same device number, when the job wrote into its root folder (whose
+  inode number is the same on every drive of a kind). A
   resumed move then puts the remaining files on that drive, without an
   error; none is lost.
 - **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs

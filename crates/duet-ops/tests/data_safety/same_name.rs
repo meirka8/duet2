@@ -197,7 +197,10 @@ impl FoldCaseFs {
             use std::sync::atomic::Ordering::SeqCst;
             let evicted = self.evicted.load(SeqCst);
             meta.ino = meta.ino.map(|ino| ino + evicted * 10_000_000_000);
-            if self.looks.fetch_add(1, SeqCst) < self.evictions {
+            // (A look at the folder itself does not use one up.)
+            if !p.inner().as_str().ends_with("/dst")
+                && self.looks.fetch_add(1, SeqCst) < self.evictions
+            {
                 self.evicted.fetch_add(1, SeqCst);
             }
         }

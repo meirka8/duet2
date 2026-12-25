@@ -275,9 +275,9 @@ impl JobRoot {
     /// on a FAT or exFAT drive and nothing will tell it again, that drive
     /// included. `there`: where what is in its place is.
     ///
-    /// As long as its mount exists it may only not be found under this path (a
-    /// folder on the way was renamed, the mount moved or covered, a symlink
-    /// removed): undo that and the job can go on. Before Linux 6.8 the kernel
+    /// As long as its mount exists it may only not be found under this path (it
+    /// or a folder on the way was renamed, the mount moved or covered, a
+    /// symlink removed): undo that and the job can go on. Before Linux 6.8 the kernel
     /// cannot be asked for a mount, and any drive with that device number,
     /// which the next one gets as well, counts as this one.
     pub(crate) fn is_gone_for_good(&self, there: Option<DeviceIdentity>) -> bool {
@@ -290,7 +290,7 @@ impl JobRoot {
         }
         match (mount_exists(on.id), self.identity) {
             (Some(false), _) => true,
-            (Some(true), _) => there.is_some_and(|there| there.mount_id == Some(on.id)),
+            (Some(true), _) => false,
             (None, Some((dev, _))) => {
                 there.is_some_and(|there| there.dev == Some(dev))
                     || device_is_mounted(dev) == Some(false)
@@ -710,7 +710,12 @@ mod tests {
             mount.id
         };
         assert!(!root.is_gone_for_good(None), "only out of sight");
-        assert!(root.is_gone_for_good(Some(here)), "another folder");
+        // Another folder in its place, on the same mount: the old one may have
+        // been renamed. (Before Linux 6.8 the mount can be another as well.)
+        assert_eq!(
+            root.is_gone_for_good(Some(here)),
+            duet_vfs::local::mount_exists(id).is_none()
+        );
         let mut with_id = |id| {
             root.mount.as_mut().unwrap().id = id;
             root.is_gone_for_good(None)

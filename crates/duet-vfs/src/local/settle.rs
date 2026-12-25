@@ -78,7 +78,7 @@ pub(super) fn entry_is_only_a_name(f_type: i64) -> bool {
 /// What an entry's inode number means to the job guard
 /// ([`duet_types::numbers_on`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Numbers {
+pub(super) enum Numbering {
     /// It is the entry's own.
     Own,
     /// The kernel gives it one when it loads it, and another one when it
@@ -90,14 +90,14 @@ pub(super) enum Numbers {
     },
 }
 
-pub(super) fn numbers(f_type: i64) -> Numbers {
+pub(super) fn numbers(f_type: i64) -> Numbering {
     match duet_types::numbers_on(f_type) {
-        duet_types::Numbers::Lent => Numbers::Lent {
+        duet_types::Numbers::Lent => Numbering::Lent {
             birth_stays: f_type != EXFAT,
         },
         // A FUSE drive's are compared as if they were kept: that can refuse
         // a folder that is the right one, and accepts no wrong one.
-        duet_types::Numbers::Kept | duet_types::Numbers::Unsure => Numbers::Own,
+        duet_types::Numbers::Kept | duet_types::Numbers::Unsure => Numbering::Own,
     }
 }
 

@@ -1066,6 +1066,20 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                     matches!(resumed, Err(duet_ops::ResumeError::NeverAgain { .. })),
                     "{kind:?}: {resumed:?}"
                 );
+                // Of an older Duet, which recorded no mount.
+                let mut older = report.clone();
+                for root in &mut older.plan.roots {
+                    root.mount = None;
+                }
+                let resumed = block_on(prepare_resume(
+                    &LocalFs,
+                    &older,
+                    crate::harness::no_journals(),
+                ));
+                assert!(
+                    matches!(resumed, Err(duet_ops::ResumeError::NeverAgain { .. })),
+                    "older, {kind:?}: {resumed:?}"
+                );
                 block_on(duet_ops::discard_orphaned_partials(
                     &LocalFs,
                     &report,
@@ -1109,6 +1123,170 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
             2,
         );
         assert!(report.errors.is_empty() && !photo.exists(), "{report:?}");
+    }
+}
+
+/// One FAT drive at two places, and a folder or its files moved from the one
+/// to the other, onto themselves, while the kernel keeps giving its folders
+/// other numbers: whatever is done or refused, every content is still there.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_a_drive_at_two_places_is_not_moved_onto_itself_while_its_numbers_change() {
+    use duet_ops::ConflictPolicy;
+    use std::os::unix::fs::MetadataExt;
+    for fat in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        let drive = LoopFs::fat(fat);
+        let two = BindMount::new(&drive.mnt, &drive.mnt.with_file_name("two"));
+        let from = drive.mnt.join("x/d");
+        let mut numbers = std::collections::BTreeSet::new();
+        for round in 0..16u64 {
+            let _ = std::fs::remove_dir_all(&from);
+            let files: Vec<PathBuf> = (0..10u64)
+                .map(|i| {
+                    from.join(["", "l1", "l1/l2"][i as usize % 3])
+                        .join(format!("F{i}.bin"))
+                })
+                .collect();
+            let content = |i: usize| pattern(900 + 10 * round + i as u64, 5_000);
+            for (i, file) in files.iter().enumerate() {
+                write_file(file, &content(i));
+            }
+            write_out(&drive.mnt);
+            let (items, to) = if round % 4 < 2 {
+                (vec![vp(&from)], two.mnt.join("x"))
+            } else {
+                let flat = files.iter().step_by(3).map(|file| vp(file)).collect();
+                (flat, two.mnt.join("x/d"))
+            };
+            let policies = [ConflictPolicy::Overwrite, ConflictPolicy::OverwriteIfOlder];
+            let options = PlanOptions {
+                default_conflict: policies[round as usize % 2],
+                ..PlanOptions::default()
+            };
+            let state = World::new();
+            let pressure = MemoryPressure::start();
+            let numbered = from.metadata().map(|meta| meta.ino()).ok();
+            numbers.insert(numbered);
+            let (to, cancel) = (vp(&to), CancelToken::new());
+            let plan = block_on(plan_move(&LocalFs, &items, &to, options, &cancel));
+            let report = plan.map(|plan| {
+                let fs = std::sync::Arc::new(LocalFs);
+                crate::harness::run_job(fs, &state.state, JOB, JobKind::Move, plan, 4)
+            });
+            drop(pressure);
+            let found = files_below(&drive.mnt);
+            for i in 0..files.len() {
+                let context = format!("{fat}, round {round}, file {i}: {report:?}");
+                assert!(found.contains(&content(i)), "{context}");
+            }
+        }
+        assert!(numbers.len() > 1, "the premise: the numbers change");
+    }
+}
+
+/// The content of every file below `folder`, except of partial ones.
+fn files_below(folder: &Path) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(files_below(&entry.path()));
+        } else if !entry.file_name().to_string_lossy().contains("duet-partial") {
+            found.push(std::fs::read(entry.path()).unwrap());
+        }
+    }
+    found
+}
+
+/// A FAT drive is unmounted at any moment of a discard: each partial file that
+/// is on it afterwards was named, or the discard failed and the job stays.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_a_drive_unmounted_during_a_discard_leaves_no_partial_unnamed() {
+    for fat in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        let drive = LoopFs::fat(fat);
+        let mnt = drive.mnt.to_str().unwrap();
+        let image = drive.mnt.with_file_name("fs.img");
+        let is_attached = || {
+            let loops = std::fs::read_dir("/sys/block").unwrap().flatten();
+            loops
+                .filter_map(|block| {
+                    std::fs::read_to_string(block.path().join("loop/backing_file")).ok()
+                })
+                .any(|file| Path::new(file.trim_end()) == image)
+        };
+        let dst = drive.mnt.join("deep/dst");
+        let world = World::new();
+        let sources: Vec<duet_types::VPath> = (0..40)
+            .map(|i| {
+                let file = world.root.join(format!("f{i:02}"));
+                write_file(&file, b"new");
+                vp(&file)
+            })
+            .collect();
+        let (mut in_the_middle, mut all_gone) = (0, 0);
+        for round in 0..24u64 {
+            std::fs::create_dir_all(&dst).unwrap();
+            let plan = block_on(plan_copy(
+                &LocalFs,
+                &sources,
+                &vp(&dst),
+                PlanOptions::default(),
+                &CancelToken::new(),
+            ))
+            .unwrap();
+            let mut report = crate::drive_trash::interrupted(JobKind::Copy, plan);
+            let mut partials = Vec::new();
+            for (index, step) in report.plan.steps.iter().enumerate() {
+                if let Step::CopyFile { dest, .. } = step {
+                    let name = format!(".duet-partial-1-{}", dest.inner().file_name().unwrap());
+                    std::fs::write(dst.join(&name), b"half").unwrap();
+                    partials.push(dst.join(&name));
+                    report.orphaned_partials.push((index as u32, name));
+                }
+            }
+            write_out(&drive.mnt);
+            // (The script takes some ms to get to it.)
+            let discarded = std::thread::scope(|scope| {
+                scope.spawn(|| device(&["loop-down", mnt]));
+                std::thread::sleep(Duration::from_micros(round * 1_500));
+                block_on(duet_ops::discard_orphaned_partials(
+                    &LocalFs,
+                    &report,
+                    crate::harness::no_journals(),
+                ))
+            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while is_attached() {
+                assert!(Instant::now() < deadline, "the drive is still in use");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            device(&["fat-again", image.to_str().unwrap(), mnt, fat]);
+            let stay: Vec<duet_types::VPath> = (partials.iter().filter(|file| file.exists()))
+                .map(|file| vp(file))
+                .collect();
+            if let Ok(discarded) = &discarded {
+                let named = |file: &&duet_types::VPath| {
+                    discarded.partials.contains(file) || discarded.left.contains(file)
+                };
+                let unnamed: Vec<_> = stay.iter().filter(|file| !named(file)).collect();
+                assert!(unnamed.is_empty(), "{fat}, round {round}: {unnamed:?}");
+            }
+            in_the_middle += u32::from((1..partials.len()).contains(&stay.len()));
+            all_gone += u32::from(stay.is_empty());
+            std::fs::remove_dir_all(&dst).unwrap();
+        }
+        eprintln!(
+            "{fat}: unmounted in the middle in {in_the_middle} of 24, after it in {all_gone}"
+        );
     }
 }
 
@@ -1172,8 +1350,13 @@ fn fat_a_drive_that_is_only_not_found_is_not_given_up() {
                 ))
             };
             assert!(resumed().is_ok());
-            for case in ["renamed", "moved", "covered", "no link"] {
+            for case in ["renamed", "moved", "covered", "another", "no link"] {
                 if (case == "no link") != (way == &link) {
+                    continue;
+                }
+                // Before Linux 6.8 it can be on the next drive, for all Duet
+                // knows, and the job is given up.
+                if case == "another" && (folder.is_empty() || !mounts_are_told_apart()) {
                     continue;
                 }
                 let context = format!("{fat} {} {case}", dst.display());
@@ -1188,6 +1371,14 @@ fn fat_a_drive_that_is_only_not_found_is_not_given_up() {
                             device(&["bind-up", &text(&at("cover")), &text(&mnt)])
                         }
                         ("covered", true) => device(&["bind-down", &text(&mnt)]),
+                        ("another", false) => {
+                            std::fs::rename(&dst, dst.with_file_name("old")).unwrap();
+                            std::fs::create_dir(&dst).unwrap();
+                        }
+                        ("another", true) => {
+                            std::fs::remove_dir(&dst).unwrap();
+                            std::fs::rename(dst.with_file_name("old"), &dst).unwrap();
+                        }
                         (_, false) => std::fs::remove_file(&link).unwrap(),
                         (_, true) => std::os::unix::fs::symlink(&mnt, &link).unwrap(),
                     }

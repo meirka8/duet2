@@ -62,7 +62,7 @@ use rustix::fs::{self, CWD, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 
 use super::pathutil::{local_path, rustix_err};
-use super::settle::Numbers;
+use super::settle::Numbering;
 
 /// Where one `LocalFs` call acts: an entry name relative to an open folder
 /// descriptor, or (unguarded) an absolute path.
@@ -149,7 +149,7 @@ pub struct Roots {
     /// Shared by the clones of the view.
     watches: Option<Arc<Watches>>,
     /// [`numbers`]; the tests say themselves.
-    numbers: fn(&OwnedFd) -> Numbers,
+    numbers: fn(&OwnedFd) -> Numbering,
 }
 
 /// One root: its path and, when known, the folder it must still be (what
@@ -177,7 +177,7 @@ struct Recorded {
 /// What the first call below a root found out, for the later ones.
 #[derive(Debug, Clone, Copy)]
 enum Known {
-    /// Numbers there are a folder's own. (Not asked again: `fstatfs` can be a
+    /// Numbering there are a folder's own. (Not asked again: `fstatfs` can be a
     /// question to a FUSE driver or a server.)
     Own,
     /// They are lent, and there is no watch to be had: compared as at first,
@@ -374,7 +374,11 @@ impl Roots {
         if folders.contains(&"..") || *name == *".." {
             return Err(refused(p, "the path climbs out of its folder (\"..\")"));
         }
-        let root_fd = open_root(root).map_err(|e| rustix_err("openat(root)", p, e))?;
+        let root_fd = open_root(root).map_err(|e| match e {
+            // A file is in its place: refused like one on the way.
+            Errno::NOTDIR => folder_err(p, e),
+            other => rustix_err("openat(root)", p, other),
+        })?;
         if let Some(recorded) = root.identity {
             let watches = self.watches.as_deref();
             check_root(&root_fd, recorded, &root.known, watches, self.numbers, p)?;
@@ -406,8 +410,10 @@ fn open_root(root: &Root) -> std::result::Result<OwnedFd, Errno> {
 const FAT_ROOT: u64 = 1;
 
 /// What the numbers on the filesystem of `fd` mean.
-fn numbers(fd: &OwnedFd) -> Numbers {
-    fs::fstatfs(fd).map_or(Numbers::Own, |statfs| super::settle::numbers(statfs.f_type))
+fn numbers(fd: &OwnedFd) -> Numbering {
+    fs::fstatfs(fd).map_or(Numbering::Own, |statfs| {
+        super::settle::numbers(statfs.f_type)
+    })
 }
 
 const REPLACED: &str = "the folder the job works in has been replaced since the job was planned";
@@ -467,7 +473,7 @@ fn check_root(
     recorded: Recorded,
     known: &OnceLock<Known>,
     watches: Option<&Watches>,
-    numbers: impl Fn(&OwnedFd) -> Numbers,
+    numbers: impl Fn(&OwnedFd) -> Numbering,
     p: &VPath,
 ) -> Result<()> {
     if let (Some(Known::Held(held)), Some(watches)) = (known.get(), watches) {
@@ -481,7 +487,7 @@ fn check_root(
         };
     }
     let numbers = match known.get() {
-        Some(Known::Own) => Numbers::Own,
+        Some(Known::Own) => Numbering::Own,
         _ => numbers(root),
     };
     still_the_folder(root, recorded, numbers, p)?;
@@ -489,8 +495,8 @@ fn check_root(
         // Of two calls at once the second's is dropped: both had the folder
         // open, so both saw one number.
         let _ = known.set(match numbers {
-            Numbers::Own => Known::Own,
-            Numbers::Lent { .. } => watches
+            Numbering::Own => Known::Own,
+            Numbering::Lent { .. } => watches
                 .and_then(|watches| watches.hold(root))
                 .map_or(Known::Lent, Known::Held),
         });
@@ -511,10 +517,15 @@ fn check_root(
 ///
 /// Before Linux 6.8 a mount id can come back with the next drive. Another
 /// number is then always refused; the same number is accepted.
-fn still_the_folder(root: &OwnedFd, recorded: Recorded, numbers: Numbers, p: &VPath) -> Result<()> {
+fn still_the_folder(
+    root: &OwnedFd,
+    recorded: Recorded,
+    numbers: Numbering,
+    p: &VPath,
+) -> Result<()> {
     let st = fs::fstat(root).map_err(|e| rustix_err("fstat(root)", p, e))?;
     let same_number = st.st_ino == recorded.ino;
-    let Numbers::Lent { birth_stays } = numbers else {
+    let Numbering::Lent { birth_stays } = numbers else {
         return if recorded.lent {
             // Another kind of drive; that the numbers are equal says nothing.
             Err(refused_for_good(p, ANOTHER_DRIVE))
@@ -785,8 +796,8 @@ mod tests {
         assert!(trusted.resolve(&vp(&root.join("x"))).unwrap().is_beneath());
     }
 
-    const VFAT: Numbers = Numbers::Lent { birth_stays: true };
-    const EXFAT: Numbers = Numbers::Lent { birth_stays: false };
+    const VFAT: Numbering = Numbering::Lent { birth_stays: true };
+    const EXFAT: Numbering = Numbering::Lent { birth_stays: false };
 
     fn opened(path: &Path) -> OwnedFd {
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -809,9 +820,9 @@ mod tests {
     }
 
     /// As recorded on a drive whose numbers mean `numbers`.
-    fn planned_on(recorded: Recorded, numbers: Numbers) -> Recorded {
+    fn planned_on(recorded: Recorded, numbers: Numbering) -> Recorded {
         Recorded {
-            lent: numbers != Numbers::Own,
+            lent: numbers != Numbering::Own,
             ..recorded
         }
     }
@@ -844,20 +855,20 @@ mod tests {
             ..is
         };
         let other_birth = is.born.map(|t| Timestamp::new(t.secs - 60, t.nanos));
-        for numbers in [Numbers::Own, VFAT, EXFAT] {
+        for numbers in [Numbering::Own, VFAT, EXFAT] {
             assert_eq!(check(is, numbers), Ok(()));
             let elsewhere = Recorded {
                 dev: is.dev + 1,
                 ..is
             };
             let why = match numbers {
-                Numbers::Own => "replaced",
+                Numbering::Own => "replaced",
                 _ => "taken out",
             };
             assert!(check(elsewhere, numbers).unwrap_err().contains(why));
         }
         assert!(
-            check(renumbered, Numbers::Own)
+            check(renumbered, Numbering::Own)
                 .unwrap_err()
                 .contains("replaced")
         );
@@ -890,10 +901,10 @@ mod tests {
         };
         assert!(check(made_since, VFAT).is_err());
         assert_eq!(check(made_since, EXFAT), Ok(()));
-        assert_eq!(check(made_since, Numbers::Own), Ok(()));
+        assert_eq!(check(made_since, Numbering::Own), Ok(()));
         assert_eq!(super::super::settle::numbers(0x4d44), VFAT);
         assert_eq!(super::super::settle::numbers(0x2011_bab0), EXFAT);
-        assert_eq!(numbers(&opened(&root)), Numbers::Own);
+        assert_eq!(numbers(&opened(&root)), Numbering::Own);
     }
 
     /// Another stick in the first one's place has its device number, and its
@@ -913,7 +924,7 @@ mod tests {
                 let e = check(fat).unwrap_err().to_string();
                 assert!(e.contains("taken out"), "{e}");
             }
-            assert!(check(Numbers::Own).is_ok());
+            assert!(check(Numbering::Own).is_ok());
         }
     }
 
@@ -931,7 +942,7 @@ mod tests {
             ..is
         };
         for lent in [false, true] {
-            for now in [Numbers::Own, VFAT, EXFAT] {
+            for now in [Numbering::Own, VFAT, EXFAT] {
                 let recorded = Recorded { lent, ..elsewhere };
                 let e = still_the_folder(&opened(base.path()), recorded, now, &p).unwrap_err();
                 let for_good = e.source().is_some_and(|why| why.is::<NeverKnownAgain>());
@@ -946,7 +957,7 @@ mod tests {
             assert!(!for_good, "{fat:?}: {e}");
         }
         let recorded = Recorded { lent: true, ..is };
-        still_the_folder(&opened(base.path()), recorded, Numbers::Own, &p).unwrap_err();
+        still_the_folder(&opened(base.path()), recorded, Numbering::Own, &p).unwrap_err();
         still_the_folder(&opened(base.path()), recorded, VFAT, &p).unwrap();
     }
 
@@ -1022,9 +1033,9 @@ mod tests {
                 &p,
             )
         };
-        assert!(check(is, Numbers::Own).is_err());
+        assert!(check(is, Numbering::Own).is_err());
         assert!(known.get().is_none());
-        assert!(check(passes, Numbers::Own).is_ok());
+        assert!(check(passes, Numbering::Own).is_ok());
         assert!(matches!(known.get(), Some(Known::Own)));
     }
 
@@ -1036,7 +1047,7 @@ mod tests {
         let base = TempDir::new().unwrap();
         let is = recorded(&opened(base.path()));
         let p = vp(&base.path().join("x"));
-        for (lent, asked_again) in [(Numbers::Own, 0), (VFAT, 3)] {
+        for (lent, asked_again) in [(Numbering::Own, 0), (VFAT, 3)] {
             let (known, asked) = (OnceLock::new(), std::cell::Cell::new(0));
             let check = |recorded| {
                 let numbers = |_: &OwnedFd| {

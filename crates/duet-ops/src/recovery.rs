@@ -207,8 +207,8 @@ pub async fn prepare_resume(
     };
     roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
-    if let Some(refused) = cleared.refused.pop() {
-        return Err(ResumeError::Partial(refused.why));
+    if let Some(partial) = cleared.left_alone.pop() {
+        return Err(ResumeError::Partial(partial.why));
     }
     // What a rename left there decides whether it is run again.
     if let Some((folder, error)) = cleared.unseen.pop() {
@@ -659,10 +659,17 @@ async fn roots_are_there(
             Err(error) => Some(ResumeError::Away { role, error }),
             Ok(_) => {
                 let refused = match &guard {
-                    Some(guard) => refused_by(&**guard, &root.path).await,
+                    Some(guard) => guard_refuses(&**guard, &root.path).await,
                     None => None,
                 };
+                // An older Duet recorded no mount: here that is asked for.
+                let unrecorded = refused.is_some()
+                    && root.mount.is_none()
+                    && fs.numbers_are_lent(&root.path).await;
                 match refused.map(|error| ResumeError::of(role, error)) {
+                    Some(ResumeError::Away { role, error }) if unrecorded => {
+                        Some(ResumeError::NeverAgain { role, error })
+                    }
                     // Only covered by another drive, say.
                     Some(ResumeError::NeverAgain { role, error })
                         if !root.is_gone_for_good(fs.device_of(&root.path).await.ok()) =>
@@ -700,7 +707,7 @@ async fn roots_are_there(
 
 /// Why the job's `guard` refuses to act below its root `root`, if it does:
 /// it is asked about an entry there, which need not exist.
-async fn refused_by(guard: &dyn FileSystem, root: &VPath) -> Option<Box<VfsError>> {
+async fn guard_refuses(guard: &dyn FileSystem, root: &VPath) -> Option<Box<VfsError>> {
     let entry = root.join(".duet-still-there").ok()?;
     let refused = guard.entry_identity(&entry).await.err()?;
     (refused.kind() == ErrorKind::Fatal).then(|| Box::new(refused.with_path(root.clone())))
@@ -965,8 +972,10 @@ pub async fn discard_orphaned_partials(
             unseen.push(dir);
         }
     }
-    let (withdrawn, partials): (Vec<_>, Vec<_>) =
-        cleared.refused.into_iter().partition(|file| file.withdrawn);
+    let (withdrawn, partials): (Vec<_>, Vec<_>) = cleared
+        .left_alone
+        .into_iter()
+        .partition(|file| file.withdrawn);
     let mut left = cleared.left;
     left.extend(withdrawn.into_iter().map(|file| file.file));
     Ok(Discarded {
@@ -990,7 +999,7 @@ pub struct Discarded {
 }
 
 /// A file with a partial name that nothing is known about, and why.
-struct Refused {
+struct LeftAlone {
     file: VPath,
     why: Box<VfsError>,
     /// It was withdrawn ([`RecoveryReport::withdrawn`]): it can be another
@@ -1004,8 +1013,8 @@ struct Cleared {
     left: Vec<VPath>,
     /// Folders that could not be searched for them, and why.
     unseen: Vec<(VPath, Box<VfsError>)>,
-    /// Partial files that may be left because of [`refusal`].
-    refused: Vec<Refused>,
+    /// Partial files that may be left because of [`why_untouchable`].
+    left_alone: Vec<LeftAlone>,
     /// Folders of renames where no private file was found, and which are not
     /// there or not the job's: one may be in the folder that was. For the
     /// user to know when the job is discarded; a resume goes on without them,
@@ -1020,7 +1029,7 @@ struct Cleared {
 /// refuses it. Not for something on the way, which the user can put right, nor
 /// if the drive answers with an error (one whose FUSE driver died, say): what is
 /// done there then fails, and the job stays.
-async fn refusal(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Option<Box<VfsError>> {
+async fn why_untouchable(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Option<Box<VfsError>> {
     let roots = plan.roots.iter().map(|root| &root.path);
     let root = roots
         .filter(|root| crate::plan::is_within(path, root))
@@ -1029,8 +1038,28 @@ async fn refusal(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Option<Box<V
         Err(e) if e.kind() == ErrorKind::NotFound => return Some(e),
         _ => {}
     }
-    let refused = refused_by(fs, root).await?;
-    crate::drives::is_refusal(&refused).then_some(refused)
+    let error = guard_refuses(fs, root).await?;
+    crate::drives::is_refusal(&error).then_some(error)
+}
+
+/// What `act` answers, which works at `path`; `Err` if that is untouchable
+/// ([`why_untouchable`]) before, and then nothing is done, or after: the drive
+/// may have gone in the middle of it, and that nothing is there any more does
+/// not say that nothing is left.
+async fn unless_untouchable<T>(
+    fs: &dyn FileSystem,
+    plan: &Plan,
+    path: &VPath,
+    act: impl Future<Output = T>,
+) -> std::result::Result<T, Box<VfsError>> {
+    if let Some(why) = why_untouchable(fs, plan, path).await {
+        return Err(why);
+    }
+    let answer = act.await;
+    match why_untouchable(fs, plan, path).await {
+        Some(why) => Err(why),
+        None => Ok(answer),
+    }
 }
 
 async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
@@ -1040,7 +1069,7 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
     let plan = report.plan.clone().with_roots_as_numbered_now(fs).await;
     let confined = plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
-    let mut refused = Vec::new();
+    let mut left_alone = Vec::new();
     let mut unseen = Vec::new();
     let mut left = Vec::new();
     for (step_index, partial_name) in &report.orphaned_partials {
@@ -1052,26 +1081,18 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
         if out_of_reach(fs, &path) {
             continue;
         }
-        let withdrawn = report.withdrawn.contains(step_index);
-        // Asked again after the drive may have gone in the middle of it: that
-        // nothing is there any more does not say that nothing is left.
-        let mut tried = Ok(false);
-        for again in [false, true] {
-            if let Some(why) = refusal(fs, &plan, &path).await {
-                refused.push(Refused {
-                    file: path.clone(),
-                    why,
-                    withdrawn,
-                });
-                tried = Ok(true);
-                break;
+        let remove = remove_partial(fs, report, *step_index, &path, partial_name);
+        match unless_untouchable(fs, &plan, &path, remove).await {
+            Ok(removed) => {
+                if !removed? {
+                    left.push(path);
+                }
             }
-            if !again {
-                tried = remove_partial(fs, report, *step_index, &path, partial_name).await;
-            }
-        }
-        if !tried? {
-            left.push(path);
+            Err(why) => left_alone.push(LeftAlone {
+                file: path,
+                why,
+                withdrawn: report.withdrawn.contains(step_index),
+            }),
         }
     }
     // Killed before its first step, it may have left its mark.
@@ -1091,21 +1112,17 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
             && !out_of_reach(fs, info_path)
         {
             // (Listing the folder itself is not refused, only what is in it.)
-            let before = refusal(fs, &plan, info_path).await;
-            let removed = match before {
-                None => remove_staging_siblings(fs, &parent, name).await,
-                Some(_) => Ok(()),
-            };
-            match before.or(refusal(fs, &plan, info_path).await) {
-                Some(e) => unseen.push((parent, e)),
-                None => removed?,
+            let remove = remove_staging_siblings(fs, &parent, name);
+            match unless_untouchable(fs, &plan, info_path, remove).await {
+                Ok(removed) => removed?,
+                Err(why) => unseen.push((parent.clone(), why)),
             }
         }
     }
     let mut cleared = settle_set_aside(fs, &plan, report).await?;
     unseen.retain(|(dir, _)| !cleared.unseen.iter().any(|(seen, _)| seen == dir));
     cleared.unseen.append(&mut unseen);
-    cleared.refused = refused;
+    cleared.left_alone = left_alone;
     left.append(&mut cleared.left);
     cleared.left = left;
     Ok(cleared)
@@ -1175,7 +1192,7 @@ async fn settle_set_aside(
     let mut cleared = Cleared {
         left: Vec::new(),
         unseen: Vec::new(),
-        refused: Vec::new(),
+        left_alone: Vec::new(),
         gone: Vec::new(),
         finished: BTreeSet::new(),
     };
@@ -1205,7 +1222,7 @@ async fn settle_set_aside(
                     Vec::new()
                 }
             };
-            if private.is_empty() && refusal(fs, plan, &source).await.is_some() {
+            if private.is_empty() && why_untouchable(fs, plan, &source).await.is_some() {
                 cleared.gone.push(dir.clone());
             }
             listed.insert(dir.clone(), private);
@@ -1232,7 +1249,7 @@ async fn settle_set_aside(
         // file with it.
         if vanished
             && !cleared.unseen.iter().any(|(seen, _)| *seen == dir)
-            && let Some(why) = refusal(fs, plan, &source).await
+            && let Some(why) = why_untouchable(fs, plan, &source).await
         {
             cleared.unseen.push((dir, why));
         }
