@@ -819,7 +819,7 @@ impl SearchDialogState {
                 }
                 cx.notify();
             }))
-            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(duet_widgets::compat::cut_with_ellipsis(div().flex_1().min_w_0()).child(name))
             .child(div().w(px(80.)).flex_none().text_right().child(size))
             .child(div().w(px(110.)).flex_none().child(date))
             .into_any_element()

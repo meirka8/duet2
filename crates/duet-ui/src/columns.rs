@@ -10,8 +10,7 @@
 //! - [`ColumnLayout`] is an ordered list of columns with widths: what a
 //!   view mode shows, in what order, how wide. It knows how to add/remove
 //!   a column, move one (the drag-reorder the table widget reports), take
-//!   drag-resized widths, and compute its responsive widths for a given
-//!   panel width. It converts to and from `duet_config::ColumnLayout`,
+//!   drag-resized widths, and say which columns fit a given panel width. It converts to and from `duet_config::ColumnLayout`,
 //!   the `[panels.layouts.<view>]` section of `settings.toml` that makes
 //!   the layout survive a restart.
 //! - [`ColumnLayoutStore`] is the one shared, observable copy of the
@@ -25,11 +24,11 @@
 //!
 //! - **Name is mandatory and elastic.** It can't be removed (a listing
 //!   without names is not a file manager) and its width is never stored:
-//!   it takes whatever the fixed-width columns leave over, down to
-//!   [`NAME_MIN`], so the table always fills the panel exactly and the
-//!   user only ever resizes the *other* columns. This is the same
-//!   responsive rule the table had before T-4.2.4, generalised from a
-//!   fixed three-column array to any layout.
+//!   it takes whatever the fixed-width columns leave over, so the table
+//!   always fills the panel exactly and the user only ever resizes the
+//!   *other* columns. In a panel too narrow for all of them Name keeps
+//!   [`NAME_ROOM`] and the others give way ([`ColumnLayout::fitted`]);
+//!   that is only how they are drawn, the layout stays as it was set.
 //! - **The default layout is unchanged from before this task**
 //!   (Name / Size / Modified), not TC's five-column Full view: Ext and
 //!   Attr are one right-click away in the header, and nobody's panel
@@ -42,9 +41,26 @@ use duet_index::SortColumn;
 use duet_types::EntryKind;
 use gpui::Context;
 
-/// The narrowest the elastic Name column is ever squeezed to before the
-/// table falls back to horizontal scrolling.
+/// The narrowest the elastic Name column is ever squeezed to, with every
+/// other column left out already, before the table falls back to horizontal
+/// scrolling.
 pub(crate) const NAME_MIN: f32 = 60.0;
+
+/// The room Name gets before any other column does: an icon and about 18
+/// characters. See [`ColumnLayout::fitted`].
+pub(crate) const NAME_ROOM: f32 = 160.0;
+
+/// The narrowest Modified is made to give Name its room. A whole date and
+/// time still fits.
+pub(crate) const MODIFIED_MIN: f32 = 140.0;
+
+/// The order in which columns are left out of a narrow panel.
+const LEAVE_FIRST: [ColumnKind; 4] = [
+    ColumnKind::Attributes,
+    ColumnKind::Extension,
+    ColumnKind::Modified,
+    ColumnKind::Size,
+];
 
 /// The Name column's width when there is nothing to be elastic against
 /// (a first frame before the panel has been measured).
@@ -233,12 +249,9 @@ impl ColumnLayout {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn columns(&self) -> &[ColumnEntry] {
         &self.columns
-    }
-
-    pub(crate) fn kind_at(&self, col_ix: usize) -> Option<ColumnKind> {
-        self.columns.get(col_ix).map(|c| c.kind)
     }
 
     pub(crate) fn index_of(&self, kind: ColumnKind) -> Option<usize> {
@@ -289,50 +302,76 @@ impl ColumnLayout {
         true
     }
 
-    /// Takes the widths the table widget reports after a drag-resize
-    /// (`TableEvent::ColumnWidthsChanged`, one per column in display
-    /// order). Name's is ignored (elastic), the rest are clamped to
-    /// [`FIXED_MIN`]. Returns whether any stored width changed by a
-    /// pixel or more -- sub-pixel jitter from the drag must not trigger a
-    /// settings write.
-    pub(crate) fn set_widths(&mut self, widths: &[f32]) -> bool {
-        let mut changed = false;
-        for (entry, &width) in self.columns.iter_mut().zip(widths) {
-            if entry.kind == ColumnKind::Name || !width.is_finite() {
-                continue;
-            }
-            let width = width.max(FIXED_MIN);
-            if (entry.width - width).abs() >= 1.0 {
+    /// Takes the width the user dragged column `kind` to. Name's is ignored
+    /// (elastic), the rest are clamped to [`FIXED_MIN`]. Returns whether the
+    /// stored width changed by a pixel or more -- sub-pixel jitter from the
+    /// drag must not trigger a settings write.
+    pub(crate) fn set_width(&mut self, kind: ColumnKind, width: f32) -> bool {
+        if kind == ColumnKind::Name || !width.is_finite() {
+            return false;
+        }
+        let width = width.max(FIXED_MIN);
+        match self.columns.iter_mut().find(|c| c.kind == kind) {
+            Some(entry) if (entry.width - width).abs() >= 1.0 => {
                 entry.width = width;
-                changed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The columns to draw in `available` px of table width, in display
+    /// order, with the widths to draw them at. The layout itself is not
+    /// changed: a wider panel gets everything back as the user set it.
+    ///
+    /// Name takes what the others leave. While that is less than
+    /// [`NAME_ROOM`], the others give way, one step at a time:
+    ///
+    /// 1. Modified narrows, down to [`MODIFIED_MIN`] (or the width the user
+    ///    gave it, if that is less);
+    /// 2. columns are left out: Attr, Ext, Modified, Size.
+    ///
+    /// `None` is a panel not measured yet: every column, Name at
+    /// [`NAME_MIN`].
+    pub(crate) fn fitted(&self, available: Option<f32>) -> Vec<ColumnEntry> {
+        let mut shown = self.columns.clone();
+        let taken = |shown: &[ColumnEntry]| -> f32 {
+            shown
+                .iter()
+                .filter(|c| c.kind != ColumnKind::Name)
+                .map(|c| c.width)
+                .sum()
+        };
+        if let Some(available) = available {
+            let missing = |shown: &[ColumnEntry]| NAME_ROOM - (available - taken(shown));
+            for leaves in LEAVE_FIRST {
+                let short = missing(&shown);
+                if short <= 0.0 {
+                    break;
+                }
+                // Narrowing Modified only helps if it is enough: otherwise
+                // a column goes, and Modified keeps what it can.
+                let slack = shown
+                    .iter()
+                    .find(|c| c.kind == ColumnKind::Modified)
+                    .map_or(0.0, |c| (c.width - MODIFIED_MIN).max(0.0));
+                if short <= slack {
+                    break;
+                }
+                shown.retain(|c| c.kind != leaves);
+            }
+            let short = missing(&shown);
+            if short > 0.0
+                && let Some(modified) = shown.iter_mut().find(|c| c.kind == ColumnKind::Modified)
+            {
+                modified.width -= short;
             }
         }
-        changed
-    }
-
-    /// The width of every fixed (non-Name) column added up.
-    fn fixed_total(&self) -> f32 {
-        self.columns
-            .iter()
-            .filter(|c| c.kind != ColumnKind::Name)
-            .map(|c| c.width)
-            .sum()
-    }
-
-    /// Column widths (display order) for `available` px of table width:
-    /// every fixed column at its stored width, Name taking the rest down
-    /// to [`NAME_MIN`]. Narrower than that, Name holds at `NAME_MIN` and
-    /// the table's own horizontal scrollbar takes over ("impossibly
-    /// narrow", not worth squeezing further).
-    pub(crate) fn responsive_widths(&self, available: f32) -> Vec<f32> {
-        let name = (available - self.fixed_total()).max(NAME_MIN);
-        self.columns
-            .iter()
-            .map(|c| match c.kind {
-                ColumnKind::Name => name,
-                _ => c.width,
-            })
-            .collect()
+        let name = (available.unwrap_or(0.0) - taken(&shown)).max(NAME_MIN);
+        if let Some(entry) = shown.iter_mut().find(|c| c.kind == ColumnKind::Name) {
+            entry.width = name;
+        }
+        shown
     }
 
     fn ensure_name(&mut self) {
@@ -515,7 +554,9 @@ mod tests {
     fn to_config_omits_the_elastic_name_width_and_round_trips() {
         let mut layout = ColumnLayout::default();
         layout.toggle(ColumnKind::Extension);
-        layout.set_widths(&[999.0, 55.0, 123.0, 171.0]);
+        layout.set_width(ColumnKind::Extension, 55.0);
+        layout.set_width(ColumnKind::Size, 123.0);
+        layout.set_width(ColumnKind::Modified, 171.0);
         let config = layout.to_config();
         assert_eq!(config.columns[0].key, "name");
         assert_eq!(config.columns[0].width, None);
@@ -576,29 +617,88 @@ mod tests {
     }
 
     #[test]
-    fn set_widths_ignores_name_clamps_and_reports_only_real_changes() {
+    fn set_width_ignores_name_clamps_and_reports_only_real_changes() {
         let mut layout = ColumnLayout::default();
+        assert!(!layout.set_width(ColumnKind::Name, 500.0));
         assert!(
-            !layout.set_widths(&[500.0, 110.4, 170.0]),
+            !layout.set_width(ColumnKind::Size, 110.4),
             "sub-pixel jitter"
         );
-        assert!(layout.set_widths(&[500.0, 90.0, 12.0]));
+        assert!(layout.set_width(ColumnKind::Size, 90.0));
+        assert!(layout.set_width(ColumnKind::Modified, 12.0));
         assert_eq!(layout.columns()[0].width, NAME_IDEAL, "Name untouched");
         assert_eq!(layout.columns()[1].width, 90.0);
         assert_eq!(layout.columns()[2].width, FIXED_MIN);
-        assert!(!layout.set_widths(&[1.0, f32::NAN, 40.0]));
+        assert!(!layout.set_width(ColumnKind::Size, f32::NAN));
+        assert!(!layout.set_width(ColumnKind::Attributes, 200.0), "hidden");
+    }
+
+    fn drawn(layout: &ColumnLayout, available: f32) -> Vec<(ColumnKind, f32)> {
+        layout
+            .fitted(Some(available))
+            .iter()
+            .map(|c| (c.kind, c.width))
+            .collect()
     }
 
     #[test]
-    fn responsive_widths_give_name_the_leftover_down_to_its_floor() {
+    fn name_keeps_its_room_and_the_others_give_way_in_order() {
+        use ColumnKind::*;
         let layout = ColumnLayout::default();
-        assert_eq!(layout.responsive_widths(1000.0), [720.0, 110.0, 170.0]);
-        assert_eq!(layout.responsive_widths(340.0), [NAME_MIN, 110.0, 170.0]);
-        assert_eq!(layout.responsive_widths(100.0), [NAME_MIN, 110.0, 170.0]);
+        let saved = layout.clone();
+        assert_eq!(
+            drawn(&layout, 1000.0),
+            [(Name, 720.0), (Size, 110.0), (Modified, 170.0)]
+        );
+        assert_eq!(
+            drawn(&layout, 440.0),
+            [(Name, NAME_ROOM), (Size, 110.0), (Modified, 170.0)]
+        );
+        // First a narrower date...
+        assert_eq!(
+            drawn(&layout, 420.0),
+            [(Name, NAME_ROOM), (Size, 110.0), (Modified, 150.0)]
+        );
+        assert_eq!(
+            drawn(&layout, 410.0),
+            [(Name, NAME_ROOM), (Size, 110.0), (Modified, MODIFIED_MIN)]
+        );
+        // ...then none, then no size either.
+        assert_eq!(drawn(&layout, 409.0), [(Name, 299.0), (Size, 110.0)]);
+        assert_eq!(drawn(&layout, 270.0), [(Name, NAME_ROOM), (Size, 110.0)]);
+        assert_eq!(drawn(&layout, 269.0), [(Name, 269.0)]);
+        assert_eq!(drawn(&layout, 30.0), [(Name, NAME_MIN)]);
+        assert_eq!(layout, saved, "only drawn so, never stored");
+        assert_eq!(layout.fitted(None).len(), 3, "not measured yet");
+    }
 
-        let mut wide = layout.clone();
-        wide.toggle(ColumnKind::Attributes);
-        assert_eq!(wide.responsive_widths(1000.0), [610.0, 110.0, 170.0, 110.0]);
+    #[test]
+    fn added_columns_leave_before_the_date_and_their_order_is_kept() {
+        use ColumnKind::*;
+        let mut all = ColumnLayout::from_kinds([Attributes, Size, Name, Modified, Extension]);
+        let kinds = |layout: &ColumnLayout, available: f32| -> Vec<ColumnKind> {
+            layout
+                .fitted(Some(available))
+                .iter()
+                .map(|c| c.kind)
+                .collect()
+        };
+        assert_eq!(
+            kinds(&all, 620.0),
+            [Attributes, Size, Name, Modified, Extension]
+        );
+        assert_eq!(kinds(&all, 580.0), [Size, Name, Modified, Extension]);
+        assert_eq!(kinds(&all, 450.0), [Size, Name, Modified]);
+        assert_eq!(kinds(&all, 300.0), [Size, Name]);
+
+        // A date the user made narrower than that stays as it is.
+        all = ColumnLayout::default();
+        all.set_width(Modified, 100.0);
+        assert_eq!(
+            drawn(&all, 370.0),
+            [(Name, NAME_ROOM), (Size, 110.0), (Modified, 100.0)]
+        );
+        assert_eq!(drawn(&all, 369.0), [(Name, 259.0), (Size, 110.0)]);
     }
 
     #[test]

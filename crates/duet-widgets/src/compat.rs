@@ -20,7 +20,7 @@
 //! be awkward or has already changed shape -- not preemptively, and not
 //! to pad the module.
 
-use gpui::{App, Decorations, Window};
+use gpui::{App, Decorations, Styled, Window};
 
 /// Sync `gpui-component`'s theme (light/dark palette) with the desktop's
 /// current appearance, given a real, open `Window`.
@@ -83,6 +83,20 @@ fn decorations_are_client(decorations: Decorations) -> bool {
     matches!(decorations, Decorations::Client { .. })
 }
 
+/// `el`, whose text is one line that ends in "…" where it is wider than
+/// `el`.
+///
+/// Not `Styled::truncate()`: with `whitespace_nowrap` gpui 0.2.2 keeps the
+/// text's first measurement, which a flex row takes without a width, so the
+/// text is clipped and never gets its ellipsis. With wrapping allowed it
+/// measures again at the real width, and the clamp keeps it to one line.
+pub fn cut_with_ellipsis<E: Styled>(el: E) -> E {
+    el.overflow_hidden()
+        .whitespace_normal()
+        .text_ellipsis()
+        .line_clamp(1)
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::Tiling;
@@ -98,5 +112,36 @@ mod tests {
         assert!(decorations_are_client(Decorations::Client {
             tiling: Tiling::tiled()
         }));
+    }
+
+    /// The vendored gpui's `DUET PATCH (closing punctuation)`: wrapped text
+    /// breaks between words, not before an apostrophe or a closing mark.
+    #[gpui::test]
+    fn text_does_not_break_before_an_apostrophe(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut wrapper = cx
+                .text_system()
+                .line_wrapper(gpui::font("Any"), gpui::px(10.));
+            for text in ["this isn\u{2019}t", "open \u{201c}it\u{201d}", "file (one)"] {
+                let start_of_last = text.rfind(' ').unwrap() + 1;
+                let whole = wrapper
+                    .wrap_line(&[gpui::LineFragment::text(text)], gpui::px(10_000.))
+                    .count();
+                assert_eq!(whole, 0);
+                // Narrower and narrower, until the last word fits alone.
+                for width in 0..200 {
+                    let width = gpui::px(200. - width as f32);
+                    let breaks: Vec<usize> = wrapper
+                        .wrap_line(&[gpui::LineFragment::text(text)], width)
+                        .map(|b| b.ix)
+                        .collect();
+                    if breaks.is_empty() {
+                        continue;
+                    }
+                    assert_eq!(breaks, [start_of_last], "{text}");
+                    break;
+                }
+            }
+        });
     }
 }

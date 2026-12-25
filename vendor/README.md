@@ -9,7 +9,7 @@ packages from here instead of the registry.
 
 | Directory | Upstream | Patch |
 |---|---|---|
-| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the two patches described at the end of this file |
+| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the three patches described at the end of this file |
 | `blade-graphics/` | `blade-graphics 0.7.1` (crates.io) | `src/vulkan/mod.rs`: `Frame::is_out_of_date()` accessor (the field it reads is private upstream) |
 
 Everything not needed to *build* was dropped from the copies (gpui's
@@ -61,7 +61,7 @@ frame from `acquire_frame`.
    directory here and its `[patch.crates-io]` line; if not, copy the new
    source over the directory, re-apply the `DUET PATCH` hunks, and trim the
    same non-build files.
-   `gpui/` can only go when the two patches at the end of this file are
+   `gpui/` can only go when the three patches at the end of this file are
    upstream or no longer needed as well; until then drop just the
    `blade_renderer.rs` hunk.
 3. Rebuild, then run the verification recipe below against the real
@@ -162,4 +162,14 @@ To verify on a bump: build with `cargo build -p duet -p duet-ui --bins
 window and switch the desktop between light and dark a few times. Without
 the hunks the process ends within a few switches; a normal build proves
 nothing here. Grep for `DUET PATCH (appearance re-entrancy)` to find them.
+Not filed upstream yet.
+
+## Patch: no line break before closing punctuation (`DUET PATCH (closing punctuation)` hunk)
+
+`src/text_system/line_wrapper.rs`, `LineWrapper::is_word_char`: gpui may
+break a line before any character not listed there, so a notification read
+"isn" at the end of one line and "’t" on the next. The patch adds `’`,
+`”`, `»`, `)`, `]`, `…`, `!` and `;`, which belong to the word before
+them. `?` is left alone, because upstream breaks URLs there. Covered by
+`duet_widgets::compat::tests::text_does_not_break_before_an_apostrophe`.
 Not filed upstream yet.

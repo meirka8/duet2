@@ -1645,6 +1645,19 @@ At 640x600 with the panels one above the other, the command line and the
 F-key bar are pushed out of the window. A larger window, or panels side by
 side, shows them.
 
+## A narrow panel leaves columns out
+
+Name keeps 160 px. In a panel too narrow for that and the rest, Modified is
+drawn narrower, then columns are left out: Attr, Ext, Modified, Size. The
+columns and widths the user set are kept, and come back with the room. The
+header menu says "(no room)" beside a column left out. While the listing is
+sorted by such a column, no arrow shows it. Dragging
+Modified wider than there is room for snaps it back; dragging another column
+wider takes the room from Modified.
+
+At the bottom of a narrow window the theme's name and the last function
+keys are left out; the keys work all the same.
+
 ## FR-SEL-03: what the mask dialog does differently from TC
 
 **Found during:** G3 audit item 4a (branch `feature/G3-selection-masks`,

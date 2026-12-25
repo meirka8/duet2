@@ -6369,62 +6369,100 @@ impl Workspace {
             .w_full()
             .px_2()
             .py_1()
-            .justify_between()
+            .gap_3()
             .bg(tokens.color.statusbar_bg)
             .text_color(tokens.color.statusbar_fg)
             .text_size(px(12.))
-            .child(gpui::div().child(status_text))
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .children(tray_text.map(|text| {
+                // The theme goes where there is no room for it beside the
+                // status; a longer status ends in "…". The tray stays.
+                whole_items_line(px(20.))
+                    .flex_1()
+                    .min_w_0()
+                    .justify_between()
+                    .gap_x_4()
+                    .child(
+                        duet_widgets::compat::cut_with_ellipsis(gpui::div().max_w_full())
+                            .debug_selector(|| "status-bar-status".into())
+                            .child(status_text),
+                    )
+                    .child(
                         gpui::div()
-                            .id("operations-tray")
-                            .cursor_pointer()
-                            .child(text)
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.open_operation_manager(window, cx);
-                            }))
-                    }))
-                    .child(gpui::div().child(theme_text)),
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .debug_selector(|| "status-bar-theme".into())
+                            .child(theme_text),
+                    ),
             )
+            .children(tray_text.map(|text| {
+                gpui::div()
+                    .id("operations-tray")
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .child(text)
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_operation_manager(window, cx);
+                    }))
+            }))
     }
 
     fn function_key_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
-        h_flex()
+        // Equal shares, but none narrower than its text: the last keys go
+        // where there is no room for all.
+        let keys =
+            whole_items_line(px(26.))
+                .w_full()
+                .gap_x_px()
+                .children(self.function_keys.iter().map(|slot| {
+                    let key = slot.key;
+                    h_flex()
+                        .debug_selector(move || format!("function-key-{key}"))
+                        .h_full()
+                        .flex_1()
+                        .px_1()
+                        .whitespace_nowrap()
+                        .justify_center()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            gpui::div()
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(tokens.color.accent)
+                                .child(slot.key),
+                        )
+                        .child(
+                            gpui::div()
+                                .text_size(px(11.))
+                                .text_color(tokens.color.statusbar_fg)
+                                .child(if slot.label.is_empty() {
+                                    SharedString::from("—")
+                                } else {
+                                    SharedString::from(slot.label.clone())
+                                }),
+                        )
+                }));
+        gpui::div()
             .w_full()
-            .gap_px()
             .bg(tokens.color.statusbar_bg)
             .border_t_1()
             .border_color(tokens.color.border_default)
-            .children(self.function_keys.iter().map(|slot| {
-                h_flex()
-                    .flex_1()
-                    .justify_center()
-                    .items_center()
-                    .gap_1()
-                    .py_1()
-                    .child(
-                        gpui::div()
-                            .text_size(px(11.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(tokens.color.accent)
-                            .child(slot.key),
-                    )
-                    .child(
-                        gpui::div()
-                            .text_size(px(11.))
-                            .text_color(tokens.color.statusbar_fg)
-                            .child(if slot.label.is_empty() {
-                                SharedString::from("—")
-                            } else {
-                                SharedString::from(slot.label.clone())
-                            }),
-                    )
-            }))
+            .child(keys)
     }
+}
+
+/// A line of `height` whose children are drawn whole or not at all: those
+/// past its end wrap to a second line, which is outside of it.
+fn whole_items_line(height: Pixels) -> gpui::Div {
+    gpui::div()
+        .h(height)
+        .line_height(height)
+        .overflow_hidden()
+        .flex()
+        .flex_wrap()
+        .content_start()
 }
 
 impl Focusable for Workspace {
@@ -8720,6 +8758,72 @@ mod tests {
         });
     }
 
+    /// The smallest window (640 px) and a wide one: Name has its room, and
+    /// nothing in the two bottom lines is drawn in part or runs together.
+    #[gpui::test]
+    fn a_narrow_window_keeps_the_names_and_whole_items_in_the_bottom_lines(
+        cx: &mut TestAppContext,
+    ) {
+        with_workspace(cx, |workspace, vcx| {
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            let layout = table.read_with(vcx, |t, cx| t.column_layout(cx));
+            let resize = |vcx: &mut VisualTestContext, width: f32| {
+                vcx.simulate_resize(gpui::size(px(width), px(420.)));
+                for _ in 0..3 {
+                    vcx.run_until_parked();
+                    let _ = vcx.update(|window, cx| window.draw(cx));
+                }
+                table.read_with(vcx, |t, cx| t.drawn_columns(cx))
+            };
+            let keys: Vec<&'static str> = (1..=12)
+                .map(|n| &*Box::leak(format!("function-key-F{n}").into_boxed_str()))
+                .collect();
+            // The keys on the first line, which end within the window and do
+            // not touch.
+            let whole_keys = |vcx: &mut VisualTestContext, width: f32| {
+                let all: Vec<_> = keys
+                    .iter()
+                    .map(|key| vcx.debug_bounds(key).expect("laid out"))
+                    .collect();
+                let line = all[0].top();
+                let shown: Vec<_> = all.iter().take_while(|b| b.top() == line).collect();
+                assert!(shown.iter().all(|b| b.right() <= px(width)));
+                assert!(shown.windows(2).all(|b| b[0].right() < b[1].left()));
+                for dropped in &all[shown.len()..] {
+                    assert!(dropped.top() >= all[0].bottom(), "drawn in part");
+                }
+                shown.len()
+            };
+
+            let wide = resize(vcx, 1200.);
+            let names: Vec<&str> = wide.iter().map(|(key, _)| *key).collect();
+            assert_eq!(names, ["name", "size", "modified"]);
+            assert_eq!(whole_keys(vcx, 1200.), 12);
+
+            let narrow = resize(vcx, 640.);
+            let names: Vec<&str> = narrow.iter().map(|(key, _)| *key).collect();
+            assert_eq!(names, ["name", "size"]);
+            assert!(narrow[0].1 >= crate::columns::NAME_ROOM, "{narrow:?}");
+            let shown = whole_keys(vcx, 640.);
+            assert!((6..12).contains(&shown), "{shown}");
+            let status = vcx.debug_bounds("status-bar-status").unwrap();
+            let theme = vcx.debug_bounds("status-bar-theme").unwrap();
+            assert!(status.right() <= px(640.));
+            assert!(
+                theme.top() >= status.bottom() || theme.left() >= status.right() + px(16.),
+                "{status:?} {theme:?}"
+            );
+
+            assert_eq!(
+                table.read_with(vcx, |t, cx| t.column_layout(cx)),
+                layout,
+                "the layout is as the user set it"
+            );
+            assert_eq!(resize(vcx, 1200.), wide, "and all is back");
+        });
+    }
+
     /// G3 UAT round 2 (COSMIC): a server-decorated window shows only the
     /// compositor's title bar; a client-decorated one (GNOME) keeps Duet's.
     /// The panels move up into the space the bar took.
@@ -10402,7 +10506,9 @@ mod tests {
 
         let mut layout = ColumnLayout::default();
         layout.toggle(ColumnKind::Extension);
-        layout.set_widths(&[0.0, 64.0, 120.0, 180.0]);
+        layout.set_width(ColumnKind::Extension, 64.0);
+        layout.set_width(ColumnKind::Size, 120.0);
+        layout.set_width(ColumnKind::Modified, 180.0);
         save_now(&path, column_layout_patch(FULL_VIEW, &layout.to_config()));
         assert_eq!(load_column_layout(&path), layout);
 
