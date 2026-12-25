@@ -51,7 +51,7 @@ fn open(which: &str, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext,
         "rename" => {
             vcx.dispatch_action(RenameDialog);
             open_rename_dialog_state(workspace, vcx)
-                .update_in(vcx, |d, window, cx| d.set_stem_value("b", window, cx));
+                .update_in(vcx, |d, window, cx| d.set_name_value("b.txt", window, cx));
         }
         "symlink" => vcx.dispatch_action(SymlinkDialog),
         "hardlink" => vcx.dispatch_action(HardlinkDialog),
@@ -78,7 +78,7 @@ fn chosen(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Option<
         let attributes = ws.attributes_dialog.as_ref();
         None.or(copy_move.map(|d| d.read(cx).chosen(cx)))
             .or(mkdir.map(|d| d.read(cx).destination_value(cx)))
-            .or(rename.map(|d| d.read(cx).stem_value(cx)))
+            .or(rename.map(|d| d.read(cx).name_value(cx)))
             .or(link.map(|d| d.read(cx).link_path_value(cx)))
             .or(attributes.map(|d| {
                 let d = d.read(cx);
@@ -101,6 +101,27 @@ fn planning(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Optio
             let planning = d.planning();
             planning.is_running().then(|| planning.said())
         })
+    }
+    vcx.run_until_parked();
+    workspace.update(vcx, |ws, cx| {
+        None.or(of(&ws.copy_move_dialog, cx))
+            .or(of(&ws.mkdir_dialog, cx))
+            .or(of(&ws.rename_dialog, cx))
+            .or(of(&ws.link_dialog, cx))
+            .or(of(&ws.attributes_dialog, cx))
+            .or(of(&ws.delete_dialog, cx))
+            .or(of(&ws.job_report_dialog, cx))
+    })
+}
+
+/// What the open dialog says of a job that could not be prepared.
+pub(super) fn failure(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+) -> Option<String> {
+    fn of<D: Plans>(dialog: &Option<Entity<D>>, cx: &mut App) -> Option<String> {
+        let dialog = dialog.as_ref()?;
+        dialog.update(cx, |d, _| d.planning().failure().map(str::to_string))
     }
     vcx.run_until_parked();
     workspace.update(vcx, |ws, cx| {
@@ -274,12 +295,13 @@ fn a_dialog_whose_job_cannot_be_prepared_is_as_it_was(cx: &mut TestAppContext) {
             std::fs::remove_file(left.path().join("a.txt")).unwrap();
             drop(held);
             wait_until(vcx, |vcx| planning(&workspace, vcx).is_none());
-            let said = told(&workspace, vcx);
-            assert_eq!(said.len(), 1, "{which}: {said:?}");
-            assert!(
-                said[0].starts_with("Couldn't plan the operation"),
-                "{said:?}"
-            );
+            let said = failure(&workspace, vcx).expect(which);
+            assert!(said.starts_with("Couldn't plan the operation"), "{said}");
+            assert_eq!(told(&workspace, vcx), Vec::<String>::new(), "{which}");
+            draw(vcx);
+            let at = vcx.debug_bounds("dialog-not-prepared").expect(which);
+            assert!(at.size.height > px(0.) && at.left() >= over.left());
+            assert!(at.right() <= over.right(), "{which}: {at:?} {over:?}");
             assert_eq!(chosen(&workspace, vcx).as_ref(), Some(&asked), "{which}");
             vcx.simulate_keystrokes("end");
             vcx.simulate_input("~");

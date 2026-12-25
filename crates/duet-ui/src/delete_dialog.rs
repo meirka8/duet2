@@ -111,8 +111,7 @@ use tokio::sync::watch;
 
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::dialog_job::{
-    Handover, Planning, Plans, begin_planning, hint_or_preparing, report_job_outcome,
-    tell_stopped_late,
+    Handover, Planning, Plans, begin_planning, hint_or_preparing, outcome_of, tell_stopped_late,
 };
 use crate::file_table::TargetFile;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
@@ -678,7 +677,7 @@ impl DeleteDialogState {
 
     /// Marks a request as running and bridges its outcome back: a new
     /// question re-opens the prompt, an enqueued job closes the dialog, a
-    /// failure is a toast with the dialog left open, and a cancelled
+    /// failure is said in the dialog, which stays open, and a cancelled
     /// request changes nothing (the dialog is already gone).
     fn await_request(
         &mut self,
@@ -733,12 +732,17 @@ impl DeleteDialogState {
                 Ok(Err(message)) => Ok(Err(message)),
                 Err(e) => Err(e),
             };
+            let outcome = outcome_of(outcome);
+            let done = outcome.is_ok();
             let covered = this.update_in(cx, |this, window, cx| {
-                this.planning.end();
+                match outcome {
+                    Ok(_) => this.planning.end(),
+                    Err(why) => this.planning.fail(why, cx),
+                }
                 cx.notify();
                 !this.focus_handle.is_focused(window)
             });
-            if report_job_outcome(outcome, &workspace, cx) {
+            if done {
                 let _ = workspace.update(cx, |workspace, cx| {
                     workspace.close_delete_dialog_deferred(cx);
                     workspace.focus_restore_waits = covered.unwrap_or(false);

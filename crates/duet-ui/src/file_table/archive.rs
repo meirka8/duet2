@@ -553,7 +553,14 @@ impl FileTable {
             return;
         };
         let cursor = match archive.inner().file_name() {
-            Some(name) if !gone => NextCursor::named(Some(name.to_string())),
+            Some(name) if !gone => {
+                // `a.zip/docs`: from the folder on.
+                let text = |at: &VPath| PanelLocation::Virtual(at.clone()).path_text();
+                let whole = text(at);
+                let inside = whole.strip_prefix(&text(&folder)).unwrap_or(&whole);
+                let inside = inside.trim_start_matches('/').to_string();
+                NextCursor::Named(vec![name.to_string()], Unchosen::default().above(inside))
+            }
             _ => NextCursor::Parent,
         };
         match duet_vfs::local::local_path(&folder) {
@@ -641,7 +648,13 @@ impl FileTable {
     /// the cursor on it, whatever the tab's lock says.
     fn go_beside(&mut self, cx: &mut Context<Self>) {
         let (dir, archive) = self.location.clone().session_place(None);
-        self.navigate_in_place(dir.into(), History::Keep, NextCursor::named(archive), cx);
+        let cursor = match (archive, self.location.inside_archive(None)) {
+            (Some(archive), Some(inside)) => {
+                NextCursor::Named(vec![archive], Unchosen::default().above(inside))
+            }
+            (archive, _) => NextCursor::named(archive),
+        };
+        self.navigate_in_place(dir.into(), History::Keep, cursor, cx);
     }
 
     /// Leaves the archive so that its drive can be unmounted, and goes on

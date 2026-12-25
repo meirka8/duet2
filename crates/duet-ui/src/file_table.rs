@@ -3570,9 +3570,7 @@ pub(crate) fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32) {
 /// to Unix seconds, via Howard Hinnant's `days_from_civil` -- the mirror
 /// algorithm his own page publishes alongside the `civil_from_days` above.
 /// Kept immediately next to its forward twin, and round-trip-tested
-/// against it, so the pair can't drift (the same reasoning
-/// `rename_dialog::split_stem_extension`/`join_stem_extension` are kept
-/// adjacent for).
+/// against it, so the pair can't drift.
 ///
 /// Added by T-5.2.8, whose attributes dialog needs to turn an edited
 /// `YYYY-MM-DD HH:MM` field back into a `duet_types::Timestamp`. Seconds
@@ -4107,6 +4105,17 @@ struct Visited {
     cursor: Option<String>,
     /// Which file that was, and what the user had not chosen about it.
     unchosen: Unchosen,
+}
+
+impl Visited {
+    /// The cursor for the folder's own listing, after search results or a
+    /// branch view of it.
+    fn back(self) -> NextCursor {
+        match self.cursor {
+            Some(name) => NextCursor::Named(vec![name], self.unchosen),
+            None => NextCursor::Parent,
+        }
+    }
 }
 
 /// What a navigation does to the tab's history.
@@ -5376,6 +5385,11 @@ impl FileTable {
     /// What this panel's commands act on now, and how that was chosen.
     pub(crate) fn file_targets(&self, cx: &App) -> FileTargets {
         self.state.read(cx).delegate().file_targets()
+    }
+
+    /// See `FileTableDelegate::cursor_why`.
+    pub(crate) fn cursor_why(&self, cx: &App) -> Vec<String> {
+        self.state.read(cx).delegate().cursor_why()
     }
 
     /// The entry under the cursor, whatever is marked.
@@ -7334,7 +7348,12 @@ impl FileTable {
     ) -> (u64, (SortColumn, bool)) {
         // Up to a folder on the way here (a breadcrumb, Ctrl+\, `cd ..`):
         // onto the entry that leads back, as with Backspace.
+        let from = self.leaving(cx);
         let next_cursor = match next_cursor {
+            // Out of search results or a branch view.
+            NextCursor::First if self.fed.is_some() && location == self.location => {
+                from.clone().back()
+            }
             NextCursor::First => NextCursor::named(self.location.child_towards(&location)),
             next => next,
         };
@@ -7342,7 +7361,6 @@ impl FileTable {
             History::Push | History::Keep => self.as_last_seen(&location, next_cursor),
             History::Back | History::Forward => next_cursor,
         };
-        let from = self.leaving(cx);
         // T-5.3.7: any navigation replaces a fed listing with a real one;
         // T-6.1.13: dropping a branch view's walk stops it.
         self.fed = None;
@@ -7700,9 +7718,23 @@ impl FileTable {
             .chain(self.history_forward.iter().rev())
             .find(|visited| visited.place == *place && visited.cursor.as_ref() == names.first());
         match seen {
-            Some(visited) => NextCursor::Named(names.clone(), visited.unchosen.clone()),
-            None => next,
+            // Going up to the folder is for the whole of it.
+            Some(visited) if !visited.unchosen.is_above() => {
+                NextCursor::Named(names.clone(), visited.unchosen.clone())
+            }
+            _ => next,
         }
+    }
+
+    /// The cursor to remember for a copy of the tab, for one to be opened
+    /// again and for the next start.
+    pub(crate) fn remembered_cursor(&self, cx: &App) -> (Option<String>, Unchosen) {
+        if self.fed.is_none() {
+            return (self.cursor_key(cx), self.unchosen(cx));
+        }
+        // They show the folder's own listing.
+        let left = self.leaving(cx);
+        (left.cursor, left.unchosen)
     }
 
     /// The place the tab is in, for its history.
@@ -7715,18 +7747,21 @@ impl FileTable {
             NextCursor::Restored(name, unchosen) => (name.clone(), unchosen.clone()),
             _ => (delegate.cursor_key(), self.unchosen(cx)),
         };
-        let known = cursor.clone();
         // Search results and a branch view name entries by their path; the
-        // history leads to the folder's own listing.
-        let cursor = match cursor {
-            Some(path) if self.fed.is_some() => Some(top_of(&path)),
-            cursor => cursor,
-        };
-        // Then it is about another entry, or none.
-        let unchosen = if cursor.is_some() && cursor == known {
-            unchosen
-        } else {
-            Unchosen::default()
+        // history leads to the folder's own listing, and there to what the
+        // entry is in, which nobody chose.
+        let (cursor, unchosen) = match cursor {
+            Some(path) if self.fed.is_some() => {
+                let top = top_of(&path);
+                let unchosen = if top == path {
+                    unchosen
+                } else {
+                    unchosen.above(path)
+                };
+                (Some(top), unchosen)
+            }
+            Some(name) => (Some(name), unchosen),
+            None => (None, unchosen.of_the_marks()),
         };
         Visited {
             place: self.location.clone(),

@@ -142,6 +142,20 @@ impl PanelLocation {
         }
     }
 
+    /// Where this place, or its entry `cursor`, is in the (outermost)
+    /// archive, from the archive's name on: `a.zip/docs/x`. `None` for the
+    /// archive itself and outside of one.
+    pub(crate) fn inside_archive(&self, cursor: Option<&str>) -> Option<String> {
+        let archive = self.container_on_disk()?;
+        let folder = archive.parent()?.to_str()?.trim_end_matches('/');
+        let mut path = self.path_text();
+        if let Some(cursor) = cursor {
+            path = format!("{}/{cursor}", path.trim_end_matches('/'));
+        }
+        let inside = path.strip_prefix(folder)?.trim_start_matches('/');
+        inside.contains('/').then(|| inside.to_string())
+    }
+
     /// The folder on disk whose drive this place is on. Only to find the
     /// drive or to watch: an action on files must ask [`Self::local_dir`].
     pub(crate) fn folder_on_disk(&self) -> Option<PathBuf> {
@@ -989,7 +1003,7 @@ mod tests {
         );
         let local = PanelLocation::Local("/u".into());
         assert_eq!(
-            local.session_place(Some("x".into())),
+            local.clone().session_place(Some("x".into())),
             ("/u".into(), Some("x".into()))
         );
         assert_eq!(

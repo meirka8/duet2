@@ -107,7 +107,7 @@ use gpui::{
 };
 
 use crate::as_shown::AsShown;
-use crate::delete_dialog::{ENTER_HELD, hint_line};
+use crate::delete_dialog::{ENTER_HELD, hint_line, why_line};
 use crate::dialog_job::{
     Handover, JobStart, NotPrepared, Planning, Plans, checked, hint_or_preparing, planning_cover,
     prepare, start_job,
@@ -205,6 +205,8 @@ pub(crate) struct AttributesDialogState {
     recursive: bool,
     /// What the files were when the key was pressed.
     as_shown: Option<AsShown>,
+    /// See [`crate::file_table::FileTargets::why`].
+    why: Vec<String>,
     /// Whether the job is being prepared.
     planning: Planning,
     workspace: WeakEntity<Workspace>,
@@ -255,6 +257,16 @@ impl AttributesDialogState {
     /// T-6.1.13: see the `flat` field.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// Why the dialog is about a file the user did not choose, if it is.
+    pub(crate) fn set_why(&mut self, why: Vec<String>) {
+        self.why = why;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn why(&self) -> &[String] {
+        &self.why
     }
 
     /// What the panel showed of the files.
@@ -355,6 +367,7 @@ impl AttributesDialogState {
             accessed,
             recursive: false,
             as_shown: None,
+            why: Vec::new(),
             planning: Planning::default(),
             workspace,
             tokio_handle,
@@ -953,6 +966,7 @@ impl Render for AttributesDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .children(self.why.iter().cloned().map(|why| why_line(why, tokens)))
             .child(field_row("Permissions (octal)", &self.mode_octal, tokens))
             .child(field_row("Symbolic", &self.mode_symbolic, tokens))
             .child(field_row("Modified", &self.modified, tokens))

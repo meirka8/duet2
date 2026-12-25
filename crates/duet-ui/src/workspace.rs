@@ -1868,7 +1868,8 @@ impl Workspace {
             let this = cx.entity().downgrade();
             cx.global_mut::<Persistence>().workspaces.push(this);
         }
-        // The window goes before the app quits.
+        // The window goes before the app quits. Not said for the button in
+        // Duet's own title bar, which saves the session itself.
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = this.update(cx, |this, cx| this.persist_session(cx));
@@ -2940,11 +2941,11 @@ impl Workspace {
             return;
         }
         let count = paths.len();
+        let chosen = table.read(cx).file_targets(cx);
         clipboard::write_files(cx, paths, cut);
         self.pasted_cuts.clear();
         if cut && let Some(dir) = table.read(cx).local_dir().map(Path::to_path_buf) {
-            let files = table.read(cx).file_targets(cx).files;
-            CutMarks::set_listed(cx, crate::as_shown::listed(&files, &dir));
+            CutMarks::set_listed(cx, crate::as_shown::listed(&chosen.files, &dir));
         }
         let what = if count == 1 {
             "1 item".to_string()
@@ -2952,7 +2953,16 @@ impl Workspace {
             format!("{count} items")
         };
         let verb = if cut { "Cut" } else { "Copied" };
-        window.push_notification(toast::info(format!("{verb} {what} to the clipboard.")), cx);
+        let done = format!("{verb} {what} to the clipboard.");
+        let why = chosen.why();
+        if cut && !why.is_empty() {
+            let message = format!("{done} {}", why.join(" "));
+            #[cfg(test)]
+            self.told.push(message.clone());
+            window.push_notification(toast::warning(message), cx);
+        } else {
+            window.push_notification(toast::info(done), cx);
+        }
         cx.notify();
     }
 
@@ -4410,10 +4420,10 @@ impl Workspace {
                     Ok(Err(message)) => Ok(Err(message)),
                     Err(e) => Err(e),
                 };
-                if !matches!(outcome, Ok(Ok(_))) {
+                if let Err(why) = crate::dialog_job::outcome_of(outcome) {
                     let _ = workspace.update(cx, |this: &mut Workspace, cx| this.nothing_goes(cx));
+                    crate::dialog_job::tell_not_prepared(why, &workspace, cx);
                 }
-                let _ = crate::dialog_job::report_job_outcome(outcome, &workspace, cx);
             })
             .detach();
     }
@@ -4902,12 +4912,14 @@ impl Workspace {
             return;
         };
         let file = table.read(cx).cursor_target(cx);
+        let why = table.read(cx).cursor_why(cx);
         let listed = crate::as_shown::listed(&file, &dir);
         let shown = AsShown::new(Arc::new(listed), Act::Rename);
         // A fed search result is named by its relative path (T-5.3.7);
         // the rename happens in its own folder, so only the base name is
         // edited.
         let name = crate::file_table::base_name(&name).to_string();
+        let is_folder = file.is_some_and(|file| file.kind.is_dir());
 
         self.rename_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
@@ -4920,6 +4932,7 @@ impl Workspace {
             let mut state = RenameDialogState::new(
                 source,
                 name,
+                is_folder,
                 workspace,
                 tokio_handle,
                 queue,
@@ -4930,6 +4943,7 @@ impl Workspace {
             );
             state.set_flat_source(flat);
             state.set_shown(shown);
+            state.set_why(why);
             state
         });
         self.show_dialog(|ws| &mut ws.rename_dialog, state, cx);
@@ -5122,12 +5136,14 @@ impl Workspace {
                 None,
                 flat,
                 as_shown,
+                chosen.why(),
                 window,
                 cx,
             );
             return;
         }
 
+        let why = chosen.why();
         let target = targets[0].clone();
         let shown = ShownThen::of(self, &source_table, window, cx);
         let seq = self.prepare_dialog(shown, single_name.clone(), cx);
@@ -5170,6 +5186,7 @@ impl Workspace {
                         prefill,
                         flat,
                         as_shown,
+                        why,
                         window,
                         cx,
                     );
@@ -5203,6 +5220,7 @@ impl Workspace {
         prefill: Option<AttributesPrefill>,
         flat: Option<crate::flat_source::FlatSource>,
         shown: AsShown,
+        why: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5231,6 +5249,7 @@ impl Workspace {
             );
             state.set_flat_source(flat);
             state.set_shown(shown);
+            state.set_why(why);
             state
         });
         self.show_dialog(|ws| &mut ws.attributes_dialog, state, cx);
@@ -6826,28 +6845,35 @@ impl Render for Workspace {
             // comment has the full story).
             .when(self.draws_own_title_bar(window), |this| {
                 this.child(
-                    TitleBar::new().child(
-                        // A long path is cut at the end with "…",
-                        // never pushing the window buttons off the
-                        // bar. `flex_1().w_0()` gives the text the
-                        // bar's free width instead of its own
-                        // (TitleBar's inner row cannot shrink below
-                        // its content); `line_clamp(1)` is what
-                        // truncates. Not `whitespace_nowrap`: GPUI
-                        // then keeps the first, unconstrained
-                        // measurement and never applies the
-                        // ellipsis.
-                        gpui::div()
-                            .debug_selector(|| "own-title".into())
-                            .px_2()
-                            .flex_1()
-                            .w_0()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .line_clamp(1)
-                            .child(self.window_title_text.clone()),
-                    ),
+                    TitleBar::new()
+                        // Its button asks nobody whether the window may close,
+                        // where the session is saved otherwise.
+                        .on_close_window(cx.listener(|this, _, window, cx| {
+                            this.persist_session(cx);
+                            window.remove_window();
+                        }))
+                        .child(
+                            // A long path is cut at the end with "…",
+                            // never pushing the window buttons off the
+                            // bar. `flex_1().w_0()` gives the text the
+                            // bar's free width instead of its own
+                            // (TitleBar's inner row cannot shrink below
+                            // its content); `line_clamp(1)` is what
+                            // truncates. Not `whitespace_nowrap`: GPUI
+                            // then keeps the first, unconstrained
+                            // measurement and never applies the
+                            // ellipsis.
+                            gpui::div()
+                                .debug_selector(|| "own-title".into())
+                                .px_2()
+                                .flex_1()
+                                .w_0()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .line_clamp(1)
+                                .child(self.window_title_text.clone()),
+                        ),
                 )
             })
             .child(
@@ -16094,47 +16120,94 @@ mod tests {
 
     // -- Shift+F6 rename in place ---------------------------------------------
 
-    /// This task's own AC clause, in the split-field form
-    /// `crate::rename_dialog`'s module doc comment justifies at length: the
-    /// editable field holds *only* the stem, and the extension is a fixed
-    /// suffix the user cannot damage.
+    /// The whole name is there, and typing replaces what it is without its
+    /// ending: not all endings of `a.tar.gz`, and all of a folder's name and
+    /// of a dot file's. Marks are for other commands: this one is about the
+    /// file under the cursor.
     #[gpui::test]
-    fn shift_f6_prefills_the_stem_and_pins_the_extension(cx: &mut TestAppContext) {
+    fn shift_f6_selects_the_name_without_its_ending(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("photo.jpg"), b"jpeg").unwrap();
+            for name in [
+                "photo.jpg",
+                "a.tar.gz",
+                ".bashrc",
+                "README",
+                ".x.toml",
+                "end.",
+            ] {
+                std::fs::write(dir.path().join(name), b"").unwrap();
+            }
+            std::fs::create_dir(dir.path().join("folder.d")).unwrap();
             focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            for marked in [false, true] {
+                if marked {
+                    vcx.simulate_keystrokes("home down insert insert");
+                }
+                for (name, typed) in [
+                    ("photo.jpg", "~.jpg"),
+                    ("a.tar.gz", "~.gz"),
+                    (".bashrc", "~"),
+                    ("README", "~"),
+                    (".x.toml", "~.toml"),
+                    ("end.", "~."),
+                    ("folder.d", "~"),
+                ] {
+                    table.update(vcx, |t, cx| t.select_file_by_name(name, cx));
+                    vcx.dispatch_action(RenameDialog);
+                    let state = open_rename_dialog_state(&workspace, vcx);
+                    state.read_with(vcx, |state, cx| {
+                        assert_eq!(state.name_value(cx), name);
+                        let path = dir.path().join(name);
+                        assert_eq!(
+                            state.source(),
+                            &crate::file_table::local_vpath(&path).unwrap()
+                        );
+                    });
+                    let _ = vcx.update(|window, cx| window.draw(cx));
+                    vcx.simulate_input("~");
+                    assert_eq!(state.read_with(vcx, |s, cx| s.name_value(cx)), typed);
+                    press_escape(vcx);
+                }
+            }
+        });
+    }
 
-            vcx.dispatch_action(RenameDialog);
-            let state = open_rename_dialog_state(&workspace, vcx);
-
-            state.read_with(vcx, |state, cx| {
-                assert_eq!(
-                    state.stem_value(cx),
-                    "photo",
-                    "the editable field holds the stem alone, never the extension"
-                );
-                assert_eq!(state.extension(), Some("jpg"));
-                assert_eq!(
-                    state.source(),
-                    &crate::file_table::local_vpath(&dir.path().join("photo.jpg")).unwrap(),
-                    "Shift+F6 renames the cursor entry, resolved once at open time"
-                );
-                assert!(
-                    state.stem_cursor_at_end(cx),
-                    "UAT: the cursor must start at the end of the stem, ready to keep typing \
-                     or backspace, not at the very beginning"
-                );
-            });
+    /// The ending can be edited like the rest, also to none.
+    #[gpui::test]
+    fn shift_f6_changes_an_ending(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("photo.jpeg"), b"jpeg").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            for (keys, now) in [
+                ("end backspace backspace backspace backspace", "photo.png"),
+                ("end backspace backspace backspace backspace", "photo"),
+            ] {
+                vcx.dispatch_action(RenameDialog);
+                open_rename_dialog_state(&workspace, vcx);
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                vcx.simulate_keystrokes(keys);
+                if now == "photo.png" {
+                    vcx.simulate_input("png");
+                }
+                press_enter(vcx);
+                wait_until(vcx, |vcx| {
+                    dir.path().join(now).is_file()
+                        && workspace.read_with(vcx, |ws, _| ws.rename_dialog.is_none())
+                });
+                let table = left_active_table(&workspace, vcx);
+                wait_until(vcx, |vcx| table_names(vcx, &table) == [now]);
+            }
         });
     }
 
     /// The end-to-end half: a real rename on real disk, through the real
     /// off-thread `plan_rename_in_place` -> `QueueManager::enqueue` ->
-    /// `execute()` path, with the extension carried across untouched even
-    /// though the user only ever edited the stem.
+    /// `execute()` path.
     #[gpui::test]
-    fn confirming_a_rename_renames_the_file_with_the_extension_intact(cx: &mut TestAppContext) {
+    fn confirming_a_rename_renames_the_file(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let dir = tempfile::tempdir().unwrap();
             let before = dir.path().join("photo.jpg");
@@ -16145,7 +16218,7 @@ mod tests {
             vcx.dispatch_action(RenameDialog);
             let state = open_rename_dialog_state(&workspace, vcx);
             state.update_in(vcx, |state, window, cx| {
-                state.set_stem_value("holiday", window, cx);
+                state.set_name_value("holiday.jpg", window, cx);
             });
             press_enter(vcx);
 
@@ -16154,32 +16227,6 @@ mod tests {
             });
             assert!(!before.exists(), "the original name must be gone");
             assert_eq!(std::fs::read(&after).unwrap(), b"jpeg bytes");
-        });
-    }
-
-    /// A dotfile has no extension by `Path::extension()`'s reckoning (the
-    /// same convention `FileTableDelegate::select_same_extension` uses), so
-    /// the whole name is editable and no fixed suffix is shown -- matching
-    /// TC, and what this task's AC implicitly carves out by only ever
-    /// mentioning "the extension".
-    #[gpui::test]
-    fn shift_f6_on_a_dotfile_makes_the_whole_name_editable(cx: &mut TestAppContext) {
-        with_workspace(cx, |workspace, vcx| {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join(".bashrc"), b"export X=1").unwrap();
-            focus_left_panel_at(&workspace, vcx, dir.path());
-
-            vcx.dispatch_action(RenameDialog);
-            let state = open_rename_dialog_state(&workspace, vcx);
-
-            state.read_with(vcx, |state, cx| {
-                assert_eq!(state.stem_value(cx), ".bashrc");
-                assert_eq!(
-                    state.extension(),
-                    None,
-                    "a leading dot is not an extension -- there is no fixed suffix to show"
-                );
-            });
         });
     }
 
@@ -16196,7 +16243,7 @@ mod tests {
             vcx.dispatch_action(RenameDialog);
             let state = open_rename_dialog_state(&workspace, vcx);
             state.update_in(vcx, |state, window, cx| {
-                state.set_stem_value("renamed", window, cx);
+                state.set_name_value("renamed.txt", window, cx);
             });
 
             press_escape(vcx);
@@ -20652,14 +20699,14 @@ mod tests {
             vcx.dispatch_action(RenameDialog);
             let state = open_rename_dialog_state(&workspace, vcx);
             state.read_with(vcx, |state, cx| {
-                assert_eq!(state.stem_value(cx), "b");
+                assert_eq!(state.name_value(cx), "b.rs");
                 assert_eq!(
                     state.source(),
                     &crate::file_table::local_vpath(&dir.path().join("sub/b.rs")).unwrap()
                 );
             });
             state.update_in(vcx, |state, window, cx| {
-                state.set_stem_value("renamed", window, cx)
+                state.set_name_value("renamed.rs", window, cx)
             });
             press_enter(vcx);
             let renamed = dir.path().join("sub/renamed.rs");

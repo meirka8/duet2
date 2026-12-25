@@ -138,9 +138,9 @@ impl CutMarks {
 
     pub(crate) fn clear(cx: &mut App) {
         let marks = Self::ensure(cx);
+        marks.listed = Arc::default();
         if !marks.by_dir.is_empty() {
             marks.by_dir.clear();
-            marks.listed = Arc::default();
             marks.generation += 1;
         }
     }

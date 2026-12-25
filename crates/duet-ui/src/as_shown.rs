@@ -47,12 +47,6 @@ impl Act {
 /// Files are not the ones that were shown: what to tell the user.
 pub(crate) struct Replaced(pub(crate) String);
 
-impl From<Replaced> for String {
-    fn from(replaced: Replaced) -> Self {
-        replaced.0
-    }
-}
-
 /// The files a dialog is about, as the panel showed them.
 #[derive(Clone)]
 pub(crate) struct AsShown {
@@ -107,7 +101,7 @@ impl AsShown {
         Err(E::from(Replaced(format!(
             "{} {}",
             what_happened(act, &replaced, all),
-            what_now(act, replaced.len())
+            what_now(act, all)
         ))))
     }
 
@@ -187,7 +181,8 @@ fn what_happened(act: Act, replaced: &[(VPath, Listed, FileIdentity)], all: usiz
 }
 
 /// The second one: that nothing was done, and what the user can do.
-fn what_now(act: Act, count: usize) -> &'static str {
+/// `all`: how many there were.
+fn what_now(act: Act, all: usize) -> &'static str {
     match act {
         Act::Copy => "Nothing was copied. Press Enter to copy what is there now, Esc to cancel.",
         Act::Move => "Nothing was moved. Press Enter to move what is there now, Esc to cancel.",
@@ -197,9 +192,13 @@ fn what_now(act: Act, count: usize) -> &'static str {
         Act::ChangeAttributes => {
             "Nothing was changed. Press Enter to change what is there now, Esc to cancel."
         }
-        Act::PasteCut if count == 1 => {
-            "Nothing was moved. Cut it again to move the one that is there now."
+        Act::PasteCut if all == 1 => {
+            "Nothing was moved, and it is not cut any more. Cut it again to move the one that is \
+             there now."
         }
-        Act::PasteCut => "Nothing was moved. Cut the items again to move what is there now.",
+        Act::PasteCut => {
+            "Nothing was moved, and the items are not cut any more. Cut them again to move what is \
+             there now."
+        }
     }
 }

@@ -605,7 +605,7 @@ fn the_cursor_follows_a_renamed_file(cx: &mut TestAppContext) {
         vcx.simulate_keystrokes("shift-f6");
         let dialog = workspace.read_with(vcx, |ws, _| ws.rename_dialog.clone().unwrap());
         dialog.update_in(vcx, |dialog, window, cx| {
-            dialog.set_stem_value("gg", window, cx);
+            dialog.set_name_value("gg", window, cx);
         });
         vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
         wait_for_cursor(vcx, &table, "gg");

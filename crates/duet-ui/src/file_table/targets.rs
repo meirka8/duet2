@@ -22,7 +22,7 @@ use duet_index::DirectoryModel;
 use duet_types::{EntryId, EntryKind, FileKey};
 
 use super::FileTableDelegate;
-use crate::entry_key::{entry_key, key_of, listed_name};
+use crate::entry_key::{entry_key, key_of, listed_name, top_of};
 use crate::location::name_for_title;
 use crate::own_removals::OwnRemovals;
 
@@ -123,6 +123,21 @@ impl FileTargets {
         if let Some(Moved { from, how, .. }) = moved {
             let name = name_for_title(listed_name(from)).0;
             why.push(match (how, folder) {
+                (How::Above, _) => {
+                    let top = top_of(from);
+                    let name = name_for_title(listed_name(&top)).0;
+                    if folder {
+                        format!(
+                            "The cursor was on an item inside \u{201c}{name}\u{201d}; this is \
+                             the whole folder."
+                        )
+                    } else {
+                        format!(
+                            "The cursor was on an item inside \u{201c}{name}\u{201d}; this is \
+                             the whole file."
+                        )
+                    }
+                }
                 (How::Replaced, _) => {
                     format!("\u{201c}{name}\u{201d} was replaced since the cursor was put on it.")
                 }
@@ -155,8 +170,8 @@ impl FileTargets {
                                    the item under the cursor."
                         .to_string()
                 }
-                LostMarks::Left => "The marks were dropped when this folder was left, so this is \
-                                    about the item under the cursor."
+                LostMarks::Left => "The marks were dropped when the panel showed something else, \
+                                    so this is about the item under the cursor."
                     .to_string(),
             }
         }));
@@ -201,6 +216,17 @@ enum How {
     RenamedOver,
     /// It did not move: another file took that one's place and name.
     Replaced,
+    /// It was on something inside this folder or archive: in a list of what
+    /// is below the folder, or in the archive.
+    Above,
+}
+
+impl How {
+    /// It says something about the file the cursor is on, and nothing once
+    /// it is on another.
+    fn is_about_this_file(self) -> bool {
+        matches!(self, Self::RenamedOver | Self::Replaced | Self::Above)
+    }
 }
 
 /// What the user did not choose about the cursor and the marks. Whatever
@@ -261,6 +287,35 @@ impl Unchosen {
         Self {
             lost: Some(LostMarks::Left),
             ..self
+        }
+    }
+
+    /// The cursor, which was on the item `below`, goes to the folder or the
+    /// archive at the top of that path instead: far more than the user had
+    /// it on.
+    pub(crate) fn above(self, below: String) -> Self {
+        Self {
+            moved: Some(Moved {
+                from: below,
+                how: How::Above,
+                id: None,
+            }),
+            at: None,
+            ..self
+        }
+    }
+
+    /// The cursor is on an entry by itself, for what it was on is inside.
+    pub(super) fn is_above(&self) -> bool {
+        let moved = self.moved.as_ref();
+        moved.is_some_and(|moved| moved.how == How::Above)
+    }
+
+    /// Only what became of the marks: the cursor is on no file.
+    pub(super) fn of_the_marks(self) -> Self {
+        Self {
+            lost: self.lost,
+            ..Self::default()
         }
     }
 
@@ -405,6 +460,18 @@ impl FileTableDelegate {
         Some(self.target(EntryId::new(ix)))
     }
 
+    /// Why the cursor is on a file the user did not put it on, for a command
+    /// that is about that one whatever is marked.
+    pub(crate) fn cursor_why(&self) -> Vec<String> {
+        let moved = self.unchosen.moved.clone();
+        FileTargets {
+            files: self.cursor_target().into_iter().collect(),
+            chosen: Chosen::ByItself { moved, lost: None },
+            replaced: Vec::new(),
+        }
+        .why()
+    }
+
     /// The user put the cursor somewhere: the file under it is their choice.
     pub(super) fn touch_cursor(&mut self) {
         self.user_moved_cursor = true;
@@ -473,11 +540,14 @@ impl FileTableDelegate {
 
     /// A tab that is opened again got its first listing; the cursor was on
     /// `name`.
-    pub(super) fn restore_unchosen(&mut self, name: Option<String>, unchosen: Unchosen) {
+    pub(crate) fn restore_unchosen(&mut self, name: Option<String>, unchosen: Unchosen) {
         self.unchosen = unchosen;
         self.unchosen.replaced.clear();
         let now = self.cursor_key();
         if let Some(name) = name.filter(|name| now.as_ref() != Some(name)) {
+            // That was about the file the cursor is not on.
+            let moved = &mut self.unchosen.moved;
+            moved.take_if(|moved| moved.how.is_about_this_file());
             self.cursor_moved_from(name);
         } else {
             self.check_cursor(self.unchosen.at);
@@ -485,9 +555,13 @@ impl FileTableDelegate {
         // Not known from a session file: on the very file it moved from.
         if let Some(moved) = &mut self.unchosen.moved
             && moved.how == How::Deleted
-            && now.as_ref() == Some(&moved.from)
+            && let Some(now) = &now
         {
-            moved.how = How::Replaced;
+            if *now == moved.from {
+                moved.how = How::Replaced;
+            } else if *now == top_of(&moved.from) {
+                moved.how = How::Above;
+            }
         }
     }
 
@@ -669,7 +743,7 @@ impl FileTableDelegate {
                 break 'cursor was.or(self.replaced(&name, place.id, own));
             }
             // That was about the file the cursor leaves.
-            let was = was.filter(|moved| !matches!(moved.how, How::RenamedOver | How::Replaced));
+            let was = was.filter(|moved| !moved.how.is_about_this_file());
             let from = |from: String, how, id| Some(Moved { from, how, id });
             if let Some((new, known)) = place.renamed {
                 if self.put_cursor_on(&new) {

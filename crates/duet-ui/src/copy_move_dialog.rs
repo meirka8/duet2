@@ -769,7 +769,7 @@ pub(crate) fn complete_against_model(
     Some(completed)
 }
 
-/// Renders a [`PlannerError`] for a user-facing toast -- `PlannerError`
+/// Renders a [`PlannerError`] for a user-facing message -- `PlannerError`
 /// itself only derives `Debug` (there's no reason for `duet-ops` to carry
 /// a `Display` impl purely for these callers), so this is the one place
 /// that turns one into a readable message. `pub(crate)` because
