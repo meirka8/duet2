@@ -9,18 +9,45 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use duet_platform::mounts::mountinfo::{MountEntry, read_mountinfo};
-use duet_types::{ErrorKind, Metadata, UnixPathBuf, VPath, VfsError};
+use duet_types::{ErrorKind, Metadata, Timestamp, UnixPathBuf, VPath, VfsError};
 use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
 
+use crate::plan::is_within;
 use crate::planner::{CancelToken, PlannerError, is_another, numbers, same_inode};
 use crate::step::Step;
 
-/// Where a copy or move goes: a folder (`From<&VPath>`), or what a user typed.
+/// Where a copy or move goes: a folder that is there (`From<&VPath>`), or what a
+/// user typed. Only for that something is made or taken for a new name: a folder
+/// that was chosen by looking at it can be gone since, or its drive, and what is
+/// made at its path then is somewhere else.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
     pub(crate) path: &'a VPath,
     can_be_a_name: bool,
+    /// Has to be there, and to be this one, as far as that is known.
+    shown: Option<(&'a VPath, Option<ShownFolder>)>,
+}
+
+/// Which folder a listing was of, from the `stat` taken for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShownFolder {
+    pub dev: u64,
+    pub ino: u64,
+    pub created: Option<Timestamp>,
+}
+
+impl ShownFolder {
+    /// Whether the folder `path`, which looks like `now`, can be this one.
+    async fn is(self, fs: &dyn FileSystem, path: &VPath, now: &Metadata) -> bool {
+        let differ =
+            |a: Option<Timestamp>, b: Option<Timestamp>| a.is_some() && b.is_some() && a != b;
+        now.dev.is_none_or(|dev| dev == self.dev)
+            && !differ(self.created, now.created)
+            // (FAT gives a folder another number each time it is loaded.)
+            && (now.ino.is_none_or(|ino| ino == self.ino)
+                || !fs.exchange_replace_supported(path).await)
+    }
 }
 
 impl<'a> From<&'a VPath> for Target<'a> {
@@ -28,6 +55,7 @@ impl<'a> From<&'a VPath> for Target<'a> {
         Target {
             path: folder,
             can_be_a_name: false,
+            shown: Some((folder, None)),
         }
     }
 }
@@ -42,6 +70,20 @@ impl<'a> Target<'a> {
         Target {
             path,
             can_be_a_name: !matches!(last, None | Some("" | "." | "..")),
+            shown: None,
+        }
+    }
+
+    /// `folder` is what the user saw, not what they typed: if the path is this
+    /// one, or begins with it, it has to be there still, and to be `which`. Only
+    /// what comes after it is made.
+    #[must_use]
+    pub fn starting_from(self, folder: &'a VPath, which: Option<ShownFolder>) -> Self {
+        let begins_with_it = is_within(self.path, folder);
+        Target {
+            shown: begins_with_it.then_some((folder, which)),
+            can_be_a_name: self.can_be_a_name && self.path != folder,
+            ..self
         }
     }
 
@@ -130,6 +172,12 @@ pub(crate) fn not_a_folder(file: &VPath) -> Box<VfsError> {
     Box::new(VfsError::new(ErrorKind::Conflict, message).with_path(file.clone()))
 }
 
+/// For a link where a folder was to be made: it is not followed.
+pub(crate) fn a_link_in_the_way(link: &VPath) -> Box<VfsError> {
+    let message = format!("{link} is a link by now, not a folder that is still to be made");
+    Box::new(VfsError::new(ErrorKind::Conflict, message).with_path(link.clone()))
+}
+
 /// The destination of a job, and every folder it is in.
 pub(crate) struct Destination {
     pub(crate) dir: VPath,
@@ -162,6 +210,33 @@ impl Destination {
         let (dir, name) = target.resolve(fs, sources).await;
         let nearest = nearest(fs, &dir).await.map_err(PlannerError::Vfs)?;
         let meta = nearest.meta;
+        let is_up = |made: &&VPath| made.inner().file_name() == Some("..");
+        if let Some(up) = nearest.missing.iter().find(is_up) {
+            let from = up.parent().unwrap_or_else(|| up.clone());
+            let message = format!("{from} is not there, so the \"..\" after it leads nowhere");
+            let e = VfsError::new(ErrorKind::NotFound, message).with_path(from);
+            return Err(PlannerError::Vfs(Box::new(e)));
+        }
+        if let Some((folder, which)) = target.shown {
+            let gone = |replaced| PlannerError::DestinationGone {
+                folder: Box::new(folder.clone()),
+                replaced,
+            };
+            if nearest.missing.iter().any(|made| is_within(folder, made)) {
+                return Err(gone(false));
+            }
+            if let Some(which) = which {
+                let is_it = if *folder == nearest.at {
+                    which.is(fs, folder, &meta).await
+                } else {
+                    let now = fs.stat(folder, true).await.map_err(PlannerError::Vfs)?;
+                    which.is(fs, folder, &now).await
+                };
+                if !is_it {
+                    return Err(gone(true));
+                }
+            }
+        }
         if !meta.is_dir() {
             return Err(PlannerError::Vfs(not_a_folder(&nearest.at)));
         }

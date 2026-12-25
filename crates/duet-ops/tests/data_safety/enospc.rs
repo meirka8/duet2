@@ -578,6 +578,9 @@ pub fn run_case(case: &str, small: &Path) {
         "a_folder_is_not_carried_into_itself_through_another_mount" => {
             crate::destinations::into_itself_through_another_mount(small)
         }
+        "a_destination_on_a_drive_that_was_taken_out_is_not_made" => {
+            crate::destinations::on_a_drive_that_was_taken_out(small)
+        }
         "a_drive_that_vanishes_under_a_call_of_a_move_loses_nothing" => {
             crate::unmount::vanishes(small)
         }

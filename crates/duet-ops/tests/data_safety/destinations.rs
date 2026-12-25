@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver,
     ExecutionControl, JobId, JobKind, JobReport, Journal, Plan, PlanOptions, PlannerError,
-    RecoveryReport, execute, plan_copy, plan_from_report, plan_move,
+    RecoveryReport, ShownFolder, Step, Target, execute, plan_copy, plan_from_report, plan_move,
+    prepare_resume,
 };
 use duet_vfs::{FileSystem, LocalFs};
 
@@ -31,12 +32,22 @@ fn plan(
     sources: &[PathBuf],
     dest: &Path,
 ) -> Result<Plan, PlannerError> {
+    let dest = vp(dest);
+    plan_to(fs, kind, sources, Target::typed(&dest, "/"))
+}
+
+fn plan_to(
+    fs: &dyn FileSystem,
+    kind: JobKind,
+    sources: &[PathBuf],
+    dest: Target<'_>,
+) -> Result<Plan, PlannerError> {
     let sources: Vec<_> = sources.iter().map(|p| vp(p)).collect();
-    let (dest, options, cancel) = (vp(dest), PlanOptions::default(), CancelToken::new());
+    let (options, cancel) = (PlanOptions::default(), CancelToken::new());
     block_on(async {
         match kind {
-            JobKind::Move => plan_move(fs, &sources, &dest, options, &cancel).await,
-            _ => plan_copy(fs, &sources, &dest, options, &cancel).await,
+            JobKind::Move => plan_move(fs, &sources, dest, options, &cancel).await,
+            _ => plan_copy(fs, &sources, dest, options, &cancel).await,
         }
     })
 }
@@ -699,6 +710,240 @@ fn a_destination_that_cannot_be_made_is_one_error() {
     }
 }
 
+/// The folder is made, everything is moved into it, and only the flush of the
+/// folder fails. Run again, or resumed after a kill, only the folder is confirmed:
+/// what is at an old name by now is another file.
+#[test]
+fn what_was_moved_into_an_unconfirmed_destination_is_not_moved_again() {
+    let policies = [
+        ConflictPolicy::Overwrite,
+        ConflictPolicy::Skip,
+        ConflictPolicy::AutoRename,
+    ];
+    for policy in policies {
+        for killed in [false, true] {
+            let context = format!("{policy:?}, killed: {killed}");
+            let world = World::new();
+            let from = ["one", "two", "three"].map(|name| world.root.join("from").join(name));
+            for path in &from {
+                write_file(path, path.to_str().unwrap().as_bytes());
+            }
+            let dest = world.root.join("new").join(NOCASE);
+            let failing = || {
+                let mut fs = FoldCaseFs::default();
+                fs.fail_folder_sync = true;
+                fs
+            };
+            let mut first = plan(&LocalFs, JobKind::Move, &from, &dest).unwrap();
+            first.options.default_conflict = policy;
+            let again = if killed {
+                let spec = ChildSpec {
+                    state_dir: world.state.clone(),
+                    job_id: JOB,
+                    kind: JobKind::Move,
+                    plan: first,
+                    concurrency: 1,
+                    backend: Backend::Local,
+                    linger: false,
+                };
+                // (Two folders, two files.)
+                crash_at(&world, &spec, "step.after_effect@3");
+                write_file(&from[0], b"another");
+                let report = world.scan(JOB).expect("it was interrupted");
+                block_on(prepare_resume(&failing(), &report, &world.state))
+                    .unwrap()
+                    .plan
+            } else {
+                let fs = Arc::new(failing());
+                let report = run_job(fs, &world.state, JOB, JobKind::Move, first.clone(), 1);
+                assert!(!report.errors.is_empty(), "{context}: {report:?}");
+                assert!(!report.no_destination, "{context}");
+                write_file(&from[0], b"another");
+                let again = plan_from_report(&first, &report);
+                let is_folder = |step| matches!(step, &Step::CreateDir { .. });
+                assert!(again.steps.iter().all(is_folder), "{context}: {again:?}");
+                again
+            };
+            for step in &again.steps {
+                let moves = matches!(step, Step::Rename { source, .. } if *source == vp(&from[0]));
+                let left = matches!(step, Step::Skip { .. });
+                assert!(!moves && !left, "{context}: {again:?}");
+            }
+            let fs = Arc::new(LocalFs);
+            let report = run_job(fs, &world.state, JOB + 1, JobKind::Move, again, 1);
+            assert!(report.errors.is_empty(), "{context}: {report:?}");
+            assert_eq!(std::fs::read(&from[0]).unwrap(), b"another", "{context}");
+            for path in &from {
+                let there = std::fs::read(dest.join(path.file_name().unwrap())).unwrap();
+                assert_eq!(there, path.to_str().unwrap().as_bytes(), "{context}");
+            }
+        }
+    }
+}
+
+fn shown(folder: &Path) -> ShownFolder {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(folder).unwrap();
+    ShownFolder {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        created: meta.created().ok().map(Into::into),
+    }
+}
+
+/// The folder a panel showed as `which` is at `folder` no more: neither it, nor
+/// what was typed after it, is made or taken for the new name of a file.
+#[track_caller]
+fn refused_as_gone(from: &[PathBuf], folder: &Path, which: Option<ShownFolder>, replaced: bool) {
+    let shown = vp(folder);
+    for kind in KINDS {
+        // (Several, a folder, a file.)
+        for from in [from, &from[1..2], &from[..1]] {
+            let mut planned = vec![plan_to(
+                &LocalFs,
+                kind,
+                from,
+                Target::from(&shown).starting_from(&shown, which),
+            )];
+            for typed in ["", "/", "/new", "/new/", "/new/deeper"] {
+                let text = format!("{}{typed}", folder.display());
+                let path = vp(Path::new(&text));
+                let target = Target::typed(&path, &text).starting_from(&shown, which);
+                planned.push(plan_to(&LocalFs, kind, from, target));
+            }
+            if which.is_none() {
+                planned.push(plan_to(&LocalFs, kind, from, Target::from(&shown)));
+            }
+            for planned in planned {
+                let Err(PlannerError::DestinationGone {
+                    folder,
+                    replaced: r,
+                }) = planned
+                else {
+                    panic!("{kind:?} {from:?}: {planned:?}");
+                };
+                assert_eq!((*folder, r), (shown.clone(), replaced));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_destination_that_was_deleted_is_not_made_again() {
+    let world = World::new();
+    let from = sources(&world.root.join("from"));
+    let folder = world.root.join("usb/photos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let which = shown(&folder);
+    let shown = vp(&folder);
+    let new = folder.join("new");
+    let text = new.to_str().unwrap();
+    let path = vp(&new);
+    for which in [None, Some(which)] {
+        // While it is there both ways are open.
+        plan_to(&LocalFs, JobKind::Move, &from, Target::from(&shown)).unwrap();
+        let target = Target::typed(&path, text).starting_from(&shown, which);
+        let named = plan_to(&LocalFs, JobKind::Move, &from[..1], target).unwrap();
+        assert!(matches!(&named.steps[..], [Step::Rename { dest, .. }] if *dest == path));
+        let target = Target::typed(&path, text).starting_from(&shown, which);
+        let made = plan_to(&LocalFs, JobKind::Move, &from, target).unwrap();
+        assert!(matches!(&made.steps[0], Step::CreateDir { dest, .. } if *dest == path));
+    }
+    // What was typed instead of it does not need it.
+    let other = world.root.join("other/new");
+    std::fs::remove_dir(&folder).unwrap();
+    let path = vp(&other);
+    let target = Target::typed(&path, "/").starting_from(&shown, Some(which));
+    plan_to(&LocalFs, JobKind::Move, &from, target).unwrap();
+
+    let before = world.capture();
+    refused_as_gone(&from, &folder, None, false);
+    refused_as_gone(&from, &folder, Some(which), false);
+    assert_eq!(world.capture(), before);
+    std::fs::remove_dir(folder.parent().unwrap()).unwrap();
+    refused_as_gone(&from, &folder, Some(which), false);
+    assert!(!folder.parent().unwrap().exists());
+
+    // A file there now is not overwritten by one that is to go into the folder.
+    write_file(&folder, b"a file");
+    let text = folder.to_str().unwrap();
+    let target = Target::typed(&shown, text).starting_from(&shown, None);
+    let planned = plan_to(&LocalFs, JobKind::Move, &from[..1], target);
+    let Err(PlannerError::Vfs(e)) = planned else {
+        panic!("{planned:?}");
+    };
+    assert!(e.to_string().contains("is a file, not a folder"), "{e}");
+}
+
+/// `..` after a folder that is not there: nothing is made for it.
+#[test]
+fn a_way_up_from_a_folder_that_is_not_there_is_refused() {
+    let world = World::new();
+    let from = sources(&world.root.join("from"));
+    std::fs::create_dir(world.root.join("there")).unwrap();
+    let before = world.capture();
+    let to = |text: &str| {
+        let text = format!("{}/{text}", world.root.display());
+        let path = vp(Path::new(&text));
+        // (One file, which can get a new name, and several.)
+        [&from[..1], &from[..]]
+            .map(|from| plan_to(&LocalFs, JobKind::Move, from, Target::typed(&path, &text)))
+    };
+    for text in ["gone/../b", "gone/..", "there/gone/../b/", "gone/a/../../b"] {
+        for planned in to(text) {
+            let Err(PlannerError::Vfs(e)) = planned else {
+                panic!("{text}: {planned:?}");
+            };
+            assert!(e.to_string().contains("leads nowhere"), "{e}");
+        }
+    }
+    for planned in to("there/../b") {
+        planned.unwrap();
+    }
+    assert_eq!(world.capture(), before);
+}
+
+/// The stick is taken out: its folders are gone, and where it was mounted there is
+/// an empty folder on the system's drive.
+#[test]
+fn a_destination_on_a_drive_that_was_taken_out_is_not_made() {
+    in_namespace("a_destination_on_a_drive_that_was_taken_out_is_not_made");
+}
+
+pub fn on_a_drive_that_was_taken_out(small: &Path) {
+    let from = sources(&small.join("from"));
+    let usb = small.join("usb");
+    let photos = usb.join("photos");
+    std::fs::create_dir(&usb).unwrap();
+    let run = |command: &mut Command| assert!(command.status().unwrap().success());
+    let mount = || {
+        run(Command::new("mount")
+            .args(["-t", "tmpfs", "stick"])
+            .arg(&usb))
+    };
+    mount();
+    std::fs::create_dir(&photos).unwrap();
+    let (top, folder) = (shown(&usb), shown(&photos));
+    run(Command::new("umount").arg(&usb));
+    let before = Tree::capture(&[small.to_path_buf()]);
+    // (Also where nothing but the drive tells the two apart.)
+    let bare = ShownFolder {
+        ino: shown(&usb).ino,
+        created: None,
+        ..top
+    };
+    refused_as_gone(&from, &usb, Some(bare), true);
+    refused_as_gone(&from, &photos, None, false);
+    refused_as_gone(&from, &photos, Some(folder), false);
+    refused_as_gone(&from, &usb, Some(top), true);
+    assert_eq!(Tree::capture(&[small.to_path_buf()]), before);
+    // Another stick, with a folder of that name.
+    mount();
+    std::fs::create_dir(&photos).unwrap();
+    refused_as_gone(&from, &usb, Some(top), true);
+    refused_as_gone(&from, &photos, Some(folder), true);
+}
+
 /// Another program puts a file where the folder is to be made, or a link leads
 /// nowhere: neither is replaced.
 #[test]
@@ -717,6 +962,20 @@ fn what_is_where_a_destination_is_to_be_made_stays() {
             assert_eq!(std::fs::read(world.root.join(at)).unwrap(), b"theirs");
             assert!(world.root.join("from/a/sub/g").exists());
         }
+        // A link to a folder is called that, and not followed.
+        let world = World::new();
+        let from = sources(&world.root.join("from"));
+        let dest = world.root.join("new");
+        let planned = plan(&LocalFs, kind, &from, &dest).unwrap();
+        std::fs::create_dir(world.root.join("theirs")).unwrap();
+        symlink("theirs", &dest).unwrap();
+        let report = run_job(Arc::new(LocalFs), &world.state, JOB, kind, planned, 2);
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        let says = format!("{} is a link by now", vp(&dest));
+        assert!(report.errors[0].message.contains(&says), "{report:?}");
+        let inside = std::fs::read_dir(world.root.join("theirs")).unwrap();
+        assert_eq!(inside.count(), 0);
+
         let world = World::new();
         let from = sources(&world.root.join("from"));
         let link = world.root.join("link");

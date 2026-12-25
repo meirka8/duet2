@@ -149,7 +149,7 @@ pub use deleter::{
 // depends on `duet-ops`, not on `duet-platform` directly, matching the
 // crate-graph shape `documentation/design.md` §8.1 lays out (`duet-ops`
 // sits between `duet-platform`/`duet-vfs` and `duet-ui`).
-pub use destination::Target;
+pub use destination::{ShownFolder, Target};
 pub use drives::{Drives, Mount};
 pub use duet_platform::trash::{
     MountScan, TrashEntry, TrashError, TrashListing, list_trash_entries,

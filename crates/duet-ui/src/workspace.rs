@@ -21,7 +21,7 @@ use duet_config::{HotlistEntry, SessionTab};
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictResolver, JobEvent, JobId, JobKind, JobOutcome, JobReport,
     JournalReader, MountScan, PlanOptions, ProgressSnapshot, QueueManager, RecoveryReport,
-    list_trash_with_mounts, plan_copy, plan_move,
+    ShownFolder, Target, list_trash_with_mounts, plan_copy, plan_move,
 };
 use duet_platform::clipboard::CutMarkerConvention;
 use duet_types::{UnixPathBuf, VPath};
@@ -3029,14 +3029,20 @@ impl Workspace {
         } else {
             JobKind::Copy
         };
-        self.enqueue_transfer(kind, sources, dest, cx);
+        let shown = self.shown_folder(side, &dest_dir, cx);
+        self.enqueue_transfer(kind, sources, dest, shown, cx);
         if files.cut {
             clipboard::clear(cx);
             cx.notify();
         }
     }
 
-    /// Plans `kind` for `sources` into `dest` off the UI thread and
+    /// Which folder `side` shows as `dir`, by its listing.
+    fn shown_folder(&self, side: PanelSide, dir: &Path, cx: &App) -> Option<ShownFolder> {
+        self.table_on(side, cx).read(cx).shown_folder(dir)
+    }
+
+    /// Plans `kind` for `sources` into `dest` (`shown`) off the UI thread and
     /// queues it -- the copy/move dialog's own confirm path, minus the
     /// dialog. Failures come back as a toast.
     fn enqueue_transfer(
@@ -3044,6 +3050,7 @@ impl Workspace {
         kind: JobKind,
         sources: Vec<VPath>,
         dest: VPath,
+        shown: Option<ShownFolder>,
         cx: &mut Context<Self>,
     ) {
         let Some(state_dir) = self.state_dir.clone() else {
@@ -3060,9 +3067,10 @@ impl Workspace {
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         self.tokio_handle.spawn(async move {
             let cancel = CancelToken::new();
+            let to = Target::from(&dest).starting_from(&dest, shown);
             let plan = match kind {
-                JobKind::Move => plan_move(fs.as_ref(), &sources, &dest, options, &cancel).await,
-                _ => plan_copy(fs.as_ref(), &sources, &dest, options, &cancel).await,
+                JobKind::Move => plan_move(fs.as_ref(), &sources, to, options, &cancel).await,
+                _ => plan_copy(fs.as_ref(), &sources, to, options, &cancel).await,
             };
             let outcome = match plan {
                 Ok(plan) => {
@@ -3077,21 +3085,24 @@ impl Workspace {
                     );
                     Ok(())
                 }
-                Err(err) => Err(crate::copy_move_dialog::describe_planner_error(&err)),
+                Err(err) => Err(crate::copy_move_dialog::plan_failure(
+                    "Couldn't paste",
+                    kind,
+                    &err,
+                )),
             };
             let _ = tx.send(outcome);
         });
         cx.spawn(async move |this, cx| {
             let outcome = rx.await.unwrap_or_else(|_| {
-                Err("the operation couldn\u{2019}t be started. Try again.".to_string())
+                Err(
+                    "Couldn't paste: the operation couldn\u{2019}t be started. Try again."
+                        .to_string(),
+                )
             });
             if let Err(message) = outcome {
                 let _ = this.update(cx, |this, cx| {
-                    this.push_pending_notice(
-                        NoticeLevel::Error,
-                        format!("Couldn't paste: {message}"),
-                        cx,
-                    );
+                    this.push_pending_notice(NoticeLevel::Error, message, cx);
                 });
             }
         })
@@ -4043,6 +4054,7 @@ impl Workspace {
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
         let conflict_choice = self.default_conflict_choice;
         let flat = crate::flat_source::FlatSource::of(source_table.read(cx));
+        let shown = self.shown_folder(dest_side, &dest_dir, cx);
         let state = cx.new(|cx| {
             let mut state = CopyMoveDialogState::new(
                 kind,
@@ -4059,6 +4071,7 @@ impl Workspace {
             );
             state.set_flat_source(flat);
             state.set_why(chosen.why());
+            state.set_shown_folder(shown);
             state.set_one_folder(
                 matches!(&chosen.files[..], [only] if only.kind == duet_types::EntryKind::Directory),
             );
@@ -8498,6 +8511,7 @@ mod tests {
     mod exactly_what_was_chosen;
     mod fast_keys;
     mod focus_after_clicks;
+    mod gone_destination;
     mod line_breaks;
     mod look_alikes;
     mod path_bar_leaves;

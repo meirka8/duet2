@@ -477,12 +477,14 @@ async fn decide(
         let why = same_entry(fs, target, original).await.objection()?;
         Some(Kept::new(why, original, true))
     };
+    // Without a completion that says it was done.
+    let undone = |index: u32| open.contains(&index);
     let mut examined: BTreeSet<u32> = BTreeSet::new();
     loop {
         // Also those that come with a step that is redone: a job that was
         // cancelled has removals it never reached.
         let mut reach = redo.clone();
-        crate::rerun::include_consequences(&report.plan, &mut reach);
+        crate::rerun::include_consequences(&report.plan, &mut reach, &undone);
         let mut removals: Vec<(u32, u32, VPath)> = reach
             .into_iter()
             .filter(|index| redo.contains(index) || open.contains(index))
@@ -547,7 +549,7 @@ async fn decide(
     // (One that was not is wanted, also in a job that was cancelled: the
     // copy it waits for is being made after all.)
     let to_do = redo.clone();
-    crate::rerun::include_consequences(&report.plan, &mut redo);
+    crate::rerun::include_consequences(&report.plan, &mut redo, &undone);
     redo.retain(|index| {
         to_do.contains(index)
             || open.contains(index) && !stands.contains(index)

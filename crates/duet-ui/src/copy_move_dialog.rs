@@ -116,7 +116,7 @@ use std::sync::Arc;
 use duet_index::DirectoryModel;
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictResolver, JobKind, PlanOptions, PlannerError,
-    QueueManager, Target, plan_copy, plan_move,
+    QueueManager, ShownFolder, Target, plan_copy, plan_move,
 };
 use duet_types::{EntryKind, VPath};
 use duet_vfs::{FileSystem, LocalFs};
@@ -312,6 +312,11 @@ pub(crate) struct CopyMoveDialogState {
     flat: Option<FlatSource>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
+    /// What the field started with.
+    initial: String,
+    /// The folder that is, and which one it was: as the other
+    /// panel shows it. Only what is typed after it is made.
+    shown: Option<(VPath, Option<ShownFolder>)>,
     /// The only source is a folder, as its panel shows it.
     one_folder: bool,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
@@ -357,6 +362,10 @@ impl CopyMoveDialogState {
             conflict_resolver,
             flat: None,
             why: Vec::new(),
+            shown: local_vpath(Path::new(&initial_destination))
+                .ok()
+                .map(|folder| (folder, None)),
+            initial: initial_destination,
             one_folder: false,
             _subscriptions,
         }
@@ -376,6 +385,13 @@ impl CopyMoveDialogState {
     /// Why the dialog is about a file the user did not choose, if it is.
     pub(crate) fn set_why(&mut self, why: Vec<String>) {
         self.why = why;
+    }
+
+    /// Which folder the one the field started with is.
+    pub(crate) fn set_shown_folder(&mut self, which: Option<ShownFolder>) {
+        if let Some((_, shown)) = &mut self.shown {
+            *shown = which;
+        }
     }
 
     /// Whether the only source is a folder, and not a link to one.
@@ -511,7 +527,8 @@ impl CopyMoveDialogState {
             return;
         }
 
-        let dest_text = self.destination.value(cx);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let dest_text = what_was_typed(&self.destination.value(cx), &self.initial, home.as_deref());
         let Ok(dest_vpath) = local_vpath(Path::new(dest_text.as_str())) else {
             let workspace = self.workspace.clone();
             let _ = workspace.update(cx, |workspace, cx| {
@@ -553,15 +570,19 @@ impl CopyMoveDialogState {
         let this_entity = cx.entity();
         let flat = self.flat.clone();
         let moved = self.sources.clone();
+        let shown = self.shown.clone();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             if let Err(message) = check_flat(flat.clone(), &sources).await {
-                let _ = tx.send(Err(message));
+                let _ = tx.send(Err(format!("Couldn't plan the operation: {message}")));
                 return;
             }
             let cancel = CancelToken::new();
-            let dest = Target::typed(&dest_vpath, &dest_text);
+            let mut dest = Target::typed(&dest_vpath, &dest_text);
+            if let Some((folder, which)) = &shown {
+                dest = dest.starting_from(folder, *which);
+            }
             let plan_result = match kind {
                 JobKind::Copy => plan_copy(fs.as_ref(), &sources, dest, options, &cancel).await,
                 JobKind::Move => plan_move(fs.as_ref(), &sources, dest, options, &cancel).await,
@@ -582,7 +603,7 @@ impl CopyMoveDialogState {
                         conflict_resolver,
                     )
                 }),
-                Err(err) => Err(describe_planner_error(&err)),
+                Err(err) => Err(plan_failure("Couldn't plan the operation", kind, &err)),
             };
             let _ = tx.send(outcome);
         });
@@ -606,7 +627,7 @@ impl CopyMoveDialogState {
                     let _ = workspace.update(cx, |workspace, cx| {
                         workspace.push_pending_notice(
                             crate::workspace::NoticeLevel::Error,
-                            format!("Couldn't plan the operation: {message}"),
+                            message,
                             cx,
                         );
                     });
@@ -751,6 +772,29 @@ impl Render for CopyMoveDialogState {
     }
 }
 
+/// The path in the field: without the spaces and line breaks around it, which come
+/// with a paste, and with the home folder for `~`, as in the path bar. The text it
+/// started with, `initial`, is that of a folder, whose name can end in them.
+fn what_was_typed(text: &str, initial: &str, home: Option<&Path>) -> String {
+    let blank = [' ', '\t', '\r', '\n'];
+    let typed = text.trim_matches(blank);
+    if text == initial || typed == initial.trim_matches(blank) {
+        return initial.to_string();
+    }
+    let rest = typed.strip_prefix('~');
+    match rest.filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+        // (Not a `..` in it, which can lead through a link.)
+        Some(rest) => {
+            let home = crate::path_bar::expand_path("~", Path::new("/"), home);
+            match home.as_deref().and_then(Path::to_str) {
+                Some(home) => format!("{home}{rest}"),
+                None => typed.to_string(),
+            }
+        }
+        None => typed.to_string(),
+    }
+}
+
 /// Splits the destination field's current text into a candidate parent
 /// directory and the partial last segment to complete -- see the module
 /// doc comment's "Tab-completion" section. A trailing `/` means the user
@@ -794,6 +838,21 @@ pub(crate) fn complete_against_model(
     Some(completed)
 }
 
+/// What to say when a copy or move was not planned: `what`, and why.
+pub(crate) fn plan_failure(what: &str, kind: JobKind, err: &PlannerError) -> String {
+    let why = describe_planner_error(err);
+    if matches!(err, PlannerError::DestinationGone { .. }) {
+        let done = if kind == JobKind::Move {
+            "moved"
+        } else {
+            "copied"
+        };
+        format!("{why}. Nothing was {done}.")
+    } else {
+        format!("{what}: {why}")
+    }
+}
+
 /// Renders a [`PlannerError`] for a user-facing toast -- `PlannerError`
 /// itself only derives `Debug` (there's no reason for `duet-ops` to carry
 /// a `Display` impl purely for these callers), so this is the one place
@@ -813,6 +872,17 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
             "the folder {folder} can\u{2019}t be copied or moved into itself, and {dest} is that \
              folder or in it. Nothing was changed"
         ),
+        PlannerError::DestinationGone { folder, replaced } => {
+            let folder = crate::location::escape_for_display(folder.inner().as_str());
+            if *replaced {
+                format!(
+                    "The folder \u{201c}{folder}\u{201d} is not the one that was shown: it was \
+                     replaced, or its drive taken out or changed"
+                )
+            } else {
+                format!("The folder \u{201c}{folder}\u{201d} is no longer there")
+            }
+        }
     }
 }
 
@@ -845,6 +915,30 @@ mod tests {
         }
         model.sort_by(duet_index::SortColumn::Name, true);
         model
+    }
+
+    #[test]
+    fn what_was_typed_is_a_path_without_what_is_around_it() {
+        let typed = |text| what_was_typed(text, "/to/photos ", Some(Path::new("/home/me")));
+        for (text, path) in [
+            ("/to/new ", "/to/new"),
+            (" \t/to/new/\r\n", "/to/new/"),
+            ("/to/a name", "/to/a name"),
+            // The folder the field started with is called so.
+            ("/to/photos ", "/to/photos "),
+            ("/to/photos  ", "/to/photos "),
+            ("/to/photos /new ", "/to/photos /new"),
+            ("~", "/home/me"),
+            (" ~/x ", "/home/me/x"),
+            ("~/x/", "/home/me/x/"),
+            ("~/a/../x", "/home/me/a/../x"),
+            ("~x", "~x"),
+            ("/to/~", "/to/~"),
+            ("", ""),
+        ] {
+            assert_eq!(typed(text), path, "{text:?}");
+        }
+        assert_eq!(what_was_typed("~/x", "/to", None), "~/x");
     }
 
     // -- split_parent_prefix ---------------------------------------------

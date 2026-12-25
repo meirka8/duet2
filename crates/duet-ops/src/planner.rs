@@ -188,6 +188,11 @@ pub enum PlannerError {
         folder: Box<VPath>,
         dest: Box<VPath>,
     },
+    /// The destination, or the folder it was to be made in, was there when the
+    /// user chose it and is not now ([`crate::Target::starting_from`]).
+    /// `replaced`: there is another one at its path, as when its drive was taken
+    /// out and that is the empty folder it was mounted on.
+    DestinationGone { folder: Box<VPath>, replaced: bool },
 }
 
 /// Refuses to plan `source` onto `dest` when both name the same inode --

@@ -140,7 +140,7 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
         .collect();
     redo.extend(folders);
 
-    include_consequences(original, &mut redo);
+    include_consequences(original, &mut redo, &|_| report.no_destination);
 
     let copies = copies_of_ungated(original, &redo, &report.landed);
     compare_before_removal(rebuild_subset(original, redo, &report.landed), &copies)
@@ -229,15 +229,23 @@ pub(crate) fn compare_before_removal(mut plan: Plan, copies: &HashMap<VPath, VPa
 
 /// Widens a redo set by what redoing those steps entails, so the rebuilt
 /// plan is complete in itself. Shared by [`plan_from_report`] and
-/// [`crate::recovery::prepare_resume`].
-pub(crate) fn include_consequences(original: &Plan, redo: &mut BTreeSet<u32>) {
-    // Without its destination folder the job tried nothing else, and said so once.
+/// [`crate::recovery::prepare_resume`]. `undone`: a step, if the destination
+/// folder is among those to be made again, that certainly had no effect.
+pub(crate) fn include_consequences(
+    original: &Plan,
+    redo: &mut BTreeSet<u32>,
+    undone: &dyn Fn(u32) -> bool,
+) {
+    // Without its destination folder the job tried nothing else, and said so
+    // once. (Not if the folder was made and only not confirmed to be on disk:
+    // what was moved into it is not to be moved again. There can be another file
+    // at its old name by now.)
     let makes = |&&index: &&u32| {
         let step = original.steps.get(index as usize);
-        step.is_some_and(|step| original.makes_destination(step))
+        step.is_some_and(|step| original.makes_destination(step)) && undone(index)
     };
     if let Some(&first) = redo.iter().find(makes) {
-        redo.extend(first..original.steps.len() as u32);
+        redo.extend((first..original.steps.len() as u32).filter(|&index| undone(index)));
     }
 
     // A move into the trash that came to nothing takes its `.trashinfo`

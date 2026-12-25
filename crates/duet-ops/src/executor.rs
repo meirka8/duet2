@@ -321,7 +321,7 @@ use crate::anchor::{DeviceGuard, Freshness};
 use crate::conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
-use crate::destination::{file_in_the_way, not_a_folder};
+use crate::destination::{a_link_in_the_way, file_in_the_way, not_a_folder};
 use crate::drives::{self, Watched};
 use crate::durability::{
     Durable, Folders, Participant, Published, SyncTarget, SyncWindow, folders_above,
@@ -2617,6 +2617,7 @@ pub async fn execute(
             finished_at: Some(finished_at),
             renamed: Vec::new(),
             landed: Vec::new(),
+            no_destination: false,
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -2718,6 +2719,7 @@ pub async fn execute(
         finished_at: None,
         renamed: Vec::new(),
         landed: Vec::new(),
+        no_destination: false,
     };
     let mut cancelled = false;
 
@@ -2897,6 +2899,7 @@ pub async fn execute(
     ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
+    report.no_destination = ctx.own.no_destination.load(Ordering::Relaxed);
 
     // Awaited: this is also what makes every fire-and-forget `Completion`
     // before it durable (the writer is FIFO). A failure here is the one
@@ -4025,7 +4028,11 @@ async fn create_dir_step(
                 .as_ref()
                 .is_some_and(|made| is_within(made, dest))
             {
-                return Err(not_a_folder(dest));
+                return Err(if existing.is_symlink() {
+                    a_link_in_the_way(dest)
+                } else {
+                    not_a_folder(dest)
+                });
             }
             // A non-directory occupies `dest` -- a genuine conflict.
             // `Step::CreateDir` carries no source path (see `mover.rs`'s

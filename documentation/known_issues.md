@@ -899,7 +899,16 @@ and what is left:
   dialog says so under the field ("A new path is a file's new name. End it with
   / to make a folder."; for a folder and for several items "A missing folder
   will be created."); it does not look on the disk to say which of the two it
-  will be. What is left:
+  will be. Only what was typed is made: the folder the field starts with, and the
+  one of a paste, has to be there still and to be the one the panel shows, or
+  nothing is done and the message says so. `..` after a folder that is not there
+  is refused; spaces and line breaks around a typed path are left out, and `~` is
+  the home folder. What is left:
+  - A path typed instead of the one in the field is made whatever was there
+    before: `/run/media/me/stick/new`, typed when the stick is out, is made on
+    the system's drive if that can be written to.
+  - If a network or cloud folder was mounted again since the panel listed it, it
+    counts as another one. Reload the panel (Ctrl+R) and open the dialog again.
   - A path that ends in a link that leads nowhere is refused: the link can be to
     a folder on a drive that is away.
   - A new name that differs only in case changes nothing where case does not
