@@ -2250,9 +2250,7 @@ the same day.
   name"). On such filesystems this can leave real files unlisted.
 - **Folders with non-UTF-8 names are not listed.** `VPath` carries text,
   so no path can be built to them yet; they are counted in the footer
-  ("N folders not listed: their names are not valid UTF-8"). The check is
-  for U+FFFD in the decoded name, so a folder whose real name contains
-  U+FFFD (valid UTF-8) is skipped the same way. A *file* with
+  ("N folders not listed: their names are not valid UTF-8"). A *file* with
   such a name is listed under its lossily decoded name, as in any panel, and
   every command on it is refused with a notice (copying its name as text is
   not); so is one on marks that include such a file. What is *inside* a
