@@ -293,6 +293,11 @@ const TURN: Duration = Duration::from_secs(5);
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static ENDED: Condvar = Condvar::new();
 
+/// Whether [`start`] would have to wait for one of them to end.
+pub fn all_taken() -> bool {
+    *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) >= MOST_AT_ONCE
+}
+
 /// The right to run a program.
 struct Turn;
 
@@ -332,7 +337,8 @@ pub fn available() -> bool {
 /// Starts `tool` on `archive`, to write exactly `size` bytes. Blocking:
 /// briefly, unless [`MOST_AT_ONCE`] are running; then up to five seconds.
 ///
-/// `archive` has to be a regular file. The program gets a descriptor of its
+/// `archive` has to be a regular file, or a memfd that is sealed in every
+/// way and not executable. The program gets a descriptor of its
 /// own, opened for reading.
 pub fn start(
     tool: &Tool,
@@ -560,6 +566,24 @@ impl Output {
     /// The program's process id.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Waits until there is something to read or the end, for at most
+    /// `at_most`; `false` if there is not. It counts as silence, like
+    /// waiting in [`Read::read`], and fails once there was too much of it.
+    /// For a reader that has to look at something else now and then.
+    pub fn wait(&mut self, at_most: Duration) -> io::Result<bool> {
+        assert_not_ui_thread();
+        if self.done.is_some() {
+            return Ok(true);
+        }
+        let begun = Instant::now();
+        let ready = readable(&self.stdout, at_most.min(self.credit))?;
+        self.credit = self.credit.saturating_sub(begun.elapsed());
+        if !ready && self.credit.is_zero() {
+            return Err(self.give_up(RunError::Silent).io());
+        }
+        Ok(ready)
     }
 
     fn give_up(&mut self, why: RunError) -> RunError {

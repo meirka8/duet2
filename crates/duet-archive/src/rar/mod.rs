@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! RAR archives (T-6.1.5, read only): the headers, and [`RarFormat`] over
-//! them for members that are stored. Not in the registry yet: the packed
-//! ones, which is most, come next.
+//! them. Stored members are read in place; packed ones are unpacked by an
+//! installed program (`unpack`), confined by [`crate::sandbox`]. Not in the
+//! registry yet: no archive made by RAR has been through it.
 //!
 //! Two unrelated layouts share the name: that of RAR 1.5 to 4 (`v4`) and
 //! that of RAR 5 and later (`v5`). Both are a chain of blocks, each a
@@ -24,6 +25,9 @@
 //! that contradicts itself, refuses the archive.
 
 mod format;
+mod run;
+mod single;
+mod unpack;
 mod v4;
 mod v5;
 
@@ -35,6 +39,7 @@ use duet_vfs::mount::BlockingSource;
 use crate::index::CHARGE_STEP;
 use crate::limits::{ArchiveLimits, ratio_exceeded};
 pub use format::{EXTENSIONS, RarData, RarFormat};
+pub use unpack::{Program, RarState, programs};
 
 pub const MAGIC_V4: &[u8] = b"Rar!\x1a\x07\x00";
 pub const MAGIC_V5: &[u8] = b"Rar!\x1a\x07\x01\x00";
@@ -125,6 +130,19 @@ pub enum Method {
     TooLarge(u64),
 }
 
+/// The same as its header has it, but for whether it builds on another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packing {
+    V4 {
+        /// Of RAR, times ten, that is needed to unpack it.
+        version: u8,
+        method: u8,
+        /// The dictionary's size, as three bits.
+        window: u8,
+    },
+    V5(u32),
+}
+
 /// The largest dictionary a member may ask an unpacker for. RAR 5 can write
 /// up to 4 GiB, RAR 7 more.
 pub const MAX_DICTIONARY: u64 = 1 << 30;
@@ -154,6 +172,7 @@ pub struct Member {
     /// `None` if whoever packed it did not know.
     pub size: Option<u64>,
     pub method: Method,
+    pub packing: Packing,
     pub crc: Option<u32>,
     /// BLAKE2sp, instead of the CRC.
     pub blake2: Option<[u8; 32]>,

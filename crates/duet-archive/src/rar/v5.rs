@@ -6,8 +6,8 @@ use std::io::{Read, Seek};
 use duet_types::{Result, Timestamp};
 
 use super::{
-    Chain, Encryption, Fields, Headers, Kind, Lock, MAGIC_V5, Member, Method, Version, cut,
-    damaged, kind_of, refused,
+    Chain, Encryption, Fields, Headers, Kind, Lock, MAGIC_V5, Member, Method, Packing, Version,
+    cut, damaged, kind_of, refused,
 };
 
 /// The largest header the format allows (a size of three bytes).
@@ -18,16 +18,21 @@ const MAX_HEADER: u64 = (1 << 21) - 1;
 const MAX_ROUNDS: u8 = 24;
 
 // Block types.
-const MAIN: u64 = 1;
-const FILE: u64 = 2;
+pub(super) const MAIN: u64 = 1;
+pub(super) const FILE: u64 = 2;
 const LOCK: u64 = 4;
-const END: u64 = 5;
+pub(super) const END: u64 = 5;
 
 // Flags of every block.
 const HAS_EXTRA: u64 = 0x01;
-const HAS_DATA: u64 = 0x02;
+pub(super) const HAS_DATA: u64 = 0x02;
 const FROM_BEFORE: u64 = 0x08;
 const GOES_ON: u64 = 0x10;
+
+/// Of a file: its CRC-32 is there.
+pub(super) const HAS_CRC: u64 = 0x04;
+/// Of a file: it comes from a Unix system.
+pub(super) const UNIX: u64 = 1;
 
 pub(super) fn read<R: Read + Seek>(chain: &mut Chain<'_, R>) -> Result<Headers> {
     let mut headers = Headers {
@@ -181,13 +186,13 @@ fn member(
     } else {
         None
     };
-    let crc = if flags & 0x04 != 0 {
+    let crc = if flags & HAS_CRC != 0 {
         Some(f.u32()?)
     } else {
         None
     };
     let packing = f.number()?;
-    let unix = f.number()? == 1;
+    let unix = f.number()? == UNIX;
     let n = f.length()?;
     let name = f.bytes(n)?.to_vec();
 
@@ -204,6 +209,7 @@ fn member(
         packed,
         size: (flags & 0x08 == 0).then_some(size),
         method: method(packing),
+        packing: Packing::V5(alone(packing)),
         crc,
         blake2: None,
         encryption: None,
@@ -242,6 +248,19 @@ fn method(packing: u64) -> Method {
     };
     let base = (128u64 << 10) << power;
     Method::packed(packing & 0x40 != 0, base + base / 32 * parts)
+}
+
+/// What of a packing an unpacker has to know for a member that builds on
+/// nothing: the fields this reader knows, and in version 1 one more bit,
+/// which is said to mark data packed the old way for a new dictionary size.
+/// (Unverified.)
+fn alone(packing: u64) -> u32 {
+    let known = if packing & 0x3f == 0 {
+        0x3fff
+    } else {
+        0x1f_ffff
+    };
+    (packing & known & !0x40) as u32
 }
 
 /// One record of a member's extra area.

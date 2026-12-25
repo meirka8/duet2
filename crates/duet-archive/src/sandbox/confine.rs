@@ -19,7 +19,7 @@ use landlock::{
     ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
     RulesetAttr, RulesetCreatedAttr, Scope,
 };
-use rustix::fs::{CWD, Mode, OFlags};
+use rustix::fs::{CWD, Mode, OFlags, SealFlags};
 use rustix::process::Signal;
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -91,8 +91,8 @@ pub(super) fn not_entered(e: io::Error) -> StartError {
 }
 
 impl Confinement {
-    /// `programs` may be executed, `files` read. A byte in the pipe
-    /// `failed` tells that the child could not be confined.
+    /// `programs` may be executed, `files` read ([`sealed`] ones too). A
+    /// byte in the pipe `failed` tells that the child could not be confined.
     pub(super) fn new(
         programs: &[&Path],
         files: &[BorrowedFd<'_>],
@@ -132,6 +132,9 @@ impl Confinement {
                 .map_err(failed)?;
         }
         for file in files {
+            if sealed(file)? {
+                continue;
+            }
             rules = rules
                 .add_rule(PathBeneath::new(file, AccessFs::ReadFile))
                 .map_err(failed)?;
@@ -238,6 +241,24 @@ impl Confinement {
         // Last: it takes away the calls above.
         seccompiler::apply_filter(&self.calls).map_err(|_| io::Error::last_os_error())
     }
+}
+
+/// Whether `file` is memory that nobody can change any more (a sealed
+/// memfd). Landlock takes no rule for one, as no path leads to it, and does
+/// not stand in the way of opening one again through `/proc/self/fd` either;
+/// so nothing is allowed here, and what a rule would have kept back is to
+/// be impossible in other ways: writing (the seals; and the list of system
+/// calls), and running it as a program (its mode, checked here).
+fn sealed(file: &BorrowedFd<'_>) -> io::Result<bool> {
+    let all = SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE;
+    // Other files have no seals, or (on a tmpfs) no others than `SEAL`.
+    if !rustix::fs::fcntl_get_seals(file).is_ok_and(|s| s.contains(all)) {
+        return Ok(false);
+    }
+    if rustix::fs::fstat(file)?.st_mode & 0o111 != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(true)
 }
 
 fn check(result: libc::c_long) -> io::Result<()> {

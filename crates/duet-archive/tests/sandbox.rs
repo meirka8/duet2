@@ -1246,3 +1246,107 @@ fn only_a_regular_file_is_handed_over() {
     assert!(null.as_raw_fd() > 2);
     assert!(start(&me(), &[], &null, 0, Limits::default()).is_err());
 }
+
+/// Memory as a file, with the given seals and mode.
+fn in_memory(content: &[u8], seals: libc::c_int, mode: u32) -> File {
+    let fd = unsafe { libc::memfd_create(c"archive".as_ptr(), libc::MFD_ALLOW_SEALING) };
+    let mut file = unsafe { File::from_raw_fd(call(fd.into()).unwrap() as i32) };
+    file.write_all(content).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .unwrap();
+    call(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) }.into()).unwrap();
+    file
+}
+
+const SEALED: libc::c_int =
+    libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+
+fn output_for(args: &[Arg], archive: &File) -> String {
+    let mut o = start(&me(), args, archive, PLENTY, Limits::default()).unwrap();
+    wait_for_mark(&mut o);
+    let mut text = Vec::new();
+    o.read_to_end(&mut text).unwrap_err();
+    String::from_utf8(text).unwrap()
+}
+
+/// Landlock has no say in what no path leads to. An archive that is such a
+/// file is as safe all the same, and nothing else is less so.
+#[test]
+fn an_archive_in_memory() {
+    let file = in_memory(ARCHIVE, SEALED, 0o400);
+    let text = output_for(&[Arg::Text("do:describe"), Arg::Archive], &file);
+    assert!(text.contains("archive=the archive's bytes"), "{text}");
+
+    let place = Place::new();
+    let before = place.files();
+    let leak = |s: String| Arg::Text(String::leak(s));
+    let args = [
+        Arg::Text("do:attack"),
+        leak(place.dir.path().to_str().unwrap().into()),
+        leak(place.port.clone()),
+        Arg::Archive,
+        leak(place.name.clone()),
+        leak(std::process::id().to_string()),
+    ];
+    let r = results(&output_for(&args, &file));
+    assert!(r.len() > 50);
+    let refused = [libc::EACCES.to_string(), libc::ENOSYS.to_string()];
+    for (name, how) in &r {
+        assert!(refused.contains(how), "{name}: {how}");
+    }
+    assert_eq!(place.files(), before);
+    assert_eq!(file.metadata().unwrap().len(), ARCHIVE.len() as u64);
+
+    // Nor is it a program to it, whatever is in it.
+    let program = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let file = in_memory(&program, SEALED, 0o400);
+    let text = output_for(&[Arg::Text("do:exec"), Arg::Archive], &file);
+    let eacces = format!("exec={}\n", libc::EACCES);
+    assert_eq!(text, eacces.repeat(3));
+}
+
+/// One that could be changed or run is not handed over.
+#[test]
+fn memory_has_to_be_sealed() {
+    let args = [Arg::Text("do:describe"), Arg::Archive];
+    for (seals, mode) in [
+        (0, 0o400),
+        (SEALED & !libc::F_SEAL_WRITE, 0o400),
+        (SEALED & !libc::F_SEAL_GROW, 0o400),
+        (SEALED & !libc::F_SEAL_SEAL, 0o400),
+        (SEALED, 0o500),
+    ] {
+        let file = in_memory(ARCHIVE, seals, mode);
+        let r = start(&me(), &args, &file, PLENTY, Limits::default());
+        assert!(r.is_err(), "{seals:x} {mode:o}");
+    }
+}
+
+/// A reader that looks away now and then waits no longer in all.
+#[test]
+fn waiting_in_pieces() {
+    let limits = Limits {
+        silence: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let mut o = run(&["do:put-and-hang", "5"], PLENTY, limits);
+    wait_for_mark(&mut o);
+    while !o.wait(Duration::from_millis(10)).unwrap() {}
+    o.read_exact(&mut [0; 5]).unwrap();
+    let begun = Instant::now();
+    let e = loop {
+        match o.wait(Duration::from_millis(10)) {
+            Ok(ready) => assert!(!ready),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(RunError::of(&e), Some(RunError::Silent));
+    assert!(begun.elapsed() >= Duration::from_millis(100));
+    // That was its end.
+    assert!(o.read(&mut [0; 1]).is_err());
+    // An end counts as something to read.
+    let mut o = run(&["do:nothing"], PLENTY, Limits::default());
+    wait_for_mark(&mut o);
+    while !o.wait(Duration::from_millis(10)).unwrap() {}
+    assert!(o.read(&mut [0; 1]).is_err());
+}
