@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: MIT
+//! Text cut to a width with an ellipsis where it does the least harm: a file
+//! name keeps its extension and the end of its stem, a folder in a path both
+//! its ends.
+//!
+//! [`fit`] remembers its answers, so a row that is drawn again is neither
+//! measured nor built again. It is for text whose width is known before the
+//! layout; `compat::cut_with_ellipsis` is for the rest.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+
+use gpui::{Font, Pixels, SharedString, TextRun, Window};
+use unicode_segmentation::UnicodeSegmentation as _;
+
+const ELLIPSIS: &str = "\u{2026}";
+
+/// Characters of the end of a name kept beside its extension.
+const NAME_END: usize = 6;
+
+/// An extension of more characters than this is not one worth keeping.
+const LONGEST_EXTENSION: usize = 12;
+
+/// Answers kept by [`fit`]: many screens of rows. Then it starts afresh.
+const REMEMBERED: usize = 4096;
+
+/// What of a text too long stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Keep {
+    /// Its beginning.
+    Start,
+    /// Its beginning, a few characters of its end, and the extension: the
+    /// last so many bytes, the dot included (0 for none).
+    Name { extension: usize },
+    /// As much of its beginning as of its end.
+    Ends,
+}
+
+/// A text that did not fit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cut {
+    pub text: SharedString,
+    /// Up to here it is the beginning of the original...
+    head: usize,
+    /// ...and after the ellipsis the original from here on.
+    tail: usize,
+}
+
+impl Cut {
+    /// Where `range` of the original is in [`Self::text`]: nothing, or in
+    /// one or two parts.
+    pub fn place(&self, range: Range<usize>) -> impl Iterator<Item = Range<usize>> + use<> {
+        let shift = |ix: usize| ix - self.tail + self.head + ELLIPSIS.len();
+        let head = range.start.min(self.head)..range.end.min(self.head);
+        let tail = shift(range.start.max(self.tail))..shift(range.end.max(self.tail));
+        [head, tail].into_iter().filter(|r| !r.is_empty())
+    }
+}
+
+/// `text` in `available`, by the widths of its characters (their first
+/// byte and width, in the order of the text).
+fn cut(text: &str, chars: &[(usize, f32)], ellipsis: f32, available: f32, keep: Keep) -> Cut {
+    let room = (available - ellipsis).max(0.);
+    let sum = |chars: &[(usize, f32)]| -> f32 { chars.iter().map(|c| c.1).sum() };
+    let (mut tail_from, share, most) = match keep {
+        Keep::Start => (chars.len(), 0., 0),
+        Keep::Ends => (chars.len(), 0.5, usize::MAX),
+        Keep::Name { extension } => {
+            let dot = text.len().saturating_sub(extension);
+            let from = chars.partition_point(|c| c.0 < dot);
+            let extension = &chars[from..];
+            if extension.len() > LONGEST_EXTENSION || sum(extension) > room * 0.5 {
+                (chars.len(), 0.6, NAME_END)
+            } else {
+                (from, 0.6, NAME_END)
+            }
+        }
+    };
+    let mut tail_width = sum(&chars[tail_from..]);
+    for _ in 0..most {
+        match tail_from.checked_sub(1) {
+            Some(before) if tail_width + chars[before].1 <= room * share => {
+                tail_from = before;
+                tail_width += chars[before].1;
+            }
+            _ => break,
+        }
+    }
+    let mut head_to = 0;
+    let mut width = tail_width;
+    while head_to < tail_from && width + chars[head_to].1 <= room {
+        width += chars[head_to].1;
+        head_to += 1;
+    }
+    let byte = |ix: usize| chars.get(ix).map_or(text.len(), |c| c.0);
+    let head = text[..byte(head_to)].trim_end();
+    let tail = byte(tail_from);
+    Cut {
+        text: format!("{head}{ELLIPSIS}{}", &text[tail..]).into(),
+        head: head.len(),
+        tail,
+    }
+}
+
+fn shape(text: &SharedString, font: &Font, size: Pixels, window: &Window) -> gpui::ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.clone(), size, &[run], None)
+}
+
+/// How wide `text` (one line) is drawn.
+pub fn width(text: &SharedString, font: &Font, size: Pixels, window: &Window) -> Pixels {
+    shape(text, font, size, window).width
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Asked {
+    text: SharedString,
+    keep: Keep,
+    available: u32,
+    size: u32,
+    font: Font,
+}
+
+thread_local! {
+    static ANSWERS: RefCell<HashMap<Asked, Option<Cut>>> = RefCell::default();
+}
+
+/// `text` (one line) cut to `available`; `None` if it fits as it is.
+pub fn fit(
+    text: &SharedString,
+    keep: Keep,
+    available: Pixels,
+    font: Font,
+    size: Pixels,
+    window: &Window,
+) -> Option<Cut> {
+    if text.is_empty() {
+        return None;
+    }
+    let asked = Asked {
+        text: text.clone(),
+        keep,
+        available: f32::from(available).to_bits(),
+        size: f32::from(size).to_bits(),
+        font,
+    };
+    if let Some(answer) = ANSWERS.with_borrow(|answers| answers.get(&asked).cloned()) {
+        return answer;
+    }
+    let answer = measure_and_cut(text, keep, available, &asked.font, size, window);
+    ANSWERS.with_borrow_mut(|answers| {
+        if answers.len() >= REMEMBERED {
+            answers.clear();
+        }
+        answers.insert(asked, answer.clone());
+    });
+    answer
+}
+
+/// Shapes the characters `part` of `text` and enters their widths in
+/// `chars`; returns how wide they are together.
+fn weigh(
+    text: &str,
+    chars: &mut [(usize, f32)],
+    part: Range<usize>,
+    font: &Font,
+    size: Pixels,
+    window: &Window,
+) -> Pixels {
+    let from = chars[part.start].0;
+    let to = chars.get(part.end).map_or(text.len(), |c| c.0);
+    let line = shape(&text[from..to].to_string().into(), font, size, window);
+    let chars = &mut chars[part];
+    chars.iter_mut().for_each(|c| c.1 = 0.);
+    // Each glyph up to the next one to its right, whatever the direction of
+    // the text, counts for the character its bytes begin in.
+    let mut glyphs: Vec<(f32, usize)> = line
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| (f32::from(glyph.position.x), glyph.index + from))
+        .collect();
+    glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (nth, &(x, index)) in glyphs.iter().enumerate() {
+        let next = glyphs.get(nth + 1).map_or(f32::from(line.width), |g| g.0);
+        let char = chars.partition_point(|c| c.0 <= index).saturating_sub(1);
+        chars[char].1 += next - x;
+    }
+    line.width
+}
+
+fn measure_and_cut(
+    text: &SharedString,
+    keep: Keep,
+    available: Pixels,
+    font: &Font,
+    size: Pixels,
+    window: &Window,
+) -> Option<Cut> {
+    let mut chars: Vec<(usize, f32)> = text
+        .grapheme_indices(true)
+        .map(|(ix, _)| (ix, 0.))
+        .collect();
+    // Of a text far too long only the ends are measured: about as many
+    // characters as there is room for, narrow ones allowed for.
+    let some = (available / size / 0.4).ceil().max(0.) as usize + LONGEST_EXTENSION;
+    let whole = chars.len() <= 2 * some
+        || weigh(text, &mut chars, 0..some, font, size, window) <= available;
+    if whole {
+        let all = 0..chars.len();
+        if weigh(text, &mut chars, all, font, size, window) <= available {
+            return None;
+        }
+    } else {
+        let end = chars.len() - some..chars.len();
+        chars[some..end.start]
+            .iter_mut()
+            .for_each(|c| c.1 = f32::INFINITY);
+        weigh(text, &mut chars, end, font, size, window);
+    }
+    let ellipsis = f32::from(width(&ELLIPSIS.into(), font, size, window));
+    let available = f32::from(available);
+    let mut room = available;
+    let mut answer = cut(text, &chars, ellipsis, room, keep);
+    // The parts can be a little wider side by side than they were.
+    for _ in 0..3 {
+        let over = f32::from(width(&answer.text, font, size, window)) - available;
+        if over <= 0. {
+            break;
+        }
+        room -= over.max(1.);
+        answer = cut(text, &chars, ellipsis, room, keep);
+    }
+    Some(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `text` in the room of so many characters.
+    fn cut_to(text: &str, available: usize, keep: Keep) -> Cut {
+        let chars: Vec<_> = text
+            .grapheme_indices(true)
+            .map(|(ix, _)| (ix, 1.))
+            .collect();
+        cut(text, &chars, 1., available as f32, keep)
+    }
+
+    fn name(text: &str, available: usize) -> String {
+        let extension = text.rfind('.').map_or(0, |dot| text.len() - dot);
+        cut_to(text, available, Keep::Name { extension })
+            .text
+            .to_string()
+    }
+
+    #[test]
+    fn a_cut_name_keeps_its_extension_and_the_end_of_its_stem() {
+        assert_eq!(
+            name("IMG_20251224_183012_holid.jpeg", 20),
+            "IMG_2025\u{2026}_holid.jpeg"
+        );
+        assert_ne!(
+            name("IMG_20251224_183012_holi.jpeg", 16),
+            name("IMG_20251224_183012_holid.jpeg", 16)
+        );
+        // No extension, or one too long to be one.
+        assert_eq!(
+            name("a folder with a long name", 14),
+            "a folde\u{2026}g name"
+        );
+        assert_eq!(
+            name("notes.about-this-and-that-and-more", 14),
+            "notes.a\u{2026}d-more"
+        );
+        // Too little room for the extension and anything else.
+        assert_eq!(name("something.jpeg", 6), "so\u{2026}peg");
+        assert_eq!(name("something.jpeg", 0), "\u{2026}");
+    }
+
+    #[test]
+    fn the_other_ways_to_cut() {
+        let ends = cut_to("a-rather-long-folder", 11, Keep::Ends);
+        assert_eq!(ends.text.as_ref(), "a-rat\u{2026}older");
+        let start = cut_to("2025-12-24 18:30", 12, Keep::Start);
+        assert_eq!(
+            start.text.as_ref(),
+            "2025-12-24\u{2026}",
+            "no space before it"
+        );
+    }
+
+    #[test]
+    fn characters_of_several_code_points_stay_whole() {
+        // e with a combining accent, a family, a flag.
+        let text = "e\u{301}e\u{301}e\u{301}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{1f1eb}\u{1f1f7}e\u{301}e\u{301}.txt";
+        let whole: Vec<&str> = text.graphemes(true).collect();
+        for available in 0..whole.len() {
+            let cut = cut_to(text, available, Keep::Name { extension: 4 });
+            for part in cut.text.graphemes(true) {
+                assert!(part == ELLIPSIS || whole.contains(&part), "{part:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_marked_part_is_found_in_the_cut_text() {
+        let text = "IMG_20251224_183012_holid.jpeg";
+        let cut = cut_to(text, 20, Keep::Name { extension: 5 });
+        let marked =
+            |range| -> Vec<String> { cut.place(range).map(|r| cut.text[r].to_string()).collect() };
+        assert_eq!(marked(0..3), ["IMG"]);
+        assert_eq!(marked(20..25), ["holid"]);
+        assert_eq!(marked(9..12), [""; 0], "not shown");
+        assert_eq!(marked(4..22), ["2025", "_ho"]);
+    }
+
+    #[gpui::test]
+    fn the_answer_fits_and_is_remembered(cx: &mut gpui::TestAppContext) {
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, _| {
+            let (font, size) = (gpui::font("Any"), gpui::px(10.));
+            let text = SharedString::from("IMG_20251224_183012_holid.jpeg");
+            let keep = Keep::Name { extension: 5 };
+            let whole = width(&text, &font, size, window);
+            assert_eq!(fit(&text, keep, whole, font.clone(), size, window), None);
+            let ask = || fit(&text, keep, whole * 0.6, font.clone(), size, window).unwrap();
+            let first = ask();
+            assert!(width(&first.text, &font, size, window) <= whole * 0.6);
+            assert!(first.text.ends_with(".jpeg"));
+            // Far too long, where only the ends are measured: the same rule.
+            let long = SharedString::from(format!("{}_holid.jpeg", "IMG_2025".repeat(40)));
+            let cut = fit(&long, keep, whole * 0.6, font.clone(), size, window).unwrap();
+            assert_eq!(cut.text, first.text);
+            // The very same string, not another like it.
+            assert_eq!(first.text.as_ptr(), ask().text.as_ptr());
+        });
+    }
+}

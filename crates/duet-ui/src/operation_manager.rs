@@ -1567,7 +1567,7 @@ fn summary_line(
                 .w_full()
                 .min_w_0()
                 .gap_1()
-                .child(div().min_w_0().truncate().child(head))
+                .child(duet_widgets::compat::cut_with_ellipsis(div().min_w_0()).child(head))
                 .child(
                     div()
                         .debug_selector(move || format!("operation-manager-stage-{id}"))

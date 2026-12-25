@@ -114,6 +114,27 @@ mod tests {
         }));
     }
 
+    /// In a flex row, where `truncate()` shows none.
+    #[gpui::test]
+    fn a_text_too_wide_ends_in_an_ellipsis(cx: &mut gpui::TestAppContext) {
+        use gpui::{ParentElement as _, div, point, px, size};
+        let vcx = cx.add_empty_window();
+        let text = gpui::StyledText::new("a text much wider than this");
+        let drawn = text.layout().clone();
+        let space = size(px(100.), px(50.));
+        vcx.draw(point(px(0.), px(0.)), space, |_, _| {
+            div()
+                .flex()
+                .w(px(100.))
+                .child(cut_with_ellipsis(div().flex_1().min_w_0()).child(text))
+        });
+        let drawn = drawn.text();
+        assert!(
+            drawn.ends_with('\u{2026}') && drawn.starts_with("a t"),
+            "{drawn}"
+        );
+    }
+
     /// The vendored gpui's `DUET PATCH (closing punctuation)`: wrapped text
     /// breaks between words, not before an apostrophe or a closing mark.
     #[gpui::test]

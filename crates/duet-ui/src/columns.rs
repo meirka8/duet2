@@ -51,8 +51,8 @@ pub(crate) const NAME_MIN: f32 = 60.0;
 pub(crate) const NAME_ROOM: f32 = 160.0;
 
 /// The narrowest Modified is made to give Name its room. A whole date and
-/// time still fits.
-pub(crate) const MODIFIED_MIN: f32 = 140.0;
+/// time still fits, in a wide font such as DejaVu Sans too.
+pub(crate) const MODIFIED_MIN: f32 = 150.0;
 
 /// The order in which columns are left out of a narrow panel.
 const LEAVE_FIRST: [ColumnKind; 4] = [
@@ -374,6 +374,20 @@ impl ColumnLayout {
         shown
     }
 
+    /// How wide `kind` can be made in `available` px while every column of
+    /// `shown` stays and Name keeps [`NAME_ROOM`].
+    pub(crate) fn widest(shown: &[ColumnEntry], kind: ColumnKind, available: f32) -> f32 {
+        let others: f32 = shown
+            .iter()
+            .filter(|c| c.kind != ColumnKind::Name && c.kind != kind)
+            .map(|c| match c.kind {
+                ColumnKind::Modified => c.width.min(MODIFIED_MIN),
+                _ => c.width,
+            })
+            .sum();
+        available - NAME_ROOM - others
+    }
+
     fn ensure_name(&mut self) {
         if !self.contains(ColumnKind::Name) {
             self.columns.insert(
@@ -657,14 +671,14 @@ mod tests {
         // First a narrower date...
         assert_eq!(
             drawn(&layout, 420.0),
-            [(Name, NAME_ROOM), (Size, 110.0), (Modified, 150.0)]
-        );
-        assert_eq!(
-            drawn(&layout, 410.0),
             [(Name, NAME_ROOM), (Size, 110.0), (Modified, MODIFIED_MIN)]
         );
+        assert_eq!(
+            drawn(&layout, 425.0),
+            [(Name, NAME_ROOM), (Size, 110.0), (Modified, 155.0)]
+        );
         // ...then none, then no size either.
-        assert_eq!(drawn(&layout, 409.0), [(Name, 299.0), (Size, 110.0)]);
+        assert_eq!(drawn(&layout, 419.0), [(Name, 309.0), (Size, 110.0)]);
         assert_eq!(drawn(&layout, 270.0), [(Name, NAME_ROOM), (Size, 110.0)]);
         assert_eq!(drawn(&layout, 269.0), [(Name, 269.0)]);
         assert_eq!(drawn(&layout, 30.0), [(Name, NAME_MIN)]);

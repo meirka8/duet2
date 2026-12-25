@@ -2783,12 +2783,13 @@ impl Workspace {
                 true
             }
             "sort.by_name" | "sort.by_extension" | "sort.by_date" | "sort.by_size"
-            | "sort.unsorted" => {
+            | "sort.by_attributes" | "sort.unsorted" => {
                 let column = match id.as_str() {
                     "sort.by_name" => duet_index::SortColumn::Name,
                     "sort.by_extension" => duet_index::SortColumn::Extension,
                     "sort.by_date" => duet_index::SortColumn::Modified,
                     "sort.by_size" => duet_index::SortColumn::Size,
+                    "sort.by_attributes" => duet_index::SortColumn::Attributes,
                     _ => duet_index::SortColumn::Unsorted,
                 };
                 let table = panel.read(cx).active_table().clone();
@@ -5503,6 +5504,7 @@ impl Workspace {
         side: PanelSide,
         header: PanelHeader,
         tokens: &TokenPalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         if let Some(bar) = &self.path_bar
@@ -5523,6 +5525,13 @@ impl Workspace {
         let on_edit: crate::path_bar::EditHandler = Rc::new(move |window, cx| {
             let _ = weak.update(cx, |this, cx| this.open_path_bar(side, window, cx));
         });
+        // The table is as wide as the header, and measured in every view.
+        // Before the first frame half the window will do.
+        let width = header
+            .width
+            .unwrap_or_else(|| f32::from(window.viewport_size().width) / 2.);
+        // `panel_chrome`'s `px_2`.
+        let available = width - f32::from(window.rem_size());
         crate::path_bar::breadcrumb_header(
             side,
             header.location,
@@ -5530,6 +5539,8 @@ impl Workspace {
             tokens,
             on_segment,
             on_edit,
+            available,
+            window,
         )
         .into_any_element()
     }
@@ -6049,8 +6060,8 @@ impl Workspace {
         let active_side = self.active_side(cx);
         let left_active = active_side == PanelSide::Left;
         let right_active = active_side == PanelSide::Right;
-        let left_header = self.panel_header(PanelSide::Left, left_dir, tokens, cx);
-        let right_header = self.panel_header(PanelSide::Right, right_dir, tokens, cx);
+        let left_header = self.panel_header(PanelSide::Left, left_dir, tokens, window, cx);
+        let right_header = self.panel_header(PanelSide::Right, right_dir, tokens, window, cx);
 
         let left_content = match self.quick_view_on(PanelSide::Left) {
             Some(viewer) => {
@@ -7754,7 +7765,7 @@ fn panel_chrome(
                 .w_full()
                 .px_2()
                 .py_1()
-                .text_size(px(11.))
+                .text_size(px(crate::path_bar::HEADER_TEXT_SIZE))
                 .text_color(tokens.color.header_fg)
                 .bg(tokens.color.header_bg)
                 .border_b_1()
@@ -7796,6 +7807,7 @@ fn panel_header_footer(panel: &Entity<Panel>, cx: &App) -> (PanelHeader, SharedS
             }
             file_table::FedKind::Branch => SharedString::from(table.branch_header_text()),
         }),
+        width: table.responsive_seed(cx),
     };
     let footer = panel_footer_text(table, cx);
     (header, footer)
@@ -7806,6 +7818,8 @@ fn panel_header_footer(panel: &Entity<Panel>, cx: &App) -> (PanelHeader, SharedS
 struct PanelHeader {
     location: PanelLocation,
     fed: Option<SharedString>,
+    /// The panel's width, once it is measured.
+    width: Option<f32>,
 }
 
 /// Wraps a real [`Panel`] (T-4.3.2 -- both sides, now that the right panel
@@ -8758,6 +8772,86 @@ mod tests {
         });
     }
 
+    /// The cursor row's fill is a layer of its own over the whole row, so the
+    /// row's hover background never ends up behind the cursor's text.
+    #[gpui::test]
+    fn the_cursor_fill_covers_a_hovered_row(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let fill = |vcx: &mut VisualTestContext| {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                vcx.debug_bounds("file-table-cursor-fill")
+                    .expect("the active panel's cursor is filled")
+            };
+            let before = fill(vcx);
+            vcx.simulate_mouse_move(before.center(), None, gpui::Modifiers::none());
+            assert_eq!(fill(vcx), before);
+            let panel = vcx.debug_bounds("workspace-left-panel").unwrap();
+            assert!(before.size.width >= panel.size.width - px(4.), "{before:?}");
+        });
+    }
+
+    /// The current folder and the pencil stay inside the panel, however long
+    /// the path or the folder's own name.
+    #[gpui::test]
+    fn the_path_bar_shows_the_current_folder_in_a_narrow_window(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let deep = root
+                .path()
+                .join("one-folder/another-folder/a-third-folder/last");
+            let long = root.path().join("a-very-long-folder-name-".repeat(6));
+            for dir in [&deep, &long] {
+                std::fs::create_dir_all(dir).unwrap();
+                focus_left_panel_at(&workspace, vcx, dir);
+                for width in [640., 1200.] {
+                    vcx.simulate_resize(gpui::size(px(width), px(420.)));
+                    for _ in 0..3 {
+                        vcx.run_until_parked();
+                        let _ = vcx.update(|window, cx| window.draw(cx));
+                    }
+                    let panel = vcx.debug_bounds("workspace-left-panel").unwrap();
+                    let last = vcx.debug_bounds("crumb-left-last").unwrap();
+                    let pencil = vcx.debug_bounds("path-bar-edit-left").unwrap();
+                    assert!(last.size.width > px(20.), "{last:?}");
+                    assert!(last.left() >= panel.left() && last.right() <= pencil.left());
+                    assert!(pencil.right() <= panel.right(), "{pencil:?} {panel:?}");
+                }
+            }
+        });
+    }
+
+    /// Attr has no key, and its header can be left out for want of room.
+    #[gpui::test]
+    fn the_palette_sorts_by_attributes(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            focus_left_panel(&workspace, vcx);
+            run_palette_entry(&workspace, vcx, "sort.by_attributes");
+            assert_eq!(
+                table.read_with(vcx, |t, cx| t.sort_state(cx)),
+                (duet_index::SortColumn::Attributes, true)
+            );
+        });
+    }
+
+    const LONG_NAME: &str = "IMG_20251224_a_long_day_out.jpeg";
+
+    /// How [`LONG_NAME`] is drawn, if it is cut in the middle.
+    fn drawn_name(vcx: &mut VisualTestContext) -> Option<String> {
+        let len = LONG_NAME.len();
+        (1..len)
+            .flat_map(|head| (head + 1..len).map(move |tail| (head, tail)))
+            .map(|(head, tail)| format!("{}\u{2026}{}", &LONG_NAME[..head], &LONG_NAME[tail..]))
+            .find(|name| {
+                let selector = format!("file-text-{name}").leak();
+                vcx.debug_bounds(selector).is_some()
+            })
+    }
+
     /// The smallest window (640 px) and a wide one: Name has its room, and
     /// nothing in the two bottom lines is drawn in part or runs together.
     #[gpui::test]
@@ -8796,15 +8890,22 @@ mod tests {
                 shown.len()
             };
 
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(LONG_NAME), "x").unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+
             let wide = resize(vcx, 1200.);
             let names: Vec<&str> = wide.iter().map(|(key, _)| *key).collect();
             assert_eq!(names, ["name", "size", "modified"]);
             assert_eq!(whole_keys(vcx, 1200.), 12);
+            assert_eq!(drawn_name(vcx), None, "whole, or not here");
 
             let narrow = resize(vcx, 640.);
             let names: Vec<&str> = narrow.iter().map(|(key, _)| *key).collect();
             assert_eq!(names, ["name", "size"]);
             assert!(narrow[0].1 >= crate::columns::NAME_ROOM, "{narrow:?}");
+            let name = drawn_name(vcx).expect("cut, with an ellipsis");
+            assert!(name.ends_with("t.jpeg"), "{name}");
             let shown = whole_keys(vcx, 640.);
             assert!((6..12).contains(&shown), "{shown}");
             let status = vcx.debug_bounds("status-bar-status").unwrap();

@@ -1651,9 +1651,12 @@ Name keeps 160 px. In a panel too narrow for that and the rest, Modified is
 drawn narrower, then columns are left out: Attr, Ext, Modified, Size. The
 columns and widths the user set are kept, and come back with the room. The
 header menu says "(no room)" beside a column left out. While the listing is
-sorted by such a column, no arrow shows it. Dragging
-Modified wider than there is room for snaps it back; dragging another column
-wider takes the room from Modified.
+sorted by such a column, no arrow shows it. A
+column can't be dragged so wide that another, or itself, would have to be
+left out.
+
+A name too long for its column keeps its extension and the end of its stem.
+In the Thumbnails view and the search dialog's list it does not yet.
 
 At the bottom of a narrow window the theme's name and the last function
 keys are left out; the keys work all the same.
