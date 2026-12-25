@@ -45,15 +45,22 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Whether a password can be tried on file `f`.
+fn cheap(info: &Info, f: usize) -> bool {
+    let f = &info.files[f];
+    f.offset.saturating_add(f.size) <= PASSWORD_TRIAL
+}
+
 impl SevenZFormat {
     /// The file to try a password on before reading from `block`: one of
     /// its own if that is cheap (blocks may have different passwords), else
     /// the archive's cheapest.
     fn trial_for(info: &Info, block: usize) -> Option<usize> {
-        let cheap = |&f: &usize| {
-            let f = &info.files[f];
-            f.offset + f.size <= PASSWORD_TRIAL
-        };
+        Self::own_trial(info, block).or_else(|| info.trial.filter(|&f| cheap(info, f)))
+    }
+
+    /// A cheap file with a checksum in `block`.
+    pub(super) fn own_trial(info: &Info, block: usize) -> Option<usize> {
         let first = info.archive.stream_map.block_first_file_index[block];
         info.files[first..]
             .iter()
@@ -61,8 +68,32 @@ impl SevenZFormat {
             .take_while(|f| f.block.is_none_or(|b| b as usize == block))
             .position(|f| f.crc.is_some() && f.size > 0)
             .map(|i| first + i)
-            .filter(cheap)
-            .or_else(|| info.trial.filter(cheap))
+            .filter(|&f| cheap(info, f))
+    }
+
+    /// Whether `key` opens file `trial`.
+    async fn fits(
+        src: &MountSource,
+        state: &SevenZState,
+        info: &Arc<Info>,
+        key: &Key,
+        trial: usize,
+    ) -> Result<bool> {
+        let ctx = Ctx {
+            src: src.clone(),
+            info: info.clone(),
+            shared: state.shared.clone(),
+            handle: Handle::current(),
+            key: Some(key.clone()),
+        };
+        // Dropped with this future.
+        let guard = CancelOnDrop(Arc::default());
+        let cancel = guard.0.clone();
+        ctx.handle
+            .clone()
+            .spawn_blocking(move || Self::try_password(&ctx, trial, &cancel))
+            .await
+            .map_err(|e| fatal(format!("checking the password failed: {e}")))?
     }
 
     /// Unpacks file `trial` with the context's password. Blocking.
@@ -92,11 +123,13 @@ impl SevenZFormat {
     }
 
     /// The password for reading from `block`, tried out if that is cheap.
+    /// `proven`: it has to be, in that very block.
     pub(super) async fn unlock(
         src: &MountSource,
         state: &SevenZState,
         info: &Arc<Info>,
         block: usize,
+        proven: bool,
     ) -> Result<Key> {
         let needs = || {
             Box::new(VfsError::new(
@@ -116,6 +149,13 @@ impl SevenZFormat {
                 break;
             };
             if let Some(key) = known.as_ref().filter(|k| k.used.serial == secret.serial()) {
+                if proven
+                    && !key.proven_in(block)
+                    && let Some(trial) = Self::own_trial(info, block)
+                    && !Self::fits(src, state, info, key, trial).await?
+                {
+                    continue;
+                }
                 return Ok(key.clone());
             }
             let Some(password) = utf16(&secret) else {
@@ -131,26 +171,10 @@ impl SevenZFormat {
                 proven: Arc::default(),
             };
             drop(secret);
-            if let Some(trial) = Self::trial_for(info, block) {
-                let ctx = Ctx {
-                    src: src.clone(),
-                    info: info.clone(),
-                    shared: state.shared.clone(),
-                    handle: Handle::current(),
-                    key: Some(key.clone()),
-                };
-                let guard = CancelOnDrop(Arc::default());
-                let cancel = guard.0.clone();
-                let good = ctx
-                    .handle
-                    .clone()
-                    .spawn_blocking(move || Self::try_password(&ctx, trial, &cancel))
-                    .await
-                    .map_err(|e| fatal(format!("checking the password failed: {e}")))??;
-                drop(guard);
-                if !good {
-                    continue;
-                }
+            if let Some(trial) = Self::trial_for(info, block)
+                && !Self::fits(src, state, info, &key, trial).await?
+            {
+                continue;
             }
             *known = Some(key.clone());
             return Ok(key);

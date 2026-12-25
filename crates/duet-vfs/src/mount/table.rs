@@ -677,6 +677,8 @@ impl MountTable {
     ///   cancelled open is `Retryable`).
     /// - `Space` — the container had to be copied locally and does not fit
     ///   the spill budget or the free space.
+    /// - `Memory` — the provider has no memory left for the container (an
+    ///   archive's list of files, say); the message says what helps.
     pub async fn mount_with(
         &self,
         id: &MountId,

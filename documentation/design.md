@@ -501,7 +501,7 @@ The most safety-critical component. Structure: **plan → execute → journal**.
 
 **Progress.** Updated on a 100 ms timer sampling atomic counters — decoupled from I/O chunk size so throughput never distorts the refresh rate. ETA uses an exponentially-weighted moving average with separate small-file and large-file regimes, because a naive average lies badly on mixed sets.
 
-**Error taxonomy.** Every failure is classified as `Retryable` (EINTR, EAGAIN, transient network), `Permission` (→ offer FR-OPS-13 elevation), `Space` (ENOSPC/EDQUOT → pause the whole queue, not just the job), `NotFound`, `Conflict`, or `Fatal`. Retryable errors get bounded exponential backoff. The job never dies silently: it ends `Completed`, `CompletedWithSkips`, `Cancelled`, or `Failed`, always with a report.
+**Error taxonomy.** Every failure is classified as `Retryable` (EINTR, EAGAIN, transient network), `Permission` (→ offer FR-OPS-13 elevation), `Space` (ENOSPC/EDQUOT → pause the whole queue, not just the job), `NotFound`, `Conflict`, or `Fatal`. *(Added with the archives:* `Memory` *— Duet's own limits for reading archives leave no room; shown with its message, not retried.)* Retryable errors get bounded exponential backoff. The job never dies silently: it ends `Completed`, `CompletedWithSkips`, `Cancelled`, or `Failed`, always with a report.
 
 ### 9.4 `duet-commands` — commands and keymap
 

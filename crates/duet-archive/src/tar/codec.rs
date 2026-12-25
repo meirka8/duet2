@@ -25,7 +25,10 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use duet_vfs::mount::BlockingSource;
+
 use crate::solid::budget::MemBudget;
+use crate::solid::source::Caller;
 use crate::solid::spill::TailRing;
 
 /// The codec of a tar stream, by its magic bytes.
@@ -174,6 +177,30 @@ impl<R: Read + Seek> Windowed<R> {
             window,
             pos: 0,
         })
+    }
+}
+
+/// The container while it is parsed, which knows whether anybody still waits
+/// ([`BlockingSource::cancel_probe`]).
+pub trait Awaited {
+    fn abandoned(&self) -> Box<dyn Fn() -> bool + Send + Sync>;
+}
+
+impl Awaited for BlockingSource {
+    fn abandoned(&self) -> Box<dyn Fn() -> bool + Send + Sync> {
+        Box::new(self.cancel_probe())
+    }
+}
+
+impl<R: Awaited> Awaited for &mut R {
+    fn abandoned(&self) -> Box<dyn Fn() -> bool + Send + Sync> {
+        (**self).abandoned()
+    }
+}
+
+impl<R: Awaited> Awaited for Windowed<R> {
+    fn abandoned(&self) -> Box<dyn Fn() -> bool + Send + Sync> {
+        self.inner.abandoned()
     }
 }
 
@@ -551,13 +578,14 @@ pub trait Source: Read + Seek + Send {}
 impl<T: Read + Seek + Send> Source for T {}
 
 /// A decoder for the indexing pass from the start of `input`, recording
-/// checkpoints into `rec`.
+/// checkpoints into `rec` and charging its windows to `budget`.
 pub fn indexer<'a, R: Read + Send + 'a>(
     codec: Codec,
     input: R,
     rec: &'a mut Recorder,
+    budget: Option<Arc<MemBudget>>,
 ) -> io::Result<Box<dyn Decode + 'a>> {
-    let _ = &rec;
+    let _ = (&rec, &budget);
     match codec {
         Codec::Plain => Err(io::Error::other("the plain codec is not decoded")),
         #[cfg(feature = "tar-gz")]
@@ -566,21 +594,20 @@ pub fn indexer<'a, R: Read + Send + 'a>(
             Some(rec),
         )?)),
         #[cfg(feature = "tar-zstd")]
-        Codec::Zstd => Ok(Box::new(super::zst::Zst::new(
-            InBuf::new(input, 0),
-            Some(rec),
-        )?)),
+        Codec::Zstd => Ok(Box::new(
+            super::zst::Zst::new(InBuf::new(input, 0), Some(rec))?
+                .with_budget(budget, Caller::default()),
+        )),
         #[cfg(feature = "tar-bz2")]
         Codec::Bzip2 => Ok(Box::new(super::bz2::Bz2::new(
             InBuf::new(input, 0),
             Some(rec),
         ))),
         #[cfg(feature = "tar-xz")]
-        Codec::Xz => Ok(Box::new(super::xz::Xz::new(
-            InBuf::new(input, 0),
-            Some(rec),
-            None,
-        ))),
+        Codec::Xz => Ok(Box::new(
+            super::xz::Xz::new(InBuf::new(input, 0), Some(rec), None)
+                .with_budget(budget, Caller::default()),
+        )),
         #[allow(unreachable_patterns)]
         other => {
             let _ = input;
@@ -590,14 +617,15 @@ pub fn indexer<'a, R: Read + Send + 'a>(
 }
 
 /// A decoder for member reads, starting at checkpoint `cp` of `index`,
-/// over `input` (the container; it is positioned here).
+/// over `input` (the container; it is positioned here), for `caller`.
 pub fn reader(
     index: &SeekIndex,
     cp: &Checkpoint,
     mut input: Box<dyn Source>,
     budget: Option<Arc<MemBudget>>,
+    caller: Caller,
 ) -> io::Result<Box<dyn Decode>> {
-    let _ = &budget;
+    let _ = (&budget, &caller);
     input.seek(SeekFrom::Start(cp.input))?;
     match index.codec {
         Codec::Plain => Ok(Box::new(PlainDecode { inner: input })),
@@ -608,7 +636,7 @@ pub fn reader(
         )?)),
         #[cfg(feature = "tar-zstd")]
         Codec::Zstd => Ok(Box::new(
-            super::zst::Zst::new(InBuf::new(input, cp.input), None)?.with_budget(budget),
+            super::zst::Zst::new(InBuf::new(input, cp.input), None)?.with_budget(budget, caller),
         )),
         #[cfg(feature = "tar-bz2")]
         Codec::Bzip2 => Ok(Box::new(super::bz2::Bz2::new(
@@ -617,7 +645,8 @@ pub fn reader(
         ))),
         #[cfg(feature = "tar-xz")]
         Codec::Xz => Ok(Box::new(
-            super::xz::Xz::resume(InBuf::new(input, cp.input), &cp.restart).with_budget(budget),
+            super::xz::Xz::resume(InBuf::new(input, cp.input), &cp.restart)
+                .with_budget(budget, caller),
         )),
         #[allow(unreachable_patterns)]
         other => Err(unsupported(other)),
@@ -684,6 +713,63 @@ mod tests {
         assert_eq!(Codec::detect(&[0x50, 0x2a, 0x4d, 0x18]), Codec::Zstd);
         assert_eq!(Codec::detect(b"ustar"), Codec::Plain);
         assert_eq!(Codec::detect(b""), Codec::Plain);
+    }
+
+    #[cfg(all(feature = "tar-xz", feature = "tar-zstd"))]
+    #[test]
+    fn reading_the_list_charges_its_windows_and_can_be_cancelled() {
+        use std::io::Write;
+        let data = vec![7u8; 3 << 20];
+        let mut w =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(0)).unwrap();
+        w.write_all(&data).unwrap();
+        let xz = w.finish().unwrap();
+        let zst = zstd::encode_all(&data[..], 1).unwrap();
+        for (codec, bytes) in [(Codec::Xz, xz), (Codec::Zstd, zst)] {
+            let mut out = [0u8; 1000];
+            let mut rec = Recorder::default();
+            let budget = MemBudget::new(1 << 30);
+            let mut d = indexer(codec, &bytes[..], &mut rec, Some(budget.clone())).unwrap();
+            assert!(d.decode(&mut out).unwrap() > 0);
+            assert!(budget.used() >= 100_000, "{codec:?}: {}", budget.used());
+            drop(d);
+            assert_eq!(budget.used(), 0);
+            // Nothing is free, and nobody waits any more.
+            let budget = MemBudget::new(1);
+            let _held = budget.charge(1, None).unwrap();
+            budget.set_cancelled(|| true);
+            let mut rec = Recorder::default();
+            let mut d = indexer(codec, &bytes[..], &mut rec, Some(budget)).unwrap();
+            assert!(d.decode(&mut out).is_err());
+        }
+    }
+
+    /// A reader that is gone does not wait for memory, nor end anybody's
+    /// decoder for it.
+    #[cfg(all(feature = "tar-xz", feature = "tar-zstd"))]
+    #[test]
+    fn a_reader_that_is_gone_waits_for_no_memory() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicBool;
+        let mut w =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(0)).unwrap();
+        w.write_all(b"data").unwrap();
+        let xz = w.finish().unwrap();
+        let zst = zstd::encode_all(&b"data"[..], 1).unwrap();
+        for (codec, bytes) in [(Codec::Xz, xz), (Codec::Zstd, zst)] {
+            let budget = MemBudget::new(1);
+            let _held = budget.charge(1, None).unwrap();
+            budget.set_reclaimer(|_| panic!("nothing is to be ended"));
+            let mut rec = Recorder::default();
+            rec.offer(0, 0, || Restart::Fresh);
+            let index = rec.finish(codec, 4);
+            let caller = Caller::default();
+            caller.set(&Arc::new(AtomicBool::new(true)));
+            let input = Box::new(io::Cursor::new(bytes));
+            let mut d = reader(&index, &index.points[0], input, Some(budget), caller).unwrap();
+            let e = d.decode(&mut [0u8; 4]).unwrap_err();
+            assert!(e.to_string().contains("abandoned"), "{codec:?}: {e}");
+        }
     }
 
     #[test]

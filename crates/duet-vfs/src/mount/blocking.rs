@@ -170,6 +170,18 @@ impl BlockingSource {
         Box::new(VfsError::from_io(e))
     }
 
+    /// Tells whether anybody still waits for the parse: for work between
+    /// two reads that takes long. Every read checks by itself.
+    pub fn cancel_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (cancel, abandoned) = (self.cancel.clone(), self.abandoned.clone());
+        move || cancel.is_cancelled() || abandoned.load(Ordering::SeqCst)
+    }
+
+    /// The error of an open that was cancelled, as every read gives it.
+    pub fn cancelled_error() -> Box<VfsError> {
+        Self::io_error(io::Error::other(Cancelled))
+    }
+
     fn check(&self) -> io::Result<()> {
         if !IN_RUN.with(|f| f.get()) {
             return Err(io::Error::other(

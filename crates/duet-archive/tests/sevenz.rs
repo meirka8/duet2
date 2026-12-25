@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use common::*;
-use duet_archive::sevenz::{MIN_CHARGE, SevenZFormat};
+use duet_archive::sevenz::{MAX_CODERS, MIN_CHARGE, SevenZFormat};
 use duet_archive::zip::WrongPasswordOrDamaged;
 use duet_archive::{ArchiveFormat, ArchiveLimits, Formats, RejectReason};
 use duet_types::{Caps, EntryKind, ErrorKind, MountId, Timestamp, UnixPathBuf, VPath, VfsError};
@@ -485,13 +485,25 @@ async fn the_decoder_budget_bounds_how_many_there_are() {
 }
 
 #[tokio::test]
+async fn only_the_decoder_asked_for_is_ended() {
+    let raw = Raw::new(&solid(&many(2, 1000))).await;
+    raw.read(&many(2, 1000)[0].0).await;
+    let used = raw.state.decoder_memory().used();
+    assert_eq!((raw.state.idle_decoders(), used), (1, MIN_CHARGE));
+    assert!(!raw.state.evict_one(&|_| false));
+    assert_eq!(raw.state.idle_decoders(), 1);
+    assert!(raw.state.evict_one(&|n| n == used));
+    assert_eq!(raw.state.idle_decoders(), 0);
+    assert_eq!(raw.state.decoder_memory().used(), 0);
+}
+
+#[tokio::test]
 async fn links_beyond_the_budget_are_hidden() {
     // A zstd block counts 130 MiB: two of them are over it.
     let zstd = |n: &str| {
         let mut b = B::copy(vec![E::link(n, "x")]);
-        b.packed = zstd::encode_all(&b"x"[..], 1).unwrap();
-        b.id = vec![4, 0xf7, 0x11, 1];
-        b.props = vec![1, 5, 1, 0, 0];
+        b.packed = empty_frames(0, b"x");
+        (b.id, b.props) = zstd_coder();
         b
     };
     let long = "y".repeat(5000);
@@ -563,6 +575,16 @@ async fn encrypted_members_ask_for_the_password_when_read() {
     assert_eq!(e.kind(), ErrorKind::NeedsPassword, "not kept elsewhere");
 }
 
+/// BCJ2 with encryption: eight coders, four of them AES, all with one key.
+#[tokio::test]
+async fn the_longest_chain_7zip_makes_opens() {
+    let bytes = fixture("bcj2_names.7z");
+    let raw = encrypted_raw(&bytes, &counting("fixture")).await;
+    for (path, want) in expected().into_iter().filter(|(p, _)| p.is_ascii()) {
+        assert!(raw.read(path).await == want, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn encrypted_names_need_the_password_to_mount() {
     let w = put(&fixture("names.7z"));
@@ -594,24 +616,346 @@ async fn encrypted_names_need_the_password_to_mount() {
 }
 
 /// A table of contents behind AES and a method Duet has no decoder for:
-/// that stands in the open, so the password is not to blame.
+/// that stands in the open, so no password is asked for.
 #[tokio::test]
 async fn an_unsupported_method_under_encrypted_names_is_not_a_wrong_password() {
-    let packed = [0u8; 32];
-    // Packed stream; one block of Deflate behind AES (2^6 rounds, no salt);
-    // its two sizes.
-    let mut h = vec![0x17, 0x06, 0, 1, 0x09, 32, 0, 0x07, 0x0b, 1, 0];
-    h.extend([2, 0x03, 4, 1, 8, 0x24, 6, 0xf1, 7, 1, 2, 6, 0, 0, 1]);
-    h.extend([0x0c, 40, 32, 0, 0]);
-    let bytes = container(&packed, &h);
-    assert_eq!(index_error(&bytes).await.kind(), ErrorKind::NeedsPassword);
+    let mut b = aes("pw", vec![E::file("x", [0u8; 32])]);
+    b.then = vec![(vec![4, 1, 8], Vec::new())];
     let secrets = counting("pw");
-    let src = raw_source(&bytes, Some(secrets.clone()));
+    let src = raw_source(&packed_header(&b, 32, None), Some(secrets.clone()));
     let e = index(&src, ArchiveLimits::DEFAULT).await;
     let e = e.map(|_| ()).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
-    assert!(e.message().contains("support"), "{e}");
-    assert_eq!(secrets.asked.load(Ordering::Relaxed), 1);
+    assert!(e.message().to_lowercase().contains("deflate"), "{e}");
+    assert_eq!(secrets.asked.load(Ordering::Relaxed), 0);
+}
+
+/// What a password makes of a table of contents that has no checksum may
+/// look like anything, also like one Duet does not support.
+#[tokio::test]
+async fn noise_that_looks_unsupported_is_a_wrong_password() {
+    // One file, whose times are "in an external stream".
+    let table = [1u8, 5, 1, 0x14, 2, 1, 1, 0, 0];
+    let b = aes("wrong", vec![E::file("x", table)]);
+    for (crc, kind, rejected) in [
+        (None, ErrorKind::BadPassword, 1),
+        // With one, it is known to be right.
+        (Some(crc32fast::hash(&table)), ErrorKind::Fatal, 0),
+        (Some(1), ErrorKind::BadPassword, 1),
+    ] {
+        let secrets = counting("wrong");
+        let bytes = packed_header(&b, table.len() as u64, crc);
+        let src = raw_source(&bytes, Some(secrets.clone()));
+        let e = index(&src, ArchiveLimits::DEFAULT).await;
+        let e = e.map(|_| ()).unwrap_err();
+        assert_eq!(e.kind(), kind, "{e}");
+        assert_eq!(e.message().contains("support"), kind == ErrorKind::Fatal);
+        assert_eq!(secrets.rejected.load(Ordering::Relaxed), rejected);
+        let again = index(&src, ArchiveLimits::DEFAULT).await;
+        let again = again.map(|_| ()).unwrap_err().kind();
+        assert_eq!(again == ErrorKind::NeedsPassword, rejected == 1);
+    }
+}
+
+#[tokio::test]
+async fn a_packed_table_opens_with_and_without_a_checksum() {
+    let table = sevenz_support::header(&[B::copy(vec![E::file("a", "12345")])]);
+    for crc in [None, Some(crc32fast::hash(&table))] {
+        // The member's data does not matter: it is where the table is.
+        let b = aes("pw", vec![E::file("x", table.clone())]);
+        let bytes = packed_header(&b, table.len() as u64, crc);
+        let src = raw_source(&bytes, Some(counting("pw")));
+        let i = index(&src, ArchiveLimits::DEFAULT).await.unwrap();
+        assert!(i.lookup(&UnixPathBuf::new("/a").unwrap(), true).is_ok());
+        assert!(i.is_confidential());
+    }
+    // One whose place the writer never noted.
+    let mut bytes = sevenz(&[B::copy(vec![E::file("a", "12345")])]);
+    bytes[8..32].fill(0);
+    assert_eq!(Raw::new(&bytes).await.read("a").await, b"12345");
+    let mut bytes = fixture("solid.7z");
+    bytes[8..32].fill(0);
+    assert!(Raw::new(&bytes).await.read("a.txt").await == expected()[0].1);
+}
+
+/// The parser goes over all files for each property, and cannot be stopped.
+#[tokio::test]
+async fn a_large_table_that_repeats_itself_is_refused() {
+    let names = |i| E::file(&format!("{i:05}{}", "n".repeat(60)), "");
+    let table = sevenz_support::header(&[B::copy((0..10_000).map(names).collect())]);
+    assert!(table.len() > 1 << 20);
+    let raw = Raw::new(&container(b"", &table)).await;
+    assert_eq!(raw.index.member_count(), 10_000);
+    // Times, for none of the files, twice.
+    let mut times = vec![0x14, 0xff];
+    times.extend((2 + 10_000u64 / 8).to_le_bytes());
+    times.resize(times.len() + 2 + 10_000 / 8, 0);
+    let table = [&table[..table.len() - 2], &times, &times, &[0, 0]].concat();
+    let e = index_error(&container(b"", &table)).await;
+    assert!(e.message().contains("damaged"), "{e}");
+}
+
+fn deltas(n: usize) -> Vec<Coder> {
+    vec![(DELTA.to_vec(), vec![0]); n]
+}
+
+#[tokio::test]
+async fn long_chains_of_methods_are_refused() {
+    // Eight is what 7-Zip itself gets to.
+    let mut b = B::lzma2(vec![E::file("a", "12345"), E::link("l", "a")]);
+    b.then = deltas(MAX_CODERS - 1);
+    let raw = Raw::new(&sevenz(std::slice::from_ref(&b))).await;
+    assert_eq!(raw.state.decoders_started(), 0);
+    // (The file's own data was not made for those filters.)
+    assert!(raw.try_read("a").await.is_err());
+    assert_eq!(raw.state.decoders_started(), 1);
+
+    b.then = deltas(MAX_CODERS);
+    let raw = Raw::new(&sevenz(std::slice::from_ref(&b))).await;
+    assert_eq!(raw.index.rejected_total(), 1, "the link");
+    let e = raw.try_open("a").await.err().unwrap();
+    assert!(e.message().contains("9 methods in a row"), "{e}");
+
+    let e = index_error(&packed_header(&b, 100, None)).await;
+    assert!(e.message().contains("9 methods in a row"), "{e}");
+}
+
+const ZSTD: &[u8] = &[4, 0xf7, 0x11, 1];
+const BZIP2: &[u8] = &[4, 2, 2];
+
+fn zstd_coder() -> Coder {
+    (ZSTD.to_vec(), vec![1, 5, 1, 0, 0])
+}
+
+/// `n` zstd frames with nothing in them, then `data`.
+fn empty_frames(n: usize, data: &[u8]) -> Vec<u8> {
+    let mut all = zstd::encode_all(&b""[..], 1).unwrap().repeat(n);
+    all.extend(zstd::encode_all(data, 1).unwrap());
+    all
+}
+
+/// LZMA2 at its worst: four bytes for one.
+fn one_byte_chunks(data: &[u8]) -> Vec<u8> {
+    let mut all: Vec<u8> = data.iter().flat_map(|&b| [2, 0, 0, b]).collect();
+    // The first one resets the dictionary.
+    all[0] = 1;
+    all.push(0);
+    all
+}
+
+/// A decoder in the middle of a chain cannot be stopped from outside, so
+/// none that may take in much for little is fed by another.
+#[tokio::test]
+async fn data_compressed_twice_is_refused() {
+    let entries = || vec![E::file("a", "12345"), E::link("l", "a")];
+    let lzma2_coder = || {
+        let b = B::lzma2(Vec::new());
+        (b.id, b.props)
+    };
+    let named = |id: &[u8], props: &[u8]| (id.to_vec(), props.to_vec());
+    let filter = || deltas(1).remove(0);
+    let chain = |packed: Vec<u8>, coders: Vec<Coder>| {
+        let mut b = B::copy(entries());
+        b.packed = packed;
+        ((b.id, b.props), b.then) = (coders[0].clone(), coders[1..].to_vec());
+        b
+    };
+    // LZMA2, LZMA2, zstd: some MiB of nothing from a few hundred bytes.
+    let nothing = lzma2(&lzma2(&empty_frames(300_000, b"12345a")));
+    let mut all = vec![(
+        chain(nothing, vec![lzma2_coder(), lzma2_coder(), zstd_coder()]),
+        "zstd and then with LZMA2",
+    )];
+    // LZMA2 six times: 4 KiB of padding is 16 MiB on the way.
+    let mut tower = one_byte_chunks(&[&b"12345a"[..], &[0; 4096]].concat());
+    (0..3).for_each(|_| tower = one_byte_chunks(&tower));
+    let tower = lzma2(&lzma2(&tower));
+    let mut tower = chain(tower, vec![lzma2_coder(); 6]);
+    // A large size, and enough data for the limit on the ratio to let it by.
+    tower.entries.push(E::file("padding", vec![0; 64 << 20]));
+    tower.packed.resize(100_000, 0);
+    all.push((tower, "LZMA2 and then with LZMA2"));
+    // Any two, with or without something in between.
+    let lzma = named(&[3, 1, 1], &[0x5d, 0, 0, 1, 0]);
+    let ppmd = named(&[3, 4, 1], &[6, 0, 0, 1, 0]);
+    let bzip2 = named(BZIP2, &[]);
+    for (first, second, names) in [
+        (&lzma, &ppmd, "LZMA and then with PPMd"),
+        (&ppmd, &bzip2, "PPMd and then with BZip2"),
+        (&bzip2, &lzma, "BZip2 and then with LZMA"),
+    ] {
+        for coders in [
+            vec![second.clone(), first.clone()],
+            vec![second.clone(), filter(), filter(), first.clone()],
+        ] {
+            all.push((chain(vec![0; 100], coders), names));
+        }
+    }
+    for (b, names) in all {
+        let raw = Raw::new(&sevenz(std::slice::from_ref(&b))).await;
+        assert_eq!(raw.index.rejected_total(), 1, "the link");
+        let e = raw.try_open("a").await.err().unwrap();
+        assert!(e.message().contains(names), "{e}");
+        assert_eq!(raw.state.decoders_started(), 0);
+        // As a table of contents, whatever size it claims.
+        for size in [100, 1 << 30] {
+            let e = index_error(&packed_header(&b, size, None)).await;
+            assert!(e.message().contains(names), "{e}");
+        }
+    }
+
+    // The other way round it is an ordinary filter.
+    let data = pattern(100_000, 3);
+    let mut last = 0u8;
+    let deltas_of: Vec<u8> = data
+        .iter()
+        .map(|&x| x.wrapping_sub(std::mem::replace(&mut last, x)))
+        .collect();
+    let mut b = B::copy(vec![E::file("a", data.clone())]);
+    (b.id, b.props) = zstd_coder();
+    b.packed = empty_frames(3, &deltas_of);
+    b.then = deltas(1);
+    let raw = Raw::new(&sevenz(&[b])).await;
+    assert!(raw.read("a").await == data);
+}
+
+/// A decoder can be given any amount of nothing by the file itself too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_read_stops_though_nothing_is_unpacked() {
+    let mut b = B::copy(vec![E::file("a", "data")]);
+    (b.id, b.props) = zstd_coder();
+    // Some 90 MiB.
+    b.packed = empty_frames(10_000_000, b"data");
+    let bytes = sevenz(&[b]);
+    let mem = MemFs::new();
+    mem.put("/t.7z", &bytes);
+    let live = Arc::new(Mutex::new(Live {
+        bytes,
+        fault: None,
+        stall: None,
+        given: 0,
+    }));
+    let mut src = source(mem.clone(), "/t.7z", "sevenz");
+    src.fs = Arc::new(LiveFs {
+        inner: mem,
+        live: live.clone(),
+    });
+    let raw = Raw::of(src, SevenZFormat::default()).await;
+    live.lock().unwrap().given = 0;
+    let given = || live.lock().unwrap().given;
+    let memory = raw.state.decoder_memory();
+    let mut r = raw.open("a").await;
+    {
+        let mut buf = [0u8; 4];
+        let read = r.read(&mut buf);
+        tokio::pin!(read);
+        while given() < 2 << 20 {
+            assert!(pending(read.as_mut()).await, "it was to take longer");
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(memory.used() > 0);
+    drop(r);
+    let (at, begun) = (given(), std::time::Instant::now());
+    while memory.used() > 0 {
+        assert!(begun.elapsed() < std::time::Duration::from_secs(20));
+        tokio::task::yield_now().await;
+    }
+    println!("given back after {:?}", begun.elapsed());
+    // Eight reads of 128 KiB, and what was under way.
+    assert!(given() - at <= 10 << 17, "{} more bytes", given() - at);
+    assert_eq!(raw.state.decoded_bytes(), 0);
+}
+
+#[tokio::test]
+async fn one_key_per_block() {
+    let secrets = counting("pw");
+    let one = aes("pw", vec![E::file("a", "0123456789abcdef")]);
+    for (props, ok) in [
+        (one.props.clone(), true),
+        // Another work factor; another salt.
+        (vec![one.props[0] ^ 1], false),
+        (vec![one.props[0] | 0x80, one.props[1], 7], false),
+    ] {
+        let mut b = one.clone();
+        let mut p = one.props.clone();
+        p.splice(..props.len().min(2), props.iter().take(2).copied());
+        if props.len() == 3 {
+            p.insert(2, props[2]);
+        }
+        b.then = vec![(AES.to_vec(), p)];
+        let raw = encrypted_raw(&sevenz(&[b.clone()]), &secrets).await;
+        let e = raw.try_open("a").await.err().unwrap();
+        let several = e.message().contains("several keys");
+        assert_eq!(several, !ok, "{e}");
+        // Only then is the password asked for, and does not fit.
+        assert_eq!(e.kind() == ErrorKind::BadPassword, ok, "{e}");
+        let e = index_error(&packed_header(&b, 16, None)).await;
+        assert_eq!(e.kind() == ErrorKind::NeedsPassword, ok, "{e}");
+    }
+}
+
+#[tokio::test]
+async fn an_encrypted_file_without_a_checksum_needs_a_proven_password() {
+    let mut loose = E::file("loose", "no checksum here");
+    loose.unchecked = true;
+    // Alone: nothing can prove a password.
+    let secrets = counting("pw");
+    let raw = encrypted_raw(&sevenz(&[aes("pw", vec![loose.clone()])]), &secrets).await;
+    let e = raw.try_open("loose").await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::Fatal);
+    assert!(e.message().contains("no checksum"), "{e}");
+    assert_eq!(secrets.asked.load(Ordering::Relaxed), 0);
+
+    // With another in its block; the first block has another password.
+    let blocks = [
+        aes("other", vec![E::file("first", "an unrelated file")]),
+        aes("pw", vec![E::file("sum", "with a checksum!"), loose]),
+    ];
+    let raw = encrypted_raw(&sevenz(&blocks), &secrets).await;
+    assert_eq!(raw.read("loose").await, b"no checksum here");
+    let secrets = counting("other");
+    let raw = encrypted_raw(&sevenz(&blocks), &secrets).await;
+    assert_eq!(raw.read("first").await, b"an unrelated file");
+    // Known to be good, but not here.
+    let e = raw.try_open("loose").await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::BadPassword);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_archive_does_not_block_an_ordinary_one() {
+    // A model of 700 MiB (never touched by so little data): two of them
+    // are more than all archives together may have.
+    let ppmd = || {
+        let mut b = B::copy(vec![E::file("a", pattern(600_000, 1))]);
+        let mut w = sevenz_rust2::ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.set_content_methods(vec![sevenz_rust2::EncoderMethod::PPMD.into()]);
+        let e = sevenz_rust2::ArchiveEntry::new_file("x");
+        w.push_archive_entry(e, Some(std::io::Cursor::new(b.packed)))
+            .unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+        let mut from = std::io::Cursor::new(&bytes);
+        let a = sevenz_rust2::Archive::read(&mut from, &sevenz_rust2::Password::empty()).unwrap();
+        b.packed = bytes[32..][..a.pack_sizes()[0] as usize].to_vec();
+        b.id = vec![3, 4, 1];
+        b.props = a.blocks[0].coders[0].properties().to_vec();
+        b.props[1..5].copy_from_slice(&(700u32 << 20).to_le_bytes());
+        sevenz(&[b])
+    };
+    let bytes = ppmd();
+    let (one, two) = (Raw::new(&bytes).await, Raw::new(&bytes).await);
+    let mut first = one.open("a").await;
+    first.read_u8().await.unwrap();
+    let second = two.read("a");
+    tokio::pin!(second);
+    assert!(pending(second.as_mut()).await);
+    let small = Raw::new(&fixture("solid.7z")).await;
+    assert!(small.read("a.txt").await == expected()[0].1);
+    assert!(pending(second.as_mut()).await, "it waits");
+    // Its mount gone, the memory is there again.
+    drop(first);
+    drop(one);
+    assert!(second.await == pattern(600_000, 1));
 }
 
 /// Whatever a password protects stays off the disk, also where the block
@@ -896,6 +1240,7 @@ async fn an_error_of_the_drive_is_neither_damage_nor_a_wrong_password() {
             bytes: bytes.clone(),
             fault: None,
             stall: None,
+            given: 0,
         }));
         w.table.register_root(
             sftp_root(),
