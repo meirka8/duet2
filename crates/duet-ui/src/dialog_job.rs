@@ -178,57 +178,81 @@ impl Handover {
 
 /// A job that was given up only after it had been handed over: takes it out
 /// of the queue, or stops it. What to tell the user, if it did anything.
-pub(crate) fn stop_late(queue: &QueueManager, job: JobId) -> Option<&'static str> {
+pub(crate) fn stop_late(queue: &QueueManager, job: JobId) -> Option<(NoticeLevel, &'static str)> {
     let _ = queue.cancel(job);
-    queue.with_job(job, |job| late_text(job.kind, &job.state))?
+    queue.with_job(job, |job| {
+        Some((late_level(job.kind), late_text(job.kind, &job.state)?))
+    })?
+}
+
+/// Where the originals changed, it is not to be missed.
+fn late_level(kind: JobKind) -> NoticeLevel {
+    match kind {
+        JobKind::Move | JobKind::Delete { .. } => NoticeLevel::WarningThatStays,
+        _ => NoticeLevel::Warning,
+    }
 }
 
 /// See [`stop_late`]: `state` is that right after the job was cancelled.
 fn late_text(kind: JobKind, state: &JobState) -> Option<&'static str> {
-    let ended = match state {
-        // It never ran.
+    let (finished, all_done) = match state {
         JobState::Terminal {
             outcome: JobOutcome::Cancelled,
             report,
-        } if report.started_at.is_none() => return None,
-        JobState::Terminal { .. } => true,
-        _ => false,
+        } => {
+            // Without a start it never ran.
+            report.started_at?;
+            (false, false)
+        }
+        JobState::Terminal { outcome, report } => {
+            let all_done = *outcome == JobOutcome::Completed && report.errors.is_empty();
+            (true, all_done)
+        }
+        _ => (false, false),
     };
-    Some(match (kind, ended) {
+    Some(match (kind, finished) {
         (JobKind::Copy, false) => {
-            "The copy had already begun and is being stopped. What it has copied stays; Ctrl+O \
-             shows the job."
+            "Too late to cancel: the copy had begun. Stopping now; what is already copied stays. \
+             Ctrl+O shows the job."
         }
         (JobKind::Copy, true) => {
-            "The copy had already ended and could not be cancelled. Ctrl+O shows the job."
+            "Too late to cancel: the copy had already finished. Ctrl+O shows the job."
         }
+        // Shift+F6 too.
         (JobKind::Move, false) => {
-            "The move had already begun and is being stopped. What it has moved or renamed stays \
-             so; Ctrl+O shows the job."
+            "Too late to cancel: the move or rename had begun. Stopping now; what is already \
+             moved or renamed stays that way. Ctrl+O shows the job."
         }
         (JobKind::Move, true) => {
-            "The move had already ended and could not be cancelled. Ctrl+O shows the job."
+            "Too late to cancel: the move or rename had already finished. Ctrl+O shows the job."
         }
-        (JobKind::Delete { .. }, false) => {
-            "The delete had already begun and is being stopped. What it has deleted stays \
-             deleted; Ctrl+O shows the job."
+        (JobKind::Delete { permanent: false }, false) => {
+            "Too late to cancel: files are being moved to the trash. Stopping now; what is \
+             already in the trash stays there. Ctrl+O shows the job."
+        }
+        (JobKind::Delete { permanent: false }, true) if all_done => {
+            "Too late to cancel: the files are already in the trash. Ctrl+O shows the job."
+        }
+        (JobKind::Delete { permanent: true }, false) => {
+            "Too late to cancel: the delete had begun. Stopping now; what is already deleted \
+             stays deleted. Ctrl+O shows the job."
         }
         (JobKind::Delete { .. }, true) => {
-            "The delete had already ended and could not be cancelled. Ctrl+O shows the job."
+            "Too late to cancel: the delete had already finished. Ctrl+O shows the job."
         }
         (JobKind::ChangeAttributes, false) => {
-            "The change of attributes had already begun and is being stopped. What it has changed \
-             stays so; Ctrl+O shows the job."
+            "Too late to cancel: the change of attributes had begun. Stopping now; what is \
+             already changed stays that way. Ctrl+O shows the job."
         }
         (JobKind::ChangeAttributes, true) => {
-            "The change of attributes had already ended and could not be cancelled. Ctrl+O shows \
-             the job."
+            "Too late to cancel: the change of attributes had already finished. Ctrl+O shows the \
+             job."
         }
         (_, false) => {
-            "The job had already begun and is being stopped. What it has done stays; Ctrl+O shows \
-             it."
+            "Too late to cancel: the job had begun. Stopping now; what is already done stays. \
+             Ctrl+O shows the job."
         }
-        (_, true) => "The job had already ended and could not be cancelled. Ctrl+O shows it.",
+        (_, true) => "Too late to cancel: the job had already finished. Ctrl+O shows the job.",
     })
 }
 
@@ -497,9 +521,9 @@ pub(crate) fn tell_stopped_late(
     workspace: &WeakEntity<Workspace>,
     cx: &mut AsyncApp,
 ) {
-    if let Some(message) = stop_late(queue, job) {
+    if let Some((level, message)) = stop_late(queue, job) {
         let _ = workspace.update(cx, |workspace, cx| {
-            workspace.push_pending_notice(NoticeLevel::Warning, message, cx);
+            workspace.push_pending_notice(level, message, cx);
         });
     }
 }
@@ -792,31 +816,75 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_job_stopped_late_is_told_about_if_it_ran() {
-        let ended = |outcome, started_at| JobState::Terminal {
+    fn ended(outcome: JobOutcome, ran: bool, failed: bool) -> JobState {
+        let error = duet_ops::StepFailure {
+            step_index: 0,
+            path: None,
+            kind: duet_types::ErrorKind::Permission,
+            message: "no".into(),
+        };
+        JobState::Terminal {
             outcome,
             report: JobReport {
-                started_at,
+                started_at: ran.then(|| duet_types::Timestamp::new(1, 0)),
+                errors: if failed { vec![error] } else { Vec::new() },
                 ..JobReport::default()
             },
-        };
-        let ran = Some(duet_types::Timestamp::new(1, 0));
-        let running = JobState::Running { current_step: 0 };
+        }
+    }
+
+    #[test]
+    fn a_job_stopped_late_is_told_about_if_it_ran() {
         for kind in [
             JobKind::Copy,
             JobKind::Move,
             JobKind::Delete { permanent: true },
+            JobKind::Delete { permanent: false },
             JobKind::CreateDir,
             JobKind::ChangeAttributes,
         ] {
             let text = |state: &JobState| late_text(kind, state);
-            assert_eq!(text(&ended(JobOutcome::Cancelled, None)), None);
-            assert!(text(&running).unwrap().contains("is being stopped"));
-            for outcome in [JobOutcome::Completed, JobOutcome::Cancelled] {
-                let text = text(&ended(outcome, ran)).unwrap();
-                assert!(text.contains("had already ended"), "{text}");
+            let never_ran = ended(JobOutcome::Cancelled, false, false);
+            assert_eq!(text(&never_ran), None);
+            // It may have stopped by now.
+            for state in [
+                JobState::Running { current_step: 0 },
+                ended(JobOutcome::Cancelled, true, false),
+            ] {
+                assert!(text(&state).unwrap().contains("Stopping now"));
             }
+            let failed = text(&ended(JobOutcome::Failed, true, true)).unwrap();
+            assert!(failed.contains("had already finished"), "{failed}");
+        }
+    }
+
+    #[test]
+    fn files_are_in_the_trash_only_if_all_of_them_are() {
+        let text = |state| late_text(JobKind::Delete { permanent: false }, &state).unwrap();
+        let all = text(ended(JobOutcome::Completed, true, false));
+        assert!(all.contains("the files are already in the trash"), "{all}");
+        for state in [
+            ended(JobOutcome::Failed, true, true),
+            ended(JobOutcome::Completed, true, true),
+            ended(JobOutcome::CompletedWithSkips, true, false),
+        ] {
+            let text = text(state);
+            assert!(text.contains("the delete had already finished"), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_changed_the_originals_is_said_until_dismissed() {
+        for (kind, stays) in [
+            (JobKind::Move, true),
+            (JobKind::Delete { permanent: true }, true),
+            (JobKind::Delete { permanent: false }, true),
+            (JobKind::Copy, false),
+            (JobKind::CreateDir, false),
+            (JobKind::ChangeAttributes, false),
+        ] {
+            let level = late_level(kind);
+            assert_eq!(level == NoticeLevel::WarningThatStays, stays, "{kind:?}");
         }
     }
 }

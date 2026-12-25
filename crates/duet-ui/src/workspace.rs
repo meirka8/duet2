@@ -1623,6 +1623,8 @@ pub struct Workspace {
 pub(crate) enum NoticeLevel {
     Success,
     Warning,
+    /// Stays until dismissed, as an error does.
+    WarningThatStays,
     Error,
 }
 
@@ -4379,12 +4381,11 @@ impl Workspace {
                                 }
                                 _ => None,
                             };
-                            let nothing = "Delete cancelled; nothing was deleted.";
-                            this.push_pending_notice(
+                            let (level, message) = late.unwrap_or((
                                 NoticeLevel::Warning,
-                                late.unwrap_or(nothing),
-                                cx,
-                            );
+                                "Delete cancelled; nothing was deleted.",
+                            ));
+                            this.push_pending_notice(level, message, cx);
                         }
                         given_up
                     })
@@ -6551,6 +6552,7 @@ impl Render for Workspace {
             let toast = match notice.level {
                 NoticeLevel::Success => toast::success(notice.message),
                 NoticeLevel::Warning => toast::warning(notice.message),
+                NoticeLevel::WarningThatStays => toast::warning_that_stays(notice.message),
                 NoticeLevel::Error => toast::error(notice.message),
             };
             window.push_notification(toast, cx);

@@ -1941,7 +1941,7 @@ side, shows them.
   being planned in its dialog (it is not in the queue until planning ends;
   the dialog says "Preparing the copy…" when that takes a while, and Esc
   gives it up: it never gets into the queue, or, if it was handed over in
-  that very moment, it is stopped and a message says that it had begun),
+  that very moment, it is stopped and a message says that Esc came too late),
   a job started while polkit's prompt for the unmount is up, a job that
   reaches the drive through a symlink, and steps on a nested mount (inside
   an archive) -- to revisit when pack/unpack lands. The executor's own

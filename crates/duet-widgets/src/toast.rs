@@ -57,6 +57,11 @@ pub fn warning(message: impl Into<SharedString>) -> Notification {
     dismissed_by_click(Upstream::warning(message))
 }
 
+/// [`warning`], but not to be missed: stays until dismissed.
+pub fn warning_that_stays(message: impl Into<SharedString>) -> Notification {
+    warning(message).autohide(false)
+}
+
 /// Something that failed. Stays until dismissed.
 pub fn error(message: impl Into<SharedString>) -> Notification {
     dismissed_by_click(Upstream::error(message)).autohide(false)

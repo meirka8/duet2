@@ -477,9 +477,10 @@ fn esc_after_the_job_was_handed_over(cx: &mut TestAppContext) {
             !said.is_empty()
         });
         assert_eq!(said.len(), 1, "{which}: {said:?}");
-        let begun = said[0].contains("had already begun and is being stopped");
-        let ended = said[0].contains("had already ended and could not be cancelled");
-        assert!(begun || ended, "{which}: {said:?}");
+        assert!(
+            said[0].starts_with("Too late to cancel: "),
+            "{which}: {said:?}"
+        );
         assert!(said[0].contains("Ctrl+O shows"), "{which}: {said:?}");
         let (queue, _, _) = queue_state_dir_and_handle(workspace, vcx);
         let all = queue.snapshot();
