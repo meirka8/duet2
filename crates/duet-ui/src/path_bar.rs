@@ -731,67 +731,138 @@ fn has_separator(segment: &Segment) -> bool {
     segment.target != *Path::new("/")
 }
 
-/// The breadcrumb face of the header. `on_segment` is invoked with the
-/// clicked segment's target; `on_edit` when the header is clicked anywhere
-/// else (or the pencil at its end). `badge`, when set, follows the
-/// segments in the accent colour -- a tab showing fed search results
-/// (T-5.3.7) says so there, and its last segment (the search root) leads
-/// back to the root's own listing. `available` is the header's width inside:
-/// leading segments that do not fit are dropped, and a last one too long is
-/// cut in the middle.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn breadcrumb_header(
-    side: PanelSide,
+/// A segment as it is drawn.
+struct Crumb {
+    label: SharedString,
+    target: PanelLocation,
+    separator: bool,
+}
+
+/// The segments of a header, cut to its width: made once for a location and
+/// a width, not on every frame.
+pub(crate) struct Crumbs {
     location: PanelLocation,
     badge: Option<SharedString>,
+    available: f32,
+    font: gpui::Font,
+    /// How many segments before the first of `shown` are left out.
+    elided: usize,
+    shown: Vec<Crumb>,
+}
+
+impl Crumbs {
+    /// `kept`, if it is for the same, or else new ones, which are kept.
+    /// `available` is the header's width inside: leading segments that do not
+    /// fit are dropped, and a last one too long is cut in the middle.
+    pub(crate) fn of(
+        kept: &mut Option<Rc<Self>>,
+        location: PanelLocation,
+        badge: Option<SharedString>,
+        available: f32,
+        window: &Window,
+    ) -> Rc<Self> {
+        let font = window.text_style().font();
+        if let Some(kept) = kept
+            && kept.available == available
+            && kept.location == location
+            && kept.badge == badge
+            && kept.font == font
+        {
+            return kept.clone();
+        }
+        let new = Rc::new(Self::new(location, badge, available, font, window));
+        *kept = Some(new.clone());
+        new
+    }
+
+    fn new(
+        location: PanelLocation,
+        badge: Option<SharedString>,
+        available: f32,
+        font: gpui::Font,
+        window: &Window,
+    ) -> Self {
+        let size = px(HEADER_TEXT_SIZE);
+        let width_of = |text: &SharedString| f32::from(cut::width(text, &font, size, window));
+        let slash = width_of(&"/".into());
+        // A badge may take half of it.
+        let room = available - width_of(&PENCIL.into()) - CRUMB_PADDING - 1.;
+        let badge_width = badge
+            .as_ref()
+            .map_or(0., |badge| width_of(badge) + CRUMB_PADDING + BADGE_GAP);
+        let room = room - badge_width.min(room / 2.);
+        let all = breadcrumb_segments(location.clone());
+        let widths: Vec<f32> = all
+            .iter()
+            .enumerate()
+            .map(|(i, segment)| {
+                let separator = i + 1 < all.len() && has_separator(segment);
+                width_of(&segment.label.clone().into())
+                    + CRUMB_PADDING
+                    + if separator { slash } else { 0. }
+            })
+            .collect();
+        let ellipsis = width_of(&"…".into()) + CRUMB_PADDING + slash;
+        let (mut segments, last_room) = elide_segments(&all, &widths, ellipsis, room);
+        if let (Some(last_room), Some(last)) = (last_room, segments.last_mut()) {
+            let label = SharedString::from(last.label.clone());
+            let last_room = px(last_room - CRUMB_PADDING);
+            let cut = cut::fit(&label, Keep::Ends, last_room, font.clone(), size, window);
+            if let Some(cut) = cut {
+                last.label = cut.text.to_string();
+            }
+        }
+        let count = segments.len();
+        let shown = segments
+            .into_iter()
+            .enumerate()
+            .map(|(i, segment)| Crumb {
+                separator: i + 1 < count && has_separator(&segment),
+                label: segment.label.into(),
+                target: segment.target,
+            })
+            .collect();
+        Self {
+            location,
+            badge,
+            available,
+            font,
+            elided: all.len() - count,
+            shown,
+        }
+    }
+}
+
+/// The breadcrumb face of the header. `on_segment` is invoked with the
+/// clicked segment's target; `on_edit` when the header is clicked anywhere
+/// else (or the pencil at its end). A badge follows the segments in the
+/// accent colour -- a tab showing fed search results (T-5.3.7) says so there,
+/// and its last segment (the search root) leads back to the root's own
+/// listing.
+pub(crate) fn breadcrumb_header(
+    side: PanelSide,
+    crumbs: Rc<Crumbs>,
     tokens: &TokenPalette,
     on_segment: SegmentHandler,
     on_edit: EditHandler,
-    available: f32,
-    window: &Window,
 ) -> impl IntoElement {
-    let side_tag = match side {
-        PanelSide::Left => "left",
-        PanelSide::Right => "right",
+    let (side_tag, crumb_id, bar_id, edit_id) = match side {
+        PanelSide::Left => ("left", "crumb-left", "path-bar-left", "path-bar-edit-left"),
+        PanelSide::Right => (
+            "right",
+            "crumb-right",
+            "path-bar-right",
+            "path-bar-edit-right",
+        ),
     };
-    let font = window.text_style().font();
-    let size = px(HEADER_TEXT_SIZE);
-    let width_of = |text: &SharedString| f32::from(cut::width(text, &font, size, window));
-    let slash = width_of(&"/".into());
-    // A badge may take half of it.
-    let room = available - width_of(&PENCIL.into()) - CRUMB_PADDING - 1.;
-    let badge_width = badge
-        .as_ref()
-        .map_or(0., |badge| width_of(badge) + CRUMB_PADDING + BADGE_GAP);
-    let room = room - badge_width.min(room / 2.);
-    let all = breadcrumb_segments(location);
-    let widths: Vec<f32> = all
-        .iter()
-        .enumerate()
-        .map(|(i, segment)| {
-            let separator = i + 1 < all.len() && has_separator(segment);
-            width_of(&segment.label.clone().into())
-                + CRUMB_PADDING
-                + if separator { slash } else { 0. }
-        })
-        .collect();
-    let ellipsis = width_of(&"…".into()) + CRUMB_PADDING + slash;
-    let (mut segments, last_room) = elide_segments(&all, &widths, ellipsis, room);
-    if let (Some(last_room), Some(last)) = (last_room, segments.last_mut()) {
-        let label = SharedString::from(last.label.clone());
-        let last_room = px(last_room - CRUMB_PADDING);
-        if let Some(cut) = cut::fit(&label, Keep::Ends, last_room, font, size, window) {
-            last.label = cut.text.to_string();
-        }
-    }
     let accent = tokens.color.accent;
     let muted = tokens.color.statusbar_fg;
     let hover_bg = tokens.color.tab_active_bg;
-    let count = segments.len();
-    let elided = all.len() - count;
+    let count = crumbs.shown.len();
+    let elided = crumbs.elided;
     let on_edit_for_bar = on_edit.clone();
     h_flex()
-        .id(SharedString::from(format!("path-bar-{side_tag}")))
+        .id(bar_id)
         .debug_selector(move || format!("path-bar-{side_tag}"))
         .w_full()
         .items_center()
@@ -799,11 +870,9 @@ pub(crate) fn breadcrumb_header(
         .overflow_hidden()
         .cursor_text()
         .on_click(move |_, window, cx| on_edit_for_bar(window, cx))
-        .children(segments.into_iter().enumerate().map(|(i, segment)| {
-            let target = segment.target.clone();
-            let on_segment = on_segment.clone();
+        .children(crumbs.shown.iter().enumerate().map(|(i, crumb)| {
+            let (all, on_segment) = (crumbs.clone(), on_segment.clone());
             let is_last = i + 1 == count;
-            let separator = has_separator(&segment);
             // Its place in the whole path.
             let nth = elided + i;
             h_flex()
@@ -814,7 +883,7 @@ pub(crate) fn breadcrumb_header(
                 .items_center()
                 .child(
                     div()
-                        .id(SharedString::from(format!("crumb-{side_tag}-{i}")))
+                        .id((crumb_id, i))
                         .debug_selector(move || format!("crumb-{side_tag}-{nth}"))
                         .px_1()
                         .rounded_sm()
@@ -823,15 +892,15 @@ pub(crate) fn breadcrumb_header(
                         .hover(move |style| style.bg(hover_bg))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            on_segment(&target, window, cx);
+                            on_segment(&all.shown[i].target, window, cx);
                         })
-                        .child(SharedString::from(segment.label)),
+                        .child(crumb.label.clone()),
                 )
-                .when(!is_last && separator, |this| {
+                .when(crumb.separator, |this| {
                     this.child(div().text_color(muted).child("/"))
                 })
         }))
-        .when_some(badge, |this, badge| {
+        .when_some(crumbs.badge.clone(), |this, badge| {
             this.child(
                 cut_with_ellipsis(div().min_w_0())
                     .px_1()
@@ -845,7 +914,7 @@ pub(crate) fn breadcrumb_header(
         .child(div().flex_1())
         .child(
             div()
-                .id(SharedString::from(format!("path-bar-edit-{side_tag}")))
+                .id(edit_id)
                 .debug_selector(move || format!("path-bar-edit-{side_tag}"))
                 .flex_none()
                 .px_1()
@@ -863,6 +932,24 @@ pub(crate) fn breadcrumb_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn the_breadcrumb_is_made_once_for_a_place_and_a_width(cx: &mut gpui::TestAppContext) {
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, _| {
+            let mut kept = None;
+            let mut of = |path: &str, badge: Option<&'static str>, width| {
+                let location = PanelLocation::Local(path.into());
+                Crumbs::of(&mut kept, location, badge.map(Into::into), width, window)
+            };
+            let first = of("/u/a", None, 300.);
+            assert!(Rc::ptr_eq(&first, &of("/u/a", None, 300.)));
+            assert!(!Rc::ptr_eq(&first, &of("/u/a", None, 299.)));
+            let other = of("/u/b", None, 299.);
+            assert_eq!(other.shown.last().unwrap().label, "b");
+            assert!(!Rc::ptr_eq(&other, &of("/u/b", Some("found"), 299.)));
+        });
+    }
 
     fn seg(label: &str, target: &str) -> Segment {
         Segment {

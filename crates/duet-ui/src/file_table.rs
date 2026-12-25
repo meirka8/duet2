@@ -152,15 +152,15 @@ fn marked_text(text: SharedString, ranges: Option<Vec<std::ops::Range<usize>>>) 
         .into_any_element()
 }
 
-/// [`marked_text`], cut to `room` px if it is wider. Must be called where the
-/// text style is the one it is drawn in.
+/// [`marked_text`], cut to `room` px if it is wider, and whether it was. Must
+/// be called where the text style is the one it is drawn in.
 fn fitted_text(
     text: SharedString,
     keep: Keep,
     room: f32,
     ranges: Option<Vec<std::ops::Range<usize>>>,
     window: &Window,
-) -> AnyElement {
+) -> (AnyElement, bool) {
     let style = window.text_style();
     let size = style.font_size.to_pixels(window.rem_size());
     // Room for all of it in bold, the widest it gets, if some of it is.
@@ -169,14 +169,15 @@ fn fitted_text(
         font.weight = FontWeight::BOLD;
     }
     match cut::fit(&text, keep, px(room), font, size, window) {
-        None => marked_text(text, ranges),
+        None => (marked_text(text, ranges), false),
         Some(cut) => {
             let ranges = ranges.map(|r| r.into_iter().flat_map(|r| cut.place(r)).collect());
             let shown = cut.text.clone();
-            div()
+            let element = div()
                 .debug_selector(move || format!("file-text-{shown}"))
                 .child(marked_text(cut.text, ranges))
-                .into_any_element()
+                .into_any_element();
+            (element, true)
         }
     }
 }
@@ -497,6 +498,9 @@ pub struct FileTableDelegate {
     /// that would follow) when the measured width hasn't materially
     /// changed since the last frame.
     last_available_width: Option<f32>,
+    /// The model row that was the cursor's when it was last drawn, if its
+    /// name was cut then: the footer shows it whole.
+    cut_at_cursor: Cell<Option<usize>>,
     /// `row_text[row_ix]` corresponds to `model.order()[row_ix]` as of
     /// `cached_generation`. See the module doc comment.
     row_text: Vec<RowText>,
@@ -771,6 +775,7 @@ impl FileTableDelegate {
             shown,
             columns,
             last_available_width: None,
+            cut_at_cursor: Cell::new(None),
             row_text: Vec::new(),
             cached_generation: u64::MAX, // guarantees the first rebuild runs
             total_bytes_in_view: 0,
@@ -2673,6 +2678,22 @@ impl FileTableDelegate {
         (is_cursor, selected)
     }
 
+    /// Remembers whether `model_row`'s name was cut, if the cursor is on it.
+    fn note_cut(&self, model_row: usize, cut: bool) {
+        if !self.cursor_on_parent && self.cursor_row == Some(model_row) {
+            self.cut_at_cursor.set(cut.then_some(model_row));
+        }
+    }
+
+    /// The whole name under the cursor, as rows show it, if its row had no
+    /// room for it when it was last drawn.
+    pub(crate) fn cut_name_at_cursor(&self) -> Option<SharedString> {
+        let row = self.cut_at_cursor.get()?;
+        let is_there = !self.cursor_on_parent && self.cursor_row == Some(row);
+        let text = is_there.then(|| self.row_text.get(row)).flatten()?;
+        Some(text.name.clone())
+    }
+
     /// The icon slot of a display row (the ".." row's folder included).
     fn display_icon_slot(&mut self, row_ix: usize) -> u32 {
         if self.has_parent_row && row_ix == 0 {
@@ -2712,9 +2733,14 @@ impl FileTableDelegate {
         match room {
             Some(room) => {
                 let keep = self.keep_of_name(model_row, &text);
-                fitted_text(text, keep, room, ranges, window)
+                let (element, cut) = fitted_text(text, keep, room, ranges, window);
+                self.note_cut(model_row, cut);
+                element
             }
-            None => marked_text(text, ranges),
+            None => {
+                self.note_cut(model_row, false);
+                marked_text(text, ranges)
+            }
         }
     }
 
@@ -3224,11 +3250,19 @@ impl TableDelegate for FileTableDelegate {
                     .map_or(ICON_NONE, |row| row.icon)
             };
             let keep = model_row.map_or(Keep::Start, |row| self.keep_of_name(row, &text));
-            if slot == ICON_NONE {
-                return cell.child(fitted_text(text, keep, room, ranges, window));
+            let icon = if slot == ICON_NONE {
+                0.
+            } else {
+                ICON_PX + ICON_GAP
+            };
+            let room = room - icon;
+            let (content, cut) = fitted_text(text, keep, room, ranges, window);
+            if let Some(model_row) = model_row {
+                self.note_cut(model_row, cut);
             }
-            let room = room - ICON_PX - ICON_GAP;
-            let content = fitted_text(text, keep, room, ranges, window);
+            if slot == ICON_NONE {
+                return cell.child(content);
+            }
             let image = self.icon_image(slot, window, cx);
             return cell
                 .flex()
@@ -3251,7 +3285,7 @@ impl TableDelegate for FileTableDelegate {
                         .child(content),
                 );
         }
-        cell.child(fitted_text(text, Keep::Start, room, None, window))
+        cell.child(fitted_text(text, Keep::Start, room, None, window).0)
     }
 
     fn loading(&self, _cx: &App) -> bool {

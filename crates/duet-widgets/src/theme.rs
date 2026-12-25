@@ -330,7 +330,9 @@ fn built_in_light_hex() -> (
         ("border_focus", "#1e66f5"),
         ("scrollbar_thumb", "#bcc0cc"),
         ("scrollbar_track", "#e6e9ef"),
-        ("accent", "#1e66f5"),
+        // As text, on the panel and on the key bar, this reaches AA; Latte's
+        // blue (#1e66f5) is 4.3:1 and 3.7:1 there.
+        ("accent", "#1a57d6"),
         ("error", "#d20f39"),
         ("warning", "#df8e1d"),
         ("warning_fg", "#7f5400"),
@@ -593,6 +595,9 @@ impl TokenPalette {
             // "almost indistinguishable" per UAT). `tab_active_bg` is this
             // palette's own "elevated/currently-relevant surface" role.
             theme.table_hover = self.color.tab_active_bg;
+            // The column headers. The upstream dark theme has them at 2.3:1.
+            theme.table_head = self.color.header_bg;
+            theme.table_head_foreground = self.color.header_fg;
         }
         // T-5.2.1 (post-UAT, hover suppression): the real, configured
         // hover color to restore whenever `unsuppress_row_hover` is next
@@ -811,6 +816,12 @@ mod tests {
                 ("header_fg on header_bg", color.header_fg, color.header_bg),
                 ("cursor_fg on cursor_bg", color.cursor_fg, color.cursor_bg),
                 (
+                    "accent on panel_bg_active",
+                    color.accent,
+                    color.panel_bg_active,
+                ),
+                ("accent on statusbar_bg", color.accent, color.statusbar_bg),
+                (
                     "panel_fg_inactive on panel_bg_active",
                     color.panel_fg_inactive,
                     color.panel_bg_active,
@@ -891,6 +902,21 @@ mod tests {
         let light = TokenPalette::built_in(ThemeMode::Light);
         assert_ne!(dark.color.panel_bg_active, light.color.panel_bg_active);
         assert_ne!(dark.color.panel_fg_active, light.color.panel_fg_active);
+    }
+
+    /// The toolkit's own dark theme draws them at 2.3:1.
+    #[gpui::test]
+    fn the_column_headers_have_the_header_tokens(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let palette = TokenPalette::built_in(mode);
+                palette.install(cx);
+                let theme = Theme::global(cx);
+                assert_eq!(theme.table_head, palette.color.header_bg);
+                assert_eq!(theme.table_head_foreground, palette.color.header_fg);
+            }
+        });
     }
 
     // -- T-5.2.1 (post-UAT): row-hover suppression -------------------------

@@ -707,11 +707,13 @@ pub(crate) fn sorted_jobs(mut jobs: Vec<Job>) -> Vec<Job> {
 /// framing: the count alone already tells the user "more than one," so
 /// the one ETA worth showing is the one that keeps a promise it can
 /// actually keep, not an average that overpromises on the slower job.
-/// " — finishing" is added while any running job is in its finishing stage
-/// (`ProgressSnapshot::finishing_ms`), which has no ETA of its own.
+/// " · finishing" is added while any running job is in its finishing stage
+/// (`ProgressSnapshot::finishing_ms`), which has no ETA of its own. Without
+/// `with_speed` the throughput is left out, for a narrow window.
 pub(crate) fn tray_summary(
     jobs: &[Job],
     progress: &std::collections::HashMap<JobId, ProgressSnapshot>,
+    with_speed: bool,
 ) -> Option<String> {
     let active = jobs.iter().filter(|job| job.state.is_active()).count();
     if active == 0 {
@@ -735,18 +737,18 @@ pub(crate) fn tray_summary(
     }
 
     let mut text = format!("{active} operation{}", if active == 1 { "" } else { "s" });
-    if throughput_total > 0 {
+    if with_speed && throughput_total > 0 {
         let mut bytes = String::new();
         write_byte_count(&mut bytes, throughput_total);
-        text.push_str(&format!(" \u{2014} {bytes}/s"));
+        text.push_str(&format!(" \u{b7} {bytes}/s"));
     }
     if let Some(eta) = max_eta {
-        text.push_str(&format!(" \u{2014} ETA {}", format_eta_secs(eta)));
+        text.push_str(&format!(" \u{b7} ETA {}", format_eta_secs(eta)));
     }
     // A job writing its last data to disk has no ETA; without this the
     // tray would look idle (or show only the other jobs' ETA) through it.
     if finishing {
-        text.push_str(" \u{2014} finishing");
+        text.push_str(" \u{b7} finishing");
     }
     Some(text)
 }
@@ -1693,18 +1695,24 @@ mod tests {
     #[test]
     fn tray_summary_is_none_when_no_job_is_active() {
         let jobs = vec![job(1, JobKind::Copy, completed())];
-        assert_eq!(tray_summary(&jobs, &std::collections::HashMap::new()), None);
+        assert_eq!(
+            tray_summary(&jobs, &std::collections::HashMap::new(), true),
+            None
+        );
     }
 
     #[test]
     fn tray_summary_is_none_for_an_empty_queue() {
-        assert_eq!(tray_summary(&[], &std::collections::HashMap::new()), None);
+        assert_eq!(
+            tray_summary(&[], &std::collections::HashMap::new(), true),
+            None
+        );
     }
 
     #[test]
     fn tray_summary_shows_the_count_alone_before_any_progress_sample_lands() {
         let jobs = vec![job(1, JobKind::Copy, running(0))];
-        let text = tray_summary(&jobs, &std::collections::HashMap::new()).unwrap();
+        let text = tray_summary(&jobs, &std::collections::HashMap::new(), true).unwrap();
         assert_eq!(text, "1 operation");
     }
 
@@ -1717,16 +1725,18 @@ mod tests {
         let mut progress = std::collections::HashMap::new();
         progress.insert(JobId(1), snapshot(1, 1024, 1024, Some(10)));
         progress.insert(JobId(2), snapshot(1, 1024, 2048, Some(90)));
-        let text = tray_summary(&jobs, &progress).unwrap();
+        let text = tray_summary(&jobs, &progress, true).unwrap();
         assert!(text.starts_with("2 operations"));
         assert!(text.contains("3.0 KB/s"), "text was: {text}");
         assert!(text.contains("ETA 1:30"), "text was: {text}");
+        let narrow = tray_summary(&jobs, &progress, false).unwrap();
+        assert_eq!(narrow, "2 operations \u{b7} ETA 1:30");
     }
 
     #[test]
     fn tray_summary_pluralizes_correctly_for_exactly_one_operation() {
         let jobs = vec![job(1, JobKind::Copy, JobState::Queued)];
-        let text = tray_summary(&jobs, &std::collections::HashMap::new()).unwrap();
+        let text = tray_summary(&jobs, &std::collections::HashMap::new(), true).unwrap();
         assert_eq!(text, "1 operation");
     }
 
@@ -1975,8 +1985,8 @@ mod tests {
                 ..snapshot(0, 1024, 0, None)
             },
         );
-        let text = tray_summary(&jobs, &progress).unwrap();
-        assert_eq!(text, "1 operation \u{2014} finishing");
+        let text = tray_summary(&jobs, &progress, true).unwrap();
+        assert_eq!(text, "1 operation \u{b7} finishing");
     }
 
     // -- current_file_line -----------------------------------------------------

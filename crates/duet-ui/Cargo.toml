@@ -133,5 +133,6 @@ async-trait.workspace = true
 # T-6.1.1: the archives the panel tests open (`src/workspace/tests/
 # archives.rs`), gzip and the zip CRC. Already in the graph (duet-archive).
 flate2 = "1.1"
-# `svg_helper`: a reply with open files attached.
-rustix = { workspace = true, features = ["net"] }
+# `svg_helper`: a reply with open files attached. `bench_file_table`: a
+# thread's CPU time.
+rustix = { workspace = true, features = ["net", "time"] }

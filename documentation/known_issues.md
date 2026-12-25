@@ -1905,10 +1905,20 @@ left out.
 A name too long for its column keeps its extension and the end of its stem.
 In the Thumbnails view it does not yet. In the search dialog's list a long
 path is cut among its folders, and only then in its name.
+Two such names can still look the same ("IMG_2025…_holid.jpeg"). While
+nothing is selected, the footer therefore shows the whole name under the
+cursor, in the place of the counts, when its row had no room for it (a name
+wider than the panel is cut in the middle there too). Not in the Thumbnails
+view.
 
 At the bottom of a narrow window the last function keys are left out; the
-keys work all the same. While a job runs, the operation tray takes up to
-half of the command line there, and the end of the field's hint is cut.
+keys work all the same. While a job runs, the operation tray stands at the
+end of the command line's row; in a window narrower than 800 px it leaves
+out the speed.
+
+A panel's footer that doesn't fit is shortened: "0/2 files, 0/1 dir · 0 B/1.4
+KB · 18.3 GB free", without the disk's size. If that doesn't fit either, the
+selected and total bytes go before the free space does.
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 

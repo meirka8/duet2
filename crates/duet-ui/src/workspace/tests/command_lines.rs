@@ -247,7 +247,7 @@ fn a_line_typed_anew_is_no_input_for_a_waiting_command(cx: &mut TestAppContext) 
             } else {
                 drop(slow);
                 t.wait_at("sub");
-                assert!(t.waiting_text().starts_with("Enter runs first"));
+                assert!(t.waiting_text().starts_with("Enter: these run first"));
                 t.vcx.simulate_keystrokes("backspace");
             }
             t.settle();

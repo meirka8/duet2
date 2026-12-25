@@ -128,7 +128,7 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, Window, actions, div, px, uniform_list,
 };
 
-use crate::archives::{Archives, OpenError, OpenTicket};
+use crate::archives::{Archives, OpenError, OpenTicket, archive_trouble};
 use crate::dialog_job::focus_at_end;
 use crate::file_table::{fed_model, write_date, write_size};
 use crate::location::{PanelLocation, escape_for_display};
@@ -471,10 +471,13 @@ fn skipped_text(archive: &SkippedArchive) -> String {
         (ErrorKind::Retryable, false) => "Not searched: it changed meanwhile.",
         (ErrorKind::Retryable, true) => "Searched in part: it changed meanwhile.",
         (_, false) => {
-            return format!("Not searched: {}", escape_for_display(&archive.message));
+            return format!("Not searched: {}", archive_trouble(&archive.message, false));
         }
         (_, true) => {
-            return format!("Searched in part: {}", escape_for_display(&archive.message));
+            return format!(
+                "Searched in part: {}",
+                archive_trouble(&archive.message, true)
+            );
         }
     };
     text.to_string()

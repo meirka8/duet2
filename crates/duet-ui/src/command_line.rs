@@ -104,7 +104,7 @@ pub(crate) const OUTPUT_CAP: usize = 2000;
 /// Longest output line kept, in bytes; longer ones are cut with `…`.
 pub(crate) const LINE_CAP: usize = 4096;
 /// The field's placeholder when no command runs.
-const PLACEHOLDER: &str = "Enter runs it in the panel's folder, Shift+Enter in a terminal";
+const PLACEHOLDER: &str = "Enter: run here \u{b7} Shift+Enter: in a terminal";
 /// An answer typed this recently before the command exits is kept as
 /// "not sent" instead of dropped, so the rest of the keystrokes can't
 /// land in the command field and run (`AnswerField::ended`).
@@ -649,6 +649,7 @@ pub(crate) struct CommandLineState {
     /// How wide the operation tray has been since it came up. It only grows,
     /// so that the field's end does not move with every new number.
     tray_width: Pixels,
+    tray_is_narrow: bool,
     /// What the field holds, as far as its events have told.
     draft: Draft,
     edits: Edits,
@@ -791,6 +792,7 @@ impl CommandLineState {
             not_run_text: None,
             not_recalled: Vec::new(),
             tray_width: Pixels::ZERO,
+            tray_is_narrow: false,
             draft: Draft::default(),
             edits: Edits::default(),
             cd_seq: 0,
@@ -1330,7 +1332,7 @@ impl CommandLineState {
             } else if self.value(cx).trim().is_empty() {
                 format!("Enter runs next (Esc cancels): {lines}").into()
             } else {
-                format!("Enter runs first (Esc cancels): {lines}").into()
+                format!("Enter: these run first, then your line (Esc cancels): {lines}").into()
             }
         });
         cx.notify();
@@ -2185,15 +2187,22 @@ fn told_row(
 
 /// Of the operation tray's text.
 const TRAY_TEXT_SIZE: Pixels = px(11.);
+/// In a window narrower than this the tray leaves out the speed.
+const NARROW_WINDOW: Pixels = px(800.);
 
 impl CommandLineState {
     /// The operation tray (T-5.2.2, FR-OPS-02): nothing while no job is
     /// active. A click opens the manager, as `Ctrl+O` does.
     fn tray(&mut self, window: &Window, cx: &App) -> Option<impl IntoElement + use<>> {
+        let narrow = window.viewport_size().width < NARROW_WINDOW;
+        if self.tray_is_narrow != narrow {
+            self.tray_is_narrow = narrow;
+            self.tray_width = Pixels::ZERO;
+        }
         let text = self
             .workspace
             .upgrade()
-            .and_then(|ws| ws.read(cx).operations_tray_text());
+            .and_then(|ws| ws.read(cx).operations_tray_text(!narrow));
         let Some(text) = text.map(SharedString::from) else {
             self.tray_width = Pixels::ZERO;
             return None;
@@ -2211,7 +2220,7 @@ impl CommandLineState {
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .text_size(TRAY_TEXT_SIZE)
-                .text_color(TokenPalette::current(cx).color.statusbar_fg)
+                .text_color(TokenPalette::current(cx).color.accent)
                 .child(text)
                 .on_click(move |_, window, cx| {
                     let _ = workspace.update(cx, |ws, cx| ws.open_operation_manager(window, cx));

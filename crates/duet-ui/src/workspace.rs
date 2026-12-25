@@ -1193,6 +1193,10 @@ pub struct Workspace {
     /// [`Self::push_pending_notice`] is the one push site; [`Self::render`]
     /// drains and fires all of them, in order, every render.
     pending_notice: Vec<PendingNotice>,
+    /// The same for [`Self::set_theme_notice`].
+    pending_theme_notice: Option<Option<String>>,
+    /// The left and the right header's breadcrumb as last drawn.
+    crumbs: std::cell::RefCell<[KeptCrumbs; 2]>,
     /// What the notices said, for the tests.
     #[cfg(test)]
     told: Vec<String>,
@@ -2112,6 +2116,8 @@ impl Workspace {
             state_writer,
             session_path,
             pending_notice,
+            crumbs: Default::default(),
+            pending_theme_notice: None,
             pending_focus_restore: None,
             pending_panel_refresh: false,
             pending_refresh_keeps_selection: false,
@@ -3872,6 +3878,13 @@ impl Workspace {
         }
     }
 
+    /// The one notice that a theme file can't be used, which stays: line and
+    /// column are of use while the file is being mended. `None` takes it away.
+    pub(crate) fn set_theme_notice(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        self.pending_theme_notice = Some(message);
+        cx.notify();
+    }
+
     /// Pushes one deferred toast and wakes the next render -- the
     /// `cx.notify()` here is load-bearing, not decorative: every caller of
     /// this method runs from a background-completion callback with no
@@ -5562,17 +5575,15 @@ impl Workspace {
             .unwrap_or_else(|| f32::from(window.viewport_size().width) / 2.);
         // `panel_chrome`'s `px_2`.
         let available = width - f32::from(window.rem_size());
-        crate::path_bar::breadcrumb_header(
-            side,
-            header.location,
-            header.fed,
-            tokens,
-            on_segment,
-            on_edit,
-            available,
-            window,
-        )
-        .into_any_element()
+        let mut crumbs = self.crumbs.borrow_mut();
+        let kept = match side {
+            PanelSide::Left => &mut crumbs[0],
+            PanelSide::Right => &mut crumbs[1],
+        };
+        let crumbs =
+            crate::path_bar::Crumbs::of(kept, header.location, header.fed, available, window);
+        crate::path_bar::breadcrumb_header(side, crumbs, tokens, on_segment, on_edit)
+            .into_any_element()
     }
 
     /// `Ctrl+L` (`GotoPath`) or a click on the header: opens `side`'s path
@@ -6063,8 +6074,9 @@ impl Workspace {
     /// the same `O(job count)` call the operation manager itself makes on
     /// every render -- no separate aggregate is cached here, so there is
     /// nothing that could drift out of sync with the queue's own truth.
-    pub(crate) fn operations_tray_text(&self) -> Option<String> {
-        crate::operation_manager::tray_summary(&self.queue.snapshot(), &self.job_progress)
+    pub(crate) fn operations_tray_text(&self, with_speed: bool) -> Option<String> {
+        let jobs = self.queue.snapshot();
+        crate::operation_manager::tray_summary(&jobs, &self.job_progress, with_speed)
     }
 
     fn dual_pane(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
@@ -6537,6 +6549,14 @@ impl Render for Workspace {
                 NoticeLevel::Error => toast::error(notice.message),
             };
             window.push_notification(toast, cx);
+        }
+        match self.pending_theme_notice.take() {
+            Some(Some(message)) => {
+                let note = toast::warning(message).id::<ThemeFileNotice>();
+                window.push_notification(note.autohide(false), cx);
+            }
+            Some(None) => window.remove_notification::<ThemeFileNotice>(cx),
+            None => {}
         }
         let manager_open = self.operation_manager.is_some();
         self.space_pause.sync_notice(manager_open, window, cx);
@@ -7571,6 +7591,51 @@ fn conflict_dialog_overlay(
         )
 }
 
+/// How much a panel's footer says: as much as there is room for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FooterForm {
+    Long,
+    Short,
+    /// [`FooterForm::Short`] without the sizes: the free space matters more,
+    /// before a copy.
+    Shortest,
+    /// The name under the cursor, which its row has no room for, in the place
+    /// of the counts.
+    Named,
+}
+
+/// [`selection_footer_text`] where there is little room: "0/2 files, 0/1 dir
+/// · 0 B/1.4 KB".
+fn short_selection_text(
+    stats: duet_index::SelectionStats,
+    files: u64,
+    dirs: u64,
+    bytes_in_view: u64,
+    with_sizes: bool,
+) -> String {
+    let selected = stats.files();
+    let files_noun = match plural_category(files) {
+        PluralCategory::One => "file",
+        PluralCategory::Other => "files",
+    };
+    let mut text = format!("{selected}/{files} {files_noun}");
+    if dirs > 0 {
+        let selected_dirs = stats.dirs;
+        let dirs_noun = match plural_category(dirs) {
+            PluralCategory::One => "dir",
+            PluralCategory::Other => "dirs",
+        };
+        text = format!("{text}, {selected_dirs}/{dirs} {dirs_noun}");
+    }
+    if with_sizes {
+        text.push_str(" \u{b7} ");
+        write_byte_count(&mut text, stats.total_bytes);
+        text.push('/');
+        write_byte_count(&mut text, bytes_in_view);
+    }
+    text
+}
+
 /// FR-SEL-05's footer statistics. Files and directories are counted
 /// apart, as TC's footer does; neither byte figure includes a directory's
 /// own inode size (`SelectionStats::total_bytes`, `total_bytes_in_view`),
@@ -7667,6 +7732,9 @@ pub(crate) fn not_a_folder(err: &OpenError, path: &Path) -> Option<String> {
 /// notice rather than stacking another.
 struct NothingToActOnNotice;
 
+/// Marks the notice of [`Workspace::set_theme_notice`].
+struct ThemeFileNotice;
+
 /// T-4.2.7's per-panel footer text: `FR-SEL-05`'s "n of m files selected,
 /// x of y bytes" (T-4.2.3's stats, relocated here from a one-off slot in
 /// a *global* status bar -- TC's own footer is per-panel, not
@@ -7682,17 +7750,37 @@ struct NothingToActOnNotice;
 /// (after a selection command, or once the volume-stats query completes)
 /// to re-render this text.
 fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
+    panel_footer_text_as(FooterForm::Long, table, cx)
+}
+
+fn panel_footer_text_as(form: FooterForm, table: &FileTable, cx: &App) -> SharedString {
     let state = table.state().read(cx);
     let delegate = state.delegate();
     let (files, dirs) = delegate.entries_in_view();
-    let mut text = match table.no_rows_text(cx) {
+    let gap = match form {
+        FooterForm::Long => " \u{2014} ",
+        _ => " \u{b7} ",
+    };
+    let named = match form {
+        FooterForm::Named => delegate.cut_name_at_cursor(),
+        _ => None,
+    };
+    let mut text = match table
+        .no_rows_text(cx)
+        .or(named.as_ref().map(|n| n.as_ref()))
+    {
         Some(text) => text.to_string(),
-        None => selection_footer_text(
-            delegate.model().selection_stats(),
-            files,
-            dirs,
-            delegate.total_bytes_in_view(),
-        ),
+        None => {
+            let stats = delegate.model().selection_stats();
+            let bytes = delegate.total_bytes_in_view();
+            match form {
+                FooterForm::Long => selection_footer_text(stats, files, dirs, bytes),
+                FooterForm::Short => short_selection_text(stats, files, dirs, bytes, true),
+                FooterForm::Shortest | FooterForm::Named => {
+                    short_selection_text(stats, files, dirs, bytes, false)
+                }
+            }
+        }
     };
     // An archive being opened, or that this is the inside of one. First,
     // since a narrow panel cuts the end off.
@@ -7700,16 +7788,20 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
         text = match table.is_opening() && table.no_rows_text(cx).is_some() {
             // A new tab: nothing is read yet but the archive itself.
             true => status,
-            false => format!("{status} \u{2014} {text}"),
+            false => format!("{status}{gap}{text}"),
         };
     }
 
     if let Some(vol) = table.volume_stats() {
         let mut available = String::new();
         write_byte_count(&mut available, vol.available_bytes);
-        let mut total = String::new();
-        write_byte_count(&mut total, vol.total_bytes);
-        text.push_str(&format!(" \u{2014} {available} free of {total}"));
+        if form == FooterForm::Long {
+            let mut total = String::new();
+            write_byte_count(&mut total, vol.total_bytes);
+            text.push_str(&format!("{gap}{available} free of {total}"));
+        } else {
+            text.push_str(&format!("{gap}{available} free"));
+        }
     }
 
     // T-4.3.3 (FR-NAV-07/FR-NAV-13): the quick-search/quick-filter
@@ -7720,18 +7812,18 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
     // placement open ("anchored to the panel's footer or near the
     // cursor row").
     if let Some(indicator) = table.quick_search_indicator_text(cx) {
-        text.push_str(&format!(" \u{2014} {indicator}"));
+        text.push_str(&format!("{gap}{indicator}"));
     }
 
     if let Some(order) = table.unseen_order_text(cx) {
-        text.push_str(" \u{2014} ");
+        text.push_str(gap);
         text.push_str(order);
     }
 
     // T-6.1.13: the branch view's progress while it streams in, and the
     // folders it could not read.
     if let Some(status) = table.branch_status_text() {
-        text.push_str(" \u{2014} ");
+        text.push_str(gap);
         text.push_str(&status);
     }
 
@@ -7739,7 +7831,7 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
     // once -- polled (a network or FUSE mount, or out of inotify watches)
     // or live refresh switched off.
     if let Some(marker) = table.live_refresh_marker() {
-        text.push_str(" \u{2014} ");
+        text.push_str(gap);
         text.push_str(marker);
     }
 
@@ -7761,7 +7853,7 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
 fn panel_chrome(
     side_tag: &'static str,
     header: gpui::AnyElement,
-    footer_text: impl Into<SharedString>,
+    footer: impl IntoElement,
     active: bool,
     tokens: &TokenPalette,
     body: impl IntoElement,
@@ -7798,17 +7890,18 @@ fn panel_chrome(
                 .border_t_1()
                 .border_color(tokens.color.border_default)
                 .debug_selector(|| format!("panel-footer-{side_tag}"))
-                .child(ellipsized(footer_text.into())),
+                .child(footer),
         )
 }
 
-/// One line of text, as wide as there is room, ending in an ellipsis when
-/// it is longer.
+/// A panel's footer, which is `long` where there is room: see
+/// [`footer_text`].
 ///
-/// `truncate()` alone cuts it off without one here: gpui measures the text
-/// first with no limit to its width, for the panels' own sizes, and keeps
-/// that. So the line is made when it is painted, and its place is known.
-fn ellipsized(text: SharedString) -> impl IntoElement {
+/// `truncate()` alone cuts it off without an ellipsis here: gpui measures the
+/// text first with no limit to its width, for the panels' own sizes, and
+/// keeps that. So the line is made when it is painted, and its place is known
+/// -- and the rows above it are drawn.
+fn footer_line(long: SharedString, panel: Entity<Panel>) -> impl IntoElement {
     gpui::div()
         .relative()
         .w_full()
@@ -7817,7 +7910,16 @@ fn ellipsized(text: SharedString) -> impl IntoElement {
         .child(
             gpui::canvas(
                 move |bounds, window, cx| {
-                    let (text, runs) = shortened(text, bounds.size.width, window, cx);
+                    let width = bounds.size.width;
+                    let table = panel.read(cx).active_table().read(cx);
+                    let (text, fits) = footer_text(long, table, width, window, cx);
+                    let (text, runs) = match fits {
+                        true => {
+                            let run = window.text_style().to_run(text.len());
+                            (text, vec![run])
+                        }
+                        false => shortened(text, width, window, cx),
+                    };
                     let size = window.text_style().font_size.to_pixels(window.rem_size());
                     window.text_system().shape_line(text, size, &runs, None)
                 },
@@ -7830,6 +7932,71 @@ fn ellipsized(text: SharedString) -> impl IntoElement {
             .left_0()
             .size_full(),
         )
+}
+
+/// What the footer of `table` says in `width`, and whether it fits: `long`,
+/// or the longest of the shorter forms there is room for. With nothing
+/// selected, a name its row has no room for comes before the counts: names
+/// that differ in the middle can be cut to the same.
+fn footer_text(
+    long: SharedString,
+    table: &FileTable,
+    width: Pixels,
+    window: &Window,
+    cx: &App,
+) -> (SharedString, bool) {
+    if let Some(name) = name_for_footer(table, cx) {
+        let named = panel_footer_text_as(FooterForm::Named, table, cx);
+        if line_width(&named, window) <= width {
+            return (named, true);
+        }
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        let keep = duet_widgets::cut::Keep::Ends;
+        let cut = duet_widgets::cut::fit(&name, keep, width, style.font(), size, window);
+        return (cut.map_or(name, |cut| cut.text), true);
+    }
+    let shorter = |form| panel_footer_text_as(form, table, cx);
+    footer_that_fits(width, long, shorter, window)
+}
+
+/// The name under the cursor, if the footer of `table` is to show it.
+fn name_for_footer(table: &FileTable, cx: &App) -> Option<SharedString> {
+    let delegate = table.state().read(cx).delegate();
+    let name = delegate.cut_name_at_cursor()?;
+    let busy = delegate.model().selection_stats().count > 0
+        || table.no_rows_text(cx).is_some()
+        || table.is_opening()
+        || table.quick_search_indicator_text(cx).is_some();
+    (!busy).then_some(name)
+}
+
+/// `long`, or the first of the two shorter forms that fits, and whether it
+/// does.
+fn footer_that_fits(
+    width: Pixels,
+    long: SharedString,
+    shorter: impl Fn(FooterForm) -> SharedString,
+    window: &Window,
+) -> (SharedString, bool) {
+    let fits = |text: &SharedString| line_width(text, window) <= width;
+    if fits(&long) {
+        return (long, true);
+    }
+    let short = shorter(FooterForm::Short);
+    if fits(&short) {
+        return (short, true);
+    }
+    let shortest = shorter(FooterForm::Shortest);
+    let whole = fits(&shortest);
+    (shortest, whole)
+}
+
+/// How wide `text` is in the window's text style of the moment.
+fn line_width(text: &SharedString, window: &Window) -> Pixels {
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    duet_widgets::cut::width(text, &style.font(), size, window)
 }
 
 /// `text` with an ellipsis for what is too much for `width`.
@@ -7871,6 +8038,8 @@ fn panel_header_footer(panel: &Entity<Panel>, cx: &App) -> (PanelHeader, SharedS
     (header, footer)
 }
 
+type KeptCrumbs = Option<Rc<crate::path_bar::Crumbs>>;
+
 /// What a panel header shows: the location, plus -- for a tab showing
 /// fed search results (T-5.3.7) -- a label saying so.
 struct PanelHeader {
@@ -7888,7 +8057,7 @@ fn panel_view(
     side_tag: &'static str,
     panel: &Entity<Panel>,
     header: gpui::AnyElement,
-    footer_text: impl Into<SharedString>,
+    footer_text: SharedString,
     active: bool,
     tokens: &TokenPalette,
     border: gpui::Hsla,
@@ -7901,6 +8070,7 @@ fn panel_view(
             tokens.color.panel_fg_inactive,
         )
     };
+    let footer = footer_line(footer_text, panel.clone());
     gpui::div()
         .size_full()
         .bg(bg)
@@ -7914,7 +8084,7 @@ fn panel_view(
         .child(panel_chrome(
             side_tag,
             header,
-            footer_text,
+            footer,
             active,
             tokens,
             panel.clone(),
@@ -13878,7 +14048,7 @@ mod tests {
         with_workspace(cx, |workspace, vcx| {
             workspace.read_with(vcx, |ws, _| {
                 assert_eq!(
-                    ws.operations_tray_text(),
+                    ws.operations_tray_text(true),
                     None,
                     "an idle queue must render nothing in the tray"
                 );
@@ -13906,7 +14076,7 @@ mod tests {
             let job_id = enqueue_slow_copy(&tokio_handle, queue.clone(), fs, src, dst, state_dir);
 
             wait_until(vcx, |vcx| {
-                workspace.read_with(vcx, |ws, _| ws.operations_tray_text().is_some())
+                workspace.read_with(vcx, |ws, _| ws.operations_tray_text(true).is_some())
             });
 
             wait_until(vcx, |_vcx| {
@@ -13916,7 +14086,7 @@ mod tests {
                 )
             });
             wait_until(vcx, |vcx| {
-                workspace.read_with(vcx, |ws, _| ws.operations_tray_text().is_none())
+                workspace.read_with(vcx, |ws, _| ws.operations_tray_text(true).is_none())
             });
         });
     }
@@ -13934,6 +14104,7 @@ mod tests {
             }
             let files = ThemeFiles::load();
             assert!(files.get(mode).is_none());
+            let first_why = files.unusable(mode).unwrap().to_string();
             let tokio_handle = workspace.read_with(vcx, |ws, _| ws.tokio_handle.clone());
             vcx.update(|window, cx| {
                 let (ws, handle) = (workspace.clone(), tokio_handle.clone());
@@ -13957,6 +14128,51 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert_eq!(told(vcx), 1);
+            // It stays: line and column are to be used.
+            vcx.executor().advance_clock(Duration::from_secs(60));
+            assert_eq!(told(vcx), 1);
+            // Dismissed, it is told again when a save leaves the mistake in,
+            // but not because the desktop says its mode again.
+            let why = first_why.clone();
+            vcx.update(|window, cx| {
+                window.remove_notification::<ThemeFileNotice>(cx);
+                let ws = workspace.clone();
+                crate::theme_controller::spawn_reread(mode, None, ws, &tokio_handle, cx);
+            });
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_millis(300) {
+                vcx.executor().advance_clock(Duration::from_secs(1));
+                told(vcx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(told(vcx), 0);
+            workspace.update(vcx, |ws, cx| {
+                crate::theme_controller::tell_saved(ws, mode, Some(why), cx);
+            });
+            assert_eq!(told(vcx), 1);
+            // Mended, it is no longer told.
+            for name in ["duet-dark", "duet-light"] {
+                let path = duet_config::paths::theme_path(name).unwrap();
+                std::fs::write(path, "schema_version = 1\n").unwrap();
+            }
+            vcx.update(|_, cx| {
+                let ws = workspace.clone();
+                crate::theme_controller::spawn_reread(mode, None, ws, &tokio_handle, cx);
+            });
+            wait_until(vcx, |vcx| {
+                vcx.executor().advance_clock(Duration::from_secs(1));
+                told(vcx) == 0
+            });
+            // Broken again in the same way, it is.
+            for name in ["duet-dark", "duet-light"] {
+                let path = duet_config::paths::theme_path(name).unwrap();
+                std::fs::write(path, "schema_version = 1\n[color\n").unwrap();
+            }
+            vcx.update(|_, cx| {
+                let ws = workspace.clone();
+                crate::theme_controller::spawn_reread(mode, None, ws, &tokio_handle, cx);
+            });
+            wait_until(vcx, |vcx| told(vcx) == 1);
         });
     }
 
@@ -13992,7 +14208,7 @@ mod tests {
                 [0, 1].map(|n| crate::file_table::local_vpath(dirs[n].path()).unwrap());
             enqueue_slow_copy(&tokio_handle, queue, fs, src, dst, state_dir);
             wait_until(vcx, |vcx| {
-                workspace.read_with(vcx, |ws, _| ws.operations_tray_text().is_some())
+                workspace.read_with(vcx, |ws, _| ws.operations_tray_text(true).is_some())
             });
             let tray = bounds(vcx, "operations-tray").expect("drawn");
             let beside = bounds(vcx, "cmdline-field").unwrap();
@@ -20961,6 +21177,100 @@ mod tests {
             text,
             "0 of 0 files and 0 of 1 directory selected, 0 B of 0 B"
         );
+    }
+
+    #[test]
+    fn the_short_footer_keeps_the_counts_and_leaves_the_sizes_out_last() {
+        let stats = |count, dirs, total_bytes| duet_index::SelectionStats {
+            count,
+            dirs,
+            total_bytes,
+        };
+        let text = |s, with_sizes| short_selection_text(s, 2, 1, 1434, with_sizes);
+        assert_eq!(
+            text(stats(0, 0, 0), true),
+            "0/2 files, 0/1 dir \u{b7} 0 B/1.4 KB"
+        );
+        assert_eq!(text(stats(0, 0, 0), false), "0/2 files, 0/1 dir");
+        assert_eq!(
+            short_selection_text(stats(0, 0, 0), 1, 0, 0, false),
+            "0/1 file"
+        );
+        assert_eq!(
+            short_selection_text(stats(0, 0, 0), 0, 3, 0, false),
+            "0/0 files, 0/3 dirs"
+        );
+    }
+
+    #[gpui::test]
+    fn the_footer_says_as_much_as_there_is_room_for(cx: &mut TestAppContext) {
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, _| {
+            let long: SharedString = "a long text of a footer".into();
+            let shorter = |form| match form {
+                FooterForm::Shortest => SharedString::from("short"),
+                _ => SharedString::from("rather short"),
+            };
+            let of = |text: &'static str| line_width(&text.into(), window);
+            let at = |width| footer_that_fits(width, long.clone(), shorter, window);
+            assert_eq!(at(of("a long text of a footer")), (long.clone(), true));
+            let less = of("a long text of a footer") - px(1.);
+            assert_eq!(at(less), ("rather short".into(), true));
+            assert_eq!(at(of("rather short") - px(1.)), ("short".into(), true));
+            assert_eq!(at(of("short") - px(1.)), ("short".into(), false));
+        });
+    }
+
+    /// Two names that are cut to the same in their rows are told apart below.
+    #[gpui::test]
+    fn the_footer_has_the_name_its_row_has_no_room_for(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            vcx.simulate_resize(gpui::size(px(640.), px(480.)));
+            let dir = tempfile::tempdir().unwrap();
+            let names = [
+                "IMG_20251224_183012_holid.jpeg",
+                "IMG_20251224_201544_holid.jpeg",
+                "a.txt",
+            ];
+            for name in names {
+                std::fs::write(dir.path().join(name), "x").unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = active_table_on(&workspace, vcx, PanelSide::Left);
+            let footer = |vcx: &mut VisualTestContext, width: f32| {
+                vcx.run_until_parked();
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                vcx.update(|window, cx| {
+                    let table = table.read(cx);
+                    let long = panel_footer_text(table, cx);
+                    footer_text(long, table, px(width), window, cx).0
+                })
+            };
+            let on = |vcx: &mut VisualTestContext, name: &str| {
+                table.update(vcx, |table, cx| table.select_file_by_name(name, cx));
+            };
+            for name in &names[..2] {
+                on(vcx, name);
+                let text = footer(vcx, 2000.);
+                assert!(text.starts_with(&format!("{name} \u{b7} ")), "{text}");
+                let text = footer(vcx, 60.);
+                assert!(
+                    text.contains('\u{2026}') && !text.contains("free"),
+                    "{text}"
+                );
+            }
+            // One that is whole in its row leaves the counts.
+            on(vcx, "a.txt");
+            assert!(footer(vcx, 2000.).starts_with("0 of 3 files"));
+            // So does a selection.
+            on(vcx, names[0]);
+            table.update(vcx, |table, cx| {
+                table.state().update(cx, |state, _| {
+                    state.delegate_mut().select_all();
+                });
+            });
+            assert!(footer(vcx, 2000.).starts_with("3 of 3 files"));
+        });
     }
 
     /// Too long for its panel, the footer ends in an ellipsis.

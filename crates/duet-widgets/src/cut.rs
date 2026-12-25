@@ -146,6 +146,60 @@ struct Asked {
 thread_local! {
     static WIDTHS: RefCell<HashMap<(SharedString, u32, Font), Pixels>> = RefCell::default();
     static ANSWERS: RefCell<HashMap<Asked, Option<Cut>>> = RefCell::default();
+    static ADVANCES: RefCell<Vec<Advances>> = RefCell::default();
+}
+
+/// How wide each ASCII character is in a font.
+struct Advances {
+    font: Font,
+    size: Pixels,
+    of: [f32; 128],
+}
+
+impl Advances {
+    fn new(font: &Font, size: Pixels, window: &Window) -> Self {
+        let text_system = window.text_system();
+        let id = text_system.resolve_font(font);
+        let of = std::array::from_fn(|c| {
+            let c = c as u8;
+            if c.is_ascii_control() {
+                return f32::INFINITY;
+            }
+            text_system
+                .advance(id, size, char::from(c))
+                .map_or(f32::INFINITY, |advance| f32::from(advance.width))
+        });
+        Self {
+            font: font.clone(),
+            size,
+            of,
+        }
+    }
+}
+
+/// Fonts and sizes kept in `ADVANCES`: a few are in use at a time.
+const FONTS_REMEMBERED: usize = 16;
+
+/// Whether `text` fits by the widths of its characters alone. Most texts in
+/// a list do, and need neither be shaped nor remembered. `false`: it is not
+/// known.
+fn surely_fits(text: &str, available: Pixels, font: &Font, size: Pixels, window: &Window) -> bool {
+    if !text.is_ascii() {
+        return false;
+    }
+    ADVANCES.with_borrow_mut(|known| {
+        let at = known.iter().position(|a| a.size == size && a.font == *font);
+        let at = at.unwrap_or_else(|| {
+            if known.len() >= FONTS_REMEMBERED {
+                known.clear();
+            }
+            known.push(Advances::new(font, size, window));
+            known.len() - 1
+        });
+        let wide: f32 = text.bytes().map(|c| known[at].of[usize::from(c)]).sum();
+        // A pair of characters may stand a little farther apart.
+        wide * 1.02 + 1. <= f32::from(available)
+    })
 }
 
 /// `text` (one line) cut to `available`; `None` if it fits as it is.
@@ -157,7 +211,7 @@ pub fn fit(
     size: Pixels,
     window: &Window,
 ) -> Option<Cut> {
-    if text.is_empty() {
+    if text.is_empty() || surely_fits(text, available, &font, size, window) {
         return None;
     }
     let asked = Asked {
@@ -400,6 +454,22 @@ mod tests {
             assert_eq!(cut.text, first.text);
             // The very same string, not another like it.
             assert_eq!(first.text.as_ptr(), ask().text.as_ptr());
+        });
+    }
+
+    #[gpui::test]
+    fn what_surely_fits_does(cx: &mut gpui::TestAppContext) {
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, _| {
+            let (font, size) = (gpui::font("Any"), gpui::px(10.));
+            let fits = |text: &str, room| surely_fits(text, room, &font, size, window);
+            let name = SharedString::from("a name.txt");
+            let whole = width(&name, &font, size, window);
+            assert!(fits(&name, whole * 1.1 + px(1.)));
+            assert!(!fits(&name, whole - px(0.1)));
+            // Not known without shaping.
+            assert!(!fits("\u{e9}t\u{e9}", px(1000.)));
+            assert!(!fits("a\nb", px(1000.)));
         });
     }
 

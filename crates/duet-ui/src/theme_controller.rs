@@ -20,7 +20,8 @@
 //!   runtime underfoot).
 //!
 //! A file that is there and can't be used is told in a notification, at the
-//! start, on the first switch to its mode and when it is saved.
+//! start, on the switch to its mode and when it is saved. It stays until it is
+//! dismissed or the file can be used.
 //!
 //! The UI thread reads no theme file ("the UI thread does no I/O"): both
 //! modes' files are read once before the window opens ([`ThemeFiles::load`],
@@ -33,10 +34,10 @@ use std::path::{Path, PathBuf};
 
 use duet_config::{ConfigError, ThemeTokensDocument};
 use duet_widgets::theme::{Theme, ThemeMode, TokenPalette};
-use gpui::{App, Entity, Subscription, Window};
+use gpui::{App, Context, Entity, Subscription, Window};
 
 use crate::location::escape_for_display;
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 /// Keeps the live theme system alive for as long as the window is open.
 /// Lives inside [`Workspace`]; dropping it (window close) cancels the
@@ -47,9 +48,9 @@ pub struct ThemeController {
     /// that mode (a hot reload applies without updating it; the re-read on
     /// the next switch does).
     files: ThemeFiles,
-    /// What has been said of files that can't be used: not again until one
-    /// is saved, however often the desktop says which mode it is in.
-    told: Vec<String>,
+    /// The last word on a file that can't be used, and the file's mode: not
+    /// said again however often the desktop says which mode it is in.
+    told: Option<(ThemeMode, String)>,
     _appearance_sub: Option<Subscription>,
     _file_watch: Option<duet_config::ConfigWatcher>,
 }
@@ -73,13 +74,9 @@ impl ThemeController {
     ) -> Self {
         let mode = Theme::global(cx).mode;
         build_and_install(mode, files.get(mode), cx);
-        let told: Vec<String> = files
-            .unusable(mode)
-            .map(str::to_string)
-            .into_iter()
-            .collect();
-        for why in &told {
-            tell(&workspace, why.clone(), cx);
+        let told = files.unusable(mode).map(|why| (mode, why.to_string()));
+        if let Some((_, why)) = &told {
+            workspace.update(cx, |ws, cx| ws.set_theme_notice(Some(why.clone()), cx));
         }
 
         let appearance_sub = {
@@ -186,7 +183,7 @@ impl ThemeFiles {
         self.of(mode).as_ref().ok()?.as_ref()
     }
 
-    fn unusable(&self, mode: ThemeMode) -> Option<&str> {
+    pub(crate) fn unusable(&self, mode: ThemeMode) -> Option<&str> {
         self.of(mode).as_ref().err().map(String::as_str)
     }
 
@@ -237,10 +234,35 @@ fn not_reloaded_text(path: &Path, err: &ConfigError) -> String {
     format!("The theme file {name} can\u{2019}t be used, so the colours stay as they were: {why}")
 }
 
-fn tell(workspace: &Entity<Workspace>, message: String, cx: &mut App) {
-    workspace.update(cx, |ws, cx| {
-        ws.push_pending_notice(NoticeLevel::Warning, message, cx);
-    });
+/// `mode`'s file can't be used (`Some`: why), or can again.
+fn tell(ws: &mut Workspace, mode: ThemeMode, why: Option<String>, cx: &mut Context<Workspace>) {
+    let told = &mut ws.theme_mut().told;
+    match why {
+        Some(why) => {
+            if *told != Some((mode, why.clone())) {
+                *told = Some((mode, why.clone()));
+                ws.set_theme_notice(Some(why), cx);
+            }
+        }
+        None if told.as_ref().is_some_and(|(of, _)| *of == mode) => {
+            *told = None;
+            ws.set_theme_notice(None, cx);
+        }
+        None => {}
+    }
+}
+
+/// [`tell`] after a save: a mistake that is still there is said again.
+pub(crate) fn tell_saved(
+    ws: &mut Workspace,
+    mode: ThemeMode,
+    why: Option<String>,
+    cx: &mut Context<Workspace>,
+) {
+    if why.is_some() {
+        ws.theme_mut().told = None;
+    }
+    tell(ws, mode, why, cx);
 }
 
 impl ThemeController {
@@ -311,13 +333,11 @@ pub(crate) fn spawn_reread(
             if ws.theme_mut().mode != mode {
                 return;
             }
-            let fresh = fresh.unwrap_or_else(|why| {
-                if !ws.theme_mut().told.contains(&why) {
-                    ws.theme_mut().told.push(why.clone());
-                    ws.push_pending_notice(NoticeLevel::Warning, why, cx);
-                }
-                None
-            });
+            let (fresh, why) = match fresh {
+                Ok(fresh) => (fresh, None),
+                Err(why) => (None, Some(why)),
+            };
+            tell(ws, mode, why, cx);
             if fresh == cached {
                 return;
             }
@@ -354,7 +374,7 @@ fn spawn_file_watch(
         return None;
     }
     let (tx, mut rx) =
-        tokio::sync::mpsc::unbounded_channel::<Result<ThemeTokensDocument, String>>();
+        tokio::sync::mpsc::unbounded_channel::<Result<ThemeTokensDocument, Option<String>>>();
     let failed = tx.clone();
 
     let watch_result = duet_config::watch::<duet_config::ThemeTokensDocument>(
@@ -372,9 +392,9 @@ fn spawn_file_watch(
                     path = %path.display(),
                     "theme file hot-reload error (kept previous palette): {err}"
                 );
-                if !is_missing(&err) {
-                    let _ = failed.send(Err(not_reloaded_text(&path, &err)));
-                }
+                // (Nor is one that is gone unusable.)
+                let why = (!is_missing(&err)).then(|| not_reloaded_text(&path, &err));
+                let _ = failed.send(Err(why));
             }
         },
     );
@@ -396,7 +416,10 @@ fn spawn_file_watch(
             let doc = match read {
                 Ok(doc) => doc,
                 Err(why) => {
-                    if cx.update(|cx| tell(&workspace, why, cx)).is_err() {
+                    if workspace
+                        .update(cx, |ws, cx| tell_saved(ws, mode, why, cx))
+                        .is_err()
+                    {
                         break;
                     }
                     continue;
@@ -416,7 +439,10 @@ fn spawn_file_watch(
             if updated.is_err() {
                 break; // App shut down mid-reload.
             }
-            let notified = workspace.update(cx, |_ws, cx| cx.notify());
+            let notified = workspace.update(cx, |ws, cx| {
+                tell_saved(ws, mode, None, cx);
+                cx.notify();
+            });
             tracing::info!(target: "duet_ui::theme_controller", "theme file hot-reload applied");
             if notified.is_err() {
                 break;
