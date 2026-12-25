@@ -3993,6 +3993,11 @@ impl Workspace {
         if source_table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
             return;
         }
+        // Shown with another character it would be another folder.
+        let Some(initial_destination) = dest_dir.to_str().map(str::to_owned) else {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        };
         if kind == JobKind::Move {
             source_table.update(cx, |table, cx| table.expect_next(cx));
         }
@@ -4004,8 +4009,6 @@ impl Workspace {
             window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         }
-
-        let initial_destination = dest_dir.to_string_lossy().into_owned();
 
         self.copy_move_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
@@ -4774,7 +4777,10 @@ impl Workspace {
         let Some(dir) = self.require_local(side, LocalAction::CreateFolder, window, cx) else {
             return;
         };
-        let mut initial = dir.to_string_lossy().into_owned();
+        let Some(mut initial) = dir.to_str().map(str::to_owned) else {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        };
         if !initial.ends_with('/') {
             initial.push('/');
         }
@@ -4993,10 +4999,11 @@ impl Workspace {
 
         // The base name: a fed search result (T-5.3.7) is named by its
         // relative path, and the link goes straight into `dest_dir`.
-        let initial_link_path = dest_dir
-            .join(crate::file_table::base_name(&name))
-            .to_string_lossy()
-            .into_owned();
+        let link_path = dest_dir.join(crate::file_table::base_name(&name));
+        let Some(initial_link_path) = link_path.to_str().map(str::to_owned) else {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        };
 
         self.link_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
@@ -8472,6 +8479,7 @@ mod tests {
     mod exactly_what_was_chosen;
     mod fast_keys;
     mod focus_after_clicks;
+    mod line_breaks;
     mod path_bar_leaves;
     mod stale_rows;
 
@@ -19149,6 +19157,26 @@ mod tests {
                 assert!(dialog.form_error().is_some_and(|e| e.contains("lots")));
                 assert!(!dialog.is_running());
                 assert!(dialog.results().is_empty());
+            });
+        });
+    }
+
+    /// The mark stays below the mistake.
+    #[gpui::test]
+    fn a_bad_regular_expression_is_told_in_lines(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = search_tree();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let dialog = open_search_dialog_state(&workspace, vcx);
+            dialog.update_in(vcx, |dialog, window, cx| {
+                dialog.options_mut().name_regex = true;
+                dialog.set_field(0, "a(\u{202e}", window, cx);
+            });
+            press_enter(vcx);
+            dialog.read_with(vcx, |dialog, _| {
+                let error = dialog.form_error().expect("it isn't one");
+                assert!(error.contains("\n    a([U+202E]\n     ^"), "{error}");
+                assert!(!error.contains("[U+000A]"), "{error}");
             });
         });
     }

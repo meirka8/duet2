@@ -1013,6 +1013,65 @@ fn tab_brings_every_field_into_sight(cx: &mut TestAppContext) {
     });
 }
 
+/// Why a field didn't take a text is said in a line of its own below the
+/// fields, and the field stays in sight.
+#[gpui::test]
+fn a_refused_text_is_told_below_the_form(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        std::fs::write(dir.join("bad.zip"), b"PK\x03\x04").unwrap();
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "*", "needle");
+        vcx.write_to_clipboard(gpui::ClipboardItem::new_string("1\u{fdd0}".into()));
+        let refused = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            dialog.read_with(vcx, |d, _| d.refusal().is_some())
+        };
+        for (width, height) in [(1000., 560.), (480., 480.)] {
+            vcx.simulate_resize(gpui::size(px(width), px(height)));
+            dialog.update_in(vcx, |d, window, cx| d.focus_name_field(window, cx));
+            for field in ["Search for:", "Search in:", "Containing:", "Size from"] {
+                vcx.run_until_parked();
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                let before = vcx.debug_bounds(field).expect("drawn").size;
+                vcx.simulate_keystrokes("ctrl-v");
+                for _ in 0..2 {
+                    vcx.run_until_parked();
+                    let _ = vcx.update(|window, cx| window.draw(cx));
+                }
+                let bounds = |vcx: &mut VisualTestContext, what| {
+                    // (Those of a line that is gone stay.)
+                    let bounds = vcx.debug_bounds(what);
+                    bounds.unwrap_or_else(|| panic!("{what} at {width}, {field}"))
+                };
+                assert!(refused(vcx), "{field}");
+                let at = bounds(vcx, field);
+                let form = bounds(vcx, "search-form");
+                let line = bounds(vcx, "search-refusal");
+                let list = bounds(vcx, "search-results");
+                let hints = bounds(vcx, "search-dialog-hints");
+                let card = bounds(vcx, "search-dialog-card");
+                assert_eq!(at.size, before, "{field} at {width}");
+                assert!(at.top() >= form.top() - px(1.), "{field}: {at:?} {form:?}");
+                assert!(
+                    at.bottom() <= form.bottom() + px(1.),
+                    "{field}: {at:?} {form:?}"
+                );
+                assert!(line.top() >= form.bottom(), "{line:?} {form:?}");
+                assert!(line.size.height <= px(24.), "one line: {line:?}");
+                assert!(line.right() <= card.right() && line.bottom() <= list.top());
+                assert!(list.size.height >= px(60.), "{list:?}");
+                assert!(hints.bottom() <= card.bottom(), "{hints:?} {card:?}");
+                // An edit takes the line away.
+                vcx.simulate_input("1");
+                vcx.simulate_keystrokes("backspace");
+                assert!(!refused(vcx), "{field}");
+                vcx.simulate_keystrokes("tab");
+            }
+        }
+    });
+}
+
 /// However long the names, the columns are in one line and in the list.
 #[gpui::test]
 fn the_columns_of_the_results_line_up(cx: &mut TestAppContext) {

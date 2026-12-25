@@ -103,6 +103,7 @@
 //! session ([`SearchMemory`]), so refining a search is one Alt+F7 away.
 //! The results do not, as in TC.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -115,14 +116,14 @@ use duet_search::{
 };
 use duet_types::{EntryKind, ErrorKind, VPath};
 use duet_vfs::mount::{CacheDirProblem, CacheDirRefused};
-use duet_widgets::input::{Escape, IndentInline, Input, InputEvent, InputState, OutdentInline};
+use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, actions, div, px, uniform_list,
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle,
+    WeakEntity, Window, actions, div, px, uniform_list,
 };
 
 use crate::archives::{Archives, OpenError, OpenTicket};
@@ -293,9 +294,22 @@ pub(crate) fn build_spec(
     home: Option<&Path>,
     now: i64,
 ) -> Result<SearchSpec, String> {
-    let roots = parse_roots(&fields.roots, base, home);
+    // The panel's own folder as it is, whatever is in its name.
+    let roots = if fields.roots == base.to_string_lossy() {
+        vec![base.to_path_buf()]
+    } else {
+        parse_roots(&fields.roots, base, home)
+    };
     if roots.is_empty() {
         return Err("Enter a folder to search in.".to_string());
+    }
+    // It would be found only by chance (`duet_search::content`).
+    if fields.content.contains('\n') {
+        return Err(
+            "Files are searched line by line: the text to find can\u{2019}t have a line break \
+             in it."
+                .to_string(),
+        );
     }
     let content = (!fields.content.is_empty()).then(|| ContentSpec {
         text: fields.content.clone(),
@@ -332,12 +346,12 @@ pub(crate) fn build_spec(
 }
 
 /// How a fed listing describes itself in the panel header and tab:
-/// `*.rs`, `/^img_\d+/`, `*.rs containing "todo"`.
+/// `*.rs`, `/^img_\d+/`, `*.rs containing "todo"`. Ready to show.
 pub(crate) fn listing_label(spec: &SearchSpec) -> String {
     let mut label = if spec.name_regex {
-        format!("/{}/", spec.name)
+        format!("/{}/", escape_for_display(&spec.name))
     } else {
-        spec.name.clone()
+        escape_for_display(&spec.name).into_owned()
     };
     if let Some(content) = &spec.content {
         let verb = if content.not_containing {
@@ -345,7 +359,8 @@ pub(crate) fn listing_label(spec: &SearchSpec) -> String {
         } else {
             "containing"
         };
-        label.push_str(&format!(" {verb} \u{201c}{}\u{201d}", content.text));
+        let text = escape_for_display(&content.text);
+        label.push_str(&format!(" {verb} \u{201c}{text}\u{201d}"));
     }
     label
 }
@@ -539,7 +554,7 @@ enum Stop {
 pub(crate) struct SearchDialogState {
     /// Tab order: name, roots, content, size from, size to, after,
     /// before, depth.
-    inputs: [Entity<InputState>; 8],
+    inputs: [NameField; 8],
     options: SearchOptions,
     /// The panel's folder: what relative *Search in* entries mean.
     base: PathBuf,
@@ -584,6 +599,9 @@ pub(crate) struct SearchDialogState {
     form_error: Option<String>,
     /// [`Self::form_error`] is an answer, not an error.
     is_hint: bool,
+    /// Whether a field's refusal of a text and [`Self::form_error`] were
+    /// drawn the last time.
+    drawn_below: (bool, bool),
     handle: Option<SearchHandle>,
     /// Bumped per search; events from an older one are dropped.
     generation: u64,
@@ -615,11 +633,7 @@ impl SearchDialogState {
                     placeholder: &'static str,
                     window: &mut Window,
                     cx: &mut Context<Self>| {
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(value)
-                    .placeholder(placeholder)
-            })
+            NameField::new(&value, placeholder, window, cx)
         };
         let inputs = [
             make(fields.name, "*.txt *.md  |  *.bak .git/", window, cx),
@@ -638,9 +652,11 @@ impl SearchDialogState {
         ];
         let _subscriptions = inputs
             .iter()
-            .map(|input| cx.subscribe_in(input, window, Self::on_input_event))
+            .map(|input| cx.subscribe_in(input.state(), window, Self::on_input_event))
             .collect();
-        inputs[0].update(cx, |state, cx| focus_at_end(state, window, cx));
+        inputs[0]
+            .state()
+            .update(cx, |state, cx| focus_at_end(state, window, cx));
         Self {
             inputs,
             options: memory.options,
@@ -670,6 +686,7 @@ impl SearchDialogState {
             first_error: None,
             form_error: None,
             is_hint: false,
+            drawn_below: (false, false),
             handle: None,
             generation: 0,
             started: None,
@@ -681,7 +698,7 @@ impl SearchDialogState {
     }
 
     fn fields(&self, cx: &App) -> SearchFields {
-        let value = |ix: usize| self.inputs[ix].read(cx).value().to_string();
+        let value = |ix: usize| self.inputs[ix].value(cx);
         SearchFields {
             name: value(0),
             roots: value(1),
@@ -731,6 +748,11 @@ impl SearchDialogState {
     }
 
     #[cfg(test)]
+    pub(crate) fn refusal(&self) -> Option<SharedString> {
+        self.inputs.iter().find_map(NameField::refusal)
+    }
+
+    #[cfg(test)]
     pub(crate) fn options_mut(&mut self) -> &mut SearchOptions {
         &mut self.options
     }
@@ -740,9 +762,7 @@ impl SearchDialogState {
     /// simulate keystrokes into a focused input).
     #[cfg(test)]
     pub(crate) fn set_field(&self, ix: usize, value: &str, window: &mut Window, cx: &mut App) {
-        self.inputs[ix].update(cx, |state, cx| {
-            state.set_value(value.to_string(), window, cx)
-        });
+        self.inputs[ix].set_value(value, window, cx);
     }
 
     fn on_input_event(
@@ -774,7 +794,9 @@ impl SearchDialogState {
             home.as_deref(),
             now,
         )
-        .and_then(|spec| spec.compile().map(|c| (spec, c)).map_err(|e| e.to_string()));
+        .and_then(|spec| spec.compile().map(|c| (spec, c)).map_err(|e| e.to_string()))
+        // It may have what was typed in it.
+        .map_err(|message| written_out(&message));
         let with_archives = spec.and_then(|(spec, compiled)| {
             if !self.options.in_archives {
                 return Ok((spec, compiled));
@@ -866,7 +888,10 @@ impl SearchDialogState {
                 SearchEvent::Progress(progress) => self.progress = progress,
                 SearchEvent::Error { path, message } => {
                     if self.first_error.is_none() {
-                        self.first_error = Some(format!("{}: {message}", path.display()));
+                        let path = path.to_string_lossy();
+                        let message = escape_for_display(&message);
+                        self.first_error =
+                            Some(format!("{}: {message}", escape_for_display(&path)));
                     }
                 }
                 SearchEvent::ArchiveSkipped(archive) => {
@@ -1277,17 +1302,23 @@ impl SearchDialogState {
         }
         self.inputs
             .iter()
-            .position(|input| input.read(cx).focus_handle(cx).is_focused(window))
+            .position(|input| input.state().read(cx).focus_handle(cx).is_focused(window))
             .map(Stop::Field)
+    }
+
+    fn scroll_to_field(&self, ix: usize) {
+        // Its place among the children of the form.
+        let item = [1, 3, 4].get(ix).copied().unwrap_or(ix + 3);
+        self.form_scroll.scroll_to_item(item);
     }
 
     fn focus_stop(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
         match stop {
             Stop::Field(ix) => {
-                // Its place among the children of the form.
-                let item = [1, 3, 4].get(ix).copied().unwrap_or(ix + 3);
-                self.form_scroll.scroll_to_item(item);
-                self.inputs[ix].update(cx, |state, cx| focus_at_end(state, window, cx));
+                self.scroll_to_field(ix);
+                self.inputs[ix]
+                    .state()
+                    .update(cx, |state, cx| focus_at_end(state, window, cx));
             }
             Stop::Results => window.focus(&self.results_focus),
         }
@@ -1477,10 +1508,10 @@ impl SearchDialogState {
     fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let hit = &self.results[ix];
         let in_archive = hit.in_archive().is_some();
+        // As the panels show names, on disk and in archives.
         let mut name = relative_name(&self.results_root, &hit.shown());
-        if in_archive {
-            // The names are whoever's who made the archive.
-            name = escape_for_display(&name).into_owned();
+        if let Cow::Owned(shown) = escape_for_display(&name) {
+            name = shown;
         }
         if hit.metadata.kind == EntryKind::Directory {
             name.push('/');
@@ -1577,7 +1608,30 @@ fn switch(
         .child(SharedString::from(format!("{label}: {value} ({key})")))
 }
 
-fn field_row(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+/// The fields, as a message below them names them.
+const FIELDS: [&str; 8] = [
+    "Search for",
+    "Search in",
+    "Containing",
+    "Size from",
+    "Size to",
+    "Modified after",
+    "Modified before",
+    "Subfolder levels",
+];
+
+/// A message with what was typed in it. It can have several lines, indented
+/// ones too: a regular expression's has a mark below the mistake.
+fn written_out(message: &str) -> String {
+    let line = |line: &str| {
+        let text = line.trim_start_matches(' ');
+        let indent = &line[..line.len() - text.len()];
+        format!("{indent}{}", escape_for_display(text))
+    };
+    message.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
+fn field_row(label: &'static str, input: &NameField) -> impl IntoElement + use<> {
     div()
         .w_full()
         .flex()
@@ -1594,11 +1648,11 @@ fn field_row(label: &'static str, input: &Entity<InputState>) -> impl IntoElemen
             div()
                 .debug_selector(|| label.into())
                 .flex_1()
-                .child(Input::new(input)),
+                .child(input.plain_element()),
         )
 }
 
-fn small_field(label: &'static str, input: &Entity<InputState>, width: f32) -> impl IntoElement {
+fn small_field(label: &'static str, input: &NameField, width: f32) -> impl IntoElement + use<> {
     div()
         .flex_none()
         .flex()
@@ -1609,7 +1663,7 @@ fn small_field(label: &'static str, input: &Entity<InputState>, width: f32) -> i
             div()
                 .debug_selector(|| label.into())
                 .w(px(width))
-                .child(Input::new(input)),
+                .child(input.plain_element()),
         )
 }
 
@@ -1621,6 +1675,22 @@ impl Render for SearchDialogState {
             window.focus(&self.results_focus);
         }
         self.results_focus_is_focused = self.results_focus.is_focused(window);
+        // Below the form, whole: the small fields have no room for it. And so
+        // it says which field.
+        let mut fields = self.inputs.iter().zip(FIELDS);
+        let refusal =
+            fields.find_map(|(input, field)| input.refusal_of(&format!("\u{201c}{field}\u{201d}")));
+        // Such a line takes room from the form, which may have to scroll once
+        // it has its new height.
+        let below = (refusal.is_some(), self.form_error.is_some());
+        if std::mem::replace(&mut self.drawn_below, below) != below {
+            cx.defer_in(window, |this, window, cx| {
+                if let Some(Stop::Field(ix)) = this.current_stop(window, cx) {
+                    this.scroll_to_field(ix);
+                    cx.notify();
+                }
+            });
+        }
         let tokens = TokenPalette::current(cx);
         let o = self.options;
         let muted = tokens.color.statusbar_fg;
@@ -1734,7 +1804,7 @@ impl Render for SearchDialogState {
                 );
         // (Not above the list of what was left out: the room is needed.)
         let cost = (o.in_archives && !self.lists_skipped)
-            .then(|| cost_text(!self.inputs[2].read(cx).value().is_empty()));
+            .then(|| cost_text(!self.inputs[2].value(cx).is_empty()));
 
         let text_switches =
             div()
@@ -1984,6 +2054,16 @@ impl Render for SearchDialogState {
                         .child(text),
                 )
             })
+            .when_some(refusal, |this, why| {
+                this.child(
+                    div()
+                        .debug_selector(|| "search-refusal".into())
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(tokens.color.error)
+                        .child(why),
+                )
+            })
             .when_some(self.form_error.clone(), |this, error| {
                 this.child(
                     div()
@@ -2212,6 +2292,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(listing_label(&spec), r"/^a\d/");
+        let odd = SearchFields {
+            content: "p\rq".into(),
+            ..fields("\"a\nb\u{fdd0}\"", "/x")
+        };
+        let spec = build_spec(&odd, &o, Path::new("/"), None, 0).unwrap();
+        assert_eq!(spec.name, "\"a\nb\u{fdd0}\"");
+        assert_eq!(
+            listing_label(&spec),
+            "\"a[U+000A]b[U+FDD0]\" containing \u{201c}p[U+000D]q\u{201d}"
+        );
+        let two_lines = SearchFields {
+            content: "p\nq".into(),
+            ..fields("*", "/x")
+        };
+        assert!(build_spec(&two_lines, &o, Path::new("/"), None, 0).is_err());
     }
 
     #[test]
