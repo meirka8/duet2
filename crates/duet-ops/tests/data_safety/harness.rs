@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use duet_ops::{
-    ExecutionControl, JobEvent, JobId, JobKind, JobReport, Journal, JournalReader, Plan,
-    RecoveryReport, ResumePlan, discard_orphaned_partials, execute, prepare_resume,
+    ExecutionControl, Interrupted, JobEvent, JobId, JobKind, JobReport, Journal, JournalReader,
+    Plan, RecoveryReport, ResumePlan, execute,
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, UnixPathBuf, VPath, VfsError};
 use duet_vfs::{
@@ -226,6 +226,8 @@ pub enum Backend {
     /// `LocalFs` with mounts `a` and `b` of two storages
     /// ([`crate::second_mount::TwoMounts`]).
     TwoMounts(crate::second_mount::Driver),
+    /// The same on drives without a journal, one of which fails a call.
+    FailingMounts(crate::second_mount::Drives),
 }
 
 impl Backend {
@@ -239,6 +241,9 @@ impl Backend {
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
             Backend::Interloper => Arc::new(Interloper),
             Backend::TwoMounts(driver) => Arc::new(crate::second_mount::TwoMounts::of_two(driver)),
+            Backend::FailingMounts(drives) => {
+                Arc::new(crate::second_mount::TwoMounts::on_drives(drives))
+            }
         }
     }
 }
@@ -583,7 +588,8 @@ fn resume_or(
     report: &RecoveryReport,
 ) -> Resumed {
     let fs = backend.fs();
-    let decision = block_on(prepare_resume(&*fs, report, state_dir)).expect("prepare_resume");
+    let interrupted = Interrupted::take(report.job_id, state_dir).expect("take the job");
+    let decision = block_on(interrupted.prepare_resume(&*fs)).expect("prepare_resume");
     let job_report = if decision.plan.steps.is_empty() {
         None
     } else {
@@ -597,8 +603,8 @@ fn resume_or(
             4,
         ))
     };
-    Journal::open(report.job_id, state_dir)
-        .and_then(|journal| journal.resolve(report, "resumed by the data-safety suite"))
+    interrupted
+        .resolve("resumed by the data-safety suite")
         .expect("resolve the interrupted job's journal");
     Resumed {
         decision,
@@ -609,10 +615,10 @@ fn resume_or(
 /// The product's discard: remove the scratch files, close the journal.
 pub fn discard(world: &World, backend: Backend, report: &RecoveryReport) {
     let fs = backend.fs();
-    block_on(discard_orphaned_partials(&*fs, report, &world.state))
-        .expect("discard_orphaned_partials");
-    Journal::open(report.job_id, &world.state)
-        .and_then(|journal| journal.resolve(report, "discarded by the data-safety suite"))
+    let interrupted = Interrupted::take(report.job_id, &world.state).expect("take the job");
+    block_on(interrupted.discard_orphaned_partials(&*fs)).expect("discard_orphaned_partials");
+    interrupted
+        .resolve("discarded by the data-safety suite")
         .expect("resolve the interrupted job's journal");
 }
 

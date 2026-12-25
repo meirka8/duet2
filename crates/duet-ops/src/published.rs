@@ -74,6 +74,7 @@ mod tests {
             ino: Some(7),
             is_dir: Some(false),
             made,
+            mount: None,
         };
         let made = |secs| Some((EntryKind::File, Timestamp::new(secs, 0)));
         // As a listing has it, with a size and a time of writing.

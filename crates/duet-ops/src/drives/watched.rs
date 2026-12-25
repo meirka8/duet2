@@ -38,6 +38,12 @@ fn lost_a_write(call: Call, e: &VfsError) -> bool {
     means_a_lost_write(call, e.kind(), errno(e))
 }
 
+/// Whether the backend itself refused the call, without asking the drive: a
+/// folder of the job is another one, or cannot be told (`local::beneath`).
+pub(crate) fn is_refusal(e: &VfsError) -> bool {
+    errno(e) == Some(libc::ELOOP)
+}
+
 fn reason(e: &VfsError) -> Because {
     match e.kind() {
         ErrorKind::Space => Because::Full,
@@ -48,8 +54,15 @@ fn reason(e: &VfsError) -> Because {
 /// The kernel's, if it is known.
 pub(crate) fn errno(e: &VfsError) -> Option<i32> {
     use std::error::Error as _;
-    let io = e.source().and_then(|s| s.downcast_ref::<std::io::Error>());
-    io.and_then(std::io::Error::raw_os_error)
+    // (Not only the nearest one: a refusal can say more than its number.)
+    let mut source = e.source();
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return io.raw_os_error();
+        }
+        source = e.source();
+    }
+    None
 }
 
 fn means_a_lost_write(call: Call, kind: ErrorKind, errno: Option<i32>) -> bool {
@@ -165,16 +178,25 @@ impl Notes {
     }
 }
 
-/// Where to ask which drive `p` itself is on: the folder it is in, which
-/// may be the only thing left.
-fn around(p: &VPath) -> Vec<VPath> {
-    p.parent().into_iter().chain([p.clone()]).collect()
+/// Where to ask which drive `p` itself is on: the folder it is in, or, if it
+/// is not there (any more), the nearest one that is.
+fn around(p: &VPath) -> impl Iterator<Item = VPath> + Send {
+    let mut above = above(p);
+    above.next().into_iter().chain([p.clone()]).chain(above)
 }
 
 /// Where to ask which drive `p` leads to: a folder that is a symlink is flushed
 /// where it leads.
-fn here(p: &VPath) -> Vec<VPath> {
-    [p.clone()].into_iter().chain(p.parent()).collect()
+fn here(p: &VPath) -> impl Iterator<Item = VPath> + Send {
+    [p.clone()].into_iter().chain(above(p))
+}
+
+fn above(p: &VPath) -> impl Iterator<Item = VPath> + Send + use<> {
+    let mut at = p.clone();
+    std::iter::from_fn(move || {
+        at = at.parent()?;
+        Some(at.clone())
+    })
 }
 
 impl<F> Watched<F>
@@ -185,20 +207,23 @@ where
     /// The drive of the first of `at` that is there. To be asked before a call
     /// that writes: after a failure the drive may not answer, or something else
     /// may be mounted in its place.
-    async fn drive_of(&self, at: &[VPath]) -> Place {
+    async fn drive_of(&self, at: impl Iterator<Item = VPath> + Send) -> Place {
+        let mut first = None;
         for at in at {
-            let mount = match self.fs.device_of(at).await {
+            let mount = match self.fs.device_of(&at).await {
                 Ok(found) => Mount::from(found),
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    first.get_or_insert(at);
+                    continue;
+                }
                 // Not asked. (What a symlink leads to is not where it writes.)
-                Err(e) if errno(&e) == Some(libc::ELOOP) => Mount::unknown(),
-                Err(_) => mount_over(at).unwrap_or_else(Mount::unknown),
+                Err(e) if is_refusal(&e) => Mount::unknown(),
+                Err(_) => mount_over(&at).unwrap_or_else(Mount::unknown),
             };
-            let at = at.clone();
             return Place { at, mount };
         }
         Place {
-            at: at[0].clone(),
+            at: first.expect("a path has a place"),
             mount: Mount::unknown(),
         }
     }
@@ -307,7 +332,7 @@ where
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
-        let on = self.drive_of(&around(p)).await;
+        let on = self.drive_of(around(p)).await;
         let opened = self.fs.open_write(p, o).await;
         let inner = self.note(Call::Change, &on, opened).await?;
         Ok(match self.in_question(on).await {
@@ -322,37 +347,37 @@ where
     }
 
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> Result<()> {
-        let on = self.drive_of(&around(p)).await;
+        let on = self.drive_of(around(p)).await;
         let made = self.fs.create_dir(p, mode).await;
         self.note(Call::Change, &on, made).await
     }
 
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
-        let on = self.drive_of(&around(p)).await;
+        let on = self.drive_of(around(p)).await;
         let removed = self.fs.remove(p, kind).await;
         self.note(Call::Change, &on, removed).await
     }
 
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
-        let on = self.drive_of(&around(to)).await;
+        let on = self.drive_of(around(to)).await;
         let renamed = self.fs.rename(from, to, flags).await;
         self.note(Call::Change, &on, renamed).await
     }
 
     async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
-        let on = self.drive_of(&around(dest)).await;
+        let on = self.drive_of(around(dest)).await;
         let linked = self.fs.link(source, dest).await;
         self.note(Call::Change, &on, linked).await
     }
 
     async fn symlink(&self, target: &str, link_path: &VPath) -> Result<()> {
-        let on = self.drive_of(&around(link_path)).await;
+        let on = self.drive_of(around(link_path)).await;
         let linked = self.fs.symlink(target, link_path).await;
         self.note(Call::Change, &on, linked).await
     }
 
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
-        let on = self.drive_of(&around(p)).await;
+        let on = self.drive_of(around(p)).await;
         let set = self.fs.set_meta(p, m).await;
         self.note(Call::Change, &on, set).await
     }
@@ -367,7 +392,7 @@ where
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> Result<CopyOutcome> {
-        let on = self.drive_of(&around(to)).await;
+        let on = self.drive_of(around(to)).await;
         let copied = self.fs.server_side_copy(from, to, on_progress).await;
         if matches!(&copied, Err(e) if e.path() == Some(from)) {
             // It could not be read.
@@ -377,7 +402,7 @@ where
     }
 
     async fn sync(&self, p: &VPath) -> Result<()> {
-        let on = self.drive_of(&here(p)).await;
+        let on = self.drive_of(here(p)).await;
         let file = file_id(self, p).await;
         let flushed = self.fs.sync(p).await;
         self.note_file(p, file, &flushed).await;
@@ -385,7 +410,7 @@ where
     }
 
     async fn sync_published(&self, p: &VPath) -> Result<()> {
-        let on = self.drive_of(&around(p)).await;
+        let on = self.drive_of(around(p)).await;
         let file = file_id(self, p).await;
         let flushed = self.fs.sync_published(p).await;
         self.note_file(p, file, &flushed).await;
@@ -393,8 +418,8 @@ where
     }
 
     async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
-        let on = self.drive_of(&around(p)).await;
-        let within = self.drive_of(&here(p)).await;
+        let on = self.drive_of(around(p)).await;
+        let within = self.drive_of(here(p)).await;
         let file = file_id(self, p).await;
         let confirmed = self.fs.confirm_flushed(p).await;
         self.note_file(p, file, &confirmed).await;
@@ -423,7 +448,7 @@ where
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
-        let on = self.drive_of(&here(p)).await;
+        let on = self.drive_of(here(p)).await;
         let flushed = self.fs.sync_fs(p).await;
         self.note(Call::Flush, &on, flushed).await
     }
@@ -434,7 +459,7 @@ where
         };
         Ok(Some(Box::new(WatchedHandle {
             inner,
-            mount: self.in_question(self.drive_of(&around(p)).await).await,
+            mount: self.in_question(self.drive_of(around(p)).await).await,
             // (It may have another name by then.)
             file: file_id(self, p).await,
             notes: Arc::clone(&self.notes),
@@ -464,6 +489,10 @@ where
 
     async fn file_identity(&self, p: &VPath) -> Result<Option<FileIdentity>> {
         self.fs.file_identity(p).await
+    }
+
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        self.fs.numbers_are_lent(p).await
     }
 
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
@@ -638,10 +667,22 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink(dir.path(), root.join("swapped")).unwrap();
         let roots = [ConfineRoot {
+            numbers_lent: false,
             path: path(&root),
             identity: None,
         }];
         let fs = LocalFs.confined(&roots).unwrap();
+        // The folder of a job on a FAT drive that was mounted again since.
+        let [lent] = roots.clone().map(|root| ConfineRoot {
+            numbers_lent: true,
+            identity: Some(EntryIdentity {
+                dev: Some(1),
+                ino: Some(1),
+                ..Default::default()
+            }),
+            ..root
+        });
+        let lent = LocalFs.confined(&[lent]).unwrap();
         let foreign = VPath::new(
             duet_types::MountId::Root {
                 scheme: duet_types::Scheme::new("mem").unwrap(),
@@ -649,7 +690,12 @@ mod tests {
             },
             duet_types::UnixPathBuf::new("/f").unwrap(),
         );
-        for p in [path(&root.join("swapped/f")), foreign] {
+        let own = path(&root.join("f"));
+        for (fs, p) in [
+            (&fs, path(&root.join("swapped/f"))),
+            (&fs, foreign),
+            (&lent, own),
+        ] {
             for e in [
                 fs.sync(&p).await.unwrap_err(),
                 fs.sync_published(&p).await.unwrap_err(),
@@ -659,6 +705,7 @@ mod tests {
                 // (The folder itself is flushed where the link leads: no "f".)
                 let refused = e.message().contains("nothing was done");
                 assert!(refused || e.kind() == ErrorKind::NotFound, "{e}");
+                assert_eq!(is_refusal(&e), refused && p.mount().is_local(), "{e}");
                 assert!(!lost_a_write(Call::Flush, &e), "{e}");
             }
         }
@@ -673,12 +720,18 @@ mod tests {
         let tell: Tell = Box::new(|_| Box::pin(async { true }));
         let fs = Watched::new(Arc::new(LocalFs) as Arc<dyn FileSystem>, tell, Vec::new());
         let proc = Mount::of(&fs, &path("/proc")).await.unwrap();
-        let on = fs.drive_of(&here(&path("/proc/there is none"))).await;
+        let on = fs.drive_of(here(&path("/proc/there is none"))).await;
         assert_eq!((&on.at, &on.mount), (&path("/proc"), &proc));
         // (No folder: another answer than "there is none".)
-        let on = fs.drive_of(&[path("/proc/version/x"), path("/dev")]).await;
-        assert_eq!(on.mount, proc);
+        let on = fs.drive_of([path("/proc/version/x"), path("/dev")].into_iter());
+        assert_eq!(on.await.mount, proc);
+        // What is removed may never have been made, nor the folder it was in.
+        for at in ["/proc/none/in", "/proc/none/in/it"] {
+            let on = fs.drive_of(around(&path(at))).await;
+            assert_eq!((&on.at, &on.mount), (&path("/proc"), &proc), "{at}");
+        }
         let roots = [ConfineRoot {
+            numbers_lent: false,
             path: path("/proc"),
             identity: None,
         }];
@@ -705,6 +758,7 @@ mod tests {
         });
         let fs = Watched::new(Arc::new(LocalFs) as Arc<dyn FileSystem>, tell, Vec::new());
         let proc = ConfineRoot {
+            numbers_lent: false,
             path: path("/proc"),
             identity: None,
         };

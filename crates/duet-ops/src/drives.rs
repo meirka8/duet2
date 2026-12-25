@@ -60,7 +60,7 @@ mod learned;
 mod place;
 mod watched;
 
-pub(crate) use watched::{Tell, Watched, errno};
+pub(crate) use watched::{Tell, Watched, errno, is_refusal};
 
 /// One time a drive was mounted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,7 +122,7 @@ pub(crate) fn begins_on(plan: &Plan) -> Vec<Mount> {
 }
 
 /// The kernel's name for this boot; empty if it does not tell.
-fn boot_id() -> &'static str {
+pub(crate) fn boot_id() -> &'static str {
     static BOOT: OnceLock<String> = OnceLock::new();
     BOOT.get_or_init(|| {
         let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id");

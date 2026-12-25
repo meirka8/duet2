@@ -529,7 +529,7 @@ fn give_back(fs: &impl Calls) -> std::result::Result<bool, Errno> {
         }
         // A folder, or another user's file: looked up and renamed, with the
         // gap the module docs describe.
-        Err(e) if cannot_link(e) => match fs.source() {
+        Err(e) if cannot_link(e) => match source_there(fs) {
             Err(Errno::NOENT) => fs.rename_back().map(|()| false),
             Ok(_) => Err(Errno::EXIST),
             Err(e) => Err(e),

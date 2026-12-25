@@ -3,7 +3,7 @@
 //! anything above `duet-vfs` addresses files through.
 
 use async_trait::async_trait;
-use duet_types::{Caps, MetaPatch, Metadata, Result, Timestamp, VPath};
+use duet_types::{Caps, EntryKind, MetaPatch, Metadata, Result, Timestamp, VPath};
 use futures_core::stream::BoxStream;
 
 use crate::{AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry};
@@ -26,6 +26,12 @@ pub struct DeviceIdentity {
 /// `st_ino`. Two paths with the same identity are one entry (two hard
 /// links, or two names a filesystem folds together). `None` in either
 /// field: the backend cannot say.
+///
+/// On FAT and exFAT an entry has no number of its own: the kernel gives it
+/// one when it loads it, so a number seen again names the same entry, but
+/// an entry evicted from the cache comes back with another number. To find
+/// that two paths are *not* one entry there, the first has to answer the
+/// same number before and after the second is asked.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EntryIdentity {
     pub dev: Option<u64>,
@@ -34,10 +40,23 @@ pub struct EntryIdentity {
     /// the backend did not say.
     pub is_dir: Option<bool>,
     /// What kind of entry it is and when it was made, if the backend says.
-    /// Not compared: one identity may come from a call that did not ask.
-    pub made: Option<(duet_types::EntryKind, duet_types::Timestamp)>,
+    /// Two entries can have been made at the same time, and exFAT sets a
+    /// folder's anew when an entry is renamed in it.
+    pub made: Option<(EntryKind, Timestamp)>,
+    /// The mount it is on ([`DeviceIdentity::mount_id`]), where the backend
+    /// was asked for it: in a [`ConfineRoot`], and nowhere else.
+    pub mount: Option<u64>,
 }
 
+impl EntryIdentity {
+    /// When it was made, if that says anything ([`known_birth`]).
+    pub fn born(&self) -> Option<Timestamp> {
+        known_birth(self.made.map(|(_, at)| at))
+    }
+}
+
+/// `made` and `mount` are not compared: one of the two identities may come
+/// from a call that did not ask for them.
 impl PartialEq for EntryIdentity {
     fn eq(&self, other: &Self) -> bool {
         (self.dev, self.ino, self.is_dir) == (other.dev, other.ino, other.is_dir)
@@ -45,6 +64,16 @@ impl PartialEq for EntryIdentity {
 }
 
 impl Eq for EntryIdentity {}
+
+/// `born` unless it says nothing. A filesystem without times of birth, or a
+/// folder without one (the root folder of a FAT drive), gives the epoch; FAT
+/// and exFAT give the first days of 1980 for a folder made by something that
+/// had no clock, as many cameras do. Any number of drives share those.
+pub fn known_birth(born: Option<Timestamp>) -> Option<Timestamp> {
+    /// 1980-01-02T00:00:00Z.
+    const FIRST: i64 = 315_619_200;
+    born.filter(|t| t.secs >= FIRST)
+}
 
 /// What [`FileSystem::file_identity`] reports: device, number, and time of birth
 /// if there is one, since numbers are used again.
@@ -59,11 +88,18 @@ pub struct FileIdentity {
 /// were listed from or write into, and, when known, the folder its path
 /// must still resolve to ([`EntryIdentity`] of the path with symlinks
 /// followed, recorded when the job was planned). A root whose path now
-/// resolves to another folder fails every call below it.
+/// resolves to another folder fails every call below it. With
+/// [`EntryIdentity::made`] and [`EntryIdentity::mount`] a folder on FAT or
+/// exFAT is known again after the kernel gave it another number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfineRoot {
     pub path: VPath,
     pub identity: Option<EntryIdentity>,
+    /// What [`FileSystem::numbers_are_lent`] answered when `identity` was
+    /// recorded. Such a folder is never known again on another mount, and a
+    /// refusal then says so ([`crate::local::NeverKnownAgain`]), whatever is
+    /// in its place now.
+    pub numbers_lent: bool,
 }
 
 impl From<VPath> for ConfineRoot {
@@ -72,6 +108,7 @@ impl From<VPath> for ConfineRoot {
         ConfineRoot {
             path,
             identity: None,
+            numbers_lent: false,
         }
     }
 }
@@ -854,6 +891,7 @@ pub trait FileSystem: Send + Sync {
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
             made: meta.created.map(|created| (meta.kind, created)),
+            mount: None,
         })
     }
 
@@ -877,6 +915,14 @@ pub trait FileSystem: Send + Sync {
         })
     }
 
+    /// Whether the filesystem `p` is on (symlinks followed) only lends its
+    /// entries their numbers, as FAT and exFAT do
+    /// ([`duet_types::Numbers::Lent`]). The provided implementation answers
+    /// `false`: not known to.
+    async fn numbers_are_lent(&self, _p: &VPath) -> bool {
+        false
+    }
+
     /// Whether entries in the folder `p` may be replaced by swapping
     /// another entry in with [`RenameFlags::EXCHANGE`] and then deciding
     /// what to do with the one that came out -- `duet_ops`'s parallel
@@ -891,8 +937,14 @@ pub trait FileSystem: Send + Sync {
     ///   loaded, so one evicted and loaded again comes back with another
     ///   number; a backend without inode numbers cannot name it at all.
     ///
+    /// `duet_ops` reads a second answer from it: `true` also means that two
+    /// different numbers are two entries, and it then reads no folder to see
+    /// whether two names are one entry. So the second condition has to be
+    /// certain even where nothing is swapped.
+    ///
     /// The provided implementation answers `false`, which is always safe:
-    /// the caller then replaces one entry per folder at a time.
+    /// the caller then replaces one entry per folder at a time, and compares
+    /// names as well as numbers.
     async fn exchange_replace_supported(&self, _p: &VPath) -> bool {
         false
     }

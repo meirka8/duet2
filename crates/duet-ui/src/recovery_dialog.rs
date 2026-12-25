@@ -108,10 +108,11 @@
 //! close variant here
 //!
 //! Both actions run their real work — `queue.enqueue`/`fs.remove` plus the
-//! `Journal::open`/`resolve` call that makes it durable — inside one
+//! `Interrupted::resolve` call that makes it durable — inside one
 //! `tokio_handle.spawn`'d task on `duet-ui`'s real multi-threaded Tokio
 //! runtime, with no `spawn_blocking` wrapper around the blocking journal/FS
-//! calls. That is not an oversight: `duet_ops::executor`'s own `execute()`
+//! calls (but for `Interrupted::take`, which reads every journal). That is
+//! not an oversight: `duet_ops::executor`'s own `execute()`
 //! doc comment (its "Operational requirement: needs a genuinely
 //! multi-threaded runtime" section) documents this codebase's actual
 //! convention — blocking local-FS/journal calls run inline on a runtime
@@ -134,12 +135,13 @@
 //! all in `workspace.rs`: there is no "no live `Window`" gap here for one
 //! to bridge.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_ops::{
-    AnchorRole, ConflictResolver, Discarded, JobId, Journal, QueueManager, RecoveryReport,
-    ResumeError, Step, discard_orphaned_partials, prepare_resume,
+    AnchorRole, ConflictResolver, Discarded, Interrupted, JobId, JobKind, NotTaken, Plan,
+    QueueManager, RecoveryReport, ResumeError, Step,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -316,7 +318,7 @@ impl RecoveryDialogState {
     }
 
     /// Enter: hands the cursor report's still-dangling steps to a fresh job
-    /// (`duet_ops::prepare_resume` -> `QueueManager::enqueue_resumed`). The
+    /// (`Interrupted::prepare_resume` -> `QueueManager::enqueue_resumed`). The
     /// queue durably resolves the *original* job's journal, so that it stops
     /// being reported by a future scan, once the fresh job has a journal of its
     /// own: if that one is cancelled while it waits, or Duet is closed, the
@@ -326,7 +328,7 @@ impl RecoveryDialogState {
         if self.busy {
             return;
         }
-        let Some(report) = self.reports.get(self.cursor).cloned() else {
+        let Some(job_id) = self.reports.get(self.cursor).map(|report| report.job_id) else {
             return;
         };
         self.busy = true;
@@ -335,7 +337,6 @@ impl RecoveryDialogState {
         let state_dir = self.state_dir.clone();
         let queue = self.queue.clone();
         let resolver = self.conflict_resolver.clone();
-        let job_id = report.job_id;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (later_tx, later) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
@@ -349,10 +350,20 @@ impl RecoveryDialogState {
             // of the job that is away, or a partial that cannot be removed,
             // aborts before anything is enqueued or resolved: the job stays
             // in the list.
-            let resume = match prepare_resume(&*fs, &report, &state_dir).await {
+            let interrupted = match take(job_id, &state_dir).await {
+                Ok(interrupted) => interrupted,
+                Err(e) => {
+                    let _ = tx.send(not_taken(&e));
+                    return;
+                }
+            };
+            let resume = match interrupted.prepare_resume(&*fs).await {
                 Ok(resume) => resume,
                 Err(e) => {
-                    let _ = tx.send(Err(not_resumed(&e)));
+                    let refused = not_resumed(interrupted.report(), &e);
+                    // Given back first: "Discard" can be what comes next.
+                    drop(interrupted);
+                    let _ = tx.send(Err(refused));
                     return;
                 }
             };
@@ -361,15 +372,15 @@ impl RecoveryDialogState {
                 // `Completion` record was lost with the process.
                 let reason =
                     "nothing left to resume: every interrupted step had already taken effect";
-                let resolved = Journal::open(job_id, &state_dir)
-                    .and_then(|journal| journal.resolve(&report, reason))
+                let resolved = interrupted
+                    .resolve(reason)
                     .map(|()| None)
                     .map_err(|e| not_resolved(&e));
                 let _ = tx.send(resolved);
                 return;
             }
             let (_, closed) = queue.enqueue_resumed(
-                report,
+                interrupted,
                 resume.plan,
                 0,
                 fs,
@@ -407,26 +418,33 @@ impl RecoveryDialogState {
         if self.busy {
             return;
         }
-        let Some(report) = self.reports.get(self.cursor).cloned() else {
+        let Some(job_id) = self.reports.get(self.cursor).map(|report| report.job_id) else {
             return;
         };
         self.busy = true;
         cx.notify();
 
         let state_dir = self.state_dir.clone();
-        let job_id = report.job_id;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-            let discarded = match discard_orphaned_partials(&*fs, &report, &state_dir).await {
+            let interrupted = match take(job_id, &state_dir).await {
+                Ok(interrupted) => interrupted,
+                Err(e) => {
+                    let _ = tx.send(not_taken(&e));
+                    return;
+                }
+            };
+            let discarded = match interrupted.discard_orphaned_partials(&*fs).await {
                 Ok(discarded) => discarded,
                 Err(e) => {
+                    drop(interrupted);
                     let _ = tx.send(Err(not_resolved(&e)));
                     return;
                 }
             };
-            let resolved = Journal::open(job_id, &state_dir)
-                .and_then(|journal| journal.resolve(&report, "discarded at startup recovery"))
+            let resolved = interrupted
+                .resolve("discarded at startup recovery")
                 .map(|()| left_behind(&discarded))
                 .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
@@ -450,7 +468,7 @@ impl RecoveryDialogState {
     fn finish_action(
         &mut self,
         job_id: JobId,
-        rx: tokio::sync::oneshot::Receiver<Result<Option<String>, String>>,
+        rx: tokio::sync::oneshot::Receiver<Result<Option<(NoticeLevel, String)>, String>>,
         later: Option<tokio::sync::oneshot::Receiver<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -465,9 +483,9 @@ impl RecoveryDialogState {
                     match outcome {
                         Ok(Ok(notice)) => {
                             this.retire(job_id, window, cx);
-                            if let Some(notice) = notice {
+                            if let Some((level, notice)) = notice {
                                 let _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.push_pending_notice(NoticeLevel::Warning, notice, cx);
+                                    workspace.push_pending_notice(level, notice, cx);
                                 });
                             }
                         }
@@ -754,41 +772,182 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
         .children(step_lines)
 }
 
-/// What the user is told about files a discard did not remove.
-fn left_behind(discarded: &Discarded) -> Option<String> {
-    let named = |paths: &[VPath]| {
-        let first = path_str(paths.first()?);
-        Some(match paths.len() - 1 {
-            0 => first.to_owned(),
-            n => format!("{first} and {n} more"),
-        })
+/// What the user is told about files a discard did not remove, and how
+/// loudly: that something may be left on a drive stays until it is read.
+fn left_behind(discarded: &Discarded) -> Option<(NoticeLevel, String)> {
+    // One by its path; of several the first, and every folder they are in.
+    let named = |files: &[VPath]| {
+        let first = path_str(files.first()?);
+        if files.len() == 1 {
+            return Some(first.to_owned());
+        }
+        let folders: BTreeSet<String> = files
+            .iter()
+            .filter_map(|file| Some(path_str(&file.parent()?).to_owned()))
+            .collect();
+        let folders = Vec::from_iter(folders).join(", ");
+        Some(format!("{first} and {} more in {folders}", files.len() - 1))
     };
     let left = named(&discarded.left).map(|files| {
+        if discarded.left.len() == 1 {
+            format!(
+                "The interrupted job left {files}. It can be what another program saved while a \
+                 file was being renamed, so it wasn't removed. Look at it, then rename or \
+                 delete it."
+            )
+        } else {
+            format!(
+                "The interrupted job left {files}. They can be what another program saved while \
+                 files were being renamed, so they weren't removed. Look at them, then rename \
+                 or delete them."
+            )
+        }
+    });
+    let partials = named(&discarded.partials).map(|files| {
+        if discarded.partials.len() == 1 {
+            format!(
+                "An unfinished file may be left: {files}. Duet didn't remove it because its \
+                 folder is missing or can't be recognised. If you find the file on the same \
+                 drive, you can delete it."
+            )
+        } else {
+            format!(
+                "Unfinished files may be left: {files}. Duet didn't remove them because their \
+                 folder is missing or can't be recognised. If you find them on the \
+                 same drive, you can delete them."
+            )
+        }
+    });
+    let unseen = (!discarded.unseen.is_empty()).then(|| {
+        let folders: Vec<&str> = discarded.unseen.iter().map(path_str).collect();
+        let folders = folders.join(", ");
         format!(
-            "The interrupted job left {files}. It can be what another program saved while a \
-             file was being renamed, so it wasn't removed. Look at it, then rename or delete it."
+            "Duet couldn't look into {folders}. Files whose names start with “.duet-partial-” \
+             may be left there."
         )
     });
-    let unseen = named(&discarded.unseen).map(|folders| {
-        format!(
-            "The job was discarded, but Duet couldn't look into {folders}. Files whose names \
-             start with “.duet-partial-” may be left there."
-        )
-    });
-    match (left, unseen) {
-        (Some(left), Some(unseen)) => Some(format!("{left} {unseen}")),
-        (left, unseen) => left.or(unseen),
+    let not_cleared = partials.is_some() || unseen.is_some();
+    let level = if not_cleared {
+        NoticeLevel::Error
+    } else {
+        NoticeLevel::Warning
+    };
+    let done = not_cleared.then(|| "Job discarded.".to_string());
+    let told: Vec<String> = [done, partials, unseen, left]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!told.is_empty()).then(|| (level, told.join(" ")))
+}
+
+fn folder_in(role: AnchorRole) -> &'static str {
+    match role {
+        AnchorRole::Destination => "The destination folder",
+        AnchorRole::Source => "The folder the files come from",
     }
 }
 
-/// What the user is told when a resume was refused and nothing was run.
-fn not_resumed(error: &ResumeError) -> String {
+/// Takes a job that was offered when Duet started, so that no other Duet goes
+/// on with it too. Blocking I/O.
+async fn take(job_id: JobId, state_dir: &Path) -> Result<Interrupted, NotTaken> {
+    let state_dir = state_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || Interrupted::take(job_id, &state_dir))
+        .await
+        .expect("a look at the journals does not panic")
+}
+
+/// How an action on a job ends that is not this Duet's (any more). One that
+/// another Duet has done leaves the list, as if it had been done here; one that
+/// is being worked on stays: it may be there again later.
+fn not_taken(why: &NotTaken) -> Result<Option<(NoticeLevel, String)>, String> {
+    match why {
+        NotTaken::Closed => Ok(Some((
+            NoticeLevel::Warning,
+            "Another Duet has already resumed or discarded this operation. Nothing was changed \
+             here."
+                .to_string(),
+        ))),
+        NotTaken::InUse => Err(
+            "This operation is still being worked on, perhaps by another Duet. Nothing was \
+             changed. Try again later; if it is finished there, it leaves this list."
+                .to_string(),
+        ),
+        NotTaken::Journal(error) => Err(format!(
+            "The record of this operation can't be used ({error}). Nothing was changed; you can \
+             try again later."
+        )),
+        NotTaken::Unclear(path, error) => Err(format!(
+            "Another operation may already be continuing this one, but its record \"{}\" can't be \
+             read ({error}). Nothing was changed. If a newer Duet wrote it, resume the operation \
+             there. If no other Duet is in use, move that file to another folder and try again.",
+            path.display()
+        )),
+    }
+}
+
+/// Whether the job was told to replace whatever is there. (One that asked may
+/// have been told so; its answers are not in the journal.)
+fn overwrote(plan: &Plan) -> bool {
+    use duet_ops::ConflictPolicy::Overwrite;
+    let answered = |step: &Step| match step {
+        Step::CopyFile { conflict, .. }
+        | Step::Reflink { conflict, .. }
+        | Step::Rename { conflict, .. } => conflict.is_none_or(|policy| policy == Overwrite),
+        _ => true,
+    };
+    plan.options.default_conflict == Overwrite && plan.steps.iter().all(answered)
+}
+
+/// How to finish the job of `report`, which can never be resumed.
+///
+/// If it overwrote: "Overwrite", not "Overwrite if different size": a file that is on the drive
+/// with its full size can be the older one the job was to replace, or, where
+/// the job did not flush its copies (`copy_durability` is `none`), one whose
+/// content never got there. If it did not, "Overwrite" would replace the files
+/// it had left alone, and a move would then remove their sources.
+fn how_to_finish(report: &RecoveryReport) -> &'static str {
+    match (report.kind, overwrote(&report.plan)) {
+        (JobKind::Copy, true) => {
+            "Your originals are untouched. To finish: press D to discard this job, plug the \
+             drive in if it isn't, then press F5 again and choose “Overwrite”."
+        }
+        (JobKind::Copy, false) => {
+            "Your originals are untouched. To finish: press D to discard this job, plug the \
+             drive in if it isn't, then press F5 again. Files that were already there before \
+             would be replaced by “Overwrite”: skip those, and overwrite only what this job left \
+             unfinished."
+        }
+        (JobKind::Move, true) => {
+            "Files not yet moved are still in the source folder. To finish: press D to discard \
+             this job, plug the drive in if it isn't, then select what is still to be moved, \
+             press F6 and choose “Overwrite”."
+        }
+        (JobKind::Move, false) => {
+            "Files not yet moved are still in the source folder. To finish: press D to discard \
+             this job, plug the drive in if it isn't, then select what is still to be moved and \
+             press F6. Files that were already there before would be replaced by “Overwrite”: \
+             skip those, and overwrite only what this job left unfinished."
+        }
+        _ => "Press D to discard this job, check the folder, then start the operation again.",
+    }
+}
+
+/// What the user is told when a resume of the job of `job` was refused and
+/// nothing was run.
+fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
     match error {
+        ResumeError::NeverAgain { role, error } => {
+            let at = error.path().map(path_str).unwrap_or_default();
+            format!(
+                "Can't resume: {} ({at}) was on a FAT or exFAT drive, and Duet can't recognise \
+                 such a drive again once it has been unmounted or unplugged, or the computer \
+                 restarted. Nothing was changed. {}",
+                folder_in(*role).to_lowercase(),
+                how_to_finish(job),
+            )
+        }
         ResumeError::Away { role, error } => {
-            let folder = match role {
-                AnchorRole::Destination => "The destination folder",
-                AnchorRole::Source => "The folder the files come from",
-            };
+            let folder = folder_in(*role);
             format!(
                 "{folder} isn't there or isn't the same one ({error}). Is the drive connected? \
                  Nothing was changed; you can resume later."
@@ -815,13 +974,33 @@ fn not_resolved(error: &duet_types::VfsError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use duet_ops::{JobId, JobKind, Plan, PlanOptions};
+    use duet_ops::{JobId, PlanOptions};
     use duet_types::{MountId, UnixPathBuf, VPath};
 
     use super::*;
 
     fn vpath(p: &str) -> VPath {
         VPath::new(MountId::local(), UnixPathBuf::new(p).unwrap())
+    }
+
+    /// What another Duet has done leaves the list; what it is busy with stays.
+    #[test]
+    fn a_job_of_another_duet_leaves_the_list_only_when_it_is_done() {
+        let (_, done) = not_taken(&NotTaken::Closed).unwrap().unwrap();
+        let busy = not_taken(&NotTaken::InUse).unwrap_err();
+        let unclear = NotTaken::Unclear("/state/jobs/7.journal".into(), "new".to_string());
+        let unclear = not_taken(&unclear).unwrap_err();
+        assert!(unclear.contains("/state/jobs/7.journal"), "{unclear}");
+        assert!(unclear.contains("move that file"), "{unclear}");
+        assert!(done.contains("Another Duet"), "{done}");
+        // It can be this one.
+        assert!(busy.contains("perhaps by another Duet"), "{busy}");
+        for said in [done, busy, unclear] {
+            assert!(said.contains("Nothing was changed"), "{said}");
+        }
+        let error = duet_types::VfsError::new(duet_types::ErrorKind::Permission, "no access");
+        let unread = not_taken(&NotTaken::Journal(Box::new(error))).unwrap_err();
+        assert!(unread.contains("no access"), "{unread}");
     }
 
     #[test]
@@ -841,7 +1020,7 @@ mod tests {
                 role,
                 error: Box::new(error),
             };
-            let text = not_resumed(&error);
+            let text = not_resumed(&report(JobKind::Copy, vec![], vec![]), &error);
             assert!(text.starts_with(folder), "{text}");
             assert!(text.contains("/mnt/stick"), "{text}");
             assert!(
@@ -849,6 +1028,133 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_job_that_can_never_be_resumed_is_not_put_off() {
+        let job = |kind| {
+            let mut report = report(kind, vec![], vec![]);
+            report.plan.options.default_conflict = duet_ops::ConflictPolicy::Overwrite;
+            report
+        };
+        let told = |role, kind| {
+            let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
+                .with_path(vpath("/mnt/stick/dst"));
+            let error = Box::new(error);
+            not_resumed(&job(kind), &ResumeError::NeverAgain { role, error })
+        };
+        let copy = told(AnchorRole::Destination, JobKind::Copy);
+        assert_eq!(
+            copy,
+            "Can't resume: the destination folder (/mnt/stick/dst) was on a FAT or exFAT drive, \
+             and Duet can't recognise such a drive again once it has been unmounted or \
+             unplugged, or the computer restarted. Nothing was changed. Your originals are \
+             untouched. To finish: press D to discard this job, plug the drive in if it isn't, \
+             then press F5 again and choose “Overwrite”."
+        );
+        let moved = told(AnchorRole::Source, JobKind::Move);
+        assert!(moved.contains(": the folder the files come from (/mnt/stick/dst) was on"));
+        assert!(!moved.contains("originals are untouched"), "{moved}");
+        assert!(
+            moved.ends_with(
+                "then select what is still to be moved, press F6 and choose “Overwrite”."
+            )
+        );
+        let delete = told(AnchorRole::Source, JobKind::Delete { permanent: true });
+        assert!(!delete.contains("F5") && !delete.contains("F6"), "{delete}");
+        for text in [copy, moved, delete] {
+            assert!(
+                text.contains("press D") || text.contains("Press D"),
+                "{text}"
+            );
+            assert!(!text.contains("later") && !text.contains("connected?"));
+        }
+    }
+
+    /// Files the job itself left alone are not to be replaced on Duet's
+    /// advice.
+    #[test]
+    fn a_job_that_did_not_overwrite_is_not_finished_by_overwriting() {
+        use duet_ops::ConflictPolicy;
+        for (kind, key) in [
+            (JobKind::Copy, "press F5 again."),
+            (JobKind::Move, "press F6."),
+        ] {
+            let mut job = report(kind, vec![], vec![]);
+            for policy in [
+                ConflictPolicy::Skip,
+                ConflictPolicy::OverwriteIfOlder,
+                ConflictPolicy::OverwriteIfDifferentSize,
+                ConflictPolicy::AutoRename,
+            ] {
+                job.plan.options.default_conflict = policy;
+                let text = how_to_finish(&job);
+                assert!(text.contains(key), "{text}");
+                assert!(text.contains("“Overwrite”: skip those"), "{text}");
+            }
+            job.plan.options.default_conflict = ConflictPolicy::Overwrite;
+            assert!(how_to_finish(&job).ends_with("choose “Overwrite”."));
+            let mut one = copy_file("x");
+            if let Step::CopyFile { conflict, .. } = &mut one {
+                *conflict = Some(ConflictPolicy::Skip);
+            }
+            job.plan.steps.push(one);
+            assert!(how_to_finish(&job).contains("skip those"));
+        }
+    }
+
+    #[test]
+    fn a_partial_file_that_may_be_left_is_named_until_it_is_read() {
+        let partial = || vpath("/mnt/stick/.duet-partial-1-a");
+        let mut discarded = Discarded {
+            partials: vec![partial()],
+            ..Discarded::default()
+        };
+        let one = left_behind(&discarded).unwrap();
+        assert_eq!(
+            one,
+            (
+                NoticeLevel::Error,
+                "Job discarded. An unfinished file may be left: /mnt/stick/.duet-partial-1-a. \
+                 Duet didn't remove it because its folder is missing or can't be recognised. If \
+                 you find the file on the same drive, you can delete it."
+                    .to_string()
+            )
+        );
+        discarded.unseen = vec![vpath("/mnt/stick"), vpath("/mnt/other")];
+        discarded
+            .partials
+            .push(vpath("/mnt/other/.duet-partial-1-b"));
+        let (level, text) = left_behind(&discarded).unwrap();
+        assert_eq!(level, NoticeLevel::Error);
+        assert!(
+            text.contains("-1-a and 1 more in /mnt/other, /mnt/stick."),
+            "{text}"
+        );
+        assert_eq!(text.matches("discarded").count(), 1, "{text}");
+        assert!(
+            text.contains("Duet couldn't look into /mnt/stick, /mnt/other."),
+            "{text}"
+        );
+        discarded.partials.clear();
+        let (level, text) = left_behind(&discarded).unwrap();
+        assert_eq!(level, NoticeLevel::Error);
+        assert!(text.starts_with("Job discarded. Duet couldn't"), "{text}");
+        discarded.unseen.clear();
+        discarded.left = vec![vpath("/a/x"), vpath("/a/y")];
+        let (level, text) = left_behind(&discarded).unwrap();
+        assert_eq!(level, NoticeLevel::Warning);
+        assert!(
+            text.ends_with("Look at them, then rename or delete them."),
+            "{text}"
+        );
+        discarded.left.pop();
+        let (_, text) = left_behind(&discarded).unwrap();
+        assert!(
+            text.ends_with("Look at it, then rename or delete it."),
+            "{text}"
+        );
+        assert!(left_behind(&Discarded::default()).is_none());
     }
 
     fn create_dir(path: &str) -> Step {
