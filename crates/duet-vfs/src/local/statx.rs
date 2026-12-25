@@ -237,6 +237,31 @@ pub fn stat_one(
     Ok(md)
 }
 
+/// What [`stat_one`] says of what `name` leads to, asked of the server if the
+/// file is on one: without `AT_STATX_FORCE_SYNC` NFS and SMB answer from what
+/// they were told some seconds ago.
+pub fn stat_fresh(dir_fd: impl AsFd, name: &str) -> Result<Metadata, Errno> {
+    guard::assert_not_ui_thread();
+    let fields = ListFields::all();
+    let flags = AtFlags::STATX_FORCE_SYNC;
+    let st = fs::statx(dir_fd.as_fd(), name, flags, fields_to_mask(fields))?;
+    Ok(statx_to_metadata(&st, fields))
+}
+
+/// What [`stat_one`] says, of the open file `fd`.
+pub fn stat_fd(fd: impl AsFd) -> Result<Metadata, Errno> {
+    guard::assert_not_ui_thread();
+    let fields = ListFields::all();
+    let mask = fields_to_mask(fields);
+    let st = fs::statx(
+        fd.as_fd(),
+        "",
+        sync_as_needed(mask) | AtFlags::EMPTY_PATH,
+        mask,
+    )?;
+    Ok(statx_to_metadata(&st, fields))
+}
+
 /// `STATX_MNT_ID_UNIQUE` (Linux 6.8): a mount id never reused while the
 /// system is up. Not named by `rustix` yet.
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
