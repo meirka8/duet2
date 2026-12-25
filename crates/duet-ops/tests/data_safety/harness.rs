@@ -318,9 +318,38 @@ impl Overdue {
     }
 }
 
+/// What to do when a job waits because the drive says it is full.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WhenFull {
+    /// Panic: nobody would ever wake it.
+    Panic,
+    /// Cancel the job, as a user can.
+    Cancel,
+}
+
 /// Runs `plan` to completion in this process. Panics if the job pauses because
-/// the drive is full: nobody would ever wake it.
+/// the drive is full.
 pub fn run_job(
+    fs: Arc<dyn FileSystem>,
+    state_dir: &Path,
+    job_id: u64,
+    kind: JobKind,
+    plan: Plan,
+    concurrency: usize,
+) -> JobReport {
+    run_job_or(
+        WhenFull::Panic,
+        fs,
+        state_dir,
+        job_id,
+        kind,
+        plan,
+        concurrency,
+    )
+}
+
+fn run_job_or(
+    when_full: WhenFull,
     fs: Arc<dyn FileSystem>,
     state_dir: &Path,
     job_id: u64,
@@ -335,6 +364,7 @@ pub fn run_job(
         let seen = Arc::clone(&last);
         let _overdue =
             Overdue::watch(move || format!("job {job_id}, last heard: {}", seen.lock().unwrap()));
+        let control = ExecutionControl::new();
         let job = execute(
             fs,
             JobId(job_id),
@@ -343,7 +373,7 @@ pub fn run_job(
             journal,
             concurrency,
             events,
-            ExecutionControl::new(),
+            control.clone(),
             None,
         );
         tokio::pin!(job);
@@ -351,8 +381,14 @@ pub fn run_job(
             tokio::select! {
                 report = &mut job => return report,
                 Some(event) = told.recv() => {
-                    if let JobEvent::QueuePausedForSpace { path, .. } = &event {
-                        panic!("job {job_id} waits for space, which nobody frees: {path:?}");
+                    if let JobEvent::QueuePausedForSpace { path, shows_free, .. } = &event {
+                        let told = format!("{path:?}, the drive shows {shows_free:?} bytes free");
+                        assert!(
+                            when_full == WhenFull::Cancel,
+                            "job {job_id} waits for space, which nobody frees: {told}"
+                        );
+                        eprintln!("job {job_id} waited for space and is cancelled: {told}");
+                        control.cancel();
                     }
                     // (Every 100 ms, whatever happens.)
                     if !matches!(event, JobEvent::Progress { .. }) {
@@ -528,15 +564,31 @@ pub fn resume(world: &World, backend: Backend, report: &RecoveryReport) -> Resum
     resume_in(&world.state, backend, report)
 }
 
+/// [`resume`], on a drive that may say it is full although it is not: the job
+/// is cancelled then.
+pub fn resume_until_full(world: &World, backend: Backend, report: &RecoveryReport) -> Resumed {
+    resume_or(WhenFull::Cancel, &world.state, backend, report)
+}
+
 /// [`resume`], for a journal that lives somewhere other than a `World`'s
 /// own state directory.
 pub fn resume_in(state_dir: &Path, backend: Backend, report: &RecoveryReport) -> Resumed {
+    resume_or(WhenFull::Panic, state_dir, backend, report)
+}
+
+fn resume_or(
+    when_full: WhenFull,
+    state_dir: &Path,
+    backend: Backend,
+    report: &RecoveryReport,
+) -> Resumed {
     let fs = backend.fs();
     let decision = block_on(prepare_resume(&*fs, report, state_dir)).expect("prepare_resume");
     let job_report = if decision.plan.steps.is_empty() {
         None
     } else {
-        Some(run_job(
+        Some(run_job_or(
+            when_full,
             fs,
             state_dir,
             RESUME_JOB,
