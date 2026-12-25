@@ -25,13 +25,16 @@ use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 
+use crate::archives::PasswordNeed;
 use crate::svg_helper::Refusal;
 
 use super::hex::{self, HexLayout, HexRow};
 use super::image::Decoded;
 use super::index::{self, LineIndex};
 use super::search::{self, SearchSpec};
-use super::source::{ByteSource, CHUNK, FileSource, StopSignal, ViewFile, read_error_text};
+use super::source::{
+    ByteSource, CHUNK, FileSource, StopSignal, ViewFile, password_need, read_error_text,
+};
 use super::text::{self, Detected, HEAD_BYTES, Page, Pager, Position, TextEncoding, Walker};
 
 /// Where a text page should start.
@@ -111,6 +114,8 @@ pub(crate) enum Reply {
         fraction: f32,
         complete: bool,
     },
+    /// The file cannot be read without a password, or without another one.
+    Locked(PasswordNeed),
     /// Human-readable; the viewer shows it in its status line.
     Error(String),
 }
@@ -262,17 +267,21 @@ fn serve(
         search_cancel,
         image_wanted,
     } = signals;
+    let failed = |e: &std::io::Error| match password_need(&file, e) {
+        Some(need) => Reply::Locked(need),
+        None => Reply::Error(read_error_text(e)),
+    };
     let mut src = match FileSource::open(&file, &stopped) {
         Ok(src) => src,
         Err(e) => {
-            let _ = replies.send(Reply::Error(read_error_text(&e)));
+            let _ = replies.send(failed(&e));
             return;
         }
     };
     let head = match src.read(0, HEAD_BYTES) {
         Ok(h) => h,
         Err(e) => {
-            let _ = replies.send(Reply::Error(read_error_text(&e)));
+            let _ = replies.send(failed(&e));
             return;
         }
     };

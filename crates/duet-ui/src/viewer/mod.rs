@@ -47,13 +47,15 @@ use std::sync::Arc;
 use duet_vfs::MountLease;
 use duet_widgets::input::{InputEvent, InputState};
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, KeyBinding, Pixels, RenderImage,
-    Size, Subscription, Task, WeakEntity, Window, actions, px,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, Focusable, KeyBinding,
+    Pixels, RenderImage, Size, Subscription, Task, WeakEntity, Window, actions, px,
 };
 
+use crate::archives::{PasswordNeed, ToUnlock, Why};
 use crate::file_table::QuickSearchCancel;
 use crate::location::{PanelLocation, escape_for_display};
-use crate::workspace::{PanelSide, Workspace, yield_once};
+use crate::password_dialog::Question;
+use crate::workspace::{Asking, PanelSide, Workspace, yield_once};
 use hex::{BINARY_WIDTH, HEX_WIDTHS, HexLayout, HexRow};
 use source::ViewFile;
 use text::{Detected, Page, Position, TextEncoding};
@@ -82,6 +84,7 @@ actions!(
         ViewerEncoding,
         ViewerNextFile,
         ViewerPrevFile,
+        ViewerPassword,
     ]
 );
 
@@ -89,6 +92,7 @@ pub(crate) fn bind_viewer_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", ViewerClose, Some("Viewer")),
         KeyBinding::new("f3", ViewerClose, Some("Viewer")),
+        KeyBinding::new("enter", ViewerPassword, Some("Viewer")),
         KeyBinding::new("space", ViewerPageDown, Some("Viewer")),
         KeyBinding::new("pagedown", ViewerPageDown, Some("Viewer")),
         KeyBinding::new("backspace", ViewerPageUp, Some("Viewer")),
@@ -263,6 +267,14 @@ pub(crate) struct ViewerState {
     image: Option<(Arc<RenderImage>, u32, u32)>,
     index_progress: Option<f32>,
     status: Option<String>,
+    /// The password without which the file cannot be shown.
+    locked: Option<PasswordNeed>,
+    /// While it is asked for. Dropped, the question goes.
+    asking: Option<(tokio::sync::watch::Sender<()>, Task<()>)>,
+    /// Ctrl+PgDn/PgUp led here: giving up the password leaves the viewer
+    /// open.
+    stepped: bool,
+    window: AnyWindowHandle,
 
     viewport: Size<Pixels>,
     rows_visible: usize,
@@ -372,6 +384,10 @@ impl ViewerState {
             image: None,
             index_progress: None,
             status: None,
+            locked: None,
+            asking: None,
+            stepped: false,
+            window: window.window_handle(),
             viewport: Size::default(),
             rows_visible: 40,
             cols_visible: 120,
@@ -450,6 +466,8 @@ impl ViewerState {
         self.worker = None;
         self.place.archive = None;
         self.replies = None;
+        self.locked = None;
+        self.asking = None;
         self.files.clear();
         self.file_ix = 0;
         self.len = 0;
@@ -543,6 +561,8 @@ impl ViewerState {
         self.image = None;
         self.index_progress = None;
         self.status = None;
+        self.locked = None;
+        self.asking = None;
         self.highlight = None;
         self.search_progress = None;
 
@@ -644,8 +664,86 @@ impl ViewerState {
                 self.search_progress = None;
                 self.status = Some(message);
             }
+            Reply::Locked(need) => {
+                let text = match (need.why, self.embedded) {
+                    (Why::Missing | Why::Wrong, false) => {
+                        "This file is password-protected. Enter asks for the password."
+                    }
+                    (Why::Missing | Why::Wrong, true) => {
+                        "This file is password-protected. F3 in the panel asks for the password."
+                    }
+                    (Why::WrongOrDamaged, false) => {
+                        "The password is wrong, or the file is damaged. Enter asks for the \
+                         password."
+                    }
+                    (Why::WrongOrDamaged, true) => {
+                        "The password is wrong, or the file is damaged. F3 in the panel asks for \
+                         the password."
+                    }
+                };
+                self.status = Some(text.to_string());
+                self.locked = Some(need);
+                // The quick view asks nothing: the cursor only passes.
+                if !self.embedded {
+                    self.ask_password(cx);
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// Asks for the password of the file shown, and shows it then. Given up,
+    /// the viewer closes, unless other files were seen in it before.
+    pub(crate) fn ask_password(&mut self, cx: &mut Context<Self>) {
+        let (Some(need), Some(ViewFile::Archived { at, lease, .. }), None) =
+            (&self.locked, self.file(), &self.asking)
+        else {
+            return;
+        };
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (asking, wanted) = tokio::sync::watch::channel(());
+        let question = Question {
+            need: need.clone(),
+            what: ToUnlock::Read { at, lease },
+            answer,
+            wanted,
+        };
+        let (workspace, window) = (self.workspace.clone(), self.window);
+        let embedded = self.embedded;
+        let task = cx.spawn(async move |this, cx| {
+            let asked = window.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.ask_password(question, Asking::Viewer { embedded }, window, cx)
+                })
+            });
+            let fits = match asked {
+                Ok(Ok(true)) => Some(matches!(answered.await, Ok(Ok(_)))),
+                _ => None,
+            };
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.asking = None;
+                    match fits {
+                        Some(true) => this.open_current(cx),
+                        Some(false) if !this.stepped && !this.embedded => this.close(window, cx),
+                        _ => {}
+                    }
+                })
+            });
+        });
+        self.asking = Some((asking, task));
+    }
+
+    /// A password was given: tries again to show a file that needs one.
+    pub(crate) fn try_unlocked(&mut self, cx: &mut Context<Self>) {
+        if self.locked.is_some() && self.asking.is_none() {
+            self.open_current(cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.locked.is_some()
     }
 
     /// Image for `image/*`, hex for binary, text otherwise.
@@ -937,6 +1035,7 @@ impl ViewerState {
             return;
         }
         self.file_ix = next;
+        self.stepped = true;
         self.close_bar(window, cx);
         self.open_current(cx);
         let name = self.files[next].clone();

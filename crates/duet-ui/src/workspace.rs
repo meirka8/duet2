@@ -81,6 +81,7 @@ use crate::mkdir_dialog::MkdirDialogState;
 use crate::open_with::OpenWithDelegate;
 use crate::operation_manager::{OperationManagerState, bind_operation_manager_keys};
 use crate::panel::{Panel, bind_panel_keys};
+use crate::password_dialog::{PasswordDialogState, Question};
 use crate::recovery_dialog::{RecoveryDialogState, bind_recovery_dialog_keys};
 use crate::rename_dialog::RenameDialogState;
 use crate::search_dialog::{SearchDialogState, SearchMemory, bind_search_dialog_keys};
@@ -642,6 +643,7 @@ pub fn run() {
         bind_search_dialog_keys(cx);
         bind_mask_dialog_keys(cx);
         bind_drive_menu_keys(cx);
+        crate::password_dialog::bind_password_dialog_keys(cx);
 
         // T-4.2.6: the icon tables load on the Tokio runtime; every
         // window refreshes once they are in.
@@ -1037,6 +1039,26 @@ const SESSION_PERIODIC_SAVE_INTERVAL: Duration = Duration::from_secs(3);
 /// knob, not a correctness one.
 const COPY_MOVE_QUEUE_MAX_CONCURRENT: usize = 2;
 
+/// The window's workspace, for a tab that has to ask for a password.
+pub(crate) struct PasswordAsker(gpui::WeakEntity<Workspace>);
+
+impl gpui::Global for PasswordAsker {}
+
+impl PasswordAsker {
+    pub(crate) fn current(cx: &gpui::AsyncApp) -> Option<Entity<Workspace>> {
+        cx.try_read_global(|asker: &Self, _| asker.0.upgrade())?
+    }
+}
+
+/// Who asks for a password ([`Workspace::ask_password`]).
+pub(crate) enum Asking<'a> {
+    Panel(&'a Entity<FileTable>),
+    /// The F3 viewer, or the quick view.
+    Viewer {
+        embedded: bool,
+    },
+}
+
 /// The root workspace view: the dual-pane splitter, the function-key bar,
 /// the status bar, and the command-line row (T-4.1.4), themed live by
 /// [`ThemeController`] (T-4.1.5).
@@ -1379,6 +1401,9 @@ pub struct Workspace {
     /// `close_mkdir_dialog`/`close_mkdir_dialog_deferred` -- same reasoning
     /// as `copy_move_dialog_previous_focus`.
     mkdir_dialog_previous_focus: Option<FocusHandle>,
+    /// The question for an archive's password ([`Self::ask_password`]).
+    password_dialog: Option<Entity<PasswordDialogState>>,
+    password_dialog_previous_focus: Option<FocusHandle>,
 
     /// `Some` while the Num + / Num − mask dialog is open (FR-SEL-03);
     /// see `crate::mask_dialog`.
@@ -1833,6 +1858,8 @@ impl Workspace {
         // exists to show it in (see that field's doc comment). All of it
         // was read by `StartupConfig::load`, before the window opened.
 
+        let asker = PasswordAsker(cx.weak_entity());
+        cx.set_global(asker);
         let left_panel = cx.new(|cx| {
             Panel::new(
                 left_tabs,
@@ -2193,6 +2220,8 @@ impl Workspace {
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
             mkdir_dialog_previous_focus: None,
+            password_dialog: None,
+            password_dialog_previous_focus: None,
             mask_dialog: None,
             mask_dialog_previous_focus: None,
             mask_history,
@@ -3919,6 +3948,7 @@ impl Workspace {
         self.copy_move_dialog.is_some()
             || self.delete_dialog.is_some()
             || self.mkdir_dialog.is_some()
+            || self.password_dialog.is_some()
             || self.mask_dialog.is_some()
             || self.rename_dialog.is_some()
             || self.link_dialog.is_some()
@@ -4864,6 +4894,60 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Asks for the password of an archive. `false`, and nobody is asked, if
+    /// something else has the keyboard, or if what needs it is not what the
+    /// user looks at: an archive that took long to open must not ask in the
+    /// middle of something else.
+    pub(crate) fn ask_password(
+        &mut self,
+        question: Question,
+        who: Asking,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let covered = match who {
+            Asking::Panel(table) => {
+                self.a_dialog_is_open()
+                    || self.an_overlay_is_open()
+                    || !self.shows(self.active_side(cx), table, cx)
+            }
+            // The viewer may be over the search dialog.
+            Asking::Viewer { embedded: false } => {
+                self.another_dialog_is_open() || self.a_list_is_open()
+            }
+            Asking::Viewer { embedded: true } => {
+                self.a_dialog_is_open() || self.an_overlay_is_open()
+            }
+        };
+        if covered {
+            return false;
+        }
+        self.password_dialog_previous_focus = window.focused(cx);
+        let workspace = cx.entity().downgrade();
+        let runtime = self.tokio_handle.clone();
+        let state = cx.new(|cx| PasswordDialogState::new(question, runtime, workspace, window, cx));
+        self.show_dialog(|ws| &mut ws.password_dialog, state, cx);
+        true
+    }
+
+    /// `fits`: a password was given, and a quick view that waits for one
+    /// tries it.
+    pub(crate) fn close_password_dialog(
+        &mut self,
+        fits: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.password_dialog = None;
+        if let Some(handle) = self.password_dialog_previous_focus.take() {
+            window.focus(&handle);
+        }
+        if fits && let Some(qv) = &self.quick_view {
+            qv.viewer.update(cx, |viewer, cx| viewer.try_unlocked(cx));
+        }
+        cx.notify();
     }
 
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
@@ -6915,6 +6999,9 @@ impl Render for Workspace {
             .when_some(self.mkdir_dialog.clone(), |this, state| {
                 this.child(mkdir_dialog_overlay(&state, cx))
             })
+            .when_some(self.password_dialog.clone(), |this, state| {
+                this.child(password_dialog_overlay(&state, cx))
+            })
             .when_some(self.mask_dialog.clone(), |this, state| {
                 this.child(mask_dialog_overlay(&state, cx))
             })
@@ -7301,6 +7388,38 @@ fn mkdir_dialog_overlay(
                 .child(state.clone())
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_mkdir_dialog(window, cx);
+                })),
+        )
+}
+
+/// The password question, in the same frame.
+fn password_dialog_overlay(
+    state: &Entity<PasswordDialogState>,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let tokens = TokenPalette::current(cx);
+    gpui::div()
+        .id("password-dialog-backdrop")
+        .absolute()
+        .size_full()
+        .occlude()
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(px(96.))
+        .bg(gpui::hsla(0., 0., 0., 0.5))
+        .child(
+            gpui::div()
+                .id("password-dialog-card")
+                .occlude()
+                .w(px(480.))
+                .bg(tokens.color.panel_bg_active)
+                .border_1()
+                .border_color(tokens.color.border_focus)
+                .rounded_md()
+                .child(state.clone())
+                .on_click_outside(cx.listener(|this, _event, window, cx| {
+                    this.close_password_dialog(false, window, cx);
                 })),
         )
 }
@@ -8647,6 +8766,7 @@ mod tests {
             bind_search_dialog_keys(cx);
             bind_mask_dialog_keys(cx);
             bind_drive_menu_keys(cx);
+            crate::password_dialog::bind_password_dialog_keys(cx);
         });
 
         // Read on this thread before it is marked, as `run` does.

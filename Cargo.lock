@@ -1910,6 +1910,7 @@ dependencies = [
  "nucleo-matcher",
  "resvg",
  "rustix 1.1.6",
+ "sevenz-rust2",
  "tempfile",
  "tokio",
  "tracing",
@@ -1942,6 +1943,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "resvg",
+ "zeroize",
 ]
 
 [[package]]

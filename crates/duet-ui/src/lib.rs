@@ -46,6 +46,7 @@ mod open_with;
 mod operation_manager;
 mod own_removals;
 pub mod panel;
+mod password_dialog;
 mod path_bar;
 mod recovery_dialog;
 mod rename_dialog;

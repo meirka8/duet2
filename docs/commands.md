@@ -209,7 +209,7 @@ Total entries: **315**, across 23 categories. Every id named in `design.md` §9.
 | archive.enter | Enter an archive as a directory | Archives | `panel && cursor.is_archive` | FR-VFS-02 |
 | archive.add_to_existing | Add selection to an existing open archive | Archives | `panel && selection.nonempty` | FR-VFS-03 |
 | archive.move_to_archive | Pack then delete originals ("move to archive") | Archives | `panel && selection.nonempty` | TC feature |
-| archive.set_password | Set/enter password for an encrypted archive | Archives | `dialog && archive.encrypted` | |
+| archive.set_password | Set/enter password for an encrypted archive | Archives | `dialog && archive.encrypted` | Asked for on entering the archive or with F3 on a file in it, once per session; Enter in the viewer asks again (T-6.1.5) |
 | archive.test_integrity | Test archive integrity without extracting | Archives | `panel && cursor.is_archive` | |
 | archive.choose_format | Choose the target archive format in the pack dialog | Archives | `dialog` | FR-VFS-03 |
 

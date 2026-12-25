@@ -20,11 +20,13 @@ use duet_vfs::MountLease;
 
 use super::*;
 use crate::archives::{
-    Archives, Arrival, Destination, OpenError, OpenTicket, Opened, Refreshed, container_path,
-    enter_opens, list_nearest,
+    Archives, Arrival, Destination, OpenError, OpenTicket, Opened, PasswordNeed, Refreshed,
+    ToUnlock, Unlocked, container_path, enter_opens, list_nearest,
 };
 use crate::location::escape_for_display;
+use crate::password_dialog::Question;
 use crate::viewer::ViewPlace;
+use crate::workspace::{Asking, PasswordAsker};
 
 /// An opening shorter than this shows nothing.
 const SHOW_OPENING_AFTER: Duration = Duration::from_millis(300);
@@ -101,6 +103,8 @@ pub(super) struct Opening {
     /// What the tab showed when it was asked for is gone
     /// ([`FileTable::keeping_opening`]).
     left_behind: bool,
+    /// While its password is asked for: dropped, the question goes too.
+    asking: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl Drop for Opening {
@@ -257,6 +261,7 @@ impl FileTable {
             shown: false,
             holds_commands: false,
             left_behind: false,
+            asking: None,
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SHOW_OPENING_AFTER).await;
@@ -269,7 +274,9 @@ impl FileTable {
                         return false;
                     };
                     opening.shown = true;
-                    cx.notify();
+                    if opening.asking.is_none() {
+                        cx.notify();
+                    }
                     true
                 });
                 if !running.unwrap_or(false) {
@@ -280,11 +287,23 @@ impl FileTable {
         })
         .detach();
         cx.spawn_in(window, async move |this, cx| {
-            let result = rx.await.unwrap_or(Err(OpenError::Cancelled));
+            let mut result = rx.await.unwrap_or(Err(OpenError::Cancelled));
+            let need = result.as_ref().err().and_then(OpenError::password_need);
+            let mut gave_up = false;
+            if let Some(need) = need
+                && let Some(answer) = Self::ask_password(&this, seq, need, cx).await
+            {
+                gave_up = matches!(answer, Err(OpenError::Cancelled));
+                result = answer;
+            }
             let ended = this.update_in(cx, |this, window, cx| {
                 if this.opening_seq != seq {
                     // Cancelled, or another navigation took over. What was
                     // opened, if it was, closes here.
+                    return Err(OpenError::Cancelled);
+                }
+                if gave_up {
+                    this.cancel_opening(cx);
                     return Err(OpenError::Cancelled);
                 }
                 let opening = this.opening.take();
@@ -330,6 +349,54 @@ impl FileTable {
             }
         })
         .detach();
+    }
+
+    /// Asks for the password without which the archive cannot be opened, and
+    /// opens it with that: how it ended, or `None` if it cannot be asked for
+    /// now ([`Workspace::ask_password`](crate::workspace::Workspace)).
+    async fn ask_password(
+        this: &WeakEntity<Self>,
+        seq: u64,
+        need: PasswordNeed,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Option<Result<Arrival, OpenError>> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (asking, wanted) = tokio::sync::watch::channel(());
+        let what = this.update(cx, |this, cx| {
+            let opening = this.opening.as_mut().filter(|_| this.opening_seq == seq)?;
+            // What it was in is gone: nobody looks at it any more.
+            if opening.left_behind || this.live.relocating.is_some() {
+                return None;
+            }
+            opening.asking = Some(asking);
+            cx.notify();
+            Some(ToUnlock::Open(opening.to.clone()))
+        });
+        let question = Question {
+            need,
+            what: what.ok()??,
+            answer,
+            wanted,
+        };
+        let (table, asker) = (this.upgrade()?, PasswordAsker::current(cx)?);
+        let asked = asker.update_in(cx, |workspace, window, cx| {
+            workspace.ask_password(question, Asking::Panel(&table), window, cx)
+        });
+        drop(table);
+        let answer = match asked {
+            Ok(true) => Some(match answered.await {
+                Ok(Ok(Unlocked::Open(arrival))) => Ok(arrival),
+                Ok(Err(err)) => Err(err),
+                Ok(Ok(Unlocked::Read)) | Err(_) => Err(OpenError::Cancelled),
+            }),
+            _ => None,
+        };
+        let _ = this.update(cx, |this, _| {
+            if let Some(opening) = this.opening.as_mut().filter(|_| this.opening_seq == seq) {
+                opening.asking = None;
+            }
+        });
+        answer
     }
 
     fn arrive(
@@ -681,6 +748,9 @@ impl FileTable {
     pub(crate) fn archive_status_text(&self) -> Option<String> {
         if let Some(opening) = self.opening.as_ref().filter(|o| o.shown) {
             let name = escape_for_display(&opening.name);
+            if opening.asking.is_some() {
+                return Some(format!("\u{201c}{name}\u{201d} waits for its password"));
+            }
             return Some(match opening.ticket.percent() {
                 Some(percent) => {
                     format!("Opening \u{201c}{name}\u{201d}\u{2026} {percent}% (Esc cancels)")
@@ -866,10 +936,17 @@ impl FileTable {
                             && let Some(name) = this.archive_name()
                         {
                             tracing::info!(target: "duet_ui::file_table", err = ?err.log_text(), "archive not read again");
-                            let message = format!(
-                                "\u{201c}{name}\u{201d} changed and can\u{2019}t be read now; \
-                                 the panel shows it as it was. F2 tries again."
-                            );
+                            let message = match err.password_need() {
+                                Some(_) => format!(
+                                    "\u{201c}{name}\u{201d} changed and needs another password \
+                                     now; the panel shows it as it was. Leave it and enter it \
+                                     again to type the password."
+                                ),
+                                None => format!(
+                                    "\u{201c}{name}\u{201d} changed and can\u{2019}t be read \
+                                     now; the panel shows it as it was. F2 tries again."
+                                ),
+                            };
                             this.live_notice(message, Notice::Warning, cx);
                         }
                         this.archive_stale = true;

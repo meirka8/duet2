@@ -16,6 +16,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::archives::PasswordNeed;
 use duet_types::{ErrorKind, VPath, VfsError};
 use duet_vfs::{AsyncReadSeek, MountLease};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
@@ -221,15 +222,24 @@ fn until_stopped<T>(
     })
 }
 
+/// The password `file` cannot be read without, if that is why it failed.
+pub(crate) fn password_need(file: &ViewFile, err: &std::io::Error) -> Option<PasswordNeed> {
+    match file {
+        ViewFile::Local(_) => None,
+        ViewFile::Archived { at, .. } => PasswordNeed::reading(at, err),
+    }
+}
+
 /// `err` as the viewer says it. What an archive's filesystem reports (it
 /// travels inside the `io::Error`) is put in the user's terms.
 pub(crate) fn read_error_text(err: &std::io::Error) -> String {
+    if duet_archive::zip::WrongPasswordOrDamaged::is(err) {
+        return "The password is wrong, or the file is damaged. Close the viewer and open the \
+                file again to type another."
+            .to_string();
+    }
     let vfs = err.get_ref().and_then(|e| e.downcast_ref::<VfsError>());
     match vfs.map(|e| (e.kind(), e)) {
-        Some((ErrorKind::NeedsPassword | ErrorKind::BadPassword, _)) => {
-            "This file is password-protected. Duet can\u{2019}t open password-protected files yet."
-                .to_string()
-        }
         Some((ErrorKind::Retryable, _)) => {
             "The archive changed. Close the viewer and open the file again.".to_string()
         }

@@ -2402,9 +2402,8 @@ that does not do yet is the next section.
   the viewer: the member is decompressed again from its start.
 - **After a restart a tab that was in an archive shows the folder the
   archive is in.**
-- **Password-protected members cannot be opened yet,** and say so: there is
-  no password dialog. PKWARE strong encryption is not supported at all, and
-  has its own message.
+- **PKWARE strong encryption is not supported,** and has its own message.
+  Other encrypted archives ask for their password (T-6.1.5, below).
 - **An archive that is being written is reopened at growing intervals**
   (eight times what the last opening took, up to a minute). F2 does not
   wait.
@@ -2625,10 +2624,6 @@ listings add at planning; forward `confined` through the test wrappers.
 **Found during:** T-6.1.3 read half (branch `feature/phase-6-zip-read`,
 2026-12-24, Phase 6 plan B6). Browsable in the panels since B5. Writing into zip archives is B12.
 
-- **Encrypted members: there is no password prompt yet.** Duet can decrypt
-  ZipCrypto and WinZip AES members, but nothing in the app asks for the
-  password so far; opening one fails with `NeedsPassword`. The dialog comes
-  in a later PR.
 - **Encrypted members: what stays limited.**
   - PKWARE strong encryption and archives with an encrypted central
     directory do not open.
@@ -2780,9 +2775,26 @@ listings add at planning; forward `confined` through the test wrappers.
 `feature/phase-6-7z-rar-read`, 2026-12-25, Phase 6 plan B8). RAR is the
 second half; writing 7z is B13.
 
-- **There is no password prompt yet,** as for zip. An archive whose names
-  are encrypted (`7z -mhe=on`) does not open at all and says it is
-  password-protected; in the others, the encrypted files do.
+- **When the password is asked for.** An archive whose names are encrypted
+  (`7z -mhe=on`) asks on entering it; in the others, and in a zip, F3 on an
+  encrypted file does. Nothing asks unless a key was pressed for it: the
+  quick view says that F3 asks, a search leaves such files out and counts
+  them, and an archive that took long to open while you went on to something
+  else only says that Enter asks. After a start no tab is in an archive, so
+  none asks. A changed archive that needs another password stays as it was
+  on the screen; leave it and enter it again.
+- **What a password's secrecy covers.** It is kept in memory until Duet
+  quits, for its archive's path only, and wiped then; it is in no file, log
+  or message, and cannot be copied out of the field or brought back with
+  undo. An archive put in the place of another one is tried with the same
+  password. Not covered: what the desktop and the toolkit keep of each key
+  pressed and of a pasted text; the text once "Show the password" was on;
+  swap, hibernation, and another program that may read Duet's memory.
+- **A password for a file over 16 MiB may turn out wrong later.** Duet reads
+  up to 16 MiB before it says that a password fits. A wrong ZipCrypto one
+  that passes the quick check (1 in 256), or a 7z one with no small file to
+  try it on, shows garbage until the end of such a file; the viewer then
+  says so, and opening the file again asks again.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
   7z only when told to (Brotli and LZ4 come from modified versions). The

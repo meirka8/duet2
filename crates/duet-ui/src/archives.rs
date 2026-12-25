@@ -15,16 +15,23 @@
 //! **Cancelling** ([`OpenTicket`]). One opening may mount several archives,
 //! one inside the other. The ticket cancels the mount that runs, by a token
 //! of its own, and keeps the next one from starting.
+//!
+//! **Passwords** ([`Archives::unlock`]). One that fits is remembered for its
+//! archive until Duet quits, by the archive's path: closed, replaced or
+//! rewritten, the archive is tried with it before anybody is asked. No other
+//! archive is, and a search has none ([`Archives::for_search`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use duet_archive::zip::WrongPasswordOrDamaged;
 use duet_archive::{ArchiveLimits, Formats, has_extension};
 use duet_search::ArchiveSearch;
 use duet_types::{EntryKind, ErrorKind, MountId, Scheme, UnixPathBuf, VPath, VfsError};
 use duet_vfs::mount::{
     CacheDirProblem, CacheDirRefused, CancelToken, MountOptions, OpenPhase, OpenProgress,
+    PasswordCache, Secret, SecretSource as _,
 };
 use duet_vfs::{
     DirEntry, FileSystem, ListFields, ListOpts, LocalFs, MountLease, MountTable, MountTableConfig,
@@ -66,6 +73,7 @@ pub(crate) fn limits_from(settings: &duet_config::VfsSettings) -> (usize, Archiv
 pub(crate) struct Archives {
     vfs: Vfs,
     formats: Arc<Formats>,
+    passwords: PasswordCache,
     /// What the settings allow, for a search too.
     config: MountTableConfig,
     limits: ArchiveLimits,
@@ -161,7 +169,105 @@ impl From<Box<VfsError>> for OpenError {
     }
 }
 
+/// Why a password is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// None was given.
+    Missing,
+    /// The one given does not fit.
+    Wrong,
+    /// What came out with it is not what was put in.
+    WrongOrDamaged,
+}
+
+/// The password of the archive that `at` is in is needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PasswordNeed {
+    /// The file that could not be read; the root of an archive whose names
+    /// are encrypted.
+    pub(crate) at: VPath,
+    pub(crate) why: Why,
+}
+
+impl PasswordNeed {
+    /// `None` if it failed for another reason, one no password helps with.
+    pub(crate) fn of(err: &VfsError) -> Option<Self> {
+        let why = match err.kind() {
+            ErrorKind::NeedsPassword => Why::Missing,
+            ErrorKind::BadPassword => Why::Wrong,
+            _ if WrongPasswordOrDamaged::caused(err) => Why::WrongOrDamaged,
+            _ => return None,
+        };
+        let at = err.path().filter(|at| at.mount().parent().is_some())?;
+        Some(Self {
+            at: at.clone(),
+            why,
+        })
+    }
+
+    /// The same for an error met while reading `at`.
+    pub(crate) fn reading(at: &VPath, err: &std::io::Error) -> Option<Self> {
+        if WrongPasswordOrDamaged::is(err) {
+            return Some(Self {
+                at: at.clone(),
+                why: Why::WrongOrDamaged,
+            });
+        }
+        Self::of(err.get_ref()?.downcast_ref::<VfsError>()?)
+    }
+}
+
+/// What a password is asked for, done again with it.
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // one per question
+pub(crate) enum ToUnlock {
+    Open(Destination),
+    Read { at: VPath, lease: MountLease },
+}
+
+/// Handed over once.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Unlocked {
+    Open(Arrival),
+    Read,
+}
+
+/// How much of a file is read to see whether its password fits: a wrong one
+/// may show only at its end.
+const PROOF: u64 = 16 << 20;
+
+/// A password being tried. Unless it is kept, the one there was before is
+/// there again when this is dropped.
+struct Trial<'a> {
+    cache: &'a PasswordCache,
+    mount: &'a MountId,
+    serial: u64,
+    before: Option<Secret>,
+    keep: bool,
+}
+
+impl Drop for Trial<'_> {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        self.cache.reject(self.mount, self.serial);
+        if let Some(before) = self.before.take()
+            && !self.cache.contains(self.mount)
+        {
+            let _ = self.cache.set(self.mount, before);
+        }
+    }
+}
+
 impl OpenError {
+    pub(crate) fn password_need(&self) -> Option<PasswordNeed> {
+        match self {
+            OpenError::Failed(err) => PasswordNeed::of(err),
+            _ => None,
+        }
+    }
+
     /// For the log, to be written with `?`: it can hold a path as an
     /// archive has it.
     pub(crate) fn log_text(&self) -> String {
@@ -213,8 +319,8 @@ impl OpenError {
             OpenError::Missing => format!("\u{201c}{name}\u{201d} no longer exists."),
             OpenError::Failed(err) => match err.kind() {
                 ErrorKind::NeedsPassword | ErrorKind::BadPassword => format!(
-                    "\u{201c}{name}\u{201d} is password-protected. Duet can\u{2019}t open \
-                     password-protected archives yet."
+                    "\u{201c}{name}\u{201d} is password-protected. Press Enter on it to type \
+                     the password."
                 ),
                 ErrorKind::Permission => {
                     format!("You don\u{2019}t have permission to read \u{201c}{name}\u{201d}.")
@@ -376,6 +482,8 @@ impl Archives {
     ) -> Self {
         let table = MountTable::with_runtime(config.clone(), runtime);
         table.register_root(MountId::local(), Arc::new(LocalFs));
+        let passwords = PasswordCache::new();
+        table.set_secret_source(Some(Arc::new(passwords.clone())));
         let formats = Formats::builtin();
         if let Err(err) = formats.register_all(&table, limits) {
             tracing::error!(target: "duet_ui::archives", err = ?err.to_string(), "archive formats not registered");
@@ -383,6 +491,7 @@ impl Archives {
         Archives {
             vfs: Vfs::new(table),
             formats: Arc::new(formats),
+            passwords,
             config,
             limits,
         }
@@ -453,6 +562,43 @@ impl Archives {
         }
     }
 
+    /// Does `what` with `typed` as the password of `mount`, which is
+    /// remembered unless it turns out wrong or the work is given up.
+    pub(crate) async fn unlock(
+        &self,
+        what: &ToUnlock,
+        mount: &MountId,
+        typed: Secret,
+        ticket: &OpenTicket,
+    ) -> Result<Unlocked, OpenError> {
+        let mut trial = Trial {
+            cache: &self.passwords,
+            mount,
+            serial: typed.serial(),
+            before: self.passwords.secret(mount, 0).await,
+            keep: false,
+        };
+        self.passwords.set(mount, typed)?;
+        #[cfg(test)]
+        if let Some(file) = crate::location::container_on_disk(&root_of(mount.clone())) {
+            crate::file_table::listing_gate::pass(&trying_gate(&file)).await;
+        }
+        let result = match what {
+            ToUnlock::Open(to) => self.open(to.clone(), ticket).await.map(Unlocked::Open),
+            ToUnlock::Read { at, lease } => match read_some(lease, at).await {
+                // What else is wrong with it is said by who reads it.
+                Err(err) if PasswordNeed::of(&err).is_some() => Err(OpenError::Failed(err)),
+                _ => Ok(Unlocked::Read),
+            },
+        };
+        trial.keep = match &result {
+            Err(OpenError::Cancelled) => false,
+            Err(err) => err.password_need().is_none_or(|n| n.at.mount() != mount),
+            Ok(_) => true,
+        };
+        result
+    }
+
     /// Whether `file` holds an archive Duet knows, whatever its name.
     pub(crate) async fn is_archive(&self, file: &VPath) -> bool {
         let named_so = self.formats.detect(&[], file.inner().file_name()).is_some();
@@ -503,7 +649,9 @@ impl Archives {
         match self.mount(&id, ticket).await {
             // Only its name said so.
             Err(OpenError::Failed(err))
-                if err.kind() == ErrorKind::Fatal && !self.begins_like_one(file).await =>
+                if err.kind() == ErrorKind::Fatal
+                    && PasswordNeed::of(&err).is_none()
+                    && !self.begins_like_one(file).await =>
             {
                 tracing::info!(target: "duet_ui::archives", err = ?err.to_string(), "not an archive");
                 Err(OpenError::NotAnArchive)
@@ -690,6 +838,16 @@ impl Archives {
     }
 }
 
+/// Reads the first [`PROOF`] bytes of `at`.
+async fn read_some(lease: &MountLease, at: &VPath) -> Result<(), Box<VfsError>> {
+    use tokio::io::AsyncReadExt as _;
+    let mut reader = lease.fs().open_read(at).await?.take(PROOF);
+    tokio::io::copy(&mut reader, &mut tokio::io::sink())
+        .await
+        .map_err(|err| Box::new(VfsError::from_io(err).with_path(at.clone())))?;
+    Ok(())
+}
+
 /// `dir`, or the nearest folder above it that can be listed.
 async fn nearest_folder(dir: PathBuf) -> PathBuf {
     tokio::task::spawn_blocking(move || {
@@ -765,6 +923,13 @@ pub(crate) async fn list_nearest(
             },
         }
     }
+}
+
+/// What a test holds (`listing_gate::hold`) to keep back the trial of a
+/// password for the archive on disk `file`, or for one in it.
+#[cfg(test)]
+pub(crate) fn trying_gate(file: &Path) -> PathBuf {
+    file.join("\0password")
 }
 
 /// Has a search hang at a file, as on a drive that does not answer: its
@@ -872,6 +1037,39 @@ mod tests {
             Arrival::Archive(opened) => opened,
             Arrival::Folder(dir) => panic!("at {}", dir.display()),
         }
+    }
+
+    /// Giving up another password, or a wrong one, does not take away the one
+    /// that opens other files of the archive.
+    #[test]
+    fn a_password_that_is_not_kept_leaves_the_one_before() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (_dir, file, archives) = fixture(&runtime);
+        let mount = MountId::Nested {
+            scheme: Scheme::new("zip").unwrap(),
+            parent: Arc::new(file),
+        };
+        let cache = &archives.passwords;
+        let known = || runtime.block_on(cache.secret(&mount, 0));
+        let trial = |keep, before| {
+            let typed = Secret::from_slice(b"typed");
+            let trial = Trial {
+                cache,
+                mount: &mount,
+                serial: typed.serial(),
+                before,
+                keep,
+            };
+            cache.set(&mount, typed).unwrap();
+            trial
+        };
+        drop(trial(false, None));
+        assert!(known().is_none());
+        cache.set(&mount, Secret::from_slice(b"old")).unwrap();
+        drop(trial(false, known()));
+        assert_eq!(known().unwrap().expose(), b"old");
+        drop(trial(true, known()));
+        assert_eq!(known().unwrap().expose(), b"typed");
     }
 
     /// What helps is only in the message: closing another archive.
