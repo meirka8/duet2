@@ -110,9 +110,17 @@ pub enum Step {
     /// document. `None` for a hardlink with no such prerequisite (e.g. an
     /// explicit user "create hardlink" command against an
     /// already-existing, unrelated file).
+    ///
+    /// `original`: in a copy or move, the entry of the source tree this
+    /// link stands for. If that is not the file `source` was copied from
+    /// (any more), it is copied to `dest` itself instead. Not in journals
+    /// written before the field existed, where the link is made regardless
+    /// (a move then still compares before it removes anything).
     Link {
         source: VPath,
         dest: VPath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original: Option<VPath>,
         depends_on: Option<u32>,
     },
     /// Create a symbolic link at `link_path` whose stored target is

@@ -60,6 +60,7 @@ mod same_name;
 mod scenarios;
 mod sigkill_matrix;
 mod sigkill_sweep;
+mod source_changed;
 mod swap;
 mod unmount;
 
