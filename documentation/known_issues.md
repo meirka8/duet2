@@ -1032,7 +1032,9 @@ it was copied, or still has the copy's content.
   NFS, SMB, squashfs, ISO 9660, every FUSE driver -- numbers and change times
   are not relied on: a save that keeps the size and puts the time back is not
   noticed. A file changed less than 2 s before its copy (FAT counts in steps
-  of 2 s) is compared by content there.
+  of 2 s) is compared by content there. So is every file where there are no
+  modification times at all; there a save of the same size while its file is
+  being compared is not noticed.
 - **A program that keeps a file mapped into memory** (databases, some editors
   and virtual machines) can go on writing to it without the time changing,
   until the system has written the pages out, which can take half a minute.
@@ -1041,6 +1043,10 @@ it was copied, or still has the copy's content.
   the change time says nothing about the others, only size, time and number.
 - **Hard links are read again on those other drives**: each is compared with the copy
   before it is linked, which costs as much as copying it.
+- **The first resume of a move compares before the job starts**: every copied
+  file whose source is still there, without showing progress and without
+  Cancel. A move of 50 GB reads up to 100 GB then. A later resume compares
+  while the job runs.
 - **A plain copy does not say that a file changed after it was copied**, as
   before.
 

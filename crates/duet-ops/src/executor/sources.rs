@@ -86,11 +86,11 @@ impl Look {
     }
 
     /// Whether a change after it could have the times it saw. (A time in the
-    /// future is another clock's.)
-    fn is_young(&self, kept: bool) -> bool {
+    /// future is another clock's.) `kept`: [`numbers_are_kept`].
+    fn is_young(&self, kept: bool, sources: &Sources) -> bool {
         let nanos = |t: Timestamp| i128::from(t.secs) * 1_000_000_000 + i128::from(t.nanos);
         let step = if kept { FINE } else { COARSE }.as_nanos() as i128;
-        let changed = self.changed.filter(|_| kept);
+        let changed = self.changed.filter(|_| kept && !sources.unlinked(self));
         let mut times = [self.modified, changed].into_iter().flatten();
         times.any(|time| (0..step).contains(&(nanos(self.at) - nanos(time))))
     }
@@ -119,6 +119,12 @@ impl Sources {
 
     fn look(&self, step: u32) -> Option<Look> {
         self.looks.lock().unwrap().get(&step).copied()
+    }
+
+    /// Whether the job itself gave the file its change time ([`Sources::unlinked`]).
+    fn unlinked(&self, look: &Look) -> bool {
+        let unlinked = self.unlinked.lock().unwrap();
+        look.number.is_some_and(|number| unlinked.contains(&number))
     }
 
     fn record(&self, step: u32, look: Look) {
@@ -175,11 +181,13 @@ pub(super) async fn copy_instead(
         let reason = format!("{source} was a file when the job was planned and is not any more");
         return Ok(Some(skipped(reason)));
     }
-    // Counted as the link it was planned as: the totals have
-    // neither its bytes nor it.
-    let _current = ctx.counters.begin_copy(step_index, now.size);
+    // Counted as the link it was planned as: the totals have neither its
+    // bytes nor it. It is shown as the current file.
     let uncounted = ExecutorContext {
-        counters: Arc::new(ProgressCounters::default()),
+        counters: Arc::new(ProgressCounters {
+            active_copies: Arc::clone(&ctx.counters.active_copies),
+            ..ProgressCounters::default()
+        }),
         ..ctx.clone()
     };
     let attempt = copy_file_step(
@@ -300,9 +308,9 @@ pub(super) async fn before_removal(
         };
         if let Some(then) = then
             && looks_the_same(ctx, target, then, now).await
-            // Right after the comparison a young file has to do: it cannot be
-            // read for ever.
-            && (compared || !then.is_young(numbers_are_kept(ctx, target, now).await))
+            // Right after the comparison a young file has to do, or one
+            // without a time: it cannot be read for ever.
+            && (compared || !could_hide_a_change(ctx, target, then).await)
         {
             if let Some(number) = now.number.filter(|_| now.has_links) {
                 ctx.sources.unlinked.lock().unwrap().insert(number);
@@ -329,20 +337,21 @@ pub(super) async fn before_removal(
 /// Whether the file that looked like `then` when it was read still is that
 /// file. `false` where that is not certain.
 async fn is_unchanged(ctx: &ExecutorContext, path: &VPath, then: Look, now: Look) -> bool {
-    looks_the_same(ctx, path, then, now).await
-        && !then.is_young(numbers_are_kept(ctx, path, now).await)
+    looks_the_same(ctx, path, then, now).await && !could_hide_a_change(ctx, path, then).await
+}
+
+/// Whether the file can have been changed after `then` and look the same.
+async fn could_hide_a_change(ctx: &ExecutorContext, path: &VPath, then: Look) -> bool {
+    let kept = numbers_are_kept(ctx, path, then).await;
+    then.modified.is_none() || then.is_young(kept, &ctx.sources)
 }
 
 async fn looks_the_same(ctx: &ExecutorContext, path: &VPath, then: Look, now: Look) -> bool {
     let kept = numbers_are_kept(ctx, path, now).await;
-    now.modified.is_some()
-        && (then.kind, then.size, then.modified) == (now.kind, now.size, now.modified)
+    (then.kind, then.size, then.modified) == (now.kind, now.size, now.modified)
         && (!kept
             || then.number == now.number
-                && (then.changed == now.changed
-                    || now
-                        .number
-                        .is_some_and(|n| ctx.sources.unlinked.lock().unwrap().contains(&n))))
+                && (then.changed == now.changed || ctx.sources.unlinked(&now)))
 }
 
 /// Whether a number says which file it is where `source` is, and the change

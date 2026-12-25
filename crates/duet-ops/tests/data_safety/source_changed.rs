@@ -46,6 +46,8 @@ type Action = Box<dyn FnOnce() + Send>;
 /// `LocalFs` where another program acts at a chosen moment.
 struct MeanwhileFs {
     numbers: Numbers,
+    /// It keeps no times.
+    timeless: bool,
     looks: AtomicU64,
     /// `(moment, what then happens)`, one after the other: `read <name>` (its content was
     /// copied), `made <name>` (the copy, link or symlink has its name),
@@ -62,6 +64,7 @@ impl MeanwhileFs {
     fn new(numbers: Numbers) -> MeanwhileFs {
         MeanwhileFs {
             numbers,
+            timeless: false,
             looks: AtomicU64::new(1 << 40),
             meanwhile: Mutex::default(),
             moments: Arc::default(),
@@ -89,6 +92,9 @@ impl MeanwhileFs {
     }
 
     fn renumber(&self, meta: &mut Metadata) {
+        if self.timeless {
+            (meta.modified, meta.changed) = (None, None);
+        }
         match self.numbers {
             Numbers::Kept => {}
             _ if meta.is_dir() => {}
@@ -804,6 +810,79 @@ fn what_nobody_touched_is_not_read_again() {
     }
 }
 
+/// The same in a re-run, where each is compared once: that a link of it was
+/// removed is no change, whichever comes first.
+#[test]
+fn a_rerun_reads_every_hard_link_once() {
+    let names = ["a", "b", "c"];
+    let moved = Move::of(&names, None);
+    let plan = moved.plan(&LocalFs, false);
+    let fs = MeanwhileFs::new(Numbers::Kept);
+    *fs.stuck.lock().unwrap() = names.to_vec();
+    let report = moved.run(fs, plan.clone());
+    let plan = plan_from_report(&plan, &report);
+    old_enough(&moved.from("a"));
+    let fs = MeanwhileFs::new(Numbers::Kept);
+    let moments = Arc::clone(&fs.moments);
+    let state = &moved.world.state;
+    let report = run_job(Arc::new(fs), state, RESUME_JOB, JobKind::Move, plan, 1);
+    moved.assert_only_left(&report, None, "re-run");
+    let moments = moments.lock().unwrap();
+    for name in names {
+        // The source and its copy.
+        let hash = format!("hash {name}");
+        let read = moments.iter().filter(|m| **m == hash).count();
+        assert_eq!(read, 2, "{name}: {moments:?}");
+    }
+}
+
+/// Where files have no times, a comparison has to do, and does.
+#[test]
+fn a_move_from_a_drive_without_times_finishes() {
+    for numbers in [Numbers::Kept, Numbers::Changing, Numbers::None] {
+        for changed in [None, Some("a"), Some("b"), Some("single")] {
+            let context = format!("{changed:?}, {numbers:?}");
+            let moved = Move::of(&["a", "b"], Some("single"));
+            let plan = moved.plan(&LocalFs, false);
+            let mut fs = MeanwhileFs::new(numbers);
+            fs.timeless = true;
+            if let Some(name) = changed {
+                let at = moved.from(name);
+                let last = if name == "single" { name } else { "b" };
+                fs = fs.then(&format!("made {last}"), move || change(&at, Change::Saved));
+            }
+            let report = moved.run(fs, plan);
+            moved.assert_only_left(&report, changed, &context);
+            if changed.is_some() {
+                nothing_lost(&moved, &context);
+            }
+        }
+    }
+}
+
+/// The copy was replaced by a symlink to the source, which is as long as the
+/// source's path: read through it, the two are equal. (`LocalFs` does not read
+/// through it in a job; another filesystem may.)
+#[test]
+fn a_rerun_takes_no_symlink_to_the_source_for_its_copy() {
+    let moved = Move::of(&["a"], None);
+    let source = moved.from("a");
+    let content = vec![b'x'; source.to_str().unwrap().len()];
+    write_file(&source, &content);
+    let plan = moved.plan(&LocalFs, false);
+    let fs = MeanwhileFs::new(Numbers::Kept);
+    *fs.stuck.lock().unwrap() = vec!["a"];
+    let report = moved.run(fs, plan.clone());
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    std::fs::remove_file(moved.to("a")).unwrap();
+    std::os::unix::fs::symlink(&source, moved.to("a")).unwrap();
+    let plan = plan_from_report(&plan, &report);
+    let fs = Arc::new(MeanwhileFs::new(Numbers::Kept));
+    let report = run_job(fs, &moved.world.state, RESUME_JOB, JobKind::Move, plan, 1);
+    assert_eq!(std::fs::read(&source).unwrap(), content, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+}
+
 /// A symlink pointed at a name of the same length, or replaced by a file as
 /// long as its text, before "Re-run failed".
 #[test]
@@ -965,7 +1044,8 @@ fn a_kill_while_a_link_is_being_copied_loses_nothing() {
     }
 }
 
-/// The bytes of a link that has become a copy are in no total.
+/// The bytes of a link that has become a copy are in no total, but it is
+/// shown as the current file, and how far it is.
 #[test]
 fn a_link_that_is_copied_does_not_count_more_than_everything() {
     use duet_ops::{ExecutionControl, JobEvent, JobId, Journal};
@@ -980,7 +1060,7 @@ fn a_link_that_is_copied_does_not_count_more_than_everything() {
     let samples = Arc::new(Mutex::new(Vec::new()));
     let taken = Arc::clone(&samples);
     // With all of `b` written, until the progress was told twice more.
-    let fs = MeanwhileFs::new(Numbers::Kept).then("made b", move || {
+    let fs = MeanwhileFs::new(Numbers::Kept).then("read b", move || {
         while seen.try_recv().is_ok() {}
         while taken.lock().unwrap().len() < 2 {
             if let Some(JobEvent::Progress { snapshot, .. }) = seen.blocking_recv() {
@@ -1005,6 +1085,9 @@ fn a_link_that_is_copied_does_not_count_more_than_everything() {
     assert_eq!(samples.len(), 2);
     for sample in samples.iter() {
         assert_eq!(sample.bytes_done, totals.bytes, "{sample:?}");
+        assert_eq!(sample.files_in_flight, 1, "{sample:?}");
+        assert_eq!(sample.current_file_bytes_total, 5 << 20, "{sample:?}");
+        assert_eq!(sample.current_file_bytes_done, 5 << 20, "{sample:?}");
     }
 }
 

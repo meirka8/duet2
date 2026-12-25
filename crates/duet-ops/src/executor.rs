@@ -1397,7 +1397,9 @@ struct ProgressCounters {
     small_active: AtomicU64,
     large_active: AtomicU64,
     /// Copies whose bytes are moving right now, oldest-started first.
-    active_copies: Mutex<ActiveCopies>,
+    /// (Shared with the counters of a copy that is in no total,
+    /// `sources::copy_instead`.)
+    active_copies: Arc<Mutex<ActiveCopies>>,
     /// Staged copies parked in the job's [`SyncWindow`], waiting for a
     /// flush before (or after) they are published. Not "copying": no
     /// bytes move for them, so they are never the current file.
