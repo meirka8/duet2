@@ -1349,6 +1349,10 @@ pub struct Workspace {
     starting_pastes: Vec<paste::StartingPaste>,
     /// What the notice about them says, while there is one.
     paste_notice: Option<String>,
+    /// Cuts that were pasted while another program had the focus: they may
+    /// still be on the clipboard, and are not pasted again.
+    pasted_cuts: Vec<duet_platform::clipboard::FileClipboard>,
+    _activation_watch: gpui::Subscription,
     /// See [`GoingFiles`].
     files_going: Vec<GoingFiles>,
     /// F8 opened no dialog and said why. The Enter for that dialog may be on
@@ -2174,6 +2178,9 @@ impl Workspace {
             starting_deletes: Vec::new(),
             starting_pastes: Vec::new(),
             paste_notice: None,
+            pasted_cuts: Vec::new(),
+            _activation_watch: cx
+                .observe_window_activation(window, Self::take_pasted_cuts_off_the_clipboard),
             files_going: Vec::new(),
             enter_held_until: None,
             dialogs_prepared: 0,
@@ -2924,6 +2931,7 @@ impl Workspace {
         }
         let count = paths.len();
         clipboard::write_files(cx, paths, cut);
+        self.pasted_cuts.clear();
         let what = if count == 1 {
             "1 item".to_string()
         } else {
@@ -3019,6 +3027,13 @@ impl Workspace {
             window.push_notification(toast::info("The clipboard holds no files."), cx);
             return;
         };
+        if self.pasted_cuts.contains(&files) {
+            let message = "These files were cut and pasted already; nothing more was done.";
+            #[cfg(test)]
+            self.told.push(message.to_string());
+            window.push_notification(toast::info(message), cx);
+            return;
+        }
         let Ok(dest) = crate::file_table::local_vpath(&dest_dir) else {
             window.push_notification(
                 toast::warning("Files can\u{2019}t be pasted here: the folder\u{2019}s path isn\u{2019}t valid UTF-8. Rename the folder first."),
@@ -11695,6 +11710,7 @@ mod tests {
                 .expect("cut marks for the source dir");
             assert!(marks.contains("a.txt") && marks.contains("b.txt"));
             focus_right(&workspace, vcx);
+            vcx.update(|window, _| window.activate_window());
             vcx.dispatch_action(PasteFiles);
             wait_until(vcx, |_| {
                 dst.path().join("a.txt").exists() && !src.path().join("a.txt").exists()
