@@ -798,6 +798,8 @@ fn a_password_typed_ahead_is_neither_run_nor_recorded(cx: &mut TestAppContext) {
             } else {
                 t.wait_log(&["none@sub"]);
             }
+            // Until it has ended, the next Enter is an answer to it.
+            wait_until_no_draw(t.vcx, |vcx| t.cl.read_with(vcx, |cl, _| !cl.is_running()));
             t.settle();
             assert_eq!(t.log().len(), 1, "{:?}", t.log());
             t.cl.read_with(t.vcx, |cl, _| {
@@ -806,6 +808,8 @@ fn a_password_typed_ahead_is_neither_run_nor_recorded(cx: &mut TestAppContext) {
             });
             assert!(!t.not_run().contains("hunter2"));
             assert!(!t.history().iter().any(|l| l.contains("hunter2")));
+            // The masked field of an ended command stays until it is discarded.
+            t.keys("escape");
             t.enter("cd ..");
             let (table, root) = (t.table.clone(), t.root.clone());
             wait_at(t.vcx, &table, &root);
