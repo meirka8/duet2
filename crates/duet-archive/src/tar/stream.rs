@@ -46,6 +46,7 @@ use tokio::task::JoinHandle;
 use super::codec::{self, Codec, Decode, SeekShared, Source};
 use super::header::Chunk;
 use crate::io::seek_target;
+use crate::solid::BEHIND;
 use crate::solid::budget::{MemBudget, abandoned};
 use crate::solid::source::{CANCEL_GRAIN, SyncSource};
 use crate::solid::spill::{MemberSpill, MemberSpills};
@@ -389,6 +390,7 @@ impl MemberStream {
                     data: std::mem::take(&mut self.buf),
                     cancel: self.cancel.clone(),
                     backward: self.backward,
+                    stepping_back: self.pos < self.buf_start,
                 };
                 self.task = Some(self.ctx.handle.spawn_blocking(move || job.run()));
             }
@@ -430,6 +432,8 @@ struct Job {
     data: Vec<u8>,
     cancel: Arc<AtomicBool>,
     backward: bool,
+    /// It reads from before what it read last.
+    stepping_back: bool,
 }
 
 impl Job {
@@ -475,6 +479,13 @@ impl Job {
         if let Slot::Some(sp) = self.slot.clone() {
             return self.serve_from_spill(&sp, data);
         }
+        if self.stepping_back && self.contiguous && self.solid() {
+            let behind = self.pos.min(BEHIND as u64);
+            self.pos -= behind;
+            self.at -= behind;
+            self.n += behind as usize;
+            data.resize(self.n, 0);
+        }
         let mut d = self.decoder(self.at)?;
         // On error (or abandonment) the decoder's position is unknown: it
         // is dropped here, with the container descriptor it holds.
@@ -492,19 +503,27 @@ impl Job {
         }
     }
 
+    /// Whether the stream can only be decoded from its start.
+    fn solid(&self) -> bool {
+        let index = self.ctx.shared.index();
+        index.is_some_and(|i| i.codec != Codec::Plain && i.points.len() == 1)
+    }
+
     /// The member's spill, for a contiguous member of a solid stream that
     /// the ring does not hold whole.
     fn lookup_spill(&self) -> Slot {
-        let Some(index) = self.ctx.shared.index() else {
-            return Slot::None;
-        };
-        let solid = index.codec != Codec::Plain && index.points.len() == 1;
         let in_ring = self
             .ctx
             .shared
             .ring()
             .is_some_and(|r| r.covers(self.base, self.size));
-        if !solid || !self.contiguous || in_ring || !self.ctx.spills.eligible(self.size) {
+        // Nothing a password protects goes to the disk.
+        if !self.solid()
+            || !self.contiguous
+            || self.ctx.src.confidential
+            || in_ring
+            || !self.ctx.spills.eligible(self.size)
+        {
             return Slot::None;
         }
         // Only a member read again -- after a backward seek, or by a later
