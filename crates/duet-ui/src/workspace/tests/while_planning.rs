@@ -281,6 +281,7 @@ fn a_dialog_whose_job_cannot_be_prepared_is_as_it_was(cx: &mut TestAppContext) {
                 "{said:?}"
             );
             assert_eq!(chosen(&workspace, vcx).as_ref(), Some(&asked), "{which}");
+            vcx.simulate_keystrokes("end");
             vcx.simulate_input("~");
             let now = chosen(&workspace, vcx).unwrap();
             assert_ne!(now, asked, "{which} takes keys again");
@@ -571,6 +572,7 @@ fn the_keyboard_comes_back_from_what_opened_over_the_dialog(cx: &mut TestAppCont
                     wait_until(vcx, |vcx| planning(&workspace, vcx).is_none());
                 }
                 assert_eq!(chosen(&workspace, vcx).as_ref(), Some(&asked), "{what}");
+                vcx.simulate_keystrokes("end");
                 vcx.simulate_input("~");
                 let now = chosen(&workspace, vcx).unwrap();
                 assert_eq!(now.replacen('~', "", 1), asked, "{what}");

@@ -153,6 +153,7 @@ with_these_names! {
         vcx.dispatch_action(RenameDialog);
         open_rename_dialog_state(ws, vcx);
         draw(vcx);
+        vcx.simulate_keystrokes("end");
         vcx.simulate_input("x");
         draw(vcx);
         press_enter(vcx);

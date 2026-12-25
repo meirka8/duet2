@@ -547,7 +547,12 @@ fn spawn_job(
         let journal = match opened {
             Ok(journal) => journal,
             Err(e) => {
-                fail_unstarted_job(&state, &events, id, format!("failed to open journal: {e}"));
+                fail_unstarted_job(
+                    &state,
+                    &events,
+                    id,
+                    format!("couldn't create the job's record: {e}"),
+                );
                 try_start_next(&state, max_concurrent, &events, &runtime);
                 return;
             }

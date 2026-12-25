@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! The application-bootstrap root view: window, theme, and the
-//! Tokio-to-GPUI executor bridge demo (T-4.1.1), built out into the real
-//! workspace shell by T-4.1.4/T-4.1.5: a draggable/keyboard-resizable
+//! The root view: window, theme, and the workspace shell of
+//! T-4.1.4/T-4.1.5: a draggable/keyboard-resizable
 //! dual-pane splitter, a function-key bar, a status bar, and a
 //! command-line row, all themed by [`crate::theme_controller`].
 
@@ -25,8 +24,8 @@ use duet_ops::{
     list_trash_with_mounts, plan_copy, plan_move,
 };
 use duet_platform::clipboard::CutMarkerConvention;
-use duet_types::{UnixPathBuf, VPath};
-use duet_vfs::{FileSystem, ListOpts, LocalFs};
+use duet_types::VPath;
+use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::{
     layout::{ClickOutside as _, Root, TitleBar, WindowExt, h_flex, v_flex},
     list::{IndexPath, List, ListState},
@@ -34,7 +33,6 @@ use duet_widgets::{
     theme::{ActiveTheme as _, TokenPalette},
     toast,
 };
-use futures_util::StreamExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Application, Bounds, Context, Entity, FocusHandle, Focusable,
@@ -720,7 +718,6 @@ pub fn run() {
                     cx.notify();
                 });
 
-                spawn_entry_count_demo(tokio_handle.clone(), workspace.clone(), cx);
                 // Focuses the left panel's active tab directly, not the
                 // workspace root -- T-4.2.2's cursor movement is bound to
                 // `FileTable`'s own key context, and this is the only way
@@ -1058,7 +1055,6 @@ const LEAVE_ARCHIVES_WITHIN: std::time::Duration = std::time::Duration::from_sec
 const QUICK_VIEW_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(60);
 
 pub struct Workspace {
-    demo: DemoState,
     /// See [`Self::focus_lost`].
     _focus_lost: Subscription,
     /// Re-renders when the window's decoration mode changes (GPUI
@@ -1676,16 +1672,6 @@ impl PanelSide {
     }
 }
 
-/// Progress of the background Tokio task that lists the current
-/// directory -- exists purely to demonstrate the executor bridge
-/// (T-4.1.1's AC), not as a real feature. Folded into the status bar's
-/// left slot.
-enum DemoState {
-    Loading,
-    Ready { dir: String, entry_count: usize },
-    Failed(String),
-}
-
 impl Workspace {
     fn new(
         window: &mut Window,
@@ -2090,7 +2076,7 @@ impl Workspace {
                                 job_id = job_id.0,
                                 step_index = prompt.step_index,
                                 source = %prompt.source,
-                                "conflict detected with no live prompt UI yet (T-5.2.3)"
+                                "conflict detected with no live prompt UI yet"
                             );
                         }
                         _ => {}
@@ -2120,7 +2106,6 @@ impl Workspace {
         .detach();
 
         Self {
-            demo: DemoState::Loading,
             _focus_lost: cx.on_focus_lost(window, Self::focus_lost),
             trash_mount_scan: MountScan::System,
             #[cfg(test)]
@@ -2414,8 +2399,13 @@ impl Workspace {
     /// palette's own query input, at which point neither panel would read
     /// as focused any more -- see `palette_target_panel`'s doc comment)
     /// and the focus to restore on close.
+    ///
+    /// Nor while a dialog is open: its commands are for the panels, where
+    /// nothing changes behind a dialog, and it would lie under it. The same
+    /// goes for the hotlist and the drive menu.
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.command_palette.is_some() {
+        // The viewer has commands of its own there.
+        if self.a_dialog_is_open() || self.a_list_is_open() {
             return;
         }
 
@@ -2848,7 +2838,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hotlist.is_some() {
+        if self.a_dialog_is_open() || self.a_list_is_open() {
             return;
         }
 
@@ -3249,6 +3239,7 @@ impl Workspace {
                 self.close_drive_menu(window, cx);
                 self.open_drive_menu(side, window, cx);
             }
+            None if self.a_dialog_is_open() || self.an_overlay_is_open() => {}
             None => self.open_drive_menu(side, window, cx),
         }
     }
@@ -3879,8 +3870,12 @@ impl Workspace {
     /// Whether something else than a dialog covers the panels and has the
     /// keyboard.
     fn an_overlay_is_open(&self) -> bool {
-        self.viewer.is_some()
-            || self.command_palette.is_some()
+        self.viewer.is_some() || self.a_list_is_open()
+    }
+
+    /// The same, but for the viewer.
+    fn a_list_is_open(&self) -> bool {
+        self.command_palette.is_some()
             || self.hotlist.is_some()
             || self.open_with.is_some()
             || self.operation_manager.is_some()
@@ -5760,7 +5755,13 @@ impl Workspace {
     /// convention (`open_hotlist_for_panel`/`open_command_palette`/
     /// `open_copy_move_dialog`).
     fn open_operation_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.operation_manager.is_some() {
+        // It lies over a dialog the user fills in, but under these.
+        if self.operation_manager.is_some()
+            || self.job_report_dialog.is_some()
+            || self.conflict_dialog.is_some()
+            || self.recovery_dialog.is_some()
+            || self.trash_dialog.is_some()
+        {
             return;
         }
 
@@ -6388,14 +6389,6 @@ impl Workspace {
 
     fn status_bar_row(&self, cx: &Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
-        let status_text: SharedString = match &self.demo {
-            DemoState::Loading => "Reading current directory via the core Tokio runtime...".into(),
-            DemoState::Ready { dir, entry_count } => {
-                format!("core -> UI bridge OK: {entry_count} entries in {dir}").into()
-            }
-            DemoState::Failed(err) => format!("core -> UI bridge error: {err}").into(),
-        };
-
         let theme_text: SharedString = match &self.theme {
             Some(theme) => {
                 let mode = if theme.mode().is_dark() {
@@ -6426,11 +6419,10 @@ impl Workspace {
             .w_full()
             .px_2()
             .py_1()
-            .justify_between()
+            .justify_end()
             .bg(tokens.color.statusbar_bg)
             .text_color(tokens.color.statusbar_fg)
             .text_size(px(12.))
-            .child(gpui::div().child(status_text))
             .child(
                 h_flex()
                     .gap_3()
@@ -8259,102 +8251,11 @@ fn summarize_job_finished(
     }
 }
 
-/// Spawns the T-4.1.1 executor-wiring demo: a background task on the
-/// core's Tokio runtime lists the current directory through the real VFS
-/// (`duet_vfs::local::LocalFs`), then hands its result back to GPUI's
-/// foreground executor via a `tokio::sync::oneshot` channel so the root
-/// view can be updated and repainted -- proving a core async task can
-/// drive a UI update through the foreground executor, not just that both
-/// executors happen to exist side by side.
-fn spawn_entry_count_demo(
-    tokio_handle: tokio::runtime::Handle,
-    workspace: Entity<Workspace>,
-    cx: &mut App,
-) {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-
-    // 1. The core's async task: runs on the Tokio runtime, does real I/O
-    //    (never on the GPUI/UI thread -- design.md §8.2's "main thread
-    //    does no I/O, ever").
-    tokio_handle.spawn(async move {
-        let result = count_current_dir_entries().await;
-        let _ = tx.send(result);
-    });
-
-    // 2. The bridge: GPUI's foreground executor awaits the Tokio task's
-    //    result and applies it to the view. `cx.spawn`'s future runs on
-    //    GPUI's own executor, but the `oneshot::Receiver` wakes it the
-    //    moment the Tokio-side `send` completes, regardless of which
-    //    runtime polls it -- this is the concrete "core async task drives
-    //    a UI update through the foreground executor" the AC asks for.
-    cx.spawn(async move |cx| {
-        let outcome = match rx.await {
-            Ok(Ok((dir, count))) => DemoState::Ready {
-                dir,
-                entry_count: count,
-            },
-            Ok(Err(err)) => DemoState::Failed(err),
-            Err(_) => {
-                DemoState::Failed("background task was dropped before completing".to_string())
-            }
-        };
-
-        let log_msg = match &outcome {
-            DemoState::Ready { dir, entry_count } => {
-                format!("{entry_count} entries in {dir}")
-            }
-            DemoState::Failed(err) => format!("error: {err}"),
-            DemoState::Loading => "still loading".to_string(),
-        };
-
-        let updated = workspace.update(cx, |workspace, cx| {
-            workspace.demo = outcome;
-            cx.notify();
-        });
-
-        if updated.is_ok() {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "executor-wiring demo completed and view updated: {log_msg}"
-            );
-        } else {
-            tracing::warn!(
-                target: "duet_ui::workspace",
-                "executor-wiring demo finished ({log_msg}) after the workspace view was dropped"
-            );
-        }
-    })
-    .detach();
-}
-
-/// Lists the process's current directory through the real local VFS
-/// backend and returns `(directory, entry_count)`. Runs entirely on the
-/// caller's (Tokio) executor -- this is the "core" side of the
-/// executor-wiring demo, deliberately using the same `FileSystem` trait
-/// object path production code will use, not a shortcut.
-async fn count_current_dir_entries() -> Result<(String, usize), String> {
-    let cwd: PathBuf = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
-    let dir_display = cwd.display().to_string();
-    let path_str = cwd
-        .to_str()
-        .ok_or_else(|| "current directory is not valid UTF-8".to_string())?;
-    let vpath = VPath::local(
-        UnixPathBuf::new(path_str).map_err(|e| format!("invalid path {path_str:?}: {e}"))?,
-    );
-
-    let fs = LocalFs;
-    let mut stream = fs.read_dir(&vpath, ListOpts::names_only());
-    let mut count = 0usize;
-    while let Some(chunk) = stream.next().await {
-        let entries = chunk.map_err(|e| format!("read_dir: {e}"))?;
-        count += entries.len();
-    }
-    Ok((dir_display, count))
-}
-
 #[cfg(test)]
 mod tests {
     use duet_commands::CommandId;
+    use duet_types::UnixPathBuf;
+    use duet_vfs::ListOpts;
     // T-5.2.2: `JobState` itself is only ever inspected by this test
     // module's own assertions (`workspace.rs`'s non-test code only ever
     // reads a job's `JobState` indirectly, through `crate::
@@ -8428,6 +8329,7 @@ mod tests {
     mod focus_after_clicks;
     mod line_breaks;
     mod path_bar_leaves;
+    mod prefilled_fields;
     mod stale_rows;
     mod while_planning;
 
@@ -9485,7 +9387,7 @@ mod tests {
     enum Behind {
         Panels,
         Viewer,
-        QuickViewAndOperationManager,
+        QuickView,
     }
 
     /// Every command of the catalogue runs from the palette without a
@@ -9513,6 +9415,7 @@ mod tests {
                     ws.hotlist = None;
                     ws.search_dialog = None;
                     ws.open_with = None;
+                    ws.operation_manager = None;
                     ws.last_active_side = PanelSide::Left;
                     // Nothing runs in a folder that is not the test's own.
                     let table = ws.left_panel.read(cx).active_table().clone();
@@ -9537,9 +9440,9 @@ mod tests {
                             ws.quick_view = None;
                             ws.viewer.is_some()
                         }
-                        Behind::QuickViewAndOperationManager => {
+                        Behind::QuickView => {
                             ws.viewer = None;
-                            ws.quick_view.is_some() && ws.operation_manager.is_some()
+                            ws.quick_view.is_some()
                         }
                     };
                     if ready {
@@ -9564,7 +9467,6 @@ mod tests {
                             if ws.quick_view.is_none() {
                                 ws.toggle_quick_view(window, cx);
                             }
-                            ws.open_operation_manager(window, cx);
                             assert!(ws.quick_view.is_some(), "before {id}");
                         }
                         ws.open_command_palette(window, cx);
@@ -9590,7 +9492,7 @@ mod tests {
     /// starts no process.
     #[gpui::test]
     fn every_command_runs_from_the_palette_with_text_in_the_command_line(cx: &mut TestAppContext) {
-        every_command_runs_from_the_palette(cx, "cd .", Behind::QuickViewAndOperationManager);
+        every_command_runs_from_the_palette(cx, "cd .", Behind::QuickView);
     }
 
     #[gpui::test]
