@@ -1345,6 +1345,10 @@ pub struct Workspace {
     starting_pastes: Vec<paste::StartingPaste>,
     /// What the notice about them says, while there is one.
     paste_notice: Option<String>,
+    /// Cuts that were pasted while another program had the focus: they may
+    /// still be on the clipboard, and are not pasted again.
+    pasted_cuts: Vec<duet_platform::clipboard::FileClipboard>,
+    _activation_watch: gpui::Subscription,
     /// See [`GoingFiles`].
     files_going: Vec<GoingFiles>,
     /// F8 opened no dialog and said why. The Enter for that dialog may be on
@@ -2061,8 +2065,10 @@ impl Workspace {
                             // unboundedly growing map otherwise).
                             this.job_progress.remove(&job_id);
                         }
-                        JobEvent::QueuePausedForSpace { path, .. } => {
-                            this.on_queue_paused_for_space(path, cx);
+                        JobEvent::QueuePausedForSpace {
+                            path, shows_free, ..
+                        } => {
+                            this.on_queue_paused_for_space(path, shows_free, cx);
                         }
                         JobEvent::ConflictDetected { job_id, prompt } => {
                             // A real interactive answer is T-5.2.3's own
@@ -2159,6 +2165,9 @@ impl Workspace {
             starting_deletes: Vec::new(),
             starting_pastes: Vec::new(),
             paste_notice: None,
+            pasted_cuts: Vec::new(),
+            _activation_watch: cx
+                .observe_window_activation(window, Self::take_pasted_cuts_off_the_clipboard),
             files_going: Vec::new(),
             enter_held_until: None,
             dialogs_prepared: 0,
@@ -2914,6 +2923,7 @@ impl Workspace {
         }
         let count = paths.len();
         clipboard::write_files(cx, paths, cut);
+        self.pasted_cuts.clear();
         let what = if count == 1 {
             "1 item".to_string()
         } else {
@@ -3009,6 +3019,13 @@ impl Workspace {
             window.push_notification(toast::info("The clipboard holds no files."), cx);
             return;
         };
+        if self.pasted_cuts.contains(&files) {
+            let message = "These files were cut and pasted already; nothing more was done.";
+            #[cfg(test)]
+            self.told.push(message.to_string());
+            window.push_notification(toast::info(message), cx);
+            return;
+        }
         let Ok(dest) = crate::file_table::local_vpath(&dest_dir) else {
             window.push_notification(
                 toast::warning("Files can\u{2019}t be pasted here: the folder\u{2019}s path isn\u{2019}t valid UTF-8. Rename the folder first."),
@@ -5982,7 +5999,12 @@ impl Workspace {
     /// pause and shows the generic toast at once, then names the full
     /// filesystem off the UI thread and replaces the toast when the name
     /// comes back. See `crate::space_pause`.
-    fn on_queue_paused_for_space(&mut self, path: Option<VPath>, cx: &mut Context<Self>) {
+    fn on_queue_paused_for_space(
+        &mut self,
+        path: Option<VPath>,
+        shows_free: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let generation = self.space_pause.begin();
         cx.notify();
         let Some(path) = path else {
@@ -5994,7 +6016,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let label = lookup.await.ok();
             let _ = this.update(cx, |this, cx| {
-                this.space_pause.resolved(generation, label);
+                this.space_pause.resolved(generation, label, shows_free);
                 cx.notify();
             });
         })
@@ -7989,38 +8011,51 @@ fn load_session_with_notice(path: &Path) -> (Option<duet_config::Session>, Optio
 /// `JournalReader::scan`'s own module doc comment says this method exists
 /// to rule out.
 ///
-/// Same "no file/dir yet is silent, a real read/parse failure becomes a
-/// notice" split as [`load_session_with_notice`]: a `state_dir` with no
-/// `jobs/` directory at all (nothing has ever run) is the ordinary case
-/// and returns an empty list with no notice; a `state_dir` that exists but
-/// whose scan genuinely failed (a corrupt journal -- a parse failure
-/// anywhere but a torn trailing record, which `JournalReader::scan` itself
-/// already tolerates) is a real "we couldn't check for interrupted
-/// operations" event, meant for `Workspace::pending_notice`. A pure
-/// wrapper around `JournalReader::scan` (aside from the filter) so this
-/// branching is unit-testable without a real `Window`/`Workspace`, same
-/// reasoning as [`load_session_with_notice`]/[`resolve_panel_session`].
+/// A `state_dir` with no `jobs/` directory (nothing has ever run) is the
+/// ordinary case: an empty list, no notice. A journal that cannot be read hides
+/// none of the others, and is named in the notice, meant for
+/// `Workspace::pending_notice`: nobody can say whether its operation was
+/// finished. Nothing is done to it. That it is not known which drives failed is
+/// said there as well, and first.
 fn scan_startup_recovery_reports(dir: &Path) -> (Vec<RecoveryReport>, Option<String>) {
-    match JournalReader::scan(dir) {
-        Ok(reports) => {
-            let needing_attention = reports
-                .into_iter()
-                .filter(RecoveryReport::needs_attention)
-                .collect();
-            (needing_attention, None)
-        }
+    let scanned = match JournalReader::scan_each(dir) {
+        Ok(scanned) => scanned,
         Err(err) => {
             tracing::warn!(
                 target: "duet_ui::workspace",
                 err = ?err.to_string(),
                 "startup recovery scan failed ({dir:?})"
             );
-            (
-                Vec::new(),
-                Some(format!("Couldn't check for interrupted operations: {err}")),
-            )
+            let notice = format!("Couldn't check for interrupted operations: {err}");
+            return (Vec::new(), Some(notice));
         }
+    };
+    for (path, err) in &scanned.unreadable {
+        tracing::warn!(target: "duet_ui::workspace", "unreadable journal {path:?}: {err}");
     }
+    let drives = scanned.unreadable_drives.map(|(path, err)| {
+        tracing::warn!(target: "duet_ui::workspace", "unreadable: {path:?}: {err}");
+        "Duet can't read which drives failed since the computer was started. Restart the computer \
+         before you move files to a drive that had errors."
+            .to_string()
+    });
+    let journals = scanned.unreadable.first().map(|(path, _)| {
+        let more = match scanned.unreadable.len() - 1 {
+            0 => String::new(),
+            more => format!(" (and {more} more in that folder)"),
+        };
+        format!(
+            "Couldn't read the record of an earlier operation, so it isn't known whether it was \
+             finished: {}{more}. A newer version of Duet can read it if it wrote it. Move the \
+             file away to stop this message.",
+            path.display()
+        )
+    });
+    let notices: Vec<String> = drives.into_iter().chain(journals).collect();
+    let notice = (!notices.is_empty()).then(|| notices.join(" "));
+    let mut reports = scanned.reports;
+    reports.retain(RecoveryReport::needs_attention);
+    (reports, notice)
 }
 
 /// Resolves one panel's initial tab list at startup: `session`'s saved
@@ -8712,6 +8747,27 @@ mod tests {
                 );
             });
         });
+    }
+
+    /// Which drives failed is not a record that can be moved away, and is not
+    /// told as one.
+    #[test]
+    fn unreadable_failed_drives_are_told_apart_from_unreadable_operations() {
+        let state = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(state.path().join("jobs")).unwrap();
+        let notice = || super::scan_startup_recovery_reports(state.path()).1;
+        assert_eq!(notice(), None);
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let name = format!("failed-drives.{}", boot.trim());
+        std::os::unix::fs::symlink("elsewhere", state.path().join(name)).unwrap();
+        let drives = notice().unwrap();
+        assert!(drives.contains("Restart the computer"), "{drives}");
+        assert!(!drives.contains("Move the file away"), "{drives}");
+        std::fs::write(state.path().join("jobs/1.journal"), b"{}\n{}\n").unwrap();
+        std::fs::write(state.path().join("jobs/2.journal"), b"{\"New\":{}}\n").unwrap();
+        let both = notice().unwrap();
+        assert!(both.starts_with(&drives), "{both}");
+        assert!(both.contains("Move the file away"), "{both}");
     }
 
     #[test]
@@ -11597,6 +11653,7 @@ mod tests {
                 .expect("cut marks for the source dir");
             assert!(marks.contains("a.txt") && marks.contains("b.txt"));
             focus_right(&workspace, vcx);
+            vcx.update(|window, _| window.activate_window());
             vcx.dispatch_action(PasteFiles);
             wait_until(vcx, |_| {
                 dst.path().join("a.txt").exists() && !src.path().join("a.txt").exists()
@@ -17389,16 +17446,21 @@ mod tests {
                     vcx.dispatch_action(RecoveryDialogResume);
 
                     let state_dir = duet_config::paths::duet_state_dir().unwrap();
+                    let original = || {
+                        let reports = JournalReader::scan(&state_dir).unwrap();
+                        let mut reports = reports.into_iter();
+                        reports
+                            .find(|r| r.job_id == job_id)
+                            .expect("the original job's journal must still exist")
+                    };
+                    // (The queue closes it once the new job has begun.)
                     wait_until(vcx, |vcx| {
                         new_dir_path.is_dir()
                             && workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_none())
+                            && original().last_outcome.is_some()
                     });
 
-                    let reports = JournalReader::scan(&state_dir).unwrap();
-                    let original = reports
-                        .iter()
-                        .find(|r| r.job_id == job_id)
-                        .expect("the original job's journal must still exist");
+                    let original = original();
                     assert!(
                         original.incomplete_steps.is_empty(),
                         "resume must resolve the original job's dangling intent"
@@ -17715,7 +17777,7 @@ mod tests {
                 workspace.read_with(vcx, |ws, _| {
                     assert!(
                         ws.recovery_dialog.is_none(),
-                        "a scan that fails outright must not open the dialog"
+                        "nothing is known of that journal's operation to show"
                     );
                 });
                 let notification_count = vcx.update(|window, cx| window.notifications(cx).len());

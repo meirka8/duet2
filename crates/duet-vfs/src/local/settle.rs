@@ -34,13 +34,28 @@
 //! (`O_DIRECT`). A drive that was unplugged stays unplugged, so one that
 //! still answers after the flushes was there during them.
 //!
+//! `ext2`, and `ext4` made without a journal, take the unnamed file whether
+//! or not their device is still there, and have the magic number of the
+//! ones with a journal: on all of them the file is read back as well, and
+//! where only names were flushed a block is written to the unnamed file and
+//! through to the device.
+//!
+//! A full filesystem has no room for the unnamed file. There the file is
+//! read back too; one that has shut down refuses that with an I/O error.
+//! So it is where the folder may not be written to.
+//!
 //! # What this does not show
 //!
-//! - On a filesystem without a journal (including `ext4` made without
-//!   one): a device that fails one write, tells another thread, and works
-//!   again. And, for want of a block to read, that the device is still
-//!   there after moving an empty file, a link or a folder.
+//! - On a filesystem without a journal: a device that fails one write,
+//!   tells another thread, and works again. And, for want of a block to
+//!   read, that the device is still there after moving an empty file or a
+//!   link; on those without `O_TMPFILE`, or that are full, or a folder.
+//! - On a filesystem that answers from a cache of its own even for
+//!   `O_DIRECT` (FUSE, so `ntfs-3g`; the network ones): anything beyond
+//!   what `fsync` reported.
 //! - A device that acknowledges writes and does not keep them.
+
+use std::path::Path;
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
 use rustix::fd::OwnedFd;
@@ -60,26 +75,96 @@ pub(super) fn entry_is_only_a_name(f_type: i64) -> bool {
     )
 }
 
-/// `MSDOS_SUPER_MAGIC`: FAT12, FAT16 and FAT32.
-const FAT: i64 = 0x4d44;
+/// `EXT4_SUPER_MAGIC`, and that of ext2 and ext3.
+const EXT: i64 = 0xef53;
 
-/// Flushes the open file or folder `fd`: `fsync`, and for a folder on FAT
-/// `syncfs` first.
+/// `EXFAT_SUPER_MAGIC`.
+const EXFAT: i64 = 0x2011_BAB0;
+
+/// Whether this is one of the filesystems on which a folder's `fsync` is
+/// known to put on the drive everything that was changed in it: the names,
+/// and the folders and symlinks made there. Their code says so, and
+/// `data_safety::privileged` pulls the drive right after it.
 ///
-/// There a folder's `fsync` leaves changed entries behind: after a rename
-/// it returns 0 with the old name still on the drive and part of the new
-/// one missing whenever the two are not in the same sector (seen on Linux
-/// 6.18). A copy just given its final name was then on the drive only
-/// under its scratch name, which recovery is entitled to delete. `syncfs`
-/// writes them all. exFAT's `fsync` does so itself.
+/// Only those are listed. Anywhere else, also on a filesystem nobody has
+/// thought of here, a folder is flushed with `syncfs` first. What an `fsync`
+/// alone was seen to leave out, returning 0:
+///
+/// - FAT: changed entries. After a rename the old name is still on the drive
+///   and part of the new one missing whenever the two are not in the same
+///   sector. A copy just given its final name was then on the drive only
+///   under its scratch name, which recovery is entitled to delete.
+/// - NTFS with the kernel's `ntfs3`: every symlink, and now and then a new
+///   folder.
+fn a_folders_fsync_is_enough(f_type: i64) -> bool {
+    // exFAT's writes the whole drive. It has no symlinks.
+    entry_is_only_a_name(f_type) || f_type == EXFAT
+}
+
+/// Whether a symlink on this filesystem (`st_dev`) needs `syncfs` after the
+/// flush of the folder it is in ([`flush`]), which has been made: without a
+/// journal (`ext2`, and `ext4` made so) that writes the link's name and not
+/// the link, which cannot be opened to be flushed itself. With a journal both
+/// are one commit -- unless it was a "fast" one, which leaves out what it does
+/// not know of. None counted since the drive was mounted: then that was none.
+pub(super) fn a_link_needs_syncfs(f_type: i64, dev: u64) -> bool {
+    let proc = Path::new("/proc/fs");
+    f_type == EXT
+        && !block_device(dev).is_some_and(|name| {
+            has_a_journal(proc, &name)
+                && std::fs::read_to_string(proc.join("ext4").join(&name).join("fc_info"))
+                    .is_ok_and(|info| info.lines().any(|line| line.trim() == "0 commits"))
+        })
+}
+
+/// See [`crate::FileSystem::journal_is_certain`]. Only the filesystems that
+/// were looked at, with the drive cut off while they were written to.
+pub(super) fn journal_is_certain(f_type: i64, dev: u64) -> bool {
+    use super::probe::FsKind;
+    match super::probe::magic_to_kind(f_type) {
+        FsKind::Xfs | FsKind::Btrfs | FsKind::F2fs => true,
+        // Nothing of it is anywhere that could be out of date.
+        FsKind::Tmpfs => true,
+        FsKind::Ext => {
+            block_device(dev).is_some_and(|name| has_a_journal(Path::new("/proc/fs"), &name))
+        }
+        FsKind::Other(_) => false,
+    }
+}
+
+/// The kernel's name for the block device `dev`, as `/proc/fs` has it.
+fn block_device(dev: u64) -> Option<String> {
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    Some(link.file_name()?.to_str()?.to_string())
+}
+
+/// Whether `ext3` or `ext4` on the block device `name` has a journal: the
+/// kernel lists it as `<name>-<inode>` while it is mounted. (A journal on a
+/// drive of its own is listed under that one's name, and not recognised.)
+fn has_a_journal(proc: &Path, name: &str) -> bool {
+    std::fs::read_dir(proc.join("jbd2")).is_ok_and(|listed| {
+        listed.flatten().any(|entry| {
+            let entry = entry.file_name();
+            let inode = entry
+                .to_str()
+                .and_then(|entry| entry.strip_prefix(name)?.strip_prefix('-'));
+            inode.is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
+}
+
+/// Flushes the open file or folder `fd`: `fsync`, and for a folder `syncfs`
+/// before it unless [`a_folders_fsync_is_enough`].
 pub(super) fn flush(fd: &OwnedFd, p: &VPath) -> Result<()> {
     let st = rustix::fs::fstat(fd).map_err(|e| rustix_err("fstat", p, e))?;
     let is_dir = rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir();
     if is_dir
-        && rustix::fs::fstatfs(fd)
-            .map_err(|e| rustix_err("fstatfs", p, e))?
-            .f_type
-            == FAT
+        && !a_folders_fsync_is_enough(
+            rustix::fs::fstatfs(fd)
+                .map_err(|e| rustix_err("fstatfs", p, e))?
+                .f_type,
+        )
     {
         rustix::fs::syncfs(fd).map_err(|e| rustix_err("syncfs", p, e))?;
     }
@@ -89,7 +174,11 @@ pub(super) fn flush(fd: &OwnedFd, p: &VPath) -> Result<()> {
 /// What `p`'s own name is, not followed, in its open folder `dir`.
 pub(super) fn entry_in(dir: &OwnedFd, p: &VPath) -> Result<rustix::fs::Stat> {
     let name = p.inner().file_name().ok_or_else(|| {
-        Box::new(VfsError::new(ErrorKind::Fatal, "the path names no entry").with_path(p.clone()))
+        Box::new(
+            VfsError::new(ErrorKind::Fatal, "the path names no entry")
+                .with_path(p.clone())
+                .with_source(std::io::Error::from(Errno::NOENT)),
+        )
     })?;
     rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| rustix_err("statat", p, e))
@@ -99,68 +188,101 @@ pub(super) fn entry_in(dir: &OwnedFd, p: &VPath) -> Result<rustix::fs::Stat> {
 /// that was flushed; `file` an entry in it whose content was too; `p` what
 /// an error names.
 pub(super) fn confirm(dir: &OwnedFd, file: Option<&Loc>, p: &VPath) -> Result<()> {
+    let read_back = || match file {
+        Some(file) => still_reads_back(file).map_err(|e| not_believed(p, e)),
+        None => Ok(()),
+    };
     match accepts_a_change(dir) {
-        Ok(true) => Ok(()),
-        Ok(false) => {
+        Ok(Asked::Accepted(unnamed)) => match rustix::fs::fstatfs(dir) {
+            Ok(s) if s.f_type != EXT => Ok(()),
+            // Only names were flushed: there is nothing to read back, but
+            // something can be written.
+            _ if file.is_none() => reaches_the_device(&unnamed).map_err(|e| not_believed(p, e)),
+            _ => read_back(),
+        },
+        Ok(Asked::Unsure) => read_back(),
+        Ok(Asked::CannotSay) => {
             if rustix::fs::fstatvfs(dir)
                 .is_ok_and(|s| s.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
             {
                 return Err(not_believed(p, Errno::ROFS));
             }
-            match file {
-                Some(file) => still_reads_back(file).map_err(|e| not_believed(p, e)),
-                None => Ok(()),
-            }
+            read_back()
         }
         Err(e) => Err(not_believed(p, e)),
     }
 }
 
+/// Always `Fatal`: a failed check must never look like something to wait
+/// out and retry, since the entry is already in place. What was the matter is its
+/// source: no descriptor to spare, or an entry another program has removed, says
+/// nothing about the drive.
 fn not_believed(p: &VPath, e: Errno) -> Box<VfsError> {
-    let cause = rustix_err("the filesystem no longer accepts changes", p, e);
-    // The cause of a failed probe must never look like something to wait
-    // out and retry: the entry is already in place.
-    let kind = match cause.kind() {
-        ErrorKind::Space => ErrorKind::Space,
-        _ => ErrorKind::Fatal,
-    };
     Box::new(
         VfsError::new(
-            kind,
-            format!("it cannot be confirmed to be on disk: {cause}"),
+            ErrorKind::Fatal,
+            format!("the drive no longer takes changes ({e})"),
         )
-        .with_path(p.clone()),
+        .with_path(p.clone())
+        .with_source(std::io::Error::from(e)),
     )
 }
 
-/// `Ok(true)`: a change was accepted. `Ok(false)`: this filesystem cannot
-/// be asked this way. `Err`: it refuses, or will not say.
-fn accepts_a_change(dir: &OwnedFd) -> std::result::Result<bool, Errno> {
-    let refused = match rustix::fs::openat(
+#[derive(Debug)]
+enum Asked {
+    /// With the unnamed file it took.
+    Accepted(OwnedFd),
+    /// No room, or no permission, for the question: no sign of a failed
+    /// commit, and no proof that there was none.
+    Unsure,
+    /// This filesystem cannot be asked this way.
+    CannotSay,
+}
+
+/// Asks the filesystem of `dir` for a change. `Err`: it refuses, or will
+/// not say.
+fn accepts_a_change(dir: &OwnedFd) -> std::result::Result<Asked, Errno> {
+    match rustix::fs::openat(
         dir,
         ".",
         OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     ) {
-        Ok(_unnamed) => return Ok(true),
-        Err(Errno::OPNOTSUPP | Errno::ISDIR | Errno::NOSYS) => return Ok(false),
+        Ok(unnamed) => return Ok(Asked::Accepted(unnamed)),
+        Err(Errno::OPNOTSUPP | Errno::ISDIR | Errno::NOSYS) => return Ok(Asked::CannotSay),
         // Says nothing about the journal: no room for one more inode (the
         // copy took the last), or not allowed to make one.
-        Err(e @ (Errno::NOSPC | Errno::DQUOT | Errno::ACCESS | Errno::PERM)) => e,
+        Err(Errno::NOSPC | Errno::DQUOT | Errno::ACCESS | Errno::PERM) => {}
         Err(e) => return Err(e),
-    };
-    // Removing an attribute that is not there needs no room, changes
-    // nothing, and still starts a transaction.
+    }
+    // Removing an attribute that is not there changes nothing, and on ext4
+    // still asks for a transaction, which one that gave up its journal
+    // refuses. (XFS looks for the attribute first, and says it is not there
+    // even after it has shut down.)
     match rustix::fs::fremovexattr(dir, "user.duet.not-there") {
-        Ok(()) | Err(Errno::NODATA) => Ok(true),
-        Err(Errno::OPNOTSUPP | Errno::ACCESS | Errno::PERM) => Err(refused),
+        Ok(()) | Err(Errno::NODATA | Errno::NOSPC | Errno::DQUOT) => Ok(Asked::Unsure),
+        // Not a folder the user may change: the same.
+        Err(Errno::OPNOTSUPP | Errno::ACCESS | Errno::PERM) => Ok(Asked::Unsure),
         Err(e) => Err(e),
     }
 }
 
+/// Writes a block to the unnamed file, and through to the device.
+fn reaches_the_device(unnamed: &OwnedFd) -> std::result::Result<(), Errno> {
+    match rustix::io::write(unnamed, &[0; 4096]) {
+        // Full: nothing can be said.
+        Err(Errno::NOSPC | Errno::DQUOT) => return Ok(()),
+        written => written?,
+    };
+    match rustix::fs::fdatasync(unnamed) {
+        Err(Errno::NOSPC | Errno::DQUOT) => Ok(()),
+        answer => answer,
+    }
+}
+
 /// Reads the start of `file` from the device. `Ok` also when there is
-/// nothing to read (an empty file, a symlink, a folder) or the filesystem
-/// has no way around its cache.
+/// nothing to read (an empty file, a symlink, a folder), its owner may not
+/// read it, or the filesystem has no way around its cache.
 fn still_reads_back(file: &Loc) -> std::result::Result<(), Errno> {
     #[repr(align(4096))]
     struct Block([u8; 4096]);
@@ -172,7 +294,7 @@ fn still_reads_back(file: &Loc) -> std::result::Result<(), Errno> {
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::LOOP) => return Ok(()),
+        Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::LOOP | Errno::ACCESS) => return Ok(()),
         Err(e) => return Err(e),
     };
     let st = rustix::fs::fstat(&fd)?;
@@ -220,6 +342,28 @@ mod tests {
         }
     }
 
+    /// A copy its owner may not read, and one in a folder that has become
+    /// read-only, are still on disk.
+    #[tokio::test]
+    async fn what_may_not_be_looked_at_is_not_called_lost() {
+        use std::os::unix::fs::PermissionsExt;
+        for base in [std::env::temp_dir(), env!("CARGO_MANIFEST_DIR").into()] {
+            let dir = tempfile::tempdir_in(base).unwrap();
+            let file = dir.path().join("write-only");
+            let set = |p: &std::path::Path, mode| {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            std::fs::write(&file, b"content").unwrap();
+            set(&file, 0o200);
+            let at_first = LocalFs.sync_published(&vp(&file)).await;
+            set(dir.path(), 0o500);
+            let in_a_closed_folder = LocalFs.sync_published(&vp(&file)).await;
+            set(dir.path(), 0o700);
+            at_first.unwrap();
+            in_a_closed_folder.unwrap();
+        }
+    }
+
     /// The folder was renamed away and an empty one put in its place: its
     /// flush says nothing about the file.
     #[tokio::test]
@@ -253,6 +397,64 @@ mod tests {
         );
     }
 
+    /// A filesystem is on the list because it was looked at, never because it
+    /// was forgotten.
+    #[test]
+    fn a_folder_is_flushed_with_the_drive_unless_known_better() {
+        for known in [
+            EXT,
+            0x9123_683e,
+            0x5846_5342,
+            0xF2F5_2010,
+            0x0102_1994,
+            EXFAT,
+        ] {
+            assert!(a_folders_fsync_is_enough(known), "{known:x}");
+        }
+        // FAT, ntfs3, FUSE, NFS, CIFS, overlayfs, one that does not exist.
+        for other in [
+            0x4d44,
+            0x7366_746e,
+            0x6573_5546,
+            0x6969,
+            0xFF53_4D42,
+            0x794c_7630,
+            1,
+        ] {
+            assert!(!a_folders_fsync_is_enough(other), "{other:x}");
+        }
+    }
+
+    /// When in doubt there is none: another device's journal, one on a drive
+    /// of its own, a kernel or a sandbox that does not say.
+    #[test]
+    fn a_journal_is_certain_only_where_the_kernel_lists_it() {
+        let proc = tempfile::tempdir().unwrap();
+        assert!(!has_a_journal(proc.path(), "sdb1"));
+        for listed in ["sdb1-8", "sdb10-8", "dm-1-8", "sdc", "md!x-131", "sdd1-"] {
+            std::fs::create_dir_all(proc.path().join("jbd2").join(listed)).unwrap();
+        }
+        for (name, has) in [
+            ("sdb1", true),
+            ("sdb10", true),
+            ("dm-1", true),
+            ("md!x", true),
+            ("sdb", false),
+            ("dm", false),
+            ("dm-10", false),
+            ("sdc", false),
+            ("sdd1", false),
+        ] {
+            assert_eq!(has_a_journal(proc.path(), name), has, "{name}");
+        }
+        // FAT, exFAT, ntfs3, FUSE, and ext on a device there is none of.
+        for unknown in [0x4d44, EXFAT, 0x7366_746e, 0x6573_5546, EXT] {
+            assert!(!journal_is_certain(unknown, 0), "{unknown:x}");
+        }
+        assert!(a_link_needs_syncfs(EXT, 0));
+        assert!(!a_link_needs_syncfs(0x9123_683e, 0));
+    }
+
     /// `sysfs` takes no files: that is never "a change was accepted".
     #[test]
     fn a_filesystem_that_takes_no_files_is_not_taken_for_one_that_does() {
@@ -263,6 +465,6 @@ mod tests {
             Mode::empty(),
         )
         .unwrap();
-        assert_ne!(accepts_a_change(&dir), Ok(true));
+        assert!(!matches!(accepts_a_change(&dir), Ok(Asked::Accepted(_))));
     }
 }
