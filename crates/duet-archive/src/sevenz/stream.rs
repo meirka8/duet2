@@ -5,8 +5,10 @@
 //! none. A read runs on the blocking pool, takes the stream's worker or the
 //! mount's best idle one, and hands the worker back when the member is
 //! done. A member read again, or backwards, is kept in the mount's spill
-//! files (`solid/spill.rs`) as it is unpacked; a decrypted one is not, and
-//! is unpacked again instead.
+//! files (`solid/spill.rs`) as it is unpacked. One that a password protects,
+//! be it by the archive's encrypted names or as part of an encrypted
+//! archive further out, is not: it is unpacked again instead, once per
+//! [`BEHIND`] bytes when read backwards.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -25,6 +27,7 @@ use tokio::task::JoinHandle;
 
 use super::worker::{Counters, Failure, Pool, Start, Worker};
 use super::{FileInfo, Info};
+use crate::io::seek_target;
 use crate::solid::budget::{MemBudget, abandoned};
 use crate::solid::source::vfs_to_io;
 use crate::solid::spill::{MemberSpill, MemberSpills};
@@ -33,6 +36,11 @@ use crate::zip::crypto::UsedSecret;
 
 /// Bytes per blocking-pool round trip.
 const CHUNK: usize = 256 * 1024;
+
+/// Bytes fetched from before the wanted ones when a stream without a spill
+/// goes back. Its block is unpacked from the start then, so they cost
+/// nothing, and the next steps back find them in the buffer.
+const BEHIND: usize = 768 * 1024;
 
 /// The password a member is read with.
 #[derive(Clone)]
@@ -82,6 +90,12 @@ fn damaged(what: &str) -> io::Error {
 }
 
 impl Ctx {
+    /// Whether a password protects what is read, here or further out:
+    /// then none of it goes to the disk.
+    fn confidential(&self) -> bool {
+        self.key.is_some() || self.src.confidential || self.info.names_encrypted
+    }
+
     /// Reads `buf.len()` bytes at `at` in `block` with `worker`, or a
     /// better one. Blocking.
     pub(super) fn read_block(
@@ -259,6 +273,7 @@ impl MemberStream {
             n: (self.size - self.pos).min(CHUNK as u64) as usize,
             cancel: self.cancel.clone(),
             backward: self.backward,
+            stepping_back: self.pos < self.buf_start,
         };
         self.task = Some(self.ctx.handle.spawn_blocking(move || job.run()));
     }
@@ -276,6 +291,8 @@ struct Job {
     n: usize,
     cancel: Arc<AtomicBool>,
     backward: bool,
+    /// It reads from before what it read last.
+    stepping_back: bool,
 }
 
 impl Job {
@@ -315,7 +332,14 @@ impl Job {
         }
         let data = match self.slot.clone() {
             Slot::Some(sp) => self.through_spill(&sp)?,
-            _ => self.read(self.pos, self.n)?,
+            _ => {
+                if self.stepping_back {
+                    let behind = self.pos.min(BEHIND as u64);
+                    self.pos -= behind;
+                    self.n += behind as usize;
+                }
+                self.read(self.pos, self.n)?
+            }
         };
         // The stream was dropped meanwhile: its worker is another's now.
         if self.cancel.load(Ordering::Relaxed)
@@ -333,7 +357,7 @@ impl Job {
 
     fn lookup_spill(&self) -> Slot {
         let spills = &self.ctx.shared.spills;
-        if self.ctx.key.is_some() || !spills.eligible(self.size) {
+        if self.ctx.confidential() || !spills.eligible(self.size) {
             return Slot::None;
         }
         // A forward read of everything spills nothing.
@@ -423,17 +447,7 @@ impl AsyncRead for MemberStream {
 impl AsyncSeek for MemberStream {
     fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
         let this = self.get_mut();
-        let target = match position {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(d) => this.size.checked_add_signed(d),
-            SeekFrom::Current(d) => this.pos.checked_add_signed(d),
-        }
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to a negative or overflowing position",
-            )
-        })?;
+        let target = seek_target(position, this.pos, this.size)?;
         // Nothing moves until the next read.
         if target < this.pos && !this.backward {
             this.backward = true;

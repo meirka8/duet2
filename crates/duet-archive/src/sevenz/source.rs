@@ -2,6 +2,8 @@
 //! The container as the 7z decoders read it.
 
 use std::io::{self, Read, Seek, SeekFrom};
+
+use crate::io::seek_target;
 use std::sync::{Arc, Mutex};
 
 /// Bytes per window.
@@ -138,17 +140,7 @@ impl<R: Read + Seek> Read for Windowed<R> {
 
 impl<R: Read + Seek> Seek for Windowed<R> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.pos = match to {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(d) => self.size.checked_add_signed(d),
-            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
-        }
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to a negative or overflowing position",
-            )
-        })?;
+        self.pos = seek_target(to, self.pos, self.size)?;
         Ok(self.pos)
     }
 }

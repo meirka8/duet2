@@ -45,6 +45,7 @@ use tokio::task::JoinHandle;
 
 use super::codec::{self, Codec, Decode, SeekShared, Source};
 use super::header::Chunk;
+use crate::io::seek_target;
 use crate::solid::budget::{MemBudget, abandoned};
 use crate::solid::source::{CANCEL_GRAIN, SyncSource};
 use crate::solid::spill::{MemberSpill, MemberSpills};
@@ -588,17 +589,7 @@ impl AsyncRead for MemberStream {
 impl AsyncSeek for MemberStream {
     fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
         let this = self.get_mut();
-        let target = match position {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(d) => this.size.checked_add_signed(d),
-            SeekFrom::Current(d) => this.pos.checked_add_signed(d),
-        }
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to a negative or overflowing position",
-            )
-        })?;
+        let target = seek_target(position, this.pos, this.size)?;
         // Nothing moves until the next read: it fetches from wherever
         // `pos` is then (the buffer and any read in flight are tagged
         // with the offset they hold).

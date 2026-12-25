@@ -593,6 +593,108 @@ async fn encrypted_names_need_the_password_to_mount() {
     assert_eq!(e.kind(), ErrorKind::NeedsPassword);
 }
 
+/// A table of contents behind AES and a method Duet has no decoder for:
+/// that stands in the open, so the password is not to blame.
+#[tokio::test]
+async fn an_unsupported_method_under_encrypted_names_is_not_a_wrong_password() {
+    let packed = [0u8; 32];
+    // Packed stream; one block of Deflate behind AES (2^6 rounds, no salt);
+    // its two sizes.
+    let mut h = vec![0x17, 0x06, 0, 1, 0x09, 32, 0, 0x07, 0x0b, 1, 0];
+    h.extend([2, 0x03, 4, 1, 8, 0x24, 6, 0xf1, 7, 1, 2, 6, 0, 0, 1]);
+    h.extend([0x0c, 40, 32, 0, 0]);
+    let bytes = container(&packed, &h);
+    assert_eq!(index_error(&bytes).await.kind(), ErrorKind::NeedsPassword);
+    let secrets = counting("pw");
+    let src = raw_source(&bytes, Some(secrets.clone()));
+    let e = index(&src, ArchiveLimits::DEFAULT).await;
+    let e = e.map(|_| ()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
+    assert!(e.message().contains("support"), "{e}");
+    assert_eq!(secrets.asked.load(Ordering::Relaxed), 1);
+}
+
+/// Whatever a password protects stays off the disk, also where the block
+/// itself is not encrypted.
+#[tokio::test]
+async fn nothing_confidential_is_spilled() {
+    let secret = vec![("secret".to_string(), pattern(5000, 1))];
+    let open = vec![("open".to_string(), pattern(300_000, 2))];
+    let blocks = [("pw", secret), ("", open.clone())];
+    // (names encrypted, inside an encrypted archive) -> files kept
+    for (names, inside, kept) in [(false, false, 1), (true, false, 0), (false, true, 0)] {
+        let bytes = encrypted(&blocks, names);
+        let mut raw = encrypted_raw(&bytes, &counting("pw")).await;
+        assert_eq!(raw.index.is_confidential(), names);
+        raw.src.confidential = inside;
+        let mut r = raw.open("open").await;
+        for at in [200_000, 0] {
+            let mut buf = [0u8; 1000];
+            r.seek(std::io::SeekFrom::Start(at)).await.unwrap();
+            r.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf[..], open[0].1[at as usize..][..1000]);
+        }
+        drop(r);
+        for _ in 0..2 {
+            assert!(raw.read("open").await == open[0].1);
+        }
+        assert_eq!(raw.state.spill_files(), kept, "{names} {inside}");
+    }
+}
+
+/// The same through the mount table, for a plain 7z in an encrypted one.
+#[tokio::test]
+async fn a_plain_archive_in_an_encrypted_one_spills_no_member() {
+    let members = many(2, 300_000);
+    let inner = vec![("in.7z".to_string(), solid(&members))];
+    for (password, spills) in [("", true), ("pw", false)] {
+        let w = put(&encrypted(&[(password, inner.clone())], false));
+        w.table.set_secret_source(Some(Arc::new(cache("pw"))));
+        let deep = nested("sevenz", below(&root(), "in.7z"));
+        let _tab = w.table.mount(deep.mount(), "tab").await.unwrap();
+        let before = w.table.spill_bytes();
+        let file = below(&deep, "d/f001");
+        for _ in 0..2 {
+            let mut v = Vec::new();
+            let mut r = w.vfs.open_read(&file).await.unwrap();
+            r.read_to_end(&mut v).await.unwrap();
+            assert!(v == members[1].1);
+        }
+        assert_eq!(w.table.spill_bytes() > before, spills, "{password:?}");
+    }
+}
+
+/// Without a spill file, a step back costs a pass over the block. Small
+/// ones share it.
+#[tokio::test]
+async fn stepping_back_in_an_encrypted_file_shares_its_passes() {
+    let size = 3u64 << 20;
+    let data = pattern(size as usize, 7);
+    let bytes = encrypted(&[("pw", vec![("f".to_string(), data.clone())])], false);
+    let raw = encrypted_raw(&bytes, &counting("pw")).await;
+    // Bytes unpacked, in passes, for reading backwards down to `to`.
+    let walk = async |step: u64, to: u64| {
+        let mut r = raw.open("f").await;
+        let before = raw.state.decoded_bytes();
+        let mut end = size;
+        while end > to {
+            let at = end.saturating_sub(step);
+            let mut buf = vec![0u8; (end - at) as usize];
+            r.seek(std::io::SeekFrom::Start(at)).await.unwrap();
+            r.read_exact(&mut buf).await.unwrap();
+            assert!(buf == data[at as usize..end as usize], "at {at}");
+            end = at;
+        }
+        (raw.state.decoded_bytes() - before) as f64 / size as f64
+    };
+    let passes = walk(4096, size - 8 * 4096).await;
+    assert!(passes <= 2.0, "{passes}");
+    // All the way, in steps that fit no buffer evenly.
+    let passes = walk(100_003, 0).await;
+    assert!(passes <= 5.0, "{passes}");
+    assert_eq!(raw.state.spill_files(), 0);
+}
+
 /// Counts how often it is asked and what is rejected.
 struct Counting {
     cache: PasswordCache,

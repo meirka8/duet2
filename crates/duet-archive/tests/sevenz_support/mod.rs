@@ -245,14 +245,16 @@ pub fn sevenz(blocks: &[B]) -> Vec<u8> {
 /// Names and contents.
 pub type Members = Vec<(String, Vec<u8>)>;
 
-/// Blocks of AES over LZMA2, each with its password.
+/// Blocks of AES over LZMA2, each with its password; of LZMA2 alone where
+/// that is empty. `names` encrypts the names with the first password.
 pub fn encrypted(blocks: &[(&str, Members)], names: bool) -> Vec<u8> {
     let mut w = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
     for (password, files) in blocks {
-        w.set_content_methods(vec![
-            AesEncoderOptions::new(Password::new(password)).into(),
-            Lzma2Options::from_level(1).into(),
-        ]);
+        let mut methods = vec![Lzma2Options::from_level(1).into()];
+        if !password.is_empty() {
+            methods.insert(0, AesEncoderOptions::new(Password::new(password)).into());
+        }
+        w.set_content_methods(methods);
         w.set_encrypt_header(names);
         let entries = files
             .iter()

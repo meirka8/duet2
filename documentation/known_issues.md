@@ -2103,11 +2103,18 @@ second half; writing 7z is B13.
 - **Split archives (`.7z.001`) and self-extracting ones (`.exe`) do not
   open.** The first part of a split one says what it is.
 - **The first look at a file deep in a large solid block takes a while:**
-  everything before it in the block is unpacked first. Reading files in the
-  archive's order, as a copy does, unpacks each block once. A file read
-  again, or backwards, is kept in the cache folder as it is unpacked
-  (T-6.1.4, up to 256 MiB per file), an encrypted one never: going back in
-  that unpacks its block again.
+  everything before it in the block is unpacked first. A file read again,
+  or backwards, is kept in the cache folder as it is unpacked (T-6.1.4, up
+  to 256 MiB per file). One that a password protects never is, be it by
+  itself, by the archive's encrypted names, or as part of an encrypted
+  archive further out: reading backwards in that unpacks its block again
+  about once per 768 KiB, and jumping back does each time.
+- **Reading many files is one pass per block only in the archive's own
+  order** (`read_locality`), and nothing asks for that order yet: the copy
+  planner takes files by name. 7-Zip sorts large blocks by file type, so
+  there the two differ. Measured in name order on one block: 200 files of
+  8 types unpack it 4.5 times, 800 files of 20 types 26.7 times. Copying
+  out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
 - **How soon a wrong password shows.** 7z has no quick check. A new
   password is tried on the file that takes the least unpacking, up to
   16 MiB, before the first file is read. If there is none, the verdict
