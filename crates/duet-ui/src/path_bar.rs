@@ -753,6 +753,13 @@ pub(crate) struct Crumbs {
 }
 
 impl Crumbs {
+    /// The last segment as drawn, and where it leads.
+    #[cfg(test)]
+    pub(crate) fn last(&self) -> (&str, &PanelLocation) {
+        let last = self.shown.last().expect("there is always one");
+        (last.label.as_ref(), &last.target)
+    }
+
     /// `kept`, if it is for the same, or else new ones, which are kept.
     /// `available` is the header's width inside: leading segments that do not
     /// fit are dropped, and a last one too long is cut in the middle.
