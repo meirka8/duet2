@@ -30,16 +30,7 @@ use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
 use super::crypto::Body;
 use crate::io::seek_target;
-
-fn crc_mismatch(expected: u32, got: u32) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "the member's CRC-32 is {got:08x}, the archive says {expected:08x} \
-             (corrupt archive)"
-        ),
-    )
-}
+use crate::sum::{Check, Sums, crc_mismatch};
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -64,14 +55,13 @@ enum Phase {
     Restore,
 }
 
-/// A stored member. Its CRC-32 is checked whenever a read reaches the end
+/// A stored member. Its checksum is checked whenever a read reaches the end
 /// (see the module docs for which read that is): bytes the caller skipped
 /// with a seek are read and hashed then. A mismatch, and any other error,
 /// is returned by that read and every later one.
 pub(crate) struct StoredMember {
     inner: Body,
-    expected: Option<u32>,
-    hasher: crc32fast::Hasher,
+    check: Check,
     /// Bytes hashed so far, contiguously from 0.
     hashed: u64,
     pos: u64,
@@ -84,11 +74,10 @@ pub(crate) struct StoredMember {
 }
 
 impl StoredMember {
-    pub(crate) fn new(inner: Body, expected: Option<u32>) -> Self {
+    pub(crate) fn new(inner: Body, expected: impl Into<Sums>) -> Self {
         StoredMember {
             inner,
-            expected,
-            hasher: crc32fast::Hasher::new(),
+            check: Check::new(expected.into()),
             hashed: 0,
             pos: 0,
             verified: false,
@@ -122,11 +111,8 @@ impl StoredMember {
         if let Err(e) = self.inner.finish() {
             return Err(self.fail(e));
         }
-        let crc = std::mem::take(&mut self.hasher).finalize();
-        if let Some(expected) = self.expected
-            && crc != expected
-        {
-            return Err(self.fail(crc_mismatch(expected, crc)));
+        if let Err(e) = self.check.finish() {
+            return Err(self.fail(e));
         }
         self.verified = true;
         Ok(())
@@ -153,7 +139,7 @@ impl AsyncRead for StoredMember {
                     }
                     if this.pos == 0 && this.hashed > 0 {
                         // From the top: a new check of what is read now.
-                        this.hasher = crc32fast::Hasher::new();
+                        this.check.restart();
                         this.hashed = 0;
                         this.verified = false;
                     }
@@ -173,7 +159,7 @@ impl AsyncRead for StoredMember {
                     let n = buf.filled().len() - before;
                     if n > 0 {
                         if this.pos == this.hashed {
-                            this.hasher.update(&buf.filled()[before..]);
+                            this.check.update(&buf.filled()[before..]);
                             this.hashed += n as u64;
                         }
                         this.pos += n as u64;
@@ -220,7 +206,7 @@ impl AsyncRead for StoredMember {
                         // this is only reached if the range is empty.
                         return Poll::Ready(Err(this.fail(truncated())));
                     }
-                    this.hasher.update(&this.scratch[..n]);
+                    this.check.update(&this.scratch[..n]);
                     this.hashed += n as u64;
                     caught_up += n as u64;
                     if this.hashed >= len {

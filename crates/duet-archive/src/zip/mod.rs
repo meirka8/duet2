@@ -88,7 +88,7 @@
 //! [`crate::MemberPath`], the declared-ratio and total-size limits, member
 //! and node counts.
 
-mod cd;
+pub(crate) mod cd;
 pub(crate) mod crypto;
 pub(crate) mod stream;
 
@@ -468,6 +468,8 @@ impl ZipFormat {
                     ),
                 ));
             }
+            // `spans` and, for a link, `link_ends`, both of which double.
+            out.hold_more(4 * size_of::<(u64, u64)>() as u64)?;
             self.add_entry(
                 src,
                 &dir,

@@ -119,6 +119,78 @@ fn sevenz(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     w.finish().unwrap().into_inner()
 }
 
+/// A cabinet of one stored file, without the optional checksum.
+fn cab(name: &str, data: &[u8]) -> Vec<u8> {
+    let size = data.len() as u16;
+    let data_at = 36 + 8 + 16 + name.len() as u32 + 1;
+    let mut out = b"MSCF\0\0\0\0".to_vec();
+    out.extend((data_at + 8 + data.len() as u32).to_le_bytes());
+    out.extend([0; 4]);
+    out.extend(44u32.to_le_bytes());
+    // Version 1.3, one folder, one file.
+    out.extend([0, 0, 0, 0, 3, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend(data_at.to_le_bytes());
+    out.extend([1, 0, 0, 0]);
+    out.extend(u32::from(size).to_le_bytes());
+    out.extend([0; 6]);
+    out.extend(((44u16 << 9) | (1 << 5) | 1).to_le_bytes());
+    out.extend([0, 0, 0x20, 0]);
+    out.extend(name.as_bytes());
+    out.extend([0; 5]);
+    out.extend(size.to_le_bytes());
+    out.extend(size.to_le_bytes());
+    out.extend(data);
+    out
+}
+
+/// A package of one file, not compressed.
+fn rpm(name: &str, data: &[u8]) -> Vec<u8> {
+    let table = |values: &[(u32, &str)]| {
+        let (mut index, mut store) = (Vec::new(), Vec::new());
+        for (tag, text) in values {
+            for n in [*tag, 6, store.len() as u32, 1] {
+                index.extend(n.to_be_bytes());
+            }
+            store.extend(text.as_bytes());
+            store.push(0);
+        }
+        let mut out = vec![0x8e, 0xad, 0xe8, 1, 0, 0, 0, 0];
+        out.extend((values.len() as u32).to_be_bytes());
+        out.extend((store.len() as u32).to_be_bytes());
+        [out, index, store].concat()
+    };
+    let mut out = vec![0; 96];
+    out[..5].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb, 3]);
+    out.extend(table(&[(1002, "none")]));
+    out.resize(out.len().next_multiple_of(8), 0);
+    out.extend(table(&[(1000, "demo"), (1124, "cpio")]));
+    let mut cpio = Vec::new();
+    for (name, mode, data) in [(name, 0o100_644, data), ("TRAILER!!!", 0, b"")] {
+        cpio.extend(b"070701");
+        let (size, len) = (data.len(), name.len() + 1);
+        for n in [1, mode, 0, 0, 1, 1_700_000_000, size, 0, 0, 0, 0, len, 0] {
+            cpio.extend(format!("{n:08x}").bytes());
+        }
+        cpio.extend(name.as_bytes());
+        cpio.push(0);
+        cpio.resize(cpio.len().next_multiple_of(4), 0);
+        cpio.extend(data);
+        cpio.resize(cpio.len().next_multiple_of(4), 0);
+    }
+    out.extend(cpio);
+    out
+}
+
+/// RAR 5 without a file in it.
+fn rar() -> Vec<u8> {
+    let mut out = b"Rar!\x1a\x07\x01\0".to_vec();
+    for header in [[3, 1, 0, 0], [3, 5, 0, 0]] {
+        out.extend(crc32fast::hash(&header).to_le_bytes());
+        out.extend(header);
+    }
+    out
+}
+
 /// Bytes that do not compress.
 fn noise(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -214,6 +286,10 @@ impl World {
     }
 
     fn archives(&self) -> ArchiveSearch {
+        self.archives_that(opens)
+    }
+
+    fn archives_that(&self, opens: fn(&str) -> bool) -> ArchiveSearch {
         let config = MountTableConfig {
             spill_root: Some(self.dir.path().join("mounts")),
             ..MountTableConfig::default()
@@ -650,6 +726,49 @@ fn the_content_decides_what_kind_of_archive_it_is() {
         let inside = |n: &&String| n.ends_with("n.txt");
         assert_eq!(found.names().iter().filter(inside).count(), 2, "{mask}");
     }
+}
+
+#[test]
+fn cabinets_and_packages_if_the_caller_says_so() {
+    let w = World::new();
+    w.put("a.cab", &cab("in/a.txt", b"a needle"));
+    w.put("b.rpm", &rpm("./usr/share/b.txt", b"b needle"));
+    let search = |opens| {
+        let spec = w.spec("*.txt", Some("needle"));
+        w.search_with(spec, w.archives_that(opens))
+    };
+    // As Enter does: a package is launched.
+    let found = search(|name| name.ends_with(".cab"));
+    assert_eq!(found.names(), ["a.cab/in/a.txt"]);
+    assert_eq!((found.skips(), found.progress.archives), (vec![], 1));
+
+    let found = search(|name| name.ends_with(".cab") || name.ends_with(".rpm"));
+    assert_eq!(found.names(), ["a.cab/in/a.txt", "b.rpm/usr/share/b.txt"]);
+    assert_eq!((found.skips(), found.progress.archives), (vec![], 2));
+    let schemes = found.hits.iter().map(|h| {
+        let at = h.in_archive.as_ref().unwrap().mount().clone();
+        let MountId::Nested { scheme, .. } = at else {
+            panic!("{at:?}")
+        };
+        scheme.as_str().to_owned()
+    });
+    assert_eq!(schemes.collect::<HashSet<_>>().len(), 2);
+}
+
+/// RAR is unpacked by programs, and those run only for a format that is
+/// registered. Once it is, this has to become a test of what they may do.
+#[test]
+fn no_program_is_started_for_a_search() {
+    let formats = Formats::builtin();
+    assert!(!formats.schemes().contains(&"rar"));
+    let w = World::new();
+    w.put("a.rar", &rar());
+    let found = w.search_with(w.spec("*.txt", Some("x")), w.archives_that(|_| true));
+    let skips = found.skips();
+    assert!(
+        matches!(&skips[..], [(name, _, false)] if name == "a.rar"),
+        "{skips:?}"
+    );
 }
 
 #[test]

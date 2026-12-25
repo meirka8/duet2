@@ -480,6 +480,13 @@ FR-TOOL-05's saved definitions on top of `SearchSpec`.
   than 288 MiB to unpack, or 256 MiB for their list of files (some 900,000
   entries), so that a search never takes the memory of an open panel; and
   those whose temporary copy needs the last tenth of the disk.
+- **`.rar` files are not searched** (RAR is not registered). What to know
+  before it is: a search runs at most two of the four programs, for an
+  archive and for one that it is in, and never ends a panel's. But what
+  such a program could take is counted as it is for a panel, and a search
+  has 288 MiB: compressed files of RAR 4 archives (388 MiB each) and those
+  with a dictionary over 160 MiB would be left out, and a RAR archive in
+  another only read if both dictionaries are small.
 - **An archive that unpacks to too much is searched in part:** the limits on
   size and expansion (`[vfs]` in `settings.toml`) apply to all archives
   inside one file together.
@@ -2249,19 +2256,49 @@ listings add at planning; forward `confined` through the test wrappers.
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
 
-## T-6.1.6: what the disc image and Debian package backends do not do
+## T-6.1.6: what the disc image, package and cabinet backends do not do
 
-**Found during:** T-6.1.6, first half (branch `feature/phase-6-containers`,
-2026-12-25, Phase 6 plan B9). rpm and cab are the second half.
+**Found during:** T-6.1.6 (branches `feature/phase-6-containers` and
+`feature/phase-6-rpm-cab`, 2026-12-25, Phase 6 plan B9).
 
-- **Opening a large `.deb` takes as long as unpacking it once.** The files
-  are in a compressed tar, which has no table of contents. A package with an
-  uncompressed one (`dpkg-deb -Znone`) is listed without being read whole.
+- **Opening a large `.deb` or `.rpm` takes as long as unpacking it once.**
+  The files are in a compressed tar or cpio stream, which has no table of
+  contents. Measured (release build, a `.deb` of 38 000 files, 925 MB
+  unpacked): 9 to 12 s in xz, just under 2 s in zstd. Nothing shows how far
+  it is. A package with an uncompressed tar (`dpkg-deb -Znone`) is listed
+  without being read whole.
 - **A `.deb` whose `data.tar` or `control.tar` is compressed with `.lzma`**
   (dpkg wrote these until about 2011) does not open: it is said to have no
   `data.tar`.
 - **Links in `data/` lead where they would on an installed system:** `/` and
   any `..` too many end at `data/`, so none leads into `control/`.
+- **An `.rpm` compressed with lzma** (some distributions did this around
+  2009, before xz) and delta packages (`.drpm`) do not open. The message
+  says which it is.
+- **An `.rpm` shows the files it installs,** not its scripts and other
+  metadata. Files it only names (`%ghost`) are not shown.
+- **Files in a cabinet that are compressed with Quantum** are listed but do
+  not open, and **split cabinets** (parts of a set) do not open at all. The
+  messages say so. No Rust crate reads Quantum.
+- **Reading one file near the end of a large cabinet folder** unpacks what
+  is before it: the format has no place to start in the middle.
+- **Names in a cabinet that are not UTF-8** are taken for Windows-1252,
+  the code page of Western European Windows. The cabinet does not say which
+  it was: names from, say, a Russian or Japanese one look wrong.
+- **Damage in a cabinet whose blocks have no checksums** may show as wrong
+  contents instead of an error. Cabinets normally have them.
+- **Damage in a cabinet's table of files** may show as wrong names or
+  contents instead of an error: the format has no checksum for it.
+- **Damage in an old RPM package** (from before rpm 4.14, 2017) may show as
+  wrong names or contents instead of an error: it has no SHA-256 of its
+  header and none of its files. With them, both are checked when the package
+  is opened, for which the whole package is read, also if it is not
+  compressed. Who signed a package is not checked. Nor is a digest of the
+  files in an algorithm other than SHA-256, and two damages at once (the tag
+  of a digest and what it is for) can go unnoticed.
+- **Very old RPM packages** (rpm 3, early rpm 4) with a `Prefix:` may be
+  refused ("... is missing"), if the names in their two lists of files
+  differ by it. Not confirmed: there was no such package to try.
 - **Discs with only a UDF file system do not open** (most DVD and Blu-ray
   images, Windows installation images). The message says so. Where a disc
   has both file systems, the ISO 9660 one is shown, even if it holds fewer
@@ -2276,6 +2313,8 @@ listings add at planning; forward `confined` through the test wrappers.
   mostly in capitals, without the version (`;1`).
 - **An empty folder `rr_moved`** is shown in images that genisoimage made of
   deeply nested folders. What was in it is where it belongs.
+- **Images with very deep folders open slowly:** 80 000 files 200 levels
+  down take about 2 s, since each is looked up from the top.
 - **A folder that is in an image twice is shown once,** the second one is
   counted as left out. That is what ends a folder that contains itself.
 
@@ -2352,6 +2391,93 @@ second half; writing 7z is B13.
 - **A name that is not valid UTF-16 refuses the whole archive.** Windows
   allows such names; they are very rare.
 - **Times are exact, owners are not stored** (a limit of the format).
+
+## T-6.1.5 (read): the sandbox for RAR unpacking programs
+
+**Found during:** T-6.1.5 read part, RAR half (branch
+`feature/phase-6-rar-read`, 2026-12-25; safety audit of the same day). RAR
+is not registered yet, so none of this reaches a user so far.
+
+- **A program taken over by an archive can still look around.** It reads the
+  contents of no file but the archive, itself and the system's libraries, but
+  it can tell which paths exist, sizes and times of files and which processes
+  run: Landlock does not cover that, and `unrar` and `7z` do not work without
+  `stat`. It has no way to send this anywhere except into the file it
+  unpacks, which it could also falsify as far as the checksum lets it.
+  Looking up a path below a network mount reaches that server.
+- **Kernels other than 6.18 are untested.** Landlock is there from 5.13 on.
+  Before 6.2 (truncating), 6.7 (TCP) and 6.12 (signals, abstract sockets)
+  the list of system calls is the only thing in the way; the tests show that
+  it refuses these calls, not how such a kernel behaves.
+- **Threads are not available to the programs,** because one could be used to
+  outlive Duet. `unrar` has to be told (`-mt1`). Only archives with stored
+  members were tried; compressed ones have to be before RAR is registered.
+- **Where core dumps are disabled with a hard limit of 0,** the kernel still
+  offers a crashed program's dump to a handler such as `systemd-coredump`.
+  Duet has the kernel leave all memory out of it; processor registers stay in.
+  Elsewhere Duet sets a limit (1) that keeps the kernel from offering a dump.
+- **At most four such programs run at once,** for all archives together. A
+  file being read that nobody has read from for five seconds gives its
+  program up (and starts another when it is read on). A fifth waits while
+  the others get on, and fails once nothing has moved for ten seconds;
+  trying again helps. The same goes for memory: of files from RAR 4
+  archives, two are unpacked at a time.
+- **Members whose dictionary is over 1 GiB do not open** (RAR 5 can write up
+  to 4 GiB, RAR 7 more).
+- **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
+  unchecked:** there is nothing to notice damage by. (RAR 5 allows it.) A
+  compressed one without either does not open.
+- **What RAR writes as the size and checksum of a hard link is not known
+  here.** Duet takes 0 as "not given" and leaves a link out whose size or
+  CRC-32 is not that of its file. If RAR writes something else there, such
+  links are missing from the listing (counted with the hidden members).
+
+## T-6.1.5 (read): what unpacking RAR costs, and what was not tried
+
+**Found during:** T-6.1.5 read part, the driver for RAR's packed members
+(branch `feature/phase-6-rar-driver`, 2026-12-25). RAR is not registered
+yet, so none of this reaches a user so far.
+
+- **No archive made by RAR has been unpacked with it.** There was none to
+  test with. The real programs were tried on stored members only.
+- **Reading from the middle of a compressed file starts at its beginning,**
+  in a solid archive at the beginning of the archive. Reading on is free.
+  A file read a second time is kept on the disk as it is unpacked (up to
+  256 MiB each and 512 MiB an archive); one that a password protects is
+  not, and is unpacked again for every step back.
+- **Each compressed file of an ordinary archive is copied first,** as the
+  programs are given an archive with nothing else in it: up to 16 MiB in
+  memory, more in Duet's cache folder, where it needs that much room.
+  Inside an encrypted archive nothing goes to the disk, so there a
+  compressed file over 16 MiB does not open, nor does a solid archive over
+  16 MiB. The message says so.
+- **A solid archive that is not an ordinary file** (on a server, in another
+  archive) is copied to the cache folder as a whole, once per opening.
+- **In a solid archive one file can stand in the way of all others:** if one
+  is encrypted, of unknown size or needs more than 1 GiB of memory, none of
+  the compressed ones opens. Behind a damaged file none does either. If the
+  program breaks off or hangs instead, which can be an accident, that is
+  taken for damage too, for a minute; then it is tried again.
+- **Copies pile up when many files are read at once:** a compressed file
+  over 16 MiB in an ordinary archive is copied to the cache folder before it
+  waits for its turn, so there can be as many copies as readers, within the
+  room mounts may take there. (Copying to a folder reads four at a time.)
+- **`bsdtar` is not used for RAR,** though it reads some: it goes by what
+  the whole file looks like most, so a disk image or zip stored inside can
+  be read in the archive's place, and that cannot be turned off. Duet asks
+  for `unrar` or 7-Zip.
+- **7-Zip prints copies of a file (`rar -oi`) once more, `unrar` does not.**
+  Where such a copy in a solid archive has no size or checksum, only `unrar`
+  is used. Copies that 7-Zip leaves out (it finds no file of that name and
+  size) make everything behind them look damaged; with `unrar` it opens.
+- **There is no limit to how long a read waits for its turn** while anything
+  else gets on: also for a long copy of another archive from a server, or a
+  slow program that keeps printing. Cancelling works at any time.
+- **Data in memory can be swapped out,** as that of any program: the copy a
+  program is given and what it unpacks, also from archives that a password
+  protects. Without encrypted swap space it can then be found on the disk.
+- **After reading in a solid archive its file is held open for a minute,** so
+  another program's unmount of that drive can be refused.
 
 ## T-6.1.4: what the tar family does not do yet
 
