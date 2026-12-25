@@ -99,7 +99,9 @@ mod archive;
 mod branch;
 mod targets;
 
-pub(crate) use targets::{Chosen, FileTargets};
+#[cfg(test)]
+pub(crate) use targets::Chosen;
+pub(crate) use targets::{FileTargets, Unchosen};
 
 pub(crate) use archive::AfterOpening;
 
@@ -593,6 +595,8 @@ pub struct FileTableDelegate {
     user_changed_selection: bool,
     /// What about the cursor and the marks is not the user's choice.
     unchosen: targets::Unchosen,
+    /// Where the user expects the cursor after a delete or a move.
+    expected: Option<targets::Expected>,
     /// When the listing last started was, and when the one shown was: a
     /// job that ended before that did not take away what it shows.
     reading_since: Timestamp,
@@ -620,7 +624,8 @@ enum NextCursor {
     /// entry is not what the user came back for.
     Named(Vec<String>),
     /// A restored tab's entry, else the first one: opening a tab afresh.
-    Restored(String),
+    /// With what the user had not chosen about it.
+    Restored(Option<String>, targets::Unchosen),
     /// `..`, on no entry: the panel moved by itself -- see
     /// [`FileTable::directory_gone`].
     Parent,
@@ -631,8 +636,11 @@ impl NextCursor {
         name.map_or(Self::First, |name| Self::Named(vec![name]))
     }
 
-    fn restored(name: Option<String>) -> Self {
-        name.map_or(Self::First, Self::Restored)
+    fn restored(name: Option<String>, unchosen: targets::Unchosen) -> Self {
+        if name.is_none() && unchosen == targets::Unchosen::default() {
+            return Self::First;
+        }
+        Self::Restored(name, unchosen)
     }
 }
 
@@ -720,6 +728,7 @@ impl FileTableDelegate {
             user_moved_cursor: false,
             user_changed_selection: false,
             unchosen: targets::Unchosen::default(),
+            expected: None,
             reading_since: Timestamp::EPOCH,
             listed_since: Timestamp::EPOCH,
             left_rows: None,
@@ -744,6 +753,15 @@ impl FileTableDelegate {
         self.last_available_width = Some(available);
         self.rebuild_columns();
         true
+    }
+
+    /// Whether the columns are wider than the panel. If not, the table must
+    /// have no horizontal scroll bar: it is not seen, but keeps every click
+    /// on the lowest 16 pixels from the row there.
+    fn scrolls_sideways(&self) -> bool {
+        let columns: f32 = self.columns.iter().map(|c| f32::from(c.width)).sum();
+        self.last_available_width
+            .is_some_and(|available| columns + TABLE_CHROME_RESERVE > available + 0.5)
     }
 
     /// Re-derives `columns` from the layout, the last measured width and
@@ -918,6 +936,7 @@ impl FileTableDelegate {
     /// their own with no cursor and no handlers.
     /// `next`: where the cursor goes in the new listing.
     fn leave_listing(&mut self, next: NextCursor) {
+        self.expected = None;
         if !self.model.order().is_empty() {
             let mut left = Box::new(Self::new(DirectoryModel::new()));
             std::mem::swap(&mut left.model, &mut self.model);
@@ -1013,12 +1032,19 @@ impl FileTableDelegate {
         let row = match &next {
             NextCursor::First => Some(0),
             NextCursor::Named(names) => names.iter().find_map(|name| self.model_row_of(name)),
-            NextCursor::Restored(name) => self.model_row_of(name).or(Some(0)),
+            NextCursor::Restored(name, _) => name
+                .as_deref()
+                .and_then(|name| self.model_row_of(name))
+                .or(Some(0)),
             NextCursor::Parent => None,
         };
         self.cursor_on_parent = row.is_none();
         self.set_cursor_row(row);
         self.range_anchor = None;
+        // The file a restored tab was on is gone, or was not chosen then.
+        if let NextCursor::Restored(name, unchosen) = next {
+            self.restore_unchosen(name, unchosen);
+        }
     }
 
     /// T-3.2.5: replaces the listing with `entries`, a fresh read of the
@@ -1208,12 +1234,6 @@ impl FileTableDelegate {
         self.user_moved_cursor = false;
         self.user_changed_selection = false;
         touch
-    }
-
-    /// See [`Self::take_user_touch`]: for selection changes made outside
-    /// the delegate's own commands (the mask dialog's off-thread match).
-    pub(crate) fn note_user_selection(&mut self) {
-        self.touch_selection();
     }
 
     /// The row in `model.order()` of the entry named `name`.
@@ -1694,7 +1714,7 @@ impl FileTableDelegate {
 
     /// `TableDelegate::rows_count`'s real answer -- `model.order().len()`
     /// alone undercounts by one whenever the ".." row is showing.
-    fn display_rows_count(&self) -> usize {
+    pub(crate) fn display_rows_count(&self) -> usize {
         self.model.order().len() + self.parent_offset()
     }
 
@@ -1830,7 +1850,9 @@ impl FileTableDelegate {
             .iter()
             .filter_map(|&ix| {
                 let id = EntryId::new(ix);
-                (entries.kind(id) != EntryKind::Directory).then(|| entries.name(id).to_string())
+                let shown =
+                    entries.kind(id) != EntryKind::Directory && !entries.flags(id).name_lossy();
+                shown.then(|| entries.name(id).to_string())
             })
             .collect()
     }
@@ -1898,6 +1920,13 @@ impl FileTableDelegate {
             entries.kind(id),
             entries.mode(id),
         ))
+    }
+
+    fn cursor_name_is_lossy(&self) -> bool {
+        self.cursor_row
+            .filter(|_| !self.cursor_on_parent)
+            .and_then(|row| self.model.order().get(row))
+            .is_some_and(|&ix| self.model.entries().flags(EntryId::new(ix)).name_lossy())
     }
 
     /// What "Open"/"Open With" act on: [`Self::file_targets`] without the
@@ -1974,12 +2003,12 @@ impl FileTableDelegate {
     /// computes a directory's size (FR-SEL-02,
     /// `FileTable::toggle_selection_and_size`).
     fn toggle_cursor_selection(&mut self) {
-        self.touch_selection();
-        if let Some(row) = self.cursor_row
-            && let Some(&ix) = self.model.order().get(row)
-        {
-            self.model.toggle_selection(EntryId::new(ix));
-        }
+        let row = self.cursor_row;
+        self.change_selection(false, |model| {
+            if let Some(&ix) = row.and_then(|row| model.order().get(row)) {
+                model.toggle_selection(EntryId::new(ix));
+            }
+        });
     }
 
     /// Num* (T-4.2.3): flips every currently-visible entry's selection
@@ -1987,7 +2016,6 @@ impl FileTableDelegate {
     /// `sync_cursor_row_from_model`'s scan is: this runs once per
     /// keypress, not per frame.
     fn invert_selection(&mut self) {
-        self.touch_selection();
         let ids: Vec<EntryId> = self
             .model
             .order()
@@ -1995,14 +2023,15 @@ impl FileTableDelegate {
             .copied()
             .map(EntryId::new)
             .collect();
-        for id in ids {
-            self.model.toggle_selection(id);
-        }
+        self.change_selection(false, |model| {
+            for id in ids {
+                model.toggle_selection(id);
+            }
+        });
     }
 
     /// Ctrl+Num+ (T-4.2.3): selects every currently-visible entry.
     pub(crate) fn select_all(&mut self) {
-        self.touch_selection();
         let ids: Vec<EntryId> = self
             .model
             .order()
@@ -2010,13 +2039,12 @@ impl FileTableDelegate {
             .copied()
             .map(EntryId::new)
             .collect();
-        self.model.select_many(ids);
+        self.change_selection(false, |model| model.select_many(ids));
     }
 
     /// Ctrl+Num- (T-4.2.3): unconditionally clears the selection.
     pub(crate) fn deselect_all(&mut self) {
-        self.touch_selection();
-        self.model.clear_selection();
+        self.change_selection(true, DirectoryModel::clear_selection);
     }
 
     /// Alt+Num + (TC 11's `cm_SelectCurrentExtension`; `sel.same_extension`
@@ -2034,7 +2062,6 @@ impl FileTableDelegate {
     }
 
     fn set_selected_same_extension(&mut self, select: bool) {
-        self.touch_selection();
         let Some(cursor_name) = self
             .cursor_row
             .and_then(|row| self.model.order().get(row))
@@ -2052,12 +2079,14 @@ impl FileTableDelegate {
         // `img_2.jpg` share an extension. Files only, as TC's command says
         // ("all files with the same extension") and as Num + defaults to:
         // a `photos.jpg/` directory is not swept up.
-        self.model.set_selected_where(select, |entries, id| {
-            entries.kind(id) != EntryKind::Directory
-                && std::path::Path::new(entries.name(id))
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        self.change_selection(!select, |model| {
+            model.set_selected_where(select, |entries, id| {
+                entries.kind(id) != EntryKind::Directory
+                    && std::path::Path::new(entries.name(id))
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+            })
         });
     }
 
@@ -2084,9 +2113,8 @@ impl FileTableDelegate {
     /// without a runtime.
     #[cfg(test)]
     fn set_selected_by_mask(&mut self, mask: &NameMask, include_dirs: bool, select: bool) -> u64 {
-        self.touch_selection();
         let ids = mask_matches(&self.model.visible_names(), mask, include_dirs);
-        self.model.set_selected_ids(select, &ids)
+        self.change_selection(!select, |model| model.set_selected_ids(select, &ids))
     }
 
     /// Alt+Shift+Num + (FR-SEL-03 "select all with same name",
@@ -2100,7 +2128,6 @@ impl FileTableDelegate {
     /// directories, so a `photo/` folder is not swept up by `photo.jpg`.
     /// A no-op on the ".." row or an empty listing.
     pub(crate) fn select_same_name(&mut self) {
-        self.touch_selection();
         let Some(cursor_id) = self
             .cursor_row
             .and_then(|row| self.model.order().get(row))
@@ -2111,9 +2138,11 @@ impl FileTableDelegate {
         let entries = self.model.entries();
         let cursor_is_dir = entries.kind(cursor_id) == EntryKind::Directory;
         let stem = name_stem(base_name(entries.name(cursor_id))).to_string();
-        self.model.set_selected_where(true, |entries, id| {
-            (entries.kind(id) == EntryKind::Directory) == cursor_is_dir
-                && name_stem(base_name(entries.name(id))) == stem
+        self.change_selection(false, |model| {
+            model.set_selected_where(true, |entries, id| {
+                (entries.kind(id) == EntryKind::Directory) == cursor_is_dir
+                    && name_stem(base_name(entries.name(id))) == stem
+            })
         });
     }
 
@@ -2249,7 +2278,7 @@ impl FileTableDelegate {
     /// while the listing is still loading (the cursor entry may be about
     /// to be replaced).
     pub(crate) fn begin_cursor_dir_size(&mut self) -> Option<DirSizeRequest> {
-        if self.loading {
+        if self.loading || self.cursor_name_is_lossy() {
             return None;
         }
         let name = self.cursor_dir_name()?;
@@ -4117,6 +4146,8 @@ impl EventEmitter<FileTableEvent> for FileTable {}
 #[derive(Clone)]
 pub(crate) struct TabRestore {
     pub cursor_name: Option<String>,
+    /// Whether the user had put the cursor there.
+    pub unchosen: Unchosen,
     pub sort: (SortColumn, bool),
     /// T-4.2.5: the view mode to open in.
     pub view: ViewMode,
@@ -4126,6 +4157,7 @@ impl Default for TabRestore {
     fn default() -> Self {
         Self {
             cursor_name: None,
+            unchosen: Unchosen::default(),
             sort: (SortColumn::Name, true),
             view: ViewMode::Full,
         }
@@ -4519,7 +4551,8 @@ impl FileTable {
         delegate.set_quick_search_default_mode(settings.quick_search_default_mode);
         let focus_handle = cx.focus_handle();
         delegate.set_table_focus(focus_handle.clone());
-        delegate.next_cursor = NextCursor::restored(restore.cursor_name.clone());
+        delegate.next_cursor =
+            NextCursor::restored(restore.cursor_name.clone(), restore.unchosen.clone());
         let state = cx.new(|cx| TableState::new(delegate, window, cx));
         // T-4.2.4: follow the shared layout. `apply_layout` is a no-op for
         // the echo of this table's own publish (same layout already
@@ -4533,7 +4566,7 @@ impl FileTable {
             });
         })
         .detach();
-        let first = (restore.cursor_name, restore.sort);
+        let first = (restore.cursor_name, restore.sort, restore.unchosen);
         match &location {
             PanelLocation::Local(dir) => {
                 load_folder(dir, &tokio_handle, &state, first.1, 0, cx);
@@ -4657,7 +4690,7 @@ impl FileTable {
                 archive::Trip {
                     to: crate::archives::Destination::Place(at),
                     history: History::Keep,
-                    next_cursor: NextCursor::restored(first.0),
+                    next_cursor: NextCursor::restored(first.0, first.2),
                     on_failure: archive::OnFailure::Beside(this.location.clone()),
                     after: None,
                     in_place: true,
@@ -4988,6 +5021,7 @@ impl FileTable {
             ViewMode::Full => Table::new(&self.state)
                 .stripe(true)
                 .bordered(true)
+                .scrollbar_visible(true, self.state.read(cx).delegate().scrolls_sideways())
                 .into_any_element(),
             ViewMode::Brief => self.render_brief(window, cx),
             ViewMode::Thumbnails => self.render_thumbnails(window, cx),
@@ -5243,6 +5277,11 @@ impl FileTable {
         self.state.read(cx).delegate().cursor_entry_name()
     }
 
+    /// What the user did not choose about it, for the same purpose.
+    pub(crate) fn unchosen(&self, cx: &App) -> Unchosen {
+        self.state.read(cx).delegate().unchosen()
+    }
+
     /// The cursor entry's name when it is a file (anything but a
     /// directory or the ".." row) -- what F3 views (T-5.3.6).
     pub(crate) fn cursor_file_name(&self, cx: &App) -> Option<String> {
@@ -5270,6 +5309,51 @@ impl FileTable {
     /// When the listing shown was read.
     pub(crate) fn listed_since(&self, cx: &App) -> Timestamp {
         self.state.read(cx).delegate().listed_since
+    }
+
+    /// See `FileTableDelegate::expect_next`.
+    pub(crate) fn expect_next(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, _| state.delegate_mut().expect_next());
+    }
+
+    /// Whether a command on the marked files, or on the cursor's, or
+    /// (`cursor_only`) on the cursor's in any case, has to be refused
+    /// because a name is not valid UTF-8: what it is listed under is not
+    /// its name, and may be another file's. What to say.
+    pub(crate) fn refuse_lossy_names(&self, cursor_only: bool, cx: &App) -> Option<String> {
+        let delegate = self.state.read(cx).delegate();
+        let lossy = if cursor_only {
+            delegate
+                .cursor_name_is_lossy()
+                .then(|| delegate.cursor_entry_name())?
+        } else {
+            let mut lossy = delegate
+                .file_targets()
+                .files
+                .into_iter()
+                .filter(|f| f.lossy);
+            lossy.next().map(|file| file.name)
+        };
+        Some(format!(
+            "The name of \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet can\u{2019}t work \
+             with it; nothing was done. Rename it in a terminal first.",
+            crate::location::escape_for_display(&lossy?)
+        ))
+    }
+
+    /// [`Self::refuse_lossy_names`], said. Whether the command is refused.
+    pub(crate) fn tell_lossy_names(
+        &self,
+        cursor_only: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let message = self.refuse_lossy_names(cursor_only, cx);
+        if let Some(message) = &message {
+            window.push_notification(toast::warning(message.clone()), cx);
+        }
+        message.is_some()
     }
 
     /// The user has the file under the cursor shown: they chose it.
@@ -5729,12 +5813,11 @@ impl FileTable {
                             if state.delegate().nav_generation() != listing {
                                 return None;
                             }
-                            state.delegate_mut().note_user_selection();
-                            let model = state.delegate_mut().model_mut();
-                            if model.generation() != generation {
-                                return None;
-                            }
-                            let changed = model.set_selected_ids(select, &ids);
+                            let delegate = state.delegate_mut();
+                            let current = delegate.model().generation() == generation;
+                            let changed = delegate.change_selection(!select, |model| {
+                                current.then(|| model.set_selected_ids(select, &ids))
+                            })?;
                             cx.notify();
                             Some(changed)
                         })
@@ -6303,6 +6386,12 @@ impl FileTable {
     #[cfg(test)]
     pub(crate) fn live_interval(&self) -> Duration {
         self.live.throttle.interval()
+    }
+
+    /// See `RefreshThrottle::longest`.
+    #[cfg(test)]
+    pub(crate) fn longest_archive_interval(&self) -> Duration {
+        self.live.throttle.longest()
     }
 
     /// Points the panel's watch at `location` -- unless this tab is
@@ -6975,7 +7064,10 @@ impl FileTable {
             let names: Vec<String> = model
                 .full_order()
                 .iter()
-                .map(|&ix| entries.name(EntryId::new(ix)).to_string())
+                .map(|&ix| EntryId::new(ix))
+                // Cannot be looked up again by that name.
+                .filter(|&id| !entries.flags(id).name_lossy())
+                .map(|id| entries.name(id).to_string())
                 .collect();
             delegate.set_loading(true);
             cx.notify();
@@ -7217,6 +7309,9 @@ impl FileTable {
             return;
         }
         let name = self.state.read(cx).delegate().cursor_dir_name();
+        if self.tell_lossy_names(true, window, cx) {
+            return;
+        }
         if let Some(name) = name {
             let Some(target) = self.location.join(&name) else {
                 return;
@@ -7285,6 +7380,9 @@ impl FileTable {
         let Some((name, kind, mode)) = self.state.read(cx).delegate().cursor_entry_info() else {
             return;
         };
+        if self.tell_lossy_names(true, window, cx) {
+            return;
+        }
         if kind == EntryKind::Directory || self.enter_named_archive(&name, mode, window, cx) {
             return;
         }
@@ -7305,7 +7403,7 @@ impl FileTable {
         if require_local(&self.location, LocalAction::Open, window, cx).is_none() {
             return;
         }
-        if self.tell_still_reading(window, cx) {
+        if self.tell_still_reading(window, cx) || self.tell_lossy_names(false, window, cx) {
             return;
         }
         let targets = self.open_targets(cx);
@@ -7478,7 +7576,7 @@ impl FileTable {
         let cursor = match &delegate.next_cursor {
             // Not listed yet: what the listing was to put the cursor on.
             NextCursor::Named(names) => names.first().cloned(),
-            NextCursor::Restored(name) => Some(name.clone()),
+            NextCursor::Restored(name, _) => name.clone(),
             _ => delegate.cursor_entry_name(),
         };
         // Search results and a branch view name entries by their path; the
@@ -8176,6 +8274,12 @@ pub(crate) mod listing_gate {
 
     static HELD: Mutex<Vec<(PathBuf, Arc<Semaphore>)>> = Mutex::new(Vec::new());
 
+    /// What [`hold`] takes to keep back the answer to opening the archive
+    /// `file` instead of a listing.
+    pub(crate) fn opening(file: &Path) -> PathBuf {
+        file.join("\0opening")
+    }
+
     /// Listings of the folder wait until this is dropped.
     pub(crate) struct Held(Arc<Semaphore>);
 
@@ -8469,8 +8573,17 @@ pub(crate) fn local_vpath(dir: &std::path::Path) -> Result<VPath, String> {
         .map_err(|e| format!("invalid path {path_str:?}: {e}"))
 }
 
+/// What a panel asks of a listing. All of it comes with one `statx` per
+/// entry, and `EntryStore` keeps each in a column of its own: `MODE` for the
+/// Attributes column (T-4.2.4); the identity (device, inode, birth time) to
+/// notice another file under the same name (FR-SEL-04).
+const PANEL_FIELDS: ListFields = ListFields::MODIFIED
+    .union(ListFields::MODE)
+    .union(ListFields::INODE)
+    .union(ListFields::CREATED);
+
 /// Lists `dir` through the real local VFS backend (`duet_vfs::LocalFs`),
-/// requesting `MODIFIED` on top of the always-cheap `size`/`kind` (design.md
+/// requesting [`PANEL_FIELDS`] on top of the always-cheap `size`/`kind` (design.md
 /// §9.1's `ListFields`) so the Modified column has real data, not a
 /// placeholder. Collects the whole (chunked) stream before returning --
 /// fine for a single local directory listing of the size this view targets;
@@ -8481,11 +8594,8 @@ async fn list_directory(dir: PathBuf) -> Result<Vec<DirEntry>, ListError> {
     let vpath = local_vpath(&dir).map_err(ListError::other)?;
 
     let fs = LocalFs;
-    // `MODE` too (T-4.2.4's Attr column): `statx` returns it in the same
-    // call as the mtime, so it costs no extra syscall, and `EntryStore`
-    // keeps it as a 4-byte column rather than boxing anything.
     let opts = ListOpts {
-        fields: ListFields::MODIFIED | ListFields::MODE,
+        fields: PANEL_FIELDS,
         follow_symlinks: false,
     };
     let mut stream = fs.read_dir(&vpath, opts);

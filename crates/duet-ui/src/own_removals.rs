@@ -48,8 +48,7 @@ impl OwnJobs {
             .into_iter()
             .flatten()
             .filter_map(Weak::upgrade)
-            .flat_map(|queue| queue.snapshot())
-            .filter(|job| steps_not_run(job, since).is_some())
+            .flat_map(|queue| queue.jobs_where(|job| did_something(job, since)))
             .collect();
         Self {
             // A path that is not UTF-8 has no jobs.
@@ -151,6 +150,14 @@ impl OwnRemovals {
             renamed: HashMap::new(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn of_rename(from: &str, to: &str) -> Self {
+        Self {
+            gone: HashSet::from([from.to_string()]),
+            renamed: HashMap::from([(from.to_string(), to.to_string())]),
+        }
+    }
 }
 
 /// `path` relative to the folder `dir` on this machine, if it is below it.
@@ -173,12 +180,11 @@ fn below<'a>(dir: &str, path: &'a VPath) -> Option<&'a str> {
 /// it reports being behind what it does; one that failed or was cancelled
 /// not at all, and one that skipped files without those.
 fn steps_not_run(job: &Job, since: Timestamp) -> Option<HashSet<u32>> {
+    if !did_something(job, since) {
+        return None;
+    }
     match &job.state {
-        JobState::Running { .. } | JobState::Paused { .. } => Some(HashSet::new()),
-        JobState::Terminal {
-            outcome: JobOutcome::Completed | JobOutcome::CompletedWithSkips,
-            report,
-        } if report.finished_at.is_some_and(|at| at >= since) => Some(
+        JobState::Terminal { report, .. } => Some(
             report
                 .skipped
                 .iter()
@@ -186,7 +192,19 @@ fn steps_not_run(job: &Job, since: Timestamp) -> Option<HashSet<u32>> {
                 .chain(report.errors.iter().map(|error| error.step_index))
                 .collect(),
         ),
-        _ => None,
+        _ => Some(HashSet::new()),
+    }
+}
+
+/// See [`steps_not_run`]. Quick, however large the job: the queue waits.
+fn did_something(job: &Job, since: Timestamp) -> bool {
+    match &job.state {
+        JobState::Running { .. } | JobState::Paused { .. } => true,
+        JobState::Terminal {
+            outcome: JobOutcome::Completed | JobOutcome::CompletedWithSkips,
+            report,
+        } => report.finished_at.is_some_and(|at| at >= since),
+        _ => false,
     }
 }
 

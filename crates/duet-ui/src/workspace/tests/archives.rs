@@ -1799,7 +1799,9 @@ fn reopening_a_slow_archive_backs_off(cx: &mut TestAppContext) {
         vcx.simulate_keystrokes("f2");
         wait_until_live(vcx, |vcx| names(vcx, &table) == ["f", "g"]);
         // Eight times what it took, and beyond what a folder may take.
-        assert!(wait(vcx) > Duration::from_secs(5), "{:?}", wait(vcx));
+        // That look, that is: one after it found nothing new and was quick.
+        let longest = table.read_with(vcx, |t, _| t.longest_archive_interval());
+        assert!(longest > Duration::from_secs(5), "{longest:?}");
         vcx.simulate_keystrokes("backspace");
         wait_at(vcx, &table, &dir);
         assert!(wait(vcx) <= Duration::from_secs(5));

@@ -371,3 +371,32 @@ fn the_active_panel_gets_the_keyboard_nobody_has(cx: &mut TestAppContext) {
         }
     });
 }
+
+/// Down to the footer, a click on a row is that row's.
+#[gpui::test]
+fn a_click_just_above_the_footer_is_the_rows(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..100 {
+            std::fs::write(dir.path().join(format!("f{i:02}")), "").unwrap();
+        }
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        let table = left_active_table(&workspace, vcx);
+        wait_listed(vcx, &table);
+        let panel = bounds(vcx, "workspace-left-panel".into());
+        let footer = bounds(vcx, "panel-footer-left".into());
+        let mut rows = Vec::new();
+        for above in [40., 20., 14., 10., 6., 3.] {
+            vcx.simulate_keystrokes("home");
+            draw(vcx);
+            click(
+                vcx,
+                gpui::point(panel.left() + px(40.), footer.top() - px(above)),
+            );
+            let row = cursor_row(vcx, &table).unwrap();
+            assert!(row > 3, "{above} above the footer: row {row}");
+            rows.push(row);
+        }
+        assert!(rows.is_sorted(), "{rows:?}");
+    });
+}

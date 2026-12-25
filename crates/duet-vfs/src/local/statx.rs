@@ -18,6 +18,7 @@
 //! its own bounded pool rather than using rayon's global default pool (which
 //! defaults to `num_cpus`, uncapped) for exactly that reason.
 
+use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::OnceLock;
 
@@ -142,6 +143,7 @@ fn statx_to_metadata(st: &rustix::fs::Statx, fields: ListFields) -> Metadata {
         xattrs: None,
         acl: None,
         selinux_label: None,
+        name_is_lossy: false,
     }
 }
 
@@ -153,9 +155,9 @@ fn statx_to_metadata(st: &rustix::fs::Statx, fields: ListFields) -> Metadata {
 /// `follow_symlinks` mirrors `ListOpts`/`stat`'s documented semantics:
 /// `true` resolves through a symlink target (`stat`), `false` reports the
 /// link itself (`lstat`).
-pub fn batch_stat(
+pub fn batch_stat<N: AsRef<OsStr> + Sync>(
     dir_fd: &OwnedFd,
-    names: &[&str],
+    names: &[N],
     fields: ListFields,
     follow_symlinks: bool,
 ) -> Vec<Result<Metadata, Errno>> {
@@ -178,14 +180,15 @@ pub fn batch_stat(
             .par_iter()
             .map(|name| {
                 guard::assert_not_ui_thread();
-                let st = fs::statx(fd, *name, at_flags, mask)?;
+                let name = name.as_ref();
+                let st = fs::statx(fd, name, at_flags, mask)?;
                 let mut md = statx_to_metadata(&st, fields);
                 if want_symlink_target && md.kind == EntryKind::Symlink {
                     // The link's stored text, verbatim (see
                     // `Metadata::symlink_target`): relative, dangling and
                     // un-normalised targets included. `None` only when the
                     // link cannot be read or its target is not UTF-8.
-                    md.symlink_target = fs::readlinkat(fd, *name, Vec::new())
+                    md.symlink_target = fs::readlinkat(fd, name, Vec::new())
                         .ok()
                         .and_then(|c| c.into_string().ok());
                 }

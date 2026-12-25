@@ -128,3 +128,18 @@ X11 is untouched (`x11-clipboard` serves one target); see
 `documentation/known_issues.md`. Grep for `DUET PATCH (T-5.3.3)` when
 upgrading gpui; upstream tracking issue: none filed yet.
 
+## Patch: which key presses are repeats (`DUET PATCH (key repeats)` hunks)
+
+F8 or Enter held down must not delete one file after another or answer a
+question (T-5.2.6), but an action is not told whether its key is held, and
+on X11 `KeyDownEvent::is_held` was always `false`.
+
+- `app.rs`, `window.rs`: `KeystrokeEvent::is_held`, so that a keystroke
+  interceptor, which runs before the key's action, can tell
+  (`duet_widgets::compat::track_key_repeats`).
+- `platform/linux/x11/client.rs`: `is_held` for a press of the key that is
+  down already, or was released at most 20 ms before by the server's clock
+  (how it repeats a key). Cleared when the window loses the keyboard.
+
+Wayland needs nothing: gpui repeats keys itself there and says so. Drop the
+hunks if upstream passes `is_held` on to interceptors or actions.

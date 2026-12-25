@@ -71,21 +71,16 @@ fn search_results_let_go_of_the_archive(cx: &mut TestAppContext) {
 #[gpui::test]
 fn an_archive_opened_late_does_not_replace_search_results(cx: &mut TestAppContext) {
     with_no_confirmation(cx, |workspace, vcx| {
-        let (_root, dir, _file) = box_beside_same_names();
+        let (_root, dir, file) = box_beside_same_names();
         focus_left_panel_at(&workspace, vcx, &dir);
         let table = left_active_table(&workspace, vcx);
-        let slow = SlowLocalFs {
-            inner: LocalFs,
-            delay: Duration::from_millis(100),
-        };
-        archives(&workspace, vcx)
-            .table()
-            .register_root(duet_types::MountId::local(), Arc::new(slow));
+        let held = listing_gate::hold(&listing_gate::opening(&file));
         press_on(vcx, &table, "box.zip", "enter");
         table.read_with(vcx, |t, _| assert!(t.is_opening()));
         feed(&workspace, vcx, &dir);
         table.read_with(vcx, |t, _| assert!(!t.is_opening()));
-        give_it_time(vcx, Duration::from_millis(900));
+        drop(held);
+        give_it_time(vcx, Duration::from_millis(200));
         table.read_with(vcx, |t, _| {
             assert!(t.fed_listing().is_some());
             assert_eq!(*t.location(), dir);
@@ -661,11 +656,15 @@ fn the_write_protected_question_leaves_another_delete_dialog_as_it_is(cx: &mut T
         cx,
         |ws, dir, window, cx| {
             ws.show_delete_dialog(
-                vec![target(dir)],
-                false,
-                false,
+                file_keys::DeleteOf {
+                    targets: vec![target(dir)],
+                    listed: Arc::default(),
+                    permanent: false,
+                    permanent_forced: false,
+                    flat: None,
+                    full_unsaid: false,
+                },
                 vec![],
-                None,
                 vec![],
                 window,
                 cx,
@@ -806,7 +805,7 @@ fn a_job_that_skipped_items_is_summed_up_in_whole_words() {
 
 /// The cursor's file goes and comes back in a second batch, as when a
 /// folder is emptied and copied again: F8 in between or after acts on that
-/// file or on nothing. `replace`: the folder itself goes too.
+/// file, after a question, or on nothing. `replace`: the folder itself goes too.
 fn file_that_goes_and_comes_back(cx: &mut TestAppContext, replace: bool, f8_between: bool) {
     with_no_confirmation(cx, |workspace, vcx| {
         let root = tempfile::tempdir().unwrap();
@@ -861,6 +860,16 @@ fn file_that_goes_and_comes_back(cx: &mut TestAppContext, replace: bool, f8_betw
             assert_eq!(cursor_of(vcx, &table).as_deref(), Some("f10"), "it is back");
         }
         vcx.simulate_keystrokes("f8");
+        if !replace {
+            // Another file of that name: asked about.
+            assert_eq!(
+                asked_about(&workspace, vcx),
+                super::cursor_nobody_placed::question("f10")
+            );
+            assert_eq!(gone(), Vec::<String>::new());
+            vcx.dispatch_action(ConfirmDelete);
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+        }
         settle(vcx);
         assert!(dialogs(&workspace, vcx).is_empty());
         let gone = gone();

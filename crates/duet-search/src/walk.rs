@@ -516,10 +516,9 @@ impl<'a> Worker<'a> {
             }
         }
         shared.stats.hits.fetch_add(1, Ordering::Relaxed);
-        self.hits.push(SearchHit {
-            metadata: metadata_from_std(&own),
-            path,
-        });
+        let mut metadata = metadata_from_std(&own);
+        metadata.name_is_lossy = path.to_str().is_none();
+        self.hits.push(SearchHit { metadata, path });
         if self.hits.len() >= FLUSH_COUNT || self.last_flush.elapsed() >= FLUSH_INTERVAL {
             self.flush();
         }
@@ -533,7 +532,7 @@ impl<'a> Worker<'a> {
     }
 }
 
-/// The panel-listing subset of `meta` (kind, size, mtime, mode) -- what
+/// The panel-listing subset of `meta` (kind, size, mtime, mode, identity) -- what
 /// `duet_vfs::LocalFs::read_dir` fills for a panel, so a fed result costs
 /// the `EntryStore` no more than a listed one.
 pub fn metadata_from_std(meta: &StdMetadata) -> Metadata {
@@ -562,6 +561,8 @@ pub fn metadata_from_std(meta: &StdMetadata) -> Metadata {
         nanos: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
     });
     out.mode = Some(meta.mode());
+    (out.dev, out.ino) = (Some(meta.dev()), Some(meta.ino()));
+    out.created = meta.created().ok().map(Timestamp::from);
     out
 }
 
@@ -977,7 +978,8 @@ mod tests {
         assert_eq!(meta.kind, EntryKind::File);
         assert_eq!(meta.size, 10_000);
         assert!(meta.modified.is_some() && meta.mode.is_some());
-        assert!(meta.uid.is_none() && meta.ino.is_none());
+        assert!(meta.identity().is_some() && !meta.name_is_lossy);
+        assert!(meta.uid.is_none() && meta.accessed.is_none());
     }
 
     #[test]

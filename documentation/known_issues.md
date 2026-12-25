@@ -1513,35 +1513,41 @@ file. What that leaves:
 - **Only delete asks.** F5, F6, Shift+F6 and Ctrl+A open a dialog that names
   the file in any case (F5 and F6 also say why it is this one); Ctrl+X takes
   the file under the cursor without one.
-- **A file deleted with F8 and made anew by another program before the panel
-  has read the folder again** stays under the cursor. The panel never saw it
-  gone, so the next F8 does not ask.
+- **A program that saves by writing a new file over the old one** (many
+  editors do) makes another file of it: F8 on it asks once more and says that
+  it was replaced, until the user moves the cursor or marks it again. The
+  same on a filesystem that numbers its files afresh now and then (some FUSE
+  ones).
+- **After a restart** the file under a tab's cursor is known by its name
+  only: one that was replaced while Duet was not running is not noticed.
+  The same for a folder returned to through the history.
 
 ## T-5.2.6: what the delete question does and does not notice
 
 If a file is replaced by another of its name while its delete dialog is
 open, Enter does not delete the new one but asks again, and takes no Enter
-for the first 300 ms. Compared are the
-file's device, inode, kind and time of creation; a file that is only written
+for the first 300 ms. What the panel showed counts, not only what was there
+when the dialog opened, and every policy compares: with `never` the question
+then comes after all. A folder that was empty when asked and has something in
+it on Enter is asked about again as well, except with `never`. Compared are
+the file's device, inode, kind and time of creation; a file that is only written
 to is still the one asked about. On a filesystem that keeps no time of
 creation, its modification time and size are compared instead, so a file
 that is being written to is asked about again. What is left:
 
-- A file replaced after Enter, between that check and the delete, goes.
-- With `confirm_delete = "never"` there is no question, and what is deleted
-  is what has the name when the job runs, even if the panel has not shown
-  the new file yet.
-- A file that was already a folder when its question opened, though the panel
-  still showed the file, is not said to be one.
-- An Enter key held down for longer than 300 ms confirms the second question
-  as well.
+- The check is made right before the job is queued. A file replaced after
+  that, while the job waits or runs, goes: the job's steps carry paths, not
+  files (`delete_dialog::Checked` is what they would need).
+- With `never` a full folder is deleted without a word, as it says; so is
+  one that was empty in the panel and has been filled since.
 - F5, F6 and the other dialogs act on whatever has the name on Enter.
 - Of a selected folder only the folder itself is compared, not its contents.
-- A name that differs from another only in a kind of space (U+00A0 or U+202F
-  for an ordinary one) inside it looks the same; macOS writes such spaces in
-  the names of its screenshots. The same goes for look-alike letters of
-  different scripts, for a joiner in Arabic script where the letters would
-  not join anyway, and for variants of Chinese characters the font lacks.
+- Spaces that are not the ordinary one (no-break, em, ideographic) are
+  written out in the questions (`[U+00A0]`) but look like it in the panel;
+  macOS writes such spaces in the names of its screenshots. Names look the
+  same in the questions too when they differ only in look-alike letters of
+  different scripts, in a joiner in Arabic script where the letters would
+  not join anyway, or in variants of Chinese characters the font lacks.
 
 ## FR-CFG-04: `theme_follow_system = false` has no effect
 
@@ -1852,6 +1858,10 @@ that does not do yet is the next section.
   not on the archive, so that a key pressed at that moment hits no file.
   The same when the history leads to an archive that cannot be opened (any
   more). Leaving with Backspace puts the cursor on the archive.
+- **If the archive (or folder) shown goes away while another place is being
+  opened,** the panel goes up as above and the opening is dropped without a
+  word: the place has to be opened again. Found 2026-12-25 by a test that
+  failed now and then; not fixed yet.
 - **When an archive is replaced by another version, its marked files are
   unmarked,** also those that did not change: only the names could be
   compared. A notice says so. The cursor stays on its name. A new mode or
@@ -1906,9 +1916,12 @@ the same day.
   ("N folders not listed: their names are not valid UTF-8"). The check is
   for U+FFFD in the decoded name, so a folder whose real name contains
   U+FFFD (valid UTF-8) is skipped the same way. A *file* with
-  such a name is listed under its lossily decoded name, as in any panel,
-  and operations on it fail (or, should a file with the decoded name exist
-  beside it, act on that one). Fixing this needs
+  such a name is listed under its lossily decoded name, as in any panel, and
+  every command on it is refused with a notice (copying its name as text is
+  not); so is one on marks that include such a file. What is *inside* a
+  copied, moved or deleted folder is not checked: there the job fails on it,
+  or, should a file with the decoded name exist beside it, takes that one
+  twice. F2 drops such files from search results. Fixing this needs
   `VPath` to carry raw bytes.
 - **The entry cap.** A branch view stops at
   `navigation.branch_view_max_entries` (default 2,000,000, roughly

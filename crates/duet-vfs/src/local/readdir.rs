@@ -32,8 +32,11 @@
 //! quickly) is a small slice of a 100k-entry directory, not the whole
 //! thing.
 
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt as _;
 
 use duet_types::{EntryKind, ErrorKind, Metadata, Result, VPath, VfsError};
 use futures_core::stream::BoxStream;
@@ -55,8 +58,18 @@ const CHUNK_BUF_BYTES: usize = 64 * 1024;
 /// point of the fast path — see module doc comment).
 struct RawEntry {
     name: String,
+    /// The name as it is on disk, where that is not UTF-8 and `name` only
+    /// stands for it.
+    raw: Option<OsString>,
     kind: EntryKind,
     d_type_unknown: bool,
+}
+
+impl RawEntry {
+    fn entry(self, mut metadata: Metadata) -> DirEntry {
+        metadata.name_is_lossy = self.raw.is_some();
+        DirEntry::new(self.name, metadata)
+    }
 }
 
 fn map_d_type(ft: FileType) -> EntryKind {
@@ -101,8 +114,11 @@ fn read_one_chunk(dir_fd: &OwnedFd) -> rustix::io::Result<(Vec<RawEntry>, bool)>
                     continue;
                 }
                 let ft = entry.file_type();
+                let text = String::from_utf8_lossy(name_bytes);
+                let lossy = matches!(text, Cow::Owned(_));
                 out.push(RawEntry {
-                    name: String::from_utf8_lossy(name_bytes).into_owned(),
+                    raw: lossy.then(|| OsStr::from_bytes(name_bytes).to_owned()),
+                    name: text.into_owned(),
                     kind: map_d_type(ft),
                     d_type_unknown: matches!(ft, FileType::Unknown),
                 });
@@ -177,11 +193,17 @@ fn resolve_chunk(dir_fd: &OwnedFd, raw: Vec<RawEntry>, opts: ListOpts) -> Vec<Di
     if !needs_stat && !has_unknown_types {
         return raw
             .into_iter()
-            .map(|e| DirEntry::new(e.name, Metadata::minimal(e.kind)))
+            .map(|e| {
+                let metadata = Metadata::minimal(e.kind);
+                e.entry(metadata)
+            })
             .collect();
     }
 
-    let names: Vec<&str> = raw.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<&OsStr> = raw
+        .iter()
+        .map(|e| e.raw.as_deref().unwrap_or(OsStr::new(&e.name)))
+        .collect();
     // Only DT_UNKNOWN entries strictly need resolving when the caller
     // didn't ask for extra fields; request nothing beyond type in that
     // case (kind is always populated regardless of `fields`).
@@ -202,7 +224,7 @@ fn resolve_chunk(dir_fd: &OwnedFd, raw: Vec<RawEntry>, opts: ListOpts) -> Vec<Di
                 // rather than failing the whole chunk over one racy entry.
                 Err(_) => Metadata::minimal(e.kind),
             };
-            DirEntry::new(e.name, metadata)
+            e.entry(metadata)
         })
         .collect()
 }
@@ -251,6 +273,35 @@ mod tests {
 
     fn vpath_for(dir: &TempDir) -> VPath {
         VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap())
+    }
+
+    /// A name that is not UTF-8 is listed under one that stands for it. It
+    /// is that file's metadata, not that of one really called so.
+    #[tokio::test]
+    async fn names_that_are_not_utf8_are_flagged() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join(OsStr::from_bytes(b"x\xff")), b"four").unwrap();
+        std::fs::write(dir.path().join("x\u{FFFD}"), b"").unwrap();
+        for fields in [ListFields::empty(), ListFields::MODIFIED] {
+            let opts = ListOpts {
+                fields,
+                follow_symlinks: false,
+            };
+            let vp = vpath_for(&dir);
+            let mut stream = stream_from_open_dir(open_dir(&vp).unwrap(), vp, opts);
+            let mut found: Vec<(String, bool, u64)> = stream
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.name, e.metadata.name_is_lossy, e.metadata.size))
+                .collect();
+            found.sort();
+            let size = if fields.is_empty() { 0 } else { 4 };
+            let name = || "x\u{FFFD}".to_string();
+            assert_eq!(found, [(name(), false, 0), (name(), true, size)]);
+        }
     }
 
     #[tokio::test]

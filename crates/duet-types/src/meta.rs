@@ -7,6 +7,8 @@
 //! core is `Option`.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash as _, Hasher as _};
+use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 
@@ -133,6 +135,11 @@ pub struct Metadata {
     /// this crate just carries the bytes.
     pub acl: Option<Vec<u8>>,
     pub selinux_label: Option<String>,
+    /// The entry's name is not valid UTF-8: the one it is listed under
+    /// stands for it, with replacement characters, and names nothing or
+    /// another file. No operation may use it.
+    #[serde(default)]
+    pub name_is_lossy: bool,
 }
 
 impl Metadata {
@@ -156,7 +163,21 @@ impl Metadata {
             xattrs: None,
             acl: None,
             selinux_label: None,
+            name_is_lossy: false,
         }
+    }
+
+    /// Which file this is, if `dev` and `ino` were asked for.
+    pub fn identity(&self) -> Option<FileIdentity> {
+        Some(FileIdentity {
+            dev: self.dev?,
+            ino: self.ino?,
+            kind: self.kind,
+            // A backend that has no birth time may say so with zero.
+            created: self.created.filter(|at| *at != Timestamp::EPOCH),
+            modified: self.modified,
+            size: self.size,
+        })
     }
 
     pub fn is_dir(&self) -> bool {
@@ -165,6 +186,41 @@ impl Metadata {
 
     pub fn is_symlink(&self) -> bool {
         self.kind.is_symlink()
+    }
+}
+
+/// Which file a path led to. A name says little: a file can be deleted and
+/// another made in its place, even with the number (inode) of the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub kind: EntryKind,
+    /// When the file was made, where the filesystem says.
+    pub created: Option<Timestamp>,
+    pub modified: Option<Timestamp>,
+    pub size: u64,
+}
+
+impl FileIdentity {
+    /// Whether it is the same file, which may have been written to since.
+    /// Only where the filesystem does not say when a file was made does its
+    /// content count.
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.kind) == (other.dev, other.ino, other.kind)
+            && match (self.created, other.created) {
+                (Some(then), Some(now)) => then == now,
+                _ => (self.modified, self.size) == (other.modified, other.size),
+            }
+    }
+
+    /// The file in one number, for a listing of a million: another one is
+    /// another file; the same one is the same file as far as device, inode,
+    /// kind and birth time tell. Not for storing: device numbers change.
+    pub fn key(&self) -> NonZeroU64 {
+        let mut hash = std::hash::DefaultHasher::new();
+        (self.dev, self.ino, self.kind, self.created).hash(&mut hash);
+        NonZeroU64::new(hash.finish()).unwrap_or(NonZeroU64::MIN)
     }
 }
 
@@ -205,5 +261,36 @@ impl MetaPatch {
     pub fn with_modified(mut self, t: Timestamp) -> Self {
         self.modified = Some(t);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_file_in_the_same_place_is_told_apart() {
+        let mut meta = Metadata::minimal(EntryKind::File);
+        assert_eq!(meta.identity(), None);
+        (meta.dev, meta.ino) = (Some(1), Some(7));
+        meta.created = Some(Timestamp::new(100, 5));
+        let then = meta.identity().unwrap();
+        // Written to since.
+        meta.size = 9;
+        meta.modified = Some(Timestamp::new(200, 0));
+        let grown = meta.identity().unwrap();
+        assert!(then.is_same_file(&grown));
+        assert_eq!(then.key(), grown.key());
+        // Made anew with the old inode.
+        meta.created = Some(Timestamp::new(100, 6));
+        let anew = meta.identity().unwrap();
+        assert!(!grown.is_same_file(&anew));
+        assert_ne!(grown.key(), anew.key());
+        // No birth time: what is in it counts.
+        meta.created = Some(Timestamp::EPOCH);
+        let old = meta.identity().unwrap();
+        assert_eq!(old.created, None);
+        assert!(old.is_same_file(&old));
+        assert!(!old.is_same_file(&FileIdentity { size: 1, ..old }));
     }
 }

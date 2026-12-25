@@ -49,7 +49,7 @@ use std::time::Duration;
 use duet_index::DirectoryModel;
 use duet_types::{EntryId, Timestamp, VPath};
 use duet_vfs::walk::{SkipReason, WalkEntry, WalkEvent, WalkOptions, WalkSummary};
-use duet_vfs::{FileSystem, ListFields, LocalFs, MountLease};
+use duet_vfs::{FileSystem, LocalFs, MountLease};
 use gpui::{Context, ScrollStrategy};
 use tokio::sync::{mpsc, oneshot};
 
@@ -430,7 +430,7 @@ impl FileTable {
             walked: walked.clone(),
         });
         let options = WalkOptions {
-            fields: ListFields::MODIFIED | ListFields::MODE,
+            fields: super::PANEL_FIELDS,
             batch: WALK_BATCH,
             include_dirs: false,
             skip_hidden,
@@ -530,6 +530,7 @@ impl FileTable {
 
         let restore_selected = std::mem::take(&mut branch.restore_selected);
         let restore_cursor = branch.place.name.clone();
+        let restore_id = branch.place.id();
         let place = ending.then(|| std::mem::take(&mut branch.place));
         let pristine = branch.pristine;
         let entries = chunk.entries;
@@ -563,6 +564,7 @@ impl FileTable {
             } else if let Some(name) = restore_cursor.as_deref().filter(|name| listed(name))
                 && delegate.put_cursor_on(name)
             {
+                delegate.check_cursor(restore_id);
                 placed = Some(name.to_string());
             }
             if let Some(mut place) = place {

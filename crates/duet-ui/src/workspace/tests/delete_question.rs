@@ -190,7 +190,7 @@ fn a_file_replaced_behind_the_dialog_is_asked_about_again(cx: &mut TestAppContex
         wait_until(vcx, |vcx| said(vcx).is_some());
         assert_eq!(
             said(vcx).unwrap(),
-            "\u{201c}a\u{201d} was replaced while this question was open. Press Enter again \
+            "\u{201c}a\u{201d} was replaced in the meantime. Press Enter \
              to delete the new one, Esc to keep it."
         );
         assert_eq!(dialogs(&workspace, vcx), ["delete"]);
@@ -248,7 +248,7 @@ fn a_file_replaced_by_a_folder_is_said_to_be_one(cx: &mut TestAppContext) {
         assert_eq!(
             said,
             "\u{201c}a\u{201d} is now a folder. Deleting it removes everything in it. Press \
-             Enter again to delete it, Esc to keep it."
+             Enter to delete it, Esc to keep it."
         );
         assert!(warning.unwrap().contains("\u{201c}a\u{201d} is not empty"));
 
@@ -339,5 +339,100 @@ fn enter_typed_ahead_of_the_question_opens_nothing(cx: &mut TestAppContext) {
         wait_until(vcx, |vcx| {
             table.read_with(vcx, |t, _| *t.location() == dir.path().join("sub"))
         });
+    });
+}
+
+/// Ctrl+A and Enter at once: the attributes dialog says that the Enter was
+/// not taken, as the delete question does.
+#[gpui::test]
+fn enter_typed_ahead_of_the_attributes_dialog_is_not_taken(cx: &mut TestAppContext) {
+    with_policy(cx, "always", |workspace, vcx| {
+        let dir = folder();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        let table = left_active_table(&workspace, vcx);
+        table.update(vcx, |t, cx| t.select_file_by_name("a", cx));
+        let open = |vcx: &mut VisualTestContext, early: bool| {
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.open_attributes_dialog(window, cx);
+                if early {
+                    assert!(ws.enter_is_early(window, cx));
+                }
+            });
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["attributes"]);
+            let dialog = workspace.read_with(vcx, |ws, _| ws.attributes_dialog.clone().unwrap());
+            dialog.read_with(vcx, |d, _| d.hint())
+        };
+        let enter = |vcx: &mut VisualTestContext| {
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+        };
+        assert_eq!(
+            open(vcx, false),
+            "A blank field is left unchanged. Enter to confirm, Esc to cancel."
+        );
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(
+            open(vcx, true),
+            "A blank field is left unchanged. Press Enter again to confirm, Esc to cancel."
+        );
+        enter(vcx);
+        assert_eq!(dialogs(&workspace, vcx), ["attributes"], "taken at once");
+        vcx.executor().advance_clock(Duration::from_millis(310));
+        enter(vcx);
+        wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+    });
+}
+
+/// The attributes dialog shows a time without its seconds: Enter does not
+/// write that back, and one that was on its way as the dialog opened late
+/// is not taken.
+#[gpui::test]
+fn attributes_nobody_edited_are_not_written(cx: &mut TestAppContext) {
+    use std::time::SystemTime;
+    with_policy(cx, "always", |workspace, vcx| {
+        let dir = folder();
+        let file = dir.path().join("a");
+        let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_047);
+        let handle = std::fs::File::options().write(true).open(&file).unwrap();
+        handle.set_modified(then).unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        let table = left_active_table(&workspace, vcx);
+        table.update(vcx, |t, cx| t.select_file_by_name("a", cx));
+        let open = |vcx: &mut VisualTestContext| {
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.open_attributes_dialog(window, cx);
+                let preparing = ws.preparing_dialog.as_mut().unwrap();
+                preparing.shown.since -= Duration::from_millis(250);
+            });
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["attributes"]);
+            workspace.read_with(vcx, |ws, _| ws.attributes_dialog.clone().unwrap())
+        };
+        let enter = |vcx: &mut VisualTestContext| {
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+        };
+        let dialog = open(vcx);
+        enter(vcx);
+        assert_eq!(dialogs(&workspace, vcx), ["attributes"], "came late");
+        assert!(dialog.read_with(vcx, |d, _| d.hint().contains("Press Enter again")));
+        vcx.executor().advance_clock(Duration::from_millis(310));
+        enter(vcx);
+        wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+        let jobs = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, _| ws.queue.snapshot().len())
+        };
+        assert_eq!(jobs(vcx), 0, "nothing edited");
+
+        // Another field edited: still not the time.
+        let dialog = open(vcx);
+        dialog.update_in(vcx, |d, window, cx| {
+            d.set_mode_octal_value("600", window, cx)
+        });
+        vcx.executor().advance_clock(Duration::from_millis(310));
+        enter(vcx);
+        wait_until(vcx, |_| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777 == 0o600
+        });
+        assert_eq!(jobs(vcx), 1);
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), then);
     });
 }

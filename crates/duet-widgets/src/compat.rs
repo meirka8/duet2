@@ -20,7 +20,7 @@
 //! be awkward or has already changed shape -- not preemptively, and not
 //! to pad the module.
 
-use gpui::{App, Decorations, Window};
+use gpui::{App, Decorations, Global, Window};
 
 /// Sync `gpui-component`'s theme (light/dark palette) with the desktop's
 /// current appearance, given a real, open `Window`.
@@ -77,6 +77,38 @@ pub type TableRow = gpui::Stateful<gpui::Div>;
 /// have to follow each change.
 pub fn is_client_decorated(window: &Window) -> bool {
     decorations_are_client(window.window_decorations())
+}
+
+/// Whether the key press being handled is a repeat of a key held down.
+#[derive(Default)]
+struct KeyIsHeld(bool);
+
+impl Global for KeyIsHeld {}
+
+/// Makes [`key_is_held`] work. Once per app.
+///
+/// Wrapped because an action handler cannot see the key event it comes
+/// from, and what tells is a patch of the vendored gpui
+/// (`vendor/README.md`, "which key presses are repeats").
+pub fn track_key_repeats(cx: &mut App) {
+    if cx.has_global::<KeyIsHeld>() {
+        return;
+    }
+    cx.set_global(KeyIsHeld(false));
+    cx.intercept_keystrokes(|event, _, cx| {
+        if event.is_held {
+            cx.set_global(KeyIsHeld(true));
+            // Over when the key has been handled: a click is no repeat.
+            cx.defer(|cx| cx.set_global(KeyIsHeld(false)));
+        }
+    })
+    .detach();
+}
+
+/// Whether the action being handled comes from a key that is held down and
+/// repeats, not from another press of it.
+pub fn key_is_held(cx: &App) -> bool {
+    cx.try_global::<KeyIsHeld>().is_some_and(|held| held.0)
 }
 
 fn decorations_are_client(decorations: Decorations) -> bool {

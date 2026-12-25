@@ -195,6 +195,8 @@ impl FileTable {
             _ => None,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let gate = file.as_deref().map(super::listing_gate::opening);
         let task = self.tokio_handle.spawn({
             let (ticket, to) = (ticket.clone(), to.clone());
             async move {
@@ -207,7 +209,12 @@ impl FileTable {
                         return;
                     }
                 }
-                let _ = tx.send(archives.open(to, &ticket).await);
+                let opened = archives.open(to, &ticket).await;
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    super::listing_gate::pass(&gate).await;
+                }
+                let _ = tx.send(opened);
             }
         });
         self.opening = Some(Opening {
@@ -568,6 +575,9 @@ impl FileTable {
     /// Ctrl+PgDn (`archive.enter`): like Enter on a folder or `..`; on a
     /// file, enters it as an archive whatever its name says.
     pub(crate) fn enter_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tell_lossy_names(true, window, cx) {
+            return;
+        }
         let entry = self.state.read(cx).delegate().cursor_entry_info();
         match entry {
             Some((name, kind, _))

@@ -319,13 +319,25 @@ fn virtual_text(at: &VPath) -> String {
 
 /// `text` with every character that shows as nothing, or that changes how
 /// others show, written out (`[U+000A]`, `[U+200B]`), and a space at either
-/// end (`[space]`), so that a hostile name can neither break the line nor
+/// end (`[U+0020]`), so that a hostile name can neither break the line nor
 /// display as a different one. A name that has such a text in it for real
-/// shows with its bracket written out (`[U+005B]space]`). Joiners and variation selectors stay
-/// where a script or an emoji needs them ([`is_hidden`]).
+/// shows with its bracket written out (`[U+005B]U+0020]`). Joiners and
+/// variation selectors stay where a script or an emoji needs them
+/// ([`is_hidden`]).
 ///
 /// Text without any of this, nearly all there is, comes back as it is.
 pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
+    write_out(text, false)
+}
+
+/// [`escape_for_display`] for a question about a file, where two names must
+/// not look alike: every space that is not the ordinary one (no-break, em,
+/// ideographic) is written out too, wherever it is.
+pub(crate) fn escape_to_tell_apart(text: &str) -> Cow<'_, str> {
+    write_out(text, true)
+}
+
+fn write_out(text: &str, spaces: bool) -> Cow<'_, str> {
     // Every one of them is a control byte, DEL, `[`, or begins with one of
     // these: 0xC2 (U+0080..), 0xCD (U+034F), 0xD8 (U+061C), 0xE1 (U+115F..),
     // 0xE2 (U+2000..), 0xE3 (U+3164), 0xEF (U+FE00..), 0xF0 (U+1D173..),
@@ -352,14 +364,11 @@ pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
         if at < first
             || at >= last
             || c == '[' && written_out(&text[at..]).is_some()
+            || spaces && c != ' ' && c.is_whitespace()
             || is_hidden(c, before, text[end..].chars().next())
         {
             out.push_str(&text[done..at]);
-            if c == ' ' {
-                out.push_str("[space]");
-            } else {
-                out.push_str(&format!("[U+{:04X}]", u32::from(c)));
-            }
+            out.push_str(&format!("[U+{:04X}]", u32::from(c)));
             done = end;
         }
         if c != '\u{fe0f}' {
@@ -376,9 +385,6 @@ pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
 /// How long the character is that `text` begins with as
 /// [`escape_for_display`] writes it out, if it does.
 fn written_out(text: &str) -> Option<usize> {
-    if text.starts_with("[space]") {
-        return Some("[space]".len());
-    }
     let digits = text.strip_prefix("[U+")?;
     let count = digits.bytes().take_while(u8::is_ascii_hexdigit).count();
     ((4..=6).contains(&count) && digits[count..].starts_with(']'))
@@ -391,7 +397,7 @@ fn written_out(text: &str) -> Option<usize> {
 pub(crate) fn name_for_title(name: &str) -> (String, Option<String>) {
     /// About two lines of the dialog.
     const NAME: usize = 56;
-    let whole = escape_for_display(name);
+    let whole = escape_to_tell_apart(name);
     match shorten_middle(&whole, NAME) {
         Cow::Borrowed(_) => (whole.into_owned(), None),
         Cow::Owned(short) => (short, Some(whole.into_owned())),
@@ -786,8 +792,8 @@ mod tests {
             assert_eq!(escape_for_display(&format!("a{c}.txt")), shown);
         }
         // A name can hide nothing at its ends either, nor in an emoji.
-        assert_eq!(escape_for_display(" a b "), "[space]a b[space]");
-        assert_eq!(escape_for_display("a.txt  "), "a.txt[space][space]");
+        assert_eq!(escape_for_display(" a b "), "[U+0020]a b[U+0020]");
+        assert_eq!(escape_for_display("a.txt  "), "a.txt[U+0020][U+0020]");
         assert_eq!(escape_for_display("\u{a0}"), "[U+00A0]");
         assert_eq!(escape_for_display("a\u{200d}"), "a[U+200D]");
         assert_eq!(
@@ -796,14 +802,36 @@ mod tests {
         );
     }
 
-    /// A name that really has "[space]" in it does not look like one with a
+    /// The spaces that look like the ordinary one, in a question about a
+    /// file; the panel shows them as they are.
+    #[test]
+    fn other_spaces_are_written_out_in_questions() {
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let name = format!("a{c}b");
+            let told = escape_to_tell_apart(&name);
+            if c != ' ' && c.is_whitespace() {
+                assert_eq!(told, format!("a[U+{:04X}]b", c as u32));
+            } else {
+                assert_eq!(told, escape_for_display(&name), "{c:?}");
+            }
+        }
+        for c in "\u{a0}\u{2003}\u{202f}\u{3000}".chars() {
+            assert!(c.is_whitespace(), "{c:?}");
+            let name = format!("Screen shot 1{c}PM.png");
+            assert_eq!(escape_for_display(&name), name);
+            let title = name_for_title(&name).0;
+            assert_eq!(title, format!("Screen shot 1[U+{:04X}]PM.png", c as u32));
+        }
+    }
+
+    /// A name that really has "[U+0020]" in it does not look like one with a
     /// space at its end.
     #[test]
     fn a_name_that_looks_written_out_is_told_apart() {
         for (name, shown) in [
-            ("a[space]", "a[U+005B]space]"),
+            ("a[U+0020]", "a[U+005B]U+0020]"),
             ("a[U+200B]", "a[U+005B]U+200B]"),
-            ("a[U+005B]space]", "a[U+005B]U+005B]space]"),
+            ("a[U+005B]U+0020]", "a[U+005B]U+005B]U+0020]"),
             ("[[U+1bca0]", "[[U+005B]U+1bca0]"),
         ] {
             assert_eq!(escape_for_display(name), shown);
@@ -812,7 +840,7 @@ mod tests {
             "[2020] album",
             "a[U+20]",
             "a[U+200Bx]",
-            "a[ space]",
+            "a[space]",
             "[",
             "x[U+",
         ] {
@@ -829,13 +857,13 @@ mod tests {
             ("", &[][..]),
             ("Delete a.txt?", &["Delete a.txt?"][..]),
             (
-                "Move a[U+0001]b.txt[U+202E][space] to trash?",
+                "Move a[U+0001]b.txt[U+202E][U+0020] to trash?",
                 &[
                     "Move a",
                     "[U+0001]",
                     "b.txt",
                     "[U+202E]",
-                    "[space]",
+                    "[U+0020]",
                     " to trash?",
                 ][..],
             ),

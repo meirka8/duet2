@@ -1442,8 +1442,13 @@ fn a_listing_of_the_old_archive_does_not_replace_the_new_one(cx: &mut TestAppCon
 #[gpui::test]
 fn f8_as_an_archive_becomes_a_folder_or_is_cut_short_hits_nothing(cx: &mut TestAppContext) {
     with_no_confirmation(cx, |workspace, vcx| {
+        // Kept to the end: a panel whose archive vanishes goes up by itself,
+        // and drops what it is opening (known_issues.md, "Browsing
+        // archives in the panels").
+        let mut roots = Vec::new();
         for how in ["folder", "cut short"] {
-            let (_root, dir, file) = box_beside_same_names();
+            let (root, dir, file) = box_beside_same_names();
+            roots.push(root);
             focus_left_panel(&workspace, vcx);
             let table = left_in(&workspace, vcx, &file);
             table.update(vcx, |t, cx| t.move_cursor_to(usize::MAX, cx));

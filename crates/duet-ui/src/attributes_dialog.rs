@@ -94,6 +94,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use duet_ops::{ConflictResolver, JobKind, QueueManager, plan_attributes};
 use duet_types::{MetaPatch, Timestamp, VPath};
@@ -105,6 +106,7 @@ use gpui::{
     Window, actions, div, px,
 };
 
+use crate::delete_dialog::{ENTER_HELD, hint_line};
 use crate::dialog_job::{report_job_outcome, spawn_plan_and_enqueue};
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
 use crate::flat_source::FlatSource;
@@ -212,7 +214,22 @@ pub(crate) struct AttributesDialogState {
     /// T-6.1.13: the flat listing the target comes from, if any: its
     /// folders are checked before planning (`crate::flat_source`).
     flat: Option<FlatSource>,
+    /// The fields as they were filled in: one that still says the same was
+    /// not edited, and is not written. A time is shown without its seconds.
+    shown: ShownFields,
+    /// See [`Self::hold_enter`].
+    enter_held_until: Option<Instant>,
+    /// An Enter was not taken; the dialog says so.
+    enter_ignored: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// See [`AttributesDialogState::shown`].
+#[derive(Default)]
+struct ShownFields {
+    octal: String,
+    modified: String,
+    accessed: String,
 }
 
 impl AttributesDialogState {
@@ -255,6 +272,12 @@ impl AttributesDialogState {
             .accessed_secs
             .map(format_date_time)
             .unwrap_or_default();
+
+        let shown = ShownFields {
+            octal: octal_initial.clone(),
+            modified: modified_initial.clone(),
+            accessed: accessed_initial.clone(),
+        };
 
         let mode_octal = cx.new(|cx| {
             InputState::new(window, cx)
@@ -308,7 +331,34 @@ impl AttributesDialogState {
             state_dir,
             conflict_resolver,
             flat: None,
+            shown,
+            enter_held_until: None,
+            enter_ignored: false,
             _subscriptions,
+        }
+    }
+
+    /// The dialog came late: an Enter on its way was meant for something
+    /// else, and is not taken for a moment.
+    pub(crate) fn hold_enter(&mut self, cx: &App) {
+        self.enter_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+    }
+
+    /// An Enter was pressed for this dialog before it was there. It is not
+    /// taken, nor is another for a moment, and the dialog says so -- as the
+    /// delete question does.
+    pub(crate) fn ignore_early_enter(&mut self, cx: &mut Context<Self>) {
+        self.hold_enter(cx);
+        self.enter_ignored = true;
+        cx.notify();
+    }
+
+    /// What Enter and Esc do, and that an Enter was not taken.
+    pub(crate) fn hint(&self) -> &'static str {
+        if self.enter_ignored {
+            "A blank field is left unchanged. Press Enter again to confirm, Esc to cancel."
+        } else {
+            "A blank field is left unchanged. Enter to confirm, Esc to cancel."
         }
     }
 
@@ -492,10 +542,24 @@ impl AttributesDialogState {
         if self.planning_in_progress {
             return;
         }
+        let too_soon = self
+            .enter_held_until
+            .is_some_and(|until| cx.background_executor().now() < until);
+        if too_soon || duet_widgets::compat::key_is_held(cx) {
+            self.enter_ignored = true;
+            cx.notify();
+            return;
+        }
+        self.enter_ignored = false;
+        cx.notify();
 
         let octal_text = self.mode_octal.read(cx).value().trim().to_string();
         let symbolic_text = self.mode_symbolic.read(cx).value().trim().to_string();
-        let mode = if !octal_text.is_empty() {
+        // What is inside a folder has other permissions than the ones shown.
+        let mode_unedited = octal_text == self.shown.octal && !self.recursive;
+        let mode = if mode_unedited {
+            None
+        } else if !octal_text.is_empty() {
             match parse_octal_mode(&octal_text) {
                 Some(bits) => Some(bits),
                 None => {
@@ -527,11 +591,21 @@ impl AttributesDialogState {
             None
         };
 
-        let modified = match self.parse_timestamp_field(&self.modified, "Modified", cx) {
+        let modified = match self.parse_timestamp_field(
+            &self.modified,
+            &self.shown.modified,
+            "Modified",
+            cx,
+        ) {
             Ok(t) => t,
             Err(()) => return,
         };
-        let accessed = match self.parse_timestamp_field(&self.accessed, "Accessed", cx) {
+        let accessed = match self.parse_timestamp_field(
+            &self.accessed,
+            &self.shown.accessed,
+            "Accessed",
+            cx,
+        ) {
             Ok(t) => t,
             Err(()) => return,
         };
@@ -594,17 +668,19 @@ impl AttributesDialogState {
         .detach();
     }
 
-    /// `Ok(None)` for a blank field ("leave it alone"), `Ok(Some(t))` for a
+    /// `Ok(None)` for a blank field or one still as `shown` ("leave it
+    /// alone"), `Ok(Some(t))` for a
     /// parseable one, `Err(())` after toasting an unparseable one -- in
     /// which case the caller returns and the dialog stays open.
     fn parse_timestamp_field(
         &self,
         field: &Entity<InputState>,
+        shown: &str,
         label: &str,
         cx: &mut Context<Self>,
     ) -> Result<Option<Timestamp>, ()> {
         let text = field.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() || text == shown {
             return Ok(None);
         }
         match parse_date_time(&text) {
@@ -854,13 +930,7 @@ impl Render for AttributesDialogState {
                     .text_color(tokens.color.statusbar_fg)
                     .child(recursive_hint),
             )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .min_w(px(0.))
-                    .text_color(tokens.color.statusbar_fg)
-                    .child("A blank field is left unchanged. Enter to confirm, Esc to cancel."),
-            )
+            .child(hint_line(self.hint(), self.enter_ignored, tokens))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleRecursiveApply, _window, cx| {
                 this.toggle_recursive(cx);

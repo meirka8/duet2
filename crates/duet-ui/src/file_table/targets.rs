@@ -6,7 +6,8 @@
 //! the file it was on is gone it moves to a neighbour, and when the marked
 //! files are gone the command is about the cursor's file all of a sudden.
 //! Unless the user's own jobs took those files ([`OwnRemovals`]), deleting
-//! asks first, whatever `confirm_delete` says.
+//! asks first, whatever `confirm_delete` says. The same when another file
+//! has taken the place, and the name, of the one that was chosen.
 //!
 //! Every command gets its files from [`FileTableDelegate::file_targets`],
 //! together with the answer to "did the user choose them?". What it needs to
@@ -14,8 +15,10 @@
 //! [`FileTableDelegate::keep_place`] and [`FileTableDelegate::put_back`],
 //! for a folder, for search results and for a branch view alike.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::num::NonZeroU64;
 
+use duet_index::DirectoryModel;
 use duet_types::{EntryId, EntryKind};
 
 use super::FileTableDelegate;
@@ -28,6 +31,21 @@ pub(crate) struct TargetFile {
     pub(crate) name: String,
     pub(crate) kind: EntryKind,
     pub(crate) mode: Option<u32>,
+    /// Which file the listing showed ([`duet_types::FileIdentity::key`]).
+    pub(crate) id: Id,
+    /// `name` is not its name ([`duet_types::Metadata::name_is_lossy`]).
+    pub(crate) lossy: bool,
+}
+
+/// Which file an entry is, where the listing says.
+type Id = Option<NonZeroU64>;
+
+/// An entry near the cursor's, and which file it was.
+type Near = (String, Id);
+
+/// Whether these are two files. Not if one is unknown.
+fn differ(one: Id, other: Id) -> bool {
+    one.zip(other).is_some_and(|(one, other)| one != other)
 }
 
 /// How the files a command acts on were chosen.
@@ -39,8 +57,8 @@ pub(crate) enum Chosen {
     Cursor,
     /// It is under the cursor, but the user did not choose it.
     ByItself {
-        /// The file the cursor was on, if the cursor moved.
-        moved_from: Option<String>,
+        /// What put it there, if not the user.
+        moved: Option<Moved>,
         /// The marks that were there, if there were any.
         lost: Option<LostMarks>,
     },
@@ -51,6 +69,8 @@ pub(crate) enum Chosen {
 pub(crate) struct FileTargets {
     pub(crate) files: Vec<TargetFile>,
     pub(crate) chosen: Chosen,
+    /// Those that are marked, but were other files then.
+    replaced: Vec<String>,
 }
 
 impl FileTargets {
@@ -58,23 +78,51 @@ impl FileTargets {
         self.files.iter().map(|file| file.name.clone()).collect()
     }
 
+    /// Whether these are the files the user chose. If not, [`Self::why`].
+    pub(crate) fn are_the_users_choice(&self) -> bool {
+        self.replaced.is_empty() && !matches!(self.chosen, Chosen::ByItself { .. })
+    }
+
     /// Why the command is about this file though the user did not choose
     /// it, for its dialog; nothing if they did. A sentence each.
     pub(crate) fn why(&self) -> Vec<String> {
-        let Chosen::ByItself { moved_from, lost } = &self.chosen else {
-            return Vec::new();
+        let mut why = Vec::new();
+        match self.replaced.as_slice() {
+            [] => {}
+            [only] => why.push(format!(
+                "\u{201c}{}\u{201d} was replaced since it was marked.",
+                name_for_title(only).0
+            )),
+            many => why.push(format!(
+                "{} of the marked items were replaced since they were marked.",
+                many.len()
+            )),
+        }
+        let Chosen::ByItself { moved, lost } = &self.chosen else {
+            return why;
         };
         let folder = self
             .files
             .first()
             .is_some_and(|file| file.kind == EntryKind::Directory);
-        let mut why = Vec::new();
-        if let Some(name) = moved_from {
-            let name = name_for_title(name).0;
-            why.push(if folder {
-                format!("\u{201c}{name}\u{201d} is gone, so the cursor moved to this folder.")
-            } else {
-                format!("\u{201c}{name}\u{201d} is gone, so the cursor moved to this file.")
+        if let Some(Moved { from, how, .. }) = moved {
+            let name = name_for_title(from).0;
+            why.push(match (how, folder) {
+                (How::Replaced, _) => {
+                    format!("\u{201c}{name}\u{201d} was replaced since the cursor was put on it.")
+                }
+                (How::RenamedOver, false) => {
+                    format!("\u{201c}{name}\u{201d} was renamed over this file.")
+                }
+                (How::RenamedOver, true) => {
+                    format!("\u{201c}{name}\u{201d} was renamed over this folder.")
+                }
+                (_, false) => {
+                    format!("\u{201c}{name}\u{201d} is gone, so the cursor moved to this file.")
+                }
+                (_, true) => {
+                    format!("\u{201c}{name}\u{201d} is gone, so the cursor moved to this folder.")
+                }
             });
         }
         why.extend(lost.as_ref().map(|lost| {
@@ -113,20 +161,40 @@ pub(crate) enum LostMarks {
 
 /// The cursor is not where the user put it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Moved {
+pub(crate) struct Moved {
+    /// The file it was on.
     from: String,
-    /// The cursor goes back if that file does. Not to one of the name of a
-    /// file the user deleted themselves.
-    returns: bool,
+    how: How,
+    /// Which file that was.
+    id: Id,
+}
+
+/// How the cursor came to be on another file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// The one it was on is gone; the cursor goes back if that file does.
+    Gone,
+    /// The user deleted it themselves, or it went before a restart: not
+    /// back to another of its name.
+    Deleted,
+    /// The user gave it a name that another file had already.
+    RenamedOver,
+    /// It did not move: another file took that one's place and name.
+    Replaced,
 }
 
 /// What the user did not choose about the cursor and the marks. Whatever
 /// they do to either ends it ([`FileTableDelegate::touch_cursor`],
 /// [`FileTableDelegate::touch_selection`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Unchosen {
+pub(crate) struct Unchosen {
     moved: Option<Moved>,
     lost: Option<LostMarks>,
+    /// The entries that are marked, but were other files then.
+    replaced: BTreeSet<String>,
+    /// Which file the cursor is on, for a tab to be opened again
+    /// ([`FileTableDelegate::unchosen`]).
+    at: Id,
 }
 
 /// How many neighbours of the cursor's entry a reread remembers.
@@ -145,12 +213,45 @@ pub(super) struct Place {
     renamed: Option<(String, bool)>,
     /// The entries after and before it, nearest first, that no job of the
     /// user's took away, as far as that was known.
-    after: Vec<String>,
-    before: Vec<String>,
+    after: Vec<Near>,
+    before: Vec<Near>,
     /// What was marked, and whether any of it was in view.
     marks: HashSet<String>,
     marks_in_view: bool,
+    /// Which files the cursor's entry and the marked ones were.
+    id: Id,
+    mark_ids: HashMap<String, NonZeroU64>,
     unchosen: Unchosen,
+}
+
+/// The entries around the cursor's when the user had it deleted or moved
+/// away, nearest first, without those that went with it. The panel may read
+/// the folder before that is done, and another program take one of them
+/// away in between: the user expected the cursor on that one all the same.
+#[derive(Debug, Clone)]
+pub(super) struct Expected {
+    targets: HashSet<String>,
+    after: Vec<Near>,
+    before: Vec<Near>,
+}
+
+impl Unchosen {
+    /// What `session.json` keeps of it.
+    pub(crate) fn moved_from(&self) -> Option<String> {
+        self.moved.as_ref().map(|moved| moved.from.clone())
+    }
+
+    /// And back. That file is not waited for.
+    pub(crate) fn from_session(moved_from: Option<String>) -> Self {
+        Self {
+            moved: moved_from.map(|from| Moved {
+                from,
+                how: How::Deleted,
+                id: None,
+            }),
+            ..Self::default()
+        }
+    }
 }
 
 impl Place {
@@ -165,6 +266,7 @@ impl Place {
         *self = Self {
             marks: std::mem::take(&mut self.marks),
             marks_in_view: self.marks_in_view,
+            mark_ids: std::mem::take(&mut self.mark_ids),
             ..Self::default()
         };
     }
@@ -187,14 +289,21 @@ impl Place {
             self.marks.extend(earlier.marks);
             self.marks_in_view |= earlier.marks_in_view;
         }
+        self.mark_ids.extend(earlier.mark_ids);
         if earlier.name.is_some() {
             self.name = earlier.name;
+            self.id = earlier.id;
             self.row = earlier.row;
             self.renamed = earlier.renamed;
             self.after = earlier.after;
             self.before = earlier.before;
         }
         pending
+    }
+
+    /// Which file the cursor was on.
+    pub(super) fn id(&self) -> Id {
+        self.id
     }
 
     /// What was not the user's choice, for while the reread is under way.
@@ -216,6 +325,8 @@ impl FileTableDelegate {
                 name: entries.name(id).to_string(),
                 kind: entries.kind(id),
                 mode: entries.mode(id),
+                id: entries.identity(id),
+                lossy: entries.flags(id).name_lossy(),
             }
         };
         let order = self.model.order();
@@ -225,7 +336,13 @@ impl FileTableDelegate {
             .map(|&ix| file(ix))
             .collect();
         if !files.is_empty() {
+            let replaced = &self.unchosen.replaced;
             return FileTargets {
+                replaced: files
+                    .iter()
+                    .filter(|file| replaced.contains(&file.name))
+                    .map(|file| file.name.clone())
+                    .collect(),
                 files,
                 chosen: Chosen::Marks,
             };
@@ -238,47 +355,159 @@ impl FileTableDelegate {
             Unchosen {
                 moved: None,
                 lost: None,
+                ..
             } => Chosen::Cursor,
-            Unchosen { moved, lost } => Chosen::ByItself {
-                moved_from: moved.as_ref().map(|moved| moved.from.clone()),
+            Unchosen { moved, lost, .. } => Chosen::ByItself {
+                moved: moved.clone(),
                 lost: lost.clone(),
             },
         };
         FileTargets {
             files: under_cursor.map(|&ix| file(ix)).into_iter().collect(),
             chosen,
+            replaced: Vec::new(),
         }
     }
 
     /// The user put the cursor somewhere: the file under it is their choice.
     pub(super) fn touch_cursor(&mut self) {
         self.user_moved_cursor = true;
-        self.unchosen = Unchosen::default();
+        self.accept_cursor();
     }
 
     /// The user marked or unmarked something: the cursor stays where it is
     /// from now on.
     pub(super) fn touch_selection(&mut self) {
         self.user_changed_selection = true;
-        self.unchosen = Unchosen::default();
+        self.accept_cursor();
+        if !self.unchosen.replaced.is_empty() {
+            let marks = self.selected_names();
+            self.unchosen.replaced.retain(|name| marks.contains(name));
+        }
+    }
+
+    /// A command that marks or unmarks whatever fits, which may be nothing:
+    /// then it says nothing about the file under the cursor. `unmark`: a
+    /// reread under way is not to bring marks back either way.
+    pub(super) fn change_selection<R>(
+        &mut self,
+        unmark: bool,
+        change: impl FnOnce(&mut DirectoryModel) -> R,
+    ) -> R {
+        let before = self.model.selection_revision();
+        let result = change(&mut self.model);
+        if self.model.selection_revision() != before {
+            self.touch_selection();
+        }
+        self.user_changed_selection |= unmark;
+        result
     }
 
     /// The user had the file under the cursor shown, or confirmed what is to
     /// be done to it by its name: it is their choice.
     pub(crate) fn accept_cursor(&mut self) {
-        self.unchosen = Unchosen::default();
+        self.unchosen.moved = None;
+        self.unchosen.lost = None;
     }
 
     /// The cursor was to be on `name`, and is not.
     pub(super) fn cursor_moved_from(&mut self, name: String) {
+        let id = self.unchosen.at;
         self.unchosen.moved.get_or_insert(Moved {
             from: name,
-            returns: true,
+            how: How::Gone,
+            id,
         });
+    }
+
+    /// The cursor is on the entry it was on. If that was the file `id`, is
+    /// it the same one still?
+    pub(super) fn check_cursor(&mut self, id: Id) {
+        if differ(id, self.cursor_id())
+            && let Some(name) = self.cursor_entry_name()
+        {
+            self.unchosen.moved.get_or_insert(Moved {
+                from: name,
+                how: How::Replaced,
+                id,
+            });
+        }
+    }
+
+    /// A tab that is opened again got its first listing; the cursor was on
+    /// `name`.
+    pub(super) fn restore_unchosen(&mut self, name: Option<String>, unchosen: Unchosen) {
+        self.unchosen = unchosen;
+        self.unchosen.replaced.clear();
+        let now = self.cursor_entry_name();
+        if let Some(name) = name.filter(|name| now.as_ref() != Some(name)) {
+            self.cursor_moved_from(name);
+        } else {
+            self.check_cursor(self.unchosen.at);
+        }
+        // Not known from a session file: on the very file it moved from.
+        if let Some(moved) = &mut self.unchosen.moved
+            && moved.how == How::Deleted
+            && now.as_ref() == Some(&moved.from)
+        {
+            moved.how = How::Replaced;
+        }
+    }
+
+    fn cursor_id(&self) -> Id {
+        let row = self.cursor_row.filter(|_| !self.cursor_on_parent)?;
+        let &ix = self.model.order().get(row)?;
+        self.model.entries().identity(EntryId::new(ix))
+    }
+
+    pub(super) fn unchosen(&self) -> Unchosen {
+        Unchosen {
+            at: self.cursor_id(),
+            ..self.unchosen.clone()
+        }
     }
 
     pub(super) fn set_unchosen(&mut self, unchosen: Unchosen) {
         self.unchosen = unchosen;
+    }
+
+    /// The user is about to have what [`Self::file_targets`] says deleted or
+    /// moved away: see [`Expected`].
+    pub(crate) fn expect_next(&mut self) {
+        let targets: HashSet<String> = self.file_targets().names().into_iter().collect();
+        let on_one = self
+            .cursor_entry_name()
+            .is_some_and(|name| targets.contains(&name));
+        self.expected = on_one.then(|| {
+            let (after, before) = self.neighbours(|name| targets.contains(name));
+            Expected {
+                targets,
+                after,
+                before,
+            }
+        });
+    }
+
+    /// The entries after and before the cursor's, nearest first, `without`
+    /// some.
+    fn neighbours(&self, without: impl Fn(&str) -> bool) -> (Vec<Near>, Vec<Near>) {
+        let entries = self.model.entries();
+        let order = self.model.order();
+        let near = |rows: &mut dyn Iterator<Item = &u32>| -> Vec<Near> {
+            rows.map(|&ix| EntryId::new(ix))
+                .filter(|&id| !without(entries.name(id)))
+                .take(NEIGHBOURS)
+                .map(|id| (entries.name(id).to_string(), entries.identity(id)))
+                .collect()
+        };
+        let row = self.cursor_row.filter(|_| !self.cursor_on_parent);
+        row.filter(|row| *row < order.len())
+            .map_or((Vec::new(), Vec::new()), |row| {
+                (
+                    near(&mut order[row + 1..].iter()),
+                    near(&mut order[..row].iter().rev()),
+                )
+            })
     }
 
     /// Whether any entry in view is marked.
@@ -314,22 +543,12 @@ impl FileTableDelegate {
     /// another listing of the folder has replaced this one. `own`: what the
     /// user's jobs removed since this one was read, as far as known by now.
     pub(super) fn keep_place(&self, own: &OwnRemovals) -> Place {
-        let entries = self.model.entries();
-        let order = self.model.order();
         let name = self.cursor_entry_name();
-        let near = |rows: &mut dyn Iterator<Item = &u32>| -> Vec<String> {
-            rows.map(|&ix| entries.name(EntryId::new(ix)))
-                .filter(|name| !own.has(name))
-                .take(NEIGHBOURS)
-                .map(str::to_string)
-                .collect()
-        };
-        let row = self.cursor_row.filter(|_| name.is_some());
-        let (after, before) = row.map_or((Vec::new(), Vec::new()), |row| {
-            (
-                near(&mut order[row + 1..].iter()),
-                near(&mut order[..row].iter().rev()),
-            )
+        let (after, before) = self.neighbours(|name| own.has(name));
+        let entries = self.model.entries();
+        let mark_ids = self.model.selection().iter().filter_map(|ix| {
+            let id = EntryId::new(ix);
+            Some((entries.name(id).to_string(), entries.identity(id)?))
         });
         let renamed = name
             .as_deref()
@@ -343,6 +562,8 @@ impl FileTableDelegate {
             before,
             marks: self.selected_names(),
             marks_in_view: self.has_visible_marks(),
+            id: self.cursor_id(),
+            mark_ids: mark_ids.collect(),
             unchosen: self.unchosen.clone(),
         }
     }
@@ -357,62 +578,105 @@ impl FileTableDelegate {
     /// It goes back to the lost entry if that returns before the user moves
     /// the cursor or marks something.
     pub(super) fn put_back(&mut self, place: Place, own: &OwnRemovals) {
-        let lost = self.marks_after(&place, own);
+        // What this listing came with, if it is a restored tab's first.
+        let restored = std::mem::take(&mut self.unchosen);
+        let lost = self.marks_after(&place, own).or(restored.lost);
+        let replaced = self.replaced_marks(&place);
         let was = place.unchosen.moved;
         let moved = 'cursor: {
-            if let Some(moved) = was.as_ref().filter(|moved| moved.returns)
+            if let Some(moved) = was.as_ref().filter(|moved| moved.how == How::Gone)
                 && self.put_cursor_on(&moved.from)
             {
-                break 'cursor None;
+                break 'cursor self.replaced(&moved.from, moved.id);
             }
             let Some(name) = place.name else {
                 if let Some(row) = place.row {
                     self.put_cursor_at(row);
                 }
-                break 'cursor was;
+                break 'cursor was.or(restored.moved);
             };
             if self.put_cursor_on(&name) {
-                break 'cursor was;
+                break 'cursor was.or(self.replaced(&name, place.id));
             }
-            let from = |from: String, returns| Some(Moved { from, returns });
+            // That was about the file the cursor leaves.
+            let was = was.filter(|moved| !matches!(moved.how, How::RenamedOver | How::Replaced));
+            let from = |from: String, how, id| Some(Moved { from, how, id });
             if let Some((new, known)) = place.renamed {
                 if self.put_cursor_on(&new) {
                     // One that was there before the rename may be another
                     // file still.
                     break 'cursor known.then_some(Moved {
                         from: name,
-                        returns: false,
+                        how: How::RenamedOver,
+                        id: place.id,
                     });
                 }
                 self.put_cursor_near(&place.after, &place.before, place.row);
-                break 'cursor from(new, true);
+                break 'cursor from(new, How::Gone, place.id);
             }
-            let at = self.put_cursor_near(&place.after, &place.before, place.row);
             if !own.has(&name) {
-                break 'cursor was.or(from(name, true));
+                self.put_cursor_near(&place.after, &place.before, place.row);
+                break 'cursor was.or(from(name, How::Gone, place.id));
             }
+            let expected = self.expected.take_if(|e| e.targets.contains(&name));
+            let (after, before) =
+                expected.map_or((place.after, place.before), |e| (e.after, e.before));
+            let at = self.put_cursor_near(&after, &before, place.row);
             // With as many neighbours as are remembered all taken away, the
             // next one is not known.
-            let whole = place.after.len() < NEIGHBOURS;
-            let mut before = place.before.iter().filter(|_| whole);
-            let expected = place
-                .after
+            let whole = after.len() < NEIGHBOURS;
+            let mut before = before.iter().filter(|_| whole);
+            let expected = after
                 .iter()
-                .find(|name| !own.has(name))
-                .or_else(|| before.find(|name| !own.has(name)));
+                .find(|(name, _)| !own.has(name))
+                .or_else(|| before.find(|(name, _)| !own.has(name)));
             match expected {
-                Some(expected) if at.as_ref() == Some(expected) => was,
-                Some(expected) => was.or(from(expected.clone(), true)),
-                None => was.or(from(name, false)),
+                Some((expected, id)) if at.as_ref() == Some(expected) => {
+                    was.or(self.replaced(expected, *id))
+                }
+                Some((expected, id)) => was.or(from(expected.clone(), How::Gone, *id)),
+                None => was.or(from(name, How::Deleted, None)),
             }
         };
-        self.unchosen = Unchosen { moved, lost };
+        self.unchosen = Unchosen {
+            moved,
+            lost,
+            replaced,
+            at: None,
+        };
     }
 
     /// Only the marks half of [`Self::put_back`].
     pub(super) fn settle_marks(&mut self, mut place: Place, own: &OwnRemovals) {
         place.now(self);
         self.unchosen.lost = self.marks_after(&place, own);
+        self.unchosen.replaced = self.replaced_marks(&place);
+    }
+
+    /// Whether the cursor is on another `name` than the file `id`.
+    fn replaced(&self, name: &str, id: Id) -> Option<Moved> {
+        differ(id, self.cursor_id()).then(|| Moved {
+            from: name.to_string(),
+            how: How::Replaced,
+            id,
+        })
+    }
+
+    /// The entries that are marked, but are not the files that were.
+    fn replaced_marks(&self, place: &Place) -> BTreeSet<String> {
+        if place.mark_ids.is_empty() && place.unchosen.replaced.is_empty() {
+            return BTreeSet::new();
+        }
+        let entries = self.model.entries();
+        let marked = self.model.selection().iter().map(EntryId::new);
+        marked
+            .filter(|&id| {
+                let name = entries.name(id);
+                place.unchosen.replaced.contains(name)
+                    || differ(place.mark_ids.get(name).copied(), entries.identity(id))
+            })
+            .map(|id| entries.name(id).to_string())
+            .collect()
     }
 
     fn marks_after(&self, place: &Place, own: &OwnRemovals) -> Option<LostMarks> {
@@ -436,9 +700,9 @@ impl FileTableDelegate {
         let Some(moved) = self.unchosen.moved.clone() else {
             return false;
         };
-        let back = moved.returns && listed(&moved.from) && self.put_cursor_on(&moved.from);
+        let back = moved.how == How::Gone && listed(&moved.from) && self.put_cursor_on(&moved.from);
         if back {
-            self.unchosen.moved = None;
+            self.unchosen.moved = self.replaced(&moved.from, moved.id);
         }
         back
     }
@@ -488,13 +752,14 @@ impl FileTableDelegate {
     /// else on `row`.
     fn put_cursor_near(
         &mut self,
-        after: &[String],
-        before: &[String],
+        after: &[Near],
+        before: &[Near],
         row: Option<usize>,
     ) -> Option<String> {
         let at = after
             .iter()
             .chain(before)
+            .map(|(name, _)| name)
             .find(|name| self.put_cursor_on(name));
         if at.is_none()
             && let Some(row) = row
@@ -507,26 +772,28 @@ impl FileTableDelegate {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
-    use duet_index::DirectoryModel;
     use duet_types::Metadata;
     use duet_vfs::DirEntry;
 
     use super::*;
 
-    fn entries<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<DirEntry> {
-        names
-            .into_iter()
-            .map(|name| DirEntry {
-                name: name.clone(),
-                metadata: Metadata::minimal(EntryKind::File),
+    /// What is in the folder: names, and which file each is.
+    type Disk = BTreeMap<String, u64>;
+
+    fn entries(disk: &Disk) -> Vec<DirEntry> {
+        disk.iter()
+            .map(|(name, &file)| {
+                let mut metadata = Metadata::minimal(EntryKind::File);
+                (metadata.dev, metadata.ino) = (Some(1), Some(file));
+                DirEntry::new(name.clone(), metadata)
             })
             .collect()
     }
 
-    fn set(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|name| name.to_string()).collect()
+    fn set(names: &[&str]) -> Disk {
+        names.iter().map(|name| (name.to_string(), 1)).collect()
     }
 
     /// `names` listed in a folder that is not the root.
@@ -540,12 +807,7 @@ mod tests {
 
     /// The folder is read again: `names` are there now, the user's jobs
     /// took `own` away.
-    fn reread(
-        delegate: &mut FileTableDelegate,
-        names: &BTreeSet<String>,
-        keep_marks: bool,
-        own: &[String],
-    ) {
+    fn reread(delegate: &mut FileTableDelegate, names: &Disk, keep_marks: bool, own: &[String]) {
         let sort = delegate.model().sort_options();
         let own = OwnRemovals::of(own.iter().map(String::as_str));
         delegate.apply_live_listing(entries(names), None, keep_marks, sort, true, &own);
@@ -630,6 +892,36 @@ mod tests {
         assert!(why(&all, &[], "b", &["b"], true).is_empty());
     }
 
+    /// Shift+F6 onto the name of another file: said as it is, but only for
+    /// as long as the cursor is on that file.
+    #[test]
+    fn renaming_over_a_file_has_its_sentence() {
+        let renamed = |to: &str, left: &[&str]| {
+            let mut files = delegate(&["a", "b", "c"]);
+            assert!(files.select_row_by_name("a"));
+            let sort = files.model().sort_options();
+            let own = OwnRemovals::of_rename("a", to);
+            files.apply_live_listing(entries(&set(left)), None, true, sort, true, &own);
+            assert_eq!(files.cursor_entry_name().as_deref(), Some(to));
+            files
+        };
+        assert_eq!(chosen(&renamed("a2", &["a2", "b", "c"])).1, Chosen::Cursor);
+
+        let over = ["\u{201c}a\u{201d} was renamed over this file."];
+        let mut files = renamed("b", &["b", "c"]);
+        assert_eq!(files.file_targets().why(), over);
+        reread(&mut files, &set(&["b", "c", "d"]), true, &[]);
+        assert_eq!(files.file_targets().why(), over, "the same file");
+        // Another "a" is not the one the cursor was on.
+        reread(&mut files, &set(&["a", "b", "c"]), true, &[]);
+        assert_eq!(files.cursor_entry_name().as_deref(), Some("b"));
+        reread(&mut files, &set(&["a", "c"]), true, &[]);
+        assert_eq!(
+            files.file_targets().why(),
+            ["\u{201c}b\u{201d} is gone, so the cursor moved to this file."]
+        );
+    }
+
     /// Opening the quick filter and closing it again points at nothing.
     #[test]
     fn a_filter_that_leaves_the_cursor_alone_chooses_nothing() {
@@ -656,7 +948,8 @@ mod tests {
         let mut files = delegate(&all);
         mark(&mut files, &all[10..50]);
         assert!(files.select_row_by_name("f20"));
-        let left: BTreeSet<String> = names[..10].iter().chain(&names[50..]).cloned().collect();
+        let left = names[..10].iter().chain(&names[50..]);
+        let left: Disk = left.map(|name| (name.clone(), 1)).collect();
         reread(&mut files, &left, true, &names[10..50]);
         assert_eq!(chosen(&files), (vec!["f50".into()], Chosen::Cursor));
     }
@@ -666,16 +959,20 @@ mod tests {
     struct User {
         /// The file they put the cursor on, or, after deleting it, the next
         /// one that was shown.
-        at: Option<String>,
-        marked: BTreeSet<String>,
+        at: Option<(String, u64)>,
+        marked: Disk,
         /// Something they did not do has happened.
         surprised: bool,
     }
 
     struct Run {
         files: FileTableDelegate,
-        disk: BTreeSet<String>,
+        disk: Disk,
+        /// How many files were made.
+        made: u64,
         user: User,
+        /// What the panel read last.
+        shown: Disk,
         /// Deleted by the user since the last reading.
         own: Vec<String>,
         what: String,
@@ -692,16 +989,18 @@ mod tests {
             let in_view = |name: &&&str| filter.is_none_or(|filter| name.contains(filter));
             Self {
                 user: User {
-                    at: files.cursor_entry_name(),
+                    at: files.cursor_entry_name().map(|name| (name, 1)),
                     marked: marks
                         .iter()
                         .filter(in_view)
-                        .map(|name| name.to_string())
+                        .map(|name| (name.to_string(), 1))
                         .collect(),
                     surprised: false,
                 },
                 files,
                 disk: set(&NAMES),
+                made: 1,
+                shown: set(&NAMES),
                 own: Vec::new(),
                 what,
             }
@@ -709,14 +1008,12 @@ mod tests {
 
         fn elsewhere(&mut self, (gone, new): &Elsewhere) {
             for name in gone {
-                self.user.surprised |= self.disk.remove(*name);
+                self.user.surprised |= self.disk.remove(*name).is_some();
             }
-            // Deleted and made anew between two readings, it was there all
-            // along to the panel.
-            if let Some(name) = new
-                && !self.own.iter().any(|gone| gone == name)
-            {
-                self.user.surprised |= self.disk.insert(name.to_string());
+            if let Some(name) = new {
+                self.made += 1;
+                self.disk.insert(name.to_string(), self.made);
+                self.user.surprised = true;
             }
         }
 
@@ -726,9 +1023,39 @@ mod tests {
             let targets = self.files.file_targets();
             let names = targets.names();
             let what = &self.what;
+            // Which files they are: what the job deletes is compared with
+            // what the listing said.
+            let files: Vec<(String, u64)> = names
+                .iter()
+                .map(|name| {
+                    let row = self.files.model_row_of(name).unwrap();
+                    let id = EntryId::new(self.files.model().order()[row]);
+                    let shown = self.files.model().entries().identity(id);
+                    let made = (1..=self.made).find(|&made| {
+                        let one = entries(&Disk::from([(name.clone(), made)]));
+                        one[0].metadata.identity().map(|file| file.key()) == shown
+                    });
+                    (name.clone(), made.unwrap())
+                })
+                .collect();
+            let asked = !targets.are_the_users_choice();
             match &targets.chosen {
+                _ if asked => {
+                    assert!(
+                        self.user.surprised || names.is_empty(),
+                        "{what}: asked about {names:?} for no reason"
+                    );
+                    assert!(!targets.why().is_empty());
+                    if targets.chosen != Chosen::Marks {
+                        self.user.at = files.first().cloned();
+                        self.files.accept_cursor();
+                    }
+                    self.user.marked.clear();
+                }
                 Chosen::Marks => {
-                    let unknown = names.iter().find(|name| !self.user.marked.contains(*name));
+                    let unknown = files
+                        .iter()
+                        .find(|(name, file)| self.user.marked.get(name) != Some(file));
                     assert_eq!(unknown, None, "{what}: deleted unasked, not marked");
                     // That was for all of them; the next one is not.
                     self.user.marked.clear();
@@ -740,49 +1067,215 @@ mod tests {
                         self.user.marked
                     );
                     assert_eq!(
-                        names.first(),
+                        files.first(),
                         self.user.at.as_ref(),
                         "{what}: deleted unasked, not pointed at"
                     );
                 }
                 Chosen::Cursor => {}
-                Chosen::ByItself { .. } => {
-                    assert!(
-                        self.user.surprised || names.is_empty(),
-                        "{what}: asked about {names:?} for no reason"
-                    );
-                    assert!(!targets.why().is_empty());
-                    self.user.at = names.first().cloned();
-                    self.user.marked.clear();
-                    self.files.accept_cursor();
-                }
+                Chosen::ByItself { .. } => unreachable!("asked"),
             }
             // The next one the user sees, and expects the cursor on.
+            self.files.expect_next();
             let shown: Vec<String> = (0..self.files.display_rows_count())
                 .filter_map(|row| self.files.display_row_name(row))
                 .collect();
-            if let Some(at) = &self.user.at
+            if let Some((at, _)) = &self.user.at
                 && names.contains(at)
                 && let Some(row) = shown.iter().position(|name| name == at)
             {
                 let stays = |name: &&String| !names.contains(name) && !self.own.contains(name);
                 let after = shown[row..].iter().find(stays);
-                self.user.at = after
-                    .or_else(|| shown[..row].iter().rev().find(stays))
-                    .cloned();
+                let next = after.or_else(|| shown[..row].iter().rev().find(stays));
+                // Which file the panel shows there: it was read before.
+                self.user.at = next.map(|name| (name.clone(), self.shown[name]));
             }
-            for name in names {
+            for (name, file) in files {
+                // Another one by now: the job is not queued.
+                if self.disk.get(&name).is_some_and(|now| *now != file) {
+                    self.user.surprised = true;
+                    continue;
+                }
                 self.disk.remove(&name);
                 self.user.marked.remove(&name);
                 self.own.push(name);
             }
         }
 
+        /// Commands that mark or unmark whatever fits, and nothing does.
+        fn mark_nothing(&mut self) {
+            let mask = duet_search::NameMask::parse("*.tmp", false).unwrap();
+            assert_eq!(self.files.select_by_mask(&mask, true), 0);
+            assert_eq!(self.files.unselect_by_mask(&mask, true), 0);
+            self.files.select_same_extension();
+            self.files.unselect_same_extension();
+            if self.files.model().selection().is_empty() {
+                self.files.deselect_all();
+            }
+        }
+
+        /// The tab is closed and opened again, or duplicated: marks do not
+        /// come along. `restart`: with only what the session file keeps.
+        fn reopen(&mut self, restart: bool) {
+            let unchosen = if restart {
+                Unchosen::from_session(self.files.unchosen.moved_from())
+            } else {
+                self.files.unchosen()
+            };
+            let mut files = FileTableDelegate::new(DirectoryModel::new());
+            files.set_has_parent_row(true);
+            files.next_cursor =
+                super::super::NextCursor::restored(self.files.cursor_entry_name(), unchosen);
+            if restart {
+                let mut model = DirectoryModel::new();
+                for entry in entries(&self.disk) {
+                    model.entries_mut().push(&entry.name, &entry.metadata);
+                }
+                let sort = model.sort_options();
+                model.set_sort_options(sort);
+                files.set_model(model);
+            } else {
+                // A live refresh can come before the first listing.
+                files.set_loading(true);
+                reread(&mut files, &self.disk, true, &[]);
+            }
+            files.set_loading(false);
+            self.files = files;
+            self.shown = self.disk.clone();
+            self.user.marked.clear();
+            // The session file does not say which file it was.
+            if restart
+                && let Some((name, file)) = &mut self.user.at
+                && let Some(now) = self.disk.get(name)
+            {
+                *file = *now;
+            }
+            // Asking once more than needed is fine here.
+            self.user.surprised = true;
+            self.own.clear();
+        }
+
+        fn first_reading(&mut self, how: Between, keep_marks: bool) {
+            if how != Between::Reopened {
+                self.user.surprised |= !keep_marks;
+                self.reread(keep_marks);
+            }
+            match how {
+                Between::Reread => {}
+                Between::MarkedNothing => self.mark_nothing(),
+                Between::Reopened | Between::ThenReopened => self.reopen(false),
+                Between::ThenRestarted => self.reopen(true),
+            }
+        }
+
         fn reread(&mut self, keep_marks: bool) {
             reread(&mut self.files, &self.disk, keep_marks, &self.own);
+            self.shown = self.disk.clone();
             self.own.clear();
         }
     }
+
+    /// A file that takes the place of the one the user chose, under its name,
+    /// is not that one.
+    #[test]
+    fn a_replaced_file_is_not_the_one_that_was_chosen() {
+        let with = |file: u64| {
+            let mut disk = set(&["a", "b", "c"]);
+            disk.insert("b".into(), file);
+            disk
+        };
+        let mut files = delegate(&["a", "b", "c"]);
+        assert!(files.select_row_by_name("b"));
+        reread(&mut files, &with(1), true, &[]);
+        assert!(files.file_targets().are_the_users_choice());
+        reread(&mut files, &with(2), true, &[]);
+        let why = ["\u{201c}b\u{201d} was replaced since the cursor was put on it."];
+        assert_eq!(files.file_targets().why(), why);
+        reread(&mut files, &with(2), true, &[]);
+        assert_eq!(files.file_targets().why(), why, "still the other one");
+        assert!(files.select_row_by_name("a"));
+        assert!(files.select_row_by_name("b"));
+        assert!(files.file_targets().are_the_users_choice(), "pointed at");
+
+        // Gone for a while, and then another one.
+        reread(&mut files, &set(&["a", "c"]), true, &[]);
+        reread(&mut files, &with(3), true, &[]);
+        assert_eq!(files.cursor_entry_name().as_deref(), Some("b"));
+        assert_eq!(files.file_targets().why(), why);
+
+        // Marked files.
+        mark(&mut files, &["b", "c"]);
+        assert!(files.select_row_by_name("a"));
+        reread(&mut files, &with(4), true, &[]);
+        let marked = files.file_targets();
+        assert_eq!(marked.names(), ["b", "c"]);
+        assert!(!marked.are_the_users_choice());
+        assert_eq!(
+            marked.why(),
+            ["\u{201c}b\u{201d} was replaced since it was marked."]
+        );
+        // The cursor says nothing about marks; marking it again does.
+        assert!(files.select_row_by_name("c"));
+        assert!(!files.file_targets().are_the_users_choice());
+        mark(&mut files, &["b"]);
+        assert!(files.file_targets().are_the_users_choice(), "c is left");
+        mark(&mut files, &["b"]);
+        assert!(files.file_targets().are_the_users_choice());
+        reread(&mut files, &set(&["a", "b", "c"]), true, &[]);
+        let both = files.file_targets();
+        assert_eq!(
+            both.why(),
+            ["\u{201c}b\u{201d} was replaced since it was marked."]
+        );
+    }
+
+    /// The panel may be read again before the job has taken the file away,
+    /// and the next one can be gone by then.
+    #[test]
+    fn the_next_file_is_the_one_seen_at_the_key_press() {
+        let mut files = delegate(&["a", "b", "c", "d"]);
+        assert!(files.select_row_by_name("b"));
+        files.expect_next();
+        let own = ["b".to_string()];
+        reread(&mut files, &set(&["a", "b", "d"]), true, &own);
+        assert_eq!(files.cursor_entry_name().as_deref(), Some("b"));
+        reread(&mut files, &set(&["a", "d"]), true, &own);
+        assert_eq!(files.cursor_entry_name().as_deref(), Some("d"));
+        assert_eq!(
+            files.file_targets().why(),
+            ["\u{201c}c\u{201d} is gone, so the cursor moved to this file."]
+        );
+        // Without a file in between it is expected there.
+        let mut files = delegate(&["a", "b", "d"]);
+        assert!(files.select_row_by_name("b"));
+        files.expect_next();
+        reread(&mut files, &set(&["a", "b", "d"]), true, &own);
+        reread(&mut files, &set(&["a", "d"]), true, &own);
+        assert_eq!(chosen(&files), (vec!["d".into()], Chosen::Cursor));
+    }
+
+    /// What happens between the first change on disk and the F8 after it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Between {
+        /// The panel reads the folder again.
+        Reread,
+        /// And a command marks nothing.
+        MarkedNothing,
+        /// The tab was closed before the change, and is opened again.
+        Reopened,
+        /// The tab is duplicated, or closed and opened again, after it.
+        ThenReopened,
+        /// Duet is started again after it.
+        ThenRestarted,
+    }
+
+    const HOW: [Between; 5] = [
+        Between::Reread,
+        Between::MarkedNothing,
+        Between::Reopened,
+        Between::ThenReopened,
+        Between::ThenRestarted,
+    ];
 
     const NAMES: [&str; 6] = ["a1", "b1", "c1", "d2", "e2", "f2"];
 
@@ -800,19 +1293,19 @@ mod tests {
             for filter in [None, Some("2")] {
                 for (f8_first, keep) in [(false, true), (false, false), (true, true), (true, false)]
                 {
-                    for one in first {
+                    for (one, how) in first.iter().flat_map(|one| HOW.map(|how| (one, how))) {
                         for two in second {
                             let what = format!(
                                 "marks {marks:?}, cursor {cursor}, filter {filter:?}, F8 first \
-                                 {f8_first}, marks kept {keep}, (gone, new) {one:?}, then {two:?}"
+                                 {f8_first}, marks kept {keep}, (gone, new) {one:?}, {how:?}, then \
+                                 {two:?}"
                             );
                             let mut run = Run::new(marks, cursor, filter, what);
                             if f8_first {
                                 run.f8();
                             }
                             run.elsewhere(one);
-                            run.user.surprised |= !keep;
-                            run.reread(keep);
+                            run.first_reading(how, keep);
                             run.f8();
                             run.elsewhere(two);
                             run.reread(true);
@@ -835,12 +1328,16 @@ mod tests {
             (vec!["a1", "b1"], None),
             (vec!["c1", "d2"], None),
             (NAMES.to_vec(), Some("new")),
+            // Replaced.
+            (vec!["c1"], Some("c1")),
+            (vec!["b1"], Some("b1")),
         ]);
         let second = [
             (vec![], None),
             (vec!["d2"], None),
             (vec!["c1", "e2"], None),
             (vec![], Some("c1")),
+            (vec!["d2"], Some("d2")),
         ];
         let marks: [&[&str]; 4] = [&[], &["b1"], &["a1", "b1", "c1"], &["b1", "e2"]];
         std::thread::scope(|threads| {
@@ -860,6 +1357,7 @@ mod tests {
             elsewhere.push((vec![one], None));
             elsewhere.push((vec![], Some(one)));
             elsewhere.push((vec![one], Some("a2")));
+            elsewhere.push((vec![one], Some(one)));
             for &other in &NAMES[i + 1..] {
                 elsewhere.push((vec![one, other], None));
             }

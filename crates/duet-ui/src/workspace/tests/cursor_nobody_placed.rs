@@ -196,7 +196,8 @@ fn a_confirmed_file_keeps_the_cursor(cx: &mut TestAppContext) {
 }
 
 /// The file comes back, as when a program saves by deleting and writing
-/// anew: the cursor goes back to it, though others went in the meantime.
+/// anew: the cursor goes back to it, though others went in the meantime. It
+/// is another file all the same; one that was only away is not.
 #[gpui::test]
 fn the_cursor_returns_to_a_file_that_comes_back(cx: &mut TestAppContext) {
     with_no_confirmation(cx, |workspace, vcx| {
@@ -210,7 +211,21 @@ fn the_cursor_returns_to_a_file_that_comes_back(cx: &mut TestAppContext) {
         assert_eq!(cursor_of(vcx, &table).as_deref(), Some("e"));
         std::fs::write(dir.path().join("c"), "c").unwrap();
         wait_for_cursor(vcx, &table, "c");
-        f8_deletes(&workspace, vcx, &table, dir.path(), "c");
+        f8_asks(&workspace, vcx, &table, dir.path(), "c");
+        vcx.simulate_keystrokes("f8");
+        assert_eq!(
+            why(&workspace, vcx),
+            ["\u{201c}c\u{201d} was replaced since the cursor was put on it."]
+        );
+        vcx.simulate_keystrokes("escape");
+
+        table.update(vcx, |t, cx| t.select_file_by_name("e", cx));
+        let elsewhere = tempfile::tempdir_in(dir.path().parent().unwrap()).unwrap();
+        std::fs::rename(dir.path().join("e"), elsewhere.path().join("e")).unwrap();
+        wait_for_cursor(vcx, &table, "f");
+        std::fs::rename(elsewhere.path().join("e"), dir.path().join("e")).unwrap();
+        wait_for_cursor(vcx, &table, "e");
+        f8_deletes(&workspace, vcx, &table, dir.path(), "e");
     });
 }
 
@@ -450,7 +465,7 @@ fn a_flat_listing_asks_as_well(cx: &mut TestAppContext) {
         std::fs::write(sub.join("d"), "d").unwrap();
         vcx.simulate_keystrokes("f2");
         walked(vcx, &table);
-        f8_deletes(&workspace, vcx, &table, dir.path(), "sub/d");
+        f8_asks(&workspace, vcx, &table, dir.path(), "sub/d");
         settle(vcx);
 
         let found = ["sub/e", "sub/f", "sub/g", "sub/h"].map(|name| {
@@ -702,5 +717,153 @@ fn lost_marks_in_a_flat_listing_ask_as_well(cx: &mut TestAppContext) {
         vcx.simulate_keystrokes("f2");
         wait_until(vcx, |vcx| table_names(vcx, &table) == ["sub/f"]);
         f8_asks(&workspace, vcx, &table, dir.path(), "sub/f");
+    });
+}
+
+/// F8, Enter, F8, Enter before the panel has followed: the second Enter was
+/// meant for a dialog that does not open, not for the folder.
+#[gpui::test]
+fn enter_after_a_refused_f8_opens_nothing(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let table = at(&workspace, vcx, dir.path(), "sub");
+        workspace.update_in(vcx, |ws, window, cx| {
+            assert!(!ws.enter_is_early(window, cx));
+            // As if a delete of it were being planned.
+            let shown = ShownThen::of(ws, &table, window, cx);
+            ws.starting_deletes.push(StartingDelete {
+                seq: u64::MAX,
+                targets: vec![crate::file_table::local_vpath(&sub).unwrap()],
+                shown,
+                cancel: duet_ops::CancelToken::new(),
+            });
+        });
+        let here = |vcx: &mut VisualTestContext| {
+            table.read_with(vcx, |t, _| *t.location() == dir.path().to_path_buf())
+        };
+        told(&workspace, vcx);
+        vcx.simulate_keystrokes("f8 enter");
+        assert_eq!(
+            told(&workspace, vcx),
+            ["\u{201c}sub\u{201d} is already being deleted or moved; nothing was done."]
+        );
+        assert!(here(vcx), "opened");
+        vcx.executor().advance_clock(Duration::from_millis(310));
+        vcx.simulate_keystrokes("enter");
+        wait_until(vcx, |vcx| !here(vcx));
+    });
+}
+
+/// Some of the marked files are on their way out: said, and the others go.
+#[gpui::test]
+fn f8_says_that_some_marked_files_are_on_their_way_out(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "a");
+        told(&workspace, vcx);
+        vcx.simulate_keystrokes("insert insert");
+        // One turn: the first is still being planned.
+        workspace.update_in(vcx, |ws, window, cx| {
+            ws.open_delete_dialog(false, window, cx);
+            table.update(cx, |t, cx| {
+                t.state()
+                    .update(cx, |state, _| state.delegate_mut().select_all());
+            });
+            ws.open_delete_dialog(false, window, cx);
+        });
+        assert_eq!(
+            told(&workspace, vcx),
+            ["2 of 8 marked items are already being deleted or moved."]
+        );
+        wait_until_live(vcx, |vcx| table_names(vcx, &table).is_empty());
+    });
+}
+
+/// The active tab of the left panel after `change`, listed, with the
+/// keyboard.
+pub(super) fn after_tab_change(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+    change: impl FnOnce(&mut Panel, &mut Window, &mut Context<Panel>),
+) -> Entity<FileTable> {
+    let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+    panel.update_in(vcx, change);
+    let table = left_active_table(workspace, vcx);
+    wait_until(vcx, |vcx| {
+        table.read_with(vcx, |t, cx| {
+            !t.state().read(cx).delegate().awaiting_listing()
+        })
+    });
+    vcx.update(|window, cx| {
+        let focus = panel.read(cx).active_focus_handle(cx);
+        window.focus(&focus);
+    });
+    table
+}
+
+/// A tab closed on a file that is gone when it is opened again starts on
+/// the first file: nobody chose that one.
+#[gpui::test]
+fn a_reopened_tab_asks_when_its_file_is_gone(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        at(&workspace, vcx, dir.path(), "d");
+        let copy = after_tab_change(&workspace, vcx, |p, window, cx| {
+            p.duplicate_active(window, cx);
+        });
+        assert!(!by_itself(vcx, &copy), "the file it was on is there");
+        after_tab_change(&workspace, vcx, |p, window, cx| p.close_active(window, cx));
+        std::fs::remove_file(dir.path().join("d")).unwrap();
+        let again = after_tab_change(&workspace, vcx, |p, window, cx| {
+            p.reopen_closed(window, cx);
+        });
+        f8_asks(&workspace, vcx, &again, dir.path(), "a");
+        vcx.simulate_keystrokes("down up");
+        f8_deletes(&workspace, vcx, &again, dir.path(), "a");
+    });
+}
+
+/// What the user did not choose in a tab they did not choose in its copy,
+/// nor after a restart.
+#[gpui::test]
+fn a_copy_of_a_tab_asks_as_the_tab_does(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "b");
+        deleted_elsewhere(vcx, &table, dir.path(), "b");
+        let saved = workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).snapshot(cx));
+        assert_eq!(saved.tabs[0].cursor_name.as_deref(), Some("c"));
+        assert_eq!(saved.tabs[0].cursor_moved_from.as_deref(), Some("b"));
+        let copy = after_tab_change(&workspace, vcx, |p, window, cx| {
+            p.duplicate_active(window, cx);
+        });
+        assert!(copy != table);
+        f8_asks(&workspace, vcx, &copy, dir.path(), "c");
+    });
+}
+
+/// Num + with a mask that nothing matches chooses nothing.
+#[gpui::test]
+fn a_mask_that_matches_nothing_chooses_nothing(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "b");
+        deleted_elsewhere(vcx, &table, dir.path(), "b");
+        let apply = |vcx: &mut VisualTestContext, mask: &str| {
+            let mask = duet_search::NameMask::parse(mask, false).unwrap();
+            let mut result = table.update(vcx, |t, cx| t.apply_mask(mask, false, true, cx));
+            let mut changed = None;
+            wait_until(vcx, |_| {
+                changed = result.try_recv().ok().flatten();
+                changed.is_some()
+            });
+            changed
+        };
+        assert_eq!(apply(vcx, "*.tmp"), Some(0));
+        f8_asks(&workspace, vcx, &table, dir.path(), "c");
+        assert_eq!(apply(vcx, "g*"), Some(1));
+        assert!(!by_itself(vcx, &table));
     });
 }
