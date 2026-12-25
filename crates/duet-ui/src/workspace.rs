@@ -5,6 +5,7 @@
 //! end, and a function-key bar, all themed by [`crate::theme_controller`].
 
 mod file_keys;
+mod paste;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -18,7 +19,7 @@ use duet_commands::palette::PaletteIndex;
 use duet_commands::{CommandId, CommandRegistry, register_builtin_commands};
 use duet_config::{HotlistEntry, SessionTab};
 use duet_ops::{
-    CancelToken, ConflictPolicy, ConflictResolver, JobEvent, JobId, JobKind, JobOutcome, JobReport,
+    ConflictPolicy, ConflictResolver, JobEvent, JobId, JobKind, JobOutcome, JobReport,
     JournalReader, MountScan, PlanOptions, ProgressSnapshot, QueueManager, RecoveryReport,
     list_trash_with_mounts, plan_copy, plan_move,
 };
@@ -61,6 +62,7 @@ use crate::copy_move_dialog::{ConflictChoice, CopyMoveDialogState, bind_copy_mov
 use crate::delete_dialog::{
     DeleteDialogState, DeleteStart, ENTER_HELD, Known, Listed, bind_delete_dialog_keys,
 };
+use crate::dialog_job::Plans;
 use crate::drive_menu::{
     DriveAction, DriveBackend, DriveMenu, DriveMenuEvent, bind_drive_menu_keys,
 };
@@ -1209,6 +1211,9 @@ pub struct Workspace {
     /// ([`Self::close_copy_move_dialog`]) restores focus immediately and
     /// never touches this field.
     pending_focus_restore: Option<FocusHandle>,
+    /// `pending_focus_restore` is for later: something lay over the dialog
+    /// that closed.
+    pub(crate) focus_restore_waits: bool,
     /// `true` when a T-5.2.1 copy/move job has finished since the last
     /// render and both panels need to re-list their current directory to
     /// reflect what it actually did on disk -- same "no live `Window`"
@@ -1340,6 +1345,14 @@ pub struct Workspace {
     /// Deletes Esc can still stop. They hold up no key: the next F8 need
     /// not wait for the last one's plan.
     starting_deletes: Vec<StartingDelete>,
+    /// Pastes Esc can still stop: see [`paste`].
+    starting_pastes: Vec<paste::StartingPaste>,
+    /// What the notice about them says, while there is one.
+    paste_notice: Option<String>,
+    /// Cuts that were pasted while another program had the focus: they may
+    /// still be on the clipboard, and are not pasted again.
+    pasted_cuts: Vec<duet_platform::clipboard::FileClipboard>,
+    _activation_watch: gpui::Subscription,
     /// See [`GoingFiles`].
     files_going: Vec<GoingFiles>,
     /// F8 opened no dialog and said why. The Enter for that dialog may be on
@@ -1619,6 +1632,8 @@ pub struct Workspace {
 pub(crate) enum NoticeLevel {
     Success,
     Warning,
+    /// Stays until dismissed, as an error does.
+    WarningThatStays,
     Error,
 }
 
@@ -2121,6 +2136,7 @@ impl Workspace {
             crumbs: Default::default(),
             pending_theme_notice: None,
             pending_focus_restore: None,
+            focus_restore_waits: false,
             pending_panel_refresh: false,
             pending_refresh_keeps_selection: false,
             restore_selection_after_operation,
@@ -2150,6 +2166,11 @@ impl Workspace {
             told: Vec::new(),
             preparing_dialog: None,
             starting_deletes: Vec::new(),
+            starting_pastes: Vec::new(),
+            paste_notice: None,
+            pasted_cuts: Vec::new(),
+            _activation_watch: cx
+                .observe_window_activation(window, Self::take_pasted_cuts_off_the_clipboard),
             files_going: Vec::new(),
             enter_held_until: None,
             dialogs_prepared: 0,
@@ -2901,6 +2922,7 @@ impl Workspace {
         }
         let count = paths.len();
         clipboard::write_files(cx, paths, cut);
+        self.pasted_cuts.clear();
         let what = if count == 1 {
             "1 item".to_string()
         } else {
@@ -2996,6 +3018,13 @@ impl Workspace {
             window.push_notification(toast::info("The clipboard holds no files."), cx);
             return;
         };
+        if self.pasted_cuts.contains(&files) {
+            let message = "These files were cut and pasted already; nothing more was done.";
+            #[cfg(test)]
+            self.told.push(message.to_string());
+            window.push_notification(toast::info(message), cx);
+            return;
+        }
         let Ok(dest) = crate::file_table::local_vpath(&dest_dir) else {
             window.push_notification(
                 toast::warning("Files can\u{2019}t be pasted here: the folder\u{2019}s path isn\u{2019}t valid UTF-8. Rename the folder first."),
@@ -3018,73 +3047,7 @@ impl Workspace {
         } else {
             JobKind::Copy
         };
-        self.enqueue_transfer(kind, sources, dest, cx);
-        if files.cut {
-            clipboard::clear(cx);
-            cx.notify();
-        }
-    }
-
-    /// Plans `kind` for `sources` into `dest` off the UI thread and
-    /// queues it -- the copy/move dialog's own confirm path, minus the
-    /// dialog. Failures come back as a toast.
-    fn enqueue_transfer(
-        &mut self,
-        kind: JobKind,
-        sources: Vec<VPath>,
-        dest: VPath,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(state_dir) = self.state_dir.clone() else {
-            self.push_pending_notice(NoticeLevel::Error, crate::dialog_job::NO_STATE_DIR, cx);
-            return;
-        };
-        let options = PlanOptions {
-            default_conflict: ConflictPolicy::Skip,
-            ..PlanOptions::default()
-        };
-        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let queue = self.queue.clone();
-        let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-        self.tokio_handle.spawn(async move {
-            let cancel = CancelToken::new();
-            let plan = match kind {
-                JobKind::Move => plan_move(fs.as_ref(), &sources, &dest, options, &cancel).await,
-                _ => plan_copy(fs.as_ref(), &sources, &dest, options, &cancel).await,
-            };
-            let outcome = match plan {
-                Ok(plan) => {
-                    queue.enqueue(
-                        kind,
-                        plan,
-                        0,
-                        fs,
-                        state_dir,
-                        crate::copy_move_dialog::JOB_CONCURRENCY,
-                        Some(conflict_resolver),
-                    );
-                    Ok(())
-                }
-                Err(err) => Err(crate::copy_move_dialog::describe_planner_error(&err)),
-            };
-            let _ = tx.send(outcome);
-        });
-        cx.spawn(async move |this, cx| {
-            let outcome = rx.await.unwrap_or_else(|_| {
-                Err("the operation couldn\u{2019}t be started. Try again.".to_string())
-            });
-            if let Err(message) = outcome {
-                let _ = this.update(cx, |this, cx| {
-                    this.push_pending_notice(
-                        NoticeLevel::Error,
-                        format!("Couldn't paste: {message}"),
-                        cx,
-                    );
-                });
-            }
-        })
-        .detach();
+        self.start_paste(kind, files, sources, dest, window, cx);
     }
 
     /// T-5.3.4: the files "Open"/"Open With" act on in the focused
@@ -4068,6 +4031,7 @@ impl Workspace {
             // It may be the dialog itself that is closing it.
             let workspace = cx.entity();
             cx.defer(move |cx| {
+                dialog.update(cx, |dialog, _| dialog.planning().end());
                 if dialog.read(cx).kind() == JobKind::Move {
                     workspace.update(cx, |this, cx| this.nothing_goes(cx));
                 }
@@ -4347,14 +4311,15 @@ impl Workspace {
             self.push_pending_notice(NoticeLevel::Error, crate::dialog_job::NO_STATE_DIR, cx);
             return;
         };
-        let cancel = duet_ops::CancelToken::new();
+        let handover = crate::dialog_job::Handover::new();
         self.dialogs_prepared += 1;
         let seq = self.dialogs_prepared;
         self.starting_deletes.push(StartingDelete {
             seq,
             targets: delete.targets.clone(),
             shown: shown.clone(),
-            cancel: cancel.clone(),
+            _quit: handover.given_up_at_quit(cx),
+            handover: handover.clone(),
         });
         let rx = crate::delete_dialog::spawn_delete_job(
             &self.tokio_handle,
@@ -4371,8 +4336,9 @@ impl Workspace {
             },
             self.queue.clone(),
             state_dir,
-            cancel,
+            handover,
         );
+        let queue = self.queue.clone();
         let workspace = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -4382,23 +4348,19 @@ impl Workspace {
                         let before = this.starting_deletes.len();
                         this.starting_deletes.retain(|delete| delete.seq != seq);
                         let given_up = this.starting_deletes.len() == before;
-                        // Esc can come after the job had started.
-                        if given_up && !matches!(started, Ok(Ok(DeleteStart::Enqueued(_)))) {
-                            this.push_pending_notice(
-                                NoticeLevel::Warning,
-                                "Delete cancelled; nothing was deleted.",
-                                cx,
-                            );
+                        // Esc came after the job was handed over.
+                        if let (true, Ok(Ok(DeleteStart::Enqueued(job)))) = (given_up, &started) {
+                            let (level, message) = crate::dialog_job::stop_late(&queue, *job)
+                                .unwrap_or((NoticeLevel::Warning, file_keys::DELETE_CANCELLED));
+                            this.push_pending_notice(level, message, cx);
                         }
                         given_up
                     })
                     .unwrap_or(true);
+                if given_up {
+                    return;
+                }
                 let outcome = match started {
-                    Ok(Ok(DeleteStart::WriteProtected { .. } | DeleteStart::Replaced(_)))
-                        if given_up =>
-                    {
-                        return;
-                    }
                     Ok(Ok(DeleteStart::WriteProtected {
                         plan,
                         paths,
@@ -4421,7 +4383,6 @@ impl Workspace {
                         });
                         return;
                     }
-                    // `give_up_preparing` has seen to it.
                     Ok(Ok(DeleteStart::Cancelled)) => return,
                     Ok(Ok(DeleteStart::Enqueued(job))) => {
                         let _ = workspace.update(cx, |this: &mut Workspace, cx| {
@@ -4479,7 +4440,7 @@ impl Workspace {
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
     /// `Window`.
     pub(crate) fn close_delete_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.delete_dialog = None;
+        give_up_planning(self.delete_dialog.take(), cx);
         self.nothing_goes(cx);
         if let Some(handle) = self.delete_dialog_previous_focus.take() {
             window.focus(&handle);
@@ -4881,7 +4842,7 @@ impl Workspace {
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
     /// `Window`.
     pub(crate) fn close_mkdir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mkdir_dialog = None;
+        give_up_planning(self.mkdir_dialog.take(), cx);
         if let Some(handle) = self.mkdir_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -4954,7 +4915,7 @@ impl Workspace {
     }
 
     pub(crate) fn close_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.rename_dialog = None;
+        give_up_planning(self.rename_dialog.take(), cx);
         if let Some(handle) = self.rename_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -5042,7 +5003,7 @@ impl Workspace {
     }
 
     pub(crate) fn close_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.link_dialog = None;
+        give_up_planning(self.link_dialog.take(), cx);
         if let Some(handle) = self.link_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -5249,7 +5210,7 @@ impl Workspace {
     }
 
     pub(crate) fn close_attributes_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.attributes_dialog = None;
+        give_up_planning(self.attributes_dialog.take(), cx);
         if let Some(handle) = self.attributes_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -5931,7 +5892,7 @@ impl Workspace {
     /// Mirrors `close_delete_dialog` exactly -- always has a live
     /// `Window`.
     pub(crate) fn close_job_report_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.job_report_dialog = None;
+        give_up_planning(self.job_report_dialog.take(), cx);
         if let Some(handle) = self.job_report_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -6539,7 +6500,11 @@ impl Render for Workspace {
         // notice queue below on general principle (restoring focus first
         // reads more naturally than the other order), though the two are
         // otherwise independent.
-        if let Some(handle) = self.pending_focus_restore.take() {
+        // What had opened over the dialog keeps the keyboard until it closes.
+        let covered =
+            self.focus_restore_waits && (self.a_dialog_is_open() || self.an_overlay_is_open());
+        if !covered && let Some(handle) = self.pending_focus_restore.take() {
+            self.focus_restore_waits = false;
             window.focus(&handle);
         }
 
@@ -6569,6 +6534,7 @@ impl Render for Workspace {
             let toast = match notice.level {
                 NoticeLevel::Success => toast::success(notice.message),
                 NoticeLevel::Warning => toast::warning(notice.message),
+                NoticeLevel::WarningThatStays => toast::warning_that_stays(notice.message),
                 NoticeLevel::Error => toast::error(notice.message),
             };
             window.push_notification(toast, cx);
@@ -6771,6 +6737,14 @@ impl Render for Workspace {
                 cx.listener(|this, _: &file_table::QuickSearchCancel, _window, cx| {
                     if this.give_up_preparing(cx) {
                         cx.stop_propagation();
+                    }
+                }),
+            )
+            // Where the panel's Esc has nothing else to do.
+            .on_action(
+                cx.listener(|this, _: &file_table::QuickSearchCancel, window, cx| {
+                    if !this.give_up_pastes(window, cx) {
+                        window.clear_notifications(cx);
                     }
                 }),
             )
@@ -7156,6 +7130,14 @@ fn copy_move_dialog_overlay(
                     this.close_copy_move_dialog(window, cx);
                 })),
         )
+}
+
+/// A dialog that is closed gives up the job it is preparing, before anything
+/// else happens. It may be the dialog itself that is closing it.
+fn give_up_planning<D: Plans>(dialog: Option<Entity<D>>, cx: &mut Context<Workspace>) {
+    if let Some(dialog) = dialog {
+        cx.defer(move |cx| dialog.update(cx, |dialog, _| dialog.planning().end()));
+    }
 }
 
 /// T-5.2.6's delete confirmation overlay -- same `.occlude()`-backdrop/card
@@ -8552,6 +8534,7 @@ mod tests {
     mod look_alikes;
     mod path_bar_leaves;
     mod stale_rows;
+    mod while_planning;
 
     /// Marks the calling thread as the UI thread for both guards
     /// (`duet_vfs::local` and `duet_config::guard`) until dropped.
@@ -9590,6 +9573,7 @@ mod tests {
 
     // Notices drawn over the window.
     mod notices;
+    mod pastes;
 
     #[gpui::test]
     fn dispatch_palette_command_for_a_wired_id_runs_the_real_panel_method(cx: &mut TestAppContext) {
@@ -12079,15 +12063,16 @@ mod tests {
                 .expect("cut marks for the source dir");
             assert!(marks.contains("a.txt") && marks.contains("b.txt"));
             focus_right(&workspace, vcx);
+            vcx.update(|window, _| window.activate_window());
             vcx.dispatch_action(PasteFiles);
             wait_until(vcx, |_| {
                 dst.path().join("a.txt").exists() && !src.path().join("a.txt").exists()
             });
-            assert!(
+            // Marks cleared once the move is queued.
+            wait_until(vcx, |vcx| {
                 vcx.update(|_, cx| CutMarks::names_for(cx, src.path()))
-                    .is_none(),
-                "marks cleared once the move is queued"
-            );
+                    .is_none()
+            });
             assert!(
                 vcx.update(|_, cx| clipboard::read_files(cx)).is_none(),
                 "the clipboard is emptied after a cut is pasted"

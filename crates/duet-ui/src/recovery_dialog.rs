@@ -118,7 +118,7 @@
 //! that already has enough worker threads to tolerate it, because the real
 //! off-thread dispatch is the shell layer running the *whole task* off the
 //! GPUI thread in the first place, not per-syscall isolation. Every sibling
-//! dialog's `spawn_delete_job`/`spawn_plan_and_enqueue` already does exactly
+//! dialog's `spawn_delete_job`/`start_job` already does exactly
 //! this for `Journal::open`'s own synchronous file creation.
 //!
 //! The GPUI-side continuation, though, is `window.spawn` (an
@@ -213,7 +213,7 @@ pub(crate) struct RecoveryDialogState {
     /// guards against a double-Enter/double-`D` re-entering
     /// [`Self::resume_selected`]/[`Self::discard_selected`] while a
     /// previous one is still running, same reasoning as every sibling
-    /// dialog's own `planning_in_progress`/`rerun_in_progress` guard.
+    /// dialog's own `planning` guard.
     busy: bool,
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,

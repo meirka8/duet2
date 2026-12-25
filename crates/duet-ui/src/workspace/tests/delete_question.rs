@@ -50,6 +50,7 @@ fn esc_stops_a_delete_that_would_have_to_ask(cx: &mut TestAppContext) {
         });
         assert_eq!(said, ["Delete cancelled; nothing was deleted."]);
         give_it_time(vcx, Duration::from_millis(50));
+        assert_eq!(told(&workspace, vcx), Vec::<String>::new(), "only once");
         assert_eq!(dialogs(&workspace, vcx), Vec::<&str>::new());
         assert!(free.exists() && guarded.exists());
     });

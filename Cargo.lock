@@ -1879,6 +1879,7 @@ dependencies = [
  "bitflags 2.13.2",
  "proptest",
  "serde",
+ "serde_json",
  "thiserror 2.0.20",
 ]
 

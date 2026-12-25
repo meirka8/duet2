@@ -107,7 +107,9 @@ use gpui::{
 };
 
 use crate::delete_dialog::{ENTER_HELD, hint_line};
-use crate::dialog_job::{report_job_outcome, spawn_plan_and_enqueue};
+use crate::dialog_job::{
+    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
+};
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
 use crate::flat_source::FlatSource;
 use crate::workspace::{NoticeLevel, Workspace};
@@ -199,10 +201,8 @@ pub(crate) struct AttributesDialogState {
     /// task's AC: "recursive apply runs through the operation queue, not
     /// synchronously").
     recursive: bool,
-    /// Guards against a double-Enter re-entering [`Self::confirm`] while a
-    /// previous `plan_attributes` is still running off the UI thread --
-    /// same reasoning as `CopyMoveDialogState::planning_in_progress`.
-    planning_in_progress: bool,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -239,6 +239,12 @@ struct ShownFields {
     octal: String,
     modified: String,
     accessed: String,
+}
+
+impl Plans for AttributesDialogState {
+    fn planning(&mut self) -> &mut Planning {
+        &mut self.planning
+    }
 }
 
 impl AttributesDialogState {
@@ -333,7 +339,7 @@ impl AttributesDialogState {
             modified,
             accessed,
             recursive: false,
-            planning_in_progress: false,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -448,7 +454,7 @@ impl AttributesDialogState {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::PressEnter { .. } => self.confirm(cx),
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
             InputEvent::Change => self.sync_symbolic_from_octal(window, cx),
             _ => {}
         }
@@ -462,7 +468,7 @@ impl AttributesDialogState {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::PressEnter { .. } => self.confirm(cx),
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
             InputEvent::Change => self.sync_octal_from_symbolic(window, cx),
             _ => {}
         }
@@ -474,11 +480,11 @@ impl AttributesDialogState {
         &mut self,
         _emitter: &Entity<InputState>,
         event: &InputEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let InputEvent::PressEnter { .. } = event {
-            self.confirm(cx);
+            self.confirm(window, cx);
         }
     }
 
@@ -509,6 +515,9 @@ impl AttributesDialogState {
     }
 
     fn toggle_recursive(&mut self, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         self.recursive = !self.recursive;
         cx.notify();
     }
@@ -516,6 +525,7 @@ impl AttributesDialogState {
     /// Escape: cancel without doing anything, exactly like
     /// `CopyMoveDialogState::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_attributes_dialog(window, cx);
@@ -549,8 +559,8 @@ impl AttributesDialogState {
     /// closes" precedent. `plan_attributes` would produce a valid zero-step
     /// plan for it anyway; there is simply no reason to journal a job whose
     /// every step would be a no-op.
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.planning_in_progress {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
             return;
         }
         let too_soon = self
@@ -646,14 +656,10 @@ impl AttributesDialogState {
             return;
         };
 
-        self.planning_in_progress = true;
-
         let targets = self.targets.clone();
         let recursive = self.recursive;
-        let rx = spawn_plan_and_enqueue(
-            &self.tokio_handle,
+        let work = prepare(
             JobKind::ChangeAttributes,
-            self.queue.clone(),
             state_dir,
             // A `SetMeta` step has no conflict concept today (the executor
             // never builds a `ConflictPrompt` for one), so this resolver
@@ -665,21 +671,16 @@ impl AttributesDialogState {
             self.flat.clone().map(|flat| (flat, targets.clone())),
             move |fs| async move { plan_attributes(fs.as_ref(), &targets, patch, recursive).await },
         );
-        let workspace = self.workspace.clone();
-        let this_entity = cx.entity();
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await;
-            let _ = this_entity.update(cx, |this, cx| {
-                this.planning_in_progress = false;
-                cx.notify();
-            });
-            if report_job_outcome(outcome, &workspace, cx) {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.close_attributes_dialog_deferred(cx);
-                });
-            }
-        })
-        .detach();
+        let start = JobStart {
+            tokio_handle: self.tokio_handle.clone(),
+            queue: self.queue.clone(),
+            workspace: self.workspace.clone(),
+            handover: Handover::new(),
+        };
+        let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
+            workspace.close_attributes_dialog_deferred(cx)
+        };
+        start_job(self, start, work, started, window, cx);
     }
 
     /// `Ok(None)` for a blank field or one still as `shown` ("leave it
@@ -927,6 +928,7 @@ impl Render for AttributesDialogState {
 
         div()
             .id("attributes-dialog")
+            .relative()
             .key_context("AttributesDialog")
             .flex()
             .flex_col()
@@ -944,7 +946,13 @@ impl Render for AttributesDialogState {
                     .text_color(tokens.color.statusbar_fg)
                     .child(recursive_hint),
             )
-            .child(hint_line(self.hint(), self.enter_ignored, tokens))
+            .child(hint_or_preparing(
+                hint_line(self.hint(), self.enter_ignored, tokens),
+                &self.planning,
+                "Preparing the new attributes\u{2026} (Esc cancels)",
+                tokens,
+            ))
+            .children(planning_cover(&self.planning))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleRecursiveApply, _window, cx| {
                 this.toggle_recursive(cx);
