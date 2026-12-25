@@ -613,6 +613,7 @@ was first run, and each is now pinned by the test named:
 | 67 | A scratch name was the whole name with some 45 bytes before it. | No loss: an entry with a name of more than about 205 bytes could not be copied. The name is cut now. | `executor::tests::an_entry_with_the_longest_name_is_replaced` |
 | 68 | After a failed flush a job went on replacing files on that drive, and each new copy was then taken away again as not confirmed (`CopyFile` 6b). | **Data loss** on FAT, exFAT, NTFS, FUSE and network drives: one failed flush cost every older file that was still to be replaced, 40 of 40 in the audit. (The sources stayed.) | `drives::after_a_failed_flush_nothing_more_is_replaced`, `drives::a_window_whose_content_was_not_flushed_replaces_nothing`, `drives::a_later_job_replaces_nothing_until_the_drive_is_mounted_again`, `drives::a_file_stays_where_a_folder_should_go_after_a_failed_write`, `privileged::dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replaced` |
 | 69 | A copy somebody made of a journal (`1 (copy).journal`) was read as a job of its own. | Job 1 was offered twice, and could be resumed or discarded again after it was closed. | `journal::tests::a_copy_of_a_journal_is_no_journal` |
+| 70 | A plain copy replaced up to a whole window of files (4096) before the flush of their names answered; so did the links of a copy, a move's symbolic links, and folders in the place of files. | **Data loss** on the drives of 68: one failed flush of the folder cost every older file of that window. (The sources stayed.) | `drives::after_a_failed_flush_nothing_more_is_replaced`, `drives::new_files_between_those_that_replace_one_change_nothing`, `drives::a_failed_flush_costs_one_file_that_a_folder_replaced`, `drives::a_cancel_or_pause_does_not_wait_for_everything_that_is_staged`, `drives::a_job_killed_while_a_group_is_flushed_is_gone_on_with`, `groups::tests` |
 
 ### What recovery does with a row's journal state
 
@@ -879,9 +880,17 @@ there:
   folder above is not on disk: another flush can succeed there. Where an entry is
   more than a name, a write that failed in an earlier job counts too, until the
   drive is mounted again. What was replaced before the failure and not flushed yet
-  is not covered: one file for each copy made at once in a move, and in a
-  plain copy with batched flushes up to a whole window
-  (`documentation/known_issues.md`).
+  is not covered. Where an entry is more than a name that is at most eight files,
+  or 64 MiB if that is less (a larger file is alone), for each job and drive
+  (`crates/duet-ops/src/groups.rs`). A step enters a group just before it replaces
+  something, and leaves it when its flush has answered and a failure is
+  remembered; the next group begins when all have left. The copies of a group are
+  flushed together: they wait with their content in the big window, with their
+  name in a small one, 20 ms at most for others. The copies of a move are flushed
+  one by one, and links and folders are made one after another, so there it is one
+  for each made at once. A crash in between leaves what row 6a says. New files
+  still share a flush by the thousand (`documentation/known_issues.md`; what it
+  costs: `docs/perf-baseline.md`).
 
   Not covered: the metadata applied afterwards (`SetMeta`), so a
   timestamp may be missing after a power cut; and a power cut after the

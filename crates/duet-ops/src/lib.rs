@@ -120,6 +120,7 @@ mod drives;
 mod durability;
 mod event;
 mod executor;
+mod groups;
 mod job;
 mod journal;
 mod mover;

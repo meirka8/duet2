@@ -198,6 +198,9 @@ impl SyncTarget {
     }
 }
 
+/// See [`SyncWindow::spawn_beside`].
+pub(crate) type Begins = Box<dyn Fn() + Send + Sync>;
+
 enum Message {
     /// Participants `first .. first + count` exist and are running.
     Join { first: u64, count: u64 },
@@ -216,6 +219,8 @@ enum Message {
     Leave { id: u64 },
     /// Flush what is waiting without waiting for more (the job paused).
     FlushSoon,
+    /// Flush once so many wait: more will not come before that.
+    FlushAt(usize),
 }
 
 /// Handle to one job's group-commit coordinator. Cheap to clone; the
@@ -238,12 +243,33 @@ impl SyncWindow {
         SyncWindow::spawn_with(fs, Limits::DEFAULT)
     }
 
+    /// A window of the same job with other limits, for entries only. `begins` is
+    /// called just before each of its flushes.
+    pub(crate) fn spawn_beside(
+        &self,
+        fs: Arc<dyn FileSystem>,
+        limits: Limits,
+        begins: Begins,
+    ) -> Option<SyncWindow> {
+        let (flushing, disk) = (Arc::clone(&self.flushing), Arc::default());
+        SyncWindow::start(fs, limits, flushing, disk, Some(begins))
+    }
+
     pub(crate) fn spawn_with(fs: Arc<dyn FileSystem>, limits: Limits) -> Option<SyncWindow> {
-        let handle = tokio::runtime::Handle::current();
-        let (tx, rx) = std_mpsc::channel();
-        let flushing = Arc::new(AtomicU64::new(0));
         let disk = Arc::new(DiskProgress::default());
         DiskProgress::spawn_sampler(&disk, Arc::clone(&fs));
+        SyncWindow::start(fs, limits, Arc::default(), disk, None)
+    }
+
+    fn start(
+        fs: Arc<dyn FileSystem>,
+        limits: Limits,
+        flushing: Arc<AtomicU64>,
+        disk: Arc<DiskProgress>,
+        begins: Option<Begins>,
+    ) -> Option<SyncWindow> {
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = std_mpsc::channel();
         // A thread of its own, not a task: the flush deadline must fire
         // even when every runtime worker is blocked -- a conflict prompt
         // is answered synchronously on a worker thread -- and the flush
@@ -265,6 +291,8 @@ impl SyncWindow {
             no_whole_flush: HashSet::new(),
             flushes: 0,
             flush_soon: false,
+            flush_at: None,
+            begins,
             starved: false,
             devices: HashMap::new(),
             flushing: Arc::clone(&flushing),
@@ -305,6 +333,12 @@ impl SyncWindow {
     pub(crate) fn flush_soon(&self) {
         // A dead coordinator has nothing waiting to flush.
         let _ = self.tx.send(Message::FlushSoon);
+    }
+
+    /// Nobody will park any more before those are answered that make it `count`
+    /// waiting.
+    pub(crate) fn flush_at(&self, count: usize) {
+        let _ = self.tx.send(Message::FlushAt(count));
     }
 
     /// Registers `count` copy tasks that may park in this window. Done
@@ -466,6 +500,10 @@ struct Coordinator {
     flushes: u64,
     /// Flush the window now (the job paused).
     flush_soon: bool,
+    /// Flush it when it holds so many.
+    flush_at: Option<usize>,
+    /// Called just before each flush ([`SyncWindow::spawn_beside`]).
+    begins: Option<Begins>,
     /// The window holds a staged file that got no handle: flush now, so
     /// the handles held by the rest come free.
     starved: bool,
@@ -587,11 +625,17 @@ impl Coordinator {
             // Only something already waiting is flushed early; a request
             // that arrives later starts an ordinary window.
             Message::FlushSoon => self.flush_soon = !self.window.is_empty(),
+            Message::FlushAt(count) => self.flush_at = Some(count),
         }
     }
 
     fn full(&self) -> bool {
-        self.files >= self.limits.max_files || self.bytes >= self.limits.max_bytes || self.starved
+        self.files >= self.limits.max_files
+            || self.bytes >= self.limits.max_bytes
+            || self.starved
+            || self
+                .flush_at
+                .is_some_and(|count| self.window.len() >= count)
     }
 
     fn overdue(&self) -> bool {
@@ -606,6 +650,7 @@ impl Coordinator {
 
     fn flush(&mut self) {
         self.flush_soon = false;
+        self.flush_at = None;
         self.starved = false;
         if self.window.is_empty() {
             return;
@@ -616,7 +661,10 @@ impl Coordinator {
         self.opened = None;
         // T-10.2.1 point: a window is about to be made durable, keyed by
         // its number in the job (0 for the first).
-        duet_vfs::failpoint::hit("sync_window.before_flush", self.flushes);
+        match &self.begins {
+            Some(begins) => begins(),
+            None => duet_vfs::failpoint::hit("sync_window.before_flush", self.flushes),
+        }
         self.flushes += 1;
         self.flushing.fetch_add(1, Ordering::Relaxed);
         let results = self.make_durable(&waiters);
@@ -1315,7 +1363,7 @@ impl Folders {
         self.entries.lock().unwrap().insert(at.clone(), kept);
     }
 
-    fn keep_answer(&self, at: &VPath, answer: &Result<()>) {
+    pub(crate) fn keep_answer(&self, at: &VPath, answer: &Result<()>) {
         self.keep(at, answer.as_ref().err().map(AsRef::as_ref));
     }
 }

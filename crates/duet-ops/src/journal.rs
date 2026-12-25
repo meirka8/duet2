@@ -613,6 +613,7 @@ impl Journal {
     /// # Errors
     /// As for [`Journal::append`]; `NotFound` if there is no such journal: one
     /// that began with this record could not be read.
+    #[cfg(any(test, feature = "failpoints"))]
     pub(crate) fn drive_failed(
         job_id: JobId,
         state_dir: &Path,

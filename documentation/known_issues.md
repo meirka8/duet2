@@ -179,11 +179,13 @@ drives: say in the report when a drive could not be asked.
 whole (FAT, exFAT, NTFS, FUSE, network), a new copy that can't be confirmed is
 removed again. If it had replaced an older file, that one is gone; the source is
 still there. After the first failure Duet replaces nothing more on that drive
-until it is mounted again, and says so for each file. But copies already in
-place and waiting for the flush are affected: at most one for each copy made at
-once in a move, or in a job that flushes each file; in a plain copy, which
-flushes many at once, all of that window (up to 4096 files or 64 MiB, within
-0.4 seconds).
+until it is mounted again, and says so for each file. **What can still be lost:**
+if such a drive fails while files on it are being replaced, the older versions
+of up to eight files that were being replaced at that moment can be gone; the
+new versions are still where they were copied from. To keep it at eight, files
+that replace others there are flushed in groups of eight, which makes replacing
+many small files on a USB stick slower than copying new ones
+(`docs/perf-baseline.md`).
 
 **To close this out:** keep the old file under a private name until the new one
 is confirmed. That needs a journal record, room for both, and recovery that puts

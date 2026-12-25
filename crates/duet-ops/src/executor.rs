@@ -327,6 +327,7 @@ use crate::durability::{
     folders_with_copies, settle, settle_entries,
 };
 use crate::event::{JobEvent, ProgressSnapshot};
+use crate::groups::{Groups, Member};
 use crate::job::{JobId, JobKind, JobOutcome, JobReport, StepFailure};
 use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan};
@@ -636,6 +637,10 @@ struct OwnOutputs {
     /// kernel older than the filesystem's support for it): their copies are
     /// renamed over the entry instead, still under its turn.
     no_exchange: Mutex<HashSet<u64>>,
+    /// How many entries may be given up for new ones that are not on disk yet,
+    /// and the running steps that have a place there ([`enter_group`]).
+    groups: Arc<Groups>,
+    in_group: Mutex<HashMap<u32, Member>>,
     /// Every entry this run created, by [`own_key`]: the step that
     /// created it at its planned destination. Inode numbers are not always
     /// stable (vfat and exFAT number an inode when it is loaded, so one
@@ -672,6 +677,10 @@ struct OwnOutputs {
 }
 
 impl OwnOutputs {
+    fn is_in_group(&self, step_index: u32) -> bool {
+        self.in_group.lock().unwrap().contains_key(&step_index)
+    }
+
     fn record_alternate(&self, step_index: u32, path: &VPath) {
         self.landed.lock().unwrap().insert(step_index, path.clone());
         self.journaled_landing.lock().unwrap().insert(step_index);
@@ -964,17 +973,26 @@ where
     F: FnOnce(bool) -> Fut,
     Fut: std::future::Future<Output = Result<StepAttempt>>,
 {
-    let turn = replace_turn(ctx, dest).await?;
-    if let Some(own) = owned_under(ctx, dest, &turn).await? {
-        return Err(own_output_conflict(dest, &own));
+    loop {
+        let turn = replace_turn(ctx, dest).await?;
+        if let Some(own) = owned_under(ctx, dest, &turn).await? {
+            return Err(own_output_conflict(dest, &own));
+        }
+        let occupied = !matches!(turn, Turn::Vacant);
+        if occupied && let Some(refused) = not_given_up(ctx, step_index, dest).await {
+            return Ok(refused);
+        }
+        if occupied && needs_group(ctx, step_index, dest).await {
+            drop(turn);
+            if let Some(ended) = enter_group(ctx, step_index, dest).await? {
+                return Ok(ended);
+            }
+            continue;
+        }
+        let attempt = replace(occupied).await;
+        drop(turn);
+        return attempt;
     }
-    let occupied = !matches!(turn, Turn::Vacant);
-    if occupied && let Some(refused) = not_given_up(ctx, step_index, dest).await {
-        return Ok(refused);
-    }
-    let attempt = replace(occupied).await;
-    drop(turn);
-    attempt
 }
 
 /// How a replace of `dest` ends where a write to the drive failed before: what is
@@ -993,6 +1011,65 @@ async fn not_given_up(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> O
             message: NOT_GIVEN_UP.to_string(),
         })
     })
+}
+
+/// Whether `step_index`, about to replace what is at `dest`, has to
+/// [`enter_group`] first: a failed flush may take the new entry away again, and
+/// the step has no place yet.
+async fn needs_group(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> bool {
+    let is_flushed = ctx.durable_publish || ctx.plan.options.durability != Durability::None;
+    is_flushed
+        && !ctx.own.is_in_group(step_index)
+        && match dest.parent() {
+            Some(folder) => !ctx.fs.entry_is_only_a_name(&folder).await,
+            None => false,
+        }
+}
+
+/// Waits for a place among the few that may replace something on `dest`'s drive
+/// at once ([`crate::groups`]); the step has it until its attempt ends
+/// ([`dispatch`]). Never with a replace turn held: those in the group need it.
+/// `Some`: the job was cancelled first. While it is paused nobody gets a place.
+async fn enter_group(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    dest: &VPath,
+) -> Result<Option<StepAttempt>> {
+    let folder = dest.parent().unwrap_or_else(|| dest.clone());
+    let drive = ctx.fs.device_of(&folder).await?.dev;
+    let step = ctx.plan.steps.get(step_index as usize);
+    let bytes = step.map_or(0, Step::planned_bytes);
+    let mut has_waited = false;
+    let member = loop {
+        has_waited |= ctx.control.state() != ControlState::Running;
+        if wait_out_pause(ctx).await == ControlState::Cancelled {
+            return Ok(Some(StepAttempt::Interrupted));
+        }
+        if let Some(member) = ctx.own.groups.enter(drive, bytes) {
+            break member;
+        }
+        has_waited = true;
+        // Waiting for the disk.
+        let _awaiting_sync = ActiveGuard::new(&ctx.counters.awaiting_sync);
+        ctx.own.groups.wait().await;
+    };
+    ctx.own.in_group.lock().unwrap().insert(step_index, member);
+    // Both folders must still be on their drives, as before any publish.
+    if has_waited {
+        let mut paths = vec![dest];
+        if let Some(
+            Step::CopyFile { source, .. }
+            | Step::Reflink { source, .. }
+            | Step::Rename { source, .. },
+        ) = step
+        {
+            paths.push(source);
+        }
+        ctx.guard
+            .check_paths(&*ctx.fs, &paths, Freshness::Now)
+            .await?;
+    }
+    Ok(None)
 }
 
 const NOT_GIVEN_UP: &str = "not replaced, and what was there is still there: a write to this \
@@ -1254,14 +1331,17 @@ async fn is_still_ours(ctx: &ExecutorContext, published: &VPath) -> Result<()> {
 /// run -- and is not retried, since a redo would only collide with the link
 /// just made.
 ///
-/// Nothing to do in a job that removes nothing (`durable_publish`).
+/// Otherwise (`needed` is false) it is done only for a link or folder that took
+/// the place of something else ([`enter_group`]).
 async fn flush_created(
     ctx: &ExecutorContext,
     step_index: u32,
     planned: &VPath,
     attempt: StepAttempt,
+    needed: bool,
 ) -> StepAttempt {
-    if !ctx.durable_publish || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
+    let needed = needed || ctx.own.is_in_group(step_index);
+    if !needed || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
         return attempt;
     }
     let at = ctx
@@ -1277,7 +1357,10 @@ async fn flush_created(
     let made = make_published_durable(ctx, &at).await;
     ctx.folders.published(&*ctx.fs, &at, None, &made).await;
     match made {
-        Ok(()) => attempt,
+        Ok(()) => {
+            ctx.folders.keep_answer(&at, &made);
+            attempt
+        }
         Err(e) => StepAttempt::Done(StepOutcome::Failed(StepFailure {
             step_index,
             path: Some(at.clone()),
@@ -3819,6 +3902,9 @@ async fn dispatch(
     lane: Option<&CopyLane>,
 ) -> Result<StepAttempt> {
     let attempt = dispatch_step(ctx, step_index, step, partial_name, lane).await;
+    // Flushed, and a failure remembered; or nothing was replaced. (A `Rename`
+    // step's is not flushed at all.)
+    ctx.own.in_group.lock().unwrap().remove(&step_index);
     if !matches!(attempt, Ok(StepAttempt::Done(StepOutcome::Succeeded))) {
         ctx.own.forget_alternate(step_index);
     } else if ctx.own.landed_then_came_home(step_index)
@@ -3848,7 +3934,10 @@ async fn dispatch_step(
     lane: Option<&CopyLane>,
 ) -> Result<StepAttempt> {
     match step {
-        Step::CreateDir { dest, mode } => create_dir_step(ctx, step_index, dest, *mode).await,
+        Step::CreateDir { dest, mode } => {
+            let attempt = create_dir_step(ctx, step_index, dest, *mode).await?;
+            Ok(flush_created(ctx, step_index, dest, attempt, false).await)
+        }
         Step::CopyFile {
             source,
             dest,
@@ -4272,6 +4361,13 @@ async fn replace_and_say_how(
             && let Some(refused) = not_given_up(ctx, step_index, dest).await
         {
             return Ok((refused, false));
+        }
+        if !matches!(turn, Turn::Vacant) && needs_group(ctx, step_index, dest).await {
+            drop(turn);
+            if let Some(ended) = enter_group(ctx, step_index, dest).await? {
+                return Ok((ended, false));
+            }
+            continue;
         }
         let flags = match &turn {
             Turn::Vacant => RenameFlags::NO_REPLACE,
@@ -4906,7 +5002,7 @@ async fn link_step(
         Err(e) => return Err(e),
     };
     // A move removes this name's source on the strength of this step.
-    Ok(flush_created(ctx, step_index, dest, attempt).await)
+    Ok(flush_created(ctx, step_index, dest, attempt, ctx.durable_publish).await)
 }
 
 async fn apply_link_conflict_resolution(
@@ -5174,7 +5270,9 @@ async fn symlink_step(
         }
         Err(e) => return Err(e),
     };
-    // On disk only once `settle_made_entry` says so, which a cross-device
+    let attempt = flush_created(ctx, step_index, link_path, attempt, false).await;
+    // On disk only once `settle_made_entry` says so (unless it replaced
+    // something, above), which a cross-device
     // move asks before it removes the source link (FR-OPS-01; `mover`'s
     // phase 3).
     if matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
@@ -5591,7 +5689,9 @@ fn partial_collision(partial: &VPath) -> StepOutcome {
 /// - `Batched`: the task gives its staging slot back and parks the staged
 ///   file in the job's [`SyncWindow`]; once the window's flush answers,
 ///   it renames (in a `publish` slot, see [`CopyLane`]), then parks the
-///   destination's directory and waits for the next flush. Only then is
+///   destination's directory and waits for the next flush. (A copy that
+///   replaced a file where an entry is more than a name waits in a smaller
+///   window instead: [`crate::groups`].) Only then is
 ///   the step `Succeeded`, so a `Completion` is never journaled for a
 ///   rename that is not durable. A failed flush removes the staged file
 ///   and returns the error, as a failed copy would; a cancel while
@@ -5920,6 +6020,7 @@ async fn copy_file_step(
     // durable. See this function's doc comment.
     let batched = lane.and_then(|lane| lane.participant.as_ref().map(|p| (lane, p)));
     let mut publish_slot = None;
+    let mut coming = None;
     if let Some((lane, participant)) = batched {
         // Nothing is being copied while this task waits: the slot goes to
         // the next file, and the progress estimate stops counting this
@@ -5982,6 +6083,13 @@ async fn copy_file_step(
         // T-10.2.1 crash point: the staged content is durable and not yet
         // renamed onto the destination.
         duet_vfs::failpoint::hit("copy.data_synced", u64::from(step_index));
+        // It may replace something: those that wait for a flush after they did
+        // wait for it, too, for a moment.
+        if let (Some(window), Some(folder)) = (&ctx.sync_window, dest.parent())
+            && !ctx.fs.entry_is_only_a_name(&folder).await
+        {
+            coming = ctx.own.groups.join(&ctx.fs, window);
+        }
         publish_slot = Some(
             Arc::clone(&lane.publish)
                 .acquire_owned()
@@ -6033,6 +6141,8 @@ async fn copy_file_step(
         }
     };
     drop(publish_slot);
+    // Flushed with its group, if it had to enter one.
+    let its_group = coming.filter(|_| ctx.own.is_in_group(step_index));
     if let Some((_, participant)) = batched
         && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
     {
@@ -6047,7 +6157,8 @@ async fn copy_file_step(
                     folders,
                     known: Arc::clone(&ctx.folders),
                 });
-                let durable = participant.park(target, 0, None);
+                let waits_in = its_group.as_ref().unwrap_or(participant);
+                let durable = waits_in.park(target, 0, None);
                 // T-10.2.1 crash point: renamed into place, the directory
                 // entry not yet known durable.
                 duet_vfs::failpoint::hit("copy.awaiting_entry_sync", u64::from(step_index));

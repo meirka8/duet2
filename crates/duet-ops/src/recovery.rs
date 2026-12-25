@@ -69,12 +69,14 @@
 //!    the "discard" action uses.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(any(test, feature = "failpoints"))]
 use std::path::Path;
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
 use duet_vfs::local::NeverKnownAgain;
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
+#[cfg(any(test, feature = "failpoints"))]
 use futures_util::future::BoxFuture;
 use tokio::io::AsyncReadExt;
 
@@ -83,7 +85,9 @@ use crate::conflict::ConflictPolicy;
 use crate::drives::Watched;
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
-use crate::journal::{Interrupted, Journal, RecoveryReport};
+#[cfg(any(test, feature = "failpoints"))]
+use crate::journal::Journal;
+use crate::journal::{Interrupted, RecoveryReport};
 use crate::plan::Plan;
 use crate::step::{Step, StepKind};
 
@@ -663,6 +667,7 @@ fn watched<'a>(
 }
 
 /// [`Interrupted::tell_of_drives`], for a journal that is not held.
+#[cfg(any(test, feature = "failpoints"))]
 fn tell(report: &RecoveryReport, state_dir: &Path) -> crate::drives::Tell {
     let (job_id, state_dir) = (report.job_id, state_dir.to_path_buf());
     Box::new(move |mount| {

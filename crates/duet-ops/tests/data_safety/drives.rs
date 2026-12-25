@@ -153,6 +153,8 @@ impl Faults {
     }
 }
 
+type Happens = Box<dyn FnOnce() + Send>;
+
 pub struct DriveFs {
     drive: Drive,
     faults: Arc<Faults>,
@@ -164,6 +166,8 @@ pub struct DriveFs {
     gone_too_late: Mutex<Vec<String>>,
     /// What the flush that failed was of, unless a held descriptor's.
     failed_at: Mutex<Option<VPath>>,
+    /// What happens when a file or folder with this in its path is flushed.
+    meanwhile: Mutex<Option<(&'static str, Happens)>>,
 }
 
 fn on_drive(p: &VPath) -> bool {
@@ -187,6 +191,7 @@ impl DriveFs {
             partials_stuck: false,
             gone_too_late: Mutex::default(),
             failed_at: Mutex::default(),
+            meanwhile: Mutex::default(),
         }
     }
 
@@ -212,6 +217,11 @@ impl DriveFs {
     }
 
     fn flush(&self, p: &VPath) -> VfsResult<()> {
+        let mut meanwhile = self.meanwhile.lock().unwrap();
+        if let Some((_, happens)) = meanwhile.take_if(|(of, _)| p.to_string().contains(*of)) {
+            happens();
+        }
+        drop(meanwhile);
         self.reached(Fails::Flush, p)
     }
 
@@ -388,6 +398,8 @@ impl FileSystem for DriveFs {
         LocalFs.sync(p).await
     }
     async fn sync_published(&self, p: &VPath) -> VfsResult<()> {
+        // (Long enough for every other copy to do what it may do meanwhile.)
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
         self.flush(p)?;
         LocalFs.sync_published(p).await
     }
@@ -1630,6 +1642,17 @@ fn old_and_gone(world: &World) -> (usize, usize) {
     (old, gone)
 }
 
+/// How many of them were replaced by something the report does not call done.
+fn given_up_for_nothing(world: &World, report: &JobReport) -> usize {
+    let is_lost = |i: &usize| {
+        let at = world.far().join(MARKER).join(format!("src/n{i:02}"));
+        let old = format!("the user's file {i}");
+        report.errors.iter().any(|e| e.path == Some(vp(&at)))
+            && std::fs::read(&at).ok() != Some(old.into_bytes())
+    };
+    (0..40).filter(is_lost).count()
+}
+
 const NOT_REPLACED: &str = "not replaced, and what was there is still there";
 
 /// The steps refused because a write failed before; all in the same words.
@@ -1645,19 +1668,30 @@ fn refused(report: &JobReport) -> usize {
 
 /// One flush of the drive fails while files are being replaced: from then on
 /// none is given up any more. What is gone is what had been replaced already
-/// and was still to be flushed: a job that flushes file by file has at most
-/// one of those per copy made at once.
+/// and was still to be flushed: at most one per copy made at once if each is
+/// flushed on its own, and eight if they are flushed many at once, as they are by
+/// default (new files by the thousand). Links are made one after another.
 #[test]
 fn after_a_failed_flush_nothing_more_is_replaced() {
     let mut mounted = 700_000;
-    for kind in ["copy", "move", "copied links", "move links"] {
+    let mut worst = std::collections::BTreeMap::new();
+    for (kind, durability) in [
+        ("copy", Durability::PerFile),
+        ("copy", Durability::Batched),
+        ("move", Durability::Batched),
+        ("copied links", Durability::Batched),
+        ("move links", Durability::Batched),
+    ] {
         for at_once in [1, 4] {
-            for failing in [1, 5, 8, 20, 41] {
+            // (By name: after the flushes of the content.)
+            let in_groups = kind == "copy" && durability == Durability::Batched;
+            let later = if in_groups { 40..62 } else { 41..45 };
+            for failing in [1, 2, 5, 8, 20].into_iter().chain(later) {
                 mounted += 1;
                 let world = World::with_second_device();
                 let options = PlanOptions {
                     default_conflict: ConflictPolicy::Overwrite,
-                    durability: Durability::PerFile,
+                    durability,
                     ..PlanOptions::default()
                 };
                 let plan = forty_replaced(&world, kind, mounted, options);
@@ -1673,20 +1707,36 @@ fn after_a_failed_flush_nothing_more_is_replaced() {
                 let report = run_job(fs.clone(), &world.state, JOB, job, plan, at_once);
                 let failed = fs.faults.failed.load(Ordering::SeqCst);
                 let (old, gone) = old_and_gone(&world);
-                let what = format!("{kind} {at_once} {failing}: {old} {gone} {report:?}");
-                // (Links of a copy are flushed together, at its end.)
-                assert!(failed || kind == "copied links" && failing == 41, "{what}");
-                assert!(gone <= at_once, "{what}");
-                if !kind.ends_with("links") {
-                    assert!(old > 10 && refused(&report) + at_once >= old, "{what}");
-                } else if failing == 1 {
-                    assert_eq!(old, 40, "{what}");
+                let what =
+                    format!("{kind} {durability:?} {at_once} {failing}: {old} {gone} {report:?}");
+                assert!(failed || failing > 40, "{what}");
+                // (A link that is not known to be on the drive stays there.)
+                let lost = given_up_for_nothing(&world, &report);
+                assert!(gone <= lost, "{what}");
+                // The next group had not begun.
+                if in_groups && lost > 0 {
+                    assert_eq!(refused(&report), old, "{what}");
                 }
+                let most = worst.entry((kind, durability == Durability::PerFile, at_once));
+                let most = most.or_insert(0);
+                *most = lost.max(*most);
                 assert!(refused(&report) <= old, "{what}");
+                assert!(old >= 10 || failing > 8, "{what}");
+                if durability == Durability::PerFile || kind == "move" {
+                    assert!(refused(&report) + at_once >= old, "{what}");
+                }
                 assert!(world.capture().partials().is_empty(), "{what}");
                 assert!(fs.gone_too_late.lock().unwrap().is_empty(), "{what}");
             }
         }
+    }
+    for ((kind, per_file, at_once), most) in worst {
+        let allowed = match kind {
+            "copy" if !per_file => 8..=8,
+            "copy" | "move" => 1..=at_once,
+            _ => 1..=1,
+        };
+        assert!(allowed.contains(&most), "{kind} {at_once}: {most}");
     }
 }
 
@@ -1709,6 +1759,192 @@ fn a_window_whose_content_was_not_flushed_replaces_nothing() {
         let report = run_job(fs, &world.state, JOB, JobKind::Copy, plan, at_once);
         assert_eq!(old_and_gone(&world), (40, 0), "{report:?}");
         assert!(refused(&report) >= 39, "{report:?}");
+        assert!(world.capture().partials().is_empty(), "{report:?}");
+    }
+}
+
+/// Files that replace one and new ones in the same job, whichever flush fails:
+/// no more is lost than without the new ones, and every file the report does not
+/// name is whole.
+#[test]
+fn new_files_between_those_that_replace_one_change_nothing() {
+    let mut mounted = 740_000;
+    for at_once in [1, 4] {
+        let mut most = 0;
+        for failing in (1..80).step_by(7).chain(81..130) {
+            mounted += 1;
+            let world = World::with_second_device();
+            let options = PlanOptions {
+                default_conflict: ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            };
+            for i in 0..40u64 {
+                let name = format!("src/n{i:02} is new");
+                write_file(&world.root.join(name), &crate::harness::pattern(99, 30_000));
+            }
+            let plan = forty_replaced(&world, "copy", mounted, options);
+            let drive = Drive {
+                failing: Some(failing),
+                ..Drive::sound(mounted)
+            };
+            let fs = Arc::new(DriveFs::new(drive));
+            let report = run_job(fs.clone(), &world.state, JOB, JobKind::Copy, plan, at_once);
+            let what = format!("{at_once} {failing}: {report:?}");
+            let failed = fs.faults.failed.load(Ordering::SeqCst);
+            assert_eq!(failed, !report.errors.is_empty(), "{what}");
+            most = most.max(given_up_for_nothing(&world, &report));
+            for entry in std::fs::read_dir(world.root.join("src")).unwrap() {
+                let name = entry.unwrap().file_name();
+                let at = world.far().join(MARKER).join("src").join(&name);
+                assert!(
+                    report.errors.iter().any(|e| e.path == Some(vp(&at)))
+                        || std::fs::read(&at).ok()
+                            == std::fs::read(world.root.join("src").join(&name)).ok(),
+                    "{name:?} {what}"
+                );
+            }
+            assert!(world.capture().partials().is_empty(), "{what}");
+        }
+        assert_eq!(most, 8, "{at_once} at once");
+    }
+}
+
+/// Killed while a group waits for its flush: every file is the old or the new
+/// one. A resume cannot tell an old one from a damaged copy there: it leaves it
+/// and says so.
+#[test]
+fn a_job_killed_while_a_group_is_flushed_is_gone_on_with() {
+    for step in [1, 7, 20, 40] {
+        let world = World::with_second_device();
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let mounted = 770_000 + step;
+        let plan = forty_replaced(&world, "copy", mounted, options);
+        let backend = Backend::Drive(Drive::sound(mounted));
+        let spec = ChildSpec {
+            plan,
+            kind: JobKind::Copy,
+            job_id: JOB,
+            state_dir: world.state.clone(),
+            concurrency: 4,
+            backend,
+            linger: false,
+        };
+        crash_at(&world, &spec, &format!("copy.awaiting_entry_sync@{step}"));
+        let into = world.far().join(MARKER).join("src");
+        let is_new = |i: u64| {
+            let now = std::fs::read(into.join(format!("n{i:02}"))).unwrap();
+            let new = now == crate::harness::pattern(i, 30_000);
+            assert!(new || now == format!("the user's file {i}").as_bytes());
+            new
+        };
+        assert!((0..40).filter(|i| is_new(*i)).count() > 0, "step {step}");
+        let report = world.scan(JOB).expect("a journal was written");
+        let resumed = resume(&world, backend, &report).report;
+        let resumed = resumed.expect("work was left");
+        for i in 0..40 {
+            let at = Some(vp(&into.join(format!("n{i:02}"))));
+            let is_named = resumed.skipped.iter().any(|s| Some(&s.path) == at.as_ref());
+            assert!(is_new(i) != is_named, "{i}: {resumed:?}");
+        }
+        assert!(resumed.errors.is_empty(), "{resumed:?}");
+        assert!(world.capture().partials().is_empty(), "{resumed:?}");
+    }
+}
+
+/// Folders take the place of forty files; a flush fails.
+#[test]
+fn a_failed_flush_costs_one_file_that_a_folder_replaced() {
+    for failing in [1, 2, 3, 10, 40] {
+        let world = World::with_second_device();
+        let mut steps = Vec::new();
+        for i in 0..40 {
+            let at = world.far().join(MARKER).join(format!("src/n{i:02}"));
+            write_file(&at, format!("the user's file {i}").as_bytes());
+            steps.push(duet_ops::Step::CreateDir {
+                dest: vp(&at),
+                mode: None,
+            });
+        }
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let drive = Drive {
+            failing: Some(failing),
+            ..Drive::sound(750_000 + failing)
+        };
+        let fs = Arc::new(DriveFs::new(drive));
+        let plan = Plan::new(steps, options);
+        let report = run_job(fs, &world.state, JOB, JobKind::Copy, plan, 1);
+        assert_eq!(given_up_for_nothing(&world, &report), 1, "{report:?}");
+        assert_eq!(refused(&report), old_and_gone(&world).0, "{report:?}");
+        assert!(refused(&report) >= 40 - failing as usize, "{report:?}");
+    }
+}
+
+/// Forty copies are staged and replace their files eight at a time. A cancel
+/// during the first flush leaves the others alone, and so does a pause until it ends.
+#[test]
+fn a_cancel_or_pause_does_not_wait_for_everything_that_is_staged() {
+    for cancels in [true, false] {
+        let world = World::with_second_device();
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let mounted = 760_000 + u64::from(cancels);
+        let plan = forty_replaced(&world, "copy", mounted, options);
+        let fs = DriveFs::new(Drive::sound(mounted));
+        let control = ExecutionControl::new();
+        let stops = control.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let has_stopped = Arc::clone(&stopped);
+        // (Not of its scratch file.)
+        let first = Box::new(move || {
+            match cancels {
+                true => stops.cancel(),
+                false => stops.pause(),
+            }
+            has_stopped.store(true, Ordering::SeqCst);
+        });
+        *fs.meanwhile.lock().unwrap() = Some(("src/n", first));
+        let journal = Journal::create(JobId(JOB), &world.state).unwrap();
+        let (events, _told) = tokio::sync::mpsc::unbounded_channel();
+        let report = block_on(async {
+            let job = duet_ops::execute(
+                Arc::new(fs),
+                JobId(JOB),
+                JobKind::Copy,
+                plan,
+                journal,
+                2,
+                events,
+                control.clone(),
+                None,
+            );
+            let looks = async {
+                while !stopped.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let (old, gone) = old_and_gone(&world);
+                control.resume();
+                (old, gone)
+            };
+            let (report, (old, gone)) = tokio::join!(job, looks);
+            // Those that had a place in the first group.
+            assert!(
+                (32..40).contains(&old) && gone == 0,
+                "{old} {gone} {report:?}"
+            );
+            report
+        });
+        let (old, gone) = old_and_gone(&world);
+        assert_eq!((old >= 32, gone), (cancels, 0), "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
         assert!(world.capture().partials().is_empty(), "{report:?}");
     }
 }
