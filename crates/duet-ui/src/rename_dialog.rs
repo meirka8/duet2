@@ -77,12 +77,12 @@ use std::sync::Arc;
 
 use duet_ops::{ConflictResolver, JobKind, PlanOptions, QueueManager, plan_rename_in_place};
 use duet_types::VPath;
-use duet_widgets::input::{Escape, Input, InputEvent, InputState};
+use duet_widgets::input::{Escape, InputEvent, InputState, NameField};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, div, px,
+    Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::dialog_job::{focus_at_end, report_job_outcome, spawn_plan_and_enqueue};
@@ -140,7 +140,7 @@ pub(crate) struct RenameDialogState {
     /// name or a dotfile (see the module doc comment).
     extension: Option<String>,
     /// The editable half: pre-filled with the stem only.
-    stem_input: Entity<InputState>,
+    stem_input: NameField,
     planning_in_progress: bool,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
@@ -172,13 +172,11 @@ impl RenameDialogState {
         cx: &mut Context<Self>,
     ) -> Self {
         let (stem, extension) = split_stem_extension(&original_name);
-        let stem_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(stem)
-                .placeholder("New name")
-        });
-        let _subscriptions = vec![cx.subscribe_in(&stem_input, window, Self::on_stem_event)];
-        stem_input.update(cx, |state, cx| focus_at_end(state, window, cx));
+        let stem_input = NameField::new(&stem, "New name", window, cx);
+        let _subscriptions = vec![cx.subscribe_in(stem_input.state(), window, Self::on_stem_event)];
+        stem_input
+            .state()
+            .update(cx, |state, cx| focus_at_end(state, window, cx));
 
         Self {
             source,
@@ -200,14 +198,14 @@ impl RenameDialogState {
     /// `#[cfg(test)]` block.
     #[cfg(test)]
     pub(crate) fn stem_value(&self, cx: &gpui::App) -> String {
-        self.stem_input.read(cx).value().to_string()
+        self.stem_input.value(cx)
     }
 
     /// Test-only: UAT regression check -- see
     /// `MkdirDialogState::destination_cursor_at_end`'s own doc comment.
     #[cfg(test)]
     pub(crate) fn stem_cursor_at_end(&self, cx: &gpui::App) -> bool {
-        let state = self.stem_input.read(cx);
+        let state = self.stem_input.state().read(cx);
         state.cursor() == state.value().len()
     }
 
@@ -226,9 +224,7 @@ impl RenameDialogState {
     /// simulating keystrokes.
     #[cfg(test)]
     pub(crate) fn set_stem_value(&self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.stem_input.update(cx, |state, cx| {
-            state.set_value(value.to_string(), window, cx);
-        });
+        self.stem_input.set_value(value, window, cx);
     }
 
     fn on_stem_event(
@@ -268,7 +264,7 @@ impl RenameDialogState {
             return;
         }
 
-        let stem = self.stem_input.read(cx).value().to_string();
+        let stem = self.stem_input.value(cx);
         let new_name = join_stem_extension(&stem, self.extension.as_deref());
         if new_name == self.original_name {
             let workspace = self.workspace.clone();
@@ -360,7 +356,7 @@ impl Render for RenameDialogState {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .child(div().flex_1().child(Input::new(&self.stem_input)))
+                    .child(div().flex_1().child(self.stem_input.element(cx)))
                     .when_some(suffix, |this, ext| {
                         this.child(
                             div()
