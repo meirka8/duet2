@@ -963,12 +963,20 @@ impl Panel {
                     let (sort_column, sort_ascending) = table.sort_state(cx);
                     let (sort_column, unsorted) = sort_column_to_session(sort_column);
                     let (location, cursor_name, unchosen) = t.remembered_place(cx);
-                    // From an archive the session remembers its folder.
-                    let cursor_moved_from = match &location {
-                        PanelLocation::Local(_) => unchosen.moved_from(),
-                        PanelLocation::Virtual(_) => None,
-                    };
-                    let (dir, cursor_name) = location.session_place(cursor_name);
+                    let here = location.clone();
+                    let mut place = location.session_place(cursor_name);
+                    // The format holds only paths that are valid text, and
+                    // with another one nothing would be saved.
+                    if let Some((PanelLocation::Local(above), broken)) =
+                        PanelLocation::Local(place.0.clone()).up_to_valid()
+                    {
+                        place = (above, Some(broken));
+                    }
+                    // What it says is about the folder the tab is in.
+                    let cursor_moved_from = (here == PanelLocation::Local(place.0.clone()))
+                        .then(|| unchosen.moved_from())
+                        .flatten();
+                    let (dir, cursor_name) = place;
                     let (locked, lock_dir_change) = t.lock.flags();
                     SessionTab {
                         dir,

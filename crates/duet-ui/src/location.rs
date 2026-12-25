@@ -174,6 +174,18 @@ impl PanelLocation {
         self.local_dir().is_some_and(|dir| dir.to_str().is_none())
     }
 
+    /// For a folder that [`Self::is_lossy`]: the last one on the way to it that
+    /// is not, and the entry there that leads on.
+    pub(crate) fn up_to_valid(&self) -> Option<(PanelLocation, String)> {
+        let dir = self.local_dir().filter(|_| self.is_lossy())?;
+        let broken = dir
+            .components()
+            .position(|part| part.as_os_str().to_str().is_none())?;
+        let above: PathBuf = dir.components().take(broken).collect();
+        let name = dir.components().nth(broken)?;
+        Some((above.into(), crate::entry_key::os_key(name.as_os_str())))
+    }
+
     /// `path`, typed or changed by the user where [`Self::path_text`] was
     /// shown to them: as far as it names this folder or one above it, it is
     /// about that one and not a look-alike.
@@ -760,6 +772,11 @@ mod tests {
         assert_eq!(sub.local_dir(), Some(dir.join("sub").as_path()));
         assert_eq!(sub.parent(), Some(location.clone()));
         assert_eq!(location.segments().last().unwrap().1, location);
+        let above = (
+            PathBuf::from("/tmp").into(),
+            crate::entry_key::os_key(dir.file_name().unwrap()),
+        );
+        assert_eq!(location.up_to_valid(), Some(above));
         assert_eq!(location.session_place(None), (dir, None));
     }
 

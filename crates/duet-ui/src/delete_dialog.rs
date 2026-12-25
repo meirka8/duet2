@@ -97,7 +97,7 @@ use duet_ops::{
     plan_delete, skip_write_protected, write_protected_targets,
 };
 use duet_search::FileNumbers;
-use duet_types::{FileIdentity, FileKey, VPath};
+use duet_types::{EntryKind, FileIdentity, FileKey, VPath};
 use duet_vfs::{FileSystem, ListOpts, LocalFs};
 use duet_widgets::theme::TokenPalette;
 use futures_util::StreamExt as _;
@@ -114,6 +114,7 @@ use crate::dialog_job::{
     Handover, Planning, Plans, begin_planning, hint_or_preparing, report_job_outcome,
     tell_stopped_late,
 };
+use crate::file_table::TargetFile;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
 use crate::location::{escape_to_tell_apart, name_for_title, title_line};
 use crate::workspace::{NoticeLevel, Workspace};
@@ -958,9 +959,9 @@ pub(crate) struct Known {
 /// What the user said may go when asked about it once more.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Accepted {
-    file: FileIdentity,
+    pub(crate) file: FileIdentity,
     /// Not for the first time.
-    again: bool,
+    pub(crate) again: bool,
 }
 
 /// What a panel showed of a target.
@@ -968,18 +969,26 @@ pub(crate) struct Accepted {
 pub(crate) struct Listed {
     /// Which file it was, if the listing says ([`FileIdentity::key`]).
     pub(crate) id: Option<FileKey>,
-    pub(crate) folder: bool,
+    pub(crate) kind: EntryKind,
 }
 
 impl Listed {
+    pub(crate) fn of(file: &TargetFile) -> Self {
+        Self {
+            id: file.id,
+            kind: file.kind,
+        }
+    }
+
     /// Whether that was `now`, as far as it can be told.
-    fn is(&self, now: &FileIdentity) -> bool {
-        self.id.is_none_or(|id| id.is_same_file(now.key())) && (self.folder || !now.kind.is_dir())
+    pub(crate) fn is(&self, now: &FileIdentity) -> bool {
+        self.id.is_none_or(|id| id.is_same_file(now.key()))
+            && (self.kind.is_dir() || !now.kind.is_dir())
     }
 }
 
 /// Which file `path` leads to. Blocking.
-fn identity_of(path: &VPath, numbers: &mut FileNumbers) -> Option<FileIdentity> {
+pub(crate) fn identity_of(path: &VPath, numbers: &mut FileNumbers) -> Option<FileIdentity> {
     let path = duet_vfs::local::local_path(path).ok()?;
     let meta = std::fs::symlink_metadata(&path).ok()?;
     numbers.metadata(&path, &meta).identity()
@@ -1054,7 +1063,7 @@ async fn check_targets(
             } && listed.is_none_or(|listed| listed.is(&now));
             let was_folder = listed.map_or_else(
                 || then.is_some_and(|then| then.kind.is_dir()),
-                |listed| listed.folder,
+                |listed| listed.kind.is_dir(),
             );
             Some((path, now, same, was_folder))
         };
@@ -1707,7 +1716,7 @@ mod tests {
         };
         let listed = Listed {
             id: Some(rclone(100, 5).key()),
-            folder: false,
+            kind: EntryKind::File,
         };
         assert!(listed.is(&rclone(100, 5)));
         assert!(!listed.is(&rclone(101, 5)));
@@ -1873,7 +1882,7 @@ mod tests {
         let other = crate::file_table::local_vpath(dir.path()).unwrap();
         let listed = Listed {
             id: identity_of(&other, &mut FileNumbers::default()).map(|other| other.key()),
-            folder: false,
+            kind: EntryKind::File,
         };
         let request = DeleteRequest {
             targets: vec![path.clone()],

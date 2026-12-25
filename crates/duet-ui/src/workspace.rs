@@ -48,6 +48,7 @@ use self::file_keys::{
     WRITE_PROTECTED, some_going,
 };
 use crate::archives::{Archives, OpenError};
+use crate::as_shown::{Act, AsShown};
 use crate::attributes_dialog::{
     AttributesDialogState, AttributesPrefill, bind_attributes_dialog_keys,
 };
@@ -900,6 +901,9 @@ struct Persistence {
     settings: Option<duet_config::SettingsWriter>,
     state: Option<duet_config::SerialWriter>,
     error_subscribers: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>>,
+    /// Whose session is saved once more on quitting: a cursor that was moved
+    /// just before has not been.
+    workspaces: Vec<gpui::WeakEntity<Workspace>>,
 }
 
 impl gpui::Global for Persistence {}
@@ -926,6 +930,9 @@ impl Persistence {
                 // saves to land. Saves queued after this flush (a window
                 // closing later in the quit) are best-effort.
                 cx.on_app_quit(|cx| {
+                    for workspace in cx.global::<Self>().workspaces.clone() {
+                        let _ = workspace.update(cx, |ws, cx| ws.persist_session(cx));
+                    }
                     let persistence = cx.global::<Self>();
                     let late = duet_config::writer::flush_all(
                         persistence.settings.as_ref(),
@@ -993,6 +1000,7 @@ impl Persistence {
             settings,
             state,
             error_subscribers,
+            workspaces: Vec::new(),
         }
     }
 }
@@ -1856,6 +1864,16 @@ impl Workspace {
             .detach();
         cx.observe(&right_panel, |this, _panel, cx| this.persist_session(cx))
             .detach();
+        if cx.has_global::<Persistence>() {
+            let this = cx.entity().downgrade();
+            cx.global_mut::<Persistence>().workspaces.push(this);
+        }
+        // The window goes before the app quits.
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = this.update(cx, |this, cx| this.persist_session(cx));
+            true
+        });
 
         // T-4.3.7's periodic catch-up save -- see
         // `SESSION_PERIODIC_SAVE_INTERVAL`'s doc comment for why this
@@ -2924,6 +2942,10 @@ impl Workspace {
         let count = paths.len();
         clipboard::write_files(cx, paths, cut);
         self.pasted_cuts.clear();
+        if cut && let Some(dir) = table.read(cx).local_dir().map(Path::to_path_buf) {
+            let files = table.read(cx).file_targets(cx).files;
+            CutMarks::set_listed(cx, crate::as_shown::listed(&files, &dir));
+        }
         let what = if count == 1 {
             "1 item".to_string()
         } else {
@@ -3981,6 +4003,8 @@ impl Workspace {
             return;
         }
 
+        let listed = crate::as_shown::listed(&chosen.files, &current_dir);
+        let shown = AsShown::new(Arc::new(listed), Act::of(kind));
         self.copy_move_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
         let tokio_handle = self.tokio_handle.clone();
@@ -4017,6 +4041,7 @@ impl Workspace {
             );
             state.set_flat_source(flat);
             state.set_why(chosen.why());
+            state.set_shown(shown);
             state
         });
         self.show_dialog(|ws| &mut ws.copy_move_dialog, state, cx);
@@ -4128,15 +4153,8 @@ impl Workspace {
                 left_out.push(&file.name);
                 continue;
             }
-            let folder = file.kind == duet_types::EntryKind::Directory;
-            listed.insert(
-                vpath.clone(),
-                Listed {
-                    id: file.id,
-                    folder,
-                },
-            );
-            if folder {
+            listed.insert(vpath.clone(), Listed::of(file));
+            if file.kind == duet_types::EntryKind::Directory {
                 dir_targets.push((file.name.clone(), vpath.clone()));
             }
             targets.push(vpath);
@@ -4883,6 +4901,9 @@ impl Workspace {
             window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         };
+        let file = table.read(cx).cursor_target(cx);
+        let listed = crate::as_shown::listed(&file, &dir);
+        let shown = AsShown::new(Arc::new(listed), Act::Rename);
         // A fed search result is named by its relative path (T-5.3.7);
         // the rename happens in its own folder, so only the base name is
         // edited.
@@ -4908,6 +4929,7 @@ impl Workspace {
                 cx,
             );
             state.set_flat_source(flat);
+            state.set_shown(shown);
             state
         });
         self.show_dialog(|ws| &mut ws.rename_dialog, state, cx);
@@ -5089,6 +5111,8 @@ impl Workspace {
             return;
         }
 
+        let listed = crate::as_shown::listed(&chosen.files, &current_dir);
+        let as_shown = AsShown::new(Arc::new(listed), Act::ChangeAttributes);
         let single_name = (targets.len() == 1).then(|| names[0].clone());
         if targets.len() > 1 {
             self.show_attributes_dialog(
@@ -5097,6 +5121,7 @@ impl Workspace {
                 has_directory_target,
                 None,
                 flat,
+                as_shown,
                 window,
                 cx,
             );
@@ -5144,6 +5169,7 @@ impl Workspace {
                         has_directory_target,
                         prefill,
                         flat,
+                        as_shown,
                         window,
                         cx,
                     );
@@ -5176,6 +5202,7 @@ impl Workspace {
         has_directory_target: bool,
         prefill: Option<AttributesPrefill>,
         flat: Option<crate::flat_source::FlatSource>,
+        shown: AsShown,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5203,6 +5230,7 @@ impl Workspace {
                 cx,
             );
             state.set_flat_source(flat);
+            state.set_shown(shown);
             state
         });
         self.show_dialog(|ws| &mut ws.attributes_dialog, state, cx);
@@ -5451,9 +5479,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_search_dialog(memory);
-        let (Some(folder), Some(name)) = (found.parent(), found.entry_key()) else {
+        let (Some(mut folder), Some(mut name)) = (found.parent(), found.entry_key()) else {
             return;
         };
+        // Such a folder can't be listed: to it, in the one it is in.
+        if let Some((above, broken)) = folder.up_to_valid() {
+            let message = crate::file_table::refused_folder(crate::entry_key::listed_name(&broken));
+            #[cfg(test)]
+            self.told.push(message.clone());
+            window.push_notification(toast::warning(message), cx);
+            (folder, name) = (above, broken);
+        }
         self.search_target_panel().update(cx, |panel, cx| {
             panel.go_to_found(folder, name, window, cx);
         });
@@ -8383,6 +8419,7 @@ mod tests {
     mod path_bar_leaves;
     mod prefilled_fields;
     mod stale_rows;
+    mod the_same_file;
     mod while_planning;
 
     /// Marks the calling thread as the UI thread for both guards

@@ -102,7 +102,7 @@ mod targets;
 
 #[cfg(test)]
 pub(crate) use targets::Chosen;
-pub(crate) use targets::{FileTargets, Unchosen};
+pub(crate) use targets::{FileTargets, TargetFile, Unchosen};
 
 pub(crate) use archive::AfterOpening;
 
@@ -625,8 +625,9 @@ enum NextCursor {
     First,
     /// The first of these entries that is there: the folder just left
     /// (T-4.3.1), what the cursor was on when the tab was last here. `..` when none is: the first
-    /// entry is not what the user came back for.
-    Named(Vec<String>),
+    /// entry is not what the user came back for. With which file the first of
+    /// them was, as far as known, and what the user had not chosen about it.
+    Named(Vec<String>, targets::Unchosen),
     /// This entry, which a search found here. `..` when it is gone, and the
     /// user hears of it.
     Found(String),
@@ -640,7 +641,9 @@ enum NextCursor {
 
 impl NextCursor {
     fn named(name: Option<String>) -> Self {
-        name.map_or(Self::First, |name| Self::Named(vec![name]))
+        name.map_or(Self::First, |name| {
+            Self::Named(vec![name], targets::Unchosen::default())
+        })
     }
 
     fn restored(name: Option<String>, unchosen: targets::Unchosen) -> Self {
@@ -1040,7 +1043,7 @@ impl FileTableDelegate {
         let next = std::mem::take(&mut self.next_cursor);
         let row = match &next {
             NextCursor::First => Some(0),
-            NextCursor::Named(names) => names.iter().find_map(|name| self.model_row_of(name)),
+            NextCursor::Named(names, _) => names.iter().find_map(|name| self.model_row_of(name)),
             NextCursor::Found(name) => {
                 let known = !self.is_ambiguous(name);
                 known.then(|| self.model_row_of(name)).flatten()
@@ -1055,6 +1058,10 @@ impl FileTableDelegate {
         self.set_cursor_row(row);
         self.range_anchor = None;
         match next {
+            // The same for a place in the history.
+            NextCursor::Named(names, unchosen) if row.is_some() => {
+                self.restore_unchosen(names.into_iter().next(), unchosen);
+            }
             // The file a restored tab was on is gone, or was not chosen then.
             NextCursor::Restored(name, unchosen) => self.restore_unchosen(name, unchosen),
             NextCursor::Found(name) if row.is_none() => self.missed = Some(name),
@@ -4098,6 +4105,8 @@ struct Visited {
     place: PanelLocation,
     /// The entry the cursor was on when the tab left it.
     cursor: Option<String>,
+    /// Which file that was, and what the user had not chosen about it.
+    unchosen: Unchosen,
 }
 
 /// What a navigation does to the tab's history.
@@ -5335,7 +5344,14 @@ impl FileTable {
 
     /// What the user did not choose about it, for the same purpose.
     pub(crate) fn unchosen(&self, cx: &App) -> Unchosen {
-        self.state.read(cx).delegate().unchosen()
+        let delegate = self.state.read(cx).delegate();
+        let unchosen = delegate.unchosen();
+        // Which do not come along.
+        if delegate.has_visible_marks() {
+            unchosen.without_the_marks()
+        } else {
+            unchosen
+        }
     }
 
     /// The cursor entry's name when it is a file (anything but a
@@ -5360,6 +5376,11 @@ impl FileTable {
     /// What this panel's commands act on now, and how that was chosen.
     pub(crate) fn file_targets(&self, cx: &App) -> FileTargets {
         self.state.read(cx).delegate().file_targets()
+    }
+
+    /// The entry under the cursor, whatever is marked.
+    pub(crate) fn cursor_target(&self, cx: &App) -> Option<TargetFile> {
+        self.state.read(cx).delegate().cursor_target()
     }
 
     /// When the listing shown was read.
@@ -7317,6 +7338,10 @@ impl FileTable {
             NextCursor::First => NextCursor::named(self.location.child_towards(&location)),
             next => next,
         };
+        let next_cursor = match history {
+            History::Push | History::Keep => self.as_last_seen(&location, next_cursor),
+            History::Back | History::Forward => next_cursor,
+        };
         let from = self.leaving(cx);
         // T-5.3.7: any navigation replaces a fed listing with a real one;
         // T-6.1.13: dropping a branch view's walk stops it.
@@ -7405,6 +7430,7 @@ impl FileTable {
             let Some(target) = self.location.join(&name) else {
                 return;
             };
+            self.accept_cursor(cx);
             self.navigate_to(target, History::Push, NextCursor::First, window, cx);
         } else {
             self.open_cursor_file(window, cx);
@@ -7656,28 +7682,56 @@ impl FileTable {
     /// now, else onto `..`.
     fn cursor_back_at(&self, visited: &Visited) -> NextCursor {
         let child = self.location.child_towards(&visited.place);
-        NextCursor::Named(visited.cursor.iter().cloned().chain(child).collect())
+        let names = visited.cursor.iter().cloned().chain(child).collect();
+        NextCursor::Named(names, visited.unchosen.clone())
+    }
+
+    /// `next`, for `place`: which file its entry was when the cursor was last
+    /// on it there, as when the tab goes up from the folder it had entered.
+    fn as_last_seen(&self, place: &PanelLocation, next: NextCursor) -> NextCursor {
+        let NextCursor::Named(names, unchosen) = &next else {
+            return next;
+        };
+        if *unchosen != Unchosen::default() {
+            return next;
+        }
+        let latest_first = self.history_back.iter().rev();
+        let seen = latest_first
+            .chain(self.history_forward.iter().rev())
+            .find(|visited| visited.place == *place && visited.cursor.as_ref() == names.first());
+        match seen {
+            Some(visited) => NextCursor::Named(names.clone(), visited.unchosen.clone()),
+            None => next,
+        }
     }
 
     /// The place the tab is in, for its history.
     fn leaving(&self, cx: &App) -> Visited {
         let delegate = self.state.read(cx).delegate();
-        let cursor = match &delegate.next_cursor {
+        let (cursor, unchosen) = match &delegate.next_cursor {
             // Not listed yet: what the listing was to put the cursor on.
-            NextCursor::Named(names) => names.first().cloned(),
-            NextCursor::Found(name) => Some(name.clone()),
-            NextCursor::Restored(name, _) => name.clone(),
-            _ => delegate.cursor_key(),
+            NextCursor::Named(names, unchosen) => (names.first().cloned(), unchosen.clone()),
+            NextCursor::Found(name) => (Some(name.clone()), Unchosen::default()),
+            NextCursor::Restored(name, unchosen) => (name.clone(), unchosen.clone()),
+            _ => (delegate.cursor_key(), self.unchosen(cx)),
         };
+        let known = cursor.clone();
         // Search results and a branch view name entries by their path; the
         // history leads to the folder's own listing.
         let cursor = match cursor {
             Some(path) if self.fed.is_some() => Some(top_of(&path)),
             cursor => cursor,
         };
+        // Then it is about another entry, or none.
+        let unchosen = if cursor.is_some() && cursor == known {
+            unchosen
+        } else {
+            Unchosen::default()
+        };
         Visited {
             place: self.location.clone(),
             cursor,
+            unchosen,
         }
     }
 }
@@ -7826,6 +7880,14 @@ impl Render for FileTable {
             // later (`ContextMenu` defers it), with this table focused.
             .on_mouse_down(
                 gpui::MouseButton::Right,
+                cx.listener(|this, _event, window, _cx| {
+                    window.focus(&this.focus_handle);
+                }),
+            )
+            // Any click gives the keyboard to the table widget inside, whose
+            // Up and Down go by a row of its own.
+            .on_mouse_down(
+                gpui::MouseButton::Middle,
                 cx.listener(|this, _event, window, _cx| {
                     window.focus(&this.focus_handle);
                 }),
@@ -8651,10 +8713,31 @@ fn display_name(dir: &Path) -> String {
 }
 
 /// Why no command works with an entry listed as `name`, which is not its name.
+/// In a flat listing that is its path.
 pub(crate) fn refused_name(name: &str) -> String {
+    let broken = |part: &&str| part.contains(char::REPLACEMENT_CHARACTER);
+    if !broken(&base_name(name))
+        && let Some(folder) = name.split('/').find(broken)
+    {
+        return format!(
+            "The name of the folder \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet \
+             can\u{2019}t work with what is in it; nothing was done. Rename it in a terminal \
+             first.",
+            escape_for_display(folder)
+        );
+    }
     format!(
         "The name of \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet can\u{2019}t work \
          with it; nothing was done. Rename it in a terminal first.",
+        escape_for_display(name)
+    )
+}
+
+/// Why the folder listed as `name`, which is not its name, is not opened.
+pub(crate) fn refused_folder(name: &str) -> String {
+    format!(
+        "The name of the folder \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet can\u{2019}t \
+         open it. Rename it in a terminal first.",
         escape_for_display(name)
     )
 }

@@ -553,7 +553,7 @@ impl FileTable {
             return;
         };
         let cursor = match archive.inner().file_name() {
-            Some(name) if !gone => NextCursor::Named(vec![name.to_string()]),
+            Some(name) if !gone => NextCursor::named(Some(name.to_string())),
             _ => NextCursor::Parent,
         };
         match duet_vfs::local::local_path(&folder) {

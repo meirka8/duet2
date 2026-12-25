@@ -85,8 +85,10 @@ use gpui::{
     Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
+use crate::as_shown::AsShown;
 use crate::dialog_job::{
-    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
+    Handover, JobStart, NotPrepared, Planning, Plans, checked, hint_or_preparing, planning_cover,
+    prepare, start_job,
 };
 use crate::flat_source::FlatSource;
 use crate::workspace::{NoticeLevel, Workspace};
@@ -143,6 +145,8 @@ pub(crate) struct RenameDialogState {
     extension: Option<String>,
     /// The editable half: pre-filled with the stem only.
     stem_input: NameField,
+    /// What the files were when the key was pressed.
+    shown: Option<AsShown>,
     /// Whether the job is being prepared.
     planning: Planning,
     workspace: WeakEntity<Workspace>,
@@ -166,6 +170,11 @@ impl RenameDialogState {
     /// T-6.1.13: see the `flat` field.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// What the panel showed of the files.
+    pub(crate) fn set_shown(&mut self, shown: AsShown) {
+        self.shown = Some(shown);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -192,6 +201,7 @@ impl RenameDialogState {
             original_name,
             extension,
             stem_input,
+            shown: None,
             planning: Planning::default(),
             workspace,
             tokio_handle,
@@ -270,7 +280,7 @@ impl RenameDialogState {
     /// reported as a skipped step, i.e. visible noise in the operation
     /// manager for a request that meant nothing).
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() {
+        if !self.planning.takes_enter(cx) {
             return;
         }
 
@@ -318,11 +328,13 @@ impl RenameDialogState {
             self.flat.clone().map(|flat| (flat, vec![source.clone()])),
             move |_fs| async move { plan_rename_in_place(&source, &new_name, PlanOptions::default()) },
         );
+        let handover = Handover::new();
+        let work = checked::<NotPrepared>(self.shown.clone(), work, handover.token().clone());
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
-            handover: Handover::new(),
+            handover,
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_rename_dialog_deferred(cx)

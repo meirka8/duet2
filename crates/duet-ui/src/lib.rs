@@ -18,6 +18,7 @@
 //! `themes/*.toml` loading with hot reload (`theme_controller`).
 
 mod archives;
+mod as_shown;
 mod attributes_dialog;
 mod clipboard;
 mod columns;

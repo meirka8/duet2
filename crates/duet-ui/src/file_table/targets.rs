@@ -155,6 +155,9 @@ impl FileTargets {
                                    the item under the cursor."
                         .to_string()
                 }
+                LostMarks::Left => "The marks were dropped when this folder was left, so this is \
+                                    about the item under the cursor."
+                    .to_string(),
             }
         }));
         why
@@ -172,6 +175,8 @@ pub(crate) enum LostMarks {
     /// Files are there still, but a finished job ended the marks
     /// (`selection.restore_selection_after_operation = false`).
     Cleared,
+    /// The panel left the folder, or the tab was closed, and came back.
+    Left,
 }
 
 /// The cursor is not where the user put it.
@@ -251,6 +256,14 @@ pub(super) struct Expected {
 }
 
 impl Unchosen {
+    /// For a listing that is left with marks in it.
+    pub(super) fn without_the_marks(self) -> Self {
+        Self {
+            lost: Some(LostMarks::Left),
+            ..self
+        }
+    }
+
     /// What `session.json` keeps of it.
     pub(crate) fn moved_from(&self) -> Option<String> {
         self.moved.as_ref().map(|moved| moved.from.clone())
@@ -333,17 +346,7 @@ impl FileTableDelegate {
     /// marks and moves the cursor on, so the cursor is normally *not* on a
     /// marked row when the user has finished marking.
     pub(crate) fn file_targets(&self) -> FileTargets {
-        let entries = self.model.entries();
-        let file = |ix: u32| {
-            let id = EntryId::new(ix);
-            TargetFile {
-                name: entries.name(id).to_string(),
-                kind: entries.kind(id),
-                mode: entries.mode(id),
-                id: entries.identity(id),
-                lossy: entries.flags(id).name_lossy(),
-            }
-        };
+        let file = |ix: u32| self.target(EntryId::new(ix));
         let order = self.model.order();
         let files: Vec<TargetFile> = order
             .iter()
@@ -382,6 +385,24 @@ impl FileTableDelegate {
             chosen,
             replaced: Vec::new(),
         }
+    }
+
+    fn target(&self, id: EntryId) -> TargetFile {
+        let entries = self.model.entries();
+        TargetFile {
+            name: entries.name(id).to_string(),
+            kind: entries.kind(id),
+            mode: entries.mode(id),
+            id: entries.identity(id),
+            lossy: entries.flags(id).name_lossy(),
+        }
+    }
+
+    /// The entry under the cursor, whatever is marked.
+    pub(crate) fn cursor_target(&self) -> Option<TargetFile> {
+        let row = self.cursor_row.filter(|_| !self.cursor_on_parent)?;
+        let &ix = self.model.order().get(row)?;
+        Some(self.target(EntryId::new(ix)))
     }
 
     /// The user put the cursor somewhere: the file under it is their choice.

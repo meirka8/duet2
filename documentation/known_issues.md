@@ -2012,7 +2012,11 @@ file. What that leaves:
   (`mv`) is another file, whatever its time says.
 - **After a restart** the file under a tab's cursor is known by its name
   only: one that was replaced while Duet was not running is not noticed.
-  The same for a folder returned to through the history.
+  (Alt+Left, Alt+Right, going up and a reopened tab do know the file: F8
+  asks if another one has its place, or if it is gone.)
+- **A folder returned to asks once more than needed** when the user's own
+  job took the file away meanwhile, and after marks were left behind there:
+  marks do not come back, so F8 would be about the file under the cursor.
 
 ## T-5.2.6: what the delete question does and does not notice
 
@@ -2055,7 +2059,16 @@ compared. The panel uses the same rule. What is left:
   files (`delete_dialog::Checked` is what they would need).
 - With `never` a full folder is deleted without a word, as it says; so is
   one that was empty in the panel and has been filled since.
-- F5, F6 and the other dialogs act on whatever has the name on Enter.
+- F6, Shift+F6 and Ctrl+A compare too, with the same rule, right before the
+  job is queued: for a replaced file nothing is done, the dialog stays open
+  and says so, and the next Enter (not within 300 ms) is for what is there
+  now. A copy goes on with the new file, since it takes nothing away, unless
+  its kind changed (a folder or a link in the file's place). What does not
+  compare: the symbolic and hard link commands, which take nothing away; a paste of files that were copied; and a paste of
+  files that another program, or another Duet window's process, cut. A
+  paste of files cut in Duet compares and moves nothing if one was replaced.
+- Reading the clipboard of another program has no time limit: while a
+  program that owns it does not answer, Ctrl+V waits for it.
 - Of a selected folder only the folder itself is compared, not its contents.
 - Spaces that are not the ordinary one (no-break, em, ideographic) are
   written out in the questions (`[U+00A0]`) but look like it in the panel;

@@ -14,7 +14,8 @@ use duet_platform::clipboard::FileClipboard;
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::dialog_job::{Handover, SAID_AFTER, prepare, prepare_and_queue, stop_late};
+use crate::as_shown::{Act, AsShown};
+use crate::dialog_job::{Handover, SAID_AFTER, checked, prepare, prepare_and_queue, stop_late};
 
 pub(super) struct StartingPaste {
     seq: u64,
@@ -112,18 +113,27 @@ impl Workspace {
             ..PlanOptions::default()
         };
         let handover = Handover::new();
+        // Another file of the name, put there since, was not cut.
+        let shown = files.cut.then(|| {
+            let listed = CutMarks::listed(cx);
+            let cut = sources
+                .iter()
+                .filter_map(|path| Some((path.clone(), *listed.get(path)?)));
+            AsShown::new(Arc::new(cut.collect()), Act::PasteCut)
+        });
         let resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
         let work = {
             let cancel = handover.token().clone();
             let (sources, dest) = (sources.clone(), dest.clone());
-            prepare(kind, state_dir, resolver, None, move |fs| async move {
+            let work = prepare(kind, state_dir, resolver, None, move |fs| async move {
                 match kind {
                     JobKind::Move => {
                         plan_move(fs.as_ref(), &sources, &dest, options, &cancel).await
                     }
                     _ => plan_copy(fs.as_ref(), &sources, &dest, options, &cancel).await,
                 }
-            })
+            });
+            checked::<String>(shown, work, handover.token().clone())
         };
         let (wanted, given_up) = oneshot::channel();
         self.dialogs_prepared += 1;

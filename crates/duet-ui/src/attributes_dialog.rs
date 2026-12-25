@@ -106,9 +106,11 @@ use gpui::{
     Window, actions, div, px,
 };
 
+use crate::as_shown::AsShown;
 use crate::delete_dialog::{ENTER_HELD, hint_line};
 use crate::dialog_job::{
-    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
+    Handover, JobStart, NotPrepared, Planning, Plans, checked, hint_or_preparing, planning_cover,
+    prepare, start_job,
 };
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
 use crate::flat_source::FlatSource;
@@ -201,6 +203,8 @@ pub(crate) struct AttributesDialogState {
     /// task's AC: "recursive apply runs through the operation queue, not
     /// synchronously").
     recursive: bool,
+    /// What the files were when the key was pressed.
+    as_shown: Option<AsShown>,
     /// Whether the job is being prepared.
     planning: Planning,
     workspace: WeakEntity<Workspace>,
@@ -251,6 +255,11 @@ impl AttributesDialogState {
     /// T-6.1.13: see the `flat` field.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// What the panel showed of the files.
+    pub(crate) fn set_shown(&mut self, shown: AsShown) {
+        self.as_shown = Some(shown);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -345,6 +354,7 @@ impl AttributesDialogState {
             modified,
             accessed,
             recursive: false,
+            as_shown: None,
             planning: Planning::default(),
             workspace,
             tokio_handle,
@@ -566,7 +576,7 @@ impl AttributesDialogState {
     /// plan for it anyway; there is simply no reason to journal a job whose
     /// every step would be a no-op.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() {
+        if !self.planning.takes_enter(cx) {
             return;
         }
         let too_soon = self
@@ -677,11 +687,13 @@ impl AttributesDialogState {
             self.flat.clone().map(|flat| (flat, targets.clone())),
             move |fs| async move { plan_attributes(fs.as_ref(), &targets, patch, recursive).await },
         );
+        let handover = Handover::new();
+        let work = checked::<NotPrepared>(self.as_shown.clone(), work, handover.token().clone());
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
-            handover: Handover::new(),
+            handover,
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_attributes_dialog_deferred(cx)

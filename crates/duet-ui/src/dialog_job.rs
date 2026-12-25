@@ -50,7 +50,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duet_ops::{
     CancelToken, ConflictResolver, JobId, JobKind, JobOutcome, JobState, Plan, PlannerError,
@@ -62,12 +62,14 @@ use duet_widgets::input::{IndentInline, InputState, OutdentInline, Position};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AsyncApp, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, AsyncApp, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
     Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
 use tokio::sync::oneshot;
 
+use crate::as_shown::{AsShown, Replaced};
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
+use crate::delete_dialog::ENTER_HELD;
 use crate::flat_source::{FlatSource, check_flat};
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -265,6 +267,8 @@ fn late_text(kind: JobKind, state: &JobState) -> Option<&'static str> {
 pub(crate) struct Planning {
     running: Option<Running>,
     keys: Option<HeldKeys>,
+    /// When the last job could not be prepared.
+    failed: Option<Instant>,
 }
 
 /// Dropping this gives the job up.
@@ -287,6 +291,17 @@ impl Drop for Running {
 impl Planning {
     pub(crate) fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Whether an Enter now is for the job: not while one is being prepared,
+    /// and after a failure not the second half of a double Enter, nor one
+    /// that is held down: the user has not read yet what was said.
+    pub(crate) fn takes_enter(&self, cx: &App) -> bool {
+        let too_soon = self.failed.is_some_and(|failed| {
+            cx.background_executor().now() < failed + ENTER_HELD
+                || duet_widgets::compat::key_is_held(cx)
+        });
+        !self.is_running() && !too_soon
     }
 
     /// Ends it: gives the job up, unless there is an answer already.
@@ -439,10 +454,10 @@ impl Prepared {
 /// Nothing is done for a dialog that was closed meanwhile. A job that had
 /// been handed over to the queue just before is stopped, and that is said
 /// ([`stop_late`]).
-pub(crate) fn start_job<D: Plans>(
+pub(crate) fn start_job<D: Plans, E: Into<NotPrepared> + Send + 'static>(
     dialog: &mut D,
     start: JobStart,
-    work: impl Future<Output = Result<Prepared, String>> + Send + 'static,
+    work: impl Future<Output = Result<Prepared, E>> + Send + 'static,
     started: impl FnOnce(&mut Workspace, JobId, &mut Context<Workspace>) + 'static,
     window: &mut Window,
     cx: &mut Context<D>,
@@ -468,6 +483,7 @@ pub(crate) fn start_job<D: Plans>(
             }
             planning.end();
             if job.is_none() {
+                planning.failed = Some(cx.background_executor().now());
                 planning.pass_the_keyboard_on(window);
             }
             cx.notify();
@@ -494,13 +510,13 @@ pub(crate) fn start_job<D: Plans>(
 /// The half of [`start_job`] that is on the core runtime. What is returned
 /// has no answer if the job was given up, which `given_up` tells the work and
 /// `handover` decides.
-pub(crate) fn prepare_and_queue(
+pub(crate) fn prepare_and_queue<E: Send + 'static>(
     tokio_handle: &tokio::runtime::Handle,
     queue: Arc<QueueManager>,
     handover: Handover,
     given_up: oneshot::Receiver<()>,
-    work: impl Future<Output = Result<Prepared, String>> + Send + 'static,
-) -> oneshot::Receiver<Result<JobId, String>> {
+    work: impl Future<Output = Result<Prepared, E>> + Send + 'static,
+) -> oneshot::Receiver<Result<JobId, E>> {
     let (tx, rx) = oneshot::channel();
     #[cfg(test)]
     let work = {
@@ -526,6 +542,33 @@ pub(crate) fn prepare_and_queue(
         let _ = tx.send(outcome);
     });
     rx
+}
+
+/// Why there is no job, as the user is told.
+pub(crate) struct NotPrepared(String);
+
+impl From<String> for NotPrepared {
+    fn from(why: String) -> Self {
+        Self(format!("Couldn't plan the operation: {why}"))
+    }
+}
+
+impl From<Replaced> for NotPrepared {
+    fn from(Replaced(message): Replaced) -> Self {
+        Self(message)
+    }
+}
+
+/// `work`, which then makes sure that the files are the ones that were `shown`.
+pub(crate) async fn checked<E: From<String> + From<Replaced>>(
+    shown: Option<AsShown>,
+    work: impl Future<Output = Result<Prepared, String>>,
+    cancel: CancelToken,
+) -> Result<Prepared, E> {
+    match shown {
+        Some(shown) => shown.after(work, cancel).await,
+        None => work.await.map_err(E::from),
+    }
 }
 
 /// [`stop_late`], and says so.
@@ -655,20 +698,17 @@ where
 /// Goes through `Workspace::push_pending_notice` rather than
 /// `window.push_notification` because every call site is an async
 /// continuation with no live `Window` (see that method's own doc comment).
-pub(crate) fn report_job_outcome(
-    outcome: Result<Result<JobId, String>, tokio::sync::oneshot::error::RecvError>,
+pub(crate) fn report_job_outcome<E: Into<NotPrepared>>(
+    outcome: Result<Result<JobId, E>, tokio::sync::oneshot::error::RecvError>,
     workspace: &WeakEntity<Workspace>,
     cx: &mut AsyncApp,
 ) -> bool {
     match outcome {
         Ok(Ok(_job_id)) => true,
-        Ok(Err(message)) => {
+        Ok(Err(why)) => {
+            let NotPrepared(message) = why.into();
             let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    format!("Couldn't plan the operation: {message}"),
-                    cx,
-                );
+                workspace.push_pending_notice(NoticeLevel::Error, message, cx);
             });
             false
         }
