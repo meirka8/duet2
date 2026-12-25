@@ -224,6 +224,12 @@ pub(crate) struct AttributesDialogState {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Enter with "inside too" and every field as it was. The permissions shown
+/// can still be given to everything inside: `755` is shown, `0755` is an edit.
+const NOTHING_EDITED: &str = "No field was edited, so nothing was changed. To give the \
+                              permissions shown to everything inside, write them with a 0 in \
+                              front (0755).";
+
 /// See [`AttributesDialogState::shown`].
 #[derive(Default)]
 struct ShownFields {
@@ -356,9 +362,9 @@ impl AttributesDialogState {
     /// What Enter and Esc do, and that an Enter was not taken.
     pub(crate) fn hint(&self) -> &'static str {
         if self.enter_ignored {
-            "A blank field is left unchanged. Press Enter again to confirm, Esc to cancel."
+            "A field you do not edit, or leave blank, is left unchanged. Press Enter again to confirm, Esc to cancel."
         } else {
-            "A blank field is left unchanged. Enter to confirm, Esc to cancel."
+            "A field you do not edit, or leave blank, is left unchanged. Enter to confirm, Esc to cancel."
         }
     }
 
@@ -533,6 +539,8 @@ impl AttributesDialogState {
     /// it -- but that is exactly when a clear message matters.)
     ///
     /// A patch that ends up empty -- every field blank, nothing edited --
+    /// says so with "inside too", where the user may have meant the
+    /// permissions shown ([`NOTHING_EDITED`]); without it, it
     /// closes the dialog without enqueuing anything, mirroring
     /// `crate::rename_dialog`'s own "confirming with nothing changed just
     /// closes" precedent. `plan_attributes` would produce a valid zero-step
@@ -567,8 +575,9 @@ impl AttributesDialogState {
             );
             return;
         }
-        // What is inside a folder has other permissions than the ones shown.
-        let mode_unedited = octal_text == self.shown.octal && !self.recursive;
+        // With "inside too" as well: what is inside has permissions of its
+        // own, and a private file must not get the folder's.
+        let mode_unedited = octal_text == self.shown.octal;
         let mode = if mode_unedited {
             None
         } else if !octal_text.is_empty() {
@@ -617,6 +626,10 @@ impl AttributesDialogState {
             // "leave unchanged", which is exactly right.
             ..MetaPatch::default()
         };
+        if patch.is_empty() && self.recursive && !octal_text.is_empty() {
+            self.reject(NOTHING_EDITED.to_string(), cx);
+            return;
+        }
         if patch.is_empty() {
             let workspace = self.workspace.clone();
             let _ = workspace.update(cx, |workspace, cx| {

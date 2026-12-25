@@ -144,8 +144,9 @@ on X11 `KeyDownEvent::is_held` was always `false`.
   `duet_widgets::compat::held_key_tests`), used by `x11/client.rs`:
   `is_held` for a press at most 40 ms after the key's release, by the
   server's clock, at most 1 s after its last press if no release was seen,
-  or with a release that `process_x11_events` drops, whatever the delay. Kept when the window loses the keyboard. A key held down while the
-  window is without the keyboard for more than 1 s counts as pressed anew.
+  or with a release that `process_x11_events` drops, whatever the delay.
+  Kept when the window loses the keyboard. A key held down while the window
+  is without the keyboard for more than 1 s counts as pressed anew.
 
 Wayland needs nothing: gpui repeats keys itself there and says so. Drop the
 hunks if upstream passes `is_held` on to interceptors or actions.

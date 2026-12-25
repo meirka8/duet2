@@ -11,12 +11,11 @@
 //! the paths of its plan, before its first step runs.
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use duet_ops::{Job, JobOutcome, JobState, Published, QueueManager, Step};
-use duet_types::{MountId, Timestamp, VPath};
+use duet_types::{FileKey, MountId, Timestamp, VPath};
 use gpui::{App, Global};
 
 /// The queues of the open windows.
@@ -129,7 +128,7 @@ impl OwnJobs {
 pub(crate) struct OwnRemovals {
     gone: HashSet<String>,
     /// The files themselves, by [`duet_types::FileIdentity::key`].
-    written: HashMap<String, Vec<NonZeroU64>>,
+    written: HashMap<String, Vec<FileKey>>,
     renamed: HashMap<String, String>,
 }
 
@@ -146,7 +145,7 @@ impl OwnRemovals {
 
     /// Whether `file`, which is called `name` now, is what the user put
     /// there, maybe over another one. Not if that cannot be told.
-    pub(crate) fn wrote(&self, name: &str, file: Option<NonZeroU64>) -> bool {
+    pub(crate) fn wrote(&self, name: &str, file: Option<FileKey>) -> bool {
         file.is_some_and(|file| {
             self.written
                 .get(name)
@@ -177,7 +176,7 @@ impl OwnRemovals {
     }
 
     #[cfg(test)]
-    pub(crate) fn of_written(name: &str, file: Option<NonZeroU64>) -> Self {
+    pub(crate) fn of_written(name: &str, file: Option<FileKey>) -> Self {
         Self {
             written: HashMap::from([(name.to_string(), file.into_iter().collect())]),
             ..Self::default()
@@ -267,7 +266,7 @@ fn written_by(
     job: &Job,
     published: &Published,
     dir: &str,
-    written: &mut HashMap<String, Vec<NonZeroU64>>,
+    written: &mut HashMap<String, Vec<FileKey>>,
 ) {
     // An answer to a conflict may have been another name. Until the job is
     // over it is not known: its file is not found under the planned one.
@@ -368,6 +367,52 @@ mod tests {
             taken(over(JobOutcome::CompletedWithSkips, 11, &[1])),
             ["a", "sub", "sub/deep/x"]
         );
+    }
+
+    /// A copy that was given another name is found under that one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_is_the_users_under_the_name_it_got() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("source"), "new").unwrap();
+        std::fs::write(path("c"), "old").unwrap();
+        let step = Step::CopyFile {
+            source: vpath(path("source").to_str().unwrap()),
+            dest: vpath(path("c").to_str().unwrap()),
+            size: 3,
+            conflict: Some(duet_ops::ConflictPolicy::AutoRename),
+        };
+        let (events, mut ended) = tokio::sync::mpsc::unbounded_channel();
+        let queue = QueueManager::new(1, events);
+        let id = queue.enqueue(
+            JobKind::Copy,
+            Plan::new(vec![step], PlanOptions::default()),
+            0,
+            Arc::new(duet_vfs::LocalFs),
+            path("state"),
+            1,
+            None,
+        );
+        while !matches!(
+            ended.recv().await,
+            Some(duet_ops::JobEvent::Finished { .. })
+        ) {}
+        let published = queue.published(id).unwrap();
+        let jobs = OwnJobs {
+            dir: dir.path().to_str().unwrap().to_string(),
+            since: Timestamp::new(0, 0),
+            jobs: vec![(queue.job(id).unwrap(), published)],
+        };
+        let own = jobs.look_through();
+        let file = |name: &str| {
+            let meta = std::fs::symlink_metadata(path(name)).unwrap();
+            let meta = duet_search::metadata_from_std(&meta);
+            meta.identity().map(|file| file.key())
+        };
+        assert_eq!(std::fs::read(path("c (2)")).unwrap(), b"new");
+        assert!(own.wrote("c (2)", file("c (2)")));
+        assert!(!own.wrote("c (2)", file("c")), "another file");
+        assert!(!own.wrote("c", file("c")) && !own.wrote("c", file("c (2)")));
     }
 
     #[test]

@@ -2,11 +2,9 @@
 //! (design.md §9.2), sized against T-3.2.1's "1M entries ≤ 120 MB" and
 //! T-2.5.1's "≤ 96 B + name" per-entry budget.
 
-use std::num::NonZeroU64;
-
 #[cfg(doc)]
 use duet_types::FileIdentity;
-use duet_types::{EntryId, EntryKind, Metadata};
+use duet_types::{EntryId, EntryKind, FileKey, Metadata};
 
 use crate::name_arena::{NameArena, NameSpan};
 
@@ -150,7 +148,7 @@ fn set_bit(word: &mut u32, mask: u32, v: bool) {
 /// | `mtimes`       | `Vec<i64>`               | 8           |
 /// | `modes`        | `Vec<u32>`               | 4           |
 /// | `flags`        | `Vec<EntryFlags>` (u32)  | 4           |
-/// | `identities`   | `Vec<Option<NonZeroU64>>`| 8           |
+/// | `identities`   | `Vec<Option<FileKey>>`| 8           |
 /// | `extended`     | `Vec<Option<Box<Metadata>>>` (niche-optimized to a pointer) | 8 |
 /// | **fixed total**|                          | **46**      |
 ///
@@ -198,7 +196,7 @@ pub struct EntryStore {
     flags: Vec<EntryFlags>,
     /// Which file each entry is ([`FileIdentity::key`]), to notice another
     /// one under the same name; `None` when the listing did not ask.
-    identities: Vec<Option<NonZeroU64>>,
+    identities: Vec<Option<FileKey>>,
     /// Populated on demand when a caller fetches metadata beyond the cheap
     /// core (§9.1 `ListOpts`). See the byte-budget note above for why this
     /// doesn't blow the per-entry budget in the common case.
@@ -330,7 +328,7 @@ impl EntryStore {
 
     /// Which file the entry is, as one number, if the listing asked for
     /// `dev` and `ino`: see [`FileIdentity::key`].
-    pub fn identity(&self, id: EntryId) -> Option<NonZeroU64> {
+    pub fn identity(&self, id: EntryId) -> Option<FileKey> {
         self.identities[id.index() as usize]
     }
 
@@ -381,7 +379,7 @@ impl EntryStore {
             + self.mtimes.len() * size_of::<i64>()
             + self.modes.len() * size_of::<u32>()
             + self.flags.len() * size_of::<EntryFlags>()
-            + self.identities.len() * size_of::<Option<NonZeroU64>>()
+            + self.identities.len() * size_of::<Option<FileKey>>()
             + self.extended.len() * size_of::<Option<Box<Metadata>>>()
             + self
                 .extended

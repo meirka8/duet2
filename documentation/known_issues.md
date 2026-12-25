@@ -1659,8 +1659,10 @@ compared. The panel uses the same rule. What is left:
   the same step of it as the old one (10 ms on FAT) passes for that one.
 - Without a time of creation (rclone, many network drives) a file replaced by
   one of the same time and size passes for it, and a replaced folder is
-  noticed by its inode number alone, and not at all on FUSE: its modification
-  time says only that something in it changed.
+  noticed by its inode number alone: its modification time says only that
+  something in it changed. On FAT, exFAT and FUSE (ntfs-3g) both must differ,
+  so one with the old one's modification time (`cp -a`) passes for it, and so
+  does any on a drive that makes the number from the path (rclone).
 - What the user was asked about again and confirmed goes even if it is being
   written to, so that no file is refused for ever. Without a time of creation
   that takes a second Enter, after which another replacement under the same

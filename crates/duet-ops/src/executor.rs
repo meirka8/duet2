@@ -309,7 +309,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use duet_types::{ErrorKind, MetaPatch, Result, Timestamp, VPath, VfsError};
+use duet_types::{EntryKind, ErrorKind, MetaPatch, Result, Timestamp, VPath, VfsError};
 use duet_vfs::{FileSystem, Mode, RemoveKind, RenameFlags, WriteOpts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -799,7 +799,7 @@ enum Identity<'a> {
     /// identify it after. The entry exists by then, so a failure must not
     /// fail the step (a retry would meet its own entry); it is recorded by
     /// path alone.
-    After(&'a VPath),
+    After { at: &'a VPath, kind: EntryKind },
 }
 
 /// Runs `create` -- the one call that makes a new entry (a `create_dir`, a
@@ -827,7 +827,7 @@ where
     F: std::future::Future<Output = Result<()>>,
 {
     let at = match &identity {
-        Identity::Before { at, .. } | Identity::After(at) => *at,
+        Identity::Before { at, .. } | Identity::After { at, .. } => *at,
     };
     let planned = planned_at(ctx, step_index, at);
     match identity {
@@ -874,10 +874,13 @@ where
                 return Err(e);
             }
         }
-        Identity::After(at) => {
+        Identity::After { at, kind } => {
             create.await?;
             if let Ok(entry) = ctx.fs.entry_identity(at).await {
-                ctx.control.published().note(step_index, &entry);
+                // Someone may have put a file of theirs there already.
+                if entry.made.is_some_and(|(made, _)| made == kind) {
+                    ctx.control.published().note(step_index, &entry);
+                }
                 if let Some(inode) = inode_of(&entry) {
                     ctx.own.record_inode(inode);
                 }
@@ -2504,6 +2507,7 @@ pub async fn execute(
     };
     let finished_at = Timestamp::from(SystemTime::now());
     report.finished_at = Some(finished_at);
+    ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
 
@@ -3442,7 +3446,10 @@ async fn create_dir_step(
     match publishing(
         ctx,
         step_index,
-        Identity::After(dest),
+        Identity::After {
+            at: dest,
+            kind: EntryKind::Directory,
+        },
         ctx.fs.create_dir(dest, mode.map(Mode::new)),
     )
     .await
@@ -3502,7 +3509,10 @@ async fn apply_create_dir_conflict_resolution(
                 publishing(
                     ctx,
                     step_index,
-                    Identity::After(dest),
+                    Identity::After {
+                        at: dest,
+                        kind: EntryKind::Directory,
+                    },
                     ctx.fs.create_dir(dest, mode.map(Mode::new)),
                 )
                 .await?;
@@ -3516,7 +3526,10 @@ async fn apply_create_dir_conflict_resolution(
                 publishing(
                     ctx,
                     step_index,
-                    Identity::After(&alt),
+                    Identity::After {
+                        at: &alt,
+                        kind: EntryKind::Directory,
+                    },
                     ctx.fs.create_dir(&alt, mode.map(Mode::new)),
                 )
                 .await?;
@@ -3530,7 +3543,10 @@ async fn apply_create_dir_conflict_resolution(
             publishing(
                 ctx,
                 step_index,
-                Identity::After(&alt),
+                Identity::After {
+                    at: &alt,
+                    kind: EntryKind::Directory,
+                },
                 ctx.fs.create_dir(&alt, mode.map(Mode::new)),
             )
             .await?;
@@ -4455,7 +4471,10 @@ async fn symlink_step(
     let attempt = match publishing(
         ctx,
         step_index,
-        Identity::After(link_path),
+        Identity::After {
+            at: link_path,
+            kind: EntryKind::Symlink,
+        },
         ctx.fs.symlink(target, link_path),
     )
     .await
@@ -4542,7 +4561,10 @@ async fn replace_symlink(
         publishing(
             ctx,
             step_index,
-            Identity::After(link_path),
+            Identity::After {
+                at: link_path,
+                kind: EntryKind::Symlink,
+            },
             ctx.fs.symlink(target, link_path),
         )
         .await?;
@@ -4565,7 +4587,10 @@ async fn symlink_to_alternate(
     match publishing(
         ctx,
         step_index,
-        Identity::After(alt),
+        Identity::After {
+            at: alt,
+            kind: EntryKind::Symlink,
+        },
         ctx.fs.symlink(target, alt),
     )
     .await

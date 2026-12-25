@@ -16,10 +16,9 @@
 //! for a folder, for search results and for a branch view alike.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::num::NonZeroU64;
 
 use duet_index::DirectoryModel;
-use duet_types::{EntryId, EntryKind};
+use duet_types::{EntryId, EntryKind, FileKey};
 
 use super::FileTableDelegate;
 use crate::location::name_for_title;
@@ -38,14 +37,15 @@ pub(crate) struct TargetFile {
 }
 
 /// Which file an entry is, where the listing says.
-type Id = Option<NonZeroU64>;
+type Id = Option<FileKey>;
 
 /// An entry near the cursor's, and which file it was.
 type Near = (String, Id);
 
 /// Whether these are two files. Not if one is unknown.
 fn differ(one: Id, other: Id) -> bool {
-    one.zip(other).is_some_and(|(one, other)| one != other)
+    one.zip(other)
+        .is_some_and(|(one, other)| !one.is_same_file(other))
 }
 
 /// How the files a command acts on were chosen.
@@ -220,7 +220,7 @@ pub(super) struct Place {
     marks_in_view: bool,
     /// Which files the cursor's entry and the marked ones were.
     id: Id,
-    mark_ids: HashMap<String, NonZeroU64>,
+    mark_ids: HashMap<String, FileKey>,
     unchosen: Unchosen,
 }
 

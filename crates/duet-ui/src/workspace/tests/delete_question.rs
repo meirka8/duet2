@@ -367,12 +367,12 @@ fn enter_typed_ahead_of_the_attributes_dialog_is_not_taken(cx: &mut TestAppConte
         };
         assert_eq!(
             open(vcx, false),
-            "A blank field is left unchanged. Enter to confirm, Esc to cancel."
+            "A field you do not edit, or leave blank, is left unchanged. Enter to confirm, Esc to cancel."
         );
         vcx.simulate_keystrokes("escape");
         assert_eq!(
             open(vcx, true),
-            "A blank field is left unchanged. Press Enter again to confirm, Esc to cancel."
+            "A field you do not edit, or leave blank, is left unchanged. Press Enter again to confirm, Esc to cancel."
         );
         enter(vcx);
         assert_eq!(dialogs(&workspace, vcx), ["attributes"], "taken at once");

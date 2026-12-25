@@ -87,7 +87,6 @@
 //! each look at the token first.
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,7 +96,7 @@ use duet_ops::{
     plan_delete, skip_write_protected, write_protected_targets,
 };
 use duet_search::FileNumbers;
-use duet_types::{FileIdentity, VPath};
+use duet_types::{FileIdentity, FileKey, VPath};
 use duet_vfs::{FileSystem, ListOpts, LocalFs};
 use duet_widgets::theme::TokenPalette;
 use futures_util::StreamExt as _;
@@ -961,14 +960,14 @@ pub(crate) struct Accepted {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Listed {
     /// Which file it was, if the listing says ([`FileIdentity::key`]).
-    pub(crate) id: Option<NonZeroU64>,
+    pub(crate) id: Option<FileKey>,
     pub(crate) folder: bool,
 }
 
 impl Listed {
     /// Whether that was `now`, as far as it can be told.
     fn is(&self, now: &FileIdentity) -> bool {
-        self.id.is_none_or(|id| id == now.key()) && (self.folder || !now.kind.is_dir())
+        self.id.is_none_or(|id| id.is_same_file(now.key())) && (self.folder || !now.kind.is_dir())
     }
 }
 
@@ -1845,8 +1844,9 @@ mod tests {
         let file = dir.path().join("a");
         std::fs::write(&file, "").unwrap();
         let path = crate::file_table::local_vpath(&file).unwrap();
+        let other = crate::file_table::local_vpath(dir.path()).unwrap();
         let listed = Listed {
-            id: NonZeroU64::new(1),
+            id: identity_of(&other, &mut FileNumbers::default()).map(|other| other.key()),
             folder: false,
         };
         let request = DeleteRequest {

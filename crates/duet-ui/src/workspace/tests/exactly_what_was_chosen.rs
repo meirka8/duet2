@@ -690,3 +690,122 @@ fn what_replaced_the_users_copy_is_not_their_choice(cx: &mut TestAppContext) {
         }
     });
 }
+
+/// The user's copy over `a` would skip it, and has not come to it yet: what
+/// another program puts there is not the user's.
+#[gpui::test]
+fn a_job_that_has_not_written_a_file_does_not_make_it_the_users(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let new = tempfile::tempdir().unwrap();
+        std::fs::write(new.path().join("a"), "own").unwrap();
+        let big = std::fs::File::create(new.path().join("big")).unwrap();
+        big.set_len(512 << 20).unwrap();
+        let table = at(&workspace, vcx, dir.path(), "a");
+        let a = dir.path().join("a");
+        let vpath = |path: &Path| crate::file_table::local_vpath(path).unwrap();
+        let copy = |name: &str, dest: &Path, size| duet_ops::Step::CopyFile {
+            source: vpath(&new.path().join(name)),
+            dest: vpath(dest),
+            size,
+            conflict: None,
+        };
+        let steps = vec![
+            copy("big", &new.path().join("big 2"), 512 << 20),
+            copy("a", &a, 3),
+        ];
+        let options = duet_ops::PlanOptions {
+            default_conflict: duet_ops::ConflictPolicy::Skip,
+            ..Default::default()
+        };
+        let queue = workspace.read_with(vcx, |ws, _| ws.queue.clone());
+        let job = queue.enqueue(
+            duet_ops::JobKind::Copy,
+            duet_ops::Plan::new(steps, options),
+            0,
+            Arc::new(duet_vfs::LocalFs),
+            new.path().join("state"),
+            1,
+            None,
+        );
+        let over = |queue: &QueueManager| {
+            matches!(
+                queue.job(job).unwrap().state,
+                duet_ops::JobState::Terminal { .. }
+            )
+        };
+        // Should it be over already, it has skipped `a`: the same again.
+        wait_until(vcx, |_| queue.pause(job).is_ok() || over(&queue));
+        replace(&a);
+        vcx.simulate_keystrokes("f2");
+        settle(vcx);
+        let why = table.read_with(vcx, |t, cx| t.file_targets(cx).why());
+        assert_eq!(why.len(), 1, "{why:?}");
+        vcx.simulate_keystrokes("f8");
+        wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["delete"]);
+        assert!(a.exists());
+        let _ = queue.cancel(job);
+        wait_until(vcx, |_| over(&queue));
+    });
+}
+
+/// A folder and all that is in it, only the time edited: a private file
+/// inside stays private. With nothing edited the dialog says so.
+#[gpui::test]
+fn permissions_that_were_not_edited_stay_as_they_are(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    with_policy(cx, "always", |workspace, vcx| {
+        let dir = folder();
+        let inside = dir.path().join("full");
+        let secret = inside.join("secret");
+        std::fs::write(&secret, "k").unwrap();
+        let set = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        set(&inside, 0o755);
+        set(&secret, 0o600);
+        at(&workspace, vcx, dir.path(), "full");
+        let open = |vcx: &mut VisualTestContext| {
+            vcx.simulate_keystrokes("ctrl-a");
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["attributes"]);
+            vcx.executor().advance_clock(Duration::from_millis(310));
+            vcx.dispatch_action(crate::attributes_dialog::ToggleRecursiveApply);
+            workspace.read_with(vcx, |ws, _| ws.attributes_dialog.clone().unwrap())
+        };
+        let enter = duet_widgets::input::Enter { secondary: false };
+        let dialog = open(vcx);
+        told(&workspace, vcx);
+        vcx.dispatch_action(enter.clone());
+        assert_eq!(dialogs(&workspace, vcx), ["attributes"]);
+        assert!(told(&workspace, vcx)[0].starts_with("No field was edited"));
+        assert_eq!(jobs(&workspace, vcx), 0);
+
+        dialog.update_in(vcx, |d, window, cx| {
+            d.set_modified_value("2001-02-03 04:05", window, cx);
+        });
+        vcx.dispatch_action(enter.clone());
+        let is_old = |path: &Path| {
+            let age = std::fs::metadata(path)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .elapsed();
+            age.is_ok_and(|age| age > Duration::from_secs(1_000_000))
+        };
+        wait_until(vcx, |vcx| {
+            dialogs(&workspace, vcx).is_empty() && is_old(&secret)
+        });
+        settle(vcx);
+        assert_eq!((mode(&inside), mode(&secret)), (0o755, 0o600));
+
+        // Written out as the message says, they go to everything inside.
+        let dialog = open(vcx);
+        dialog.update_in(vcx, |d, window, cx| {
+            d.set_mode_octal_value("0755", window, cx)
+        });
+        vcx.dispatch_action(enter);
+        wait_until(vcx, |_| mode(&secret) == 0o755);
+        wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+    });
+}

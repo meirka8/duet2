@@ -6,20 +6,19 @@
 //! before it gives it its name, so a panel that finds another file there can
 //! tell, while the job runs and after it.
 
-use std::collections::HashMap;
-use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
-use duet_types::Metadata;
+use duet_types::{FileKey, Metadata};
 use duet_vfs::EntryIdentity;
 
-/// By step index; shared with the running job.
+/// By step index, for each try of a step; shared with the running job. Kept
+/// for as long as the queue keeps the job: 24 bytes a file.
 #[derive(Debug, Clone, Default)]
-pub struct Published(Arc<Mutex<HashMap<u32, Keys>>>);
+pub struct Published(Arc<Mutex<Vec<(u32, Keys)>>>);
 
 /// A file's [`duet_types::FileIdentity::key`] on a drive that keeps its
 /// number, and on one that does not: the job does not ask which it is.
-type Keys = [Option<NonZeroU64>; 2];
+type Keys = [Option<FileKey>; 2];
 
 impl Published {
     /// `file` is about to be put at `step`'s destination, or just was. Where
@@ -41,13 +40,22 @@ impl Published {
             made.map(|made| made.key())
         });
         let mut published = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        published.insert(step, keys);
+        published.push((step, keys));
+    }
+
+    /// The job is over: nothing is added.
+    pub(crate) fn settle(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shrink_to_fit();
     }
 
     /// What the steps put at their destinations: a key per kind of drive.
-    pub fn each(&self, mut look: impl FnMut(u32, NonZeroU64)) {
-        let published = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        for (&step, keys) in &*published {
+    pub fn each(&self, mut look: impl FnMut(u32, FileKey)) {
+        // Copied: the job waits while this is locked.
+        let published = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (step, keys) in published {
             keys.iter().flatten().for_each(|&key| look(step, key));
         }
     }

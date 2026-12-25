@@ -229,23 +229,10 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
-    /// What tells it from another file: device, number, kind and when it was
-    /// made. Where the filesystem does not say that, a deleted file's number
-    /// is no proof, and when it was last written and its size count too. Not
-    /// a folder's: they change with what is in it.
-    fn tells(&self) -> impl Hash + PartialEq + use<> {
-        let content = self.created.is_none() && !self.kind.is_dir();
-        let number = self.ino.filter(|_| !self.number_changes);
-        (
-            (self.dev, number, self.kind, self.created),
-            content.then_some((self.modified, self.size)),
-        )
-    }
-
     /// Whether it is the same file, which may have been written to since if
     /// the filesystem says when a file was made.
     pub fn is_same_file(&self, other: &Self) -> bool {
-        self.tells() == other.tells()
+        self.key().is_same_file(other.key())
     }
 
     /// Whether `now` may go when the user was told that a file was replaced,
@@ -256,18 +243,57 @@ impl FileIdentity {
     pub fn is_what_was_accepted(&self, now: &Self, again: bool) -> bool {
         let is = |file: &Self| (file.dev, file.kind, file.created);
         let content = |file: &Self| (file.modified, file.size);
-        is(self) == is(now)
-            && ((self.ino.is_some() && self.ino == now.ino && (self.created.is_some() || again))
-                || content(self) == content(now)
-                || (again && self.number_changes))
+        self.is_same_file(now)
+            || is(self) == is(now)
+                && ((self.ino.is_some()
+                    && self.ino == now.ino
+                    && (self.created.is_some() || again))
+                    || content(self) == content(now)
+                    || (again && self.number_changes))
     }
 
-    /// [`Self::is_same_file`] in one number, for a listing of a million: the
-    /// same one is the same file. Not for storing: device numbers change.
-    pub fn key(&self) -> NonZeroU64 {
-        let mut hash = std::hash::DefaultHasher::new();
-        self.tells().hash(&mut hash);
-        NonZeroU64::new(hash.finish()).unwrap_or(NonZeroU64::MIN)
+    /// What tells it from another file: device, number, kind and when it was
+    /// made. Where the filesystem does not say that, a deleted file's number
+    /// is no proof, and when it was last written and its size count too. Not
+    /// a folder's: they change with what is in it. Only where its number may
+    /// change as well, a folder with neither the number nor the time it had
+    /// is another one.
+    pub fn key(&self) -> FileKey {
+        fn hash(of: impl Hash) -> u64 {
+            let mut hash = std::hash::DefaultHasher::new();
+            of.hash(&mut hash);
+            hash.finish()
+        }
+        let unborn = self.created.is_none();
+        let key = if unborn && self.kind.is_dir() && self.number_changes {
+            let number = hash((self.dev, self.ino)) << FileKey::HALF;
+            let written = hash((self.dev, self.modified)) >> FileKey::HALF;
+            FileKey::EITHER | number | written
+        } else {
+            let number = self.ino.filter(|_| !self.number_changes);
+            let content = (unborn && !self.kind.is_dir()).then_some((self.modified, self.size));
+            hash((self.dev, number, self.kind, self.created, content)) & !FileKey::EITHER
+        };
+        FileKey(NonZeroU64::new(key).unwrap_or(NonZeroU64::MIN))
+    }
+}
+
+/// Which file it is, in one number, for a listing of a million. Compared
+/// with [`Self::is_same_file`]. Not for storing: device numbers change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileKey(NonZeroU64);
+
+impl FileKey {
+    /// Set in a key of two halves, of which one that agrees will do.
+    const EITHER: u64 = 1 << 63;
+    const HALF: u32 = 32;
+
+    pub fn is_same_file(self, other: Self) -> bool {
+        let (one, two) = (self.0.get(), other.0.get());
+        let differ = one ^ two;
+        one == two
+            || (one & two & Self::EITHER != 0
+                && (differ >> Self::HALF == 0 || differ << Self::HALF == 0))
     }
 }
 
@@ -339,7 +365,7 @@ mod tests {
         assert_eq!(old.created, None);
         let same = |one: FileIdentity, other: FileIdentity| {
             let same = one.is_same_file(&other);
-            assert_eq!(one.key() == other.key(), same, "one rule");
+            assert_eq!(one.key().is_same_file(other.key()), same, "one rule");
             same
         };
         assert!(same(old, old));
@@ -388,6 +414,38 @@ mod tests {
             };
             assert!(!goes(folder, true), "a folder now");
         }
+    }
+
+    /// ntfs-3g: a folder has no time of creation, and its number may change.
+    #[test]
+    fn a_folder_that_was_replaced_is_told_from_one_in_use() {
+        let folder = |ino, written| {
+            let mut meta = Metadata::minimal(EntryKind::Directory);
+            (meta.dev, meta.ino, meta.number_changes) = (Some(1), Some(ino), true);
+            meta.modified = Some(Timestamp::new(written, 0));
+            meta.identity().unwrap()
+        };
+        let then = folder(7, 100);
+        assert!(then.is_same_file(&folder(7, 100)));
+        assert!(then.is_same_file(&folder(7, 200)), "written into");
+        assert!(then.is_same_file(&folder(8, 100)), "renumbered");
+        assert!(!then.is_same_file(&folder(8, 200)), "another one");
+        let elsewhere = FileIdentity { dev: 2, ..then };
+        assert!(!then.is_same_file(&elsewhere));
+        let file = FileIdentity {
+            kind: EntryKind::File,
+            ..then
+        };
+        assert!(!then.is_same_file(&file) && !file.is_same_file(&then));
+
+        // Asked about once: with something put into it all the time, the
+        // answer holds.
+        let accepted = folder(8, 200);
+        for written in 201..210 {
+            assert!(accepted.is_what_was_accepted(&folder(8, written), false));
+        }
+        assert!(!accepted.is_what_was_accepted(&folder(9, 300), false));
+        assert!(accepted.is_what_was_accepted(&folder(9, 300), true));
     }
 
     /// The empty date of a FAT drive is no time of creation.
