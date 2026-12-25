@@ -350,7 +350,8 @@ fn ntfs_3g_every_kind_of_job_works() {
 
 /// The first thing done on a freshly mounted ntfs-3g drive is a copy into its
 /// top folder, or a move out of it. That folder has another inode number until
-/// somebody asks the driver, so nothing may look at the drive before the job.
+/// somebody asks the driver, so nothing may look at the drive before the job;
+/// with an owner given at mounting, the kernel would do so itself.
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn ntfs_3g_a_job_in_the_top_folder_right_after_mounting() {
@@ -365,7 +366,7 @@ fn ntfs_3g_a_job_in_the_top_folder_right_after_mounting() {
         let scratch = scratch();
         let (image, mnt) = (scratch.path().join("fs.img"), scratch.path().join("mnt"));
         let (image, at) = (image.to_str().unwrap(), mnt.to_str().unwrap());
-        device(&["ntfs-up", image, at, "64"]);
+        device(&["ntfs-up", image, at, "64", "no-owner"]);
         LoopFs {
             _scratch: scratch,
             mnt,
