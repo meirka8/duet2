@@ -382,6 +382,13 @@ impl DeviceGuard {
         self.halted.lock().unwrap().clone()
     }
 
+    /// Stops the job for another reason, before its first step
+    /// (`crate::executor::one_folder`).
+    pub(crate) fn stop(&self, reason: String) {
+        self.halted.lock().unwrap().get_or_insert(reason);
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
     /// Whether the job has been stopped: what a copy in flight asks between
     /// chunks, so it stops streaming.
     pub(crate) fn is_stopped(&self) -> bool {

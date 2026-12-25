@@ -36,48 +36,25 @@ fn trash_and_restore_twice() {
     run_trash_twice(&world.root);
 }
 
-/// Held while a test uses the trash of `/dev/shm`: each removes it if it is
-/// empty, which must not happen between another one's plan and its job. The
-/// lock is there too, for the tests of other checkouts.
-pub fn turn_at_the_shared_trash() -> std::fs::File {
-    let mut place = Path::new("/dev/shm");
-    if !place.is_dir() {
-        place = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    }
-    let uid = rustix::process::getuid().as_raw();
-    let lock = place.join(format!("duet-data-safety-trash-{uid}.lock"));
-    let lock = std::fs::File::create(lock).unwrap();
-    lock.lock().unwrap();
-    lock
-}
-
-/// A real drive as far as the choice of the trash goes: `/dev/shm`, whose
-/// trash is its own. A file in its top folder makes that both the folder the
-/// file comes from and the one the trash is in.
+/// On a drive of its own, never on one the user has a trash on.
 #[test]
 fn a_file_goes_to_its_own_drives_trash_and_back() {
-    let _turn = turn_at_the_shared_trash();
+    crate::enospc::in_namespace("a_file_goes_to_its_own_drives_trash_and_back");
+}
+
+/// `drive` is where a drive is mounted. A file in its top folder makes that
+/// both the folder the file comes from and the one the trash is in.
+pub fn own_trash(drive: &Path) {
     let world = World::new();
-    let shm = Path::new("/dev/shm");
-    let dev = |p: &Path| p.metadata().map(|m| m.dev()).ok();
-    let file = tempfile::Builder::new()
-        .prefix("duet-data-safety-")
-        .tempfile_in(shm);
-    let Ok(file) = file else {
-        eprintln!("skipped: no writable /dev/shm");
-        return;
-    };
-    if dev(shm) == dev(&world.root) {
-        eprintln!("skipped: /dev/shm is not another device");
-        return;
-    }
-    let path = file.path().to_path_buf();
+    let dev = |p: &Path| p.metadata().unwrap().dev();
+    assert_ne!(dev(drive), dev(&world.root));
+    let path = drive.join("file");
     write_file(&path, b"mine");
     let (plan, entry) = plan_trashing(&path, &world.state);
     let trash = entry.content_path.parent().unwrap().parent().unwrap();
-    assert_eq!(trash.parent(), Some(shm), "{entry:?}");
+    assert_eq!(trash.parent(), Some(drive), "{entry:?}");
     let roots: Vec<_> = plan.roots.iter().map(|r| (real(&r.path), r.role)).collect();
-    assert_eq!(roots, [(shm.to_path_buf(), AnchorRole::Destination)]);
+    assert_eq!(roots, [(drive.to_path_buf(), AnchorRole::Destination)]);
 
     clean(&run(
         Backend::Local,
@@ -85,7 +62,7 @@ fn a_file_goes_to_its_own_drives_trash_and_back() {
         plan,
     ));
     assert!(!path.exists());
-    let mounts = MountScan::Explicit(vec![shm.to_path_buf()]);
+    let mounts = MountScan::Explicit(vec![drive.to_path_buf()]);
     let listed = list_trash_entries_with_mounts(&world.state, &mounts).unwrap();
     assert!(listed.iter().any(|e| e.original_path == path), "{listed:?}");
     let cancel = CancelToken::new();
@@ -103,10 +80,6 @@ fn a_file_goes_to_its_own_drives_trash_and_back() {
     ));
     assert_eq!(std::fs::read(&path).unwrap(), b"mine");
     assert!(!entry.info_path.exists() && !entry.content_path.exists());
-    // Only if nothing else is in it.
-    for dir in [trash.join("files"), trash.join("info"), trash.into()] {
-        let _ = std::fs::remove_dir(dir);
-    }
 }
 
 /// The plan that trashes `path`, and the entry it makes.

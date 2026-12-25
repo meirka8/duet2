@@ -764,4 +764,14 @@ pub trait FileSystem: Send + Sync {
     async fn exchange_replace_supported(&self, _p: &VPath) -> bool {
         false
     }
+
+    /// Whether the folder `p` can go on without a name that was made in it
+    /// through another mount of the same storage: a network filesystem or a
+    /// FUSE driver, which may remember what was in the folder. `duet_ops`
+    /// then makes sure in another way that two folders are not one.
+    ///
+    /// The provided implementation answers `true`, which is always safe.
+    async fn may_miss_new_names(&self, _p: &VPath) -> bool {
+        true
+    }
 }
