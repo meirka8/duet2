@@ -1035,10 +1035,18 @@ it was copied, or still has the copy's content.
   of 2 s) is compared by content there. So is every file where there are no
   modification times at all; there a save of the same size while its file is
   being compared is not noticed.
+- **Two saves within 2 s on a FAT drive**: a file saved, moved at once and
+  saved again with the same length while Duet compares it has the same time
+  both times, and the second save is lost (safety audit, 1 of 12 with a
+  150 MB file). exFAT and ext4 were not affected.
 - **A program that keeps a file mapped into memory** (databases, some editors
   and virtual machines) can go on writing to it without the time changing,
   until the system has written the pages out, which can take half a minute.
   Such a write after the copy is not noticed. Close the program first.
+  A program that holds a file open goes on writing into the removed one, as
+  with `mv`: torrent downloads and databases in use should not be moved. To
+  come: a write lease on the source, which the kernel refuses while a file
+  is open for writing or mapped.
 - **Another hard link of the same file**: once the job has removed one name,
   the change time says nothing about the others, only size, time and number.
 - **Hard links are read again on those other drives**: each is compared with the copy
