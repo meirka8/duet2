@@ -260,7 +260,7 @@ pub async fn walk(
                         skipped.push((path.clone(), SkipReason::OtherFilesystem));
                     } else if !fresh {
                         skipped.push((path.clone(), SkipReason::AlreadyVisited));
-                    } else if entry.name.contains('\u{FFFD}') {
+                    } else if metadata.name_is_lossy {
                         // A backend decoding names lossily: the path built
                         // from it would name nothing (or something else).
                         skipped.push((path.clone(), SkipReason::UndecodableName));
@@ -779,6 +779,9 @@ mod tests {
         let bad = dir.path().join(std::ffi::OsStr::from_bytes(b"bad\xff"));
         std::fs::create_dir(&bad).unwrap();
         std::fs::write(bad.join("inside.txt"), b"").unwrap();
+        // One that is really called what the other is shown as.
+        std::fs::create_dir(dir.path().join("bad\u{FFFD}")).unwrap();
+        std::fs::write(dir.path().join("bad\u{FFFD}/real.txt"), b"").unwrap();
         std::fs::write(dir.path().join("ok.txt"), b"").unwrap();
         let (summary, events) = collect(&LocalFs, &local(dir.path()), WalkOptions::default()).await;
         let summary = summary.unwrap();
@@ -791,7 +794,7 @@ mod tests {
                 ..
             }
         )));
-        assert_eq!(paths(&events), ["ok.txt"]);
+        assert_eq!(paths(&events), ["bad\u{FFFD}/real.txt", "ok.txt"]);
     }
 
     /// The walk is backend-independent: the same tree on `MemFs`.
