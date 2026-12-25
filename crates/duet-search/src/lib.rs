@@ -11,18 +11,21 @@
 //!   for the dialog's size and date fields, and compilation.
 //! - [`walk`]: the parallel breadth-first traversal that applies all of
 //!   it and streams [`SearchEvent`]s to a sink.
+//! - [`archives`]: the way into archives (T-6.1.11), when asked for.
 //!
 //! Like `duet-index`, this crate reads the local filesystem directly
 //! (design.md §9.7 gives it the traversal), on threads of its own -- it
 //! never runs on the UI thread, and it depends on no UI crate (ADR-002).
-//! Searching through other VFS backends (archives, T-6.1.11; remote
-//! filesystems) is later work.
+//! Archives are read through a `duet-vfs` mount table, on the core runtime.
+//! Searching remote filesystems is later work.
 
+pub mod archives;
 pub mod content;
 pub mod mask;
 pub mod spec;
 pub mod walk;
 
+pub use archives::{ArchiveSearch, SkippedArchive};
 pub use content::{ContentEncodings, ContentError, ContentMatcher, ContentSpec, FileVerdict};
 pub use mask::{MaskError, NameMask};
 pub use spec::{

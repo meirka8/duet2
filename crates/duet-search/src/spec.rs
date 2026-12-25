@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use regex::bytes::{Regex, RegexBuilder};
 
+use crate::archives::ArchiveSearch;
 use crate::content::{ContentError, ContentMatcher, ContentSpec};
 use crate::mask::{MaskError, NameMask};
 
@@ -141,9 +142,31 @@ pub struct CompiledSearch {
     pub(crate) follow_symlinks: bool,
     pub(crate) one_filesystem: bool,
     pub(crate) max_depth: Option<u32>,
+    pub(crate) archives: Option<ArchiveSearch>,
 }
 
 impl CompiledSearch {
+    /// Searches inside archives too. That is a lot more work for a content
+    /// search: all files in them are unpacked.
+    pub fn in_archives(mut self, archives: ArchiveSearch) -> Self {
+        self.archives = Some(archives);
+        self
+    }
+
+    /// Whether an entry's size and modification time (in Unix seconds)
+    /// pass. A folder has no size, and an entry without a time is neither
+    /// before nor after one.
+    pub(crate) fn admits(&self, is_dir: bool, size: u64, modified: Option<i64>) -> bool {
+        let (min, max) = self.size;
+        let (after, before) = self.modified;
+        let sized = (min.is_none() && max.is_none())
+            || (!is_dir && min.is_none_or(|m| size >= m) && max.is_none_or(|m| size <= m));
+        let dated = (after.is_none() && before.is_none())
+            || modified
+                .is_some_and(|t| after.is_none_or(|a| t >= a) && before.is_none_or(|b| t <= b));
+        sized && dated
+    }
+
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
     }
@@ -185,6 +208,7 @@ impl SearchSpec {
             follow_symlinks: self.follow_symlinks,
             one_filesystem: self.one_filesystem,
             max_depth: self.max_depth,
+            archives: None,
         })
     }
 }

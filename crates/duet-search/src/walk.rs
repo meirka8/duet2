@@ -50,11 +50,12 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use duet_types::{EntryKind, Metadata, Timestamp};
+use duet_types::{EntryKind, Metadata, Timestamp, VPath};
 
+use crate::archives::{self, SkippedArchive};
 use crate::content::FileVerdict;
 use crate::spec::{CompiledSearch, KindFilter};
 
@@ -72,8 +73,12 @@ const MAX_ERROR_EVENTS: u64 = 100;
 /// [`metadata_from_std`]).
 #[derive(Debug, Clone)]
 pub struct SearchHit {
+    /// For an entry of an archive, its path as if the archive was a folder:
+    /// `/home/u/a.zip/docs/x`.
     pub path: PathBuf,
     pub metadata: Metadata,
+    /// Where an entry of an archive really is; `None` for a file on disk.
+    pub in_archive: Option<VPath>,
 }
 
 /// Counters, as of one moment.
@@ -88,6 +93,12 @@ pub struct SearchProgress {
     pub errors: u64,
     /// The directory a worker most recently started on.
     pub current: Option<PathBuf>,
+    /// Archives opened, those inside others included.
+    pub archives: u64,
+    /// Archives left out, or searched in part.
+    pub archives_skipped: u64,
+    /// The archive being searched, as [`SearchHit::path`].
+    pub archive: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +111,9 @@ pub enum SearchEvent {
         path: PathBuf,
         message: String,
     },
+    /// An archive that was left out, or searched in part. Of thousands, the
+    /// last ones are only counted ([`SearchProgress::archives_skipped`]).
+    ArchiveSkipped(SkippedArchive),
     Finished {
         progress: SearchProgress,
         elapsed: Duration,
@@ -164,6 +178,7 @@ pub fn run(search: CompiledSearch, sink: SearchSink, cancel: Arc<AtomicBool>) ->
         cancel,
         stats: Stats::default(),
         current: Mutex::new(None),
+        archive: Mutex::new(None),
         search,
         sink,
     };
@@ -206,8 +221,11 @@ pub fn run(search: CompiledSearch, sink: SearchSink, cancel: Arc<AtomicBool>) ->
 #[derive(Default)]
 struct Queue {
     pending: VecDeque<DirJob>,
+    /// Taken up when no directory is waiting, one at a time.
+    archives: VecDeque<ArchiveJob>,
+    in_archive: bool,
     /// Workers currently processing a directory (and so possibly about
-    /// to queue more).
+    /// to queue more) or an archive.
     active: usize,
     done: bool,
 }
@@ -218,13 +236,32 @@ struct DirJob {
     dev: u64,
 }
 
+struct ArchiveJob {
+    path: PathBuf,
+    size: u64,
+}
+
+enum Job {
+    Dir(DirJob),
+    Archive(ArchiveJob),
+}
+
+/// What one directory turned up.
 #[derive(Default)]
-struct Stats {
-    dirs: AtomicU64,
-    entries: AtomicU64,
-    bytes: AtomicU64,
+struct Turnup {
+    dirs: Vec<DirJob>,
+    archives: Vec<ArchiveJob>,
+}
+
+#[derive(Default)]
+pub(crate) struct Stats {
+    pub(crate) dirs: AtomicU64,
+    pub(crate) entries: AtomicU64,
+    pub(crate) bytes: AtomicU64,
     hits: AtomicU64,
     errors: AtomicU64,
+    pub(crate) archives: AtomicU64,
+    archives_skipped: AtomicU64,
 }
 
 /// Which directory it is, for the visited set (see "Mounts and loops").
@@ -260,17 +297,18 @@ fn inode_number(path: &Path, meta: &StdMetadata) -> u64 {
     if numbered { meta.ino() } else { 0 }
 }
 
-struct Shared {
+pub(crate) struct Shared {
     queue: Mutex<Queue>,
     /// Signalled when work is queued or the walk is done.
     work: Condvar,
     /// Signalled when the walk is done (the coordinator waits on it).
     finished: Condvar,
     visited: Mutex<HashSet<DirId>>,
-    cancel: Arc<AtomicBool>,
-    stats: Stats,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) stats: Stats,
     current: Mutex<Option<PathBuf>>,
-    search: CompiledSearch,
+    archive: Mutex<Option<PathBuf>>,
+    pub(crate) search: CompiledSearch,
     sink: SearchSink,
 }
 
@@ -316,8 +354,25 @@ impl Shared {
         }
     }
 
+    pub(crate) fn set_archive(&self, path: Option<&Path>) {
+        let mut archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+        *archive = path.map(Path::to_path_buf);
+    }
+
+    /// Counts it, and tells the sink of the first `most`.
+    pub(crate) fn skipped(&self, archive: SkippedArchive, most: u64) {
+        let n = self.stats.archives_skipped.fetch_add(1, Ordering::Relaxed);
+        if n < most {
+            (self.sink)(SearchEvent::ArchiveSkipped(archive));
+        }
+    }
+
     fn snapshot(&self) -> SearchProgress {
+        let archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
         SearchProgress {
+            archives: self.stats.archives.load(Ordering::Relaxed),
+            archives_skipped: self.stats.archives_skipped.load(Ordering::Relaxed),
+            archive: archive.clone(),
             dirs: self.stats.dirs.load(Ordering::Relaxed),
             entries: self.stats.entries.load(Ordering::Relaxed),
             bytes: self.stats.bytes.load(Ordering::Relaxed),
@@ -331,21 +386,29 @@ impl Shared {
         }
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    /// The next directory, or `None` once there is nothing left (or the
+    /// The next directory or archive, or `None` once there is nothing left (or the
     /// search was cancelled).
-    fn next_job(&self) -> Option<DirJob> {
+    fn next_job(&self) -> Option<Job> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.cancelled() {
                 queue.pending.clear();
+                queue.archives.clear();
             }
             if let Some(job) = queue.pending.pop_front() {
                 queue.active += 1;
-                return Some(job);
+                return Some(Job::Dir(job));
+            }
+            if !queue.in_archive
+                && let Some(job) = queue.archives.pop_front()
+            {
+                queue.in_archive = true;
+                queue.active += 1;
+                return Some(Job::Archive(job));
             }
             if queue.active == 0 {
                 queue.done = true;
@@ -358,13 +421,24 @@ impl Shared {
     }
 
     /// Queues what one directory turned up and marks it finished.
-    fn complete_job(&self, subdirs: Vec<DirJob>) {
+    fn complete_dir(&self, found: Turnup) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        queue.active -= 1;
         if !self.cancelled() {
-            queue.pending.extend(subdirs);
+            queue.pending.extend(found.dirs);
+            queue.archives.extend(found.archives);
         }
-        if queue.pending.is_empty() && queue.active == 0 {
+        self.complete(queue);
+    }
+
+    fn complete_archive(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.in_archive = false;
+        self.complete(queue);
+    }
+
+    fn complete(&self, mut queue: MutexGuard<'_, Queue>) {
+        queue.active -= 1;
+        if queue.pending.is_empty() && queue.archives.is_empty() && queue.active == 0 {
             queue.done = true;
             self.finished.notify_all();
         }
@@ -372,12 +446,12 @@ impl Shared {
     }
 }
 
-struct Worker<'a> {
-    shared: &'a Shared,
+pub(crate) struct Worker<'a> {
+    pub(crate) shared: &'a Shared,
     hits: Vec<SearchHit>,
     last_flush: Instant,
     /// Content-search window buffer, reused for every file.
-    buf: Vec<u8>,
+    pub(crate) buf: Vec<u8>,
 }
 
 impl<'a> Worker<'a> {
@@ -392,13 +466,24 @@ impl<'a> Worker<'a> {
 
     fn run(mut self) {
         while let Some(job) = self.shared.next_job() {
-            let subdirs = self.process(&job);
-            self.flush();
-            self.shared.complete_job(subdirs);
+            match job {
+                Job::Dir(job) => {
+                    let found = self.process(&job);
+                    self.flush();
+                    self.shared.complete_dir(found);
+                }
+                Job::Archive(job) => {
+                    if let Some(archives) = &self.shared.search.archives {
+                        archives::search(&mut self, archives, &job.path, job.size);
+                    }
+                    self.flush();
+                    self.shared.complete_archive();
+                }
+            }
         }
     }
 
-    fn process(&mut self, job: &DirJob) -> Vec<DirJob> {
+    fn process(&mut self, job: &DirJob) -> Turnup {
         let shared = self.shared;
         let search = &shared.search;
         *shared.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.path.clone());
@@ -406,12 +491,12 @@ impl<'a> Worker<'a> {
             Ok(entries) => entries,
             Err(err) => {
                 shared.error(&job.path, err.to_string());
-                return Vec::new();
+                return Turnup::default();
             }
         };
         shared.stats.dirs.fetch_add(1, Ordering::Relaxed);
         let descend = search.max_depth.is_none_or(|max| job.depth < max);
-        let mut subdirs = Vec::new();
+        let mut found = Turnup::default();
 
         for entry in entries {
             if shared.cancelled() {
@@ -456,7 +541,7 @@ impl<'a> Worker<'a> {
                 match meta {
                     Ok(meta) => {
                         if self.may_enter(&path, &meta, job.dev) {
-                            subdirs.push(DirJob {
+                            found.dirs.push(DirJob {
                                 path: path.clone(),
                                 depth: job.depth + 1,
                                 dev: meta.dev(),
@@ -465,6 +550,21 @@ impl<'a> Worker<'a> {
                     }
                     Err(err) => shared.error(&path, err.to_string()),
                 }
+            }
+
+            if let Some(archives) = &search.archives
+                && (followed.is_some() || file_type.is_file())
+                && archives.opens(&name.to_string_lossy())
+                && let Some(meta) = followed
+                    .clone()
+                    .or_else(|| fs::symlink_metadata(&path).ok())
+                && meta.is_file()
+                && shared.first_visit(&path, &meta)
+            {
+                found.archives.push(ArchiveJob {
+                    path: path.clone(),
+                    size: meta.len(),
+                });
             }
 
             let kind_ok = match search.kind {
@@ -477,7 +577,7 @@ impl<'a> Worker<'a> {
             }
             self.consider(path, followed);
         }
-        subdirs
+        found
     }
 
     /// Whether the walk may enter the directory at `path`.
@@ -511,17 +611,7 @@ impl<'a> Worker<'a> {
         };
         // Filters judge what the entry *is* -- the target, when following.
         let judged = followed.as_ref().unwrap_or(&own);
-        let (min, max) = search.size;
-        if (min.is_some() || max.is_some())
-            && (judged.is_dir()
-                || min.is_some_and(|m| judged.len() < m)
-                || max.is_some_and(|m| judged.len() > m))
-        {
-            return;
-        }
-        let (after, before) = search.modified;
-        let mtime = judged.mtime();
-        if after.is_some_and(|a| mtime < a) || before.is_some_and(|b| mtime > b) {
+        if !search.admits(judged.is_dir(), judged.len(), Some(judged.mtime())) {
             return;
         }
         if let Some(content) = &search.content {
@@ -555,17 +645,29 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        shared.stats.hits.fetch_add(1, Ordering::Relaxed);
-        self.hits.push(SearchHit {
+        self.hit(SearchHit {
             metadata: metadata_from_std(&own),
             path,
+            in_archive: None,
         });
+    }
+
+    pub(crate) fn hit(&mut self, hit: SearchHit) {
+        self.shared.stats.hits.fetch_add(1, Ordering::Relaxed);
+        self.hits.push(hit);
         if self.hits.len() >= FLUSH_COUNT || self.last_flush.elapsed() >= FLUSH_INTERVAL {
             self.flush();
         }
     }
 
-    fn flush(&mut self) {
+    /// Before something that takes a while, or may (`long`).
+    pub(crate) fn flush_before(&mut self, long: bool) {
+        if long || self.last_flush.elapsed() >= FLUSH_INTERVAL {
+            self.flush();
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
         self.last_flush = Instant::now();
         if !self.hits.is_empty() {
             (self.shared.sink)(SearchEvent::Hits(std::mem::take(&mut self.hits)));

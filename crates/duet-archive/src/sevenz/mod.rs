@@ -200,17 +200,17 @@ pub struct SevenZState {
 impl Default for SevenZState {
     fn default() -> Self {
         SevenZState::new(
-            MOUNT_DECODER_MEMORY,
+            MemBudget::for_mount(MOUNT_DECODER_MEMORY, false),
             MemberSpills::new(None, SpillConfig::OFF),
         )
     }
 }
 
 impl SevenZState {
-    fn new(decoder_memory: u64, spills: MemberSpills) -> Self {
+    fn new(budget: Arc<MemBudget>, spills: MemberSpills) -> Self {
         let shared = Arc::new(Shared {
             pool: Pool::default(),
-            budget: MemBudget::new(decoder_memory),
+            budget,
             spills,
             counters: Arc::default(),
             damaged: Mutex::default(),
@@ -324,7 +324,7 @@ impl ArchiveFormat for SevenZFormat {
             input: &mut input,
             failed: &failed,
             limits,
-            budget: MemBudget::new(self.decoder_memory),
+            budget: MemBudget::for_mount(self.decoder_memory, src.options.background),
             cancelled: &cancelled,
         };
         let (mut archive, names_encrypted) = read_archive(&mut open, &contents, out)?;
@@ -427,7 +427,7 @@ impl ArchiveFormat for SevenZFormat {
         _index: &ArchiveIndex<SevenZData>,
     ) -> Result<SevenZState> {
         Ok(SevenZState::new(
-            self.decoder_memory,
+            MemBudget::for_mount(self.decoder_memory, src.options.background),
             MemberSpills::new(src.options.scratch.clone(), self.spill),
         ))
     }

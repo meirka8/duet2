@@ -133,16 +133,15 @@ pub struct TarState {
 impl Default for TarState {
     fn default() -> Self {
         TarState::new(
-            MOUNT_DECODER_MEMORY,
+            MemBudget::for_mount(MOUNT_DECODER_MEMORY, false),
             MemberSpills::new(None, SpillConfig::OFF),
         )
     }
 }
 
 impl TarState {
-    fn new(decoder_memory: u64, spills: MemberSpills) -> Self {
+    fn new(budget: Arc<MemBudget>, spills: MemberSpills) -> Self {
         let pool = Arc::new(Pool::default());
-        let budget = MemBudget::new(decoder_memory);
         let weak = Arc::downgrade(&pool);
         budget.set_reclaimer(move |which| weak.upgrade().is_some_and(|p| p.evict_one(which)));
         TarState {
@@ -391,7 +390,7 @@ impl TarFormat {
     ) -> Result<()> {
         let mut rec = Recorder::default();
         // Reading the list takes the same dictionaries as reading members.
-        let budget = MemBudget::new(self.decoder_memory);
+        let budget = MemBudget::for_mount(self.decoder_memory, src.options.background);
         budget.set_cancelled(input.abandoned());
         let ring = match &src.options.scratch {
             // Nothing a password protects goes to the disk.
@@ -580,7 +579,7 @@ impl ArchiveFormat for TarFormat {
         _index: &ArchiveIndex<Self::Locator>,
     ) -> Result<Self::MountState> {
         Ok(TarState::new(
-            self.decoder_memory,
+            MemBudget::for_mount(self.decoder_memory, src.options.background),
             MemberSpills::new(src.options.scratch.clone(), self.spill),
         ))
     }

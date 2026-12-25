@@ -593,6 +593,8 @@ impl SearchDialogState {
                         self.first_error = Some(format!("{}: {message}", path.display()));
                     }
                 }
+                // The dialog has no switch for archives yet (T-6.1.11).
+                SearchEvent::ArchiveSkipped(_) => {}
                 SearchEvent::Finished {
                     progress,
                     elapsed,

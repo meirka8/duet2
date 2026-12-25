@@ -436,6 +436,8 @@ pub(crate) struct SpillArea {
     budget: Option<u64>,
     instance: Mutex<Option<Arc<Instance>>>,
     handle: Option<Handle>,
+    /// See [`super::MountTableConfig::background`].
+    background: bool,
     acct: Arc<Accounting>,
     /// Test hook: `(total, available)` bytes instead of `fstatvfs`.
     #[cfg(test)]
@@ -445,12 +447,18 @@ pub(crate) struct SpillArea {
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl SpillArea {
-    pub(crate) fn new(root: Option<PathBuf>, budget: Option<u64>, handle: Option<Handle>) -> Self {
+    pub(crate) fn new(
+        root: Option<PathBuf>,
+        budget: Option<u64>,
+        handle: Option<Handle>,
+        background: bool,
+    ) -> Self {
         SpillArea {
             root,
             budget,
             instance: Mutex::new(None),
             handle,
+            background,
             acct: Arc::default(),
             #[cfg(test)]
             disk: Mutex::new(None),
@@ -543,8 +551,12 @@ impl SpillArea {
     ) -> Result<std::result::Result<Reservation, Shortfall>> {
         let inst = self.instance()?;
         let (total, available) = self.disk(&inst)?;
-        let keep_free = total / 20;
-        let limit = self.budget.unwrap_or(total / 10);
+        // What a background table leaves free, the others may still use.
+        let (keep_free, share) = match self.background {
+            true => (total / 10, total / 20),
+            false => (total / 20, total / 10),
+        };
+        let limit = self.budget.unwrap_or(share);
         let mut c = self.acct.lock();
         let fits_budget = c.used.saturating_add(size) <= limit;
         let room = available
@@ -909,7 +921,7 @@ mod tests {
     use super::*;
 
     fn area(root: PathBuf) -> Arc<SpillArea> {
-        Arc::new(SpillArea::new(Some(root), None, None))
+        Arc::new(SpillArea::new(Some(root), None, None, false))
     }
 
     #[test]
@@ -1021,7 +1033,7 @@ mod tests {
 
     #[test]
     fn no_cache_directory_is_a_clear_fatal_error() {
-        let a = SpillArea::new(None, None, None);
+        let a = SpillArea::new(None, None, None, false);
         let err = a.instance().err().unwrap();
         assert_eq!(err.kind(), ErrorKind::Fatal);
         assert!(err.to_string().contains("XDG_CACHE_HOME"), "{err}");
@@ -1034,6 +1046,7 @@ mod tests {
             Some(tmp.path().join("mounts")),
             Some(100),
             None,
+            false,
         ));
         let r1 = a.reserve_blocking(60).unwrap().unwrap();
         let Err(short) = a.reserve_blocking(60).unwrap() else {
@@ -1052,6 +1065,7 @@ mod tests {
             Some(tmp.path().join("mounts")),
             Some(u64::MAX),
             None,
+            false,
         ));
         // 1000 bytes total, 600 free, 50 kept free: room for 550.
         *a.disk.lock().unwrap() = Some((1000, 600));
@@ -1062,6 +1076,24 @@ mod tests {
         assert!(a.reserve_blocking(200).unwrap().is_err());
         assert!(a.reserve_blocking(150).unwrap().is_ok());
         drop(held);
+    }
+
+    /// Whatever a background table takes, an ordinary one still finds room.
+    #[test]
+    fn a_background_table_leaves_more_of_the_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Some(tmp.path().join("mounts"));
+        let a = Arc::new(SpillArea::new(root.clone(), None, None, true));
+        let taken = |a: &Arc<SpillArea>, free: u64| {
+            *a.disk.lock().unwrap() = Some((1000, free));
+            let fits = |n: &u64| a.reserve_blocking(*n).unwrap().is_ok();
+            (0..=1000).rev().find(fits).unwrap()
+        };
+        assert_eq!(taken(&a, 1000), 50, "a twentieth of the volume");
+        assert_eq!(taken(&a, 130), 30, "a tenth stays free");
+        assert_eq!(taken(&a, 100), 0);
+        let panels = Arc::new(SpillArea::new(root, None, None, false));
+        assert_eq!(taken(&panels, 100), 50);
     }
 
     #[tokio::test]

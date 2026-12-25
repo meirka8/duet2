@@ -18,6 +18,11 @@
 //! mount: in the decoders' they would starve every read. One of up to
 //! [`SMALL_LIST`] is always let in, full or not (and counted): an ordinary
 //! archive opens whatever the others hold.
+//!
+//! Mounts of a background table (`MountOptions::background`: a search
+//! through archives) take nothing of either. They have [`BACKGROUND`] and
+//! [`BACKGROUND_LISTS`] on top of the table above, and what needs more than
+//! that is refused at once, larger ones included.
 
 use std::io;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
@@ -70,6 +75,8 @@ struct GateState {
 /// when nothing else is.
 struct Gate {
     limit: u64,
+    /// Not even then.
+    strict: bool,
     state: Mutex<GateState>,
     cv: Condvar,
 }
@@ -78,6 +85,7 @@ impl Gate {
     fn new(limit: u64) -> Self {
         Gate {
             limit,
+            strict: false,
             state: Mutex::default(),
             cv: Condvar::new(),
         }
@@ -89,7 +97,7 @@ impl Gate {
 
     /// Whether a holder of `held` bytes may have `more`.
     fn fits(&self, st: &GateState, held: u64, more: u64) -> bool {
-        st.used <= held || st.used.saturating_add(more) <= self.limit
+        (st.used <= held && !self.strict) || st.used.saturating_add(more) <= self.limit
     }
 
     fn add(st: &mut GateState, n: u64) {
@@ -143,7 +151,27 @@ const SMALL_LIST: u64 = 8 << 20;
 static INDEXES: LazyLock<Arc<Process>> =
     LazyLock::new(|| Arc::new(Process::new(192 << 20, 832 << 20, 64 << 20, SMALL_LIST)));
 
+/// Decoder memory for all background mounts together: what counts as an
+/// ordinary archive, so one compressed with `7z -mx=9` or `xz -9e` is read.
+pub const BACKGROUND: u64 = 288 << 20;
+
+/// And for their lists of files: some 900,000 of them.
+pub const BACKGROUND_LISTS: u64 = 256 << 20;
+
+static BACKGROUND_DECODERS: LazyLock<Arc<Process>> =
+    LazyLock::new(|| Arc::new(Process::background(BACKGROUND)));
+
+static BACKGROUND_INDEXES: LazyLock<Arc<Process>> =
+    LazyLock::new(|| Arc::new(Process::background(BACKGROUND_LISTS)));
+
 impl Process {
+    /// One lane, and nothing gets by its limit.
+    fn background(limit: u64) -> Self {
+        let mut process = Self::new(limit, 0, u64::MAX, 0);
+        process.small.strict = true;
+        process
+    }
+
     fn new(small: u64, large: u64, large_from: u64, always: u64) -> Self {
         Process {
             small: Gate::new(small),
@@ -214,9 +242,20 @@ impl std::fmt::Debug for MemBudget {
 }
 
 impl MemBudget {
-    /// A mount's budget of `limit` bytes within the program's.
+    /// A mount's budget of `limit` bytes within the program's; `background`
+    /// as in the mount's `MountOptions`.
+    pub fn for_mount(limit: u64, background: bool) -> Arc<Self> {
+        let process = match background {
+            true => &BACKGROUND_DECODERS,
+            false => &DECODERS,
+        };
+        Self::within(limit, LazyLock::force(process).clone())
+    }
+
+    /// Only for tests: a format says whom its mount is for.
+    #[cfg(test)]
     pub fn new(limit: u64) -> Arc<Self> {
-        Self::within(limit, DECODERS.clone())
+        Self::for_mount(limit, false)
     }
 
     fn within(limit: u64, process: Arc<Process>) -> Arc<Self> {
@@ -228,6 +267,11 @@ impl MemBudget {
         });
         budget.process.mounts().push(Arc::downgrade(&budget));
         budget
+    }
+
+    #[cfg(test)]
+    pub fn is_background(&self) -> bool {
+        Arc::ptr_eq(&self.process, LazyLock::force(&BACKGROUND_DECODERS))
     }
 
     /// What frees charged memory not in use: it ends one idle decoder among
@@ -296,7 +340,9 @@ impl MemBudget {
             if freed {
                 continue;
             }
-            if Instant::now() >= until {
+            // Waiting makes no room for one that never fits.
+            let never = lane.strict && n > lane.limit;
+            if never || Instant::now() >= until {
                 return Err(self.failure(n, &full).io());
             }
             match full {
@@ -317,6 +363,12 @@ impl MemBudget {
                  Duet allows for one archive. Try again when they are done",
                 used >> 20,
                 self.limit() >> 20
+            ),
+            Full::Program(_) if self.process.lane(n).strict => format!(
+                "unpacking this takes {} MiB of memory, and a search through archives may use \
+                 {} MiB",
+                n.div_ceil(1 << 20),
+                self.process.lane(n).limit >> 20
             ),
             Full::Program(used) => format!(
                 "unpacking this takes {} MiB of memory, and the open archives together are \
@@ -380,17 +432,31 @@ impl std::fmt::Debug for IndexCharge {
 
 impl Default for IndexCharge {
     fn default() -> Self {
-        Self::within(INDEXES.clone())
+        Self::for_mount(false)
     }
 }
 
 impl IndexCharge {
+    /// `background` as in the mount's `MountOptions`.
+    pub fn for_mount(background: bool) -> Self {
+        let process = match background {
+            true => &BACKGROUND_INDEXES,
+            false => &INDEXES,
+        };
+        Self::within(LazyLock::force(process).clone())
+    }
+
     fn within(process: Arc<Process>) -> Self {
         IndexCharge { process, n: 0 }
     }
 
     pub fn bytes(&self) -> u64 {
         self.n
+    }
+
+    #[cfg(test)]
+    pub fn is_background(&self) -> bool {
+        Arc::ptr_eq(&self.process, LazyLock::force(&BACKGROUND_INDEXES))
     }
 
     /// Makes it `n` bytes. On failure it stays as it was.
@@ -419,6 +485,14 @@ impl IndexCharge {
 
     /// `mine`: what this one holds in `lane`.
     fn full(n: u64, lane: &Gate, mine: u64) -> NoMemory {
+        if lane.strict {
+            return NoMemory(format!(
+                "its list of files takes {} MiB of memory or more, and a search through archives \
+                 may use {} MiB for that",
+                n.div_ceil(1 << 20),
+                lane.limit >> 20
+            ));
+        }
         NoMemory(format!(
             "its list of files takes {} MiB of memory or more, and those of other open archives \
              are using {} of the {} MiB Duet allows for all of them together. Close one and try \
@@ -481,6 +555,28 @@ mod tests {
         drop((huge, small, other));
         assert_eq!(used(&p), (0, 0));
         assert!(now(&mounts[1], 30).is_ok());
+    }
+
+    /// Whatever a search takes, a panel finds as much as before; and it
+    /// never takes more than its own share, not even for one large archive.
+    #[test]
+    fn background_mounts_have_a_budget_of_their_own() {
+        let p = Arc::new(Process::background(100 * MIB));
+        let mount = MemBudget::within(1000 * MIB, p.clone());
+        let e = mount.charge(101 * MIB, None).unwrap_err();
+        assert!(NoMemory::is(&e));
+        assert!(e.to_string().contains("101 MiB"), "{e}");
+        assert!(e.to_string().contains("may use 100 MiB"), "{e}");
+        assert_eq!(mount.used(), 0);
+        let all = now(&mount, 100).unwrap();
+        assert!(now(&mount, 1).is_err());
+        drop(all);
+
+        let mut list = IndexCharge::within(p.clone());
+        let e = list.set(101 * MIB).unwrap_err();
+        assert!(e.to_string().contains("may use 100 MiB"), "{e}");
+        list.set(60 * MIB).unwrap();
+        assert!(IndexCharge::within(p.clone()).set(41 * MIB).is_err());
     }
 
     #[test]
