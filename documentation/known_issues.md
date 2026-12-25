@@ -178,6 +178,10 @@ the drive and mount it again. The job still pauses as for a full drive if
 - a small ext2 or ext4 drive (one block group, 128 MB or less) has lost its
   list of used blocks: it shows nothing free then.
 
+The other way round, a drive that only ran out of space while something was
+flushed counts as failed after Duet was restarted, because the journal does not
+say why it was noted: "no space" from it then fails the step if it shows room.
+
 Nothing hangs and nothing is lost: resuming tries again, cancelling ends the
 job with its sources in place.
 

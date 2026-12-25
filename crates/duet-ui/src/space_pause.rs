@@ -45,7 +45,7 @@ use duet_widgets::layout::WindowExt as _;
 use duet_widgets::toast;
 use gpui::{App, Window};
 
-use crate::viewer::human_size;
+use crate::file_table::write_byte_count;
 
 /// The type whose `TypeId` identifies the one out-of-space toast, so it
 /// can be replaced and removed by id (`Notification::id`).
@@ -122,10 +122,11 @@ impl SpacePause {
     /// What to add to the names: a sentence for each drive with room.
     fn room_text(&self) -> String {
         let room = self.showing_room.iter().map(|(name, bytes)| {
+            let mut free = String::new();
+            write_byte_count(&mut free, *bytes);
             format!(
-                " {name} shows {} free all the same: there may be a quota, or a folder there \
-                 may take no more entries.",
-                human_size(*bytes)
+                " {name} shows {free} free all the same: there may be a quota, or a folder there \
+                 may take no more entries."
             )
         });
         room.collect()
@@ -335,7 +336,7 @@ mod tests {
         assert_eq!(pause.notice_change(false), Some(true));
         for text in [pause.notice_text(), pause.banner_text().unwrap()] {
             assert!(
-                text.contains("on /mnt/a. /mnt/a shows 40.0 MiB free"),
+                text.contains("on /mnt/a. /mnt/a shows 40.0 MB free"),
                 "{text}"
             );
             assert!(text.contains("quota") && text.contains("Shift+R"), "{text}");

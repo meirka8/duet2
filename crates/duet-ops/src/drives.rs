@@ -470,8 +470,13 @@ pub(crate) async fn says_full(
     bytes: u64,
     entries: u64,
 ) -> Option<ShowsRoom> {
-    // Not `at` itself, which may not be there.
-    let folder = at.parent().unwrap_or_else(|| at.clone());
+    // A failed flush names the folder itself, which can be the top one of the
+    // drive. Anything else may not be there, or be a symlink to another drive.
+    let is_folder = fs.stat(at, false).await.is_ok_and(|meta| meta.is_dir());
+    let folder = match at.parent() {
+        Some(parent) if !is_folder => parent,
+        _ => at.clone(),
+    };
     let shows = fs.volume_stats(&folder).await.ok()?;
     if shows.available_bytes < bytes.saturating_add(FOR_ITSELF) {
         return None;
@@ -564,6 +569,22 @@ mod tests {
             ids: ids.to_vec(),
             boot: "this one".to_string(),
         }
+    }
+
+    /// The top folder of a drive is on that drive, and its parent is not.
+    #[tokio::test]
+    async fn a_drive_that_says_it_is_full_is_the_one_the_folder_is_on() {
+        let asked = async |p: &str| {
+            let at = VPath::local(UnixPathBuf::new(p).unwrap());
+            says_full(&LocalFs, &at, 0, 0).await.is_some()
+        };
+        if !asked("/nothing of this name").await {
+            eprintln!("skipped: no room on /");
+            return;
+        }
+        // (No room at all.)
+        assert!(!asked("/proc").await);
+        assert!(!asked("/proc/nothing of this name").await);
     }
 
     /// In doubt it is the one that failed, and not the one the job began on.

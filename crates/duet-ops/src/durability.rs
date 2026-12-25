@@ -1004,10 +1004,7 @@ fn failed(target: &SyncTarget, e: &VfsError) -> Box<VfsError> {
         SyncTarget::Data(_) => "could not be made durable",
         SyncTarget::Entry(_) => "could not have its name made durable",
     };
-    Box::new(
-        VfsError::new(e.kind(), format!("{} {what}: {e}", target.path()))
-            .with_path(target.path().clone()),
-    )
+    Kept::of(e, format!("{} {what}: {e}", target.path())).error(target.path())
 }
 
 /// Whether a flush that failed with `e` says anything about the drive, and
@@ -1025,11 +1022,31 @@ fn cannot_ask_there(e: &VfsError) -> bool {
 }
 
 /// An error that is kept and given to several.
-type Kept = (ErrorKind, String);
+#[derive(Debug, Clone)]
+struct Kept {
+    kind: ErrorKind,
+    why: String,
+    /// The kernel's, if it is known: a quota is told from a full drive by it.
+    errno: Option<i32>,
+}
 
-/// `e` once more, to be kept as it is.
-fn kept_copy(e: &VfsError) -> Box<VfsError> {
-    Box::new(VfsError::new(e.kind(), e.message().to_string()))
+impl Kept {
+    /// `e`, in other words.
+    fn of(e: &VfsError, why: String) -> Kept {
+        Kept {
+            kind: e.kind(),
+            why,
+            errno: crate::drives::errno(e),
+        }
+    }
+
+    fn error(&self, at: &VPath) -> Box<VfsError> {
+        let e = VfsError::new(self.kind, self.why.clone()).with_path(at.clone());
+        Box::new(match self.errno {
+            Some(errno) => e.with_source(std::io::Error::from_raw_os_error(errno)),
+            None => e,
+        })
+    }
 }
 
 /// The destination folders of one job run: which are known to be on disk
@@ -1111,21 +1128,21 @@ impl Folders {
                     Err(e) if !is_about_the_drive(&e) => return Err(e),
                     Err(e) => {
                         self.note(fs, &parent, &e).await;
-                        known.failure = Some((e.kind(), e.to_string()));
+                        known.failure = Some(Kept::of(&e, e.to_string()));
                     }
                 }
             }
-            if let Some((kind, why)) = &known.failure {
-                return Err(Box::new(
-                    VfsError::new(
-                        *kind,
-                        format!(
-                            "the folder {} is not on disk: {why}",
-                            folder.inner().as_str()
-                        ),
-                    )
-                    .with_path(folder.clone()),
-                ));
+            if let Some(failure) = &known.failure {
+                let why = format!(
+                    "the folder {} is not on disk: {}",
+                    folder.inner().as_str(),
+                    failure.why
+                );
+                let failure = Kept {
+                    why,
+                    ..failure.clone()
+                };
+                return Err(failure.error(folder));
             }
         }
         Ok(())
@@ -1240,9 +1257,7 @@ impl Folders {
     /// The answer it has.
     fn answer(&self, at: &VPath) -> Option<Result<()>> {
         let answer = self.entries.lock().unwrap().get(at)?.clone();
-        Some(answer.map_or(Ok(()), |(kind, why)| {
-            Err(Box::new(VfsError::new(kind, why).with_path(at.clone())))
-        }))
+        Some(answer.map_or(Ok(()), |kept| Err(kept.error(at))))
     }
 
     /// `folder` is on disk under its name.
@@ -1254,10 +1269,13 @@ impl Folders {
         known.lock().await.named.insert(folder);
     }
 
-    fn keep_answer(&self, at: &VPath, answer: &Result<()>) {
-        let kept = answer.as_ref().err();
-        let kept = kept.map(|e| (e.kind(), e.message().to_string()));
+    fn keep(&self, at: &VPath, failure: Option<&VfsError>) {
+        let kept = failure.map(|e| Kept::of(e, e.message().to_string()));
         self.entries.lock().unwrap().insert(at.clone(), kept);
+    }
+
+    fn keep_answer(&self, at: &VPath, answer: &Result<()>) {
+        self.keep(at, answer.as_ref().err().map(AsRef::as_ref));
     }
 }
 
@@ -1330,7 +1348,7 @@ pub(crate) async fn settle_entries(
             Ok(meta) => open.push((at, meta.kind)),
             Err(e) => {
                 if !folders.has_settled(at) {
-                    folders.keep_answer(at, &Err(kept_copy(&e)));
+                    folders.keep(at, Some(&e));
                 }
                 gone.insert(at, e);
             }
@@ -1437,7 +1455,7 @@ async fn flush_together(
             .iter()
             .find_map(|dev| answers.get(dev).and_then(|a| a.as_ref().err()))
         {
-            folders.keep_answer(at, &Err(kept_copy(e)));
+            folders.keep(at, Some(e));
         } else if on.iter().all(|dev| answers.contains_key(dev)) {
             for name in names {
                 folders.is_named(name).await;
@@ -1594,15 +1612,13 @@ async fn settle_one_by_one(
                         if let Err(e) = &answer {
                             folders.note(fs, parent, e).await;
                         }
-                        let failure = answer.err().map(|e| (e.kind(), e.to_string()));
+                        let failure = answer.err().map(|e| Kept::of(&e, e.to_string()));
                         parents.insert(key.clone(), failure);
                     }
                 }
             }
             match &parents[&key] {
-                Some((kind, why)) => Err(Box::new(
-                    VfsError::new(*kind, why.clone()).with_path((*at).clone()),
-                )),
+                Some(failure) => Err(failure.error(at)),
                 None => Ok(()),
             }
         };

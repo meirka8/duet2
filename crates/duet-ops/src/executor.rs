@@ -502,6 +502,8 @@ struct ExecutorContext {
     folders: Arc<Folders>,
     /// How many copies can be in the making.
     copies_at_once: usize,
+    /// The bytes of the largest copy of the plan.
+    largest_copy: u64,
     /// How the sources looked when they were copied.
     sources: Arc<sources::Sources>,
     /// Set before the first step if it is not certain that a source folder
@@ -2572,6 +2574,12 @@ pub async fn execute(
         own: Arc::new(OwnOutputs::default()),
         folders: Arc::new(Folders::of(&plan)),
         copies_at_once: concurrency,
+        largest_copy: plan
+            .steps
+            .iter()
+            .map(Step::planned_bytes)
+            .max()
+            .unwrap_or(0),
         sources: Arc::new(sources::Sources::of(kind, began_on)),
         doubt: Arc::default(),
     };
@@ -3177,15 +3185,16 @@ async fn run_step_with_retry(
                     if let Some(room) = room.as_ref().filter(|room| room.is_broken) {
                         // Waiting would be for nothing: no space that is
                         // freed helps.
+                        let mut free = String::new();
+                        duet_types::write_byte_count(&mut free, room.bytes);
                         StepOutcome::Failed(StepFailure {
                             step_index,
                             path: step_primary_path(step),
                             kind: ErrorKind::Fatal,
                             message: format!(
-                                "{e}. But the drive shows {} MB free, and a write to it failed \
+                                "{e}. But the drive shows {free} free, and a write to it failed \
                                  before: it can no longer tell what is free. Unmount it and mount \
-                                 it again (unplug a USB drive), then try again",
-                                room.bytes / 1_000_000
+                                 it again (unplug a USB drive), then try again"
                             ),
                         })
                     } else {
@@ -3404,10 +3413,7 @@ async fn room_all_the_same(
         _ => step.planned_bytes(),
     };
     let at_once = ctx.copies_at_once as u64;
-    let largest = ctx.plan.steps.iter().map(Step::planned_bytes).max();
-    let others = largest
-        .unwrap_or(0)
-        .saturating_mul(at_once.saturating_sub(1));
+    let others = ctx.largest_copy.saturating_mul(at_once.saturating_sub(1));
     let mut room = drives::says_full(&*ctx.fs, &at, own.saturating_add(others), at_once).await?;
     // A quota is no word of the drive's about itself.
     room.is_broken &= drives::errno(e) != Some(libc::EDQUOT);
@@ -9670,6 +9676,7 @@ mod tests {
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
             copies_at_once: 1,
+            largest_copy: 0,
             sources: Arc::default(),
         };
 
@@ -10222,6 +10229,7 @@ mod tests {
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
             copies_at_once: 1,
+            largest_copy: 0,
             sources: Arc::default(),
         };
 
@@ -10462,6 +10470,7 @@ mod tests {
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
             copies_at_once: 1,
+            largest_copy: 0,
             sources: Arc::default(),
         };
         let mut report = JobReport::default();
@@ -12135,6 +12144,7 @@ mod tests {
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
             copies_at_once: 1,
+            largest_copy: 0,
             sources: Arc::default(),
         };
         (ctx, counters)

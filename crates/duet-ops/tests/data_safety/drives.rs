@@ -94,6 +94,8 @@ pub enum To {
     Rename,
     Link,
     Symlink,
+    /// It only shows what it shows.
+    Nothing,
 }
 
 impl Drive {
@@ -352,7 +354,9 @@ impl FileSystem for DriveFs {
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> VfsResult<CopyOutcome> {
-        if self.drive.fails == Fails::Write || self.drive.full.is_some() {
+        if self.drive.fails == Fails::Write
+            || self.drive.full.is_some_and(|full| full.to == To::Write)
+        {
             return Ok(CopyOutcome::Unsupported);
         }
         LocalFs.server_side_copy(from, to, on_progress).await
@@ -1288,13 +1292,14 @@ fn wait_or_fail(
     state: &Path,
     job: u64,
     plan: Plan,
+    kind: JobKind,
     resume_first: bool,
 ) -> (JobReport, Vec<Option<u64>>) {
     let journal = Journal::create(JobId(job), state).unwrap();
     block_on(async {
         let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
         let control = ExecutionControl::new();
-        let (id, kind) = (JobId(job), JobKind::Move);
+        let id = JobId(job);
         let run = duet_ops::execute(
             fs,
             id,
@@ -1326,7 +1331,7 @@ const ALL: [To; 5] = [To::Write, To::CreateDir, To::Rename, To::Link, To::Symlin
 const PLENTY: Full = Full {
     to: To::Write,
     since_the_failure: false,
-    free: 40_000_000,
+    free: 40 << 20,
     inodes: Some(1000),
     errno: libc::ENOSPC,
 };
@@ -1359,7 +1364,7 @@ impl Moved {
         let plan = self.plan_with(to, drive);
         let before = self.world.capture();
         let fs = Arc::new(DriveFs::new(drive));
-        let ran = wait_or_fail(fs, &self.world.state, job, plan, again);
+        let ran = wait_or_fail(fs, &self.world.state, job, plan, JobKind::Move, again);
         let after = self.world.capture();
         assert!(after.partials().is_empty(), "{:?}", after.partials());
         check_no_content_lost(&before, &after, &[]).unwrap_or_else(|why| panic!("{to:?}: {why}"));
@@ -1371,7 +1376,7 @@ impl Moved {
 fn failed_as_a_broken_drive(to: To, (report, waited): &(JobReport, Vec<Option<u64>>)) {
     assert!(waited.is_empty(), "{to:?}: {waited:?}");
     let told = |failure: &&duet_ops::StepFailure| {
-        failure.message.contains("shows 40 MB free") && failure.message.contains("Unmount it")
+        failure.message.contains("shows 40.0 MB free") && failure.message.contains("Unmount it")
     };
     assert!(report.errors.iter().any(|e| told(&e)), "{to:?}: {report:?}");
 }
@@ -1476,6 +1481,74 @@ fn a_drive_that_is_only_full_is_waited_for() {
     let (report, waited) = moved.try_on(drive, JOB, To::Symlink, true);
     assert!(moved.drive_failed_is_recorded(JOB), "{report:?}");
     assert_eq!(waited, [Some(PLENTY.free); 2], "{report:?}");
+}
+
+/// The flush of a window's copies, or of a folder, names a quota: the job waits,
+/// also on a drive that failed before.
+#[test]
+fn a_quota_that_a_flush_reports_is_waited_for_on_a_broken_drive_too() {
+    let (mut waits, mut others) = (0, 0);
+    for (nth, whole_flush) in [false, true].into_iter().enumerate() {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            for failing in 1..=12 {
+                let moved = Moved::new();
+                let broken = Drive {
+                    mounted: 640_000
+                        + 1000 * nth as u64
+                        + 100 * u64::from(kind == JobKind::Move)
+                        + failing,
+                    failing: Some(1),
+                    fails: Fails::CreateDir,
+                    whole_flush,
+                    ..Drive::new()
+                };
+                let state = &moved.world.state;
+                let fs = Arc::new(DriveFs::new(broken));
+                run_job(fs, state, 710, JobKind::Move, moved.plan(broken), 1);
+                assert!(moved.drive_failed_is_recorded(710));
+                let quota = Drive {
+                    failing: Some(failing),
+                    fails: Fails::Flush,
+                    errno: libc::EDQUOT,
+                    // (For what it shows.)
+                    full: Some(Full {
+                        to: To::Nothing,
+                        ..PLENTY
+                    }),
+                    ..broken
+                };
+                let from = [vp(&moved.world.root.join("src"))];
+                let options = PlanOptions {
+                    default_conflict: ConflictPolicy::Overwrite,
+                    ..PlanOptions::default()
+                };
+                let cancel = CancelToken::new();
+                let plan = match kind {
+                    JobKind::Copy => {
+                        let sound = DriveFs::new(Drive {
+                            failing: None,
+                            ..quota
+                        });
+                        block_on(plan_copy(&sound, &from, &moved.to, options, &cancel)).unwrap()
+                    }
+                    _ => moved.plan(quota),
+                };
+                let fs = Arc::new(DriveFs::new(quota));
+                let (report, waited) = wait_or_fail(fs, state, JOB, plan, kind, true);
+                let what = format!("{kind:?}, {whole_flush}, flush {failing}: {report:?}");
+                let blamed = |e: &duet_ops::StepFailure| e.message.contains("Unmount it");
+                assert!(!report.errors.iter().any(blamed), "{what}");
+                match waited.first() {
+                    Some(first) => {
+                        assert_eq!(*first, Some(PLENTY.free), "{what}");
+                        waits += 1;
+                    }
+                    None => others += 1,
+                }
+            }
+        }
+    }
+    assert!(waits > 5, "{waits} waited, {others} did not");
 }
 
 /// Duet was killed in between; the resume knows from the journal.

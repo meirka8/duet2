@@ -3508,28 +3508,9 @@ fn write_entry_size(
     write_size(out, kind, bytes);
 }
 
-/// The byte-count half of [`write_size`], split out so
-/// `workspace::status_bar_row`'s "N items, X bytes selected" (T-4.2.3)
-/// can format a *sum* of bytes the same way without dragging in an
-/// `EntryKind` that doesn't apply to a total.
-pub(crate) fn write_byte_count(out: &mut String, bytes: u64) {
-    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
-    if bytes == 0 {
-        out.push_str("0 B");
-        return;
-    }
-    let mut size = bytes as f64;
-    let mut unit = 0;
-    while size >= 1024.0 && unit < UNITS.len() - 1 {
-        size /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        let _ = write!(out, "{bytes} B");
-    } else {
-        let _ = write!(out, "{size:.1} {}", UNITS[unit]);
-    }
-}
+/// The byte-count half of [`write_size`]: `workspace::status_bar_row`'s "N
+/// items, X bytes selected" (T-4.2.3) can format a *sum* of bytes the same way.
+pub(crate) use duet_types::write_byte_count;
 
 /// Unix-seconds -> `YYYY-MM-DD HH:MM`, via Howard Hinnant's `civil_from_days`
 /// algorithm -- the same one S-1's spike used
