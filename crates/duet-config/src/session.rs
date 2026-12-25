@@ -242,7 +242,8 @@ mod tests {
                     dir: PathBuf::from("/tmp"),
                     locked: false,
                     lock_dir_change: true,
-                    cursor_name: Some("scratch.txt".to_string()),
+                    // How duet-ui writes a name that isn't valid UTF-8.
+                    cursor_name: Some("scr\u{FFFD}tch.txt\0".to_string()),
                     cursor_moved_from: None,
                     sort_column: SessionSortColumn::Size,
                     sort_ascending: true,

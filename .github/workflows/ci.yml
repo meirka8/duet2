@@ -148,6 +148,10 @@ jobs:
       - run: cargo nextest run -p duet-ops --test data_safety --run-ignored ignored-only --test-threads 1 --no-fail-fast
         env:
           DUET_REQUIRE_DRIVE_TOOLS: "1"
+      # What the drives' drivers said, for a case that failed or got stuck.
+      - name: The kernel's log
+        if: failure()
+        run: sudo dmesg | tail -n 400
 
   supply-chain:
     name: cargo-deny (advisories, licenses, bans, sources)

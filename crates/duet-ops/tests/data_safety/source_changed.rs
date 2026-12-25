@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use duet_ops::{
-    CancelToken, Durability, JobKind, JobReport, Plan, PlanOptions, Step, plan_copy,
+    AnchorRole, CancelToken, Durability, JobKind, JobReport, Plan, PlanOptions, Step, plan_copy,
     plan_from_report, plan_move,
 };
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
@@ -56,7 +56,8 @@ struct MeanwhileFs {
     /// copied), `made <name>` (the copy, link or symlink has its name),
     /// `hash <name>` (it was opened to be compared), `held <name>` (writers
     /// are held off, or were asked for), each just after; `removing <name>`
-    /// and `flush <name>` just before.
+    /// and `flush <name>` just before. `listed <folder>`: some of its names
+    /// were read.
     meanwhile: Mutex<VecDeque<(String, Action)>>,
     /// Every moment, in order: which copy of a batch comes first is not
     /// fixed.
@@ -162,7 +163,14 @@ impl FileSystem for MeanwhileFs {
         LocalFs.caps()
     }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
-        Box::pin(LocalFs.read_dir(p, opts).map(|chunk| {
+        let dir = p.clone();
+        Box::pin(LocalFs.read_dir(p, opts).map(move |chunk| {
+            // (Only where a test waits for it.)
+            let next = |(at, _): &(String, Action)| at.starts_with("listed ");
+            let is_next = self.meanwhile.lock().unwrap().front().is_some_and(next);
+            if is_next {
+                self.reached("listed", &dir);
+            }
             chunk.map(|mut entries| {
                 for entry in &mut entries {
                     self.renumber(&mut entry.metadata);
@@ -1766,4 +1774,69 @@ fn only_a_move_asks_and_only_where_it_is_answered() {
     let state = &copied.world.state;
     run_job(Arc::new(fs), state, JOB, JobKind::Copy, plan, 1);
     assert_eq!(asked(&moments), 0);
+}
+
+/// The drive is pulled out right after the folder of a rename cut short was
+/// listed: what was set aside there is not taken for gone. A discard names the
+/// folder, and a resume keeps the job.
+#[test]
+fn a_file_set_aside_on_a_drive_that_goes_after_the_listing_is_not_forgotten() {
+    use duet_ops::{JobRoot, RecoveryReport, ResumeError};
+    let world = World::new();
+    let (src, away) = (world.root.join("src"), world.root.join("away"));
+    let aside = ".duet-partial-1f-a.renamed";
+    write_file(&src.join(aside), b"saved");
+    write_file(&world.root.join("dst/a"), b"moved");
+    let step = Step::Rename {
+        source: vp(&src.join("a")),
+        dest: vp(&world.root.join("dst/a")),
+        conflict: None,
+        depends_on: None,
+    };
+    let mut plan = Plan::new(vec![step], PlanOptions::default());
+    plan.roots = [
+        ("src", AnchorRole::Source),
+        ("dst", AnchorRole::Destination),
+    ]
+    .map(|(name, role)| JobRoot {
+        path: vp(&world.root.join(name)),
+        identity: None,
+        born: None,
+        mount: None,
+        role,
+    })
+    .to_vec();
+    block_on(plan.record_root_identities(&LocalFs));
+    let report = RecoveryReport {
+        job_id: duet_ops::JobId(1),
+        kind: JobKind::Move,
+        plan,
+        incomplete_steps: vec![0],
+        orphaned_partials: Vec::new(),
+        withdrawn: Vec::new(),
+        unsuccessful_steps: Vec::new(),
+        not_started_steps: Vec::new(),
+        last_outcome: None,
+    };
+    let pulled = || {
+        let (src, away) = (src.clone(), away.clone());
+        MeanwhileFs::new(Numbers::Kept)
+            .then("listed src", move || std::fs::rename(src, away).unwrap())
+    };
+    let no_journals = crate::harness::no_journals();
+    let found = block_on(duet_ops::discard_orphaned_partials(
+        &pulled(),
+        &report,
+        no_journals,
+    ));
+    let found = found.unwrap();
+    assert_eq!((found.left, found.unseen), (vec![], vec![vp(&src)]));
+
+    std::fs::rename(&away, &src).unwrap();
+    let resumed = block_on(duet_ops::prepare_resume(&pulled(), &report, no_journals));
+    assert!(
+        matches!(&resumed, Err(ResumeError::Unseen { folder, .. }) if *folder == vp(&src)),
+        "{resumed:?}"
+    );
+    assert_eq!(std::fs::read(away.join(aside)).unwrap(), b"saved");
 }

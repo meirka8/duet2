@@ -7,20 +7,23 @@ use std::io::{Read, Seek};
 use duet_types::{Result, Timestamp};
 
 use super::{
-    Chain, Encryption, Fields, Headers, Kind, Lock, MAGIC_V4, Member, Method, Version, cut,
-    damaged, kind_of,
+    Chain, Encryption, Fields, Headers, Kind, Lock, MAGIC_V4, Member, Method, Packing, Version,
+    cut, damaged, kind_of,
 };
 use crate::zip::cd::dos_time;
 
 // Block types.
-const MAIN: u8 = 0x73;
-const FILE: u8 = 0x74;
-const END: u8 = 0x7b;
+pub(super) const MAIN: u8 = 0x73;
+pub(super) const FILE: u8 = 0x74;
+pub(super) const END: u8 = 0x7b;
 
 /// Every block: a data size follows the seven bytes all headers have.
-const HAS_DATA: u16 = 0x8000;
+pub(super) const HAS_DATA: u16 = 0x8000;
 
-const UNIX: u8 = 3;
+/// A file: the high halves of its sizes are there.
+pub(super) const LARGE: u16 = 0x100;
+
+pub(super) const UNIX: u8 = 3;
 
 pub(super) fn read<R: Read + Seek>(chain: &mut Chain<'_, R>) -> Result<Headers> {
     let mut headers = Headers {
@@ -116,7 +119,7 @@ fn member(f: &mut Fields<'_>, flags: u16, data_at: u64) -> Result<Member> {
     let method = f.u8()?;
     let name_len = f.u16()?;
     let attributes = f.u32()?;
-    let unknown = if flags & 0x100 != 0 {
+    let unknown = if flags & LARGE != 0 {
         packed |= u64::from(f.u32()?) << 32;
         size |= u64::from(f.u32()?) << 32;
         size == u64::MAX
@@ -171,6 +174,11 @@ fn member(f: &mut Fields<'_>, flags: u16, data_at: u64) -> Result<Member> {
                 Method::packed(flags & 0x10 != 0, (64 << 10) << window.min(6))
             }
             _ => Method::Unknown,
+        },
+        packing: Packing::V4 {
+            version,
+            method,
+            window: window as u8,
         },
         crc: Some(crc),
         blake2: None,

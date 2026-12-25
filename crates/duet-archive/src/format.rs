@@ -260,7 +260,8 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
             drifts = ctime_drifts(src.fs.as_ref(), &src.path, &meta).await?;
             identity = Some(ContainerIdentity::of(&meta));
         }
-        let mut builder = IndexBuilder::new(self.limits, self.format.name_options(), src.size);
+        let mut builder = IndexBuilder::new(self.limits, self.format.name_options(), src.size)
+            .for_background(src.options.background);
         match self.format.parse_mode() {
             ParseMode::Async => self
                 .format
@@ -340,5 +341,71 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
             state,
             charge,
         )))
+    }
+}
+
+#[cfg(all(test, feature = "sevenz"))]
+mod tests {
+    use duet_types::{MountId, Scheme, UnixPathBuf};
+    use duet_vfs::memfs::MemFs;
+    use duet_vfs::mount::MountOptions;
+
+    use super::*;
+
+    /// What a mount of an empty archive takes its memory from: its list
+    /// (as read, and when it comes from the cache), and its decoders.
+    async fn budgets<F: ArchiveFormat + Clone>(
+        format: F,
+        archive: &[u8],
+        background: bool,
+        decoders: impl Fn(&F::MountState) -> bool,
+    ) -> [bool; 3] {
+        let fs = MemFs::new();
+        fs.put("/a", archive);
+        let path = VPath::local(UnixPathBuf::new("/a").unwrap());
+        let src = MountSource {
+            id: MountId::Nested {
+                scheme: Scheme::new(format.scheme()).unwrap(),
+                parent: Arc::new(path.clone()),
+            },
+            fs: Arc::new(fs),
+            path,
+            size: archive.len() as u64,
+            spilled: false,
+            confidential: false,
+            options: MountOptions {
+                background,
+                ..MountOptions::default()
+            },
+        };
+        let provider = ArchiveProvider::new(format.clone(), ArchiveLimits::DEFAULT);
+        let index = provider.open_index(&src).await.unwrap();
+        let state = format.mount_state(&src, &index).unwrap();
+        [
+            index.mount_charge().unwrap().is_background(),
+            index.mount_charge().unwrap().is_background(),
+            decoders(&state),
+        ]
+    }
+
+    #[tokio::test]
+    async fn background_mounts_take_their_memory_elsewhere() {
+        let mut none = b"7z\xbc\xaf\x27\x1c\0\x04".to_vec();
+        none.extend(crc32fast::hash(&[0; 20]).to_le_bytes());
+        none.extend([0; 20]);
+        for background in [false, true] {
+            let tar = crate::tar::TarFormat::default();
+            let tar = budgets(tar, &[0; 1024], background, |s| {
+                s.decoder_memory().is_background()
+            });
+            let sevenz = crate::sevenz::SevenZFormat::default();
+            let sevenz = budgets(sevenz, &none, background, |s| {
+                s.decoder_memory().is_background()
+            });
+            assert_eq!(
+                (tar.await, sevenz.await),
+                ([background; 3], [background; 3])
+            );
+        }
     }
 }

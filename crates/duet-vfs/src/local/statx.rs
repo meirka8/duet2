@@ -241,6 +241,9 @@ pub fn stat_one(
 /// system is up. Not named by `rustix` yet.
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 
+/// Such ids start here, above every classic one.
+const FIRST_UNIQUE: u64 = 1 << 31;
+
 /// The device (`st_dev`) and mount id of `name` (symlinks followed), from a
 /// `statx` that asks for nothing else. The mount id is the unique one where
 /// the kernel has it (6.8+), the classic one (5.8+) otherwise, and `None`
@@ -252,10 +255,86 @@ pub fn device_of(
     guard::assert_not_ui_thread();
     let mask = fs::StatxFlags::MNT_ID | fs::StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE);
     let st = fs::statx(dir_fd.as_fd(), name, AtFlags::STATX_DONT_SYNC, mask)?;
-    let got = st.stx_mask;
-    let mount_id =
-        (got & (STATX_MNT_ID_UNIQUE | fs::StatxFlags::MNT_ID.bits()) != 0).then_some(st.stx_mnt_id);
-    Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), mount_id))
+    let dev = fs::makedev(st.stx_dev_major, st.stx_dev_minor);
+    Ok((dev, mount_id_of(&st)))
+}
+
+/// Whether any mount this process can see is of the device `dev` (an
+/// `st_dev`), wherever it is and whatever covers it. `None`: not known.
+/// Blocks on `/proc`.
+pub fn device_is_mounted(dev: u64) -> Option<bool> {
+    guard::assert_not_ui_thread();
+    let mounts = std::fs::read("/proc/self/mountinfo").ok()?;
+    let number = format!("{}:{}", fs::major(dev), fs::minor(dev));
+    // "36 35 98:0 /mnt1 /mnt2 ...": the third field.
+    let of = |line: &[u8]| line.split(|b| *b == b' ').nth(2) == Some(number.as_bytes());
+    Some(mounts.split(|b| *b == b'\n').any(of))
+}
+
+/// Whether the mount `id` ([`crate::DeviceIdentity::mount_id`]) still exists,
+/// wherever it is and whatever covers it. Unlike a device number, a unique id
+/// is never given to another drive. `None`: not known, as before Linux 6.8 and
+/// of a mount outside this process's root folder.
+pub fn mount_exists(id: u64) -> Option<bool> {
+    /// The same on every architecture `rustix` has `statx` for, but not on
+    /// Alpha and MIPS, where it is not asked.
+    #[cfg(not(any(target_arch = "mips", target_arch = "mips64")))]
+    const SYS_STATMOUNT: Option<libc::c_long> = Some(457);
+    #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+    const SYS_STATMOUNT: Option<libc::c_long> = None;
+    const STATMOUNT_MNT_BASIC: u64 = 2;
+    /// `struct mnt_id_req` in its first version.
+    #[repr(C)]
+    struct Request {
+        size: u32,
+        spare: u32,
+        mnt_id: u64,
+        param: u64,
+    }
+    guard::assert_not_ui_thread();
+    if id < FIRST_UNIQUE {
+        return None;
+    }
+    let request = Request {
+        size: size_of::<Request>() as u32,
+        spare: 0,
+        mnt_id: id,
+        param: STATMOUNT_MNT_BASIC,
+    };
+    // `struct statmount` without its strings: none are asked for.
+    let mut answer = [0u64; 64];
+    // SAFETY: `request` has the kernel's layout and outlives the call; the
+    // kernel writes no more than the given size of `answer`; flags must be 0.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_STATMOUNT?,
+            &request as *const Request,
+            answer.as_mut_ptr(),
+            size_of_val(&answer),
+            0u32,
+        )
+    };
+    match std::io::Error::last_os_error().raw_os_error() {
+        _ if rc == 0 => Some(true),
+        Some(libc::ENOENT) => Some(false),
+        _ => None,
+    }
+}
+
+fn mount_id_of(st: &rustix::fs::Statx) -> Option<u64> {
+    (st.stx_mask & (STATX_MNT_ID_UNIQUE | fs::StatxFlags::MNT_ID.bits()) != 0)
+        .then_some(st.stx_mnt_id)
+}
+
+/// Whether two mount ids ([`device_of`]) say that it is one mount: `None` if
+/// they do not say. The unique ones start above every classic one, and those
+/// are used again: a stick mounted in another's place often gets its id.
+pub fn same_mount(a: Option<u64>, b: Option<u64>) -> Option<bool> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(a), Some(b)) if a == b => (a >= FIRST_UNIQUE).then_some(true),
+        _ => Some(false),
+    }
 }
 
 /// What `local::norepl` needs to know of `name` itself (a symlink is not
@@ -301,18 +380,44 @@ pub fn entry_identity(
         AtFlags::SYMLINK_NOFOLLOW,
         fs::StatxFlags::INO | fs::StatxFlags::TYPE | fs::StatxFlags::BTIME,
     )?;
-    let made = fs::StatxFlags::TYPE | fs::StatxFlags::BTIME;
-    let made = (st.stx_mask & made.bits() == made.bits())
-        .then(|| (mode_to_kind(st.stx_mode), statx_ts(st.stx_btime)));
-    let ino = number(st.stx_mask & fs::StatxFlags::INO.bits() != 0, st.stx_ino);
-    let is_dir = (st.stx_mask & fs::StatxFlags::TYPE.bits() != 0)
-        .then(|| fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory);
+    Ok(identity_of(&st))
+}
+
+/// What the open file or folder `fd` is, and on which mount, asked of the
+/// descriptor itself: no path is looked up.
+pub fn opened_identity(fd: impl AsFd) -> Result<crate::EntryIdentity, Errno> {
+    guard::assert_not_ui_thread();
+    let st = fs::statx(
+        fd.as_fd(),
+        "",
+        // (Not `STATX_DONT_SYNC`: until a FUSE driver has been asked, the
+        // kernel makes up the number of its top folder.)
+        AtFlags::EMPTY_PATH,
+        fs::StatxFlags::INO
+            | fs::StatxFlags::TYPE
+            | fs::StatxFlags::BTIME
+            | fs::StatxFlags::MNT_ID
+            | fs::StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE),
+    )?;
     Ok(crate::EntryIdentity {
-        dev: Some(fs::makedev(st.stx_dev_major, st.stx_dev_minor)),
-        ino,
-        is_dir,
-        made,
+        mount: mount_id_of(&st),
+        ..identity_of(&st)
     })
+}
+
+/// The answer to a `statx` that asked for `INO | TYPE | BTIME`.
+fn identity_of(st: &rustix::fs::Statx) -> crate::EntryIdentity {
+    let got = |flag: fs::StatxFlags| st.stx_mask & flag.bits() != 0;
+    crate::EntryIdentity {
+        dev: Some(fs::makedev(st.stx_dev_major, st.stx_dev_minor)),
+        ino: number(got(fs::StatxFlags::INO), st.stx_ino),
+        is_dir: got(fs::StatxFlags::TYPE).then(|| {
+            fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory
+        }),
+        made: (got(fs::StatxFlags::TYPE) && got(fs::StatxFlags::BTIME))
+            .then(|| (mode_to_kind(st.stx_mode), statx_ts(st.stx_btime))),
+        mount: None,
+    }
 }
 
 /// See [`crate::FileSystem::file_identity`]: one `statx` that asks for nothing

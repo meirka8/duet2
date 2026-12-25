@@ -130,7 +130,10 @@ pub fn assert_waits_for_the_drive(report: &RecoveryReport) {
         crate::harness::no_journals(),
     ));
     assert!(
-        matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
+        matches!(
+            resumed,
+            Err(duet_ops::ResumeError::Away { .. } | duet_ops::ResumeError::NeverAgain { .. })
+        ),
         "{resumed:?}"
     );
 }

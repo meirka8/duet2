@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use duet_archive::{ArchiveLimits, Formats, has_extension};
+use duet_search::ArchiveSearch;
 use duet_types::{EntryKind, ErrorKind, MountId, Scheme, UnixPathBuf, VPath, VfsError};
 use duet_vfs::mount::{
     CacheDirProblem, CacheDirRefused, CancelToken, MountOptions, OpenPhase, OpenProgress,
@@ -65,6 +66,9 @@ pub(crate) fn limits_from(settings: &duet_config::VfsSettings) -> (usize, Archiv
 pub(crate) struct Archives {
     vfs: Vfs,
     formats: Arc<Formats>,
+    /// What the settings allow, for a search too.
+    config: MountTableConfig,
+    limits: ArchiveLimits,
 }
 
 impl gpui::Global for Archives {}
@@ -370,7 +374,7 @@ impl Archives {
         limits: ArchiveLimits,
         runtime: tokio::runtime::Handle,
     ) -> Self {
-        let table = MountTable::with_runtime(config, runtime);
+        let table = MountTable::with_runtime(config.clone(), runtime);
         table.register_root(MountId::local(), Arc::new(LocalFs));
         let formats = Formats::builtin();
         if let Err(err) = formats.register_all(&table, limits) {
@@ -379,7 +383,25 @@ impl Archives {
         Archives {
             vfs: Vfs::new(table),
             formats: Arc::new(formats),
+            config,
+            limits,
         }
+    }
+
+    /// What one search goes into archives with, under the panels' limits but
+    /// apart from what they have open: the files Enter opens as folders.
+    pub(crate) fn for_search(
+        &self,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<ArchiveSearch, Box<VfsError>> {
+        #[cfg(test)]
+        let opens = |name: &str| {
+            search_gate::pass(name);
+            enter_opens(name)
+        };
+        #[cfg(not(test))]
+        let opens = enter_opens;
+        ArchiveSearch::new(self.config.clone(), self.limits, runtime, opens)
     }
 
     /// The app's mount table; made here, with the default settings, if
@@ -735,6 +757,50 @@ pub(crate) async fn list_nearest(
                 (ErrorKind::NotFound | ErrorKind::Conflict, Some(up)) => at = up,
                 _ => return Err(err),
             },
+        }
+    }
+}
+
+/// Has a search hang at a file, as on a drive that does not answer: its
+/// thread waits and sees no cancelling.
+#[cfg(test)]
+pub(crate) mod search_gate {
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    /// The name searches hang at, and how many do.
+    static HELD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
+    static CHANGED: Condvar = Condvar::new();
+
+    fn held() -> MutexGuard<'static, (Option<String>, usize)> {
+        HELD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets the searches go on when dropped.
+    pub(crate) struct Held;
+
+    pub(crate) fn hold(name: &str) -> Held {
+        held().0 = Some(name.to_string());
+        Held
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            held().0 = None;
+            CHANGED.notify_all();
+        }
+    }
+
+    /// How many searches hang now.
+    pub(crate) fn waiting() -> usize {
+        held().1
+    }
+
+    pub(super) fn pass(name: &str) {
+        let mut state = held();
+        while state.0.as_deref() == Some(name) {
+            state.1 += 1;
+            state = CHANGED.wait(state).unwrap_or_else(|e| e.into_inner());
+            state.1 -= 1;
         }
     }
 }

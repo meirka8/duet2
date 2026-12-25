@@ -1676,6 +1676,7 @@ fn unmounting_leaves_an_archive_whose_tab_is_opening_another(cx: &mut TestAppCon
             .filter(|m| format!("{:?}", m.id).contains("a.zip"));
         assert_eq!(on_stick.count(), 0, "{live:?}");
         assert_eq!(where_is(vcx, &table), stick.to_string_lossy());
+        assert!(table.read_with(vcx, |t, _| t.is_opening()), "goes on");
     });
 }
 
@@ -2035,3 +2036,5 @@ fn an_archive_in_a_tar_gz_opens_through_the_cache_folder(cx: &mut TestAppContext
         wait_all_closed(&workspace, vcx);
     });
 }
+
+mod search;

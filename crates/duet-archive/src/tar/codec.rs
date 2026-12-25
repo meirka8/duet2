@@ -799,6 +799,46 @@ mod tests {
         }
     }
 
+    /// What a `.deb`'s inner tar is read through.
+    #[test]
+    fn a_part_of_a_container_tells_whether_anybody_waits() {
+        struct Fake(io::Cursor<[u8; 8]>, Arc<std::sync::atomic::AtomicBool>);
+        impl Read for Fake {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                self.0.read(b)
+            }
+        }
+        impl Seek for Fake {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        impl Awaited for Fake {
+            fn abandoned(&self) -> Box<dyn Fn() -> bool + Send + Sync> {
+                let gone = self.1.clone();
+                Box::new(move || gone.load(Ordering::Relaxed))
+            }
+        }
+        let gone = Arc::default();
+        let mut fake = Fake(io::Cursor::new(*b"01234567"), Arc::clone(&gone));
+        let mut part = Windowed::new(
+            &mut fake,
+            Window {
+                base: 2,
+                len: 4,
+                stream: 0,
+            },
+        )
+        .unwrap();
+        let abandoned = part.abandoned();
+        assert!(!abandoned() && !part.abandoned()());
+        gone.store(true, Ordering::Relaxed);
+        assert!(abandoned() && part.abandoned()());
+        let mut b = Vec::new();
+        part.read_to_end(&mut b).unwrap();
+        assert_eq!(b, b"2345");
+    }
+
     #[test]
     fn the_recorder_keeps_a_bounded_evenly_spaced_set() {
         let mut r = Recorder::default();

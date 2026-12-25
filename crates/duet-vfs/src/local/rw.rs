@@ -436,7 +436,7 @@ mod tests {
         let staged = || std::fs::read_dir(dir.path()).unwrap().count();
         let open = || {
             open_write(
-                &crate::local::beneath::Roots::default().resolve(&p).unwrap(),
+                &crate::local::beneath::Roots::new(&[]).resolve(&p).unwrap(),
                 &p,
                 WriteOpts::default(),
             )

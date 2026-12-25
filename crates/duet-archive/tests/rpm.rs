@@ -778,6 +778,9 @@ async fn lists_and_waiting_links_count_as_memory() {
     for (bytes, why) in &all {
         fatal(bytes, why).await;
     }
+    if !own_process() {
+        return;
+    }
     let _others = no_room_for_lists();
     for (i, (bytes, _)) in all.iter().enumerate() {
         let e = parse_with(bytes, ArchiveLimits::DEFAULT).await.unwrap_err();

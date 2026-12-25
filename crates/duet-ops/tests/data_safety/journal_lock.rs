@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use duet_ops::{
-    Interrupted, JobEvent, JobId, JobKind, JobOutcome, Journal, JournalReader, JournalRecord,
-    NotTaken, QueueManager, Step,
+    AnchorRole, Interrupted, JobEvent, JobId, JobKind, JobOutcome, Journal, JournalReader,
+    JournalRecord, NotTaken, QueueManager, ResumeError, Step,
 };
 use duet_types::{ErrorKind, Timestamp};
 
@@ -59,10 +59,9 @@ fn a_job_of_another_process_is_its_own_until_that_dies() {
     let opened = Journal::open(JobId(JOB), &world.state).unwrap_err();
     assert_eq!(opened.kind(), ErrorKind::Retryable, "{opened}");
     assert!(is_running(&world.state, JOB), "asking takes nothing");
-    assert_eq!(
-        std::fs::read(journal_of(&world.state, JOB)).unwrap(),
-        before
-    );
+    // (What it had handed over to be written can have come after.)
+    let after = std::fs::read(journal_of(&world.state, JOB)).unwrap();
+    assert!(after.starts_with(&before), "something was cut off");
 
     child.kill();
     child.wait();
@@ -171,6 +170,56 @@ fn an_interrupted_job_is_taken_once() {
     taken.resolve("done").unwrap();
     let again = Interrupted::take(JobId(JOB), &world.state);
     assert!(matches!(again, Err(NotTaken::Closed)), "{again:?}");
+}
+
+/// A job whose folder is away is asked for only by the one that has it, and can
+/// be had again after each refusal: to discard it, too, which names what it
+/// cannot reach.
+#[test]
+fn a_job_whose_folder_is_away_is_given_back_with_the_refusal() {
+    let world = World::new();
+    let spec = copy_of_a_tree(&world);
+    let is_copy = |step: &Step| matches!(step, Step::CopyFile { .. });
+    let copy = spec.plan.steps.iter().position(is_copy).unwrap();
+    crash_at(&world, &spec, &format!("copy.before_publish@{copy}"));
+    let partials = world.scan(JOB).unwrap().orphaned_partials;
+    let mut roots = spec.plan.roots.iter();
+    let to = roots.find(|root| root.role == AnchorRole::Destination);
+    let to = std::path::PathBuf::from(to.unwrap().path.inner().as_str());
+    let elsewhere = to.with_extension("elsewhere");
+    std::fs::rename(&to, &elsewhere).unwrap();
+    let before = std::fs::read(journal_of(&world.state, JOB)).unwrap();
+    let fs = duet_vfs::LocalFs;
+    let take = || Interrupted::take(JobId(JOB), &world.state);
+    let is_away = |taken: &Interrupted| {
+        let refused = block_on(taken.prepare_resume(&fs)).unwrap_err();
+        assert!(matches!(refused, ResumeError::Away { .. }), "{refused:?}");
+        assert!(matches!(take(), Err(NotTaken::InUse)));
+    };
+    is_away(&take().unwrap());
+    // Another folder in its place.
+    std::fs::create_dir(&to).unwrap();
+    is_away(&take().unwrap());
+    let after = std::fs::read(journal_of(&world.state, JOB)).unwrap();
+    assert!(before == after, "nothing was noted");
+    assert!(world.scan(JOB).unwrap().needs_attention(), "still offered");
+
+    let taken = take().unwrap();
+    let left = block_on(taken.discard_orphaned_partials(&fs)).unwrap();
+    assert_eq!(left.partials.len(), partials.len(), "{left:?}");
+    // (Of the copies that had only begun there may be nothing.)
+    let mut there = 0;
+    for (_, name) in &partials {
+        let named = |at: &&duet_types::VPath| at.inner().as_str().ends_with(name);
+        let named = left.partials.iter().find(named).expect(name);
+        let named = Path::new(named.inner().as_str());
+        let is = elsewhere.join(named.strip_prefix(&to).unwrap());
+        assert!(!named.exists());
+        there += usize::from(is.exists());
+    }
+    assert!(there > 0, "{partials:?}");
+    taken.resolve("discarded").unwrap();
+    assert!(matches!(take(), Err(NotTaken::Closed)));
 }
 
 /// Another Duet went on with the job, and died before it could close its

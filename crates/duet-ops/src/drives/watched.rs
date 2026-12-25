@@ -21,7 +21,7 @@ use tokio::io::AsyncWrite;
 use tokio::runtime::Handle;
 
 use super::place::mount_over;
-use super::{Mount, add, file_failed, file_id, remember};
+use super::{Because, Mount, add, file_failed, file_id, remember_because};
 
 /// What a call does, for what its error means.
 #[derive(Clone, Copy, PartialEq)]
@@ -38,10 +38,31 @@ fn lost_a_write(call: Call, e: &VfsError) -> bool {
     means_a_lost_write(call, e.kind(), errno(e))
 }
 
-fn errno(e: &VfsError) -> Option<i32> {
+/// Whether the backend itself refused the call, without asking the drive: a
+/// folder of the job is another one, or cannot be told (`local::beneath`).
+pub(crate) fn is_refusal(e: &VfsError) -> bool {
+    errno(e) == Some(libc::ELOOP)
+}
+
+fn reason(e: &VfsError) -> Because {
+    match e.kind() {
+        ErrorKind::Space => Because::Full,
+        _ => Because::Broken,
+    }
+}
+
+/// The kernel's, if it is known.
+pub(crate) fn errno(e: &VfsError) -> Option<i32> {
     use std::error::Error as _;
-    let io = e.source().and_then(|s| s.downcast_ref::<std::io::Error>());
-    io.and_then(std::io::Error::raw_os_error)
+    // (Not only the nearest one: a refusal can say more than its number.)
+    let mut source = e.source();
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return io.raw_os_error();
+        }
+        source = e.source();
+    }
+    None
 }
 
 fn means_a_lost_write(call: Call, kind: ErrorKind, errno: Option<i32>) -> bool {
@@ -126,7 +147,7 @@ struct Place {
 
 impl Notes {
     /// A write to the drive of `on` failed.
-    async fn drive_failed(&self, fs: &dyn FileSystem, on: &Place) {
+    async fn drive_failed(&self, fs: &dyn FileSystem, on: &Place, why: Because) {
         // Of what is mounted there now the answer about the journal is.
         let certain = fs.journal_is_certain(&on.at).await;
         if certain && on.mount.dev.is_none() {
@@ -134,15 +155,15 @@ impl Notes {
             return;
         }
         if !certain || Mount::of(fs, &on.at).await.as_ref() != Some(&on.mount) {
-            self.mount_failed(on.mount.clone()).await;
+            self.mount_failed(on.mount.clone(), why).await;
         }
     }
 
-    async fn mount_failed(&self, mount: Mount) {
+    async fn mount_failed(&self, mount: Mount, why: Because) {
         // At once: another job may be about to remove a source.
-        remember(std::slice::from_ref(&mount));
+        remember_because(std::slice::from_ref(&mount), why);
         let mount = mount.everywhere();
-        remember(std::slice::from_ref(&mount));
+        remember_because(std::slice::from_ref(&mount), why);
         // Another failure of the same drive meanwhile waits for a record of
         // its own: this one may not be written yet.
         let is_told = self
@@ -196,7 +217,7 @@ where
                     continue;
                 }
                 // Not asked. (What a symlink leads to is not where it writes.)
-                Err(e) if errno(&e) == Some(libc::ELOOP) => Mount::unknown(),
+                Err(e) if is_refusal(&e) => Mount::unknown(),
                 Err(_) => mount_over(&at).unwrap_or_else(Mount::unknown),
             };
             return Place { at, mount };
@@ -212,7 +233,7 @@ where
         if let Err(e) = &answer
             && lost_a_write(call, e)
         {
-            self.notes.drive_failed(self, on).await;
+            self.notes.drive_failed(self, on, reason(e)).await;
         }
         answer
     }
@@ -459,6 +480,10 @@ where
         self.fs.file_identity(p).await
     }
 
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        self.fs.numbers_are_lent(p).await
+    }
+
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         self.fs.exchange_replace_supported(p).await
     }
@@ -482,7 +507,7 @@ impl WatchedWriter {
             let kind = ErrorKind::from_io_error(e);
             if means_a_lost_write(Call::Change, kind, e.raw_os_error()) {
                 // At once, too: it may only be dropped.
-                remember(std::slice::from_ref(&self.mount));
+                remember_because(std::slice::from_ref(&self.mount), Because::Broken);
                 self.failed = true;
             }
         }
@@ -530,15 +555,21 @@ impl AsyncWrite for WatchedWriter {
 impl AsyncWriteCommit for WatchedWriter {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
         let committed = self.inner.commit().await;
-        if self.failed || matches!(&committed, Err(e) if lost_a_write(Call::Flush, e)) {
-            self.notes.mount_failed(self.mount).await;
+        let lost = committed.as_ref().err();
+        let lost = lost.filter(|e| lost_a_write(Call::Flush, e));
+        if self.failed || lost.is_some() {
+            let why = match (self.failed, lost) {
+                (false, Some(e)) => reason(e),
+                _ => Because::Broken,
+            };
+            self.notes.mount_failed(self.mount, why).await;
         }
         committed
     }
 
     async fn abort(self: Box<Self>) -> Result<()> {
         if self.failed {
-            self.notes.mount_failed(self.mount).await;
+            self.notes.mount_failed(self.mount, Because::Broken).await;
         }
         self.inner.abort().await
     }
@@ -562,12 +593,15 @@ impl SyncHandle for WatchedHandle {
     /// (Not called on a thread of the runtime: it blocks for the drive.)
     fn sync_data(&self) -> Result<()> {
         let flushed = self.inner.sync_data();
-        if matches!(&flushed, Err(e) if lost_a_write(Call::Flush, e)) {
+        if let Err(e) = &flushed
+            && lost_a_write(Call::Flush, e)
+        {
             if let Some(file) = self.file {
                 file_failed(file);
             }
             if let Some(mount) = self.mount.clone() {
-                self.runtime.block_on(self.notes.mount_failed(mount));
+                let noted = self.notes.mount_failed(mount, reason(e));
+                self.runtime.block_on(noted);
             }
         }
         flushed
@@ -622,10 +656,22 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink(dir.path(), root.join("swapped")).unwrap();
         let roots = [ConfineRoot {
+            numbers_lent: false,
             path: path(&root),
             identity: None,
         }];
         let fs = LocalFs.confined(&roots).unwrap();
+        // The folder of a job on a FAT drive that was mounted again since.
+        let [lent] = roots.clone().map(|root| ConfineRoot {
+            numbers_lent: true,
+            identity: Some(EntryIdentity {
+                dev: Some(1),
+                ino: Some(1),
+                ..Default::default()
+            }),
+            ..root
+        });
+        let lent = LocalFs.confined(&[lent]).unwrap();
         let foreign = VPath::new(
             duet_types::MountId::Root {
                 scheme: duet_types::Scheme::new("mem").unwrap(),
@@ -633,7 +679,12 @@ mod tests {
             },
             duet_types::UnixPathBuf::new("/f").unwrap(),
         );
-        for p in [path(&root.join("swapped/f")), foreign] {
+        let own = path(&root.join("f"));
+        for (fs, p) in [
+            (&fs, path(&root.join("swapped/f"))),
+            (&fs, foreign),
+            (&lent, own),
+        ] {
             for e in [
                 fs.sync(&p).await.unwrap_err(),
                 fs.sync_published(&p).await.unwrap_err(),
@@ -643,6 +694,7 @@ mod tests {
                 // (The folder itself is flushed where the link leads: no "f".)
                 let refused = e.message().contains("nothing was done");
                 assert!(refused || e.kind() == ErrorKind::NotFound, "{e}");
+                assert_eq!(is_refusal(&e), refused && p.mount().is_local(), "{e}");
                 assert!(!lost_a_write(Call::Flush, &e), "{e}");
             }
         }
@@ -668,6 +720,7 @@ mod tests {
             assert_eq!((&on.at, &on.mount), (&path("/proc"), &proc), "{at}");
         }
         let roots = [ConfineRoot {
+            numbers_lent: false,
             path: path("/proc"),
             identity: None,
         }];
@@ -694,6 +747,7 @@ mod tests {
         });
         let fs = Watched::new(Arc::new(LocalFs) as Arc<dyn FileSystem>, tell, Vec::new());
         let proc = ConfineRoot {
+            numbers_lent: false,
             path: path("/proc"),
             identity: None,
         };

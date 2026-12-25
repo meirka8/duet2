@@ -72,6 +72,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
+use duet_vfs::local::NeverKnownAgain;
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -126,8 +127,16 @@ pub struct ResumePlan {
 pub enum ResumeError {
     /// A folder the job writes into, or every folder its sources are in, is
     /// missing, unreadable or not the one it was (the drive is not mounted,
-    /// say): every finished copy would look lost. Nothing was touched.
+    /// say, or another one is): every finished copy would look lost. Nothing
+    /// was touched.
     Away {
+        role: AnchorRole,
+        error: Box<VfsError>,
+    },
+    /// Such a folder is on a FAT or exFAT drive that was taken out or mounted
+    /// again since: nothing there will ever say that it is the one it was, so
+    /// the job can only be discarded. Nothing was touched.
+    NeverAgain {
         role: AnchorRole,
         error: Box<VfsError>,
     },
@@ -139,10 +148,22 @@ pub enum ResumeError {
     Unseen { folder: VPath, error: Box<VfsError> },
 }
 
+impl ResumeError {
+    /// `error`: why the folder in this role is not to be used.
+    fn of(role: AnchorRole, error: Box<VfsError>) -> ResumeError {
+        use std::error::Error;
+        match error.source() {
+            Some(why) if why.is::<NeverKnownAgain>() => ResumeError::NeverAgain { role, error },
+            _ => ResumeError::Away { role, error },
+        }
+    }
+}
+
 impl std::fmt::Display for ResumeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ResumeError::Away { error, .. }
+            | ResumeError::NeverAgain { error, .. }
             | ResumeError::Partial(error)
             | ResumeError::Unseen { error, .. } => error.fmt(f),
         }
@@ -226,10 +247,12 @@ impl Interrupted {
     /// it is neither removed nor renamed; the user has to be told. A folder where
     /// such a file may be but that cannot be looked at (its drive is away, or no
     /// longer recognised) does not stop the discard: the job would come back at
-    /// every start. It is named in [`Discarded::unseen`].
+    /// every start. It is named in [`Discarded::unseen`]. Nor does a partial in a
+    /// folder that is not the one the job was planned for, or that cannot be told
+    /// any more: it is not touched, and named in [`Discarded::partials`].
     ///
     /// # Errors
-    /// The first removal that fails for any reason other than `NotFound`. The
+    /// The first removal that fails for any other reason than those. The
     /// caller must then *not* close the job's journal: a partial still on
     /// disk, unaccounted for, would never be offered for cleanup again.
     pub async fn discard_orphaned_partials(&self, fs: &dyn FileSystem) -> Result<Discarded> {
@@ -248,6 +271,9 @@ async fn decide(
     };
     roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
+    if let Some(partial) = cleared.left_alone.pop() {
+        return Err(ResumeError::Partial(partial.why));
+    }
     // What a rename left there decides whether it is run again.
     if let Some((folder, error)) = cleared.unseen.pop() {
         return Err(ResumeError::Unseen { folder, error });
@@ -646,8 +672,12 @@ fn tell(report: &RecoveryReport, state_dir: &Path) -> crate::drives::Tell {
 }
 
 /// `Err` unless the job's folders can be looked at and are the ones it was
-/// planned for: each one it writes into, and of those the sources of a copy
-/// or move are in at least one (the user may have deleted another since).
+/// planned for: each one it writes into, and at least one of those its
+/// sources are in (the user may have deleted another since).
+///
+/// Of several that are not, one that may come back is reported before one
+/// that is lost for good: the user is told to give the job up only if no
+/// drive is worth waiting for.
 async fn roots_are_there(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
@@ -657,51 +687,99 @@ async fn roots_are_there(
         let message = format!("{}: {why}", path.inner().as_str());
         Box::new(VfsError::new(kind, message).with_path(path.clone()))
     };
+    let mut problems = Vec::new();
     if let Some(anchor) = crate::anchor::unmounted_destination(fs, &plan.anchors).await {
-        return Err(ResumeError::Away {
-            role: anchor.role,
-            error: wrong(
-                &anchor.path,
-                ErrorKind::NotFound,
-                "the drive is not mounted",
-            ),
+        let error = |path| wrong(path, ErrorKind::NotFound, "the drive is not mounted");
+        let mut gone = None;
+        for root in plan.roots.iter().filter(|root| root.role == anchor.role) {
+            if root.is_gone_for_good(None) {
+                gone.get_or_insert(root);
+            } else {
+                gone = None;
+                break;
+            }
+        }
+        problems.push(match gone {
+            Some(root) => ResumeError::NeverAgain {
+                role: root.role,
+                error: error(&root.path),
+            },
+            None => ResumeError::Away {
+                role: anchor.role,
+                error: error(&anchor.path),
+            },
         });
     }
     // The guard refuses every call below a root that is another folder.
-    let guarded = plan.confined(fs).is_some();
+    let guard = plan.confined(fs);
     let mut sources = Vec::new();
     for root in &plan.roots {
         if out_of_reach(fs, &root.path) {
             continue;
         }
-        let problem = match fs.stat(&root.path, true).await {
-            Err(e) => Some(e),
-            Ok(now) => match (root.identity, now.dev.zip(now.ino)) {
-                (Some(then), Some(now)) if guarded && then != now => Some(wrong(
-                    &root.path,
-                    ErrorKind::Fatal,
-                    "it is not the folder it was when the job was planned",
-                )),
-                _ => None,
-            },
+        let role = root.role;
+        let away = match fs.stat(&root.path, true).await {
+            Err(error) if error.kind() == ErrorKind::NotFound && root.is_gone_for_good(None) => {
+                Some(ResumeError::NeverAgain { role, error })
+            }
+            Err(error) => Some(ResumeError::Away { role, error }),
+            Ok(_) => {
+                let refused = match &guard {
+                    Some(guard) => guard_refuses(&**guard, &root.path).await,
+                    None => None,
+                };
+                // An older Duet recorded no mount: here that is asked for.
+                let unrecorded = refused.is_some()
+                    && root.mount.is_none()
+                    // (Without a number it is refused for something else, which
+                    // can be undone.)
+                    && root.identity.is_some()
+                    && fs.numbers_are_lent(&root.path).await;
+                match refused.map(|error| ResumeError::of(role, error)) {
+                    Some(ResumeError::Away { role, error }) if unrecorded => {
+                        Some(ResumeError::NeverAgain { role, error })
+                    }
+                    // Only covered by another drive, say.
+                    Some(ResumeError::NeverAgain { role, error })
+                        if !root.is_gone_for_good(fs.device_of(&root.path).await.ok()) =>
+                    {
+                        Some(ResumeError::Away { role, error })
+                    }
+                    problem => problem,
+                }
+            }
         };
-        let away = problem.map(|error| ResumeError::Away {
-            role: root.role,
-            error,
-        });
         match (root.role, away) {
-            (AnchorRole::Destination, Some(away)) => return Err(away),
-            (AnchorRole::Destination, None) => {}
+            (AnchorRole::Destination, away) => problems.extend(away),
             (AnchorRole::Source, away) => sources.push(away),
         }
     }
-    if matches!(report.kind, JobKind::Copy | JobKind::Move)
-        && sources.iter().all(Option::is_some)
-        && let Some(Some(away)) = sources.pop()
-    {
-        return Err(away);
+    // Any other job may have removed the folder itself; one that is there and
+    // refused is another matter.
+    let copies = matches!(report.kind, JobKind::Copy | JobKind::Move);
+    if sources.iter().all(Option::is_some) {
+        problems.extend(sources.into_iter().flatten().filter(|away| {
+            copies
+                || match away {
+                    ResumeError::Away { error, .. } => error.kind() == ErrorKind::Fatal,
+                    _ => true,
+                }
+        }));
     }
-    Ok(())
+    let may_come_back = |problem: &ResumeError| matches!(problem, ResumeError::Away { .. });
+    let first = problems.iter().position(may_come_back).unwrap_or(0);
+    match problems.into_iter().nth(first) {
+        Some(problem) => Err(problem),
+        None => Ok(()),
+    }
+}
+
+/// Why the job's `guard` refuses to act below its root `root`, if it does:
+/// it is asked about an entry there, which need not exist.
+async fn guard_refuses(guard: &dyn FileSystem, root: &VPath) -> Option<Box<VfsError>> {
+    let entry = root.join(".duet-still-there").ok()?;
+    let refused = guard.entry_identity(&entry).await.err()?;
+    (refused.kind() == ErrorKind::Fatal).then(|| Box::new(refused.with_path(root.clone())))
 }
 
 /// A copy or link a resumed job leaves alone, with whatever it was made
@@ -923,9 +1001,22 @@ pub async fn discard_orphaned_partials(
 
 async fn discard(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Discarded> {
     let cleared = clear_up(fs, report).await?;
+    let mut unseen: Vec<VPath> = cleared.unseen.into_iter().map(|(dir, _)| dir).collect();
+    for dir in cleared.gone {
+        if !unseen.contains(&dir) {
+            unseen.push(dir);
+        }
+    }
+    let (withdrawn, partials): (Vec<_>, Vec<_>) = cleared
+        .left_alone
+        .into_iter()
+        .partition(|file| file.withdrawn);
+    let mut left = cleared.left;
+    left.extend(withdrawn.into_iter().map(|file| file.file));
     Ok(Discarded {
-        left: cleared.left,
-        unseen: cleared.unseen.into_iter().map(|(dir, _)| dir).collect(),
+        left,
+        unseen,
+        partials: partials.into_iter().map(|file| file.file).collect(),
     })
 }
 
@@ -936,6 +1027,19 @@ pub struct Discarded {
     pub left: Vec<VPath>,
     /// Folders that could not be searched for private files.
     pub unseen: Vec<VPath>,
+    /// Partial files that may be left: the job's folder is not there (its
+    /// drive is away, most likely), or what is in its place is another one or
+    /// cannot be told to be the same.
+    pub partials: Vec<VPath>,
+}
+
+/// A file with a partial name that nothing is known about, and why.
+struct LeftAlone {
+    file: VPath,
+    why: Box<VfsError>,
+    /// It was withdrawn ([`RecoveryReport::withdrawn`]): it can be another
+    /// program's.
+    withdrawn: bool,
 }
 
 /// What [`clear_up`] found.
@@ -944,8 +1048,53 @@ struct Cleared {
     left: Vec<VPath>,
     /// Folders that could not be searched for them, and why.
     unseen: Vec<(VPath, Box<VfsError>)>,
+    /// Partial files that may be left because of [`why_untouchable`].
+    left_alone: Vec<LeftAlone>,
+    /// Folders of renames where no private file was found, and which are not
+    /// there or not the job's: one may be in the folder that was. For the
+    /// user to know when the job is discarded; a resume goes on without them,
+    /// as a folder can have been deleted since.
+    gone: Vec<VPath>,
     /// Renames found finished by the private file they had left.
     finished: BTreeSet<u32>,
+}
+
+/// Why nothing is to be done at `path`: the job's folder above it is not there
+/// (its drive is away, most likely), or its guard (`fs` is that of `plan`)
+/// refuses it. Not for something on the way, which the user can put right, nor
+/// if the drive answers with an error (one whose FUSE driver died, say): what is
+/// done there then fails, and the job stays.
+async fn why_untouchable(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Option<Box<VfsError>> {
+    let roots = plan.roots.iter().map(|root| &root.path);
+    let root = roots
+        .filter(|root| crate::plan::is_within(path, root))
+        .max_by_key(|root| root.inner().components().count())?;
+    match fs.stat(root, true).await {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(e),
+        _ => {}
+    }
+    let error = guard_refuses(fs, root).await?;
+    crate::drives::is_refusal(&error).then_some(error)
+}
+
+/// What `act` answers, which works at `path`; `Err` if that is untouchable
+/// ([`why_untouchable`]) before, and then nothing is done, or after: the drive
+/// may have gone in the middle of it, and that nothing is there any more does
+/// not say that nothing is left.
+async fn unless_untouchable<T>(
+    fs: &dyn FileSystem,
+    plan: &Plan,
+    path: &VPath,
+    act: impl Future<Output = T>,
+) -> std::result::Result<T, Box<VfsError>> {
+    if let Some(why) = why_untouchable(fs, plan, path).await {
+        return Err(why);
+    }
+    let answer = act.await;
+    match why_untouchable(fs, plan, path).await {
+        Some(why) => Err(why),
+        None => Ok(answer),
+    }
 }
 
 async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
@@ -955,6 +1104,8 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
     let plan = report.plan.clone().with_roots_as_numbered_now(fs).await;
     let confined = plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
+    let mut left_alone = Vec::new();
+    let mut unseen = Vec::new();
     let mut left = Vec::new();
     for (step_index, partial_name) in &report.orphaned_partials {
         // A stale or foreign step index names nothing to delete --
@@ -965,17 +1116,18 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
         if out_of_reach(fs, &path) {
             continue;
         }
-        if report.withdrawn.contains(step_index)
-            && !is_a_whole_copy(fs, report, *step_index, &path).await
-        {
-            if !is_absent(fs, &path).await {
-                left.push(path);
+        let remove = remove_partial(fs, report, *step_index, &path, partial_name);
+        match unless_untouchable(fs, &plan, &path, remove).await {
+            Ok(removed) => {
+                if !removed? {
+                    left.push(path);
+                }
             }
-            continue;
-        }
-        remove_if_present(fs, &path).await?;
-        if let Some(parent) = path.parent() {
-            remove_staging_siblings(fs, &parent, partial_name).await?;
+            Err(why) => left_alone.push(LeftAlone {
+                file: path,
+                why,
+                withdrawn: report.withdrawn.contains(step_index),
+            }),
         }
     }
     // Killed before its first step, it may have left its mark.
@@ -994,13 +1146,42 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
             && let (Some(parent), Some(name)) = (info_path.parent(), info_path.inner().file_name())
             && !out_of_reach(fs, info_path)
         {
-            remove_staging_siblings(fs, &parent, name).await?;
+            // (Listing the folder itself is not refused, only what is in it.)
+            let remove = remove_staging_siblings(fs, &parent, name);
+            match unless_untouchable(fs, &plan, info_path, remove).await {
+                Ok(removed) => removed?,
+                Err(why) => unseen.push((parent.clone(), why)),
+            }
         }
     }
-    let mut cleared = settle_set_aside(fs, report).await?;
+    let mut cleared = settle_set_aside(fs, &plan, report).await?;
+    unseen.retain(|(dir, _)| !cleared.unseen.iter().any(|(seen, _)| seen == dir));
+    cleared.unseen.append(&mut unseen);
+    cleared.left_alone = left_alone;
     left.append(&mut cleared.left);
     cleared.left = left;
     Ok(cleared)
+}
+
+/// Removes one orphaned partial and the backend's staging files of that name.
+/// `false`: it was withdrawn and may be another program's, so it stays.
+async fn remove_partial(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+    step_index: u32,
+    path: &VPath,
+    name: &str,
+) -> Result<bool> {
+    if report.withdrawn.contains(&step_index)
+        && !is_a_whole_copy(fs, report, step_index, path).await
+    {
+        return Ok(is_absent(fs, path).await);
+    }
+    remove_if_present(fs, path).await?;
+    if let Some(parent) = path.parent() {
+        remove_staging_siblings(fs, &parent, name).await?;
+    }
+    Ok(true)
 }
 
 /// Whether what is at `partial` is what `step_index` copied, whole: then
@@ -1037,11 +1218,17 @@ async fn is_a_whole_copy(
 ///
 /// The names of the failed steps are looked for as well: what a rename that
 /// ended half done said about them was lost with the process.
-async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
+async fn settle_set_aside(
+    fs: &dyn FileSystem,
+    plan: &Plan,
+    report: &RecoveryReport,
+) -> Result<Cleared> {
     use duet_vfs::local::set_aside_for;
     let mut cleared = Cleared {
         left: Vec::new(),
         unseen: Vec::new(),
+        left_alone: Vec::new(),
+        gone: Vec::new(),
         finished: BTreeSet::new(),
     };
     let mut listed: HashMap<VPath, Vec<VPath>> = HashMap::new();
@@ -1070,8 +1257,12 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
                     Vec::new()
                 }
             };
+            if private.is_empty() && why_untouchable(fs, plan, &source).await.is_some() {
+                cleared.gone.push(dir.clone());
+            }
             listed.insert(dir.clone(), private);
         }
+        let mut vanished = false;
         for aside in &listed[&dir] {
             let of_this_one = |n| set_aside_for(n, name);
             if !aside.inner().file_name().is_some_and(of_this_one) {
@@ -1083,9 +1274,19 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
                 if of_moved && !of_source {
                     cleared.finished.insert(index);
                 }
-            } else if !cleared.left.contains(aside) && !is_absent(fs, aside).await {
+            } else if is_absent(fs, aside).await {
+                vanished = true;
+            } else if !cleared.left.contains(aside) {
                 cleared.left.push(aside.clone());
             }
+        }
+        // It was listed a moment ago: the drive may have gone since, and the
+        // file with it.
+        if vanished
+            && !cleared.unseen.iter().any(|(seen, _)| *seen == dir)
+            && let Some(why) = why_untouchable(fs, plan, &source).await
+        {
+            cleared.unseen.push((dir, why));
         }
     }
     Ok(cleared)
@@ -1498,6 +1699,7 @@ mod tests {
             path: at(name),
             identity: None,
             born: None,
+            mount: None,
             role,
         })
         .to_vec();
@@ -1578,6 +1780,258 @@ mod tests {
             .unwrap();
         assert_eq!(resume.plan.roots, now, "the resumed job's own guard");
         assert!(!dir.path().join("dst/.duet-partial-1-a").exists());
+    }
+
+    /// The job's folder is another one now, or cannot be told any more: a
+    /// discard touches nothing there, says which partial may be left, and is
+    /// done. (It would be offered at every start for ever.) One that cannot
+    /// be removed for another reason still keeps the job.
+    #[tokio::test]
+    async fn a_discard_ends_although_the_jobs_folder_is_another_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut report = interrupted_copy(dir.path()).await;
+        let partial = dir.path().join("dst/.duet-partial-1-a");
+        report.plan.steps.push(Step::WriteTrashInfo {
+            info_path: vpath(dir.path().join("dst/a.trashinfo").to_str().unwrap()),
+            content: "x".into(),
+        });
+        report.incomplete_steps.push(1);
+        std::fs::rename(dir.path().join("dst"), dir.path().join("away")).unwrap();
+        let folder = vpath(dir.path().join("dst").to_str().unwrap());
+        // The stick is not plugged in: nothing is there at all.
+        let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
+        assert_eq!(discarded.partials, [vpath(partial.to_str().unwrap())]);
+        assert_eq!(discarded.unseen, std::slice::from_ref(&folder));
+        std::fs::create_dir(dir.path().join("dst")).unwrap();
+        // Somebody else's, of that very name.
+        std::fs::write(&partial, b"theirs").unwrap();
+        let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
+        assert_eq!(
+            discarded.partials,
+            [vpath(partial.to_str().unwrap())],
+            "{discarded:?}"
+        );
+        assert_eq!(discarded.unseen, [folder]);
+        assert_eq!(std::fs::read(&partial).unwrap(), b"theirs");
+        assert_eq!(
+            refused(&report).await,
+            (AnchorRole::Destination, ErrorKind::Fatal)
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let report = interrupted_copy(dir.path()).await;
+        let partial = dir.path().join("dst/.duet-partial-1-a");
+        std::fs::remove_file(&partial).unwrap();
+        std::fs::create_dir(&partial).unwrap();
+        discard_orphaned_partials(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap_err();
+    }
+
+    /// Only where nothing will ever tell the folder again is the user told
+    /// that the job cannot be resumed.
+    #[test]
+    fn a_folder_that_is_never_known_again_is_told_from_one_that_is_away() {
+        let error = || VfsError::new(ErrorKind::Fatal, "refused");
+        let of = |error| ResumeError::of(AnchorRole::Source, Box::new(error));
+        assert!(matches!(of(error()), ResumeError::Away { .. }));
+        assert!(matches!(
+            of(error().with_source(NeverKnownAgain)),
+            ResumeError::NeverAgain { .. }
+        ));
+    }
+
+    /// A folder that is not there is given up only if it was on a FAT or
+    /// exFAT drive that is certainly not mounted any more: that drive plugged
+    /// in again would be refused as well.
+    #[tokio::test]
+    async fn a_missing_folder_is_given_up_only_if_its_drive_cannot_be_known_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let report = interrupted_copy(dir.path()).await;
+        let Some(is) = report.plan.roots[0].mount.clone() else {
+            eprintln!("skipped: no mount ids");
+            return;
+        };
+        assert!(!is.lent, "not on FAT");
+        for name in ["dst", "src"] {
+            std::fs::rename(dir.path().join(name), dir.path().join(name.to_uppercase())).unwrap();
+        }
+        // No drive has this number, nor any mount an id so far on.
+        const NONE: u64 = 0xfff_0000_0000;
+        const NO_MOUNT: u64 = 1 << 40;
+        let dev = report.plan.roots[0].identity.unwrap().0;
+        let refused = async |kind, role: AnchorRole, dev, boot: &str, lent| {
+            let mut report = report.clone();
+            report.kind = kind;
+            report.plan.roots.retain(|root| root.role == role);
+            report.plan.roots[0].identity = Some((dev, 7));
+            report.plan.roots[0].mount = Some(crate::plan::RootMount {
+                id: is.id + if dev == NONE { NO_MOUNT } else { 0 },
+                boot: boot.to_string(),
+                lent,
+            });
+            match prepare_resume(&duet_vfs::LocalFs, &report, no_journals()).await {
+                Err(ResumeError::NeverAgain { role: of, error }) => {
+                    assert_eq!((of, error.kind()), (role, ErrorKind::NotFound));
+                    Some(true)
+                }
+                Err(ResumeError::Away { .. }) => Some(false),
+                Ok(_) => None,
+                Err(other) => panic!("{other:?}"),
+            }
+        };
+        let (dst, src) = (AnchorRole::Destination, AnchorRole::Source);
+        let delete = JobKind::Delete { permanent: true };
+        for (lent, dev, boot, given_up) in [
+            (true, NONE, &*is.boot, true),
+            (true, dev, "another boot", true),
+            // Renamed or deleted: the drive is there.
+            (true, dev, &*is.boot, false),
+            (false, NONE, "another boot", false),
+        ] {
+            let case = format!("lent {lent}, device {dev:x}, {boot}");
+            for (kind, role) in [(JobKind::Copy, dst), (JobKind::Move, src)] {
+                let found = refused(kind, role, dev, boot, lent).await;
+                assert_eq!(found, Some(given_up), "{case}");
+            }
+            // A delete can have removed its folder itself, not its drive.
+            let found = refused(delete, src, dev, boot, lent).await;
+            assert_eq!(found, given_up.then_some(true), "{case}");
+        }
+    }
+
+    /// Two folders are missing, one of them lost for good: whichever comes
+    /// first, the job waits for the other, and is given up only if neither
+    /// can come back.
+    #[tokio::test]
+    async fn a_job_is_given_up_only_if_no_folder_is_worth_waiting_for() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let whole = interrupted_copy(dir.path()).await;
+        let Some(is) = whole.plan.roots[0].mount.clone() else {
+            eprintln!("skipped: no mount ids");
+            return;
+        };
+        let is_lost = async |report: &RecoveryReport| match prepare_resume(
+            &duet_vfs::LocalFs,
+            report,
+            no_journals(),
+        )
+        .await
+        {
+            Err(ResumeError::NeverAgain { .. }) => true,
+            Err(ResumeError::Away { .. }) => false,
+            other => panic!("{other:?}"),
+        };
+        for role in [AnchorRole::Source, AnchorRole::Destination] {
+            let mut report = whole.clone();
+            let roots = &mut report.plan.roots;
+            roots.retain(|root| root.role != role);
+            for name in ["one", "two"] {
+                let mut root = whole.plan.roots[0].clone();
+                root.path = vpath(dir.path().join(name).to_str().unwrap());
+                root.role = role;
+                roots.push(root);
+            }
+            for (one, two) in [(true, false), (false, true), (true, true), (false, false)] {
+                let last = report.plan.roots.len() - 2;
+                for (root, lost) in report.plan.roots[last..].iter_mut().zip([one, two]) {
+                    root.mount = Some(crate::plan::RootMount {
+                        boot: "another boot".into(),
+                        lent: lost,
+                        ..is.clone()
+                    });
+                }
+                assert_eq!(is_lost(&report).await, one && two, "{role:?} {one} {two}");
+            }
+        }
+    }
+
+    /// A partial that may be another program's file is not called one the user
+    /// can delete, neither while its folder is away nor once it is back.
+    #[tokio::test]
+    async fn a_withdrawn_partial_is_named_to_be_looked_at_wherever_the_drive_is() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut report = interrupted_copy(dir.path()).await;
+        report.withdrawn = vec![0];
+        let partial = dir.path().join("dst/.duet-partial-1-a");
+        let (dst, away) = (dir.path().join("dst"), dir.path().join("away"));
+        for back in [false, true] {
+            let (from, to) = if back { (&away, &dst) } else { (&dst, &away) };
+            std::fs::rename(from, to).unwrap();
+            let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report, no_journals())
+                .await
+                .unwrap();
+            assert_eq!(discarded.left, [vpath(partial.to_str().unwrap())]);
+            assert!(discarded.partials.is_empty(), "back: {back}: {discarded:?}");
+        }
+        assert_eq!(std::fs::read(&partial).unwrap(), b"cont");
+    }
+
+    /// A rename was cut short and its folder is away, or another one is there:
+    /// what it may have set aside cannot be named, so its folder is. With one
+    /// of two folders deleted a resume still does the rest.
+    #[tokio::test]
+    async fn the_folder_of_a_file_set_aside_is_named_while_it_is_away() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| vpath(dir.path().join(name).to_str().unwrap());
+        let mut report = interrupted_copy(dir.path()).await;
+        report.kind = JobKind::Move;
+        report.orphaned_partials.clear();
+        std::fs::remove_file(dir.path().join("dst/.duet-partial-1-a")).unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let mut other = report.plan.roots[1].clone();
+        (other.path, other.identity) = (at("other"), None);
+        report.plan.roots.push(other);
+        report.plan.record_root_identities(&duet_vfs::LocalFs).await;
+        report.plan.steps = vec![Step::Rename {
+            source: at("src/a"),
+            dest: at("dst/a"),
+            conflict: None,
+            depends_on: None,
+        }];
+        let unseen = async |report: &RecoveryReport| {
+            let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, report, no_journals());
+            discarded.await.unwrap().unseen
+        };
+        assert!(unseen(&report).await.is_empty());
+        std::fs::rename(dir.path().join("src"), dir.path().join("away")).unwrap();
+        assert_eq!(unseen(&report).await, [at("src")]);
+        prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        assert_eq!(unseen(&report).await, [at("src")]);
+    }
+
+    /// A delete or a rename may have taken its folder away itself, so one
+    /// that is gone is no reason to refuse; another one in its place is.
+    #[tokio::test]
+    async fn a_resumed_delete_needs_its_folder_only_if_another_one_is_there() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut report = interrupted_copy(dir.path()).await;
+        report.kind = JobKind::Delete { permanent: true };
+        report.orphaned_partials.clear();
+        report.plan.roots.remove(0);
+        report.plan.steps = vec![Step::Remove {
+            target: vpath(dir.path().join("src/a").to_str().unwrap()),
+            mode: RemoveMode::File,
+            depends_on: None,
+        }];
+        std::fs::rename(dir.path().join("src"), dir.path().join("away")).unwrap();
+        let resume = prepare_resume(&duet_vfs::LocalFs, &report, no_journals())
+            .await
+            .unwrap();
+        assert!(resume.plan.steps.is_empty());
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a"), b"theirs").unwrap();
+        assert_eq!(
+            refused(&report).await,
+            (AnchorRole::Source, ErrorKind::Fatal)
+        );
     }
 
     /// The report never speaks of a source that is gone, or that there was
