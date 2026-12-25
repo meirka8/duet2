@@ -923,18 +923,27 @@ its last step; the sources stayed. Now:
   destination, and for a move from a network or FUSE drive one in the source's
   folder too, and removes both at once. That takes about 20 round trips for a
   job (0.4 s at 20 ms each), and about 10 for every further folder that items
-  come from, 4 folders at a time; nothing is made between two ordinary local
-  drives.
+  come from, 4 folders at a time: some 4 minutes for 5000 folders. Pause and
+  Cancel work meanwhile, but the job only shows that nothing is copied yet.
+  Nothing is made between two ordinary local drives (ext4, btrfs, XFS, F2FS,
+  tmpfs). **FAT, exFAT and NTFS sticks and disks are not among them**: a job to
+  or from one makes the folder, though it is gone again at once. The times of
+  the folders it was made in change, also when the job is then refused.
   **Where one side is an rclone mount, nothing is made on either side.** The
   mount table names the remote and the path: if they are the same, it is one
   folder. If not, a move compares up to 8 files per source folder that it
   could replace with what the destination has under the same names, by size
-  and time, and is refused if one is the same. What is left:
+  and time (up to 2 seconds apart: many servers count in seconds), and is
+  refused if one is the same. A file that was not compared, or that you are
+  asked about, is not replaced either if it is the same; the job goes on with
+  the others. What is left:
   - **A move between rclone mounts of different names or paths is refused if one
     of these files is there already, the same**, though they can be two
-    accounts. The message says which one; rename it and move again. (Not with
-    "Skip" or "Rename automatically", and not between a local disk and a
-    remote whose size is not that of any disk of this machine.) A resumed
+    accounts. The message names one; rename it, or choose "Skip" or
+    "Overwrite if older", and move again. (Not between a local disk and a
+    remote whose size is not that of any disk of this machine.) The same for a
+    folder without any files if the destination has it too, and nothing else
+    tells the two apart; there only another name helps. A resumed
     move with nothing left but removals is refused there too, as the copies
     it made look the same: both are there, remove the sources yourself.
   - **Files can still be lost** if none of the compared files looks the same
@@ -942,7 +951,11 @@ its last step; the sources stayed. Now:
     them; or a file's times differ between two remotes for one storage. The
     same with a local folder and an rclone `union` or `combine` that has it
     in it, or a mount with `--vfs-disk-space-total-size`, whose size says
-    nothing. Do not move between two mounts of one storage.
+    nothing, or a disk that was made bigger after the remote was mounted: the
+    mount can go on giving the old size. FTP servers that give times in minutes
+    or in another time zone, and remotes that keep no times and give the present
+    one, are not recognised; `--no-modtime` is, and then the size alone counts.
+    Do not move between two mounts of one storage.
   - Two rclone mounts with the same remote name and path from two different
     configuration files, or with the same `--devname` with a colon in it, count
     as one folder, and a move between them is refused.
@@ -957,6 +970,9 @@ its last step; the sources stayed. Now:
     table. If the panel's path goes through a symbolic link, it is not.
   - If the drive goes away in that moment, the empty folder stays. It can be
     deleted.
+  - Where the kernel's mount table cannot be read, nothing is made anywhere and
+    files are compared, as with rclone; a second mount *below* the folders is
+    not noticed then.
 - **Search on a drive whose driver follows links itself** can go round in a
   tree with two links that point upwards, practically without end. Cancel
   works. No such driver is known.

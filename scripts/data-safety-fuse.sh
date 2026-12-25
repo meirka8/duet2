@@ -5,40 +5,77 @@
 #
 # Then moves a folder onto itself through a second mount of it: two of that
 # driver, rclone (if it is installed; with a configuration of its own, of
-# folders made here), and overlayfs in a user namespace. For rclone also that no
+# folders made here), and overlayfs. For rclone also that no
 # mark gets into the remote.
+#
+# Everything is mounted in a mount namespace of its own: a driver that hangs
+# would else hang every program of this machine that looks at the mounts. The
+# drivers are in a process namespace too, which ends them with this script,
+# however that ends, and the network is one of its own, without a way out.
+# Nothing here waits for a mount without a time limit.
 #
 # Usage: ./scripts/data-safety-fuse.sh [mode...]    (all of them by default;
 #        see crates/duet-ops/tests/fuse/odd_numbers.c; "twice" for the second
 #        mounts)
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+if [ "${DUET_FUSE_NAMESPACE-}" != "$$" ]; then
+    cd "$(dirname "${BASH_SOURCE[0]}")/.."
+    # (The script is process 1 there. A copy: it may be edited meanwhile.)
+    script=$(<"$PWD/scripts/data-safety-fuse.sh")
+    DUET_FUSE_NAMESPACE=1 exec unshare --user --map-root-user --mount --propagation private \
+        --net --pid --fork --kill-child --mount-proc bash -c "$script" "$0" "$@"
+fi
+ip link set lo up # The servers below, on ports nobody else has.
+export CARGO_NET_OFFLINE=true
 [ $# -gt 0 ] || set -- file name zero some one changing later twice
 
 dir=$(mktemp -d)
 drivers=()
+mounts=()
+is_running() { [ -d "/proc/$1" ] && [ "$(ps -o stat= -p "$1")" != Z ]; }
 down() { # Ending a driver, which was started here, unmounts.
-    local driver
-    for driver in "${drivers[@]}"; do kill "$driver" && wait "$driver" || true; done
-    drivers=()
+    local driver at tries
+    for driver in "${drivers[@]}"; do kill "$driver" 2>/dev/null || true; done
+    for driver in "${drivers[@]}"; do
+        for ((tries = 0; tries < 100; tries++)); do
+            is_running "$driver" || break
+            sleep 0.1
+        done
+        if is_running "$driver"; then kill -9 "$driver" || true; fi
+        wait "$driver" || true
+    done
+    # (What a killed one leaves. This does not ask the driver.)
+    for at in "${mounts[@]}"; do umount -l "$at" 2>/dev/null || true; done
+    drivers=() mounts=()
 }
 up() { # <mountpoint> <command...>
-    local at=$1
+    local at=$1 tries
     shift
     mkdir -p "$at"
+    mounts+=("$at")
     "$@" &
     drivers+=($!)
-    until mountpoint -q "$at"; do kill -0 "${drivers[-1]}"; sleep 0.05; done
+    for ((tries = 0; tries < 200; tries++)); do
+        if timeout -k 1 5 mountpoint -q "$at"; then return 0; fi
+        is_running "${drivers[-1]}" || break
+        sleep 0.05
+    done
+    echo "not mounted: $at" >&2
+    return 1
 }
 trap 'down; rm -rf --one-file-system "$dir"' EXIT
+trap 'exit 1' INT TERM HUP
 
 read -ra fuse < <(pkg-config --cflags --libs fuse3)
 cc -O1 -Wall -Wextra -o "$dir/driver" crates/duet-ops/tests/fuse/odd_numbers.c "${fuse[@]}"
 cargo test -p duet-ops --test data_safety --no-run
 bad=()
 
+limited() { # <variable=value...> <command...>: ends with what it started.
+    timeout -k 5 300 env "$@"
+}
 given_mounts() { # <variable=value...>
-    env "$@" cargo test -p duet-ops --test data_safety -- --ignored \
+    limited "$@" cargo test -p duet-ops --test data_safety -- --ignored \
         --exact second_mount::on_the_given_mounts >"$dir/log" 2>&1
 }
 twice() { # <name> <store> <from> <to> [two]: the test on what is mounted.
@@ -77,20 +114,24 @@ filled() { # <folder of the case>: the files, without the links rclone has not
 }
 
 rclone_mounts() {
-    local at n=0 name a b two from to
+    local at n=0 name a b two option from to policy sides
     [ -x "$(command -v rclone)" ] || { echo "rclone: not installed"; return 0; }
     # name | first remote | second remote or "-" for the local folder | two?
-    # (S: the folder, O: another one.)
-    while IFS='|' read -r name a b two; do
+    # | option of the first mount
+    # (@store: the folder, @other: another one.)
+    while IFS='|' read -r name a b two option; do
         at=$dir/rclone/$((n += 1))
         filled "$at"
         name="rclone, $name"
-        a=${a//S/$at/store} b=${b//S/$at/store} a=${a//O/$at/other} b=${b//O/$at/other}
+        # (Quoted: a "&" in a replacement stands for what was found.)
+        a=${a/@/"$at/"} b=${b/@/"$at/"}
         local size=()
         # Says how big it is, as a real account does.
         [ "$two" != alike ] || size=(--vfs-disk-space-total-size 15G)
         from=$at/one to=$at/two
-        if [ "$a" = - ]; then from=$at/store; else rclone_up "$at" one "$a" "${size[@]}"; fi
+        if [ "$a" = - ]; then from=$at/store; else
+            rclone_up "$at" one "$a" "${size[@]}" ${option:+"$option"}
+        fi
         if [ "$b" = - ]; then to=$at/store; else rclone_up "$at" two "$b" "${size[@]}"; fi
         # As a panel can have it.
         ln -s "$from" "$at/link"
@@ -98,17 +139,20 @@ rclone_mounts() {
         nothing_in_the_cloud "$name" "$at" || bad+=("$name (marks)")
         down
     done <<-END
-	one name|cloud:S|cloud:S|
-	one name with options|cloud,links=false:S|cloud,links=false:S|
-	no name|:local:S|:local:S|
-	two names|cloud:S|:local:S|
-	name and name with options|cloud:S|cloud,links=false:S|
-	name and path|cloud:S|S|
-	local folder to itself|-|cloud:S|
-	itself to local folder|cloud:S|-|
-	two folders|cloud:S|cloud:O|empty
-	local folder to another|-|cloud:O|empty
-	local folder to a cloud with the same files|-|cloud:O|alike
+	one name|cloud:@store|cloud:@store|
+	one name with options|cloud,links=false:@store|cloud,links=false:@store|
+	no name|:local:@store|:local:@store|
+	two names|cloud:@store|:local:@store|
+	two names, one without times|cloud:@store|:local:@store||--no-modtime
+	without times, to the local folder|cloud:@store|-||--no-modtime
+	two folders, one without times|cloud:@store|:local:@other|empty|--no-modtime
+	name and name with options|cloud:@store|cloud,links=false:@store|
+	name and path|cloud:@store|@store|
+	local folder to itself|-|cloud:@store|
+	itself to local folder|cloud:@store|-|
+	two folders|cloud:@store|cloud:@other|empty
+	local folder to another|-|cloud:@other|empty
+	local folder to a cloud with the same files|-|cloud:@other|alike
 	END
 
     # One bucket (no empty folders) under two names. The server is rclone's
@@ -127,6 +171,27 @@ rclone_mounts() {
     name="rclone, one bucket under two names"
     twice "$name" "$at/store" "$at/one" "$at/two" || bad+=("$name")
     nothing_in_the_cloud "$name" "$at" || bad+=("$name (marks)")
+    down
+
+    # A server that gives times in whole seconds (rclone's own again), and the
+    # folder it shows.
+    at=$dir/rclone/seconds
+    filled "$at"
+    printf '[web]\ntype = webdav\nurl = http://127.0.0.1:18098\nvendor = other\n' >>"$at/conf"
+    rclone --config /dev/null --quiet serve webdav --addr 127.0.0.1:18098 --dir-cache-time 0 \
+        "$at/store" 2>/dev/null &
+    drivers+=($!)
+    sleep 1
+    rclone_up "$at" one web:
+    for policy in overwrite older; do
+        for sides in "one store" "store one"; do
+            read -r from to <<<"$sides"
+            name="rclone, times in whole seconds, $from to $to, $policy"
+            DUET_TEST_POLICY=$policy twice "$name" "$at/store" "$at/$from" "$at/$to" ||
+                bad+=("$name")
+        done
+    done
+    nothing_in_the_cloud "rclone, times in whole seconds" "$at" || bad+=("seconds (marks)")
     down
 }
 
@@ -157,8 +222,8 @@ second_mounts() {
     export at=$dir/twice/over dir
     mkdir -p "$at"/{lower,upper,work,merged}
     given_mounts DUET_TEST_STORE="$at/upper" || { cat "$dir/log"; return 1; }
-    export -f twice given_mounts
-    unshare -Urm bash -euc 'o=lowerdir=$at/lower,upperdir=$at/upper,workdir=$at/work,userxattr
+    export -f twice given_mounts limited
+    unshare --mount bash -euc 'o=lowerdir=$at/lower,upperdir=$at/upper,workdir=$at/work,userxattr
         mount -t overlay overlay -o "$o" "$at/merged"
         twice "overlayfs, upper layer to merged" "$at/upper" "$at/upper" "$at/merged"
         twice "overlayfs, merged to upper layer" "$at/upper" "$at/merged" "$at/upper"
@@ -175,7 +240,7 @@ for mode in "$@"; do
     esac
     mkdir -p "$dir/$mode/folder"
     up "$dir/$mode/drive" "$dir/driver" "$mode" "$dir/$mode/folder" -f "$dir/$mode/drive"
-    DUET_TEST_DRIVE="$dir/$mode/drive" cargo test -p duet-ops --test data_safety -- --ignored \
+    limited DUET_TEST_DRIVE="$dir/$mode/drive" cargo test -p duet-ops --test data_safety -- --ignored \
         --exact no_rename_flags::every_job_works_on_the_given_drive >"$dir/log" 2>&1 || true
     down
     if grep -qF "$expected" "$dir/log"; then echo "$mode: as expected"; else

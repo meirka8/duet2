@@ -411,6 +411,10 @@ impl FileSystem for FaultFs {
         }
         LocalFs.sync_fs(p).await
     }
+    /// As two ordinary drives.
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        LocalFs.may_miss_new_names(p).await
+    }
 }
 
 /// Runs `scenario` once against a `FaultFs`. Concurrency 1, so that "call

@@ -491,7 +491,8 @@ pub fn run_case(case: &str, small: &Path) {
         "journal_filling_up_mid_job_stops_cleanly_and_resumes" => {
             cases::journal_filling_up_mid_job_stops_cleanly_and_resumes(small)
         }
-        other => panic!("unknown ENOSPC case {other:?}"),
+        "a_file_goes_to_its_own_drives_trash_and_back" => crate::drive_trash::own_trash(small),
+        other => panic!("unknown case {other:?}"),
     }
 }
 
@@ -508,7 +509,7 @@ fn namespace_entry() {
 /// Re-executes this binary in a private user + mount namespace and runs
 /// one case there.
 #[track_caller]
-fn in_namespace(case: &str) {
+pub fn in_namespace(case: &str) {
     let output = Command::new("unshare")
         .args(["--user", "--map-root-user", "--mount", "--"])
         .arg(std::env::current_exe().unwrap())
@@ -522,7 +523,7 @@ fn in_namespace(case: &str) {
         .env_remove(crate::harness::CHILD_ENV)
         .output()
         .unwrap_or_else(|e| {
-            panic!("cannot run unshare(1) (util-linux), which the ENOSPC cases need: {e}")
+            panic!("cannot run unshare(1) (util-linux), which case {case:?} needs: {e}")
         });
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -530,7 +531,7 @@ fn in_namespace(case: &str) {
         return;
     }
     panic!(
-        "ENOSPC case {case:?} did not pass inside a user+mount namespace ({:?}).\n\
+        "case {case:?} did not pass inside a user+mount namespace ({:?}).\n\
          If the output below says the namespace itself could not be created, unprivileged \
          user namespaces are disabled here; enable them (on Ubuntu 24.04: `sudo sysctl -w \
          kernel.apparmor_restrict_unprivileged_userns=0`) -- this suite does not skip.\n\

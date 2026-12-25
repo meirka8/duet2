@@ -490,6 +490,9 @@ struct ExecutorContext {
     folders: Arc<Folders>,
     /// How the sources looked when they were copied.
     sources: Arc<sources::Sources>,
+    /// Set before the first step if it is not certain that a source folder
+    /// is not the destination.
+    doubt: Arc<std::sync::OnceLock<one_folder::Doubt>>,
 }
 
 /// Whether `plan` contains a step that removes something *because* another
@@ -2323,6 +2326,7 @@ pub async fn execute(
         own: Arc::new(OwnOutputs::default()),
         folders: Arc::new(Folders::default()),
         sources: Arc::new(sources::Sources::of(kind)),
+        doubt: Arc::default(),
     };
 
     let totals = regime_totals(&plan.steps);
@@ -2349,9 +2353,7 @@ pub async fn execute(
     let mut cancelled = false;
 
     // Nothing is moved or copied onto itself through a second mount.
-    let (is_move, asks) = (kind == JobKind::Move, ctx.resolver.is_some());
-    if let Some(reason) = one_folder::find(&ctx.fs, &plan, &ctx.guard, is_move, asks, job_id).await
-    {
+    if let Some(reason) = one_folder::find(&ctx, kind == JobKind::Move).await {
         ctx.guard.stop(reason);
     }
 
@@ -3569,7 +3571,7 @@ async fn rename_with_conflict_resolution(
     // no-replace rename that fails first would be one more call under the
     // destination directory's lock, for every file of an "overwrite all".
     if overwrites_unasked(ctx, pre_resolved, dest) {
-        let attempt = replace_rename(ctx, step_index, from, dest, from != source).await?;
+        let attempt = replace_another(ctx, step_index, source, from, dest).await?;
         return Ok((attempt, dest.clone()));
     }
     match publishing(
@@ -3597,9 +3599,6 @@ async fn apply_rename_conflict_resolution(
     dest: &VPath,
 ) -> Result<(StepAttempt, VPath)> {
     let at_dest = |attempt: StepAttempt| (attempt, dest.clone());
-    // A copy's publish renames its staged `.duet-partial-*`; a `Rename`
-    // step renames the source itself.
-    let staged = from != source;
     match resolution.policy {
         ConflictPolicy::Skip => Ok(at_dest(skip_attempt(dest, "skip"))),
         ConflictPolicy::Abort => {
@@ -3609,14 +3608,14 @@ async fn apply_rename_conflict_resolution(
                 "abort -- user chose to stop the job at this conflict",
             )))
         }
-        ConflictPolicy::Overwrite => replace_rename(ctx, step_index, from, dest, staged)
+        ConflictPolicy::Overwrite => replace_another(ctx, step_index, source, from, dest)
             .await
             .map(at_dest),
         ConflictPolicy::OverwriteIfOlder => {
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             match (dest_meta.modified, source_meta.modified) {
-                (Some(d), Some(s)) if d < s => replace_rename(ctx, step_index, from, dest, staged)
+                (Some(d), Some(s)) if d < s => replace_another(ctx, step_index, source, from, dest)
                     .await
                     .map(at_dest),
                 _ => Ok(at_dest(skip_attempt(
@@ -3629,7 +3628,7 @@ async fn apply_rename_conflict_resolution(
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             if dest_meta.size != source_meta.size {
-                replace_rename(ctx, step_index, from, dest, staged)
+                replace_another(ctx, step_index, source, from, dest)
                     .await
                     .map(at_dest)
             } else {
@@ -3648,6 +3647,26 @@ async fn apply_rename_conflict_resolution(
             Ok((rename_to_alternate(ctx, step_index, from, &alt).await?, alt))
         }
     }
+}
+
+/// [`replace_rename`], unless what is at `dest` can be `source` itself, seen
+/// through another mount: a move would then remove the copy as its source.
+async fn replace_another(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    source: &VPath,
+    from: &VPath,
+    dest: &VPath,
+) -> Result<StepAttempt> {
+    if let Some(doubt) = ctx.doubt.get()
+        && let Some(reason) = doubt.about(source, dest).await
+    {
+        let e = VfsError::new(ErrorKind::Conflict, reason);
+        return Err(Box::new(e.with_path(dest.clone())));
+    }
+    // A copy's publish renames its staged `.duet-partial-*`; a `Rename`
+    // step renames the source itself.
+    replace_rename(ctx, step_index, from, dest, from != source).await
 }
 
 /// How many times [`replace_rename`] looks again at a destination that
@@ -8991,6 +9010,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            doubt: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -9541,6 +9561,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            doubt: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -9779,6 +9800,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            doubt: Arc::default(),
             sources: Arc::default(),
         };
         let mut report = JobReport::default();
@@ -11338,6 +11360,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            doubt: Arc::default(),
             sources: Arc::default(),
         };
         (ctx, counters)

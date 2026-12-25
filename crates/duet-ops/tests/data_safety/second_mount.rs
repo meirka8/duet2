@@ -15,8 +15,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use duet_ops::{
-    CancelToken, ConflictPolicy, JobId, JobKind, JobReport, Plan, PlanOptions, RecoveryReport,
-    Step, plan_copy, plan_from_report, plan_move, prepare_resume,
+    CancelToken, ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver,
+    ControlState, ExecutionControl, JobEvent, JobId, JobKind, JobOutcome, JobReport, Journal, Plan,
+    PlanOptions, RecoveryReport, Step, execute, plan_copy, plan_from_report, plan_move,
+    prepare_resume,
 };
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
@@ -53,8 +55,12 @@ pub struct TwoMounts {
     remembered: Mutex<HashMap<PathBuf, HashSet<String>>>,
     /// Folder in which nothing can be made.
     no_mkdir: Option<PathBuf>,
+    /// The mount, `a` or `b`, that knows no fractions of a second.
+    whole_seconds: Option<&'static str>,
     /// Calls about marks.
     marks: Mutex<Vec<String>>,
+    /// Called at each, before it does anything, with how many there were.
+    at_mark: Option<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl TwoMounts {
@@ -89,14 +95,23 @@ impl TwoMounts {
             driver,
             remembered: Mutex::default(),
             no_mkdir: None,
+            whole_seconds: None,
             marks: Mutex::default(),
+            at_mark: None,
         }
     }
 
     fn at(&self, p: &VPath) -> VPath {
         let path = Path::new(p.inner().as_str());
         if p.inner().as_str().contains("-duet-one-folder") {
-            self.marks.lock().unwrap().push(path.display().to_string());
+            let count = {
+                let mut marks = self.marks.lock().unwrap();
+                marks.push(path.display().to_string());
+                marks.len()
+            };
+            if let Some(at_mark) = &self.at_mark {
+                at_mark(count);
+            }
         }
         match path.strip_prefix(self.root.join("b")) {
             Ok(below) if self.one_storage => vp(&self.root.join("a").join(below)),
@@ -147,6 +162,11 @@ impl TwoMounts {
                 meta.dev = Some(dev);
                 // sshfs numbers files itself, in the order it meets them.
                 meta.ino = meta.ino.map(|ino| ino ^ dev);
+                if self.whole_seconds == Some(mount)
+                    && let Some(modified) = &mut meta.modified
+                {
+                    modified.nanos = 0;
+                }
             }
         }
     }
@@ -197,10 +217,12 @@ impl FileSystem for TwoMounts {
     }
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
         let path = Path::new(p.inner().as_str());
-        if self.no_mkdir.as_deref() == path.parent() {
+        let hidden = self.hides(p);
+        if self.no_mkdir.as_deref() == path.parent()
+            && (hidden || !Path::new(self.at(p).inner().as_str()).exists())
+        {
             return Err(error(p, ErrorKind::Permission));
         }
-        let hidden = self.hides(p);
         match LocalFs.create_dir(&self.at(p), mode).await {
             Err(e) if hidden && e.kind() == ErrorKind::Conflict => {}
             result => result?,
@@ -274,7 +296,9 @@ fn fill(dir: &Path) {
     std::fs::hard_link(dir.join("d/l1"), dir.join("d/l2")).unwrap();
     std::os::unix::fs::symlink("g", dir.join("d/s")).unwrap();
     for file in ["f", "d/g", "d/sub/h", "d/l1"] {
-        set_mtime(&dir.join(file), 1_000_000_000);
+        let file = std::fs::File::open(dir.join(file)).unwrap();
+        let time = std::time::Duration::new(1_000_000_000, 123_456_789);
+        file.set_modified(std::time::UNIX_EPOCH + time).unwrap();
     }
 }
 
@@ -554,6 +578,334 @@ fn without_a_mark_the_first_file_decides() {
     }
 }
 
+/// One folder where no mark can be made, and one of the mounts rounds times.
+fn rounded(whole_seconds: &'static str) -> (World, Arc<TwoMounts>) {
+    let (world, _) = one_storage(Driver::Asks);
+    let mut fs = TwoMounts::new(&world.root, true, Driver::Asks);
+    fs.no_mkdir = Some(world.root.join("b"));
+    fs.whole_seconds = Some(whole_seconds);
+    (world, Arc::new(fs))
+}
+
+/// A server that counts in whole seconds, and a disk that does not: no file
+/// has quite the time that it has itself.
+#[test]
+fn a_file_is_known_by_a_rounded_time() {
+    use ConflictPolicy::{Overwrite, OverwriteIfDifferentSize, OverwriteIfOlder, Skip};
+    for whole_seconds in ["a", "b"] {
+        for policy in [Overwrite, OverwriteIfOlder, OverwriteIfDifferentSize, Skip] {
+            for item in ["f", "d"] {
+                let context = format!("{whole_seconds} {policy:?} {item}");
+                let (world, fs) = rounded(whole_seconds);
+                let a = world.root.join("a");
+                let before = tree(&a);
+                let to = world.root.join("b");
+                let options = options(policy, false);
+                let plan = plan(&*fs, JobKind::Move, &[a.join(item)], &to, options);
+                let report = run_job(fs, &world.state, JOB, JobKind::Move, plan, 4);
+                assert_eq!(tree(&a), before, "{context}: {report:?}");
+                // (The other policies leave what is there.)
+                if policy == Overwrite || (policy == OverwriteIfOlder && whole_seconds == "b") {
+                    assert_refused(&report, &context);
+                }
+            }
+        }
+    }
+}
+
+/// More files than are compared before the job, and only the last one is
+/// older for being rounded.
+#[test]
+fn a_file_that_was_not_compared_is_not_replaced_by_itself() {
+    let (world, fs) = rounded("b");
+    let a = world.root.join("a");
+    for n in 0..40 {
+        write_file(&a.join(format!("d/{n:02}")), b"alike");
+        set_mtime(&a.join(format!("d/{n:02}")), 1_000_000_000);
+    }
+    for file in ["d/g", "d/sub/h", "d/l1", "d/l2"] {
+        std::fs::remove_file(a.join(file)).unwrap();
+    }
+    std::fs::remove_dir_all(a.join("d/empty")).unwrap();
+    std::fs::remove_file(a.join("d/s")).unwrap();
+    std::fs::remove_dir(a.join("d/sub")).unwrap();
+    write_file(&a.join("d/last"), b"with a time of its own");
+    let before = tree(&a);
+    let to = world.root.join("b");
+    let options = options(ConflictPolicy::OverwriteIfOlder, false);
+    let mut plan = plan(&*fs, JobKind::Move, &[a.join("d")], &to, options);
+    // Compared are the first ones that would be removed.
+    let of_last = |step: &Step| matches!(step, Step::Remove { target, .. } if target.to_string().ends_with("/last"));
+    let first = |step: &Step| matches!(step, Step::Remove { .. });
+    let (at, from) = (
+        plan.steps.iter().position(of_last).unwrap(),
+        plan.steps.iter().position(first).unwrap(),
+    );
+    let to = plan.steps.len() - 2;
+    assert!(at >= from);
+    plan.steps.swap(at, to);
+    let report = run_job(fs, &world.state, JOB, JobKind::Move, plan, 4);
+    assert_eq!(tree(&a), before, "{report:?}");
+    let first = report.errors.first();
+    assert!(
+        first.is_some_and(|e| e.message.contains("it was not replaced")),
+        "{:?}",
+        report.errors
+    );
+    assert!(report.skipped.len() >= 40, "{report:?}");
+}
+
+/// Answers every conflict alike.
+struct Always(ConflictPolicy, bool, Mutex<usize>);
+
+impl ConflictResolver for Always {
+    fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+        *self.2.lock().unwrap() += 1;
+        if self.1 {
+            ConflictResolution::apply_to_all(self.0)
+        } else {
+            ConflictResolution::once(self.0)
+        }
+    }
+}
+
+/// A job that asks does ask first. Then no answer loses anything.
+#[test]
+fn a_job_that_asks_is_not_stopped_before() {
+    use ConflictPolicy::{AutoRename, Overwrite, OverwriteIfOlder, Skip};
+    for whole_seconds in ["a", "b"] {
+        for policy in [Overwrite, OverwriteIfOlder, Skip, AutoRename] {
+            for to_all in [false, true] {
+                let context = format!("{whole_seconds} {policy:?} {to_all}");
+                let (world, fs) = rounded(whole_seconds);
+                let a = world.root.join("a");
+                std::fs::remove_dir_all(a.join("d/empty")).unwrap();
+                std::fs::remove_file(a.join("d/s")).unwrap();
+                std::fs::remove_file(a.join("d/l2")).unwrap();
+                let content: Vec<String> = tree(&a).into_values().collect();
+                let to = world.root.join("b");
+                let options = options(Overwrite, false);
+                let sources = [a.join("f"), a.join("d")];
+                let plan = plan(&*fs, JobKind::Move, &sources, &to, options);
+                let answers = Arc::new(Always(policy, to_all, Mutex::default()));
+                let resolver = Some(Arc::clone(&answers) as Arc<dyn ConflictResolver>);
+                let control = ExecutionControl::new();
+                let (report, _) = run_with(fs, &world, plan, control, resolver);
+                let mut now: Vec<String> = tree(&a).into_values().collect();
+                let mut then = content;
+                now.sort();
+                then.sort();
+                // (Also where it got another name.)
+                assert_eq!(now, then, "{context}: {report:?}");
+                assert!(*answers.2.lock().unwrap() > 0, "{context}");
+                let refused = report.errors.iter();
+                let refused = refused.filter(|e| e.message.contains("it was not replaced"));
+                let expected = match policy {
+                    Overwrite => 4,
+                    OverwriteIfOlder if whole_seconds == "b" => 4,
+                    _ => 0,
+                };
+                assert_eq!(refused.count(), expected, "{context}: {report:?}");
+            }
+        }
+    }
+}
+
+/// Folders without a file in them that the destination has too: removed as
+/// the source's, they would be gone. Between two storages they are moved if
+/// anything is different.
+#[test]
+fn folders_without_files_are_not_removed_for_themselves() {
+    use ConflictPolicy::{Overwrite, Skip};
+    for policy in [Overwrite, Skip] {
+        for one_storage in [true, false] {
+            let world = World::new();
+            let (a, b) = (world.root.join("a"), world.root.join("b"));
+            std::fs::create_dir_all(a.join("d/x/y")).unwrap();
+            std::fs::create_dir_all(a.join("d/z")).unwrap();
+            std::fs::create_dir_all(b.join("d/x")).unwrap();
+            let before = tree(&a);
+            let mut fs = TwoMounts::new(&world.root, one_storage, Driver::Asks);
+            fs.no_mkdir = Some(b.clone());
+            let fs = Arc::new(fs);
+            let plan = plan(
+                &*fs,
+                JobKind::Move,
+                &[a.join("d")],
+                &b,
+                options(policy, false),
+            );
+            let report = run_job(fs, &world.state, JOB, JobKind::Move, plan, 4);
+            if one_storage {
+                assert_eq!(tree(&a), before, "{policy:?}: {report:?}");
+                assert_refused(&report, "folders");
+            } else {
+                assert_eq!(tree(&a), BTreeMap::new(), "{policy:?}: {report:?}");
+                assert!(b.join("d/x/y").is_dir() && b.join("d/z").is_dir());
+            }
+        }
+    }
+}
+
+/// Nothing can be made in the source's own folder, but in the one below it,
+/// and its driver knows of no new name.
+#[test]
+fn a_source_that_takes_no_mark_is_not_another_folder() {
+    let (world, _) = one_storage(Driver::Remembers);
+    let a = world.root.join("a");
+    let before = tree(&a);
+    let mut fs = TwoMounts::new(&world.root, true, Driver::Remembers);
+    fs.no_mkdir = Some(a.clone());
+    let fs = Arc::new(fs);
+    let to = world.root.join("b");
+    let options = options(ConflictPolicy::Overwrite, false);
+    let plan = plan(&*fs, JobKind::Move, &[a.join("d")], &to, options);
+    let report = run_job(fs, &world.state, JOB, JobKind::Move, plan, 4);
+    assert_eq!(tree(&a), before, "{report:?}");
+    assert_refused(&report, "no mark");
+}
+
+/// Somebody cleans up while the job looks: that the mark is not in the
+/// source's folder says nothing then.
+#[test]
+fn a_mark_that_somebody_removed_proves_nothing() {
+    for driver in BOTH {
+        let world = World::new();
+        let a = world.root.join("a");
+        fill(&a);
+        std::fs::create_dir(world.root.join("b")).unwrap();
+        let before = tree(&a);
+        let mut fs = TwoMounts::new(&world.root, true, driver);
+        let folder = a.clone();
+        fs.at_mark = Some(Box::new(move |count| {
+            // (Made by the first two calls.)
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if count == 3 && path.to_str().unwrap().ends_with("-duet-one-folder") {
+                    std::fs::remove_dir_all(path).unwrap();
+                }
+            }
+        }));
+        let fs = Arc::new(fs);
+        let options = options(ConflictPolicy::Overwrite, false);
+        let to = world.root.join("b");
+        let plan = plan(&*fs, JobKind::Move, &[a.join("d")], &to, options);
+        let report = run_job(fs, &world.state, JOB, JobKind::Move, plan, 4);
+        assert_eq!(tree(&a), before, "{driver:?}: {report:?}");
+        assert_refused(&report, &format!("{driver:?}"));
+    }
+}
+
+/// A move of one file out of each of 60 folders to another storage.
+fn from_many_folders(world: &World) -> (TwoMounts, Plan) {
+    let (a, b) = (world.root.join("a"), world.root.join("b"));
+    let files: Vec<PathBuf> = (0..60).map(|n| a.join(format!("{n}/f{n}"))).collect();
+    for file in &files {
+        write_file(file, b"a file");
+    }
+    std::fs::create_dir(&b).unwrap();
+    let fs = TwoMounts::new(&world.root, false, Driver::Asks);
+    let options = options(ConflictPolicy::Overwrite, false);
+    let plan = plan(&fs, JobKind::Move, &files, &b, options);
+    (fs, plan)
+}
+
+fn run_with(
+    fs: Arc<TwoMounts>,
+    world: &World,
+    plan: Plan,
+    control: ExecutionControl,
+    resolver: Option<Arc<dyn ConflictResolver>>,
+) -> (JobReport, Vec<JobEvent>) {
+    let journal = Journal::open(JobId(JOB), &world.state).expect("open journal");
+    block_on(async move {
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (id, kind) = (JobId(JOB), JobKind::Move);
+        let report = execute(fs, id, kind, plan, journal, 4, events, control, resolver).await;
+        let mut events = Vec::new();
+        while let Ok(event) = seen.try_recv() {
+            events.push(event);
+        }
+        (report, events)
+    })
+}
+
+/// Cancelled at every moment of the search, also before it: it ends soon, and
+/// no mark is left.
+#[test]
+fn a_cancelled_job_leaves_no_mark() {
+    for at in [0, 1, 2, 3, 4, 7, 20] {
+        let world = World::new();
+        let (mut fs, plan) = from_many_folders(&world);
+        let before = tree(&world.root);
+        let control = ExecutionControl::new();
+        if at == 0 {
+            control.cancel();
+        }
+        let cancels = control.clone();
+        fs.at_mark = Some(Box::new(move |count| {
+            if count == at {
+                cancels.cancel();
+            }
+        }));
+        let fs = Arc::new(fs);
+        let (report, events) = run_with(Arc::clone(&fs), &world, plan, control, None);
+        assert_eq!(tree(&world.root), before, "{at}: {report:?}");
+        assert!(report.errors.is_empty(), "{at}: {report:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                JobEvent::Finished {
+                    outcome: JobOutcome::Cancelled,
+                    ..
+                }
+            )),
+            "{at}: {events:?}"
+        );
+        // What was being asked at the time, and the removals.
+        let calls = fs.marks.lock().unwrap().len();
+        assert!(calls <= if at == 0 { 0 } else { at + 25 }, "{at}: {calls}");
+    }
+}
+
+/// Paused while it searches: nothing is asked until it goes on. One pause is
+/// told once, however many folders are being looked at.
+#[test]
+fn a_paused_job_looks_no_further() {
+    let world = World::new();
+    let (mut fs, plan) = from_many_folders(&world);
+    let control = ExecutionControl::new();
+    let pauses = control.clone();
+    fs.at_mark = Some(Box::new(move |count| {
+        if count == 7 {
+            pauses.pause();
+        }
+    }));
+    let fs = Arc::new(fs);
+    let watched = (Arc::clone(&fs), control.clone());
+    let watcher = std::thread::spawn(move || {
+        let (fs, control) = watched;
+        while control.state() != ControlState::Paused {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let then = fs.marks.lock().unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = fs.marks.lock().unwrap().len();
+        control.resume();
+        (then, now)
+    });
+    let (report, events) = run_with(Arc::clone(&fs), &world, plan, control, None);
+    let (then, now) = watcher.join().unwrap();
+    assert_eq!(then, now);
+    assert!(now < 40, "{now}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    let count = |of: fn(&JobEvent) -> bool| events.iter().filter(|e| of(e)).count();
+    assert_eq!(count(|e| matches!(e, JobEvent::Paused { .. })), 1);
+    assert_eq!(count(|e| matches!(e, JobEvent::Resumed { .. })), 1);
+    assert_eq!(tree(&world.root.join("b")).len(), 60);
+}
+
 /// Killed while the mark is there (`docs/crash-safety.md`): nothing has
 /// happened to any file, and recovery takes the mark away.
 pub fn killed_at(failpoint: &str, in_source: bool) {
@@ -622,7 +974,8 @@ fn only_removals(fs: &dyn FileSystem, plan: Plan) -> Plan {
 /// is at `DUET_TEST_STORE` as well (`scripts/data-safety-fuse.sh`).
 /// `DUET_TEST_ITEMS=d` moves the folder only. `DUET_TEST_TWO=empty`: they are
 /// two folders, the second one empty; `=alike`: with the same files in it.
-/// Without mounts it fills that folder: a driver may never look again.
+/// `DUET_TEST_POLICY=older` does not overwrite newer files, which need not be
+/// refused. Without mounts it fills that folder: a driver may never look again.
 #[test]
 #[ignore = "needs one folder mounted twice"]
 fn on_the_given_mounts() {
@@ -644,9 +997,16 @@ fn on_the_given_mounts() {
         ids.set(ids.get() + 1);
         run_job(fs.clone(), &world.state, ids.get(), kind, plan, 4)
     };
+    let if_older = std::env::var("DUET_TEST_POLICY").is_ok_and(|policy| policy == "older");
     let planned = |kind, items: &[&str]| {
         let sources: Vec<PathBuf> = items.iter().map(|n| from.join(n)).collect();
-        let options = options(ConflictPolicy::Overwrite, false);
+        let options = options(
+            match if_older {
+                true => ConflictPolicy::OverwriteIfOlder,
+                false => ConflictPolicy::Overwrite,
+            },
+            false,
+        );
         plan(&*fs, kind, &sources, &to, options)
     };
     if !two.is_empty() {
@@ -681,7 +1041,9 @@ fn on_the_given_mounts() {
             let report = run(JobKind::Move, plan);
             let context = format!("{items:?}, only removals: {killed}");
             assert_eq!(tree(&store), before, "{context}: {report:?}");
-            assert_refused(&report, &context);
+            if !if_older {
+                assert_refused(&report, &context);
+            }
         }
     }
 }

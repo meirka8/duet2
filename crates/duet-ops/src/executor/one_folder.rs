@@ -32,7 +32,10 @@
 //! one folder. Everything else (two names for one account, a remote that is a
 //! folder of this machine) is told by what the job is about to remove: in one
 //! folder every such file is there under both paths and looks the same
-//! ([`Ask::looks_like_one`]). The driver knows that from its listing.
+//! ([`Ask::looks_like_one`]). The driver knows that from its listing. In such
+//! a job a file is not replaced either by one that looks the same ([`Doubt`]):
+//! only a few are compared before it starts, and an answer to a conflict comes
+//! later.
 //!
 //! Folders below a pair that is two folders are two folders as well, unless
 //! something is mounted there: such mount points are pairs of their own. And
@@ -42,20 +45,25 @@
 //! keeps ([`FileSystem::exchange_replace_supported`]): there another device
 //! number is another drive.
 //!
+//! A job from thousands of folders is asked for minutes on a slow connection:
+//! a pause and a cancel take effect before the next folder. Whatever the
+//! answer, and also after a cancel, the marks are removed.
+//!
 //! What is left: `documentation/known_issues.md`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use duet_platform::mounts::mountinfo::{MountEntry, read_mountinfo};
-use duet_types::{ErrorKind, Result, UnixPathBuf, VPath};
+use duet_types::{ErrorKind, Result, Timestamp, UnixPathBuf, VPath};
 use duet_vfs::local::local_path;
-use duet_vfs::{FileSystem, Mode, RemoveKind};
+use duet_vfs::{FileSystem, ListOpts, Mode, RemoveKind};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 
+use super::{ControlState, ExecutorContext, wait_out_pause};
 use crate::anchor::{AnchorRole, DeviceGuard, Freshness};
 use crate::conflict::ConflictPolicy;
 use crate::job::JobId;
@@ -75,25 +83,41 @@ pub(crate) fn is_mark_of(name: &str, job: JobId) -> bool {
 }
 
 /// Removes a mark. Only ever empty folders: nothing else is lost by it.
-pub(crate) async fn remove_mark(fs: &dyn FileSystem, mark: &VPath) {
-    if let Ok(inner) = mark.join(INNER) {
-        let _ = again(|| fs.remove(&inner, RemoveKind::EmptyDir)).await;
-    }
-    let _ = again(|| fs.remove(mark, RemoveKind::EmptyDir)).await;
+/// `false`: somebody else had removed what was in it.
+pub(crate) async fn remove_mark(fs: &dyn FileSystem, mark: &VPath) -> bool {
+    let inner = mark.join(INNER).expect("a plain name");
+    let was_there = remove_empty(fs, &inner).await;
+    remove_empty(fs, mark).await;
+    was_there
 }
 
-/// Up to five times, if it fails for no reason that will stay: neither may a
-/// dropped connection hide that two folders are one, nor a mark stay behind.
-async fn again<'a, T>(call: impl Fn() -> BoxFuture<'a, Result<T>>) -> Result<T> {
+/// Whether it was there. Not given up by a cancel.
+async fn remove_empty(fs: &dyn FileSystem, folder: &VPath) -> bool {
+    let remove = || fs.remove(folder, RemoveKind::EmptyDir);
+    let removed = again(remove, || Box::pin(std::future::ready(true))).await;
+    !removed.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+fn may_pass(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::Retryable | ErrorKind::Fatal)
+}
+
+/// Up to five times while `go_on`, if it fails for no reason that will stay:
+/// neither may a dropped connection hide that two folders are one, nor a mark
+/// stay behind.
+async fn again<'a, T>(
+    call: impl Fn() -> BoxFuture<'a, Result<T>>,
+    go_on: impl Fn() -> BoxFuture<'a, bool>,
+) -> Result<T> {
     let mut wait = Duration::from_millis(20);
     loop {
         match call().await {
-            Err(e)
-                if matches!(e.kind(), ErrorKind::Retryable | ErrorKind::Fatal)
-                    && wait < Duration::from_millis(320) =>
-            {
+            Err(e) if may_pass(e.kind()) && wait < Duration::from_millis(320) => {
                 tokio::time::sleep(wait).await;
                 wait *= 2;
+                if !go_on().await {
+                    return Err(e);
+                }
             }
             result => return result,
         }
@@ -108,16 +132,10 @@ enum Answer {
     Unknown,
 }
 
-/// Why the job must not run, if it takes from a folder it writes into.
-/// `asks`: somebody answers its conflicts.
-pub(super) async fn find(
-    fs: &Arc<dyn FileSystem>,
-    plan: &Plan,
-    guard: &Arc<DeviceGuard>,
-    is_move: bool,
-    asks: bool,
-    job: JobId,
-) -> Option<String> {
+/// Why the job must not run, if it takes from a folder it writes into. `None`
+/// as well if it was cancelled meanwhile.
+pub(super) async fn find(ctx: &ExecutorContext, is_move: bool) -> Option<String> {
+    let plan = &*ctx.plan;
     let of = |role| plan.anchors.iter().filter(move |a| a.role == role);
     let mut to = of(AnchorRole::Destination).map(|a| a.path.clone());
     let (to, None) = (to.next()?, to.next()) else {
@@ -127,82 +145,178 @@ pub(super) async fn find(
     if from.is_empty() || plan.steps.is_empty() {
         return None;
     }
-    let mounts: Arc<[MountEntry]> = read_mountinfo(Path::new("/proc/self/mountinfo"))
-        .unwrap_or_default()
-        .into();
-    let below = mounted_below(plan, &from, &to, &mounts);
+    let mounts = mounts().await;
+    let below = mounted_below(plan, &from, &to, mounts.as_deref().unwrap_or_default());
+    let moved = moved_folders(plan);
     let from = from
         .iter()
         .cloned()
-        .chain(moved_folders_around(plan, &from, &to))
+        .chain(moved_folders_around(&moved, &from, &to))
         .collect();
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let name = format!(".duet-partial-{}-{nanos}{MARK}", job.0);
+    let name = format!(".duet-partial-{}-{nanos}{MARK}", ctx.job_id.0);
     let ask = Ask {
         plan,
-        asks,
+        moved,
+        asks: ctx.resolver.is_some(),
         look: Look {
             mounts,
-            fs: Arc::clone(fs),
-            guard: Arc::clone(guard),
+            fs: Arc::clone(&ctx.fs),
+            guard: Arc::clone(&ctx.guard),
+            go_on: go_on(ctx),
             is_move,
             name: name.into(),
             may_miss: Arc::default(),
         },
+        doubtful: Mutex::default(),
     };
     if let Some(reason) = ask.any_is(from, &to).await {
         return Some(reason);
     }
-    for (from, to) in below {
+    for (to, from) in below {
         // One filesystem bound to two places: its numbers do tell.
-        let bound = match (fs.entry_identity(&from).await, fs.entry_identity(&to).await) {
-            (Ok(a), Ok(b)) => a.ino.is_some() && (a.dev, a.ino) == (b.dev, b.ino),
-            // (Not there, or not to be asked: `any_is` tells the two apart.)
-            _ => false,
-        };
-        if bound {
+        let bound = ask.look.for_each(from.clone(), |look, from| {
+            let to = to.clone();
+            async move {
+                let entries = (
+                    look.fs.entry_identity(&from).await,
+                    look.fs.entry_identity(&to).await,
+                );
+                match entries {
+                    (Ok(a), Ok(b)) if a.ino.is_some() && (a.dev, a.ino) == (b.dev, b.ino) => {
+                        Some(from)
+                    }
+                    // (Not there, or not to be asked: `any_is` tells the two
+                    // apart.)
+                    _ => None,
+                }
+            }
+        });
+        if let Some(from) = bound.await?.into_iter().flatten().next() {
             return Some(says_one(&from, &to));
         }
-        if let Some(reason) = ask.any_is(vec![from], &to).await {
+        if let Some(reason) = ask.any_is(from, &to).await {
             return Some(reason);
         }
+    }
+    let from = ask.doubtful.into_inner().unwrap();
+    if !from.is_empty() {
+        let control = ctx.control.clone();
+        // (Not `go_on`: that has the context, which has this.)
+        let go_on: GoOn = Arc::new(move || {
+            Box::pin(std::future::ready(
+                control.state() != ControlState::Cancelled,
+            ))
+        });
+        let look = Look { go_on, ..ask.look };
+        let _ = ctx.doubt.set(Doubt {
+            look,
+            from,
+            elsewhere: Mutex::default(),
+        });
     }
     None
 }
 
+/// What was not cleared up about a move before its first step.
+pub(super) struct Doubt {
+    look: Look,
+    /// The source folders that can be one with the destination.
+    from: HashSet<VPath>,
+    /// [`Look::is_elsewhere`] by one of them and a folder of the
+    /// destination: a disk that hangs is not to be waited for at every file.
+    elsewhere: Mutex<HashMap<(VPath, VPath), bool>>,
+}
+
+impl Doubt {
+    /// Why `there` must not be replaced by `source` and that then removed, if
+    /// the two can be one file.
+    pub(super) async fn about(&self, source: &VPath, there: &VPath) -> Option<String> {
+        let mut above = source.parent();
+        while let Some(at) = above {
+            if self.from.contains(&at) {
+                let is_one = self.look.compare(source, there).await != Compared::Different
+                    && !self.is_elsewhere(at, there.parent()?).await;
+                return is_one.then(|| {
+                    format!(
+                        "it cannot be told whether {source} and {there} are one file, seen \
+                         through two mounts of the same storage, so it was not replaced. If they \
+                         are two files, rename {there} first, then move again"
+                    )
+                });
+            }
+            above = at.parent();
+        }
+        None
+    }
+
+    async fn is_elsewhere(&self, from: VPath, to: VPath) -> bool {
+        let folders = (from, to);
+        let known = self.elsewhere.lock().unwrap().get(&folders).copied();
+        if let Some(known) = known {
+            return known;
+        }
+        let found = self.look.is_elsewhere(&folders.0, &folders.1).await;
+        self.elsewhere.lock().unwrap().insert(folders, found);
+        found
+    }
+}
+
+/// `None` if the kernel does not say.
+async fn mounts() -> Option<Arc<[MountEntry]>> {
+    let read = || read_mountinfo(Path::new("/proc/self/mountinfo"));
+    let mounts = tokio::task::spawn_blocking(read).await.ok()?.ok()?;
+    (!mounts.is_empty()).then(|| mounts.into())
+}
+
+/// Waits while the job is paused; `false` once it is cancelled.
+type GoOn = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
+
+fn go_on(ctx: &ExecutorContext) -> GoOn {
+    // One of the tasks waits and tells the UI; the others wait for that one.
+    let waits = Arc::new(tokio::sync::Mutex::new(ctx.clone()));
+    let control = ctx.control.clone();
+    Arc::new(move || {
+        let state = control.state();
+        let waits = Arc::clone(&waits);
+        Box::pin(async move {
+            match state {
+                ControlState::Running => true,
+                ControlState::Cancelled => false,
+                ControlState::Paused => {
+                    wait_out_pause(&*waits.lock().await).await == ControlState::Running
+                }
+            }
+        })
+    })
+}
+
 struct Ask<'a> {
     plan: &'a Plan,
+    /// [`moved_folders`] of it.
+    moved: HashSet<&'a VPath>,
     asks: bool,
     look: Look,
+    /// For [`Doubt`].
+    doubtful: Mutex<HashSet<VPath>>,
 }
 
 /// What it takes to look at one folder, in a task of its own.
 #[derive(Clone)]
 struct Look {
-    mounts: Arc<[MountEntry]>,
+    /// `None`: not known.
+    mounts: Option<Arc<[MountEntry]>>,
     fs: Arc<dyn FileSystem>,
     guard: Arc<DeviceGuard>,
+    go_on: GoOn,
     is_move: bool,
     /// Of the mark.
     name: Arc<str>,
     /// [`FileSystem::may_miss_new_names`] by device.
     may_miss: Arc<Mutex<HashMap<u64, bool>>>,
-}
-
-/// `call` for each of `folders`, [`AT_ONCE`] at a time.
-async fn for_each<A, T: Send + 'static, F: Future<Output = T> + Send + 'static>(
-    folders: Vec<A>,
-    call: impl Fn(A) -> F,
-) -> Vec<T> {
-    futures_util::stream::iter(folders)
-        .map(|folder| tokio::spawn(call(folder)))
-        .buffered(AT_ONCE)
-        .map(|done| done.expect("a look at a folder does not panic"))
-        .collect()
-        .await
 }
 
 impl Ask<'_> {
@@ -212,23 +326,19 @@ impl Ask<'_> {
         let to_dev = look.device(to).await?;
         let to_is_local = look.fs.exchange_replace_supported(to).await;
         // Those that could be. The planner compared the numbers on one device.
-        let open = for_each(from, |from| {
-            let look = look.clone();
-            async move {
-                let dev = look.device(&from).await?;
-                let other = dev.is_none() || dev != to_dev;
-                let known = other && to_is_local && look.fs.exchange_replace_supported(&from).await;
-                (other && !known).then_some((from, dev))
-            }
+        let open = look.for_each(from, |look, from| async move {
+            let dev = look.device(&from).await?;
+            let other = dev.is_none() || dev != to_dev;
+            let known = other && to_is_local && look.fs.exchange_replace_supported(&from).await;
+            (other && !known).then_some((from, dev))
         });
-        let open: Vec<(VPath, Option<u64>)> = open.await.into_iter().flatten().collect();
+        let open: Vec<(VPath, Option<u64>)> = open.await?.into_iter().flatten().collect();
         let to_cloud = look.cloud(to).await;
-        let clouds = for_each(open, |(from, dev)| {
-            let look = look.clone();
-            async move { (look.cloud(&from).await, from, dev) }
+        let clouds = look.for_each(open, |look, (from, dev)| async move {
+            (look.cloud(&from).await, from, dev)
         });
         let (mut open, mut unmarked) = (Vec::new(), Vec::new());
-        for (cloud, from, dev) in clouds.await {
+        for (cloud, from, dev) in clouds.await? {
             if cloud.is_none() && to_cloud.is_none() {
                 open.push((from, dev));
                 continue;
@@ -254,48 +364,46 @@ impl Ask<'_> {
         // T-10.2.1 crash point: the mark is in the destination.
         duet_vfs::failpoint::hit("one_folder.marked", 0);
         let answers = if made.is_ok() {
-            for_each(open, |(from, dev)| {
-                let look = look.clone();
-                async move {
-                    let answer = look.shows_up_in(&from, dev).await;
-                    (from, answer.unwrap_or(Answer::Unknown))
-                }
-            })
-            .await
+            let answers = look.for_each(open, |look, (from, dev)| async move {
+                let answer = look.shows_up_in(&from, dev).await;
+                (from, answer.unwrap_or(Answer::Unknown))
+            });
+            answers.await
         } else {
-            open.into_iter()
-                .map(|(from, _)| (from, Answer::Unknown))
-                .collect()
+            let unknown = open.into_iter().map(|(from, _)| (from, Answer::Unknown));
+            Some(unknown.collect())
         };
-        remove_mark(&*look.fs, &mark).await;
+        // (Then that it was not in the source's folder says nothing.)
+        let was_removed = !remove_mark(&*look.fs, &mark).await;
+        let answers = answers?;
         if let Some((from, _)) = answers.iter().find(|(_, answer)| *answer == Answer::One) {
             return Some(says_one(from, to));
         }
         if !look.is_move {
             return None;
         }
-        let unknown = answers
-            .into_iter()
-            .filter_map(|(from, answer)| (answer == Answer::Unknown).then_some(from));
+        let unknown = answers.into_iter().filter_map(|(from, answer)| {
+            (was_removed || answer == Answer::Unknown).then_some(from)
+        });
         self.looks_like_one(unknown.collect(), to).await
     }
 
     /// Whether `names` lead from `from` to itself, or into a folder that is
     /// being moved away from there.
     fn is_or_is_moved(&self, from: &VPath, names: &[&str]) -> bool {
-        let moved = moved_folders(self.plan);
         let mut into = (1..=names.len()).filter_map(|n| under(from, &names[..n]));
-        names.is_empty() || into.any(|folder| moved.contains(&folder))
+        names.is_empty() || into.any(|folder| self.moved.contains(&folder))
     }
 
     /// Without a mark: the files that the job would remove from one of the
-    /// folders `from` are compared with what `to` has under the same names, by
-    /// kind, size and time. In one folder each looks like itself.
+    /// folders `from` are compared with what `to` has under the same names
+    /// ([`Look::compare`]). In one folder each looks like itself.
     ///
     /// One that may be replaced and is alike is enough to stop: the job would
     /// replace the file by its copy and then remove that. If it was copied by
-    /// a job that is over, it is alike in two folders as well. Then the job
-    /// goes on only if another file is not alike.
+    /// a job that is over, it is alike in two folders as well. So is an empty
+    /// folder that `to` has too, which would be removed for itself. Then the
+    /// job goes on only if something else is not alike.
     ///
     /// More than one is looked at because a driver can remember an old state
     /// of a file; only a few, as this is done for every job.
@@ -303,12 +411,19 @@ impl Ask<'_> {
         if from.is_empty() || !self.look.is_move {
             return None;
         }
+        self.doubtful.lock().unwrap().extend(from.iter().cloned());
         let mut samples: HashMap<VPath, Vec<Sample>> =
             from.into_iter().map(|from| (from, Vec::new())).collect();
-        let may_replace = |own: Option<ConflictPolicy>| match own {
-            Some(policy) => policy == ConflictPolicy::Overwrite,
-            None => self.asks || self.plan.options.default_conflict == ConflictPolicy::Overwrite,
+        let replaced = |policy| match policy {
+            ConflictPolicy::Overwrite => State::MayBeReplaced,
+            ConflictPolicy::OverwriteIfOlder => State::ReplacedIfOlder,
+            _ => State::Kept,
         };
+        let default = replaced(self.plan.options.default_conflict);
+        let in_folders = with_parents(self.plan.steps.iter().filter_map(|step| match step {
+            Step::Remove { target, mode, .. } if *mode != RemoveMode::EmptyDir => target.parent(),
+            _ => None,
+        }));
         for step in &self.plan.steps {
             let Step::Remove {
                 target,
@@ -318,19 +433,35 @@ impl Ask<'_> {
             else {
                 continue;
             };
-            if *mode == RemoveMode::EmptyDir {
-                continue;
-            }
             let made_by = depends_on.map(|gate| producer_of(self.plan, gate));
-            let state = match made_by.and_then(|made_by| self.plan.steps.get(made_by as usize)) {
-                Some(Step::CopyFile { conflict, .. } | Step::Reflink { conflict, .. })
-                    if !may_replace(*conflict) =>
-                {
-                    State::Kept
+            let made_by = made_by.and_then(|made_by| self.plan.steps.get(made_by as usize));
+            let state = if *mode == RemoveMode::EmptyDir {
+                // The files in a folder speak for it.
+                if in_folders.contains(target) {
+                    continue;
                 }
-                Some(Step::Link { .. } | Step::Symlink { .. }) if !may_replace(None) => State::Kept,
-                Some(step) if step.written_path().is_some() => State::MayBeReplaced,
-                _ => State::Copied,
+                State::Folder
+            } else {
+                match made_by {
+                    Some(Step::CopyFile { conflict, .. } | Step::Reflink { conflict, .. }) => {
+                        match conflict {
+                            Some(own) => replaced(*own),
+                            // Not before somebody said so ([`Doubt`]).
+                            None if self.asks => State::Kept,
+                            None => default,
+                        }
+                    }
+                    // (Whatever takes the place of these does not go by
+                    // [`Doubt`].)
+                    Some(Step::Link { .. } | Step::Symlink { .. }) if self.asks => {
+                        State::MayBeReplaced
+                    }
+                    Some(Step::Link { .. }) => default,
+                    // An older symlink is not replaced.
+                    Some(Step::Symlink { .. }) if default != State::MayBeReplaced => State::Kept,
+                    Some(step) if step.written_path().is_some() => State::MayBeReplaced,
+                    _ => State::Copied,
+                }
             };
             let mut folder = target.parent();
             while let Some(at) = folder {
@@ -347,17 +478,18 @@ impl Ask<'_> {
                 folder = at.parent();
             }
         }
-        let found = for_each(samples.into_iter().collect(), |(from, samples)| {
-            let look = self.look.clone();
-            async move { look.suspect(&samples).await.map(|sample| (from, sample)) }
-        });
-        for (from, Sample { source, there, .. }) in found.await.into_iter().flatten() {
+        let found = self.look.for_each(
+            samples.into_iter().collect(),
+            |look, (from, samples)| async move {
+                look.suspect(&samples).await.map(|sample| (from, sample))
+            },
+        );
+        for (from, sample) in found.await?.into_iter().flatten() {
+            if !(self.look.go_on)().await {
+                return None;
+            }
             if !self.look.is_elsewhere(&from, to).await {
-                return Some(format!(
-                    "it cannot be told whether {source} and {there} are one file, seen through \
-                     two mounts of the same storage, so the job was stopped before its first \
-                     step. Rename {there} first, then move again"
-                ));
+                return Some(sample.cannot_be_told());
             }
         }
         None
@@ -371,10 +503,36 @@ const SAMPLES: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum State {
     MayBeReplaced,
+    /// If it is older than the source.
+    ReplacedIfOlder,
     /// Whatever is there stays, and then the source does too.
     Kept,
     /// By a job that is over.
     Copied,
+    /// Not a file: a folder without any.
+    Folder,
+}
+
+/// See [`Look::compare`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Compared {
+    /// Or one of them is not there.
+    Different,
+    Alike {
+        /// By no more than drivers round.
+        there_is_older: bool,
+    },
+    /// Not known to be different. One has no time that says anything, or
+    /// cannot be looked at.
+    Perhaps,
+}
+
+/// How far apart a drive and a server can have the time of one file: many
+/// protocols count in seconds, FAT in two.
+const ROUNDED: i128 = 2_000_000_000;
+
+fn nanos(time: Timestamp) -> i128 {
+    i128::from(time.secs) * 1_000_000_000 + i128::from(time.nanos)
 }
 
 #[derive(Debug, Clone)]
@@ -383,6 +541,41 @@ struct Sample {
     source: VPath,
     /// The same name in the destination.
     there: VPath,
+}
+
+impl Sample {
+    fn cannot_be_told(&self) -> String {
+        let Sample {
+            state,
+            source,
+            there,
+        } = self;
+        let what = if *state == State::Folder {
+            "folder"
+        } else {
+            "file"
+        };
+        let then = match state {
+            // Moved again, it would be there twice.
+            State::Copied => format!(
+                "A job before this one has copied it. If they are two files, both are there: \
+                 remove {source} yourself"
+            ),
+            State::Folder => format!("Rename {there} first, then move again"),
+            State::ReplacedIfOlder => {
+                format!("Rename {there} first, or choose \"Skip\", then move again")
+            }
+            // Of hundreds that are there already the message names one.
+            State::MayBeReplaced | State::Kept => format!(
+                "Rename {there} first, or choose \"Skip\" or \"Overwrite if older\", which \
+                 leave the files that look the same, then move again"
+            ),
+        };
+        format!(
+            "it cannot be told whether {source} and {there} are one {what}, seen through two \
+             mounts of the same storage, so the job was stopped before its first step. {then}"
+        )
+    }
 }
 
 /// `inner` as names below `outer`, both as [`place_on_rclone`] gives them.
@@ -432,97 +625,247 @@ const ON_THIS_MACHINE: [&str; 17] = [
     "ntfs", "fuseblk", "jfs", "bcachefs", "hfsplus", "overlay",
 ];
 
+/// Whether one of two paths is on a disk of this machine and the other an
+/// rclone mount of something else. A remote that is a folder here has the size
+/// of the disk that is on, or of the quota on a folder of it (XFS and ext4
+/// projects). `size`: of the filesystem at a path.
+async fn is_elsewhere<'a>(
+    mounts: &[MountEntry],
+    at_a: &Path,
+    at_b: &Path,
+    size: impl Fn(PathBuf) -> BoxFuture<'a, Option<u64>>,
+) -> bool {
+    let is_cloud = |at| place_on_rclone(mounts, at).is_some();
+    let is_local = |m: &MountEntry| ON_THIS_MACHINE.contains(&&*m.fs_type);
+    let is_here = |at| mount_of(mounts, at).is_some_and(is_local);
+    let (cloud, here) = if is_cloud(at_a) && is_here(at_b) {
+        (at_a, at_b)
+    } else if is_cloud(at_b) && is_here(at_a) {
+        (at_b, at_a)
+    } else {
+        return false;
+    };
+    // The size of a zfs changes with what is on it.
+    if mounts.iter().any(|m| m.fs_type == "zfs") {
+        return false;
+    }
+    let Some(cloud) = size(cloud.to_path_buf()).await else {
+        return false;
+    };
+    // rclone says 1 PiB if it does not know.
+    if cloud == 0 || cloud >= 1 << 50 {
+        return false;
+    }
+    // One that does not answer (its driver hangs, the drive was pulled out)
+    // can be the one. (rclone counts in blocks of 4 KiB.)
+    let is_other = async |at: &Path| {
+        let found = tokio::time::timeout(ANSWERS, size(at.to_path_buf())).await;
+        found.map(|size| size.map(|size| size.abs_diff(cloud) > 1 << 20))
+    };
+    // The remote is the folder here or one that it is in.
+    let of_mount = |at: &Path| {
+        let root = mount_of(mounts, here).map(|m| &m.mount_point);
+        root.is_some_and(|root| at.starts_with(root))
+    };
+    for at in here.ancestors().take_while(|at| of_mount(at)) {
+        if is_other(at).await != Ok(Some(true)) {
+            return false;
+        }
+    }
+    // By device. A disk that cannot be looked at (a container's) is not the
+    // one: the file that is here can be.
+    let mut disks: HashSet<(u32, u32)> = HashSet::new();
+    for mount in mounts.iter().filter(|m| is_local(m)) {
+        let disk = (mount.dev_major, mount.dev_minor);
+        if disks.contains(&disk) {
+            continue;
+        }
+        match is_other(&mount.mount_point).await {
+            Ok(Some(true)) => disks.insert(disk),
+            Ok(None) => continue,
+            Ok(Some(false)) | Err(_) => return false,
+        };
+    }
+    true
+}
+
+/// How long a disk may take to say its size.
+const ANSWERS: Duration = Duration::from_secs(2);
+
 impl Look {
-    /// [`place_on_rclone`] of a folder, wherever symlinks lead.
+    /// `call` for each of `folders`, [`AT_ONCE`] at a time; `None` if the job
+    /// was cancelled before the last one. None of the calls runs on after it.
+    async fn for_each<A: Send + 'static, T: Send + 'static, F>(
+        &self,
+        folders: Vec<A>,
+        call: impl Fn(Look, A) -> F,
+    ) -> Option<Vec<T>>
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        let done: Vec<Option<T>> = futures_util::stream::iter(folders)
+            .map(|folder| {
+                let go_on = Arc::clone(&self.go_on);
+                let look = call(self.clone(), folder);
+                tokio::spawn(async move {
+                    match go_on().await {
+                        true => Some(look.await),
+                        false => None,
+                    }
+                })
+            })
+            .buffered(AT_ONCE)
+            .map(|done| done.expect("a look at a folder does not panic"))
+            .collect()
+            .await;
+        done.into_iter().collect()
+    }
+
+    /// [`again`], until the job is cancelled.
+    async fn again<'a, T>(&self, call: impl Fn() -> BoxFuture<'a, Result<T>>) -> Result<T> {
+        again(call, || (self.go_on)()).await
+    }
+
+    /// [`place_on_rclone`] of a folder, wherever symlinks lead. Without a
+    /// mount table every folder can be on rclone.
     async fn cloud(&self, folder: &VPath) -> Option<Option<String>> {
-        place_on_rclone(&self.mounts, &real_path(folder).await?)
+        let at = real_path(folder).await?;
+        match &self.mounts {
+            Some(mounts) => place_on_rclone(mounts, &at),
+            None => Some(None),
+        }
     }
 
     /// The file that speaks for one folder ([`Ask::looks_like_one`]).
     async fn suspect(&self, samples: &[Sample]) -> Option<Sample> {
-        let mut copied = None;
+        let mut there_too = None;
         let mut all_alike = true;
         for sample in samples {
-            if !self.is_alike(&sample.source, &sample.there).await {
-                all_alike = false;
-            } else if sample.state == State::MayBeReplaced {
-                return Some(sample.clone());
-            } else if sample.state == State::Copied {
-                copied.get_or_insert(sample);
+            if !(self.go_on)().await {
+                return None;
+            }
+            let Sample { source, there, .. } = sample;
+            let found = if sample.state == State::Folder {
+                self.compare_folders(source, there).await
+            } else {
+                self.compare(source, there).await
+            };
+            let is_newer = Compared::Alike {
+                there_is_older: false,
+            };
+            match (sample.state, found) {
+                (_, Compared::Different) => all_alike = false,
+                (State::MayBeReplaced, _) => return Some(sample.clone()),
+                (State::ReplacedIfOlder, found) if found != is_newer => {
+                    return Some(sample.clone());
+                }
+                (State::Copied | State::Folder, _) => {
+                    there_too.get_or_insert(sample);
+                }
+                (State::ReplacedIfOlder | State::Kept, _) => {}
             }
         }
-        copied.filter(|_| all_alike).cloned()
+        there_too.filter(|_| all_alike).cloned()
     }
 
-    /// Both are there and look the same, as far as they can be looked at.
-    async fn is_alike(&self, a: &VPath, b: &VPath) -> bool {
-        let look = async |path: &VPath| match again(|| self.fs.stat(path, false)).await {
-            Ok(meta) => Some(Some((meta.kind, meta.size, meta.modified))),
+    /// Whether `a` and `there` can be one file, by kind, size and time.
+    async fn compare(&self, a: &VPath, there: &VPath) -> Compared {
+        let look = async |path: &VPath| match self.again(|| self.fs.stat(path, false)).await {
+            Ok(meta) => Some(Some(meta)),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(_) => Some(None),
         };
         // (Mostly nothing is there yet.)
-        let Some(b) = look(b).await else {
-            return false;
+        let Some(meta_there) = look(there).await else {
+            return Compared::Different;
         };
-        let Some(a) = look(a).await else {
-            return false;
+        let Some(meta_a) = look(a).await else {
+            return Compared::Different;
         };
-        a.is_none() || b.is_none() || a == b
+        let (Some(meta_a), Some(meta_there)) = (meta_a, meta_there) else {
+            return Compared::Perhaps;
+        };
+        if (meta_a.kind, meta_a.size) != (meta_there.kind, meta_there.size) {
+            return Compared::Different;
+        }
+        if !self.has_time(a, meta_a.modified).await
+            || !self.has_time(there, meta_there.modified).await
+        {
+            return Compared::Perhaps;
+        }
+        let [a, there] = [meta_a.modified, meta_there.modified].map(|time| time.map_or(0, nanos));
+        if (a - there).abs() > ROUNDED {
+            return Compared::Different;
+        }
+        Compared::Alike {
+            there_is_older: there < a,
+        }
     }
 
-    /// Whether one of the two is on a disk of this machine and the other an
-    /// rclone mount of something else. A remote that is a folder here has the
-    /// size of the disk that is on.
+    /// Whether `time` is one of the file `path` itself: rclone's
+    /// `--no-modtime` shows a file with the time of its folder.
+    async fn has_time(&self, path: &VPath, time: Option<Timestamp>) -> bool {
+        let Some(time) = time.filter(|time| time.secs > 0) else {
+            return false;
+        };
+        let Some(folder) = path.parent() else {
+            return true;
+        };
+        if self.cloud(&folder).await.is_none() {
+            return true;
+        }
+        // (A panel's folder can be a symlink.)
+        let of = async |path: &VPath, follow| self.fs.stat(path, follow).await.ok()?.modified;
+        // The job may be writing into the folder.
+        let before = of(&folder, true).await;
+        let (now, after) = (of(path, false).await, of(&folder, true).await);
+        let is_folders = |time| Some(time) >= before && Some(time) <= after;
+        !(is_folders(time) || now.is_some_and(is_folders))
+    }
+
+    /// The same for two folders without files: one folder has the same names
+    /// in it as itself. (Those of files that were moved already are only in
+    /// the other of two.)
+    async fn compare_folders(&self, a: &VPath, there: &VPath) -> Compared {
+        match (self.names_in(a).await, self.names_in(there).await) {
+            (Ok(a), Ok(there)) if a != there => Compared::Different,
+            (Err(e), _) | (_, Err(e)) if e.kind() == ErrorKind::NotFound => Compared::Different,
+            _ => Compared::Perhaps,
+        }
+    }
+
+    async fn names_in(&self, folder: &VPath) -> Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
+        let mut chunks = self.fs.read_dir(folder, ListOpts::default());
+        while let Some(chunk) = chunks.next().await {
+            names.extend(chunk?.into_iter().map(|entry| entry.name.to_string()));
+        }
+        Ok(names)
+    }
+
+    /// [`is_elsewhere`] for two folders.
     async fn is_elsewhere(&self, a: &VPath, b: &VPath) -> bool {
         let (Some(at_a), Some(at_b)) = (real_path(a).await, real_path(b).await) else {
             return false;
         };
-        let is_cloud = |at| place_on_rclone(&self.mounts, at).is_some();
-        let is_here =
-            |at| mount_of(&self.mounts, at).is_some_and(|m| ON_THIS_MACHINE.contains(&&*m.fs_type));
-        let cloud = if is_cloud(&at_a) && is_here(&at_b) {
-            a
-        } else if is_cloud(&at_b) && is_here(&at_a) {
-            b
-        } else {
+        let Some(mounts) = &self.mounts else {
             return false;
         };
-        let size = async |of: &VPath| Some(self.fs.volume_stats(of).await.ok()?.total_bytes);
-        let Some(cloud) = size(cloud).await else {
-            return false;
-        };
-        // rclone says 1 PiB if it does not know.
-        if cloud == 0 || cloud >= 1 << 50 {
-            return false;
-        }
-        // By device. A disk that cannot be looked at (a container's) is not
-        // the one: the file that is here can be.
-        let mut disks: HashMap<_, Option<u64>> = HashMap::new();
-        for mount in &*self.mounts {
-            if !ON_THIS_MACHINE.contains(&&*mount.fs_type) {
-                continue;
-            }
-            let disk = disks.entry((mount.dev_major, mount.dev_minor)).or_default();
-            if disk.is_none()
-                && let Some(point) = mount.mount_point.to_str()
-                && let Ok(point) = UnixPathBuf::new(point)
-            {
-                *disk = size(&VPath::local(point)).await;
-            }
-            if mount.fs_type == "zfs" {
-                // Changes with what is on it.
-                return false;
-            }
-        }
-        // (rclone counts in blocks of 4 KiB.)
-        let mut disks = disks.into_values().flatten().peekable();
-        disks.peek().is_some() && disks.all(|disk| disk.abs_diff(cloud) > 1 << 20)
+        is_elsewhere(mounts, &at_a, &at_b, |at| {
+            let (fs, runtime) = (Arc::clone(&self.fs), tokio::runtime::Handle::current());
+            // On a thread that may hang: the call itself does not yield.
+            let size = tokio::task::spawn_blocking(move || {
+                let at = VPath::local(UnixPathBuf::new(at.to_str()?).ok()?);
+                Some(runtime.block_on(fs.volume_stats(&at)).ok()?.total_bytes)
+            });
+            Box::pin(async { size.await.ok().flatten() })
+        })
+        .await
     }
 
     /// `None`: there is no such folder. `Some(None)`: not known.
     async fn device(&self, folder: &VPath) -> Option<Option<u64>> {
-        match again(|| self.fs.device_of(folder)).await {
+        match self.again(|| self.fs.device_of(folder)).await {
             Ok(id) => Some(id.dev),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(_) => Some(None),
@@ -536,15 +879,15 @@ impl Look {
             let now = Freshness::Now;
             Box::pin(self.guard.check_paths(&*self.fs, &folder, now)) as BoxFuture<'_, _>
         };
-        let _ = again(check).await;
+        let _ = self.again(check).await;
         self.guard.halted().is_none()
     }
 
     async fn make(&self, mark: &VPath) -> Result<()> {
         let mode = Some(Mode::new(0o700));
-        again(|| self.fs.create_dir(mark, mode)).await?;
+        self.again(|| self.fs.create_dir(mark, mode)).await?;
         let inner = mark.join(INNER).expect("a plain name");
-        again(|| self.fs.create_dir(&inner, mode)).await
+        self.again(|| self.fs.create_dir(&inner, mode)).await
     }
 
     /// Whether the mark is in `from` as well (module docs).
@@ -556,19 +899,21 @@ impl Look {
             answer = Answer::One;
         } else if self.is_move && self.may_miss(from, dev).await && self.is_mounted(from).await {
             let mode = Some(Mode::new(0o700));
-            let made = again(|| self.fs.create_dir(&mark, mode)).await;
+            let made = self.again(|| self.fs.create_dir(&mark, mode)).await;
             // T-10.2.1 crash point: the mark is in the source's folder too.
             duet_vfs::failpoint::hit("one_folder.marked_source", 0);
             let shown = self.exists(&inner).await;
             answer = match (&shown, &made) {
                 (Ok(true), _) => Answer::One,
-                // Where nothing can be made, nothing can be removed.
-                (Ok(false), Err(e)) if e.kind() == ErrorKind::Permission => Answer::Two,
                 (Ok(false), Ok(())) => Answer::Two,
+                // (Also if nothing can be made there: perhaps it can in the
+                // folders below.)
                 _ => Answer::Unknown,
             };
-            if made.is_ok() && answer != Answer::One {
-                let _ = again(|| self.fs.remove(&mark, RemoveKind::EmptyDir)).await;
+            // (The answer to a call that worked can get lost.)
+            let is_there = made.as_ref().map_or_else(|e| may_pass(e.kind()), |()| true);
+            if is_there && answer != Answer::One {
+                remove_empty(&*self.fs, &mark).await;
             }
         }
         if answer == Answer::One {
@@ -591,7 +936,7 @@ impl Look {
     }
 
     async fn exists(&self, path: &VPath) -> Result<bool> {
-        match again(|| self.fs.entry_identity(path)).await {
+        match self.again(|| self.fs.entry_identity(path)).await {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -645,8 +990,7 @@ fn moved_folders(plan: &Plan) -> HashSet<&VPath> {
 
 /// The folders being moved in which `to` may be, by name: below one of
 /// `from`, the end of `to`'s own path.
-fn moved_folders_around(plan: &Plan, from: &[VPath], to: &VPath) -> Vec<VPath> {
-    let moved = moved_folders(plan);
+fn moved_folders_around(moved: &HashSet<&VPath>, from: &[VPath], to: &VPath) -> Vec<VPath> {
     if moved.is_empty() {
         return Vec::new();
     }
@@ -657,41 +1001,84 @@ fn moved_folders_around(plan: &Plan, from: &[VPath], to: &VPath) -> Vec<VPath> {
         .collect()
 }
 
-/// The folders the job works in on both sides where, on one of them,
-/// something else is mounted.
+/// `paths` and all the folders they are in.
+fn with_parents(paths: impl Iterator<Item = VPath>) -> HashSet<VPath> {
+    let mut found = HashSet::new();
+    for path in paths {
+        let mut at = Some(path);
+        while let Some(path) = at.filter(|path| !found.contains(path)) {
+            at = path.parent();
+            found.insert(path);
+        }
+    }
+    found
+}
+
+/// What `step` reads or removes.
+fn taken_from(step: &Step) -> Option<&VPath> {
+    match step {
+        Step::CopyFile { source, .. }
+        | Step::Reflink { source, .. }
+        | Step::Rename { source, .. }
+        | Step::Link { source, .. }
+        | Step::Verify { source, .. } => Some(source),
+        Step::Remove { target, .. } => Some(target),
+        _ => None,
+    }
+}
+
+/// The folders below one of `from` that the job takes something from where
+/// something else is mounted, there or at the same names below `to`. With
+/// each such folder below `to`, which comes first.
+///
+/// Thousands of steps from thousands of folders are gone over once each.
 fn mounted_below(
     plan: &Plan,
     from: &[VPath],
     to: &VPath,
     mounts: &[MountEntry],
-) -> Vec<(VPath, VPath)> {
-    let points: Vec<VPath> = mounts
+) -> Vec<(VPath, Vec<VPath>)> {
+    let points: HashSet<VPath> = mounts
         .iter()
         .filter_map(|m| UnixPathBuf::new(m.mount_point.to_str()?).ok())
         .map(VPath::local)
         .collect();
-    let mut pairs = Vec::new();
-    for from in from {
-        for point in &points {
-            let Some(names) = relative(point, from).or_else(|| relative(point, to)) else {
-                continue;
-            };
-            let (Some(a), Some(b)) = (under(from, &names), under(to, &names)) else {
-                continue;
-            };
-            let works_there = |step: &Step| {
-                step.written_path().is_some_and(|p| is_within(p, &b))
-                    || matches!(step, Step::Remove { target, .. } if is_within(target, &a))
-            };
-            if !names.is_empty()
-                && !pairs.contains(&(a.clone(), b.clone()))
-                && plan.steps.iter().any(works_there)
+    let folders: HashSet<&VPath> = from.iter().collect();
+    // Each as (below `to`, below a source folder).
+    let mut found: Vec<(VPath, VPath)> = Vec::new();
+    let mut in_to: Vec<Vec<&str>> = Vec::new();
+    for point in &points {
+        if let Some(names) = relative(point, to).filter(|names| !names.is_empty()) {
+            in_to.push(names);
+        }
+        let mut above = point.parent();
+        while let Some(at) = above {
+            if folders.contains(&at)
+                && let Some(there) = relative(point, &at).and_then(|names| under(to, &names))
             {
-                pairs.push((a, b));
+                found.push((there, point.clone()));
             }
+            above = at.parent();
         }
     }
-    pairs
+    if found.is_empty() && in_to.is_empty() {
+        return Vec::new();
+    }
+    let taken = with_parents(plan.steps.iter().filter_map(taken_from).cloned());
+    for names in &in_to {
+        let there = under(to, names).expect("a path that is there");
+        let here = from.iter().filter_map(|from| under(from, names));
+        found.extend(here.map(|here| (there.clone(), here)));
+    }
+    let mut pairs: BTreeMap<String, (VPath, Vec<VPath>)> = BTreeMap::new();
+    let mut seen = HashSet::new();
+    for (there, here) in found {
+        if taken.contains(&here) && seen.insert((there.clone(), here.clone())) {
+            let pair = pairs.entry(there.to_string());
+            pair.or_insert((there, Vec::new())).1.push(here);
+        }
+    }
+    pairs.into_values().collect()
 }
 
 #[cfg(test)]
@@ -707,9 +1094,10 @@ mod tests {
     }
 
     fn plan_of(dirs: &[&str]) -> Plan {
-        let steps = dirs.iter().map(|dir| Step::CreateDir {
-            dest: at(dir),
-            mode: None,
+        let steps = dirs.iter().map(|dir| Step::Remove {
+            target: at(dir),
+            mode: RemoveMode::EmptyDir,
+            depends_on: None,
         });
         Plan::new(steps.collect(), PlanOptions::default())
     }
@@ -725,19 +1113,101 @@ mod tests {
               4 1 0:4 / /home/u/other rw - fuse.sshfs u@h:/other rw\n",
         );
         let (from, to) = ([at("/all")], at("/home/u"));
-        let plan = plan_of(&["/home/u/docs", "/home/u/docs/x"]);
+        let plan = plan_of(&["/all/docs", "/all/docs/x"]);
         assert_eq!(
             mounted_below(&plan, &from, &to, &mounts),
-            [(at("/all/docs"), at("/home/u/docs"))]
+            [(at("/home/u/docs"), vec![at("/all/docs")])]
         );
-        let elsewhere = plan_of(&["/home/u/pictures"]);
+        let elsewhere = plan_of(&["/all/pictures"]);
         assert_eq!(mounted_below(&elsewhere, &from, &to, &mounts), []);
         // The other way round.
-        let plan = plan_of(&["/all/docs"]);
+        let plan = plan_of(&["/home/u/docs"]);
         assert_eq!(
             mounted_below(&plan, &[at("/home/u")], &at("/all"), &mounts),
-            [(at("/home/u/docs"), at("/all/docs"))]
+            [(at("/all/docs"), vec![at("/home/u/docs")])]
         );
+    }
+
+    /// Gone over once each: folders times steps would take minutes.
+    #[test]
+    fn a_mount_point_below_the_destination_costs_little() {
+        let mounts = parse_mountinfo(
+            b"1 0 0:1 / / rw - ext4 /dev/x rw\n\
+              2 1 0:2 / /home/u/cloud rw - fuse.rclone r: rw\n",
+        );
+        let names: Vec<String> = (0..20_000)
+            .map(|n| format!("/server/{}/{n}", n % 5000))
+            .chain(["/server/7/cloud/f".to_string()])
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let plan = plan_of(&names);
+        let from: Vec<VPath> = (0..5000).map(|n| at(&format!("/server/{n}"))).collect();
+        let since = std::time::Instant::now();
+        assert_eq!(
+            mounted_below(&plan, &from, &at("/home/u"), &mounts),
+            [(at("/home/u/cloud"), vec![at("/server/7/cloud")])]
+        );
+        let took = since.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// The remote is 15 GiB big; the disks here are of other sizes, or not.
+    #[tokio::test]
+    async fn a_remote_of_the_size_of_no_disk_is_elsewhere() {
+        const REMOTE: u64 = 15 << 30;
+        const HOME: &str = "2 1 0:2 / /disk rw - ext4 /dev/x rw\n";
+        const CLOUD: &str = "3 1 0:3 / /cloud rw - fuse.rclone r: rw\n";
+        let ask = async |more: &str, [a, b]: [&str; 2], remote: Option<u64>, disk: Option<u64>| {
+            let mounts = parse_mountinfo(format!("{HOME}{CLOUD}{more}").as_bytes());
+            let asked = Mutex::new(Vec::new());
+            let found = is_elsewhere(&mounts, Path::new(a), Path::new(b), |at| {
+                asked.lock().unwrap().push(at.clone());
+                Box::pin(async move {
+                    match at.to_str().unwrap() {
+                        at if at.starts_with("/cloud") => remote,
+                        "/disk/quota" | "/disk/quota/in" => Some(REMOTE),
+                        at if at.starts_with("/disk") => Some(500 << 30),
+                        "/dead" => std::future::pending().await,
+                        _ => disk,
+                    }
+                })
+            });
+            (found.await, asked.into_inner().unwrap().len())
+        };
+        let usb = "4 1 0:4 / /usb rw - fuseblk /dev/y rw\n";
+        let (to, back) = (["/disk/d", "/cloud/d"], ["/cloud/d", "/disk/d"]);
+        for sides in [to, back] {
+            assert!(ask("", sides, Some(REMOTE), None).await.0);
+            assert!(
+                ask(usb, sides, Some(REMOTE), Some(REMOTE + (2 << 20)))
+                    .await
+                    .0
+            );
+            assert!(!ask(usb, sides, Some(REMOTE), Some(REMOTE + 4096)).await.0);
+            // A container's, which cannot be looked at.
+            assert!(ask(usb, sides, Some(REMOTE), None).await.0);
+            for unknown in [None, Some(0), Some(1 << 50)] {
+                assert!(!ask("", sides, unknown, None).await.0, "{unknown:?}");
+            }
+            let dead = "4 1 0:4 / /dead rw - fuseblk /dev/y rw\n";
+            assert!(!ask(dead, sides, Some(REMOTE), None).await.0);
+            // The remote is a folder with a quota, or below one.
+            for quota in ["/disk/quota", "/disk/quota/in", "/disk/quota/in/x"] {
+                let sides = sides.map(|side| if side == "/disk/d" { quota } else { side });
+                assert!(!ask("", sides, Some(REMOTE), None).await.0, "{quota}");
+            }
+            // Nothing is asked for that cannot help.
+            let zfs = "4 1 0:4 / /pool rw - zfs pool rw\n";
+            assert_eq!(ask(zfs, sides, Some(REMOTE), None).await, (false, 0));
+        }
+        let server = "4 1 0:4 / /server rw - fuse.sshfs u@h: rw\n";
+        for sides in [
+            ["/cloud/a", "/cloud/b"],
+            ["/disk", "/disk"],
+            ["/cloud", "/server"],
+        ] {
+            assert_eq!(ask(server, sides, Some(REMOTE), None).await, (false, 0));
+        }
     }
 
     #[test]
@@ -779,25 +1249,40 @@ mod tests {
     /// have in them.
     #[tokio::test]
     async fn what_the_job_removes_tells_one_folder_from_two() {
-        use State::{Copied, Kept, MayBeReplaced};
+        use State::{Copied, Folder, Kept, MayBeReplaced, ReplacedIfOlder};
         let dir = tempfile::tempdir().unwrap();
-        let file = |name: &str, text: &str| {
+        let file_at = |name: &str, text: &str, ms: u64| {
             let path = dir.path().join(name);
             std::fs::write(&path, text).unwrap();
-            let time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            let time = std::time::UNIX_EPOCH + Duration::from_millis(1_000_000_000_000 + ms);
             let file = std::fs::File::options().write(true).open(&path).unwrap();
             file.set_modified(time).unwrap();
             at(path.to_str().unwrap())
         };
         let look = Look {
-            mounts: Arc::default(),
+            mounts: Some(Arc::default()),
             fs: Arc::new(LocalFs),
             guard: Arc::new(DeviceGuard::new(&[])),
+            go_on: Arc::new(|| Box::pin(async { true })),
             is_move: true,
             name: "".into(),
             may_miss: Arc::default(),
         };
+        let file = |name: &str, text: &str| file_at(name, text, 700);
+        let folder = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            at(path.to_str().unwrap())
+        };
         let (one, same) = (file("one", "text"), file("same", "text"));
+        // What a server that counts in seconds makes of it, and FAT.
+        let (down, up) = (file_at("down", "text", 0), file_at("up", "text", 2000));
+        let (older, newer) = (
+            file_at("old", "text", 1 << 20),
+            file_at("new", "text", 9000),
+        );
+        let (empty, empty_too) = (folder("empty"), folder("empty_too"));
+        let (full, no_folder) = (folder("full/x").parent().unwrap(), at("/duet-none"));
         let (other, none) = (
             file("other", "longer"),
             at(dir.path().join("none").to_str().unwrap()),
@@ -816,18 +1301,70 @@ mod tests {
             (vec![(Copied, &same), (Copied, &other)], false),
             (vec![(Copied, &same), (MayBeReplaced, &none)], false),
             (vec![(Copied, &same), (Kept, &none)], false),
+            // Rounded.
+            (vec![(MayBeReplaced, &down)], true),
+            (vec![(MayBeReplaced, &up)], true),
+            (vec![(MayBeReplaced, &older)], false),
+            (vec![(MayBeReplaced, &newer)], false),
+            (vec![(Copied, &down)], true),
+            // Only an older one is replaced.
+            (vec![(ReplacedIfOlder, &down)], true),
+            (vec![(ReplacedIfOlder, &same)], false),
+            (vec![(ReplacedIfOlder, &up)], false),
+            (
+                vec![(ReplacedIfOlder, &same), (ReplacedIfOlder, &down)],
+                true,
+            ),
+            (vec![(ReplacedIfOlder, &newer)], false),
+            // There is no file to tell.
+            (vec![(Folder, &empty_too)], true),
+            (vec![(Folder, &empty_too), (Kept, &same)], true),
+            (vec![(Folder, &empty_too), (Kept, &none)], false),
+            (vec![(Folder, &empty_too), (Folder, &full)], false),
+            (vec![(Folder, &full)], false),
+            (vec![(Folder, &no_folder)], false),
         ] {
             let context = format!("{samples:?}");
             let samples: Vec<Sample> = samples
                 .into_iter()
                 .map(|(state, there)| Sample {
                     state,
-                    source: one.clone(),
+                    source: if state == Folder { &empty } else { &one }.clone(),
                     there: there.clone(),
                 })
                 .collect();
-            assert_eq!(look.suspect(&samples).await.is_some(), is_one, "{context}");
+            let found = look.suspect(&samples).await;
+            assert_eq!(found.is_some(), is_one, "{context}");
+            // Moved again under another name, it would be there twice.
+            if let Some(found) = found {
+                let told = found.cannot_be_told();
+                let copied = found.state == Copied;
+                assert_eq!(told.contains("yourself"), copied, "{told}");
+                assert_eq!(told.contains("move again"), !copied, "{told}");
+                // Not advised where it was chosen and did not help.
+                let older = found.state == MayBeReplaced;
+                assert_eq!(told.contains("if older"), older, "{told}");
+            }
         }
+    }
+
+    /// Every folder can be in the cloud then: no mark is made in it.
+    #[tokio::test]
+    async fn without_a_mount_table_no_mark_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = at(dir.path().to_str().unwrap());
+        let mut look = Look {
+            mounts: mounts().await,
+            fs: Arc::new(LocalFs),
+            guard: Arc::new(DeviceGuard::new(&[])),
+            go_on: Arc::new(|| Box::pin(async { true })),
+            is_move: true,
+            name: "".into(),
+            may_miss: Arc::default(),
+        };
+        assert_eq!(look.cloud(&folder).await, None);
+        look.mounts = None;
+        assert_eq!(look.cloud(&folder).await, Some(None));
     }
 
     /// Two folders with the same file: it only matters if the job could
@@ -848,7 +1385,8 @@ mod tests {
             (None, Overwrite, false, true),
             (None, Skip, false, false),
             (None, AutoRename, false, false),
-            (None, Skip, true, true),
+            // Whatever the answer will be: then it is looked at again.
+            (None, Overwrite, true, false),
             (Some(Skip), Overwrite, true, false),
             (Some(Overwrite), Skip, false, true),
         ] {
@@ -870,11 +1408,14 @@ mod tests {
             };
             let ask = Ask {
                 plan: &Plan::new(vec![copy, remove], options),
+                moved: HashSet::new(),
                 asks,
+                doubtful: Mutex::default(),
                 look: Look {
-                    mounts: Arc::default(),
+                    mounts: Some(Arc::default()),
                     fs: Arc::new(LocalFs),
                     guard: Arc::new(DeviceGuard::new(&[])),
+                    go_on: Arc::new(|| Box::pin(async { true })),
                     is_move: true,
                     name: "".into(),
                     may_miss: Arc::default(),
