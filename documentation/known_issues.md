@@ -953,16 +953,88 @@ its last step; the sources stayed. Now:
   prevent it, at some 25 ms a file on an SSD (2000 files: 49 s instead of
   0.3 s), so Duet does without. Unmount the drive before you unplug it. A move
   from another drive is flushed before anything is removed.
-- **DATA LOSS, not fixed yet: a file moved onto itself through a second mount
-  of the same storage is deleted** (safety audit, 2026-12-25; older than the
-  renames above). Example: one server folder mounted twice with sshfs, a file
-  moved from one mount to the same folder in the other, and "Overwrite"
-  chosen. The two mounts have different device numbers, so Duet takes the
-  file for another one, replaces it with its own copy and removes the
-  "source", which is that copy. The same happens on overlayfs from the upper
-  layer into the merged folder. Copies, "Overwrite if older" and "Rename
-  automatically" lose nothing. Until it is fixed: do not move between two
-  mounts of the same storage.
+- **One folder mounted twice** (two sshfs, NFS, SMB or rclone mounts of one
+  storage; the upper layer of an overlay and the merged folder): until
+  2026-12-25 a move from one mount to the same folder in the other, with
+  "Overwrite", deleted the files. Now such a job is stopped before its first
+  step, with nothing changed, also when it is resumed or re-run. To find out,
+  Duet makes an empty folder `.duet-partial-...-duet-one-folder` in the
+  destination, and for a move from a network or FUSE drive one in the source's
+  folder too, and removes both at once. That takes about 20 round trips for a
+  job (0.4 s at 20 ms each), and about 10 for every further folder that items
+  come from, 4 folders at a time: some 4 minutes for 5000 folders. Pause and
+  Cancel work meanwhile, but the job only shows that nothing is copied yet.
+  Nothing is made between two ordinary local drives (ext4, btrfs, XFS, F2FS,
+  tmpfs). **FAT, exFAT and NTFS sticks and disks are not among them**: a job to
+  or from one makes the folder, though it is gone again at once. The times of
+  the folders it was made in change, also when the job is then refused.
+  **Where one side is an rclone mount, nothing is made on either side.** The
+  mount table names the remote and the path: if they are the same, it is one
+  folder. If not, a move compares up to 8 files per source folder that it
+  could replace with what the destination has under the same names, by size
+  and time (up to 2 seconds apart: many servers count in seconds), and is
+  refused if one is the same. If only the time differs, it reads the first and
+  the last 64 KiB of both files: two mounts can show two times for one file
+  (S3 with and without `--use-server-modtime`; old times of the folder that
+  the kernel remembers, with `--no-modtime`). A file that was not compared, or
+  that you are asked about, is not replaced either if it is the same; the job
+  goes on with the others. On a slow connection the reading takes its time,
+  for each file that would be replaced by one of the same size but another
+  time; Cancel ends it at once. What is left:
+  - **A move between rclone mounts of different names or paths is refused if one
+    of these files is there already, the same**, though they can be two
+    accounts, or two versions of a file that differ only in the middle. The
+    message names one; rename it, or choose "Skip", and move again. ("Overwrite
+    if older" helps only where both show the same times.) (Not between a local
+    disk and a remote whose size is not that of any disk of this machine; but
+    there too if the local folder is one bound to another place, `mount --bind`,
+    as a quota above it cannot be seen.) The same for a folder without any files
+    if the destination has it too, and nothing else tells the two apart; there
+    only another name helps.
+  - **Two empty files always count as the same** (`.gitkeep`, `__init__.py`):
+    between two accounts, one that is in both is not replaced, but stays and is
+    reported; everything else is moved. It is the same for a symbolic link that
+    points to the same place in both, whatever the times, but that one stops a
+    move with "Overwrite" if it is one of those compared before: rename it, or
+    choose "Skip".
+  - **A move that was interrupted while it removed its sources is refused when
+    it is resumed**, between the same mounts: the copies it made look the same.
+    Everything is there. If you know that the two are different storages,
+    remove the sources that are left yourself; if they are one, that would
+    delete the only copy.
+  - **Files can still be lost** if none of the compared files looks the same
+    although the folders are one: a mount remembers an older state of all of
+    them, with another size or other content (rclone's `--dir-cache-time` and
+    its cache), after they were changed through the other one or elsewhere: for
+    example edits that are not uploaded yet (`--vfs-write-back`). The same with
+    a local folder and an rclone `union` or `combine` that has it in it, or a
+    mount with `--vfs-disk-space-total-size`, whose size says nothing, or a disk
+    that was made bigger after the remote was mounted: the mount can go on
+    giving the old size. Where files have no times of their own (`--no-modtime`,
+    or a remote that gives the present time) the size alone counts, without a
+    look into the files. Duet takes a mount to have times once a folder of it
+    has two files that were changed at different times, more than a day ago. In
+    a folder with one file, or only new ones, files of the same size count as
+    the same. Do not move between two mounts of one storage.
+  - Two rclone mounts with the same remote name and path from two different
+    configuration files, or with the same `--devname` with a colon in it, count
+    as one folder, and a move between them is refused.
+  - A copy onto itself is refused where the mount table or a plain look shows
+    it. Otherwise the files are replaced by their own copies; nothing is lost,
+    but hard links come apart.
+  - Another driver than rclone that remembers a folder's names *and* has no
+    empty folders is not noticed at all. None has been tried.
+  - Where Duet cannot make a folder in the destination itself (only the ones
+    below can be written to), it compares files as with rclone.
+  - A second mount *below* the two folders is found by its path in the mount
+    table. If the panel's path goes through a symbolic link, it is not.
+  - If the drive goes away in that moment, the empty folder stays. It can be
+    deleted. During this search Cancel ends the job after 2 seconds, also if the
+    drive does not answer at all. A job that is copying already waits for the
+    drive.
+  - Where the kernel's mount table cannot be read, nothing is made anywhere and
+    files are compared, as with rclone; a second mount *below* the folders is
+    not noticed then.
 - **Search on a drive whose driver follows links itself** can go round in a
   tree with two links that point upwards, practically without end. Cancel
   works. No such driver is known.

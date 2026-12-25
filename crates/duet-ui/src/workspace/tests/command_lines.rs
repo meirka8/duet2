@@ -371,6 +371,69 @@ fn esc_leaves_a_cd_alone_that_nothing_waits_for(cx: &mut TestAppContext) {
     });
 }
 
+/// The same keys in the panel: Ctrl+Enter puts nothing in, Esc gives up what
+/// was entered.
+#[gpui::test]
+fn the_panel_s_keys_while_a_cd_is_on_its_way(cx: &mut TestAppContext) {
+    with_lines(cx, |mut t| {
+        t.table.update(t.vcx, |table, cx| {
+            table.select_file_by_name("say", cx);
+        });
+        let slow = t.slow("sub");
+        t.enter("cd sub");
+        t.enter("./say A");
+        let panel = t.table.read_with(t.vcx, |table, cx| table.focus_handle(cx));
+        t.vcx.update(|window, cx| {
+            window.focus(&panel);
+            let _ = window.draw(cx);
+        });
+        t.keys("ctrl-enter");
+        assert_eq!(t.field(), "");
+        assert_eq!(t.waiting(), ["./say A"]);
+        t.keys("escape");
+        assert!(t.waiting().is_empty());
+        assert!(t.not_run().contains("./say A"), "{}", t.not_run());
+        drop(slow);
+        t.settle();
+        assert!(t.log().is_empty(), "{:?}", t.log());
+        let root = t.root.clone();
+        assert_eq!(where_is(t.vcx, &t.table.clone()), root.to_string_lossy());
+    });
+}
+
+/// The palette's commands for the command line run while the workspace is
+/// being updated; those that give a `cd` up ask it back.
+#[gpui::test]
+fn the_palette_s_commands_work_while_a_cd_is_on_its_way(cx: &mut TestAppContext) {
+    with_lines(cx, |mut t| {
+        let ids: Vec<String> = t.workspace.read_with(t.vcx, |ws, _| {
+            let ids = ws.palette_index.iter().map(|e| e.id.as_str());
+            ids.filter(|id| id.starts_with("cmdline."))
+                .map(str::to_string)
+                .collect()
+        });
+        assert!(ids.iter().any(|id| id == "cmdline.interrupt"), "{ids:?}");
+        for id in &ids {
+            let slow = t.slow("sub");
+            t.enter("cd sub");
+            t.enter("./say A");
+            run_from_palette(t.workspace, t.vcx, id);
+            t.vcx.run_until_parked();
+            if id == "cmdline.interrupt" {
+                assert!(t.waiting().is_empty(), "given up");
+                assert!(t.not_run().contains("./say A"), "{}", t.not_run());
+            }
+            // Until nothing is on its way any more.
+            t.focus();
+            t.keys("ctrl-c ctrl-c");
+            assert!(t.waiting().is_empty(), "{id}");
+            drop(slow);
+            t.settle();
+        }
+        assert!(t.log().is_empty(), "{:?}", t.log());
+    });
+}
+
 /// Another tab, in another folder, before or after the `cd` arrives.
 #[gpui::test]
 fn nothing_runs_in_another_tab(cx: &mut TestAppContext) {
