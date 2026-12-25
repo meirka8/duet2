@@ -61,6 +61,9 @@ frame from `acquire_frame`.
    directory here and its `[patch.crates-io]` line; if not, copy the new
    source over the directory, re-apply the `DUET PATCH` hunks, and trim the
    same non-build files.
+   `gpui/` can only go when the two patches at the end of this file are
+   upstream or no longer needed as well; until then drop just the
+   `blade_renderer.rs` hunk.
 3. Rebuild, then run the verification recipe below against the real
    compositor before signing the bump off.
 
@@ -147,8 +150,8 @@ the client a second time.
 Whether the draw happens inside the callback depends on the build. gpui's
 `flush_effects` draws at once only with its `test-support` feature;
 otherwise the draw comes with the next frame, where nothing is borrowed.
-`duet-ui`'s dev-dependencies turn that feature on, so the
-`target/debug/duet` that `cargo nextest run --workspace` leaves behind has
+The dev-dependencies of `duet-ui` and `duet-widgets` turn that feature on,
+so the `target/debug/duet` that `cargo nextest run --workspace` leaves behind has
 it, and one from `cargo build` or `cargo build --release` has not. Such a
 binary logs `GPUI was compiled in test mode` at startup. The hunks are
 needed in both: an observer that asks the platform for anything would hit
