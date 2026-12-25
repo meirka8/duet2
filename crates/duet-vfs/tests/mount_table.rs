@@ -1763,6 +1763,78 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
     assert_eq!(w.table.spill_bytes(), 0);
 }
 
+/// Replaces the container while it is parsed.
+struct Overtaken(Arc<ToyProvider>, MemFs);
+
+#[async_trait]
+impl TypedProvider for Overtaken {
+    type Index = Members;
+
+    fn scheme(&self) -> &'static str {
+        "zip"
+    }
+
+    async fn open_index(&self, src: &MountSource) -> Result<Arc<Members>> {
+        let index = TypedProvider::open_index(self.0.as_ref(), src).await?;
+        self.1.put("/a.zip", &toy(&[("f", b"something longer")]));
+        Ok(index)
+    }
+
+    fn hidden_members(&self, _: &Members) -> u64 {
+        0
+    }
+
+    fn index_bytes(&self, _: &Members) -> u64 {
+        0
+    }
+
+    fn index_confidential(&self, _: &Members) -> bool {
+        false
+    }
+
+    fn instantiate(&self, src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
+        TypedProvider::instantiate(self.0.as_ref(), src, members)
+    }
+}
+
+/// The stamp of an archive that did not hold still while it was opened has
+/// no ctime, so that it is never the `Same` later: nobody can say which
+/// version was read.
+#[tokio::test]
+async fn a_container_changed_while_it_was_opened_is_vouched_for_by_nobody() {
+    use duet_types::{ContainerMatch, Timestamp};
+    // The calls in between: before, in and after the open for the copy.
+    let restless = |n: u64| Timestamp::new(5, u32::from((2..=4).contains(&n)));
+    let still = |_: u64| Timestamp::new(5, 0);
+    for (what, ctime, overtaken) in [
+        (
+            "at rest",
+            Box::new(still) as Box<dyn Fn(u64) -> Timestamp + Send + Sync>,
+            false,
+        ),
+        ("replaced while it was parsed", Box::new(still), true),
+        ("another file copied", Box::new(restless), false),
+    ] {
+        let remote = MemFs::new().with_caps(Caps::empty()).with_ctime(ctime);
+        let w = world_with(|_| {}, remote);
+        w.remote.put("/a.zip", &toy(&[("f", b"one")]));
+        if overtaken {
+            let p = Overtaken(w.zip.clone(), w.remote.clone());
+            w.table.register_provider(Arc::new(p)).unwrap();
+        }
+        let id = vp("zip:sftp://host/a.zip!/f");
+        let lease = w.table.mount(id.mount(), "job").await.unwrap();
+        let stamp = lease.container().unwrap();
+        let (changed, found) = match what {
+            "at rest" => (Some(Timestamp::new(5, 0)), ContainerMatch::Same),
+            _ => (None, ContainerMatch::Perhaps),
+        };
+        assert_eq!(stamp.changed, changed, "{what}");
+        assert_eq!(stamp.compare(&stamp), found, "{what}");
+        assert_eq!(read(lease.fs().as_ref(), &id).await, b"one", "{what}");
+    }
+}
+
 // ------------------------------------------------------------ path display
 
 mod display {

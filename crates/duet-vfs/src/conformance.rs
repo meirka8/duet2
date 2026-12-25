@@ -473,6 +473,49 @@ pub async fn open_read_on_a_directory_is_conflict_not_a_hang(b: &dyn ReadOnlyBac
     assert_eq!(err.kind(), ErrorKind::NotFound);
 }
 
+/// The metadata that comes with an open file is that of the file, and a
+/// link's or a folder's is not handed out for one.
+pub async fn an_open_file_says_which_it_is(b: &dyn ReadOnlyBackend) {
+    let m = b.build(&Tree::new().file("d/x", b"four")).await;
+    let p = m.path("d/x");
+    let (mut r, meta) = m.fs.open_regular_with_metadata(&p).await.unwrap().unwrap();
+    let there = m.fs.stat(&p, true).await.unwrap();
+    let which = |m: &duet_types::Metadata| (m.kind, m.size, m.modified, m.dev, m.ino);
+    assert_eq!(which(&meta), which(&there));
+    let mut v = Vec::new();
+    r.read_to_end(&mut v).await.unwrap();
+    assert_eq!(v, b"four");
+    let d = m.fs.open_regular_with_metadata(&m.path("d")).await;
+    assert!(d.unwrap().is_none());
+    let err = expect_err(m.fs.open_regular_with_metadata(&m.path("nope")).await);
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+}
+
+/// What a job asks for each file before it copies any.
+pub async fn traits_and_read_order_hold_still(b: &dyn ReadOnlyBackend) {
+    let tree = Tree::new()
+        .file("b", b"bbbb")
+        .file("a", b"aaaa")
+        .file("d/x", b"four");
+    let m = b.build(&tree).await;
+    let places = || ["a", "b", "d/x"].map(|n| m.fs.read_locality(&m.path(n)));
+    let before = places();
+    for n in ["d/x", "a", "b"] {
+        let t = m.fs.content_traits(&m.path(n));
+        // An archive's members were somebody else's files.
+        assert_eq!(t.foreign_metadata, m.root.mount().is_nested(), "{n}");
+        assert!(!t.encrypted || (t.confidential && t.checked_at_end), "{n}");
+        read_all(&m, &m.path(n)).await;
+        assert_eq!(m.fs.content_traits(&m.path(n)), t, "{n}, once read");
+    }
+    let folder = m.fs.content_traits(&m.path("d"));
+    assert_eq!(folder.foreign_metadata, m.root.mount().is_nested());
+    assert!(!folder.encrypted, "there is nothing to read");
+    assert_eq!(places(), before);
+    let distinct: std::collections::BTreeSet<_> = before.iter().flatten().collect();
+    assert!(distinct.is_empty() || distinct.len() == 3, "{before:?}");
+}
+
 /// Nobody writes to it: a backend may not know, but may not say otherwise,
 /// and a hold is on the file it was asked for.
 pub async fn a_file_nobody_writes_to_has_no_writers(b: &dyn ReadOnlyBackend) {
@@ -757,6 +800,8 @@ pub const READ_ONLY_CHECKS: &[&str] = &[
     "open_read_large_file_in_small_reads",
     "open_read_nonexistent_is_not_found",
     "open_read_on_a_directory_is_conflict_not_a_hang",
+    "an_open_file_says_which_it_is",
+    "traits_and_read_order_hold_still",
     "concurrent_readers_are_independent",
     "caps_random_read_is_honest",
     "unicode_filenames_list_and_stat",
@@ -829,6 +874,8 @@ macro_rules! read_only_conformance {
             open_read_large_file_in_small_reads,
             open_read_nonexistent_is_not_found,
             open_read_on_a_directory_is_conflict_not_a_hang,
+            an_open_file_says_which_it_is,
+            traits_and_read_order_hold_still,
             concurrent_readers_are_independent,
             caps_random_read_is_honest,
             unicode_filenames_list_and_stat,

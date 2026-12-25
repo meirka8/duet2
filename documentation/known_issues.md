@@ -2081,8 +2081,9 @@ size, modification time, ctime, device and inode are the same.
   without looking at it a rewrite that puts the old modification time back
   would go unnoticed and members would return the wrong bytes. The error
   is `Retryable` ("the archive changed since it was opened"); opening the
-  archive again reads its index anew. A job reading from the archive at
-  that moment fails for the members it has not opened yet.
+  archive again reads its index anew. A job that is pinned to the archive
+  (`Vfs::pin`, T-6.1.10) gets a final error instead, for the members it is
+  reading and all that follow, and has to be started again.
 - **A rewrite in place at the same size within one tick of the
   filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
   second or two on filesystems with coarse timestamps). So does one that
@@ -2092,14 +2093,15 @@ size, modification time, ctime, device and inode are the same.
   again after: a `chmod` in a tight loop, `cp -a` still setting extended
   attributes, or two archives exchanged in a loop, at both of those moments,
   makes it look so for as long as the archive stays open.)
-- **A folder on the way to the archive, or a symlink it was opened through,
-  that is swapped for another and back while a member is being opened goes
-  unnoticed**, and the member's bytes
-  then come from the other archive. The file is compared before and after
-  each open, which catches the archive itself being replaced or swapped
-  there and back, but both looks go by the path, and moving a folder or
-  a symlink does not touch the ctime of the file it leads to. Closing this needs handles that
-  can say which file they are of, a change to `AsyncReadSeek`.
+- **On a remote drive, a folder on the way to the archive that is swapped
+  for another and back while a member is being opened goes unnoticed**, and
+  the member's bytes then come from the other archive: only the path can be
+  looked at there, before and after the open. On local drives the opened
+  file itself is compared (T-6.1.10).
+- **A member that is being read in a panel or the viewer when its archive is
+  rewritten in place can show bytes of both versions**, unless the format's
+  own checksum notices. A job looks at the archive again at each member's
+  end (`Vfs::pinned`) and fails instead.
 - **The table of contents of a very large archive is not kept once it is
   closed**, so entering it again reads it again. Closed archives' indexes
   share 256 MiB (`MountTableConfig::index_cache_bytes`, by estimate), which

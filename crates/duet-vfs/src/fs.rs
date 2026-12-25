@@ -93,7 +93,8 @@ pub trait WriterHold: Send + Sync {
     fn is_undisturbed(&self) -> bool;
 }
 
-/// How the bytes of one file may be treated ([`FileSystem::content_traits`]).
+/// What is to be known of an entry besides its [`Metadata`]
+/// ([`FileSystem::content_traits`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContentTraits {
     /// Whether the content is genuine is only known once a stream of it
@@ -104,6 +105,25 @@ pub struct ContentTraits {
     /// The content is stored encrypted, or is inside something that is: a
     /// decrypted copy must not be kept longer than it is in use.
     pub confidential: bool,
+    /// This file itself is stored encrypted: reading it takes a password,
+    /// which may have been given already. Known without one, so that files
+    /// can be counted before the user is asked.
+    pub encrypted: bool,
+    /// Owner, mode and times are what somebody else recorded, perhaps on
+    /// another machine (an archive member): a copy does not take on the
+    /// owner, and its mode only as far as the user's umask lets a new file
+    /// have it.
+    pub foreign_metadata: bool,
+}
+
+impl ContentTraits {
+    /// The cautious answer, where nothing is known.
+    pub const UNKNOWN: ContentTraits = ContentTraits {
+        checked_at_end: true,
+        confidential: true,
+        encrypted: true,
+        foreign_metadata: true,
+    };
 }
 
 /// A mounted filesystem backend: local disk, an archive opened as a
@@ -161,7 +181,9 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// What a caller must know before it opens `p` as a container and
-    /// reads it piecemeal, or keeps a copy of it. The provided body
+    /// reads it piecemeal, keeps a copy of it, or gives one its metadata.
+    /// Does no I/O and is cheap enough to ask for every file of a job; `p`
+    /// is followed if it is a symlink. The provided body
     /// ([`ContentTraits::default`]) is right for a backend that serves
     /// plain files. A wrapper must forward it.
     fn content_traits(&self, p: &VPath) -> ContentTraits {
@@ -289,6 +311,44 @@ pub trait FileSystem: Send + Sync {
             return Ok(None);
         }
         self.open_read(p).await.map(Some)
+    }
+
+    /// [`Self::open_regular`], with the metadata of the very file that was
+    /// opened: its size, times, device and number, for a caller that has to
+    /// know which one it reads. (Extended attributes and the like may be
+    /// missing.)
+    ///
+    /// The provided implementation has only the path to go by: it looks
+    /// there before and after the open, opens anew if that is not the same
+    /// file at rest, and after a few times fails with `Retryable`. The
+    /// ctime it leaves to the caller, since some backends' moves by itself.
+    /// A backend with descriptors asks those, as `LocalFs` does.
+    ///
+    /// # Errors
+    /// As for [`Self::open_regular`].
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        let which = |m: &Metadata| (m.size, m.modified, m.dev, m.ino);
+        let mut before = self.stat(p, true).await?;
+        for _ in 0..5 {
+            let Some(r) = self.open_regular(p).await? else {
+                return Ok(None);
+            };
+            let after = self.stat(p, true).await?;
+            if which(&before) == which(&after) {
+                return Ok(Some((r, after)));
+            }
+            before = after;
+        }
+        Err(Box::new(
+            duet_types::VfsError::new(
+                duet_types::ErrorKind::Retryable,
+                "the file kept changing while it was being opened",
+            )
+            .with_path(p.clone()),
+        ))
     }
 
     /// Whether a program has the regular file `p` open for writing, and if not

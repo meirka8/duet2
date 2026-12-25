@@ -94,6 +94,13 @@ impl FileSystem for LocalFs {
         UNCONFINED.open_regular(p).await
     }
 
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        UNCONFINED.open_regular_with_metadata(p).await
+    }
+
     async fn hold_off_writers(&self, p: &VPath) -> Result<crate::Writers> {
         UNCONFINED.hold_off_writers(p).await
     }
@@ -279,6 +286,19 @@ impl FileSystem for Confined {
         let at = self.roots.resolve(p)?;
         let file = super::rw::open_regular(&at, p)?;
         Ok(file.map(|f| Box::new(f) as Box<dyn AsyncReadSeek>))
+    }
+
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        let at = self.roots.resolve(p)?;
+        let Some(file) = super::rw::open_regular(&at, p)? else {
+            return Ok(None);
+        };
+        let meta =
+            statx::stat_fd(file.as_fd()).map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
+        Ok(Some((Box::new(file), meta)))
     }
 
     async fn hold_off_writers(&self, p: &VPath) -> Result<crate::Writers> {
@@ -785,6 +805,52 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// What is said about an opened file is of that file, however often
+    /// another takes its name meanwhile.
+    #[tokio::test]
+    async fn an_opened_file_is_described_by_itself() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = TempDir::new().unwrap();
+        let [a, b] = ["a", "b"].map(|n| dir.path().join(n));
+        std::fs::write(&a, b"1").unwrap();
+        std::fs::write(&b, b"22").unwrap();
+        let p = VPath::local(UnixPathBuf::new(a.to_str().unwrap()).unwrap());
+        // Also when a check below panics.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let done = AtomicBool::new(false);
+        let mut seen = [0; 3];
+        let rt = tokio::runtime::Handle::current();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                use rustix::fs::{CWD, RenameFlags, renameat_with};
+                while !done.load(Ordering::Relaxed) {
+                    renameat_with(CWD, &a, CWD, &b, RenameFlags::EXCHANGE).unwrap();
+                }
+            });
+            s.spawn(|| {
+                let _stop = Stop(&done);
+                for _ in 0..20_000 {
+                    let open = LocalFs.open_regular_with_metadata(&p);
+                    let (mut r, meta) = rt.block_on(open).unwrap().unwrap();
+                    let mut v = Vec::new();
+                    rt.block_on(tokio::io::AsyncReadExt::read_to_end(&mut r, &mut v))
+                        .unwrap();
+                    if v.len() as u64 != meta.size {
+                        seen[0] += 1;
+                    } else {
+                        seen[v.len()] += 1;
+                    }
+                }
+            });
+        });
+        assert_eq!(seen[0], 0, "{seen:?}");
+    }
 
     /// `entry_identity` names the entry itself: a file's inode, a
     /// symlink's own (not its target's), the same for two hard links.

@@ -237,6 +237,20 @@ pub fn stat_one(
     Ok(md)
 }
 
+/// What [`stat_one`] says, of the open file `fd`.
+pub fn stat_fd(fd: impl AsFd) -> Result<Metadata, Errno> {
+    guard::assert_not_ui_thread();
+    let fields = ListFields::all();
+    let mask = fields_to_mask(fields);
+    let st = fs::statx(
+        fd.as_fd(),
+        "",
+        sync_as_needed(mask) | AtFlags::EMPTY_PATH,
+        mask,
+    )?;
+    Ok(statx_to_metadata(&st, fields))
+}
+
 /// `STATX_MNT_ID_UNIQUE` (Linux 6.8): a mount id never reused while the
 /// system is up. Not named by `rustix` yet.
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;

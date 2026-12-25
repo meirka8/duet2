@@ -180,10 +180,13 @@ impl VfsError {
     }
 
     /// Constructs a `VfsError` from a `std::io::Error`, classifying it via
-    /// [`ErrorKind::from_io_error`].
+    /// [`ErrorKind::from_io_error`]. If `err` carries a `VfsError` (a
+    /// backend's error that went through a reader), the message is that
+    /// one's.
     pub fn from_io(err: std::io::Error) -> Self {
         let kind = ErrorKind::from_io_error(&err);
-        let message = err.to_string();
+        let carried = err.get_ref().and_then(|e| e.downcast_ref::<VfsError>());
+        let message = carried.map_or_else(|| err.to_string(), |e| e.message.clone());
         VfsError {
             kind,
             message,
@@ -280,6 +283,13 @@ mod tests {
         let vfs_err = VfsError::from_io(err);
         assert_eq!(vfs_err.kind(), ErrorKind::Space);
         assert!(vfs_err.source().is_some());
+    }
+
+    #[test]
+    fn an_error_that_went_through_a_reader_keeps_its_words() {
+        let e = VfsError::new(ErrorKind::Conflict, "why");
+        let e = VfsError::from_io(std::io::Error::other(e));
+        assert_eq!((e.kind(), e.message()), (ErrorKind::Fatal, "why"));
     }
 
     #[test]

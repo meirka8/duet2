@@ -149,6 +149,8 @@ impl<F: ArchiveFormat> FileSystem for ArchiveFs<F> {
         duet_vfs::ContentTraits {
             checked_at_end: encrypted,
             confidential: encrypted || self.index.is_confidential() || self.src.confidential,
+            encrypted,
+            foreign_metadata: true,
         }
     }
 
