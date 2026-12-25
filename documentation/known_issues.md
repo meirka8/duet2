@@ -296,6 +296,20 @@ so the rest of the keystrokes never run as a command. Esc drops typed
 text (a fresh field), then hides the pane; if it hid the pane, the next
 Enter shows it again. What the pane still cannot do:
 
+- **Lines entered while a `cd` is on its way wait and then run one by
+  one**, and so do lines entered while others still wait ("Next: …" at
+  the end of the field). Once none waits, what is typed while a command
+  runs is that command's input again, as in a terminal: a line typed just
+  after the last waiting one started goes to it, not into the queue. The
+  waiting lines don't start while a line is being typed, because a command
+  takes the keyboard for its input. Password text typed before any
+  command has asked for it, straight after a slow `cd`, is a line like
+  any other: it is shown, runs as a command and is kept in the history.
+- **A line that can't run leaves the field** (its `cd` failed or was
+  given up, Ctrl+C on a command before it, the panel shows another folder
+  by then, or the panel is in an archive). It is shown above the field as
+  "Not run" and Up recalls it. It doesn't go back into the field: the next
+  line typed would be joined to it.
 - An answer typed **before its prompt arrives** is not masked (the mask
   follows the prompt), and a prompt that ends in a newline, or that
   doesn't match the words above, never masks: such a password shows on
@@ -1898,8 +1912,8 @@ that does not do yet is the next section.
 - **A command typed while `cd` is still on its way waits for it** and runs
   in the new folder. If the `cd` fails, is cancelled with Esc or another
   navigation takes over, or the user has gone to the other panel or tab,
-  the command is not run and stays typed. A line changed meanwhile is
-  not run either.
+  the command is not run, but shown above the field as "Not run"; Up
+  recalls it (FR-TOOL-06 above).
 - **When an archive goes away by itself** (deleted, or its drive is
   unmounted) the panel shows the folder it was in with the cursor on `..`,
   not on the archive, so that a key pressed at that moment hits no file.

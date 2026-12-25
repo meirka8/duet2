@@ -8121,6 +8121,11 @@ pub(crate) mod listing_gate {
         Held(gate)
     }
 
+    /// What to [`hold`] so that a typed `path` is not even looked up.
+    pub(crate) fn lookup(path: &Path) -> PathBuf {
+        Path::new("lookup").join(path.strip_prefix("/").unwrap_or(path))
+    }
+
     impl Drop for Held {
         fn drop(&mut self) {
             let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
