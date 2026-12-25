@@ -388,6 +388,13 @@ fn the_cursor_goes_to_the_archive_that_cannot_be_opened(cx: &mut TestAppContext)
                 let to: PathBuf = dir.join(to).components().collect();
                 wait_at(vcx, &table, &to);
                 assert_eq!(cursor(vcx, &table).as_deref(), Some(on), "{name} {locked}");
+                assert_eq!(
+                    table.read_with(vcx, |t, cx| t.file_targets(cx).why()),
+                    [format!(
+                        "The cursor was on an item inside \u{201c}{on}\u{201d}; this is the whole \
+                         file."
+                    )]
+                );
                 let notice = last_notice(vcx, &table);
                 assert!(notice.contains("can\u{2019}t be opened"), "{notice}");
             }

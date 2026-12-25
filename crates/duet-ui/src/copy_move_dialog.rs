@@ -131,9 +131,11 @@ use gpui::{
 
 use gpui::prelude::FluentBuilder as _;
 
+use crate::as_shown::AsShown;
 use crate::delete_dialog::{whole_name_line, why_line};
 use crate::dialog_job::{
-    Handover, JobStart, Planning, Plans, Prepared, hint_or_preparing, planning_cover, start_job,
+    Handover, JobStart, NotPrepared, Planning, Plans, Prepared, checked, hint_or_preparing,
+    planning_cover, start_job,
 };
 use crate::file_table::local_vpath;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
@@ -311,6 +313,8 @@ pub(crate) struct CopyMoveDialogState {
     /// T-6.1.13: set when the sources come from a flat listing (a branch
     /// view or fed search results) -- see `crate::flat_source`.
     flat: Option<FlatSource>,
+    /// What the files were when the key was pressed.
+    shown: Option<AsShown>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
@@ -361,6 +365,7 @@ impl CopyMoveDialogState {
             state_dir,
             conflict_resolver,
             flat: None,
+            shown: None,
             why: Vec::new(),
             _subscriptions,
         }
@@ -375,6 +380,11 @@ impl CopyMoveDialogState {
     /// dialog says when the listing is not complete yet.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// What the panel showed of the files.
+    pub(crate) fn set_shown(&mut self, shown: AsShown) {
+        self.shown = Some(shown);
     }
 
     /// Why the dialog is about a file the user did not choose, if it is.
@@ -513,7 +523,7 @@ impl CopyMoveDialogState {
     /// `Window` -- see that method's own doc comment for why) rather than
     /// closing and losing the sources/options the user already set up.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() {
+        if !self.planning.takes_enter(cx) {
             return;
         }
 
@@ -581,6 +591,7 @@ impl CopyMoveDialogState {
                 resolver: conflict_resolver,
             })
         };
+        let work = checked::<NotPrepared>(self.shown.clone(), work, handover.token().clone());
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
@@ -758,7 +769,7 @@ pub(crate) fn complete_against_model(
     Some(completed)
 }
 
-/// Renders a [`PlannerError`] for a user-facing toast -- `PlannerError`
+/// Renders a [`PlannerError`] for a user-facing message -- `PlannerError`
 /// itself only derives `Debug` (there's no reason for `duet-ops` to carry
 /// a `Display` impl purely for these callers), so this is the one place
 /// that turns one into a readable message. `pub(crate)` because

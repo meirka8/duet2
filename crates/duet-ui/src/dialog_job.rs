@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The off-UI-thread "plan it, then enqueue it" half every operation
-//! dialog in this crate shares, plus the toast-on-failure reporting half
-//! that bridges the result back onto GPUI.
+//! dialog in this crate shares, plus the half that bridges the result back
+//! onto GPUI.
 //!
 //! # Why this exists as its own module (T-5.2.7)
 //!
@@ -19,11 +19,9 @@
 //! [`prepare`] is the work itself, parameterised on the part that
 //! differs between callers: which planner to call and with what.
 //!
-//! [`report_job_outcome`] is T-5.2.6's own `report_delete_job_outcome`,
-//! moved here and renamed -- nothing about it was ever delete-specific
-//! (it matches on `Result<Result<JobId, String>, RecvError>` and toasts
-//! the two failure arms), and it is exactly what all six dialogs' GPUI-side
-//! continuations need.
+//! Why there is no job is in the dialog too ([`Planning::failure`], drawn by
+//! [`hint_or_preparing`]) and goes with it: a notice that says "press Enter"
+//! would stay, and Enter would be the panel's.
 //!
 //! `crate::copy_move_dialog::CopyMoveDialogState::confirm` has work of its
 //! own: it is the one caller that needs a non-default `priority` (its Ctrl+J
@@ -38,7 +36,7 @@
 //! stays at whatever `InputState::new` itself defaults to -- position
 //! zero, i.e. the very start of a pre-filled string. That is the wrong
 //! place for every one of this crate's own pre-filled fields (F7's
-//! destination, Shift+F6's stem, both link dialogs' link path): each one
+//! destination, both link dialogs' link path): each one
 //! is pre-filled with something the user is expected to *extend*
 //! (`.../newdir` -> type the new segment; the source's basename -> tweak
 //! it), not retype from scratch, so the cursor belongs at the end, ready
@@ -50,7 +48,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duet_ops::{
     CancelToken, ConflictResolver, JobId, JobKind, JobOutcome, JobState, Plan, PlannerError,
@@ -62,12 +60,14 @@ use duet_widgets::input::{IndentInline, InputState, OutdentInline, Position};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AsyncApp, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+    App, AsyncApp, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
 use tokio::sync::oneshot;
 
+use crate::as_shown::{AsShown, Replaced};
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
+use crate::delete_dialog::ENTER_HELD;
 use crate::flat_source::{FlatSource, check_flat};
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -265,6 +265,15 @@ fn late_text(kind: JobKind, state: &JobState) -> Option<&'static str> {
 pub(crate) struct Planning {
     running: Option<Running>,
     keys: Option<HeldKeys>,
+    failed: Option<Failed>,
+}
+
+/// The last job could not be prepared.
+struct Failed {
+    at: Instant,
+    /// Why, and what the user can do. It is in the dialog, and goes with it:
+    /// "Press Enter" would mean something else afterwards.
+    message: String,
 }
 
 /// Dropping this gives the job up.
@@ -289,9 +298,35 @@ impl Planning {
         self.running.is_some()
     }
 
+    /// Whether an Enter now is for the job: not while one is being prepared,
+    /// and after a failure not the second half of a double Enter, nor one
+    /// that is held down: the user has not read yet what was said.
+    pub(crate) fn takes_enter(&self, cx: &App) -> bool {
+        let too_soon = self.failed.as_ref().is_some_and(|failed| {
+            cx.background_executor().now() < failed.at + ENTER_HELD
+                || duet_widgets::compat::key_is_held(cx)
+        });
+        !self.is_running() && !too_soon
+    }
+
     /// Ends it: gives the job up, unless there is an answer already.
     pub(crate) fn end(&mut self) {
         self.running = None;
+        self.failed = None;
+    }
+
+    /// There is no job, and the dialog says why.
+    pub(crate) fn fail(&mut self, why: NotPrepared, cx: &App) {
+        self.end();
+        self.failed = Some(Failed {
+            at: cx.background_executor().now(),
+            message: why.0,
+        });
+    }
+
+    /// Why the last job could not be prepared.
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failed.as_ref().map(|failed| failed.message.as_str())
     }
 
     /// The dialog says that it takes a while.
@@ -434,15 +469,15 @@ impl Prepared {
 /// Runs `work`, which prepares a job, on the core runtime, and puts the job
 /// in the queue. Until then, `dialog` is [`Planning`] and its fields take no
 /// keys and clicks ([`planning_cover`]). `started` is told about the job, and
-/// closes the dialog; after a failure, which is said, the dialog is as it was.
+/// closes the dialog; after a failure, which it says, the dialog is as it was.
 ///
 /// Nothing is done for a dialog that was closed meanwhile. A job that had
 /// been handed over to the queue just before is stopped, and that is said
 /// ([`stop_late`]).
-pub(crate) fn start_job<D: Plans>(
+pub(crate) fn start_job<D: Plans, E: Into<NotPrepared> + Send + 'static>(
     dialog: &mut D,
     start: JobStart,
-    work: impl Future<Output = Result<Prepared, String>> + Send + 'static,
+    work: impl Future<Output = Result<Prepared, E>> + Send + 'static,
     started: impl FnOnce(&mut Workspace, JobId, &mut Context<Workspace>) + 'static,
     window: &mut Window,
     cx: &mut Context<D>,
@@ -458,17 +493,20 @@ pub(crate) fn start_job<D: Plans>(
 
     let rx = prepare_and_queue(&tokio_handle, queue.clone(), handover, given_up, work);
     cx.spawn_in(window, async move |this, cx| {
-        let outcome = rx.await;
-        let job = outcome.as_ref().ok().and_then(|o| o.as_ref().ok()).copied();
+        let outcome = outcome_of(rx.await);
+        let job = outcome.as_ref().ok().copied();
         // Whether it is still wanted, and something lies over the dialog.
         let covered = this.update_in(cx, |this, window, cx| {
             let planning = this.planning();
             if !planning.is_running() {
                 return None;
             }
-            planning.end();
-            if job.is_none() {
-                planning.pass_the_keyboard_on(window);
+            match outcome {
+                Ok(_) => planning.end(),
+                Err(why) => {
+                    planning.fail(why, cx);
+                    planning.pass_the_keyboard_on(window);
+                }
             }
             cx.notify();
             Some(this.planning().is_covered(window))
@@ -479,9 +517,7 @@ pub(crate) fn start_job<D: Plans>(
             }
             return;
         };
-        if report_job_outcome(outcome, &workspace, cx)
-            && let Some(job) = job
-        {
+        if let Some(job) = job {
             let _ = workspace.update(cx, |workspace, cx| {
                 started(workspace, job, cx);
                 workspace.focus_restore_waits = covered;
@@ -494,13 +530,13 @@ pub(crate) fn start_job<D: Plans>(
 /// The half of [`start_job`] that is on the core runtime. What is returned
 /// has no answer if the job was given up, which `given_up` tells the work and
 /// `handover` decides.
-pub(crate) fn prepare_and_queue(
+pub(crate) fn prepare_and_queue<E: Send + 'static>(
     tokio_handle: &tokio::runtime::Handle,
     queue: Arc<QueueManager>,
     handover: Handover,
     given_up: oneshot::Receiver<()>,
-    work: impl Future<Output = Result<Prepared, String>> + Send + 'static,
-) -> oneshot::Receiver<Result<JobId, String>> {
+    work: impl Future<Output = Result<Prepared, E>> + Send + 'static,
+) -> oneshot::Receiver<Result<JobId, E>> {
     let (tx, rx) = oneshot::channel();
     #[cfg(test)]
     let work = {
@@ -526,6 +562,33 @@ pub(crate) fn prepare_and_queue(
         let _ = tx.send(outcome);
     });
     rx
+}
+
+/// Why there is no job, as the user is told.
+pub(crate) struct NotPrepared(String);
+
+impl From<String> for NotPrepared {
+    fn from(why: String) -> Self {
+        Self(format!("Couldn't plan the operation: {why}"))
+    }
+}
+
+impl From<Replaced> for NotPrepared {
+    fn from(Replaced(message): Replaced) -> Self {
+        Self(message)
+    }
+}
+
+/// `work`, which then makes sure that the files are the ones that were `shown`.
+pub(crate) async fn checked<E: From<String> + From<Replaced>>(
+    shown: Option<AsShown>,
+    work: impl Future<Output = Result<Prepared, String>>,
+    cancel: CancelToken,
+) -> Result<Prepared, E> {
+    match shown {
+        Some(shown) => shown.after(work, cancel).await,
+        None => work.await.map_err(E::from),
+    }
 }
 
 /// [`stop_late`], and says so.
@@ -568,7 +631,8 @@ pub(crate) fn planning_cover(planning: &Planning) -> Option<impl IntoElement + u
 }
 
 /// The last line of a dialog: its `hint`, and in its place `preparing` when
-/// that takes a while. The hint keeps its room, so that nothing moves.
+/// that takes a while. The hint keeps its room, so that nothing moves. Above
+/// it is why the last job could not be prepared.
 pub(crate) fn hint_or_preparing(
     hint: impl IntoElement,
     planning: &Planning,
@@ -577,7 +641,7 @@ pub(crate) fn hint_or_preparing(
 ) -> gpui::Div {
     let said = planning.said();
     let hint = hint.into_any_element();
-    div()
+    let line = div()
         .relative()
         .child(div().when(said, |hint| hint.invisible()).child(hint))
         .when(said, |line| {
@@ -592,7 +656,25 @@ pub(crate) fn hint_or_preparing(
                     .text_color(tokens.color.statusbar_fg)
                     .child(preparing),
             )
-        })
+        });
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .min_w(px(0.))
+        .children(planning.failure().map(|why| {
+            div()
+                .id("dialog-not-prepared")
+                .debug_selector(|| "dialog-not-prepared".into())
+                .text_size(px(11.))
+                .min_w(px(0.))
+                // It may name long paths.
+                .max_h(px(120.))
+                .overflow_y_scroll()
+                .text_color(tokens.color.error)
+                .child(why.to_string())
+        }))
+        .child(line)
 }
 
 /// Runs `plan` and makes a `kind` job of the resulting [`Plan`]: the work for
@@ -647,42 +729,30 @@ where
     })
 }
 
-/// Surfaces a [`start_job`] (or
-/// `crate::delete_dialog::spawn_delete_job`) outcome as a toast when it
-/// failed, and reports whether the job was actually enqueued -- `true`
-/// meaning the caller's dialog should now close.
+/// The job in the queue, or why there is none.
+pub(crate) fn outcome_of<E: Into<NotPrepared>>(
+    outcome: Result<Result<JobId, E>, oneshot::error::RecvError>,
+) -> Result<JobId, NotPrepared> {
+    match outcome {
+        Ok(outcome) => outcome.map_err(Into::into),
+        Err(_) => Err(NotPrepared(NOT_STARTED.to_string())),
+    }
+}
+
+/// Says in a notice that a job asked for without a dialog, which would say it
+/// itself, could not be prepared.
 ///
 /// Goes through `Workspace::push_pending_notice` rather than
-/// `window.push_notification` because every call site is an async
+/// `window.push_notification` because its call site is an async
 /// continuation with no live `Window` (see that method's own doc comment).
-pub(crate) fn report_job_outcome(
-    outcome: Result<Result<JobId, String>, tokio::sync::oneshot::error::RecvError>,
+pub(crate) fn tell_not_prepared(
+    NotPrepared(message): NotPrepared,
     workspace: &WeakEntity<Workspace>,
     cx: &mut AsyncApp,
-) -> bool {
-    match outcome {
-        Ok(Ok(_job_id)) => true,
-        Ok(Err(message)) => {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    format!("Couldn't plan the operation: {message}"),
-                    cx,
-                );
-            });
-            false
-        }
-        Err(_) => {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    crate::dialog_job::NOT_STARTED.to_string(),
-                    cx,
-                );
-            });
-            false
-        }
-    }
+) {
+    let _ = workspace.update(cx, |workspace, cx| {
+        workspace.push_pending_notice(NoticeLevel::Error, message, cx);
+    });
 }
 
 /// Holds back what [`start_job`] and the deletes start on this thread, for

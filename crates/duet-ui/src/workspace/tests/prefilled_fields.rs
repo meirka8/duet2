@@ -42,7 +42,7 @@ fn typed(
         let attributes = ws.attributes_dialog.as_ref();
         None.or(copy_move.map(|d| d.read(cx).destination_value(cx)))
             .or(mkdir.map(|d| d.read(cx).destination_value(cx)))
-            .or(rename.map(|d| d.read(cx).stem_value(cx)))
+            .or(rename.map(|d| d.read(cx).name_value(cx)))
             .or(link.map(|d| d.read(cx).link_path_value(cx)))
             .or(attributes.map(|d| d.read(cx).mode_octal_value(cx)))
     });
@@ -67,7 +67,6 @@ fn typing_in_a_new_dialog(cx: &mut TestAppContext) {
         for (key, text, replaced) in [
             ("f5", there.clone(), true),
             ("f6", there.clone(), true),
-            ("shift-f6", "a".to_string(), true),
             ("ctrl-a", mode, true),
             ("f7", format!("{here}/"), false),
             ("ctrl-shift-s", in_there.clone(), false),
@@ -79,6 +78,9 @@ fn typing_in_a_new_dialog(cx: &mut TestAppContext) {
             assert_eq!(typed(vcx, ""), at_once, "{key}");
             assert_eq!(typed(vcx, "end"), after, "{key}");
             assert_eq!(typed(vcx, "home"), format!("~{text}"), "{key}");
+        }
+        for (keys, text) in [("", "~.txt"), ("end", "a.txt~"), ("home", "~a.txt")] {
+            assert_eq!(typed(&workspace, vcx, "shift-f6", keys), text);
         }
     });
 }
