@@ -47,7 +47,7 @@
 //! neither a match nor, for "not containing", a non-match.
 
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use regex::bytes::{Regex, RegexBuilder};
 
@@ -207,15 +207,15 @@ impl ContentMatcher {
 
     /// Reads `file` to the end (or the first match) and decides. `buf` is
     /// the worker's reusable window buffer; `bytes_read` accumulates for
-    /// progress; `cancel` aborts between reads.
+    /// progress; `stop` is asked between reads whether to go on.
     pub fn check(
         &self,
         file: &mut impl Read,
         buf: &mut Vec<u8>,
         bytes_read: &AtomicU64,
-        cancel: &AtomicBool,
+        stop: &dyn Fn() -> bool,
     ) -> io::Result<FileVerdict> {
-        match self.contains(file, buf, bytes_read, cancel)? {
+        match self.contains(file, buf, bytes_read, stop)? {
             None => Ok(FileVerdict::Skipped),
             Some(found) if found != self.not_containing => Ok(FileVerdict::Match),
             Some(_) => Ok(FileVerdict::NoMatch),
@@ -228,12 +228,12 @@ impl ContentMatcher {
         file: &mut impl Read,
         buf: &mut Vec<u8>,
         bytes_read: &AtomicU64,
-        cancel: &AtomicBool,
+        stop: &dyn Fn() -> bool,
     ) -> io::Result<Option<bool>> {
         let mut carry = 0usize;
         let mut first = true;
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if stop() {
                 return Ok(None);
             }
             if buf.len() < carry + CHUNK {
@@ -428,7 +428,7 @@ mod tests {
                 &mut std::io::Cursor::new(content),
                 &mut buf,
                 &AtomicU64::new(0),
-                &AtomicBool::new(false),
+                &|| false,
             )
             .unwrap()
     }
@@ -648,7 +648,7 @@ mod tests {
                 &mut std::io::Cursor::new(b"needle".to_vec()),
                 &mut buf,
                 &AtomicU64::new(0),
-                &AtomicBool::new(true),
+                &|| true,
             )
             .unwrap();
         assert_eq!(verdict, FileVerdict::Skipped);

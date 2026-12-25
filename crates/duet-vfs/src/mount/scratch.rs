@@ -66,6 +66,7 @@ impl ScratchSpace {
             Some(root),
             budget,
             Handle::try_current().ok(),
+            false,
         ));
         ScratchSpace {
             _owner: Some(Arc::new(Standalone(area.clone()))),

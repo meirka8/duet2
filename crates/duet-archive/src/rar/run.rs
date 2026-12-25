@@ -326,6 +326,12 @@ struct Parked {
     since: Instant,
 }
 
+impl Parked {
+    fn in_background(&self) -> bool {
+        self.run.charge.budget().is_background()
+    }
+}
+
 #[derive(Default)]
 struct Lot {
     runs: Vec<Parked>,
@@ -418,9 +424,12 @@ fn sweep(long: Duration) {
     }
 }
 
+/// One of a background mount if there is any.
 fn oldest(all: &[Parked], which: impl Fn(&Parked) -> bool) -> Option<usize> {
     let picked = all.iter().enumerate().filter(|(_, p)| which(p));
-    picked.min_by_key(|(_, p)| p.since).map(|(i, _)| i)
+    picked
+        .min_by_key(|(_, p)| (!p.in_background(), p.since))
+        .map(|(i, _)| i)
 }
 
 /// The free run of `mount` that is nearest before `at` of `part`.
@@ -435,15 +444,33 @@ pub(super) fn take_free(mount: u64, part: usize, at: u64) -> Option<Run> {
     best.map(|i| all.swap_remove(i).run)
 }
 
-/// Ends a run nobody reads from: of `mount` only, if given, and one with a
-/// charge that `which` picks. `false` if there is none.
-pub(super) fn evict(mount: Option<u64>, which: &dyn Fn(u64) -> bool) -> bool {
+/// Whose runs may be ended.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Whose {
+    /// Those of background mounts first.
+    Anybody,
+    /// Any background mount's.
+    Background,
+    Mount(u64),
+}
+
+impl Whose {
+    fn has(self, p: &Parked) -> bool {
+        match self {
+            Whose::Anybody => true,
+            Whose::Background => p.in_background(),
+            Whose::Mount(m) => m == p.mount,
+        }
+    }
+}
+
+/// Ends a run nobody reads from: one of `whose`, with a charge that `which`
+/// picks. `false` if there is none.
+pub(super) fn evict(whose: Whose, which: &dyn Fn(u64) -> bool) -> bool {
     let ended = {
         let all = &mut parked().runs;
         let fits = |p: &Parked| {
-            mount.is_none_or(|m| m == p.mount)
-                && which(p.run.charge.bytes())
-                && (p.free || p.since.elapsed() >= HELD)
+            whose.has(p) && which(p.run.charge.bytes()) && (p.free || p.since.elapsed() >= HELD)
         };
         let i = oldest(all, |p| p.free && fits(p)).or_else(|| oldest(all, fits));
         i.map(|i| all.swap_remove(i))

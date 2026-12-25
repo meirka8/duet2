@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use common::*;
 use duet_archive::rar::{self, Program, RarData, RarFormat, RarState, programs};
-use duet_archive::sandbox::{Arg, MOST_AT_ONCE, Tool};
+use duet_archive::sandbox::{Arg, BACKGROUND_AT_ONCE, MOST_AT_ONCE, Tool};
 use duet_archive::tar::SpillConfig;
 use duet_archive::{ArchiveFormat, ArchiveIndex, ArchiveLimits, ArchiveProvider};
 use duet_types::{Caps, ErrorKind, UnixPathBuf, VPath, VfsError};
@@ -1193,6 +1193,81 @@ async fn a_wait_for_those_that_do_not_get_on() {
     assert_eq!((other.state.started(), other.state.memory()), (0, 0));
     stuck.iter().for_each(tokio::task::JoinHandle::abort);
     until("all are gone", || raw.state.memory() == 0).await;
+}
+
+/// A search whose programs all hang, and which wants more of them, takes
+/// nothing from a panel: no place, no memory, and not the program that waits
+/// for the next file. A panel may end the search's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_leaves_the_panels_theirs() {
+    let panel = Raw::new(&toys(3, 1000), no_spills(with(vec![own("do:toy")]))).await;
+    panel.read("f0").await.unwrap();
+    assert_eq!(panel.state.waiting(), (1, 0));
+
+    let bytes = rar5(&[toy5("f", PACKED, 1, 1_000_000)]);
+    let search = async |what| {
+        let remote = MemFs::new();
+        remote.put("/t.rar", &bytes);
+        let mut src = source(remote.clone(), "/t.rar", "rar");
+        src.options.background = true;
+        let format = RarFormat {
+            patience: Duration::from_millis(300),
+            ..no_spills(with(vec![own(what)]))
+        };
+        Arc::new(Raw::of(src, remote, format).await)
+    };
+    let hangs = search("do:hang-at-once").await;
+    let stuck: Vec<_> = (0..BACKGROUND_AT_ONCE)
+        .map(|_| {
+            let raw = hangs.clone();
+            tokio::spawn(async move { raw.read("f").await })
+        })
+        .collect();
+    let started = BACKGROUND_AT_ONCE as u64;
+    until("its share", || hangs.state.started() == started).await;
+    let e = VfsError::from_io(hangs.error("f").await);
+    assert_eq!(e.kind(), ErrorKind::Retryable, "{e}");
+    assert_eq!(hangs.state.started(), started);
+    // The panel's still waits, and goes on.
+    assert_eq!(panel.state.waiting(), (1, 0));
+    assert_eq!(panel.read("f1").await.unwrap(), stretch(1, 0, 1000));
+    assert_eq!(panel.state.started(), 1);
+    // And there is a place for another.
+    let other = Raw::new(&bytes, with(vec![own("do:toy")])).await;
+    assert_eq!(other.read("f").await.unwrap().len(), 1_000_000);
+
+    // What does not fit into the search's memory is refused at once.
+    let large = solid5(&[toy5("a", PACKED | 11 << 10, 1, 1000)]);
+    let remote = MemFs::new();
+    remote.put("/t.rar", &large);
+    let mut src = source(remote.clone(), "/t.rar", "rar");
+    src.options.background = true;
+    let raw = Raw::of(src, remote, with(vec![own("do:toy")])).await;
+    stuck.iter().for_each(tokio::task::JoinHandle::abort);
+    until("all are gone", || hangs.state.memory() == 0).await;
+    let e = raw.error("a").await;
+    assert!(e.to_string().contains("a search through archives"), "{e}");
+}
+
+/// With every place taken by programs nobody is waiting for, a panel ends
+/// the search's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_ends_the_programs_of_a_search_first() {
+    let mut all = Vec::new();
+    for i in 0..MOST_AT_ONCE {
+        let remote = MemFs::new();
+        remote.put("/t.rar", &toys(3, 1000));
+        let mut src = source(remote.clone(), "/t.rar", "rar");
+        src.options.background = i == 1;
+        let raw = Raw::of(src, remote, no_spills(with(vec![own("do:toy")]))).await;
+        raw.read("f0").await.unwrap();
+        all.push(raw);
+    }
+    let bytes = rar5(&[toy5("f", PACKED, 1, 1000)]);
+    let next = Raw::new(&bytes, with(vec![own("do:toy")])).await;
+    next.read("f").await.unwrap();
+    let waiting: Vec<_> = all.iter().map(|r| r.state.waiting().0).collect();
+    assert_eq!(waiting, [1, 0, 1, 1]);
 }
 
 #[tokio::test]
