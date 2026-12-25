@@ -74,7 +74,7 @@ impl Lines<'_, '_> {
 
     /// `cd dir` does not arrive before the result is dropped.
     fn slow(&self, dir: &str) -> Held {
-        listing_gate::hold(&listing_gate::lookup(&self.root.join(dir)))
+        listing_gate::hold(&listing_gate::opening(&self.root.join(dir)))
     }
 
     fn log(&self) -> Vec<String> {
@@ -338,6 +338,144 @@ fn esc_gives_up_a_cd_and_all_that_waits_for_it(cx: &mut TestAppContext) {
         drop(slow);
         t.wait_log(&["C@root"]);
         assert_eq!(where_is(t.vcx, &t.table.clone()), t.root.to_string_lossy());
+    });
+}
+
+/// Esc right after `cd` is the way back to the panel: the `cd` goes on, and
+/// so does what is entered for its folder then. With a line begun after the
+/// `cd`, Esc gives up both.
+#[gpui::test]
+fn esc_leaves_a_cd_alone_that_nothing_waits_for(cx: &mut TestAppContext) {
+    with_lines(cx, |mut t| {
+        let slow = t.slow("sub");
+        t.enter("cd sub");
+        t.vcx.simulate_keystrokes("escape");
+        assert_eq!(t.not_run(), "");
+        t.focus();
+        t.enter("./say A");
+        assert_eq!(t.waiting(), ["./say A"]);
+        drop(slow);
+        t.wait_log(&["A@sub"]);
+
+        let slow = t.slow("sub/deep");
+        t.enter("cd deep");
+        t.type_text("./say B");
+        t.vcx.simulate_keystrokes("escape");
+        assert_eq!(t.field(), "");
+        assert!(t.not_run().contains("./say B"), "{}", t.not_run());
+        drop(slow);
+        t.enter("./say C");
+        t.wait_log(&["A@sub", "C@sub"]);
+        let sub = t.root.join("sub");
+        assert_eq!(where_is(t.vcx, &t.table.clone()), sub.to_string_lossy());
+    });
+}
+
+/// The same keys in the panel: Ctrl+Enter puts nothing in, Esc gives up what
+/// was entered.
+#[gpui::test]
+fn the_panel_s_keys_while_a_cd_is_on_its_way(cx: &mut TestAppContext) {
+    with_lines(cx, |mut t| {
+        t.table.update(t.vcx, |table, cx| {
+            table.select_file_by_name("say", cx);
+        });
+        let slow = t.slow("sub");
+        t.enter("cd sub");
+        t.enter("./say A");
+        let panel = t.table.read_with(t.vcx, |table, cx| table.focus_handle(cx));
+        t.vcx.update(|window, cx| {
+            window.focus(&panel);
+            let _ = window.draw(cx);
+        });
+        t.keys("ctrl-enter");
+        assert_eq!(t.field(), "");
+        assert_eq!(t.waiting(), ["./say A"]);
+        t.keys("escape");
+        assert!(t.waiting().is_empty());
+        assert!(t.not_run().contains("./say A"), "{}", t.not_run());
+        drop(slow);
+        t.settle();
+        assert!(t.log().is_empty(), "{:?}", t.log());
+        let root = t.root.clone();
+        assert_eq!(where_is(t.vcx, &t.table.clone()), root.to_string_lossy());
+    });
+}
+
+/// A name with a line break is refused with a notice, wherever the key or
+/// command comes from: the workspace is being updated in most of them.
+#[gpui::test]
+fn a_name_with_a_line_break_is_refused(cx: &mut TestAppContext) {
+    with_lines(cx, |mut t| {
+        let odd = t.root.join("two\nlines");
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("a\nb"), "").unwrap();
+        focus_left_panel_at(t.workspace, t.vcx, &odd);
+        let table = active_table_on(t.workspace, t.vcx, PanelSide::Left);
+        wait_until(t.vcx, |vcx| {
+            table.update(vcx, |table, cx| {
+                table.select_file_by_name("a\nb", cx);
+                table.cursor_file_name(cx).as_deref() == Some("a\nb")
+            })
+        });
+        for from_the_line in [false, true] {
+            if from_the_line {
+                t.focus();
+            }
+            for key in ["ctrl-enter", "ctrl-shift-enter"] {
+                let before = t.notices();
+                t.keys(key);
+                assert_eq!(t.field(), "", "{key}");
+                assert_eq!(t.notices(), before + 1, "{key}");
+            }
+        }
+        // The last one has no row in the palette.
+        for id in [
+            "cmdline.insert_name",
+            "cmdline.insert_path",
+            "cmdline.insert_current_path",
+        ] {
+            let before = t.notices();
+            t.workspace.update_in(t.vcx, |ws, window, cx| {
+                ws.palette_target_panel = PanelSide::Left;
+                ws.dispatch_palette_command(&CommandId::new(id).unwrap(), id, window, cx);
+            });
+            t.vcx.run_until_parked();
+            assert_eq!(t.field(), "", "{id}");
+            assert_eq!(t.notices(), before + 1, "{id}");
+        }
+    });
+}
+
+/// The palette's commands for the command line run while the workspace is
+/// being updated; those that give a `cd` up ask it back.
+#[gpui::test]
+fn the_palette_s_commands_work_while_a_cd_is_on_its_way(cx: &mut TestAppContext) {
+    with_lines(cx, |mut t| {
+        let ids: Vec<String> = t.workspace.read_with(t.vcx, |ws, _| {
+            let ids = ws.palette_index.iter().map(|e| e.id.as_str());
+            ids.filter(|id| id.starts_with("cmdline."))
+                .map(str::to_string)
+                .collect()
+        });
+        assert!(ids.iter().any(|id| id == "cmdline.interrupt"), "{ids:?}");
+        for id in &ids {
+            let slow = t.slow("sub");
+            t.enter("cd sub");
+            t.enter("./say A");
+            run_from_palette(t.workspace, t.vcx, id);
+            t.vcx.run_until_parked();
+            if id == "cmdline.interrupt" {
+                assert!(t.waiting().is_empty(), "given up");
+                assert!(t.not_run().contains("./say A"), "{}", t.not_run());
+            }
+            // Until nothing is on its way any more.
+            t.focus();
+            t.keys("ctrl-c ctrl-c");
+            assert!(t.waiting().is_empty(), "{id}");
+            drop(slow);
+            t.settle();
+        }
+        assert!(t.log().is_empty(), "{:?}", t.log());
     });
 }
 

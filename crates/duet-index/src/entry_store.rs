@@ -2,7 +2,9 @@
 //! (design.md §9.2), sized against T-3.2.1's "1M entries ≤ 120 MB" and
 //! T-2.5.1's "≤ 96 B + name" per-entry budget.
 
-use duet_types::{EntryId, EntryKind, Metadata};
+#[cfg(doc)]
+use duet_types::FileIdentity;
+use duet_types::{EntryId, EntryKind, FileKey, Metadata};
 
 use crate::name_arena::{NameArena, NameSpan};
 
@@ -20,7 +22,8 @@ use crate::name_arena::{NameArena, NameSpan};
 /// | 5      | `HAS_EXTENDED` -- `EntryStore::extended[i]` is `Some`           |
 /// | 6      | `SIZE_PENDING` -- recursive directory size requested but not yet computed (FR-SEL-02) |
 /// | 7      | `TOMBSTONE` -- slot removed from the live set but retained so its `EntryId` cannot be reissued this generation (see `EntryId`'s doc comment) |
-/// | 8..32  | reserved for future per-entry state (git status, quick-search match cache, etc.) without widening the column |
+/// | 8      | `NAME_LOSSY` -- the name is not the entry's own (`Metadata::name_is_lossy`) |
+/// | 9..32  | reserved for future per-entry state (git status, quick-search match cache, etc.) without widening the column |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EntryFlags(pub u32);
 
@@ -30,6 +33,7 @@ const BIT_SYMLINK_BROKEN: u32 = 1 << 4;
 const BIT_HAS_EXTENDED: u32 = 1 << 5;
 const BIT_SIZE_PENDING: u32 = 1 << 6;
 const BIT_TOMBSTONE: u32 = 1 << 7;
+const BIT_NAME_LOSSY: u32 = 1 << 8;
 
 fn kind_to_bits(kind: EntryKind) -> u32 {
     match kind {
@@ -109,6 +113,14 @@ impl EntryFlags {
     pub fn set_tombstone(&mut self, v: bool) {
         set_bit(&mut self.0, BIT_TOMBSTONE, v);
     }
+
+    pub fn name_lossy(self) -> bool {
+        self.0 & BIT_NAME_LOSSY != 0
+    }
+
+    pub fn set_name_lossy(&mut self, v: bool) {
+        set_bit(&mut self.0, BIT_NAME_LOSSY, v);
+    }
 }
 
 fn set_bit(word: &mut u32, mask: u32, v: bool) {
@@ -136,20 +148,21 @@ fn set_bit(word: &mut u32, mask: u32, v: bool) {
 /// | `mtimes`       | `Vec<i64>`               | 8           |
 /// | `modes`        | `Vec<u32>`               | 4           |
 /// | `flags`        | `Vec<EntryFlags>` (u32)  | 4           |
+/// | `identities`   | `Vec<Option<FileKey>>`| 8           |
 /// | `extended`     | `Vec<Option<Box<Metadata>>>` (niche-optimized to a pointer) | 8 |
-/// | **fixed total**|                          | **38**      |
+/// | **fixed total**|                          | **46**      |
 ///
-/// 38 B is well inside the 96 B budget, leaving ~58 B/entry of headroom
+/// 46 B is well inside the 96 B budget, leaving ~50 B/entry of headroom
 /// before the name's own bytes even enter the count (the name lives in
 /// [`NameArena`], addressed by `name_offset`/`name_len`, and is charged
 /// separately per the "+ name" clause of the AC). At 1M entries:
 ///
-/// - fixed columns: `38 B * 1_000_000 ≈ 36.2 MB`
+/// - fixed columns: `46 B * 1_000_000 ≈ 43.9 MB`
 /// - name arena at a generous 32 B/name average: `32 B * 1_000_000 ≈ 30.5 MB`
 /// - `DirectoryModel::order: Vec<u32>` (one entry per *visible* row, so
-///   `<= 38 B` bound doesn't apply, but bounded by the same 1M): `≈ 3.8 MB`
+///   `<= 46 B` bound doesn't apply, but bounded by the same 1M): `≈ 3.8 MB`
 ///
-/// Total ≈ 71 MB, comfortably under T-3.2.1's 120 MB ceiling with room for
+/// Total ≈ 78 MB, comfortably under T-3.2.1's 120 MB ceiling with room for
 /// allocator overhead and a non-trivial `selection: RoaringBitmap` (which
 /// is itself sub-linear for contiguous or sparse selections, per its
 /// compressed-bitmap design).
@@ -181,6 +194,9 @@ pub struct EntryStore {
     /// budget the moment a Full-view panel shows attributes.
     modes: Vec<u32>,
     flags: Vec<EntryFlags>,
+    /// Which file each entry is ([`FileIdentity::key`]), to notice another
+    /// one under the same name; `None` when the listing did not ask.
+    identities: Vec<Option<FileKey>>,
     /// Populated on demand when a caller fetches metadata beyond the cheap
     /// core (§9.1 `ListOpts`). See the byte-budget note above for why this
     /// doesn't blow the per-entry budget in the common case.
@@ -199,6 +215,7 @@ impl EntryStore {
             mtimes: Vec::new(),
             modes: Vec::new(),
             flags: Vec::new(),
+            identities: Vec::new(),
             extended: Vec::new(),
         }
     }
@@ -215,6 +232,7 @@ impl EntryStore {
             mtimes: Vec::with_capacity(capacity),
             modes: Vec::with_capacity(capacity),
             flags: Vec::with_capacity(capacity),
+            identities: Vec::with_capacity(capacity),
             extended: Vec::with_capacity(capacity),
         }
     }
@@ -262,7 +280,10 @@ impl EntryStore {
         // while `src/.env` is.
         let base = name.rsplit('/').next().unwrap_or(name);
         flags.set_hidden(base.starts_with('.'));
+        flags.set_name_lossy(metadata.name_is_lossy);
         self.flags.push(flags);
+        self.identities
+            .push(metadata.identity().map(|file| file.key()));
         self.extended
             .push(has_extended.then(|| Box::new(metadata.clone())));
 
@@ -305,6 +326,12 @@ impl EntryStore {
         self.flags[id.index() as usize]
     }
 
+    /// Which file the entry is, as one number, if the listing asked for
+    /// `dev` and `ino`: see [`FileIdentity::key`].
+    pub fn identity(&self, id: EntryId) -> Option<FileKey> {
+        self.identities[id.index() as usize]
+    }
+
     /// Full stat metadata, when previously fetched -- `None` if this entry
     /// was populated brief-mode (names/kind only) and nothing has since
     /// requested more (§9.1 `ListOpts`).
@@ -323,6 +350,7 @@ impl EntryStore {
         self.mtimes[ix] = metadata.modified.map(|t| t.secs).unwrap_or(0);
         self.flags[ix].set_kind(metadata.kind);
         self.flags[ix].set_has_extended(true);
+        self.identities[ix] = metadata.identity().map(|file| file.key());
         self.extended[ix] = Some(Box::new(metadata));
     }
 
@@ -351,6 +379,7 @@ impl EntryStore {
             + self.mtimes.len() * size_of::<i64>()
             + self.modes.len() * size_of::<u32>()
             + self.flags.len() * size_of::<EntryFlags>()
+            + self.identities.len() * size_of::<Option<FileKey>>()
             + self.extended.len() * size_of::<Option<Box<Metadata>>>()
             + self
                 .extended
@@ -367,14 +396,13 @@ impl Default for EntryStore {
     }
 }
 
+/// `dev`, `ino` and the birth time alone are no reason to keep it all: the
+/// `identities` column has what a panel needs them for.
 fn has_extended_fields(metadata: &Metadata) -> bool {
     metadata.accessed.is_some()
-        || metadata.created.is_some()
         || metadata.uid.is_some()
         || metadata.gid.is_some()
         || metadata.nlink.is_some()
-        || metadata.dev.is_some()
-        || metadata.ino.is_some()
         || metadata.symlink_target.is_some()
         || metadata.xattrs.is_some()
         || metadata.acl.is_some()
@@ -556,7 +584,7 @@ mod tests {
 
     #[test]
     fn fixed_column_width_matches_documented_budget() {
-        // Sanity-checks the "38 B fixed total" arithmetic in the doc
+        // Sanity-checks the "46 B fixed total" arithmetic in the doc
         // comment against the actual Rust type sizes, so the two can't
         // silently drift apart.
         assert_eq!(size_of::<u32>(), 4); // name_offset
@@ -565,6 +593,6 @@ mod tests {
         assert_eq!(size_of::<i64>(), 8); // mtimes
         assert_eq!(size_of::<EntryFlags>(), 4); // flags
         assert_eq!(size_of::<Option<Box<Metadata>>>(), 8); // extended (niche-optimized)
-        assert_eq!(4 + 2 + 8 + 8 + 4 + 4 + 8, 38);
+        assert_eq!(4 + 2 + 8 + 8 + 4 + 4 + 8 + 8, 46);
     }
 }

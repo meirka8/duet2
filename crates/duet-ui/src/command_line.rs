@@ -924,7 +924,7 @@ impl CommandLineState {
     }
 
     /// Whether keyboard focus is in the command line (either field).
-    fn has_focus(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.input.read(cx).focus_handle(cx).is_focused(window)
             || self
                 .answer
@@ -1300,6 +1300,15 @@ impl CommandLineState {
             // A `cd` prints nothing.
             self.chained |= self.answer.is_some();
         }
+        if let Some(pending) = &self.pending_cd
+            && !self.waiting.is_empty()
+        {
+            let side = pending.side;
+            let _ = self.workspace.update(cx, |ws, cx| {
+                let table = ws.table_on(side, cx);
+                table.update(cx, |table, _| table.hold_commands());
+            });
+        }
         self.refresh_waiting(cx);
     }
 
@@ -1452,16 +1461,7 @@ impl CommandLineState {
             };
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
             self.tokio_handle.spawn_blocking(move || {
-                let result = duet_meta::spawn(&plan)
-                    .map(|mut child| {
-                        // Reaped on its own thread, like every other launch.
-                        let _ = std::thread::Builder::new()
-                            .name("duet-reap".to_string())
-                            .spawn(move || {
-                                let _ = child.wait();
-                            });
-                    })
-                    .map_err(|e| e.to_string());
+                let result = crate::launcher::start(&plan).map_err(|e| e.to_string());
                 let _ = tx.send(result);
             });
             cx.spawn(async move |this, cx| {
@@ -1512,6 +1512,11 @@ impl CommandLineState {
         self.new_answer(window, cx);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
         let shell = self.shell.clone();
+        // What a test types runs, but reaches no desktop to open a window on.
+        #[cfg(test)]
+        let line = format!(
+            "export DISPLAY= WAYLAND_DISPLAY= DBUS_SESSION_BUS_ADDRESS= XDG_RUNTIME_DIR=; {line}"
+        );
         // Spawning resolves the shell and enters `cwd`: off the UI thread.
         // The process then runs on its own threads (`duet_meta::run`).
         self.tokio_handle.spawn_blocking(move || {
@@ -1888,9 +1893,12 @@ impl CommandLineState {
     }
 
     fn push_notice(&self, message: &str, cx: &mut Context<Self>) {
-        let message = message.to_string();
-        let _ = self.workspace.update(cx, |ws, cx| {
-            ws.push_pending_notice(crate::workspace::NoticeLevel::Warning, message, cx);
+        let (workspace, message) = (self.workspace.clone(), message.to_string());
+        // The workspace may be what is updating the command line.
+        cx.defer(move |cx| {
+            let _ = workspace.update(cx, |ws, cx| {
+                ws.push_pending_notice(crate::workspace::NoticeLevel::Warning, message, cx);
+            });
         });
     }
 
@@ -1920,9 +1928,17 @@ impl CommandLineState {
         }
     }
 
+    /// Whether the panel says that it is opening what the `cd` on its way
+    /// leads to; `None` when nothing is being opened there.
+    fn cd_is_shown(&self, cx: &App) -> Option<bool> {
+        let (pending, ws) = self.pending_cd.as_ref().zip(self.workspace.upgrade())?;
+        ws.read(cx).opening_is_shown(pending.side, cx)
+    }
+
     /// Gives up a `cd` on its way and the lines waiting, the one being typed
     /// included. Returns whether there were any.
     fn give_up_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let opening = self.cd_is_shown(cx);
         let pending = self.pending_cd.take();
         if pending.is_none() && self.waiting.is_empty() {
             return false;
@@ -1937,6 +1953,13 @@ impl CommandLineState {
         self.refresh_waiting(cx);
         self.not_run(lines, cx);
         if let Some(pending) = pending {
+            if opening.is_some() {
+                let message = format!(
+                    "\u{201c}{}\u{201d} was given up.",
+                    ellipsize(&escape_for_display(&pending.line), 48)
+                );
+                self.push_notice(&message, cx);
+            }
             let _ = self
                 .workspace
                 .update(cx, |ws, cx| ws.cancel_opening(pending.side, cx));
@@ -1946,8 +1969,15 @@ impl CommandLineState {
 
     /// Esc: one layer at a time -- a `cd` on its way with what waits for it,
     /// hint, text, output pane, then focus back to the panel.
-    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.give_up_all(window, cx) {
+    pub(crate) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Esc right after `cd` is the way back to the panel: a `cd` that has
+        // only just been entered goes on, unless something was entered or
+        // begun after it.
+        let cd_goes_on = self.pending_cd.is_some()
+            && self.waiting.is_empty()
+            && self.value(cx).trim().is_empty()
+            && self.cd_is_shown(cx) != Some(true);
+        if !cd_goes_on && self.give_up_all(window, cx) {
             return;
         }
         // The answer field: an ended one is discarded; typed text is

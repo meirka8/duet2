@@ -73,8 +73,12 @@ pub(super) struct Opening {
     name: String,
     /// The file on disk it is (in), or a typed path that goes on inside it.
     file: Option<PathBuf>,
+    /// Asked for with a path (`cd`, the path bar, the hotlist).
+    by_path: bool,
     /// It takes long enough to say so.
     shown: bool,
+    /// Commands wait for it ([`FileTable::hold_commands`]).
+    holds_commands: bool,
 }
 
 impl Drop for Opening {
@@ -193,6 +197,8 @@ impl FileTable {
             _ => None,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let gate = file.as_deref().map(super::listing_gate::opening);
         let task = self.tokio_handle.spawn({
             let (ticket, to) = (ticket.clone(), to.clone());
             async move {
@@ -205,11 +211,12 @@ impl FileTable {
                         return;
                     }
                 }
+                let opened = archives.open(to, &ticket).await;
                 #[cfg(test)]
-                if let Destination::Path(path) = &to {
-                    super::listing_gate::pass(&super::listing_gate::lookup(path)).await;
+                if let Some(gate) = gate {
+                    super::listing_gate::pass(&gate).await;
                 }
-                let _ = tx.send(archives.open(to, &ticket).await);
+                let _ = tx.send(opened);
             }
         });
         self.opening = Some(Opening {
@@ -219,7 +226,9 @@ impl FileTable {
             task: task.abort_handle(),
             name: name.clone(),
             file,
+            by_path: after.is_some(),
             shown: false,
+            holds_commands: false,
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SHOW_OPENING_AFTER).await;
@@ -486,6 +495,28 @@ impl FileTable {
         self.opening.is_some()
     }
 
+    /// A path was entered and is being looked up, and nothing on the screen
+    /// says so yet. For the user the panel is already on its way there: the
+    /// rows are still the old folder's, but no key is meant for them, and
+    /// Esc is not meant to stop it. Once the footer says what is being
+    /// opened, the panel is again where it says it is, and Esc cancels.
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.opening.as_ref().is_some_and(|o| o.by_path && !o.shown)
+    }
+
+    /// Whether Esc in the panel lets the opening go on.
+    pub(super) fn goes_on_after_esc(&self) -> bool {
+        self.is_leaving() && self.opening.as_ref().is_some_and(|o| !o.holds_commands)
+    }
+
+    /// Commands were entered to run where the opening leads. Esc gives them
+    /// up, and it with them, from the start.
+    pub(crate) fn hold_commands(&mut self) {
+        if let Some(opening) = &mut self.opening {
+            opening.holds_commands = true;
+        }
+    }
+
     /// Drops whatever is being opened, silently: a navigation takes over.
     pub(super) fn forget_opening(&mut self, cx: &mut Context<Self>) {
         self.opening_seq += 1;
@@ -560,6 +591,9 @@ impl FileTable {
     /// Ctrl+PgDn (`archive.enter`): like Enter on a folder or `..`; on a
     /// file, enters it as an archive whatever its name says.
     pub(crate) fn enter_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tell_lossy_names(true, window, cx) {
+            return;
+        }
         let entry = self.state.read(cx).delegate().cursor_entry_info();
         match entry {
             Some((name, kind, _))
@@ -670,7 +704,12 @@ impl FileTable {
         let archives = Archives::current(&self.tokio_handle, cx);
         let device = self.archive_stamp.device;
         let (tx, rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let gate =
+            super::listing_gate::opening(&self.location.container_on_disk().unwrap_or_default());
         self.tokio_handle.spawn(async move {
+            #[cfg(test)]
+            super::listing_gate::pass(&gate).await;
             let started = std::time::Instant::now();
             let result = archives.refresh(&lease, &at, device).await;
             let _ = tx.send((result, started.elapsed()));
@@ -712,7 +751,7 @@ impl FileTable {
                         if (asked || !this.archive_stale)
                             && let Some(name) = this.archive_name()
                         {
-                            tracing::info!(target: "duet_ui::file_table", "{err:?}");
+                            tracing::info!(target: "duet_ui::file_table", err = ?err.log_text(), "archive not read again");
                             let message = format!(
                                 "\u{201c}{name}\u{201d} changed and can\u{2019}t be read now; \
                                  the panel shows it as it was. F2 tries again."
@@ -786,7 +825,7 @@ impl FileTable {
         if self.is_branch_view() {
             if moved {
                 // Nothing of the old folder's walk is restored in this one.
-                self.start_branch_view(HashSet::new(), None, Vec::new(), cx);
+                self.start_branch_view(branch::Restore::default(), cx);
             } else {
                 self.reread_branch_view(keep_selection && !replaced, cx);
             }
@@ -800,6 +839,7 @@ impl FileTable {
             show_listing(&state, entries, has_parent, sort, generation, cx);
         } else {
             let reread = RereadKind {
+                dir: PathBuf::new(),
                 changed: None,
                 keep_selection,
                 live: false,
@@ -809,8 +849,10 @@ impl FileTable {
             } else {
                 Replaced::No
             };
+            // No job changes an archive.
+            let own = crate::own_removals::OwnRemovals::default();
             swap_listing(
-                &state, entries, &reread, replaced, has_parent, generation, cx,
+                &state, entries, &own, &reread, replaced, has_parent, generation, cx,
             );
         }
         if let Some(seq) = self.live.pending_ready.take() {
