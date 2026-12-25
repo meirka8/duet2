@@ -1279,6 +1279,15 @@ impl Raw {
         if let Some(t) = &tmp {
             src.options.scratch = Some(ScratchSpace::standalone(t.path().join("mounts"), None));
         }
+        Raw::over(src, tmp, fmt, limits).await
+    }
+
+    async fn over(
+        src: MountSource,
+        tmp: Option<tempfile::TempDir>,
+        fmt: TarFormat,
+        limits: ArchiveLimits,
+    ) -> Raw {
         let p = ArchiveProvider::new(fmt, limits);
         let index = TypedProvider::open_index(&p, &src).await.unwrap();
         let state = fmt.mount_state(&src, &index).unwrap();
@@ -1621,6 +1630,55 @@ async fn the_spill_cache_serves_solid_streams() {
         assert!(&all == data, "{c:?}");
         assert_eq!(raw.state.spill_files(), 2, "{c:?}");
         assert!(raw.state.spilled_bytes() <= 8 << 20);
+    }
+}
+
+/// A solid tar inside an encrypted archive: neither ring nor member spills,
+/// the right bytes all the same, and small steps back share their passes.
+#[tokio::test]
+async fn nothing_confidential_is_spilled() {
+    let (tar, members) = many(8, 3 << 20);
+    for confidential in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let space = ScratchSpace::standalone(tmp.path().join("mounts"), None);
+        let mem = MemFs::new();
+        mem.put("/t.tar", &zst(&tar));
+        let mut src = source(mem, "/t.tar", "tar");
+        src.options.scratch = Some(space);
+        src.confidential = confidential;
+        let fmt = TarFormat {
+            spill: SpillConfig {
+                tail: 4 << 20,
+                ..SpillConfig::DEFAULT
+            },
+            ..TarFormat::default()
+        };
+        let raw = Raw::over(src, Some(tmp), fmt, ArchiveLimits::DEFAULT).await;
+        let seek = raw.seek();
+        assert_eq!(seek.ring().is_none(), confidential);
+        let (name, data) = &members[2];
+        for _ in 0..2 {
+            assert!(&raw.read(name).await == data);
+        }
+        assert_eq!(raw.state.spill_files(), usize::from(!confidential));
+        if !confidential {
+            continue;
+        }
+        let mut r = raw.open(name).await;
+        let before = seek.decoded_bytes();
+        let mut end = data.len();
+        while end > 0 {
+            let at = end.saturating_sub(100_003);
+            let mut buf = vec![0u8; end - at];
+            r.seek(std::io::SeekFrom::Start(at as u64)).await.unwrap();
+            r.read_exact(&mut buf).await.unwrap();
+            assert!(buf == data[at..end], "at {at}");
+            end = at;
+        }
+        // The member ends some 9 MiB into the stream.
+        let decoded = seek.decoded_bytes() - before;
+        assert!(decoded <= 5 * (10 << 20), "decoded {decoded}");
+        assert_eq!(raw.state.spill_files(), 0);
     }
 }
 

@@ -105,3 +105,11 @@ required-features = ["sevenz"]
 [[test]]
 name = "sevenz_memory"
 required-features = ["sevenz"]
+
+[[test]]
+name = "deb"
+required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]
+
+[[test]]
+name = "containers_cost"
+required-features = ["tar-gz"]

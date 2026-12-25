@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 use super::worker::{Counters, Failure, Pool, Start, Worker};
 use super::{FileInfo, Info};
 use crate::io::seek_target;
+use crate::solid::BEHIND;
 use crate::solid::budget::{MemBudget, abandoned};
 use crate::solid::source::vfs_to_io;
 use crate::solid::spill::{MemberSpill, MemberSpills};
@@ -36,11 +37,6 @@ use crate::zip::crypto::UsedSecret;
 
 /// Bytes per blocking-pool round trip.
 const CHUNK: usize = 256 * 1024;
-
-/// Bytes fetched from before the wanted ones when a stream without a spill
-/// goes back. Its block is unpacked from the start then, so they cost
-/// nothing, and the next steps back find them in the buffer.
-const BEHIND: usize = 768 * 1024;
 
 /// The password a member is read with.
 #[derive(Clone)]
