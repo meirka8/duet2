@@ -665,6 +665,9 @@ async fn roots_are_there(
                 // An older Duet recorded no mount: here that is asked for.
                 let unrecorded = refused.is_some()
                     && root.mount.is_none()
+                    // (Without a number it is refused for something else, which
+                    // can be undone.)
+                    && root.identity.is_some()
                     && fs.numbers_are_lent(&root.path).await;
                 match refused.map(|error| ResumeError::of(role, error)) {
                     Some(ResumeError::Away { role, error }) if unrecorded => {

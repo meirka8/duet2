@@ -1080,6 +1080,24 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                     matches!(resumed, Err(duet_ops::ResumeError::NeverAgain { .. })),
                     "older, {kind:?}: {resumed:?}"
                 );
+                // The oldest recorded no number either: then it is not that
+                // which is refused, but a file in the folder's place, say.
+                if *kind == JobKind::Copy {
+                    for root in &mut older.plan.roots {
+                        root.identity = None;
+                    }
+                    let aside = folder.with_file_name("aside");
+                    std::fs::rename(&folder, &aside).unwrap();
+                    std::fs::write(&folder, b"in the way").unwrap();
+                    let journals = crate::harness::no_journals();
+                    let resumed = block_on(prepare_resume(&LocalFs, &older, journals));
+                    assert!(
+                        matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
+                        "oldest: {resumed:?}"
+                    );
+                    std::fs::remove_file(&folder).unwrap();
+                    std::fs::rename(&aside, &folder).unwrap();
+                }
                 block_on(duet_ops::discard_orphaned_partials(
                     &LocalFs,
                     &report,
@@ -1142,7 +1160,7 @@ fn fat_a_drive_at_two_places_is_not_moved_onto_itself_while_its_numbers_change()
         let drive = LoopFs::fat(fat);
         let two = BindMount::new(&drive.mnt, &drive.mnt.with_file_name("two"));
         let from = drive.mnt.join("x/d");
-        let mut numbers = std::collections::BTreeSet::new();
+        let (mut numbers, mut refused) = (std::collections::BTreeSet::new(), 0);
         for round in 0..16u64 {
             let _ = std::fs::remove_dir_all(&from);
             let files: Vec<PathBuf> = (0..10u64)
@@ -1169,8 +1187,10 @@ fn fat_a_drive_at_two_places_is_not_moved_onto_itself_while_its_numbers_change()
             };
             let state = World::new();
             let pressure = MemoryPressure::start();
-            let numbered = from.metadata().map(|meta| meta.ino()).ok();
-            numbers.insert(numbered);
+            // `x` stays the same folder all the time; `d` is a new one in each
+            // round, with a new number anyway.
+            let numbered = drive.mnt.join("x").metadata().map(|meta| meta.ino());
+            numbers.insert(numbered.unwrap());
             let (to, cancel) = (vp(&to), CancelToken::new());
             let plan = block_on(plan_move(&LocalFs, &items, &to, options, &cancel));
             let report = plan.map(|plan| {
@@ -1178,12 +1198,17 @@ fn fat_a_drive_at_two_places_is_not_moved_onto_itself_while_its_numbers_change()
                 crate::harness::run_job(fs, &state.state, JOB, JobKind::Move, plan, 4)
             });
             drop(pressure);
+            refused += u32::from(!matches!(&report, Ok(report) if report.errors.is_empty()));
             let found = files_below(&drive.mnt);
             for i in 0..files.len() {
                 let context = format!("{fat}, round {round}, file {i}: {report:?}");
                 assert!(found.contains(&content(i)), "{context}");
             }
         }
+        eprintln!(
+            "{fat}: refused in {refused} of 16 rounds, {} numbers",
+            numbers.len()
+        );
         assert!(numbers.len() > 1, "the premise: the numbers change");
     }
 }
@@ -1286,6 +1311,10 @@ fn fat_a_drive_unmounted_during_a_discard_leaves_no_partial_unnamed() {
         }
         eprintln!(
             "{fat}: unmounted in the middle in {in_the_middle} of 24, after it in {all_gone}"
+        );
+        assert!(
+            in_the_middle > 0,
+            "{fat}: the premise: not in the middle of any"
         );
     }
 }

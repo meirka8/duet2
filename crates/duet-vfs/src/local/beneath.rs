@@ -177,7 +177,7 @@ struct Recorded {
 /// What the first call below a root found out, for the later ones.
 #[derive(Debug, Clone, Copy)]
 enum Known {
-    /// Numbering there are a folder's own. (Not asked again: `fstatfs` can be a
+    /// Numbers there are a folder's own. (Not asked again: `fstatfs` can be a
     /// question to a FUSE driver or a server.)
     Own,
     /// They are lent, and there is no watch to be had: compared as at first,
