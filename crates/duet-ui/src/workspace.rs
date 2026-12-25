@@ -17594,6 +17594,7 @@ mod tests {
                         path: crate::file_table::local_vpath(&away).unwrap(),
                         identity: None,
                         born: None,
+                        mount: None,
                         role: duet_ops::AnchorRole::Destination,
                     }];
                     write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);

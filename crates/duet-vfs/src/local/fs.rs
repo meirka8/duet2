@@ -198,6 +198,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.entry_identity(p).await
     }
 
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        UNCONFINED.numbers_are_lent(p).await
+    }
+
     async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
         UNCONFINED.file_identity(p).await
     }
@@ -208,6 +212,20 @@ impl FileSystem for LocalFs {
 
     async fn may_miss_new_names(&self, p: &VPath) -> bool {
         UNCONFINED.may_miss_new_names(p).await
+    }
+}
+
+impl Confined {
+    /// The magic number of the filesystem `p` is on; `None`: not known.
+    fn f_type(&self, p: &VPath) -> Option<i64> {
+        super::guard::assert_not_ui_thread();
+        // Through the same confined open as every other call, and of `p`
+        // itself (its parent could be on another filesystem).
+        let at = self.roots.resolve(p).ok()?;
+        // `O_PATH`: also a folder the user may write to and not list.
+        let flags = rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(at.dirfd(), at.name(), flags, RustixMode::empty()).ok()?;
+        Some(rustix::fs::fstatfs(&fd).ok()?.f_type)
     }
 }
 
@@ -648,22 +666,17 @@ impl FileSystem for Confined {
     /// FUSE or overlayfs: anything not known to qualify is answered `false`.
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         use super::probe::{FsKind, magic_to_kind};
-        super::guard::assert_not_ui_thread();
-        // Through the same confined open as every other call, and of `p`
-        // itself (its parent could be on another filesystem).
-        let Ok(at) = self.roots.resolve(p) else {
-            return false;
-        };
-        let Ok(fd) = open_for_sync(&at, p, "openat(statfs)") else {
-            return false;
-        };
-        let Ok(statfs) = rustix::fs::fstatfs(&fd) else {
-            return false;
-        };
-        matches!(
-            magic_to_kind(statfs.f_type),
-            FsKind::Ext | FsKind::Btrfs | FsKind::Xfs | FsKind::F2fs | FsKind::Tmpfs
-        )
+        self.f_type(p).is_some_and(|f_type| {
+            matches!(
+                magic_to_kind(f_type),
+                FsKind::Ext | FsKind::Btrfs | FsKind::Xfs | FsKind::F2fs | FsKind::Tmpfs
+            )
+        })
+    }
+
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        let numbers = self.f_type(p).map(duet_types::numbers_on);
+        numbers == Some(duet_types::Numbers::Lent)
     }
 
     async fn may_miss_new_names(&self, p: &VPath) -> bool {
@@ -673,7 +686,7 @@ impl FileSystem for Confined {
         })
     }
 
-    /// One `statx` of the path itself asking for the inode only: no
+    /// One `statx` of the path itself asking for its identity only: no
     /// extended attributes, ACL or label, unlike `stat`.
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
         let at = self.roots.resolve(p)?;

@@ -736,7 +736,7 @@ are the remaining differences from `cp -a` / `mv`.
 - **A name conflict on a symlink is asked about with less to go on.**
   The existing conflict machinery handles it (skip, overwrite, rename,
   auto-rename, abort all work), but the prompt shows the destination's
-  metadata on both sides, and "overwrite if older" / "if size differs"
+  metadata on both sides, and "overwrite if older" / "if different size"
   decline to overwrite: a link has no content to date or measure. This
   is how the create-symlink command (T-5.2.7) already behaved.
 
@@ -913,9 +913,12 @@ keeps its source. What is left:
   again): entries the job created under a name that differs only in case
   are compared again at the moment of the conflict, and on a backend
   without inode numbers a name that differs only in case is refused
-  outright. An evicted-and-renumbered entry whose name differs in
-  something a case fold does not see (NFC/NFD on vfat, which does not
-  normalise anyway) is the one gap.
+  outright. Dots at the end of a name, which vfat and exFAT drop, count
+  as no difference either. One gap is left: two names that differ in
+  something else (a file really called `LONGFI~1.TXT` next to the
+  `Longfilename.txt` vfat gives that short name), with "overwrite" and the
+  first copy dropped from the kernel's cache in between. The second then
+  replaces the first, whose source a move has removed.
 
   Covered as well: both twins meeting a file of the user's that was
   already there under one of the names, with "overwrite". Before
@@ -972,13 +975,66 @@ keeps its source. What is left:
   an inode renumbered inside the swap window defeats every check by
   inode number (forced in a test, a move then lost a twin in 9 of 40
   runs), so those filesystems keep the folder turn.
-- **A folder renumbered while a twin holds its replace turn.** The turn
-  is keyed by the destination folder's identity and re-probed once held,
-  but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)
-  inside one twin's check-and-rename, a second twin probing the new number
-  takes a different turn. The folder was just looked up, so it is pinned
-  in the cache for that window; not reproduced. Where the identity cannot
-  be probed at all, the turn is one per mount.
+- **A folder renumbered while a twin holds its replace turn** (fixed). vfat
+  and exFAT can give the destination folder another number inside one
+  twin's check-and-rename. The turn is now also the folder's path, so the
+  second twin waits all the same. Where the identity cannot be probed at
+  all, the turn is one per mount.
+- **Which folder a job works in, on FAT and exFAT.** The kernel gives a
+  folder there another number each time it loads it, and the next stick gets
+  the device number of the one before. When a job starts, a folder with
+  another number counts as the one planned for if it is on the same mount and
+  was made at the same time; from then on its number is kept (an inotify
+  watch, which does not keep the drive from being unmounted). In doubt the
+  job is refused and nothing is changed. What remains:
+  - A stick that was taken out, or only mounted again, since the job was
+    planned is refused, also when it is the same one: a waiting or paused
+    job, "Re-run failed" and a resume. The files have to be copied or moved
+    anew. If the first job was to overwrite, with "Overwrite": "Overwrite if
+    different size" would keep an older file of the same size. If not, only
+    what it left unfinished is to be overwritten; "Overwrite" for all would
+    replace files it had left alone. An interrupted
+    job can be discarded; a partial file it left is then
+    not removed, but named. This goes for jobs in the drive's top folder too.
+    Duet does not look at a drive's own id (volume ID) yet, which could tell.
+  - A job in the journal of an older Duet has no mount recorded and is
+    refused on such a drive, for good. (The same is said of one that was on
+    another kind of drive, if a FAT one is in its place now.)
+  - While the drive stays mounted, a folder in the job's place that is another
+    one is taken for something to put right (the old one renamed, say), and
+    the user is told that the job can be resumed later. If it is the right
+    one with another number and no time of birth, that never comes true, and
+    the job is to be discarded.
+  - Before Linux 6.8 the kernel can give a mount the id of an earlier one.
+    There a folder that has another number when the job starts is always
+    refused (after a wait in the queue with little memory free, say, or on a
+    resume), and a job in a drive's *top* folder does not notice another
+    stick in its place, unless it had already started: a delete, a copy with
+    "overwrite", "Re-run failed" and a resume then act on that other stick
+    (seen on 6.6). Only the drive's volume ID could tell.
+  - A folder without a known time of birth (dated 1980-01-01 by a camera, or
+    `mount -t msdos`) is refused once it has another number at the start.
+  - FAT and exFAT keep that time to 10 ms. Two folders made by one program
+    can share it, and one put in the other's place on the same drive between
+    planning and the start of the job is taken for it.
+  - exFAT sets the time anew when something is renamed in the folder, which
+    every copy into it does (measured on Linux 6.6, 6.12 and 6.18). If the
+    folder also got another number since the job was planned, the job is
+    refused ("the drive does not say whether ...").
+  - On exFAT a folder with the same number on the same mount is taken for the
+    job's whatever its time of birth, which changes by itself there. Another
+    folder can only have that number if the kernel gave it out again.
+  - A job that gets no watch (the user's inotify limit) compares its folders
+    like that for every item, and can stop half way on exFAT.
+- **Drives where every name has its own number and case does not count**
+  (sshfs to such a server). Two items that are one name there are told by the
+  folder's listing: unless both names are in it, the second is refused as
+  "already written by this job". Names the server changes in other ways
+  (Unicode normalisation) are not recognised there. Simulated only.
+- **An archive on a FAT or exFAT drive can be called changed.** The mount
+  table compares the container's inode number, so reading from an archive
+  whose file was loaded anew can fail with "the archive changed since it was
+  opened". Nothing is lost; opening it again helps. Not reproduced.
 - **Replacing a link, symlink or folder removes first.** Overwriting with a
   hard link, a symlink or a folder removes what is there and then creates
   the new entry -- two calls, so another program can create something in
@@ -1399,23 +1455,17 @@ interrupted job had begun or finished
   again.
 - **After a reboot some jobs cannot be resumed.** If the drive got another
   device number, its folder is recognised by inode number and time of
-  birth. A journal from before 2026-12-24, a filesystem that keeps no birth
-  times, and the root folder of a FAT drive give nothing to recognise it
-  by: the resume is refused, nothing is changed, and the job stays in the
-  list until the drive has its old number again or the job is discarded
-  (the files are then copied or moved anew). If the job left a partial file
-  there, discarding it is refused as well, and it is offered at every start.
-- **A job into a folder on a FAT or exFAT stick cannot be resumed once the
-  stick was unplugged.** These filesystems keep no inode numbers; Linux
-  makes them up at every mount, so every folder but the root looks like
-  another one ("it is not the folder it was when the job was planned"),
-  also under the same device number, and waiting does not help. The files
-  are copied or moved anew. To close it: record which filesystem the
-  folder is on (its volume ID) and compare that and the path instead of
-  the inode number where inode numbers do not last.
-- **Another drive can be taken for the right one**: one mounted at the same
-  path that got the same device number, when the job wrote into its root
-  folder (whose inode number is the same on every drive of a kind). A
+  birth. A journal from before 2026-12-24 and a filesystem that keeps no
+  birth times give nothing to recognise it by: the resume is refused,
+  nothing is changed, and the job stays in the list until the drive has its
+  old number again or the job is discarded (the files are then copied or
+  moved anew). On FAT and exFAT waiting does not help: see "Which folder a
+  job works in, on FAT and exFAT". Discarding it does not touch
+  what is in that folder: it names the partial file that may be left there.
+- **Another drive can be taken for the right one** (not on FAT and exFAT from
+  Linux 6.8 on, where the mount decides): one mounted at the same path that
+  got the same device number, when the job wrote into its root folder (whose
+  inode number is the same on every drive of a kind). A
   resumed move then puts the remaining files on that drive, without an
   error; none is lost.
 - **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs
