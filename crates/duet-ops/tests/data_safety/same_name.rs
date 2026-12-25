@@ -2978,6 +2978,9 @@ fn what_another_program_puts_in_the_place_of_a_link_is_treated_as_for_a_copy() {
             assert!(partials_in(dest.parent().unwrap()).is_empty(), "{what}");
             if outsider == Outsider::Dir {
                 assert_eq!(report.errors.len(), 1, "{what}");
+                let said = &report.errors[0].message;
+                assert!(said.contains("a.txt is a folder, and a file does not replace one"));
+                assert!(!said.contains(".duet-partial-"), "{what}");
                 let precious = std::fs::read(dest.join("precious.txt")).unwrap();
                 assert_eq!(precious, b"precious", "{what}");
             } else {

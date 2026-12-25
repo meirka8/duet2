@@ -611,6 +611,8 @@ was first run, and each is now pinned by the test named:
 | 65 | A buffered copy whose flush was answered with "disk full" although it had got its scratch name stayed, whole, while the job waited for room, and went only when the user answered. | No loss; the disk stayed fuller by that file. | `executor::tests::no_staged_copy_fills_the_disk_while_the_job_waits_for_room` |
 | 66 | "Overwrite" with a hard link or a symlink removed what was there and then made the link. | **Data loss** if the link could not be made: on a drive that had failed or was full, every old entry a link was to replace went, one after the other, with nothing in its place. (Safety audit.) | `drives::files_that_links_cannot_replace_stay`, `same_name::what_another_program_puts_in_the_place_of_a_link_is_treated_as_for_a_copy`, `same_name::every_failure_of_a_links_swap_keeps_what_it_took_out` |
 | 67 | A scratch name was the whole name with some 45 bytes before it. | No loss: an entry with a name of more than about 205 bytes could not be copied. The name is cut now. | `executor::tests::an_entry_with_the_longest_name_is_replaced` |
+| 68 | After a failed flush a job went on replacing files on that drive, and each new copy was then taken away again as not confirmed (`CopyFile` 6b). | **Data loss** on FAT, exFAT, NTFS, FUSE and network drives: one failed flush cost every older file that was still to be replaced, 40 of 40 in the audit. (The sources stayed.) | `drives::after_a_failed_flush_nothing_more_is_replaced`, `drives::a_window_whose_content_was_not_flushed_replaces_nothing`, `drives::a_later_job_replaces_nothing_until_the_drive_is_mounted_again`, `drives::a_file_stays_where_a_folder_should_go_after_a_failed_write`, `privileged::dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replaced` |
+| 69 | A copy somebody made of a journal (`1 (copy).journal`) was read as a job of its own. | Job 1 was offered twice, and could be resumed or discarded again after it was closed. | `journal::tests::a_copy_of_a_journal_is_no_journal` |
 
 ### What recovery does with a row's journal state
 
@@ -869,6 +871,17 @@ there:
   else's once it has the scratch name gets its own name back; if that fails,
   or the copy cannot be removed, the report names the scratch file, which no
   journal record does once the step is finished.
+
+  Such a copy may have replaced a file by then. So once a flush of the run has
+  failed, nothing more is replaced on that drive: every replace, by a copy, a
+  link, a rename or a folder, asks just before it acts (`executor::not_given_up`)
+  and leaves what is there. Not on a drive where an entry is only a name, unless a
+  folder above is not on disk: another flush can succeed there. Where an entry is
+  more than a name, a write that failed in an earlier job counts too, until the
+  drive is mounted again. What was replaced before the failure and not flushed yet
+  is not covered: one file for each copy made at once in a move, and in a
+  plain copy with batched flushes up to a whole window
+  (`documentation/known_issues.md`).
 
   Not covered: the metadata applied afterwards (`SetMeta`), so a
   timestamp may be missing after a power cut; and a power cut after the

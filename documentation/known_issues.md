@@ -171,6 +171,24 @@ others.
 job where `FileSystem::entry_is_only_a_name` is false. For FUSE and network
 drives: say in the report when a drive could not be asked.
 
+## FR-OPS-07: files already replaced when a drive fails a flush are gone
+
+**Found during:** the safety audit of the journal lock, 2026-12-25.
+
+**Behavior:** on drives where a name on disk does not prove that the file is
+whole (FAT, exFAT, NTFS, FUSE, network), a new copy that can't be confirmed is
+removed again. If it had replaced an older file, that one is gone; the source is
+still there. After the first failure Duet replaces nothing more on that drive
+until it is mounted again, and says so for each file. But copies already in
+place and waiting for the flush are affected: at most one for each copy made at
+once in a move, or in a job that flushes each file; in a plain copy, which
+flushes many at once, all of that window (up to 4096 files or 64 MiB, within
+0.4 seconds).
+
+**To close this out:** keep the old file under a private name until the new one
+is confirmed. That needs a journal record, room for both, and recovery that puts
+it back.
+
 ## T-5.1.10: a drive that says it is full, but isn't, can still be waited for
 
 **Found during:** the safety audit, 2026-12-24 (a move to `ntfs3` still
@@ -193,8 +211,15 @@ The other way round, a drive that only ran out of space while something was
 flushed counts as failed after Duet was restarted, because the journal does not
 say why it was noted: "no space" from it then fails the step if it shows room.
 
-Nothing hangs and nothing is lost: resuming tries again, cancelling ends the
-job with its sources in place.
+Also, a drive that is full and to which a write failed before can be called
+broken: of a file that has its length but not all its blocks, Duet counts the
+length as space the drive gives back.
+
+Resuming tries again, cancelling ends the job with its sources in place, and
+nothing is lost. But a drive that does not answer at all holds up the job: Duet
+asks it what is free before it pauses, and the pause or a cancel takes effect
+only when that call (`stat`, `statvfs`) returns. A time limit would need these
+calls on a thread of their own that can be left behind.
 
 **Why deferred:** without a known failure it can as well be a quota or a FAT
 top folder that takes no more names, and there waiting is right.
@@ -1011,7 +1036,9 @@ keeps its source. What is left:
   - A job in the journal of an older Duet has no mount recorded and is
     refused on such a drive, for good. (The same is said of one that was on
     another kind of drive, if a FAT one with that drive's device number is in
-    its place now.)
+    its place now.) If the stick comes back under another device number, it is
+    said to be away instead, although the job can't go on there either; it can
+    still be discarded.
   - While the drive stays mounted, a folder in the job's place that is another
     one is taken for something to put right (the old one renamed, say), and
     the user is told that the job can be resumed later. If it is the right
@@ -1055,8 +1082,9 @@ keeps its source. What is left:
   the step is reported failed), and a crash or a failing drive in between
   leaves neither. A copy, a hard link and a symlink replace in one atomic
   rename. (An older Duet that resumes or discards a job killed while it
-  replaced something by a symlink does not remove the symlink's
-  `.duet-partial-*` name, nor does it name it.)
+  replaced something by a symlink does not remove what has the
+  `.duet-partial-*` name there, nor does it name it. After a swap that is the
+  user's old file, whole.)
 - **A failed rename whose effect is unknown keeps its entry protected.** A
   rename (or hard link) that fails with an error that does not prove
   nothing happened -- an I/O error, a timeout, a retryable error, as from

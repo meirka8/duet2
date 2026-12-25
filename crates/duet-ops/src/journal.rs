@@ -1051,7 +1051,11 @@ impl JournalReader {
             }
             match read {
                 _ if running => scanned.running.push(path),
-                Ok(report) => scanned.reports.extend(report),
+                // (Not a copy somebody made of a journal: the job would be offered
+                // twice, and once more after it was closed.)
+                Ok(report) => scanned.reports.extend(
+                    report.filter(|it| entry.file_name() == *format!("{}.journal", it.job_id.0)),
+                ),
                 Err(e) => scanned.unreadable.push((path, e)),
             }
         }
@@ -1942,6 +1946,45 @@ mod tests {
             journal.resolve(&report, "resumed").unwrap();
             let report = JournalReader::scan(dir.path()).unwrap().remove(0);
             assert_eq!(report.last_outcome, Some(JobOutcome::Cancelled));
+        }
+    }
+
+    /// A copy of a journal, under whatever name, is not a second job, and does
+    /// not bring one back that was closed.
+    #[test]
+    fn a_copy_of_a_journal_is_no_journal() {
+        for name in [
+            "1 (copy).journal",
+            "0.journal",
+            "77.journal",
+            "01.journal",
+            "+1.journal",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+            let mut plan = Plan::new(Vec::new(), PlanOptions::default());
+            plan.steps.push(Step::Skip {
+                path: test_vpath(1),
+                reason: String::new(),
+            });
+            let record = JournalRecord::JobStarted {
+                job_id: JobId(1),
+                started_at: Timestamp::EPOCH,
+                plan,
+                kind: JobKind::Copy,
+            };
+            journal.append(&record).unwrap();
+            std::fs::copy(journal.path(), dir.path().join("jobs").join(name)).unwrap();
+            drop(journal);
+            let scanned = JournalReader::scan_each(dir.path()).unwrap();
+            assert_eq!(scanned.reports.len(), 1, "{name}");
+            assert!(scanned.unreadable.is_empty(), "{name}");
+            let taken = Interrupted::take(JobId(1), dir.path()).unwrap();
+            taken.resolve("discarded").unwrap();
+            let again = Interrupted::take(JobId(1), dir.path());
+            assert!(matches!(again, Err(NotTaken::Closed)), "{name}: {again:?}");
+            let scanned = JournalReader::scan_each(dir.path()).unwrap();
+            assert!(!scanned.reports[0].needs_attention(), "{name}");
         }
     }
 

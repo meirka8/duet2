@@ -942,8 +942,9 @@ fn did_nothing(e: &VfsError) -> bool {
 }
 
 /// Runs `replace` -- a call that removes whatever is at `dest` and creates
-/// this step's entry there (the overwrite path of a `CreateDir`) -- holding `dest`'s replace turn ([`replace_turn`]), after
-/// checking again under it that what is at `dest` is not the job's own.
+/// this step's entry there (the overwrite path of a `CreateDir`) -- holding
+/// `dest`'s replace turn ([`replace_turn`]), after checking again under it that
+/// what is at `dest` is not the job's own.
 /// Two items that a filesystem folds onto one name and that both meet a
 /// file that was already there are serialised here: the first replaces it
 /// (its `publishing` records the new entry), the second's re-check then
@@ -953,7 +954,12 @@ fn did_nothing(e: &VfsError) -> bool {
 /// `replace` is told whether anything was there: when nothing was (it went
 /// away since the conflict), there is nothing to remove, and the create --
 /// which never replaces -- runs on its own.
-async fn replacing<F, Fut>(ctx: &ExecutorContext, dest: &VPath, replace: F) -> Result<StepAttempt>
+async fn replacing<F, Fut>(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    dest: &VPath,
+    replace: F,
+) -> Result<StepAttempt>
 where
     F: FnOnce(bool) -> Fut,
     Fut: std::future::Future<Output = Result<StepAttempt>>,
@@ -963,10 +969,35 @@ where
         return Err(own_output_conflict(dest, &own));
     }
     let occupied = !matches!(turn, Turn::Vacant);
+    if occupied && let Some(refused) = not_given_up(ctx, step_index, dest).await {
+        return Ok(refused);
+    }
     let attempt = replace(occupied).await;
     drop(turn);
     attempt
 }
+
+/// How a replace of `dest` ends where a write to the drive failed before: what is
+/// there stays. The new entry could not be confirmed to be on disk, and might be
+/// taken away again ([`withdraw`]) when the old one is gone already. Asked just
+/// before, under the replace's turn, and in the same words for every entry.
+async fn not_given_up(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> Option<StepAttempt> {
+    let folder = dest.parent()?;
+    let is_refused = ctx.folders.is_in_vain(&*ctx.fs, &ctx.plan, dest).await
+        || drives::is_broken(&*ctx.fs, &folder).await;
+    is_refused.then(|| {
+        StepAttempt::Refused(StepFailure {
+            step_index,
+            path: Some(dest.clone()),
+            kind: ErrorKind::Fatal,
+            message: NOT_GIVEN_UP.to_string(),
+        })
+    })
+}
+
+const NOT_GIVEN_UP: &str = "not replaced, and what was there is still there: a write to this \
+     drive failed before, so the new one could be lost. Unmount the drive and mount it again \
+     (unplug a USB drive), then try again";
 
 /// The turn a replace of `dest` holds ([`replace_turn`]).
 enum Turn<'a> {
@@ -3557,7 +3588,10 @@ fn step_primary_path(step: &Step) -> Option<VPath> {
 /// What a drive shows that had no space for `step`, if that would be enough:
 /// for the step, and for the copies made at the same time, which may have
 /// given theirs back since. What the attempt left as `staged` is about to go,
-/// and has the space already.
+/// and has the space already: its length is taken for that, since a backend does
+/// not say how much is allocated. A file that is long and has no blocks yet makes
+/// a drive that is really full look as if it had room; it is called broken for
+/// that only if a write to it failed before, too.
 async fn room_all_the_same(
     ctx: &ExecutorContext,
     step: &Step,
@@ -3638,7 +3672,8 @@ fn dependency_block_reason(ctx: &ExecutorContext, step: &Step) -> Option<Blocked
                 "prerequisite step {dep} failed ({}), refusing to proceed",
                 failure.message
             ),
-            follows_skip: false,
+            // Said once for each file, not again for its time or its source.
+            follows_skip: failure.message.starts_with(NOT_GIVEN_UP),
         }),
         Some(StepOutcome::Skipped { reason }) => Some(Blocked {
             reason: format!(
@@ -3748,9 +3783,10 @@ fn partial_file_name(original: &str) -> String {
         .unwrap_or(0);
     let counter = PARTIAL_COUNTER.fetch_add(1, Ordering::Relaxed);
     // A name of 255 bytes, the most there is, has to fit with this before it,
-    // and with what a buffered write puts before that. Cut, it only reads less
-    // well: nothing goes by it.
-    let original = &original[..original.floor_char_boundary(150)];
+    // and with what a buffered write puts before that (some 48 bytes each): also
+    // in the 143 bytes that eCryptfs allows. Cut, it only reads less well:
+    // nothing goes by it.
+    let original = &original[..original.floor_char_boundary(40)];
     format!(".duet-partial-{pid}-{nanos}-{counter}-{original}")
 }
 
@@ -4004,7 +4040,7 @@ async fn apply_create_dir_conflict_resolution(
             ))
         }
         ConflictPolicy::Overwrite => {
-            replacing(ctx, dest, |occupied| async move {
+            replacing(ctx, step_index, dest, |occupied| async move {
                 if occupied {
                     ctx.fs.remove(dest, RemoveKind::File).await?;
                 }
@@ -4213,10 +4249,29 @@ async fn replace_rename(
     dest: &VPath,
     staged: bool,
 ) -> Result<StepAttempt> {
+    let (attempt, _) = replace_and_say_how(ctx, step_index, from, dest, staged).await?;
+    Ok(attempt)
+}
+
+/// [`replace_rename`], and whether `from` was simply renamed over what was at
+/// `dest`: if both were names of one file, that did nothing (`rename(2)`), and
+/// `from` is still there.
+async fn replace_and_say_how(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    from: &VPath,
+    dest: &VPath,
+    staged: bool,
+) -> Result<(StepAttempt, bool)> {
     for _ in 0..REPLACE_ROUNDS {
         let turn = replace_turn(ctx, dest).await?;
         if let Some(own) = owned_under(ctx, dest, &turn).await? {
             return Err(own_output_conflict(dest, &own));
+        }
+        if !matches!(turn, Turn::Vacant)
+            && let Some(refused) = not_given_up(ctx, step_index, dest).await
+        {
+            return Ok((refused, false));
         }
         let flags = match &turn {
             Turn::Vacant => RenameFlags::NO_REPLACE,
@@ -4228,7 +4283,7 @@ async fn replace_rename(
                     && !ctx.own.no_exchange.lock().unwrap().contains(&entry.key.0) =>
             {
                 match exchange_in(ctx, step_index, from, dest, entry.key).await? {
-                    Some(attempt) => return Ok(attempt),
+                    Some(attempt) => return Ok((attempt, false)),
                     // What came out was not what the turn was taken for:
                     // it is back, look again.
                     None => continue,
@@ -4246,12 +4301,13 @@ async fn replace_rename(
         {
             Ok(()) if !staged && flags.is_empty() => {
                 let numbers_tell = matches!(turn, Turn::Entry(_));
-                return Ok(match did_not_move(ctx, from, dest, numbers_tell).await {
+                let attempt = match did_not_move(ctx, from, dest, numbers_tell).await {
                     Some(why) => skip_attempt(dest, why),
                     None => StepAttempt::Done(StepOutcome::Succeeded),
-                });
+                };
+                return Ok((attempt, true));
             }
-            Ok(()) => return Ok(StepAttempt::Done(StepOutcome::Succeeded)),
+            Ok(()) => return Ok((StepAttempt::Done(StepOutcome::Succeeded), flags.is_empty())),
             Err(e) if flags == RenameFlags::NO_REPLACE && e.kind() == ErrorKind::Conflict => {}
             Err(e) => return Err(e),
         }
@@ -4962,16 +5018,31 @@ where
                 .with_path(dest.clone()),
         ));
     };
-    make(partial.clone()).await?;
+    // (Not in the name of the scratch file, which the user never asked for.)
+    let made = make(partial.clone()).await;
+    made.map_err(|e| Box::new((*e).with_path(dest.clone())))?;
     // Crash point: the link has the scratch name, `dest` is as it was.
     duet_vfs::failpoint::hit("link.replace.staged", u64::from(step_index));
-    let attempt = replace_rename(ctx, step_index, &partial, dest, true).await?;
-    if !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
+    let replaced = replace_and_say_how(ctx, step_index, &partial, dest, true).await;
+    let (attempt, renamed_over) = match replaced {
+        // The kernel names the scratch file, and only says "is a directory".
+        Err(_) if ctx.fs.stat(dest, false).await.is_ok_and(|it| it.is_dir()) => {
+            let message = format!(
+                "{dest} is a folder, and a file does not replace one; it was left as it is"
+            );
+            return Err(Box::new(
+                VfsError::new(ErrorKind::Conflict, message).with_path(dest.clone()),
+            ));
+        }
+        replaced => replaced?,
+    };
+    if !renamed_over || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
         return Ok(attempt);
     }
     // A rename of one name of a file over another one of it succeeds and does
     // nothing (`rename(2)`): the scratch name is still there then. Where files
-    // have numbers such a `dest` was refused before.
+    // have numbers such a `dest` was refused before. (After a swap the name was
+    // free, and what has it now is somebody else's.)
     match ctx.fs.remove(&partial, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&partial, false).await.is_ok() => {
             Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
@@ -12973,6 +13044,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_entry_with_the_longest_name_is_replaced() {
         for name in ["n".repeat(255), "\u{e4}".repeat(127)] {
+            assert!(partial_file_name(&name).len() <= 143 - 48);
             for kind in 0..4 {
                 let (src, dst, state) = (
                     TempDir::new().unwrap(),

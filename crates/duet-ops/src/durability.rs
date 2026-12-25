@@ -1190,13 +1190,7 @@ impl Folders {
     /// to one flush, and not to the next).
     async fn confirm(&self, fs: &dyn FileSystem, at: &VPath) -> Result<()> {
         let drive = fs.device_of(at).await?.dev;
-        let has_failed = {
-            let failed = self.failed.lock().unwrap();
-            failed.contains(&None)
-                || failed.contains(&drive)
-                || drive.is_none() && !failed.is_empty()
-        };
-        if has_failed {
+        if self.has_failed(drive) {
             return Err(Box::new(
                 VfsError::new(ErrorKind::Fatal, "an earlier write to this drive failed")
                     .with_path(at.clone()),
@@ -1211,6 +1205,53 @@ impl Folders {
             }
         }
         fs.confirm_flushed(at).await
+    }
+
+    fn has_failed(&self, drive: Option<u64>) -> bool {
+        let failed = self.failed.lock().unwrap();
+        failed.contains(&None) || failed.contains(&drive) || drive.is_none() && !failed.is_empty()
+    }
+
+    /// Whether something new at `at` would likely not be kept, because a flush
+    /// of this run has failed on that drive: what is there already must then
+    /// not be given up for it.
+    pub(crate) async fn is_in_vain(
+        &self,
+        fs: &dyn FileSystem,
+        plan: &crate::plan::Plan,
+        at: &VPath,
+    ) -> bool {
+        if self.failed.lock().unwrap().is_empty() {
+            return false;
+        }
+        let Some(dir) = at.parent() else {
+            return false;
+        };
+        let drive = fs.device_of(&dir).await.ok().and_then(|on| on.dev);
+        if !self.has_failed(drive) {
+            return false;
+        }
+        if !fs.entry_is_only_a_name(&dir).await {
+            return true;
+        }
+        // Another flush can succeed there. But a folder above that is not on
+        // disk by now never will be for this run ([`Folders::confirm`]).
+        let Ok(folders) = folders_above(fs, plan, at).await else {
+            return true;
+        };
+        for folder in folders {
+            let known = folder
+                .parent()
+                .and_then(|parent| self.parents.lock().unwrap().get(&parent).map(Arc::clone));
+            let is_named = match known {
+                Some(known) => known.lock().await.named.contains(&folder),
+                None => false,
+            };
+            if !is_named {
+                return true;
+            }
+        }
+        false
     }
 
     /// What the flushes of something this run published at `at` said. `on`:
@@ -2815,6 +2856,40 @@ mod tests {
         assert!(answers.is_none());
         assert!(started.elapsed() < SYNCFS_BUDGET_FLOOR, "{started:?}");
         assert!(fs.synced.lock().unwrap().is_empty());
+    }
+
+    /// Where an entry is only a name another flush can succeed after one has
+    /// failed, unless a folder the job made is not on disk itself.
+    #[tokio::test]
+    async fn what_is_in_vain_after_a_failed_flush() {
+        for only_a_name in [true, false] {
+            let fs = CountingFs {
+                like_fat: !only_a_name,
+                ..CountingFs::default()
+            };
+            let at = vp("/dst/made/x");
+            let made = crate::Step::CreateDir {
+                dest: vp("/dst/made"),
+                mode: None,
+            };
+            let to = vp("/dst/made");
+            let plan = crate::Plan::new(vec![made], crate::PlanOptions::default())
+                .with_roots(crate::plan::roots_of(&[], Some(&to)));
+            let folders = Folders::of(&plan);
+            assert!(!folders.is_in_vain(&fs, &plan, &at).await);
+            let e = Err(Box::new(VfsError::new(ErrorKind::Fatal, "failed")));
+            folders.published(&fs, &vp("/dst/made/y"), None, &e).await;
+            assert!(folders.is_in_vain(&fs, &plan, &at).await);
+            folders.is_named(vp("/dst/made")).await;
+            assert_eq!(folders.is_in_vain(&fs, &plan, &at).await, !only_a_name);
+            // What only concerns that entry says nothing of the drive.
+            let folders = Folders::of(&plan);
+            let gone = Err(Box::new(VfsError::new(ErrorKind::NotFound, "gone")));
+            folders
+                .published(&fs, &vp("/dst/made/y"), None, &gone)
+                .await;
+            assert!(!folders.is_in_vain(&fs, &plan, &at).await);
+        }
     }
 
     /// Files going to other folders do not wait for a slow flush of one; two

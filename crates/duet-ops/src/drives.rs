@@ -450,6 +450,32 @@ fn has_failed(now: &Mount) -> Option<Mount> {
     has
 }
 
+/// Whether a write to `now` failed, for another reason than that it was full.
+fn is_known_broken(now: &Mount) -> bool {
+    has_failed(now).is_some_and(|known| {
+        known.dev.is_some()
+            && failed(|failed| {
+                failed
+                    .broken
+                    .iter()
+                    .any(|broken| broken.may_be(&known) && broken.dev.is_some())
+            })
+    })
+}
+
+/// Whether what is written into `folder` can be lost because a write to the drive
+/// failed before, by this job or another one, since it was mounted. Not where an
+/// entry is only a name ([`FileSystem::entry_is_only_a_name`]).
+pub(crate) async fn is_broken(fs: &dyn FileSystem, folder: &VPath) -> bool {
+    if failed(|failed| failed.broken.is_empty()) || fs.entry_is_only_a_name(folder).await {
+        return false;
+    }
+    match Mount::of(fs, folder).await {
+        Some(now) if now.dev.is_some() => is_known_broken(&now),
+        _ => false,
+    }
+}
+
 /// What a drive shows that said it is full, if that is enough room.
 pub(crate) struct ShowsRoom {
     pub(crate) bytes: u64,
@@ -483,15 +509,7 @@ pub(crate) async fn says_full(
     }
     let is_broken = match Mount::of(fs, &folder).await {
         // (One that is not known is no reason to blame this one.)
-        Some(now) if now.dev.is_some() => has_failed(&now).is_some_and(|known| {
-            known.dev.is_some()
-                && failed(|failed| {
-                    failed
-                        .broken
-                        .iter()
-                        .any(|broken| broken.may_be(&known) && broken.dev.is_some())
-                })
-        }),
+        Some(now) if now.dev.is_some() => is_known_broken(&now),
         _ => false,
     };
     // ext2 and ext4 count every file of a group whose list of used ones is

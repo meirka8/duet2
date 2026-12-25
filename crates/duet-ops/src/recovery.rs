@@ -174,7 +174,7 @@ impl std::error::Error for ResumeError {}
 
 /// [`Interrupted::prepare_resume`] for a report a test made up: nobody is kept
 /// from the journal, which is under `state_dir` if there is one.
-#[doc(hidden)]
+#[cfg(any(test, feature = "failpoints"))]
 pub async fn prepare_resume(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
@@ -995,7 +995,7 @@ async fn same_entry(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Same {
 }
 
 /// [`Interrupted::discard_orphaned_partials`], as [`prepare_resume`] is of its.
-#[doc(hidden)]
+#[cfg(any(test, feature = "failpoints"))]
 pub async fn discard_orphaned_partials(
     fs: &dyn FileSystem,
     report: &RecoveryReport,

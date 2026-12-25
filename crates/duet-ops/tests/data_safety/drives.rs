@@ -17,8 +17,8 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use duet_ops::{
-    CancelToken, ConflictPolicy, ExecutionControl, JobEvent, JobId, JobKind, JobReport, Journal,
-    JournalRecord, Plan, PlanOptions, plan_copy, plan_from_report, plan_move,
+    CancelToken, ConflictPolicy, Durability, ExecutionControl, JobEvent, JobId, JobKind, JobReport,
+    Journal, JournalRecord, Plan, PlanOptions, plan_copy, plan_from_report, plan_move,
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
@@ -352,11 +352,16 @@ impl FileSystem for DriveFs {
         LocalFs.rename(from, to, flags).await
     }
     async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
-        self.room(To::Link, dest)?;
+        // (Like the kernel, which first looks whether the name is taken.)
+        if LocalFs.stat(dest, false).await.is_err() {
+            self.room(To::Link, dest)?;
+        }
         LocalFs.link(source, dest).await
     }
     async fn symlink(&self, target: &str, link_path: &VPath) -> VfsResult<()> {
-        self.room(To::Symlink, link_path)?;
+        if LocalFs.stat(link_path, false).await.is_err() {
+            self.room(To::Symlink, link_path)?;
+        }
         LocalFs.symlink(target, link_path).await
     }
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> VfsResult<()> {
@@ -1393,6 +1398,11 @@ impl Moved {
 
     /// Runs it, and nothing may be lost or left lying around.
     fn try_on(&self, drive: Drive, job: u64, to: To, again: bool) -> (JobReport, Vec<Option<u64>>) {
+        if to == To::Link {
+            // Nothing in the way: what an earlier job left there would not be
+            // replaced, and so no link be tried.
+            std::fs::remove_dir_all(real(&self.to).join("src")).unwrap();
+        }
         let plan = self.plan_with(to, drive);
         let before = self.world.capture();
         let fs = Arc::new(DriveFs::new(drive));
@@ -1409,6 +1419,7 @@ fn failed_as_a_broken_drive(to: To, (report, waited): &(JobReport, Vec<Option<u6
     assert!(waited.is_empty(), "{to:?}: {waited:?}");
     let told = |failure: &&duet_ops::StepFailure| {
         failure.message.contains("shows 40.0 MB free") && failure.message.contains("Unmount it")
+            || failure.message.starts_with(NOT_REPLACED)
     };
     assert!(report.errors.iter().any(|e| told(&e)), "{to:?}: {report:?}");
 }
@@ -1547,9 +1558,11 @@ fn files_that_links_cannot_replace_stay() {
             let (from, to_folder, cancel) = ([vp(&src)], vp(&into), CancelToken::new());
             let plan = plan_copy(&sound, &from, &to_folder, options, &cancel);
             let plan = block_on(plan).unwrap();
-            // Of the names of one file the first is copied, not linked.
+            // Of the names of one file the first is copied, not linked. (Not to a
+            // drive that is known to have failed.)
             let copied = |name: &Path| {
                 to == To::Link
+                    && !known
                     && plan.steps.iter().any(
                         |step| matches!(step, duet_ops::Step::CopyFile { dest, .. } if *dest == vp(name)),
                     )
@@ -1570,8 +1583,210 @@ fn files_that_links_cannot_replace_stay() {
                 assert_eq!(now, old.as_bytes(), "{what}");
             }
             assert!(world.capture().partials().is_empty(), "{what}");
+            // The user's files are named, not those of Duet.
+            let scratch = report.errors.iter().any(|e| e.message.contains(".duet-"));
+            assert!(to == To::Rename || !scratch, "{what}");
         }
     }
+}
+
+/// Forty files of the user's below `into` that a job of `kind` replaces with
+/// what is in `src`.
+fn forty_replaced(world: &World, kind: &str, mounted: u64, options: PlanOptions) -> Plan {
+    let src = world.root.join("src");
+    let into = world.far().join(MARKER);
+    write_file(&src.join("a first"), b"one content");
+    for i in 0..40u64 {
+        let name = src.join(format!("n{i:02}"));
+        match (kind.ends_with("links"), i % 2) {
+            (true, 0) => std::os::unix::fs::symlink("x", &name).unwrap(),
+            (true, _) => std::fs::hard_link(src.join("a first"), &name).unwrap(),
+            _ => write_file(&name, &crate::harness::pattern(i, 30_000)),
+        }
+        let old = format!("the user's file {i}");
+        write_file(&into.join(format!("src/n{i:02}")), old.as_bytes());
+    }
+    let sound = DriveFs::new(Drive::sound(mounted));
+    let (from, to, cancel) = ([vp(&src)], vp(&into), CancelToken::new());
+    let plan = match kind.starts_with("move") {
+        true => block_on(plan_move(&sound, &from, &to, options, &cancel)),
+        false => block_on(plan_copy(&sound, &from, &to, options, &cancel)),
+    };
+    plan.unwrap()
+}
+
+/// How many of the forty old files are there, and how many are gone with
+/// nothing in their place.
+fn old_and_gone(world: &World) -> (usize, usize) {
+    let (mut old, mut gone) = (0, 0);
+    for i in 0..40 {
+        let at = world.far().join(MARKER).join(format!("src/n{i:02}"));
+        match std::fs::read(&at) {
+            Ok(now) if now == format!("the user's file {i}").as_bytes() => old += 1,
+            _ if at.symlink_metadata().is_err() => gone += 1,
+            _ => {}
+        }
+    }
+    (old, gone)
+}
+
+const NOT_REPLACED: &str = "not replaced, and what was there is still there";
+
+/// The steps refused because a write failed before; all in the same words.
+fn refused(report: &JobReport) -> usize {
+    let refused = report
+        .errors
+        .iter()
+        .filter(|e| e.message.starts_with(NOT_REPLACED));
+    let words: Vec<&str> = refused.map(|e| e.message.as_str()).collect();
+    assert!(words.windows(2).all(|two| two[0] == two[1]), "{words:?}");
+    words.len()
+}
+
+/// One flush of the drive fails while files are being replaced: from then on
+/// none is given up any more. What is gone is what had been replaced already
+/// and was still to be flushed: a job that flushes file by file has at most
+/// one of those per copy made at once.
+#[test]
+fn after_a_failed_flush_nothing_more_is_replaced() {
+    let mut mounted = 700_000;
+    for kind in ["copy", "move", "copied links", "move links"] {
+        for at_once in [1, 4] {
+            for failing in [1, 5, 8, 20, 41] {
+                mounted += 1;
+                let world = World::with_second_device();
+                let options = PlanOptions {
+                    default_conflict: ConflictPolicy::Overwrite,
+                    durability: Durability::PerFile,
+                    ..PlanOptions::default()
+                };
+                let plan = forty_replaced(&world, kind, mounted, options);
+                let drive = Drive {
+                    failing: Some(failing),
+                    ..Drive::sound(mounted)
+                };
+                let fs = Arc::new(DriveFs::new(drive));
+                let job = match kind.starts_with("move") {
+                    true => JobKind::Move,
+                    false => JobKind::Copy,
+                };
+                let report = run_job(fs.clone(), &world.state, JOB, job, plan, at_once);
+                let failed = fs.faults.failed.load(Ordering::SeqCst);
+                let (old, gone) = old_and_gone(&world);
+                let what = format!("{kind} {at_once} {failing}: {old} {gone} {report:?}");
+                // (Links of a copy are flushed together, at its end.)
+                assert!(failed || kind == "copied links" && failing == 41, "{what}");
+                assert!(gone <= at_once, "{what}");
+                if !kind.ends_with("links") {
+                    assert!(old > 10 && refused(&report) + at_once >= old, "{what}");
+                } else if failing == 1 {
+                    assert_eq!(old, 40, "{what}");
+                }
+                assert!(refused(&report) <= old, "{what}");
+                assert!(world.capture().partials().is_empty(), "{what}");
+                assert!(fs.gone_too_late.lock().unwrap().is_empty(), "{what}");
+            }
+        }
+    }
+}
+
+/// The same for copies that are flushed many at once, as they are by default:
+/// if their content cannot be flushed, none has replaced anything.
+#[test]
+fn a_window_whose_content_was_not_flushed_replaces_nothing() {
+    for (failing, at_once) in [(1, 1), (5, 1), (20, 4), (40, 4)] {
+        let world = World::with_second_device();
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let plan = forty_replaced(&world, "copy", 710_000 + failing, options);
+        let drive = Drive {
+            failing: Some(failing),
+            ..Drive::sound(710_000 + failing)
+        };
+        let fs = Arc::new(DriveFs::new(drive));
+        let report = run_job(fs, &world.state, JOB, JobKind::Copy, plan, at_once);
+        assert_eq!(old_and_gone(&world), (40, 0), "{report:?}");
+        assert!(refused(&report) >= 39, "{report:?}");
+        assert!(world.capture().partials().is_empty(), "{report:?}");
+    }
+}
+
+/// Nor is a file given up for a folder.
+#[test]
+fn a_file_stays_where_a_folder_should_go_after_a_failed_write() {
+    let moved = Moved::new();
+    let sound = Drive::sound(730_000);
+    let broken = Drive {
+        failing: Some(1),
+        ..sound
+    };
+    let fs = Arc::new(DriveFs::new(broken));
+    let state = &moved.world.state;
+    run_job(fs, state, 710, JobKind::Move, moved.plan(broken), 1);
+
+    let world = World::with_second_device();
+    let at = world.far().join(MARKER).join("a folder");
+    write_file(&at, b"the user's");
+    let made = duet_ops::Step::CreateDir {
+        dest: vp(&at),
+        mode: None,
+    };
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let plan = Plan::new(vec![made], options);
+    let fs = Arc::new(DriveFs::new(sound));
+    let report = run_job(fs, &world.state, JOB, JobKind::Copy, plan, 1);
+    assert_eq!(refused(&report), 1, "{report:?}");
+    assert_eq!(std::fs::read(&at).unwrap(), b"the user's");
+}
+
+/// A job after the one whose write failed gives nothing up either, until the
+/// drive was mounted again. What is new is copied all the same.
+#[test]
+fn a_later_job_replaces_nothing_until_the_drive_is_mounted_again() {
+    let world = World::with_second_device();
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let plan = forty_replaced(&world, "copy", 720_000, options);
+    let sound = Drive::sound(720_000);
+    let moved = Moved::new();
+    let broken = Drive {
+        failing: Some(1),
+        ..sound
+    };
+    let fs = Arc::new(DriveFs::new(broken));
+    run_job(
+        fs,
+        &moved.world.state,
+        710,
+        JobKind::Move,
+        moved.plan(broken),
+        1,
+    );
+
+    let run = |job, drive, plan: &Plan| {
+        let fs = Arc::new(DriveFs::new(drive));
+        run_job(fs, &world.state, job, JobKind::Copy, plan.clone(), 4)
+    };
+    let report = run(JOB, sound, &plan);
+    assert_eq!(old_and_gone(&world), (40, 0), "{report:?}");
+    assert_eq!(refused(&report), 40, "{report:?}");
+    assert_eq!(report.errors.len(), 40, "{report:?}");
+    assert!(report.skipped.is_empty(), "{report:?}");
+    let new = world.far().join(MARKER).join("src/a first");
+    assert_eq!(std::fs::read(new).unwrap(), b"one content");
+
+    let options = plan.options;
+    let again = forty_replaced(&world, "copy", 720_001, options);
+    let report = run(RESUME_JOB, sound.mounted_again(), &again);
+    assert_eq!(old_and_gone(&world), (0, 0), "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
 }
 
 /// Such a drive may not let go of what was staged on it: nothing waits, and what
@@ -1614,7 +1829,8 @@ fn a_copy_that_a_broken_drive_keeps_is_named_by_the_job_that_does_not_wait() {
             // (One that had its real name already is looked at by the user.)
             if !says.contains("What was under that name is now called") {
                 assert!(says.contains("still there"), "{what}");
-                assert!(says.contains("Unmount it"), "{what}");
+                let is_refused = says.starts_with(NOT_REPLACED);
+                assert!(is_refused || says.contains("Unmount it"), "{what}");
                 named += 1;
             }
         }
