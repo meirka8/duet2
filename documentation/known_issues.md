@@ -2131,6 +2131,32 @@ listings add at planning; forward `confined` through the test wrappers.
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
 
+## T-6.1.6: what the disc image and Debian package backends do not do
+
+**Found during:** T-6.1.6, first half (branch `feature/phase-6-containers`,
+2026-12-25, Phase 6 plan B9). rpm and cab are the second half.
+
+- **Opening a large `.deb` takes as long as unpacking it once.** The files
+  are in a compressed tar, which has no table of contents. A package with an
+  uncompressed one (`dpkg-deb -Znone`) is listed without being read whole.
+- **A `.deb` whose `data.tar` or `control.tar` is compressed with `.lzma`**
+  (dpkg wrote these until about 2011) does not open: it is said to have no
+  `data.tar`.
+- **Discs with only a UDF file system do not open** (most DVD and Blu-ray
+  images, Windows installation images). The message says so. Where a disc
+  has both file systems, the ISO 9660 one is shown, even if it holds fewer
+  files, unless it is empty or only has a `README.TXT`.
+- **Raw CD images** (2352-byte sectors, `.bin`), a second session of a
+  multi-session disc and the boot image of a bootable one are not shown.
+- **Files compressed with zisofs, stored interleaved, or on another disc of
+  a set are listed but do not open.** The message names the reason.
+- **An image that is cut short** (a download that did not finish) does not
+  open at all if a file reaches past its end.
+- **Names without Rock Ridge or Joliet** are shown as they are stored,
+  mostly in capitals, without the version (`;1`).
+- **A folder that is in an image twice is shown once,** the second one is
+  counted as left out. That is what ends a folder that contains itself.
+
 ## T-6.1.5 (read): what the 7z backend does not do yet
 
 **Found during:** T-6.1.5 read part, 7z half (branch

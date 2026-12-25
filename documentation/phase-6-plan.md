@@ -22,8 +22,8 @@ Formats live in a new `crates/duet-archive` (ADR-008), registered through a
 zip (`zip`, UTF-8 flag → 0x7075 → UTF-8 heuristic → CP437); tar (`tar`); gz
 (`flate2`, zran checkpoints via `libz-rs-sys` if `inflatePrime` exists, else
 spill cache); bz2 (`bzip2` + `libbz2-rs-sys`); xz (`lzma-rust2`, own block
-index); zstd (`zstd`, frame seek points); 7z (`sevenz-rust2`); iso (`cdfs`, no
-UDF); deb (`ar`, synthetic `control/` `data/`); rpm (hand-written lead/header +
+index); zstd (`zstd`, frame seek points); 7z (`sevenz-rust2`); iso (own
+parser, no UDF); deb (`ar`, synthetic `control/` `data/`); rpm (hand-written lead/header +
 newc cpio); cab (`cab`, `lzxd`). Session password cache with `zeroize`.
 
 ## Branches (each off main, one PR)
