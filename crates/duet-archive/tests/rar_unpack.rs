@@ -941,6 +941,25 @@ async fn a_program_that_broke_off_once() {
     }
 }
 
+/// Two accidents are not one mistake, if it went well in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn accidents_far_apart() {
+    const LEN: usize = 1_500_000;
+    let alone = rar5(&[toy5("f0", PACKED, 0, LEN)]);
+    for (bytes, past, seed) in [(toys(3, LEN), "f2", 2), (alone, "f0", 0)] {
+        let raw = Raw::new(&bytes, no_spills(with(vec![own("do:toy")]))).await;
+        for _ in 0..3 {
+            let mut r = raw.open("f0").await.unwrap();
+            r.read_exact(&mut [0; 10]).await.unwrap();
+            let (pid, _) = child("do:toy").unwrap();
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+            let e = r.read_to_end(&mut Vec::new()).await.unwrap_err();
+            assert_eq!(VfsError::from_io(e).kind(), ErrorKind::Retryable);
+            assert!(raw.read(past).await.unwrap() == stretch(seed, 0, LEN));
+        }
+    }
+}
+
 const FOREVER: Duration = Duration::from_secs(100_000);
 
 /// A program that hangs costs its time twice, not six times for each file.

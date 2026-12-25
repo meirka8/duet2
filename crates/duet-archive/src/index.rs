@@ -779,6 +779,12 @@ impl<L> IndexBuilder<L> {
         Ok(())
     }
 
+    /// What [`Self::hold`] and [`Self::hold_more`] charge now.
+    #[doc(hidden)]
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
     fn settle(&mut self) -> Result<()> {
         let all = self.held.saturating_add(self.grown);
         self.charge.set(all).map_err(no_memory)

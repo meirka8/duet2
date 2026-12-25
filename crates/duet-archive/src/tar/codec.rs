@@ -39,6 +39,10 @@ pub enum Codec {
     Bzip2,
     Xz,
     Zstd,
+    /// Not a tar's: a folder of a cabinet, whose files are read by the same
+    /// streams.
+    #[cfg(feature = "cab")]
+    Cabinet(crate::cab::Folder),
 }
 
 impl Codec {
@@ -69,6 +73,8 @@ impl Codec {
             Codec::Bzip2 => "bzip2",
             Codec::Xz => "xz",
             Codec::Zstd => "zstd",
+            #[cfg(feature = "cab")]
+            Codec::Cabinet(_) => "cabinet",
         }
     }
 }
@@ -158,7 +164,7 @@ pub struct Window {
     pub len: u64,
     /// Tells the streams of one container apart (see
     /// [`SeekShared::member_key`]).
-    pub stream: u8,
+    pub stream: u16,
 }
 
 /// `window` of `inner` as a reader of its own.
@@ -235,6 +241,20 @@ impl SeekShared {
         }
     }
 
+    /// What one made by [`Self::solid`] takes, with its `Arc`.
+    #[cfg(feature = "cab")]
+    pub(crate) const SOLID_BYTES: u64 =
+        (size_of::<Self>() + 4 * size_of::<Checkpoint>() + 16) as u64;
+
+    /// For a stream whose index is known without reading it: it can only be
+    /// decoded from its start.
+    #[cfg(feature = "cab")]
+    pub(crate) fn solid(window: Window, codec: Codec, total_out: u64) -> Self {
+        let shared = Self::within(window);
+        shared.set(Recorder::default().finish(codec, total_out));
+        shared
+    }
+
     /// For members that are bytes of the container as they are.
     pub(crate) fn plain(size: u64) -> Self {
         let shared = Self::default();
@@ -248,9 +268,9 @@ impl SeekShared {
 
     /// What the mount's spill cache calls the member at `offset` of this
     /// stream: another stream of the container has members at the same
-    /// offsets. (No stream reaches 2^56 bytes.)
+    /// offsets. (No stream reaches 2^48 bytes.)
     pub(crate) fn member_key(&self, offset: u64) -> u64 {
-        offset | u64::from(self.window.map_or(0, |w| w.stream)) << 56
+        offset | u64::from(self.window.map_or(0, |w| w.stream)) << 48
     }
 
     pub(crate) fn set(&self, index: SeekIndex) {
@@ -648,6 +668,13 @@ pub fn reader(
             super::xz::Xz::resume(InBuf::new(input, cp.input), &cp.restart)
                 .with_budget(budget, caller),
         )),
+        #[cfg(feature = "cab")]
+        Codec::Cabinet(folder) => Ok(Box::new(crate::cab::Unpack::new(
+            InBuf::new(input, cp.input),
+            folder,
+            budget,
+            caller,
+        )?)),
         #[allow(unreachable_patterns)]
         other => Err(unsupported(other)),
     }

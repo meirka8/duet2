@@ -59,6 +59,10 @@ pub enum NameEncoding {
     /// decodes, so no member is lost to its encoding; a name in another
     /// 8-bit code page shows up mis-decoded rather than not at all.
     Utf8OrCp437,
+    /// UTF-8 when valid, else Windows-1252: formats of Windows, whose tools
+    /// write names in the system's own ("ANSI") code page. Every byte string
+    /// decodes, as above.
+    Utf8OrWindows1252,
 }
 
 /// How a format's member names are spelled.
@@ -309,6 +313,10 @@ pub fn decode_name(raw: &[u8], encoding: NameEncoding) -> Result<String, RejectR
             Ok(s) => Ok(s.to_owned()),
             Err(_) => Ok(cp437(raw)),
         },
+        NameEncoding::Utf8OrWindows1252 => match std::str::from_utf8(raw) {
+            Ok(s) => Ok(s.to_string()),
+            Err(_) => Ok(raw.iter().map(|&b| windows_1252(b)).collect()),
+        },
     }
 }
 
@@ -359,6 +367,22 @@ const CP437_HIGH: [char; 128] = [
     'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', //
     '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
 ];
+
+fn windows_1252(byte: u8) -> char {
+    // As Latin-1 but for these; the five it lacks stay control characters,
+    // as Windows has them.
+    const FROM_0X80: [char; 32] = [
+        '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}',
+        '\u{8f}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}',
+        '\u{2014}', '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}',
+        '\u{178}',
+    ];
+    match byte {
+        0x80..=0x9f => FROM_0X80[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
 
 fn cp437(raw: &[u8]) -> String {
     raw.iter()
@@ -478,10 +502,17 @@ mod tests {
             decode_name("é".as_bytes(), NameEncoding::Utf8OrCp437).unwrap(),
             "é"
         );
-        // A CP437 byte never decodes to a separator.
+        let windows = |raw: &[u8]| decode_name(raw, NameEncoding::Utf8OrWindows1252).unwrap();
+        assert_eq!(windows(b"\x80 M\xfcller\x99.txt"), "€ Müller™.txt");
+        assert_eq!(windows("Müller".as_bytes()), "Müller");
+        // Such a byte never decodes to a separator.
         for b in 0x80..=0xffu8 {
-            let s = decode_name(&[b], NameEncoding::Cp437).unwrap();
-            assert!(!s.contains('/') && !s.contains('\\') && !s.contains('\0'));
+            for s in [
+                decode_name(&[b], NameEncoding::Cp437).unwrap(),
+                windows(&[b]),
+            ] {
+                assert!(!s.contains('/') && !s.contains('\\') && !s.contains('\0'));
+            }
         }
     }
 

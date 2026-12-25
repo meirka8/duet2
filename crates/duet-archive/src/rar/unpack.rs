@@ -624,6 +624,16 @@ impl Packed {
         Some(self.changed().unwrap_or(error))
     }
 
+    /// Everything up to `end` of the part could be had: what may have been an
+    /// accident was one, and the next is not the second at that place.
+    fn went_well(&self, end: u64) {
+        let (key, here) = (self.key(), (self.part_number(), end));
+        let mut known = self.known();
+        if known.passing.get(&key).is_some_and(|d| d.from <= here) {
+            known.passing.remove(&key);
+        }
+    }
+
     /// Why the archive is not to be blamed: it is not the one that was
     /// opened, or cannot be reached.
     fn changed(&self) -> Option<io::Error> {
@@ -798,6 +808,7 @@ impl Unpack for Packed {
             let keep = |r| run::park(self.shared.id, r, self.in_order());
             match result {
                 Ok(data) => {
+                    self.went_well(at + len as u64);
                     let ticket = keep(r);
                     // At its end it is the next member's.
                     if at + (len as u64) < self.part.size {
