@@ -89,7 +89,7 @@ use crate::conflict::ConflictResolver;
 use crate::event::JobEvent;
 use crate::executor::{ExecutionControl, execute};
 use crate::job::{Job, JobId, JobKind, JobOutcome, JobReport, JobState, StepFailure};
-use crate::journal::{Journal, RecoveryReport};
+use crate::journal::{Interrupted, Journal};
 use crate::plan::Plan;
 
 /// Why a [`QueueManager`] operation couldn't be carried out.
@@ -129,20 +129,19 @@ struct JobEntry {
 }
 
 /// An interrupted job whose journal is closed once the job that goes on with it
-/// has one of its own.
+/// has one of its own. Until then that journal is held, so that no other Duet
+/// goes on with it as well; dropped, it is there to be offered again.
 struct TakenOver {
-    report: RecoveryReport,
+    interrupted: Interrupted,
     closed: oneshot::Sender<duet_types::Result<()>>,
 }
 
 impl TakenOver {
     /// (Not waited for: after a crash meanwhile the look at the journals leaves
     /// out the one that the other names, [`Plan::goes_on_with`].)
-    fn close(self, state_dir: PathBuf) {
+    fn close(self) {
         tokio::task::spawn_blocking(move || {
-            let journal = Journal::open(self.report.job_id, &state_dir);
-            let closed = journal.and_then(|journal| journal.resolve(&self.report, "resumed"));
-            let _ = self.closed.send(closed);
+            let _ = self.closed.send(self.interrupted.resolve("resumed"));
         });
     }
 }
@@ -259,7 +258,7 @@ impl QueueManager {
     }
 
     /// [`Self::enqueue`] for what is left of an interrupted job, `plan` being
-    /// [`crate::prepare_resume`]'s. The journal of `interrupted`, in the same
+    /// [`Interrupted::prepare_resume`]'s. The journal of `interrupted`, in the same
     /// `state_dir`, is closed ([`Journal::resolve`]) as soon as the new job is in
     /// a journal of its own, and not before: a job that never begins (cancelled
     /// while it waits, Duet closed) leaves the interrupted one to be offered
@@ -270,7 +269,7 @@ impl QueueManager {
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_resumed(
         &self,
-        interrupted: RecoveryReport,
+        interrupted: Interrupted,
         mut plan: Plan,
         priority: i32,
         fs: Arc<dyn FileSystem>,
@@ -279,9 +278,9 @@ impl QueueManager {
         resolver: Option<Arc<dyn ConflictResolver>>,
     ) -> (JobId, oneshot::Receiver<duet_types::Result<()>>) {
         let (closed, answer) = oneshot::channel();
-        plan.goes_on_with = Some(interrupted.job_id);
+        plan.goes_on_with = Some(interrupted.report().job_id);
         let id = self.submit(
-            interrupted.kind,
+            interrupted.report().kind,
             plan,
             priority,
             fs,
@@ -289,7 +288,7 @@ impl QueueManager {
             concurrency,
             resolver,
             Some(TakenOver {
-                report: interrupted,
+                interrupted,
                 closed,
             }),
         );
@@ -449,7 +448,10 @@ impl QueueManager {
         let entry = state.jobs.get_mut(&id).ok_or(QueueError::NotFound(id))?;
         match &entry.job.state {
             JobState::Queued => {
-                entry.taken_over = None;
+                if let Some(taken_over) = entry.taken_over.take() {
+                    // It closes a file, and this can be the UI's thread.
+                    self.runtime.spawn_blocking(move || drop(taken_over));
+                }
                 let now = Timestamp::from(std::time::SystemTime::now());
                 let report = JobReport {
                     started_at: None,
@@ -643,7 +645,12 @@ fn spawn_job(
         // Opening the journal creates directories and fsyncs: blocking
         // I/O, kept off whatever thread started the job.
         let of_the_new = state_dir.clone();
-        let opened = tokio::task::spawn_blocking(move || Journal::create(id, &of_the_new))
+        // A job that goes on with another has the higher number, also if the clock
+        // was set back since: that is how a journal that cannot be read is known
+        // not to be of one (`JournalReader::look`).
+        let after = |job: JobId| JobId(id.0.max(job.0.saturating_add(1)));
+        let first = plan.goes_on_with.map_or(id, after);
+        let opened = tokio::task::spawn_blocking(move || Journal::create(first, &of_the_new))
             .await
             .map_err(|e| e.to_string())
             .and_then(|opened| opened.map_err(|e| e.to_string()));
@@ -675,7 +682,7 @@ fn spawn_job(
             if matches!(event, JobEvent::Started { .. })
                 && let Some(taken_over) = taken_over.take()
             {
-                taken_over.close(state_dir.clone());
+                taken_over.close();
             }
             apply_event(&state, id, &event);
             let _ = events.send(event);
@@ -976,7 +983,7 @@ mod tests {
     /// journal of its own; one that never begins leaves it to be offered again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_interrupted_job_is_offered_until_its_resume_has_begun() {
-        use crate::journal::{JournalReader, JournalRecord};
+        use crate::journal::{JournalReader, NotTaken};
         let root = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
         let fs = slow_fs(Duration::from_millis(300));
@@ -984,26 +991,18 @@ mod tests {
         let dst = root.path().join("dst");
         std::fs::create_dir(&dst).unwrap();
         let plan = small_copy_plan(&*fs, &src, &dst).await;
-        let began = JournalRecord::JobStarted {
-            job_id: JobId(1),
-            started_at: Timestamp::from(std::time::SystemTime::now()),
-            plan: plan.clone(),
-            kind: JobKind::Copy,
-        };
-        let mut journal = Journal::open(JobId(1), state.path()).unwrap();
-        journal.append(&began).unwrap();
+        let take = interrupted_in(state.path(), plan.clone());
         let reports = || JournalReader::scan(state.path()).unwrap();
         let offered = || {
             let mut reports = reports().into_iter();
             reports.any(|report| report.job_id == JobId(1) && report.needs_attention())
         };
-        let interrupted = reports().remove(0);
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let queue = QueueManager::new(1, tx);
         let resume = |concurrency| {
             queue.enqueue_resumed(
-                interrupted.clone(),
+                take(),
                 plan.clone(),
                 0,
                 Arc::clone(&fs),
@@ -1026,7 +1025,13 @@ mod tests {
         let (waiting, closed) = resume(1);
         while !matches!(rx.recv().await.unwrap(), JobEvent::Started { job_id } if job_id == other) {
         }
-        assert!(offered(), "it only waits");
+        let used = || {
+            matches!(
+                Interrupted::take(JobId(1), state.path()),
+                Err(NotTaken::InUse)
+            )
+        };
+        assert!(used() && !offered(), "it waits, and nobody else goes on");
         queue.cancel(waiting).unwrap();
         closed.await.unwrap_err();
         assert!(offered(), "it never began");
@@ -1039,10 +1044,6 @@ mod tests {
         // content over what was changed after the first resume.
         std::fs::write(state.path().join("jobs/1.journal"), open).unwrap();
         assert!(!offered());
-        assert!(
-            reports().iter().any(|report| report.job_id == resumed),
-            "it has a journal of its own"
-        );
         loop {
             if let JobEvent::Finished {
                 job_id, outcome, ..
@@ -1053,6 +1054,72 @@ mod tests {
                 break;
             }
         }
+        assert!(
+            reports().iter().any(|report| report.job_id == resumed),
+            "it has a journal of its own"
+        );
+        assert!(!offered());
+    }
+
+    /// A journal of job 1 that ends with its first record.
+    fn interrupted_in(state: &std::path::Path, plan: Plan) -> impl Fn() -> Interrupted {
+        interrupted_as(JobId(1), state, plan)
+    }
+
+    fn interrupted_as(
+        job_id: JobId,
+        state: &std::path::Path,
+        plan: Plan,
+    ) -> impl Fn() -> Interrupted {
+        let mut journal = Journal::open(job_id, state).unwrap();
+        let started_at = Timestamp::from(std::time::SystemTime::now());
+        let began = crate::journal::JournalRecord::JobStarted {
+            job_id,
+            started_at,
+            plan,
+            kind: JobKind::Copy,
+        };
+        journal.append(&began).unwrap();
+        let state = state.to_path_buf();
+        move || Interrupted::take(job_id, &state).unwrap()
+    }
+
+    /// The clock was set back since the interrupted job: the one that goes on with
+    /// it has the higher number all the same. If there is none, it does not begin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_has_a_higher_number_than_what_it_goes_on_with() {
+        let root = TempDir::new().unwrap();
+        let dest =
+            VPath::local(UnixPathBuf::new(root.path().join("new").to_str().unwrap()).unwrap());
+        let plan = Plan::new(
+            vec![crate::step::Step::CreateDir { dest, mode: None }],
+            PlanOptions::default(),
+        );
+        for number in [u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+            let state = TempDir::new().unwrap();
+            let take = interrupted_as(JobId(number), state.path(), plan.clone());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let queue = QueueManager::new(1, tx);
+            let at = state.path().to_path_buf();
+            let fs = Arc::new(LocalFs);
+            let (_, closed) = queue.enqueue_resumed(take(), plan.clone(), 0, fs, at, 1, None);
+            let closed = closed.await;
+            while !matches!(rx.recv().await.unwrap(), JobEvent::Finished { .. }) {}
+            let mut numbers: Vec<u64> = std::fs::read_dir(state.path().join("jobs"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|path| path.file_stem().unwrap().to_str().unwrap().parse().unwrap())
+                .collect();
+            numbers.sort_unstable();
+            if number == u64::MAX {
+                closed.unwrap_err();
+                assert_eq!(numbers, [number]);
+                take();
+            } else {
+                closed.unwrap().unwrap();
+                assert_eq!(numbers, [number, number + 1]);
+            }
+        }
     }
 
     /// Without a journal the new job does not begin, says so, and the
@@ -1060,26 +1127,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resume_that_gets_no_journal_leaves_the_interrupted_job() {
         let state = TempDir::new().unwrap();
+        let dest = VPath::local(UnixPathBuf::new("/nowhere").unwrap());
+        let plan = Plan::new(
+            vec![crate::step::Step::CreateDir { dest, mode: None }],
+            PlanOptions::default(),
+        );
+        let take = interrupted_in(state.path(), plan.clone());
         // No folder can be made in a file.
         let at = state.path().join("file");
         std::fs::write(&at, b"").unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let queue = QueueManager::new(1, tx);
-        let interrupted = RecoveryReport {
-            job_id: JobId(1),
-            kind: JobKind::Copy,
-            plan: Plan::new(Vec::new(), PlanOptions::default()),
-            incomplete_steps: Vec::new(),
-            orphaned_partials: Vec::new(),
-            withdrawn: Vec::new(),
-            unsuccessful_steps: Vec::new(),
-            not_started_steps: Vec::new(),
-            last_outcome: None,
-        };
-        let plan = interrupted.plan.clone();
-        let (_, closed) =
-            queue.enqueue_resumed(interrupted, plan, 0, Arc::new(LocalFs), at, 1, None);
+        let (_, closed) = queue.enqueue_resumed(take(), plan, 0, Arc::new(LocalFs), at, 1, None);
         closed.await.unwrap_err();
+        take();
         assert!(matches!(
             rx.recv().await.unwrap(),
             JobEvent::Finished {

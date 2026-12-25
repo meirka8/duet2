@@ -286,7 +286,8 @@ before every removal of a source, first and last):
    now a symlink), is no failure.
    Such a drive can also say that it is full (`ENOSPC`) when it is not. If it
    shows enough bytes for the step and the copies beside it, the step fails
-   like any failed write, instead of a pause for space that would not help
+   like any failed write, instead of a pause for space that would not help. Either
+   way what it staged goes first, or is named in the report if it cannot
    (`drives::says_full`; for every kind of step, a resumed job's too). Free
    inodes are not asked for: ext2 and ext4 stop using a block group whose list
    of used inodes is damaged and count them all as used, so that a small drive,
@@ -318,6 +319,42 @@ Without a kill: `drives::a_flush_that_failed_once_keeps_every_source_until_the_d
 lets each flush of a move fail once, one after the other;
 `privileged::dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file`
 does it to real drives.
+
+## Who writes to a journal (not a step kind)
+
+An open journal is locked (`journal::lock`: an exclusive open-file-description
+lock on the file, which the kernel ends with the process), a new one as soon as
+its file is made and before anything else (one that is not empty any more by then
+is left, and the next number taken). Under it, and only
+then, the end of a journal is looked at and a torn record cut off: what another
+process is just writing looks the same. The look at the journals at the start
+takes no lock, it only asks: a job whose journal is held is not offered
+(`Scanned::running`).
+
+A resume or a discard takes the interrupted job first (`Interrupted::take`):
+its lock, then a second look at all journals, since the list the user sees is
+from when Duet started. It is refused if somebody has the job, has finished
+with it, or has gone on with it in a later one. Which job a later one goes on
+with is read from the first record alone, so also from a journal of a newer Duet
+with records this one does not know; if it cannot be told from a journal that
+cannot be read, the job is refused and that journal named
+(`NotTaken::Unclear`), unless its name is a lower number: a job that goes on with
+another always gets a higher one, also if the clock was set back
+(`queue::spawn_job`; if there is none, it does not begin). The lock is held until the
+journal is closed, through `prepare_resume` and the wait in the queue. A job
+that has ended gives its lock back before it says `Finished`, although
+something of it can live on (a call to a drive that does not answer); a record
+that still comes from there takes the lock again for as long as it is written.
+The same for a resume or discard that was given up on (`Interrupted` dropped).
+
+| Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
+|---|---|---|---|
+| Any, in a job that runs | As for the step | Until then nobody else is offered the job, goes on with it or cuts its journal; from then on it is there to be taken. | `journal_lock::a_job_of_another_process_is_its_own_until_that_dies`, `journal_lock::opening_a_journal_beside_its_writer_loses_no_record` |
+| The interrupted job is taken, and its journal not closed | Open, as it was | It is offered again, and can be taken once. Partial files that are gone already are no error. | `journal_lock::an_interrupted_job_is_taken_once`, `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun` |
+| The later job's `JobStarted` is fsync'd, the interrupted one's journal not closed | Both open, the later one names the other | Only the later one is offered, and the other is refused also to a Duet that had listed it before. | `journal_lock::a_job_another_one_went_on_with_is_not_taken`, `journal_lock::a_job_is_gone_on_with_once_when_its_resume_is_killed`, `journal_lock::a_resume_that_stands_still_keeps_both_jobs`, `journal_lock::a_job_is_not_taken_if_a_journal_that_cannot_be_read_can_go_on_with_it`, `queue::tests::a_resume_has_a_higher_number_than_what_it_goes_on_with` |
+
+Not covered: a Duet from before the lock, which neither takes nor asks for it,
+and a filesystem without locks (`documentation/known_issues.md`).
 
 ## Table coverage summary
 
@@ -543,10 +580,18 @@ was first run, and each is now pinned by the test named:
 | 56 | A drive pulled out between the listing of the folder of a rename cut short and the look at what had been set aside there: "not there" was taken for "already gone". | No loss, but a discard closed the job without a word about a file it had left there, and a resume went on. The folder is named now, and a resume keeps the job. | `source_changed::a_file_set_aside_on_a_drive_that_goes_after_the_listing_is_not_forgotten` |
 | 57 | A file in the place of a killed job's folder: that the folder "is not a folder" was taken for an error of the drive, not for a refusal. | No loss, but neither Resume nor Discard could end the job. (Safety audit.) The partial file, which is wherever the folder went, is named now, and the job can go. | `swap::a_file_in_the_place_of_a_jobs_folder_does_not_keep_the_job` |
 | 58 | A drive without a journal on which a write had failed said that it was full (`ENOSPC`) with plenty of room. | No loss: the job waited for space that nobody could free. (CI, on ext2 and on ext4 without a journal.) | `drives::a_broken_drive_that_says_it_is_full_fails_the_step_and_nothing_waits`, `drives::a_drive_that_breaks_and_then_says_it_is_full_does_not_make_the_job_wait`, `drives::a_drive_that_is_only_full_is_waited_for`, `drives::a_resume_on_a_broken_drive_that_says_it_is_full_does_not_wait` |
+| 59 | Opening a journal cut off what looked like a torn end also while its job was writing it, in this Duet or another; and a second Duet took a running job for an interrupted one. | **Records lost that had been reported as written** (31 of 73 journals under load), and one job done by two at once. (Safety audit.) | `journal_lock::*`, `journal::tests::a_late_record_waits_for_its_turn` |
+| 60 | A copy whose conflict was answered with a name that is taken as well left what it had staged, whole, in the destination; so did one whose removal of it failed once, a buffered one whose last flush failed, and a link that had to be copied, if the job was paused or cancelled at the wrong moment. | A `.duet-partial-*` as big as the file that nothing names any more. | `executor::tests::a_refused_name_leaves_no_staged_copy`, `executor::tests::a_staged_copy_that_could_not_be_removed_at_once_is_removed_later`, `executor::tests::what_a_failed_copy_replaced_is_not_taken_for_its_staged_copy`, `executor::tests::what_an_earlier_attempt_staged_is_removed_once_a_later_one_succeeds` (the link too), `executor::tests::a_buffered_commit_whose_answer_got_lost_leaves_no_staged_copy`, `local::rw::tests::a_commit_whose_flush_fails_leaves_no_staged_file` (`duet-vfs`) |
+| 61 | A failed call about something that was not there, nor the folder it would be in (the inner folder of a mark that was never made, removed over a connection that broke in that moment), was noted as the failure of an unknown drive. | **No loss; sources left for nothing**: every drive without a journal was doubted, by every job, until the next restart. The drive is now the one of the nearest folder that exists. | `second_mount::a_mark_that_fails_is_a_failure_of_its_drive_alone` |
+| 62 | A job that a newer Duet had gone on with, and been killed before closing its journal, was taken again by an older one if the later job's journal had a record the older one does not know: the whole journal counted as unreadable, with it the name of the job it goes on with. | **Work done twice**, with "overwrite" over what was changed since. | `journal_lock::a_job_is_not_taken_if_a_journal_that_cannot_be_read_can_go_on_with_it`, `journal::tests::what_a_job_goes_on_with_is_read_from_a_journal_of_a_newer_version` |
+| 63 | A new journal was locked only after its folder was flushed, and used without the lock if somebody had opened it meanwhile; and a resume that was given up on kept the job while a flush of it still waited for the drive. | **Records lost** if the other one cut what looked like a torn end (4 of 28 runs of a test); the job was refused as in use until the drive answered. (Review.) | `journal::tests::a_new_journal_that_somebody_looks_into_is_waited_for`, `journal_lock::opening_a_journal_beside_its_writer_loses_no_record`, `journal_lock::a_resume_given_up_at_a_drive_that_hangs_does_not_hold_the_job`, `journal::tests::a_note_after_a_resume_was_given_up_does_not_hold_the_job` |
+| 64 | A new journal was written to although another program had put something into it between its making and its lock. | **Journal unreadable** (the first record stuck to half a line), so that an interruption of the job could not be resumed. The job now takes the next number. (Audit.) | `journal::tests::a_new_journal_that_is_not_empty_any_more_is_left` |
+| 65 | A buffered copy whose flush was answered with "disk full" although it had got its scratch name stayed, whole, while the job waited for room, and went only when the user answered. | No loss; the disk stayed fuller by that file. | `executor::tests::no_staged_copy_fills_the_disk_while_the_job_waits_for_room` |
 
 ### What recovery does with a row's journal state
 
-The rows say what recovery *must* infer; `duet_ops::prepare_resume` is
+The rows say what recovery *must* infer;
+`duet_ops::Interrupted::prepare_resume` is
 where it now does:
 
 - **"Recovery infers success" / "treats as done"** (the after-effect
