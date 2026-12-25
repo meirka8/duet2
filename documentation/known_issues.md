@@ -2372,7 +2372,13 @@ yet, so none of this reaches a user so far.
   archive) is copied to the cache folder as a whole, once per opening.
 - **In a solid archive one file can stand in the way of all others:** if one
   is encrypted, of unknown size or needs more than 1 GiB of memory, none of
-  the compressed ones opens. Behind a damaged file none does either.
+  the compressed ones opens. Behind a damaged file none does either. If the
+  program breaks off or hangs instead, which can be an accident, that is
+  taken for damage too, for a minute; then it is tried again.
+- **Copies pile up when many files are read at once:** a compressed file
+  over 16 MiB in an ordinary archive is copied to the cache folder before it
+  waits for its turn, so there can be as many copies as readers, within the
+  room mounts may take there. (Copying to a folder reads four at a time.)
 - **`bsdtar` is not used for RAR,** though it reads some: it goes by what
   the whole file looks like most, so a disk image or zip stored inside can
   be read in the archive's place, and that cannot be turned off. Duet asks

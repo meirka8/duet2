@@ -112,6 +112,9 @@ pub(super) enum Failure {
     Gone,
     /// The program ended with this status, without having printed anything.
     Nothing(ExitStatus),
+    /// What it printed is not what the archive says, by its length or a
+    /// checksum. Another time it would be the same.
+    Wrong(io::Error),
     Failed(io::Error),
 }
 
@@ -125,12 +128,13 @@ pub(super) struct Run {
     check: Check,
     /// The program's name, for messages.
     by: &'static str,
+    bad_checksum: Option<i32>,
     charge: Charge,
     _archive: Arc<Copied>,
 }
 
-fn bad(why: String) -> Failure {
-    Failure::Failed(io::Error::new(io::ErrorKind::InvalidData, why))
+fn invalid(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
 impl Run {
@@ -149,6 +153,7 @@ impl Run {
             order,
             prints: Prints::of(program),
             by: program.name,
+            bad_checksum: program.bad_checksum,
             charge,
             _archive: archive,
         };
@@ -196,7 +201,8 @@ impl Run {
             self.finish_part(gone)?;
         }
         if self.part != part {
-            return Err(bad(format!("{} doesn\u{2019}t give it out", self.by)));
+            let why = format!("{} doesn\u{2019}t give it out", self.by);
+            return Err(Failure::Failed(invalid(why)));
         }
         self.skip(at - self.at, &mut scratch, gone)?;
         let mut data = vec![0; len];
@@ -229,7 +235,8 @@ impl Run {
         while done < buf.len() {
             let n = self.next(&mut buf[done..], gone)?;
             if n == 0 {
-                return Err(bad(format!("{} gave out less than all of it", self.by)));
+                let why = format!("{} gave out less than all of it", self.by);
+                return Err(Failure::Wrong(invalid(why)));
             }
             self.check.update(&buf[done..done + n]);
             self.at += n as u64;
@@ -268,10 +275,23 @@ impl Run {
             Some(RunError::Stopped) => Failure::Failed(abandoned()),
             // Not the archive's fault, perhaps; it may be tried again.
             Some(RunError::Silent | RunError::Killed) | None => Failure::Failed(e),
-            Some(_) => bad(format!(
-                "the archive is damaged, or {} can\u{2019}t unpack it: {e}",
-                self.by
-            )),
+            Some(why) => {
+                let e = invalid(format!(
+                    "the archive is damaged, or {} can\u{2019}t unpack it: {e}",
+                    self.by
+                ));
+                match why {
+                    // It broke off for a reason of its own, such as a drive
+                    // that cannot be read just now.
+                    RunError::TooLittle { status, .. }
+                        if !status.success()
+                            && (status.code().is_none() || status.code() != self.bad_checksum) =>
+                    {
+                        Failure::Failed(e)
+                    }
+                    _ => Failure::Wrong(e),
+                }
+            }
         }
     }
 
@@ -289,7 +309,7 @@ impl Run {
                 Err(e) => return Err(self.failure(e)),
             }
         }
-        self.check.finish().map_err(Failure::Failed)?;
+        self.check.finish().map_err(Failure::Wrong)?;
         self.go_to(next);
         Ok(())
     }

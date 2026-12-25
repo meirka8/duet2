@@ -28,11 +28,12 @@
 //! member; in a solid archive, of the archive). A member read a second time
 //! is kept in the mount's spill files.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use duet_types::{ErrorKind, Result, VfsError};
@@ -59,6 +60,9 @@ const ALLOWANCE: u64 = 128 << 20;
 /// And for RAR 3's text compression (PPMd), which does not say in the header
 /// how much memory it takes: at most this. (Unverified on real archives.)
 const PPMD: u64 = 256 << 20;
+
+/// See [`RarFormat::forget`](super::RarFormat::forget).
+pub(super) const FORGET: Duration = Duration::from_secs(60);
 
 const UNRAR: &str = "unrar";
 
@@ -125,17 +129,42 @@ pub(super) struct Shared {
     /// See [`RarFormat`](super::RarFormat).
     patience: Duration,
     silence: Duration,
+    forget: Duration,
     /// The copy of a solid archive on the disk. Locked while it is made, so
     /// that there is only one.
     copy: Mutex<Option<Arc<Copied>>>,
-    /// Of a solid archive: every file behind it would take unpacking all
-    /// that is before it, to fail again.
-    damage: Mutex<Option<Damage>>,
+    known: Mutex<Known>,
     /// Reads that wait for a program to be allowed to run.
     queued: AtomicUsize,
 }
 
-/// Where a solid archive cannot be unpacked any further.
+/// What reads ran into before.
+#[derive(Debug, Default)]
+struct Known {
+    /// Where a solid archive is damaged, as Duet's own checks or `unrar`'s
+    /// say: every file behind it would take unpacking all that is before
+    /// it, to fail again.
+    wrong: Option<Damage>,
+    /// The last trouble that may pass, by [`Packed::key`]. It counts for
+    /// [`RarFormat::forget`](super::RarFormat::forget) only.
+    passing: HashMap<u64, Damage>,
+}
+
+/// How a program failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trouble {
+    /// It would do so every time.
+    Wrong,
+    /// It may do better later.
+    Passing,
+    /// It may do better at once: worth one more try.
+    Again,
+}
+
+/// The most entries in [`Known::passing`].
+const REMEMBERED: usize = 1000;
+
+/// Where an archive cannot be unpacked any further.
 #[derive(Debug)]
 struct Damage {
     /// The first byte, of which part, that cannot be had.
@@ -144,6 +173,9 @@ struct Damage {
     programs: Vec<&'static str>,
     kind: io::ErrorKind,
     what: String,
+    /// How often it was [`Trouble::Again`]; the first time does not count.
+    tries: u32,
+    when: Instant,
 }
 
 impl Damage {
@@ -172,7 +204,7 @@ pub struct RarState(pub(super) Arc<Shared>);
 impl Default for RarState {
     fn default() -> Self {
         let none = crate::solid::spill::SpillConfig::OFF;
-        let limits = (CHARGE_WAIT, Limits::default().silence);
+        let limits = [CHARGE_WAIT, Limits::default().silence, FORGET];
         RarState::new(DECODER_MEMORY, limits, MemberSpills::new(None, none))
     }
 }
@@ -184,7 +216,7 @@ pub(super) const DECODER_MEMORY: u64 = 1 << 30;
 impl RarState {
     pub(super) fn new(
         memory: u64,
-        (patience, silence): (Duration, Duration),
+        [patience, silence, forget]: [Duration; 3],
         spills: MemberSpills,
     ) -> Self {
         let id = run::unique();
@@ -197,8 +229,9 @@ impl RarState {
             started: AtomicU64::new(0),
             patience,
             silence,
+            forget,
             copy: Mutex::default(),
-            damage: Mutex::default(),
+            known: Mutex::default(),
             queued: AtomicUsize::new(0),
         }))
     }
@@ -561,31 +594,90 @@ impl Packed {
         self.programs.iter().map(|(p, _)| p.name).collect()
     }
 
-    /// The error of a read that ends at `end` of the part, if it is known to
-    /// run into damage.
-    fn known_damage(&self, end: u64) -> Option<io::Error> {
-        let known = self.shared.damage.lock();
-        let known = known.unwrap_or_else(PoisonError::into_inner);
-        let part = self.part_number();
-        known
-            .as_ref()
-            .filter(|d| self.in_order() && d.from <= (part, end) && d.programs == self.names())
-            .map(|d| d.error(part))
+    /// Whose trouble this one's is: the solid archive's, or its own.
+    fn key(&self) -> u64 {
+        // No member is at 0.
+        if self.in_order() { 0 } else { self.part.at }
     }
 
-    /// Nothing can be had `from` there on; returns what to say about it.
-    fn found_damage(&self, from: (usize, u64), e: &io::Error) -> io::Error {
-        let damage = Damage {
+    fn known(&self) -> MutexGuard<'_, Known> {
+        let known = self.shared.known.lock();
+        known.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The error of a read that ends at `end` of the part, if it is known to
+    /// run into trouble.
+    fn known_trouble(&self, end: u64) -> Option<io::Error> {
+        let part = self.part_number();
+        let names = self.names();
+        let error = {
+            let known = self.known();
+            let wrong = known.wrong.as_ref().filter(|_| self.in_order());
+            let passing = known
+                .passing
+                .get(&self.key())
+                .filter(|d| d.tries != 1 && d.when.elapsed() < self.shared.forget);
+            let mut all = wrong.into_iter().chain(passing);
+            all.find(|d| d.from <= (part, end) && d.programs == names)
+                .map(|d| d.error(part))?
+        };
+        Some(self.changed().unwrap_or(error))
+    }
+
+    /// Why the archive is not to be blamed: it is not the one that was
+    /// opened, or cannot be reached.
+    fn changed(&self) -> Option<io::Error> {
+        SyncSource::open(&self.handle, &self.src).err()
+    }
+
+    /// Nothing can be had `from` there on. Remembers it for others, and
+    /// returns what to say.
+    fn failed(&self, trouble: Trouble, from: (usize, u64), e: io::Error) -> io::Error {
+        if let Some(e) = self.changed() {
+            return e;
+        }
+        // One by itself is in nobody's way, unless it takes long to fail.
+        if !self.in_order() && trouble != Trouble::Again {
+            return e;
+        }
+        let mut damage = Damage {
             from,
             programs: self.names(),
             kind: e.kind(),
             what: e.to_string(),
+            tries: 0,
+            when: Instant::now(),
         };
-        let error = damage.error(self.part_number());
-        if self.in_order() {
-            let known = self.shared.damage.lock();
-            *known.unwrap_or_else(PoisonError::into_inner) = Some(damage);
+        let key = self.key();
+        let mut known = self.known();
+        if trouble == Trouble::Again {
+            let before = known.passing.get(&key);
+            let before = before.filter(|d| d.from.0 == from.0 && d.programs == damage.programs);
+            damage.tries = 1 + before.map_or(0, |d| d.tries);
+            if damage.tries > 1 {
+                // Not another five times a minute, for each file.
+                damage.kind = io::ErrorKind::Other;
+                damage.what = format!("it failed at the same place more than once: {e}");
+            }
         }
+        // The first time it is what it is.
+        let error = if damage.tries == 1 {
+            e
+        } else {
+            damage.error(self.part_number())
+        };
+        if trouble == Trouble::Wrong {
+            known.wrong = Some(damage);
+            return error;
+        }
+        if known.passing.len() >= REMEMBERED {
+            let forget = self.shared.forget;
+            known.passing.retain(|_, d| d.when.elapsed() < forget);
+            if known.passing.len() >= REMEMBERED {
+                known.passing.clear();
+            }
+        }
+        known.passing.insert(key, damage);
         error
     }
 
@@ -670,11 +762,17 @@ impl Unpack for Packed {
         gone: &Arc<AtomicBool>,
     ) -> io::Result<Vec<u8>> {
         let part = self.part_number();
-        if let Some(e) = self.known_damage(at + len as u64) {
+        if let Some(e) = self.known_trouble(at + len as u64) {
             return Err(e);
         }
         // Where nothing at all was printed.
         const START: (usize, u64) = (0, 1);
+        // It stopped there, or all of the part is wrong.
+        let stopped = |r: &Run| {
+            let (part, at) = r.place();
+            let size = self.order.parts.get(part).map_or(0, |p| p.size);
+            (part, size.min(at + 1))
+        };
         let own = worker.take().and_then(Ticket::redeem);
         let own = own.filter(|r| r.can_reach(part, at));
         let mut run = match own {
@@ -691,7 +789,7 @@ impl Unpack for Packed {
                 None => {
                     let p = left
                         .next()
-                        .ok_or_else(|| self.found_damage(START, &self.damaged()))?;
+                        .ok_or_else(|| self.failed(Trouble::Passing, START, self.damaged()))?;
                     by = Some(&p.0);
                     self.start(p, gone)?
                 }
@@ -720,22 +818,26 @@ impl Unpack for Packed {
                             io::ErrorKind::InvalidData,
                             format!("the archive is damaged: {} finds a wrong checksum", p.name),
                         );
-                        return Err(self.found_damage(START, &e));
+                        return Err(self.failed(Trouble::Wrong, START, e));
                     }
                     failed = true;
                 }
                 // Nor is it a matter of trying again, if another found
                 // nothing in it either.
                 Err(Failure::Failed(e)) if failed && RunError::of(&e) == Some(RunError::Silent) => {
-                    return Err(self.found_damage(START, &self.damaged()));
+                    return Err(self.failed(Trouble::Passing, START, self.damaged()));
                 }
-                Err(Failure::Failed(e)) if e.kind() == io::ErrorKind::InvalidData => {
-                    let (at_part, at) = r.place();
-                    // It stopped there, or all of the part is wrong.
-                    let size = self.order.parts.get(at_part).map_or(0, |p| p.size);
-                    return Err(self.found_damage((at_part, size.min(at + 1)), &e));
+                Err(Failure::Wrong(e)) => {
+                    return Err(self.failed(Trouble::Wrong, stopped(&r), e));
                 }
-                Err(Failure::Failed(e)) => return Err(e),
+                Err(Failure::Failed(e)) => {
+                    let trouble = match RunError::of(&e) {
+                        Some(RunError::Silent | RunError::Killed) => Trouble::Again,
+                        _ if e.kind() == io::ErrorKind::InvalidData => Trouble::Passing,
+                        _ => return Err(e),
+                    };
+                    return Err(self.failed(trouble, stopped(&r), e));
+                }
             }
         }
     }

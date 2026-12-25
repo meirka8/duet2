@@ -18,7 +18,7 @@ use duet_vfs::mount::{BlockingSource, MountSource};
 use super::run::{Order, Part, What};
 use super::single::Single;
 use super::unpack::{
-    DECODER_MEMORY, How, Packed, Program, RarState, installed, is_local, may_copy, programs,
+    DECODER_MEMORY, FORGET, How, Packed, Program, RarState, installed, is_local, may_copy, programs,
 };
 use super::{Headers, Kind, MAGIC_V4, MAGIC_V5, Member, Method, Packing, S_IFMT, Version, refused};
 use crate::container::open_container;
@@ -51,6 +51,9 @@ pub struct RarFormat {
     pub patience: Duration,
     /// How long a program may print nothing.
     pub silence: Duration,
+    /// How long trouble that may pass is remembered, so that not every file
+    /// of an archive runs into it.
+    pub forget: Duration,
     /// What unpacks, best first.
     pub programs: Vec<Program>,
     /// For tests: stored members go through a program as well. No archive
@@ -71,6 +74,7 @@ impl Default for RarFormat {
             decoder_memory: DECODER_MEMORY,
             patience: CHARGE_WAIT,
             silence: Limits::default().silence,
+            forget: FORGET,
             programs: programs(),
             stored_too: false,
         }
@@ -458,7 +462,7 @@ impl ArchiveFormat for RarFormat {
     fn mount_state(&self, src: &MountSource, _index: &ArchiveIndex<RarData>) -> Result<RarState> {
         Ok(RarState::new(
             self.decoder_memory,
-            (self.patience, self.silence),
+            [self.patience, self.silence, self.forget],
             MemberSpills::new(src.options.scratch.clone(), self.spill),
         ))
     }

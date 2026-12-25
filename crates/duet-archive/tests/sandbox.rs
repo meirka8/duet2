@@ -489,6 +489,25 @@ fn program() -> ! {
         "spin" => loop {
             std::hint::spin_loop();
         },
+        "spin-on" => unsafe {
+            libc::signal(libc::SIGXCPU, libc::SIG_IGN);
+            loop {
+                std::hint::spin_loop();
+            }
+        },
+        "deaf" => {
+            // Not confined: this is Duet, started by one that ignores it.
+            unsafe { libc::signal(libc::SIGXCPU, libc::SIG_IGN) };
+            let limits = Limits {
+                cpu: Duration::from_secs(2),
+                ..Limits::default()
+            };
+            let (why, _) = ends(&["do:spin"], 10, limits);
+            let RunError::TooLittle { status, .. } = why else {
+                panic!("{why:?}");
+            };
+            println!("signal={}", status.signal().unwrap());
+        }
         "eat" => {
             let mut all = Vec::new();
             loop {
@@ -1050,6 +1069,11 @@ fn memory_and_time_are_limited() {
     let (why, _) = ends(&["do:spin"], 10, limits);
     // Not `SIGKILL`: that is somebody else.
     assert_eq!(by(why), Some(libc::SIGXCPU), "{why:?}");
+    let r = results(&unconfined(&["do:deaf"]));
+    assert_eq!(r["signal"], libc::SIGXCPU.to_string());
+    // One that will not hear it is ended all the same.
+    let (why, _) = ends(&["do:spin-on"], 10, limits);
+    assert_eq!(why, RunError::Killed);
     let (why, _) = ends(&["do:eat"], 10, Limits::default());
     assert!(died(why), "{why:?}");
 }

@@ -133,6 +133,18 @@ static PROGRAM: extern "C" fn() = {
                 hang();
             }
             "hang-at-once" | "hang-until-killed" => hang(),
+            // As when the drive the archive is on goes away.
+            "bus" => {
+                print(&stretch(0, 0, 10));
+                let len = archive.len().next_multiple_of(4096) + 4096;
+                unsafe {
+                    let (read, shared) = (libc::PROT_READ, libc::MAP_SHARED);
+                    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+                    let map = libc::mmap(std::ptr::null_mut(), len, read, shared, fd, 0);
+                    assert_ne!(map, libc::MAP_FAILED);
+                    map.cast::<u8>().add(len - 1).read_volatile();
+                }
+            }
             "close-and-hang" => {
                 print_toys(&archive, 0);
                 drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(1) });
@@ -863,7 +875,12 @@ async fn many_files_behind_a_damaged_one() {
     let rest: Vec<_> = (0..20).map(|i| format!("g{i}")).collect();
     blocks.extend(rest.iter().map(|n| toy5(n, PACKED | SOLID, 3, 1000)));
     let bytes = solid5(&blocks);
-    let raw = Raw::new(&bytes, with(vec![own("do:toy")])).await;
+    // Our own checks are not forgotten.
+    let format = |what| RarFormat {
+        forget: Duration::ZERO,
+        ..with(vec![own(what)])
+    };
+    let raw = Raw::new(&bytes, format("do:toy")).await;
     for name in rest.iter().chain(&rest) {
         let e = raw.error(name).await;
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
@@ -879,7 +896,7 @@ async fn many_files_behind_a_damaged_one() {
     assert_eq!(raw.state.started(), 2);
 
     // It stops in the middle of the first, of which the beginning is there.
-    let raw = Raw::new(&bytes, no_spills(with(vec![own("do:short")]))).await;
+    let raw = Raw::new(&bytes, no_spills(format("do:short"))).await;
     for _ in 0..2 {
         let mut r = raw.open("big").await.unwrap();
         r.read_exact(&mut vec![0; 2_000_000]).await.unwrap();
@@ -897,6 +914,73 @@ async fn many_files_behind_a_damaged_one() {
     assert_eq!(raw.state.started(), 2);
 }
 
+/// What may have been an accident is tried again, after a while.
+#[tokio::test]
+async fn a_program_that_broke_off_once() {
+    for (what, forget) in [
+        ("do:bus", FOREVER),
+        ("do:bus", Duration::ZERO),
+        ("do:nothing", FOREVER),
+        ("do:nothing", Duration::ZERO),
+    ] {
+        let format = RarFormat {
+            forget,
+            ..with(vec![own(what)])
+        };
+        let mut raw = Raw::new(&toys(3, 1000), format).await;
+        let e = raw.error("f1").await;
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{what}: {e}");
+        // The same program, by its name, with nothing in its way.
+        raw.fmt.programs = vec![own("do:toy")];
+        if forget.is_zero() {
+            assert_eq!(raw.read("f2").await.unwrap(), stretch(2, 0, 1000));
+        } else {
+            raw.error("f2").await;
+            assert_eq!(raw.state.started(), 1, "{what}");
+        }
+    }
+}
+
+const FOREVER: Duration = Duration::from_secs(100_000);
+
+/// A program that hangs costs its time twice, not six times for each file.
+#[tokio::test]
+async fn many_files_and_a_program_that_hangs() {
+    let format = |forget| RarFormat {
+        silence: Duration::from_millis(300),
+        forget,
+        ..with(vec![own("do:hang-at-once")])
+    };
+    let kind = async |raw: &Raw, name: &str| VfsError::from_io(raw.error(name).await).kind();
+    let (again, enough) = (ErrorKind::Retryable, ErrorKind::Fatal);
+    let raw = Raw::new(&toys(9, 1000), format(FOREVER)).await;
+    assert_eq!(kind(&raw, "f3").await, again);
+    for i in [3, 3, 0, 1, 2, 4, 8] {
+        assert_eq!(kind(&raw, &format!("f{i}")).await, enough, "{i}");
+    }
+    assert_eq!(raw.state.started(), 2);
+    let e = raw.error("f3").await.to_string();
+    assert!(
+        e.contains("more than once") && e.contains("stopped responding"),
+        "{e}"
+    );
+    // After a while it is tried again, once.
+    let raw = Raw::new(&toys(9, 1000), format(Duration::ZERO)).await;
+    assert_eq!(kind(&raw, "f3").await, again);
+    assert_eq!(kind(&raw, "f3").await, enough);
+    assert_eq!(kind(&raw, "f4").await, enough);
+    assert_eq!(raw.state.started(), 3);
+    // In an ordinary archive each is on its own.
+    let bytes = rar5(&[toy5("a", PACKED, 1, 1000), toy5("b", PACKED, 2, 1000)]);
+    let raw = Raw::new(&bytes, format(FOREVER)).await;
+    for name in ["a", "b"] {
+        assert_eq!(kind(&raw, name).await, again);
+        assert_eq!(kind(&raw, name).await, enough);
+        assert_eq!(kind(&raw, name).await, enough);
+    }
+    assert_eq!(raw.state.started(), 4);
+}
+
 /// The process of ours that was started with `what`, and its state.
 fn child(what: &str) -> Option<(i32, char)> {
     let me = std::process::id().to_string();
@@ -912,7 +996,7 @@ fn child(what: &str) -> Option<(i32, char)> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_killed_by_somebody_else() {
-    // Not the archive's fault, nor taken for it the next time.
+    // Not the archive's fault.
     let bytes = toys(2, 1000);
     let raw = Arc::new(Raw::new(&bytes, with(vec![own("do:hang-until-killed")])).await);
     for n in 1..3 {
@@ -924,7 +1008,9 @@ async fn a_program_killed_by_somebody_else() {
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         let e = reading.await.unwrap();
         assert!(e.to_string().contains("ended from outside"), "{e}");
-        assert_eq!(VfsError::from_io(e).kind(), ErrorKind::Retryable);
+        // Worth another try, but no more than one.
+        let kind = [ErrorKind::Retryable, ErrorKind::Fatal][n as usize - 1];
+        assert_eq!(VfsError::from_io(e).kind(), kind);
     }
     assert_eq!(raw.state.memory(), 0);
 }
@@ -1118,7 +1204,10 @@ async fn memory_is_counted_and_made_room_for() {
 
 #[tokio::test]
 async fn an_archive_that_changed_is_not_unpacked() {
-    let bytes = toys(3, 1000);
+    let mut bad = toy5("f2", PACKED | SOLID, 2, 1000);
+    bad.data = toy(7, 1000);
+    let good = |i| toy5(&format!("f{i}"), PACKED | SOLID, i, 1000);
+    let bytes = solid5(&[good(0), good(1), bad, good(3)]);
     let w = World::plain();
     let format = with(vec![own("do:toy")]);
     let provider = ArchiveProvider::new(format, ArchiveLimits::DEFAULT);
@@ -1137,15 +1226,19 @@ async fn an_archive_that_changed_is_not_unpacked() {
         Ok::<_, Box<VfsError>>(v)
     };
     assert_eq!(read("f0").await.unwrap(), stretch(0, 0, 1000));
+    let e = read("f3").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
     // Another file, of the same size.
     let inode = std::fs::metadata(&path).unwrap().ino();
     let other = w.dir.path().join("other");
     std::fs::write(&other, &bytes).unwrap();
     std::fs::rename(&other, &path).unwrap();
     assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode);
-    for name in ["f1", "f0"] {
+    // Which goes before what was known about the damage of the old one.
+    for name in ["f1", "f0", "f3"] {
         let e = read(name).await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Retryable, "{e}");
+        assert!(e.to_string().contains("changed"), "{e}");
     }
 }
 

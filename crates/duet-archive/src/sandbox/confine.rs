@@ -191,6 +191,11 @@ impl Confinement {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
         drop(filter);
+        // Whoever started Duet may have it ignored, and that is passed on.
+        // SAFETY: the default handler, for a signal there is.
+        if unsafe { libc::signal(libc::SIGXCPU, libc::SIG_DFL) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
         for (resource, most) in self.limits {
             // Raising the hard limit Duet itself has is not allowed. Where
             // that is 0 for core dumps, so is the program's: the kernel then
