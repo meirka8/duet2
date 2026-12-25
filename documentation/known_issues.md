@@ -2373,9 +2373,20 @@ yet, so none of this reaches a user so far.
 - **In a solid archive one file can stand in the way of all others:** if one
   is encrypted, of unknown size or needs more than 1 GiB of memory, none of
   the compressed ones opens. Behind a damaged file none does either.
-- **`bsdtar` alone is not enough for solid archives** with folders, links or
-  empty files: it stops at them or prints zeros without end. Duet asks for
-  `unrar` or 7-Zip then.
+- **`bsdtar` is not used for RAR,** though it reads some: it goes by what
+  the whole file looks like most, so a disk image or zip stored inside can
+  be read in the archive's place, and that cannot be turned off. Duet asks
+  for `unrar` or 7-Zip.
+- **7-Zip prints copies of a file (`rar -oi`) once more, `unrar` does not.**
+  Where such a copy in a solid archive has no size or checksum, only `unrar`
+  is used. Copies that 7-Zip leaves out (it finds no file of that name and
+  size) make everything behind them look damaged; with `unrar` it opens.
+- **There is no limit to how long a read waits for its turn** while anything
+  else gets on: also for a long copy of another archive from a server, or a
+  slow program that keeps printing. Cancelling works at any time.
+- **Data in memory can be swapped out,** as that of any program: the copy a
+  program is given and what it unpacks, also from archives that a password
+  protects. Without encrypted swap space it can then be found on the disk.
 - **After reading in a solid archive its file is held open for a minute,** so
   another program's unmount of that drive can be refused.
 

@@ -13,15 +13,15 @@
 //! - one that is left over from a solid archive (a later member may go on
 //!   from there), at any time. After [`IDLE`] it is ended anyway.
 
-use std::io::{self, Read};
+use std::io;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::unpack::{Copied, Program};
-use crate::sandbox::{Output, RunError};
-use crate::solid::budget::Charge;
+use crate::sandbox::{LOOK, Output, RunError};
+use crate::solid::budget::{Charge, abandoned};
 use crate::solid::source::CANCEL_GRAIN;
 use crate::sum::{Check, Sums};
 
@@ -31,9 +31,6 @@ const IDLE: Duration = Duration::from_secs(60);
 /// How long a stream that is not being read keeps its run for certain.
 const HELD: Duration = Duration::from_secs(5);
 
-/// How often a read that waits looks whether it is still wanted.
-pub(super) const LOOK: Duration = Duration::from_millis(100);
-
 /// A member's data, as a program prints it.
 #[derive(Debug, Clone)]
 pub(super) struct Part {
@@ -42,8 +39,41 @@ pub(super) struct Part {
     /// Not 0.
     pub(super) size: u64,
     pub(super) sums: Sums,
-    /// The target of a link, which not every program prints.
-    pub(super) link: bool,
+    pub(super) what: What,
+}
+
+/// What a part is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum What {
+    File,
+    /// The target of a link.
+    Link,
+    /// Another file once more, which has no data of its own.
+    Copy,
+}
+
+/// Which of them a program prints besides files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Prints {
+    links: bool,
+    copies: bool,
+}
+
+impl Prints {
+    pub(super) fn of(program: &Program) -> Prints {
+        Prints {
+            links: program.prints_links,
+            copies: program.prints_copies,
+        }
+    }
+
+    fn it(self, part: &Part) -> bool {
+        match part.what {
+            What::File => true,
+            What::Link => self.links,
+            What::Copy => self.copies,
+        }
+    }
 }
 
 /// Everything in an archive that has data, in its order.
@@ -54,22 +84,23 @@ pub(super) struct Order {
     pub(super) old: bool,
     /// The largest dictionary of any.
     pub(super) dictionary: u64,
-    /// There are files with data in the archive and nothing else.
-    pub(super) only_files: bool,
+    /// There are copies of which nobody could tell whether they were
+    /// printed: they have no size or checksum.
+    pub(super) vague_copies: bool,
     /// Why no program can be asked for all of it.
     pub(super) trouble: Option<&'static str>,
 }
 
 impl Order {
     /// The first part a program prints from `i` on.
-    fn next(&self, i: usize, links: bool) -> usize {
-        let skipped = self.parts[i..].iter().take_while(|p| p.link && !links);
+    fn next(&self, i: usize, prints: Prints) -> usize {
+        let skipped = self.parts[i..].iter().take_while(|p| !prints.it(p));
         i + skipped.count()
     }
 
     /// How much it prints in all.
-    pub(super) fn total(&self, links: bool) -> u64 {
-        let printed = self.parts.iter().filter(|p| links || !p.link);
+    pub(super) fn total(&self, prints: Prints) -> u64 {
+        let printed = self.parts.iter().filter(|p| prints.it(p));
         printed.fold(0, |n, p| n.saturating_add(p.size))
     }
 }
@@ -87,8 +118,7 @@ pub(super) enum Failure {
 pub(super) struct Run {
     out: Output,
     order: Arc<Order>,
-    /// Whether the program prints links' targets.
-    links: bool,
+    prints: Prints,
     /// The part it is at, and how much of that was read.
     part: usize,
     at: u64,
@@ -117,7 +147,7 @@ impl Run {
             at: 0,
             check: Check::new(Sums::default()),
             order,
-            links: program.prints_links,
+            prints: Prints::of(program),
             by: program.name,
             charge,
             _archive: archive,
@@ -128,7 +158,7 @@ impl Run {
 
     /// To the beginning of the first part from `i` on.
     fn go_to(&mut self, i: usize) {
-        self.part = self.order.next(i, self.links);
+        self.part = self.order.next(i, self.prints);
         self.at = 0;
         let next = self.order.parts.get(self.part);
         self.check = Check::new(next.map(|p| p.sums.clone()).unwrap_or_default());
@@ -136,6 +166,11 @@ impl Run {
 
     pub(super) fn can_reach(&self, part: usize, at: u64) -> bool {
         (self.part, self.at) <= (part, at)
+    }
+
+    /// The part it is at, and how much of that was read.
+    pub(super) fn place(&self) -> (usize, u64) {
+        (self.part, self.at)
     }
 
     /// Whether everything was printed.
@@ -158,12 +193,7 @@ impl Run {
         while self.part < part {
             let left = self.order.parts[self.part].size - self.at;
             self.skip(left, &mut scratch, gone)?;
-            self.finish_part(gone).map_err(|f| match f {
-                Failure::Failed(e) if e.kind() == io::ErrorKind::InvalidData => {
-                    bad(format!("a file before it, which it builds on: {e}"))
-                }
-                f => f,
-            })?;
+            self.finish_part(gone)?;
         }
         if self.part != part {
             return Err(bad(format!("{} doesn\u{2019}t give it out", self.by)));
@@ -220,7 +250,9 @@ impl Run {
     fn printed(&mut self, buf: &mut [u8], gone: &AtomicBool) -> io::Result<Option<usize>> {
         while !gone.load(Ordering::Relaxed) {
             if self.out.wait(LOOK)? {
-                let n = self.out.read(buf)?;
+                let n = self
+                    .out
+                    .read_while(buf, &|| !gone.load(Ordering::Relaxed))?;
                 // Others may be waiting for this one to be done.
                 self.charge.budget().moved();
                 return Ok(Some(n));
@@ -232,8 +264,10 @@ impl Run {
     fn failure(&self, e: io::Error) -> Failure {
         match RunError::of(&e) {
             Some(RunError::TooLittle { got: 0, status }) => Failure::Nothing(status),
+            // It was ended, so there is nothing to go on with.
+            Some(RunError::Stopped) => Failure::Failed(abandoned()),
             // Not the archive's fault, perhaps; it may be tried again.
-            Some(RunError::Silent) | None => Failure::Failed(e),
+            Some(RunError::Silent | RunError::Killed) | None => Failure::Failed(e),
             Some(_) => bad(format!(
                 "the archive is damaged, or {} can\u{2019}t unpack it: {e}",
                 self.by
@@ -243,7 +277,7 @@ impl Run {
 
     /// The part is at its end: is it what it should be?
     fn finish_part(&mut self, gone: &AtomicBool) -> Result<(), Failure> {
-        let next = self.order.next(self.part + 1, self.links);
+        let next = self.order.next(self.part + 1, self.prints);
         if next == self.order.parts.len() {
             // Nor may there be more. Whether the program is content is not
             // asked: length and checksums decide. (First, so that a reader

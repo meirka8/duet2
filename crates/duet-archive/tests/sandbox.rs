@@ -404,7 +404,9 @@ fn program() -> ! {
                         .unwrap();
                     l.assume_init()
                 };
-                assert_eq!(l.rlim_cur, l.rlim_max);
+                // A second for the kernel to say why.
+                let first = l.rlim_max - u64::from(*name == "cpu");
+                assert_eq!(l.rlim_cur, first);
                 println!("{name}={}", l.rlim_max);
             }
         }
@@ -989,18 +991,65 @@ fn a_program_that_hangs_is_killed() {
     }
 }
 
+/// One that nobody waits for any more is not given that time.
+#[test]
+fn a_program_that_hangs_without_a_reader() {
+    for args in [["do:put-and-hang", "10"], ["do:close-and-hang", "10"]] {
+        let mut o = run(&args, preamble() + 10, Limits::default());
+        wait_for_mark(&mut o);
+        o.read_exact(&mut [0; 10]).unwrap();
+        let begun = Instant::now();
+        let asked = std::cell::Cell::new(0);
+        let wanted = || {
+            asked.set(asked.get() + 1);
+            asked.get() < 3
+        };
+        let e = o.read_while(&mut [0; 1], &wanted).unwrap_err();
+        assert_eq!(RunError::of(&e), Some(RunError::Stopped));
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        gone(o.pid());
+    }
+}
+
+/// By the kernel, for want of memory, or by a user.
+#[test]
+fn a_program_that_somebody_else_kills() {
+    for (put, left) in [("0", 10), ("7", 3), ("10", 0)] {
+        let mut o = run(
+            &["do:put-and-hang", put],
+            preamble() + 10,
+            Limits::default(),
+        );
+        wait_for_mark(&mut o);
+        o.read_exact(&mut vec![0; 10 - left]).unwrap();
+        call(unsafe { libc::kill(o.pid().cast_signed(), libc::SIGKILL) }.into()).unwrap();
+        let e = o.read(&mut [0; 9]).unwrap_err();
+        let why = RunError::of(&e).unwrap();
+        if left == 0 {
+            // It had given all it should.
+            assert!(matches!(why, RunError::Failed(_)), "{why:?}");
+        } else {
+            assert_eq!(why, RunError::Killed);
+            assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        }
+        gone(o.pid());
+    }
+}
+
 #[test]
 fn memory_and_time_are_limited() {
     let limits = Limits {
-        cpu: Duration::from_secs(1),
+        cpu: Duration::from_secs(2),
         ..Limits::default()
     };
-    let died = |why| match why {
-        RunError::TooLittle { status, .. } => status.signal().is_some() && !status.core_dumped(),
-        _ => false,
+    let by = |why| match why {
+        RunError::TooLittle { status, .. } if !status.core_dumped() => status.signal(),
+        _ => None,
     };
+    let died = |why| by(why).is_some();
     let (why, _) = ends(&["do:spin"], 10, limits);
-    assert!(died(why), "{why:?}");
+    // Not `SIGKILL`: that is somebody else.
+    assert_eq!(by(why), Some(libc::SIGXCPU), "{why:?}");
     let (why, _) = ends(&["do:eat"], 10, Limits::default());
     assert!(died(why), "{why:?}");
 }

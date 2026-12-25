@@ -9,9 +9,12 @@
 //! ([`toy`]) and misbehaves on request.
 
 mod common;
+mod iso_util;
 mod rar_support;
+mod zip_support;
 
 use std::io::{Read, SeekFrom, Write};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -129,7 +132,12 @@ static PROGRAM: extern "C" fn() = {
                 print(&stretch(1, 0, 256 << 10));
                 hang();
             }
-            "hang-at-once" => hang(),
+            "hang-at-once" | "hang-until-killed" => hang(),
+            "close-and-hang" => {
+                print_toys(&archive, 0);
+                drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(1) });
+                hang();
+            }
             _ => std::process::exit(7),
         }
         std::process::exit(0);
@@ -142,10 +150,10 @@ fn own(what: &'static str) -> Program {
     Program {
         name: "our own program",
         find: vec![me.to_str().unwrap().into()],
-        args: vec![Arg::Text(what), Arg::Archive],
+        args: [(); 2].map(|()| vec![Arg::Text(what), Arg::Archive]),
         prints_links: false,
+        prints_copies: false,
         bad_checksum: None,
-        any_archive: true,
     }
 }
 
@@ -402,11 +410,6 @@ async fn members_of_a_solid_archive() {
     for (program, bytes) in real().iter().flat_map(|p| [(p, &five), (p, &four)]) {
         let name = program.name;
         let raw = Raw::new(bytes, stored(program.clone())).await;
-        if !program.any_archive {
-            let e = raw.why_not("last").await;
-            assert!(e.contains("Install unrar or 7-Zip"), "{e}");
-            continue;
-        }
         for (member, want) in [
             ("first", &b"<first>"[..]),
             ("v;1", b"<old>"),
@@ -422,9 +425,9 @@ async fn members_of_a_solid_archive() {
     }
 }
 
-/// All that `bsdtar` is trusted with there.
+/// Read where it is.
 #[tokio::test]
-async fn a_solid_archive_of_files_only() {
+async fn a_solid_archive_on_this_machine() {
     let files: Vec<_> = (0..5u8)
         .map(|i| (format!("f{i}"), stretch(i, 0, 70_000)))
         .collect();
@@ -437,6 +440,108 @@ async fn a_solid_archive_of_files_only() {
                 assert!(raw.read(name).await.unwrap() == *data, "{}", program.name);
             }
             assert_eq!(raw.state.started(), 1);
+        }
+    }
+}
+
+/// 7-Zip prints a copy's data once more, `unrar` does not: neither may show
+/// one file's bytes as another's.
+#[tokio::test]
+async fn copies_in_a_solid_archive() {
+    let first = vec![b'1'; 700_000];
+    let last = vec![b'L'; 900_000];
+    let sum = crc32fast::hash(&first);
+    let size = first.len() as u64;
+    let with_copy = |copy: Block5| {
+        solid5(&[
+            Block5::file("first", &first),
+            Block5::link("hard", 4, "first"),
+            copy,
+            Block5::file("last", &last),
+        ])
+    };
+    let copy = Block5::link_with("again", 5, "first", size, sum);
+    let vague = Block5 {
+        // The checksum's flag, and it: before method, system and name.
+        fields: {
+            let mut f = copy.fields.clone();
+            f[0] &= !0x04;
+            let end = f.len() - 3 - "again".len();
+            f.drain(end - 4..end);
+            f
+        },
+        ..Block5::link_with("again", 5, "first", size, sum)
+    };
+    for program in real() {
+        let name = program.name;
+        let raw = Raw::new(&with_copy(copy.clone()), no_spills(stored(program.clone()))).await;
+        let mut r = raw.open("last").await.unwrap();
+        let mut head = vec![0; 300_000];
+        r.read_exact(&mut head).await.unwrap();
+        assert!(head == last[..300_000], "{name}");
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).await.unwrap();
+        assert!(rest == last[300_000..], "{name}");
+        assert!(raw.read("again").await.unwrap() == first, "{name}");
+
+        // Without a checksum nobody could tell.
+        let raw = Raw::new(&with_copy(vague.clone()), stored(program.clone())).await;
+        if program.prints_copies {
+            let e = raw.why_not("last").await;
+            assert!(e.contains("copies") && e.contains("Install unrar"), "{e}");
+        } else {
+            assert!(raw.read("last").await.unwrap() == last, "{name}");
+        }
+    }
+}
+
+/// Data that looks like an archive of another kind is not taken for one.
+#[tokio::test]
+async fn archives_as_data() {
+    let content = stretch(4, 0, 15_000);
+    let zip = zip_support::zip(&[zip_support::M::file("f", &content)]);
+    let iso = iso_util::iso(
+        iso_util::Names::Plain,
+        &[iso_util::N::file("F.;1", &content)],
+    );
+    let sum = crc32fast::hash(&content).to_le_bytes();
+    let size = content.len() as u64;
+    // Said to be packed, and to be what is in the archive inside.
+    let five = |data: &[u8]| {
+        let mut b = Block5::packed("f", PACKED, size, data);
+        let at = numbers(&[0x06, size, 0o100_644]).len() + 4;
+        b.fields[at..at + 4].copy_from_slice(&sum);
+        rar5(&[b])
+    };
+    let four = |data: &[u8]| {
+        let mut b = Block4::entry(0, 0o100_644, b"f", &[], data, None);
+        b.fields[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        b.fields[9..13].copy_from_slice(&sum);
+        b.fields[18] = 0x33;
+        rar4(&[b])
+    };
+    let mut forged = vec![five(&zip), four(&zip)];
+    // An image is known by what is at 32 KiB: with headers of any length
+    // before it.
+    for head in 40..90 {
+        forged.extend([five(&iso[head..]), four(&iso[head..])]);
+    }
+    for program in real() {
+        let name = program.name;
+        for bytes in &forged {
+            let raw = Raw::new(bytes, with(vec![program.clone()])).await;
+            let e = raw.error("f").await;
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{name}: {e}");
+        }
+        // Honest ones, the last with its end where a zip has it.
+        for data in [&zip, &iso] {
+            let five = [Block5::file("a", b"text"), Block5::file("b", data)];
+            let four = [Block4::file("a", b"text"), Block4::file("b", data)];
+            for bytes in [rar5(&five), solid5(&five), rar4(&four), solid4(&four)] {
+                let raw = Raw::new(&bytes, stored(program.clone())).await;
+                assert_eq!(raw.read("a").await.unwrap(), b"text", "{name}");
+                assert!(raw.read("b").await.unwrap() == *data, "{name}");
+            }
         }
     }
 }
@@ -456,7 +561,7 @@ async fn the_programs_need_less_memory_than_they_get() {
             memory: 96 << 20,
             ..Limits::default()
         };
-        let mut out = start(&tool, &program.args, &file, 100_000, limits).unwrap();
+        let mut out = start(&tool, &program.args[1], &file, 100_000, limits).unwrap();
         let mut v = Vec::new();
         out.read_to_end(&mut v)
             .unwrap_or_else(|e| panic!("{}: {e}", program.name));
@@ -554,14 +659,14 @@ async fn a_wrong_length_or_none_at_all() {
         let all = names.iter().map(|&n| called(n, "do:nothing"));
         Raw::new(&bytes, with(all.collect()))
     };
-    let e = nothing(&["unrar", "bsdtar"]).await.error("f").await;
+    let e = nothing(&["unrar", "7-Zip"]).await.error("f").await;
     assert_eq!(
         e.to_string(),
-        "the archive is damaged, or none of the installed programs (unrar, bsdtar) can unpack it"
+        "the archive is damaged, or none of the installed programs (unrar, 7-Zip) can unpack it"
     );
-    let e = nothing(&["bsdtar"]).await.error("f").await.to_string();
+    let e = nothing(&["7-Zip"]).await.error("f").await.to_string();
     assert!(
-        e.ends_with("(bsdtar) can unpack it. Installing unrar may help"),
+        e.ends_with("(7-Zip) can unpack it. Installing unrar may help"),
         "{e}"
     );
     // One that says the checksum is wrong is believed.
@@ -599,24 +704,12 @@ async fn without_a_program() {
         find: vec!["/nowhere/unrar".into()],
         ..own("do:toy")
     };
-    let files = Program {
-        any_archive: false,
-        ..own("do:toy")
-    };
     let bytes = rar5(&[toy5("f", PACKED, 5, 100), Block5::file("s", b"stored")]);
     let raw = Raw::new(&bytes, with(vec![nowhere.clone()])).await;
-    assert!(
-        raw.why_not("f")
-            .await
-            .contains("Install unrar, 7-Zip or bsdtar")
-    );
-    assert_eq!(raw.read("s").await.unwrap(), b"stored");
-    // Any will do for a member by itself.
-    let raw = Raw::new(&bytes, with(vec![nowhere, files.clone()])).await;
-    assert_eq!(raw.read("f").await.unwrap(), stretch(5, 0, 100));
-    let bytes = solid5(&[toy5("f", PACKED, 5, 100), Block5::dir("d")]);
-    let raw = Raw::new(&bytes, with(vec![files])).await;
     assert!(raw.why_not("f").await.contains("Install unrar or 7-Zip"));
+    assert_eq!(raw.read("s").await.unwrap(), b"stored");
+    let raw = Raw::new(&bytes, with(vec![nowhere, own("do:toy")])).await;
+    assert_eq!(raw.read("f").await.unwrap(), stretch(5, 0, 100));
 }
 
 /// A program that stops in the middle is ended when nobody waits for it.
@@ -761,6 +854,97 @@ async fn a_damaged_file_and_those_that_build_on_it() {
     assert_eq!((raw.state.waiting(), raw.state.memory()), ((0, 0), 0));
 }
 
+/// The archive is not unpacked again for each file behind the damage.
+#[tokio::test]
+async fn many_files_behind_a_damaged_one() {
+    let mut bad = toy5("bad", PACKED | SOLID, 2, 1000);
+    bad.data = toy(7, 1000);
+    let mut blocks = vec![toy5("big", PACKED, 1, 3_000_000), bad];
+    let rest: Vec<_> = (0..20).map(|i| format!("g{i}")).collect();
+    blocks.extend(rest.iter().map(|n| toy5(n, PACKED | SOLID, 3, 1000)));
+    let bytes = solid5(&blocks);
+    let raw = Raw::new(&bytes, with(vec![own("do:toy")])).await;
+    for name in rest.iter().chain(&rest) {
+        let e = raw.error(name).await;
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("a file before it"), "{e}");
+    }
+    assert_eq!(raw.state.started(), 1);
+    // The damaged one is not told that it is another.
+    let e = raw.error("bad").await.to_string();
+    assert!(e.starts_with("the member's CRC-32"), "{e}");
+    assert_eq!(raw.state.started(), 1);
+    // What is before it is there.
+    assert!(raw.read("big").await.unwrap() == stretch(1, 0, 3_000_000));
+    assert_eq!(raw.state.started(), 2);
+
+    // It stops in the middle of the first, of which the beginning is there.
+    let raw = Raw::new(&bytes, no_spills(with(vec![own("do:short")]))).await;
+    for _ in 0..2 {
+        let mut r = raw.open("big").await.unwrap();
+        r.read_exact(&mut vec![0; 2_000_000]).await.unwrap();
+        drop(r);
+        raw.error("g1").await;
+    }
+    // Once more, as the run that found it is gone.
+    assert_eq!(raw.state.started(), 2);
+
+    // Nothing at all: each program was tried once.
+    let raw = Raw::new(&bytes, with(vec![own("do:nothing"), own("do:nothing")])).await;
+    for name in ["g3", "big", "g4"] {
+        assert!(raw.error(name).await.to_string().contains("none of the"));
+    }
+    assert_eq!(raw.state.started(), 2);
+}
+
+/// The process of ours that was started with `what`, and its state.
+fn child(what: &str) -> Option<(i32, char)> {
+    let me = std::process::id().to_string();
+    std::fs::read_dir("/proc").unwrap().flatten().find_map(|e| {
+        let read = |name| std::fs::read_to_string(e.path().join(name)).unwrap_or_default();
+        let pid = e.file_name().to_str()?.parse().ok()?;
+        let stat = read("stat");
+        let mut rest = stat.rsplit_once(") ")?.1.split(' ');
+        let state = rest.next()?.chars().next()?;
+        (rest.next()? == me && read("cmdline").contains(what)).then_some((pid, state))
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_killed_by_somebody_else() {
+    // Not the archive's fault, nor taken for it the next time.
+    let bytes = toys(2, 1000);
+    let raw = Arc::new(Raw::new(&bytes, with(vec![own("do:hang-until-killed")])).await);
+    for n in 1..3 {
+        let own = raw.clone();
+        let reading = tokio::spawn(async move { own.error("f1").await });
+        until("started", || raw.state.started() == n).await;
+        until("it is there", || child("do:hang-until-killed").is_some()).await;
+        let (pid, _) = child("do:hang-until-killed").unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        let e = reading.await.unwrap();
+        assert!(e.to_string().contains("ended from outside"), "{e}");
+        assert_eq!(VfsError::from_io(e).kind(), ErrorKind::Retryable);
+    }
+    assert_eq!(raw.state.memory(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_does_not_exit_ends_with_its_reader() {
+    // Less than a pipe holds: once it sleeps, it has closed its output.
+    let bytes = rar5(&[toy5("f", PACKED, 1, 10_000)]);
+    let raw = Arc::new(Raw::new(&bytes, with(vec![own("do:close-and-hang")])).await);
+    let own = raw.clone();
+    let reading = tokio::spawn(async move { own.read("f").await });
+    let asleep = || child("do:close-and-hang").is_some_and(|(_, state)| state == 'S');
+    until("asleep", asleep).await;
+    let begun = Instant::now();
+    reading.abort();
+    until("ended", || raw.state.memory() == 0).await;
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert_eq!(raw.state.waiting(), (0, 0));
+}
+
 #[tokio::test]
 async fn what_stands_in_the_way_of_a_solid_archive() {
     let mut key = numbers(&[0, 0]);
@@ -889,10 +1073,12 @@ async fn a_wait_for_those_that_do_not_get_on() {
     let of_four = raw.state.memory();
     // Given up while it waits for its turn, it does not wait to the end.
     let fifth = read(&raw);
-    until("it waits", || raw.state.memory() > of_four).await;
+    until("it waits", || raw.state.queued() == 1).await;
+    // Others can have the memory meanwhile.
+    assert_eq!(raw.state.memory(), of_four);
     let begun = Instant::now();
     fifth.abort();
-    until("it is gone", || raw.state.memory() == of_four).await;
+    until("it is gone", || raw.state.queued() == 0).await;
     assert!(begun.elapsed() < Duration::from_secs(5));
     // Another time it may work.
     format.patience = Duration::from_millis(300);

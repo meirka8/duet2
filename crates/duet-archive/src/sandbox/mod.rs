@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Runs an installed unpacking program (`unrar`, `bsdtar`, ...) on one
+//! Runs an installed unpacking program (`unrar`, `7z`, ...) on one
 //! archive and gives its standard output, for formats Duet has no decoder
 //! for (T-6.1.5, RAR).
 //!
@@ -107,7 +107,10 @@ pub enum RunError {
     TooLittle { got: u64, status: ExitStatus },
     /// It wrote as much as it should, and then reported a failure.
     Failed(ExitStatus),
-    /// Stopped by a [`Stopper`].
+    /// Something else ended it before it had written everything: the kernel,
+    /// for want of memory, or a user.
+    Killed,
+    /// Stopped by a [`Stopper`], or no longer wanted.
     Stopped,
 }
 
@@ -123,6 +126,10 @@ impl std::fmt::Display for RunError {
                 )
             }
             RunError::Failed(status) => write!(f, "the unpacking program failed ({status})"),
+            RunError::Killed => f.write_str(
+                "the unpacking program was ended from outside, perhaps because memory was \
+                 short. Try again",
+            ),
             RunError::Stopped => f.write_str("the read was abandoned"),
         }
     }
@@ -138,7 +145,8 @@ impl RunError {
 
     fn io(self) -> io::Error {
         let kind = match self {
-            RunError::Silent => io::ErrorKind::TimedOut,
+            // What is worth another try.
+            RunError::Silent | RunError::Killed => io::ErrorKind::TimedOut,
             // Not `Interrupted`: readers try again after that.
             RunError::Stopped => io::ErrorKind::ConnectionAborted,
             _ => io::ErrorKind::InvalidData,
@@ -286,6 +294,9 @@ pub const RATE: u64 = 4096;
 
 /// Programs running at the same time. Each may take [`Limits::memory`].
 pub const MOST_AT_ONCE: usize = 4;
+
+/// How often a read that waits asks whether it is still wanted.
+pub const LOOK: Duration = Duration::from_millis(100);
 
 /// How long [`start`] waits for one of the others to end.
 const TURN: Duration = Duration::from_secs(5);
@@ -608,6 +619,34 @@ impl Output {
         Ok(ready)
     }
 
+    /// [`Read::read`] that ends the program once `wanted` says no: asked
+    /// every [`LOOK`] while there is nothing to read, and while a program
+    /// that has closed its output does not exit.
+    pub fn read_while(&mut self, buf: &mut [u8], wanted: &dyn Fn() -> bool) -> io::Result<usize> {
+        assert_not_ui_thread();
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(done) = self.done {
+            return done.map(|()| 0).map_err(RunError::io);
+        }
+        let left = self.size - self.got;
+        if left == 0 {
+            // Is there more?
+            return match self.next(&mut [0u8; 1], wanted)? {
+                0 => self.finish(wanted).map(|()| 0).map_err(RunError::io),
+                _ => Err(self.give_up(RunError::TooMuch).io()),
+            };
+        }
+        let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+        let n = self.next(&mut buf[..n], wanted)?;
+        if n == 0 {
+            return self.finish(wanted).map(|()| 0).map_err(RunError::io);
+        }
+        self.got += n as u64;
+        Ok(n)
+    }
+
     fn give_up(&mut self, why: RunError) -> RunError {
         let _ = self.orders.send(Order::Kill);
         self.done = Some(Err(why));
@@ -615,7 +654,7 @@ impl Output {
     }
 
     /// The next of its output, waited for while there is patience left.
-    fn next(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn next(&mut self, buf: &mut [u8], wanted: &dyn Fn() -> bool) -> io::Result<usize> {
         loop {
             match self.stdout.read(buf) {
                 Ok(n) => {
@@ -629,21 +668,37 @@ impl Output {
             }
             let begun = Instant::now();
             // Also ends one that takes its output back again and again.
-            if self.credit.is_zero() || !readable(&self.stdout, self.credit)? {
+            if self.credit.is_zero() {
                 return Err(self.give_up(RunError::Silent).io());
+            }
+            if !readable(&self.stdout, LOOK.min(self.credit))? && !wanted() {
+                return Err(self.give_up(RunError::Stopped).io());
             }
             self.credit = self.credit.saturating_sub(begun.elapsed());
         }
     }
 
     /// Its output is at an end; is it all, and what does it say itself?
-    fn finish(&mut self) -> Result<(), RunError> {
+    fn finish(&mut self, wanted: &dyn Fn() -> bool) -> Result<(), RunError> {
         let _ = self.orders.send(Order::Finish);
-        let result = match self.end.recv() {
+        let ended = loop {
+            match self.end.recv_timeout(LOOK) {
+                Err(mpsc::RecvTimeoutError::Timeout) if wanted() => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(self.give_up(RunError::Stopped));
+                }
+                ended => break ended,
+            }
+        };
+        let killed = |s: ExitStatus| matches!(s.signal(), Some(libc::SIGKILL | libc::SIGTERM));
+        let result = match ended {
             Err(_) => Err(RunError::Stopped),
             Ok(Ended {
                 killed: Some(why), ..
             }) => Err(why),
+            Ok(Ended { status, .. }) if self.got < self.size && killed(status) => {
+                Err(RunError::Killed)
+            }
             Ok(Ended { status, .. }) if self.got < self.size => Err(RunError::TooLittle {
                 got: self.got,
                 status,
@@ -668,27 +723,6 @@ impl Read for Output {
     /// Up to `size` bytes; then `Ok(0)` if the program wrote no more and
     /// exited with success, else an error.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        assert_not_ui_thread();
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if let Some(done) = self.done {
-            return done.map(|()| 0).map_err(RunError::io);
-        }
-        let left = self.size - self.got;
-        if left == 0 {
-            // Is there more?
-            return match self.next(&mut [0u8; 1])? {
-                0 => self.finish().map(|()| 0).map_err(RunError::io),
-                _ => Err(self.give_up(RunError::TooMuch).io()),
-            };
-        }
-        let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
-        let n = self.next(&mut buf[..n])?;
-        if n == 0 {
-            return self.finish().map(|()| 0).map_err(RunError::io);
-        }
-        self.got += n as u64;
-        Ok(n)
+        self.read_while(buf, &|| true)
     }
 }

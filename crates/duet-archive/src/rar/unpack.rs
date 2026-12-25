@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! Packed RAR members, unpacked by a program that is installed.
 //!
-//! **Which program** ([`programs`]): `unrar`, else 7-Zip, else `bsdtar`, the
-//! first that is there; the next one if a program ends without having
-//! printed anything (7-Zip without its RAR part, a libarchive that is too
-//! old).
+//! **Which program** ([`programs`]): `unrar`, else 7-Zip, the first that is
+//! there; the next one if a program ends without having printed anything
+//! (7-Zip without its RAR part). Only what reads a RAR archive as nothing
+//! else: a member's data can look like an archive of another kind, and
+//! `bsdtar` takes whatever fits best, which cannot be turned off.
 //!
 //! **What it is given.** Names are never passed on. A member of an ordinary
 //! archive is put into one of its own ([`Single`]), so that nothing but it
@@ -30,8 +31,8 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use duet_types::{ErrorKind, Result, VfsError};
@@ -40,9 +41,9 @@ use rustix::fs::{MemfdFlags, Mode, SealFlags};
 use tokio::runtime::Handle;
 
 use super::refused;
-use super::run::{self, Failure, LOOK, Order, Part, Run, Ticket};
+use super::run::{self, Failure, Order, Part, Prints, Run, Ticket};
 use super::single::Single;
-use crate::sandbox::{self, Arg, Limits, RunError, StartError, Tool, Turn};
+use crate::sandbox::{self, Arg, LOOK, Limits, RunError, StartError, Tool, Turn};
 use crate::solid::budget::{CHARGE_WAIT, MemBudget, abandoned};
 use crate::solid::source::{CANCEL_GRAIN, SyncSource, vfs_to_io};
 use crate::solid::spill::MemberSpills;
@@ -68,56 +69,48 @@ pub struct Program {
     pub name: &'static str,
     /// As [`Tool::find`] takes them.
     pub find: Vec<String>,
-    /// To print everything there is in the archive.
-    pub args: Vec<Arg>,
+    /// To print everything there is in the archive: one of RAR 4 or older,
+    /// and one of RAR 5.
+    pub args: [Vec<Arg>; 2],
     /// It prints the targets of links too, where they are data.
     pub prints_links: bool,
+    /// It prints the data of a file again for a copy that only refers to it.
+    pub prints_copies: bool,
     /// The exit status by which it says that a checksum is wrong.
     pub bad_checksum: Option<i32>,
-    /// It gets through an archive that has more in it than files with data.
-    pub any_archive: bool,
 }
 
 /// The programs Duet knows, best first.
 pub fn programs() -> Vec<Program> {
-    let program = |name, find: &[&str], args: &[&'static str]| Program {
-        name,
-        find: find.iter().map(|&f| f.into()).collect(),
-        args: args
-            .iter()
-            .map(|a| Arg::Text(a))
-            .chain([Arg::Archive])
-            .collect(),
-        prints_links: false,
-        bad_checksum: None,
-        any_archive: true,
+    let args = |all: &[&'static str]| -> Vec<Arg> {
+        let all = all.iter().map(|a| Arg::Text(a));
+        all.chain([Arg::Archive]).collect()
     };
+    // One thread, as there are no others; no messages; no password asked
+    // for; older versions of a file too.
+    let unrar = args(&["p", "-mt1", "-inul", "-p-", "-ver", "--"]);
+    // Messages apart from the data; one thread. Without the type it looks
+    // for any kind of archive anywhere in the file.
+    let seven = |kind| args(&["x", kind, "-so", "-bso2", "-mmt=off", "-p-", "--"]);
     vec![
-        // One thread, as there are no others; no messages; no password
-        // asked for; older versions of a file too.
         Program {
+            name: UNRAR,
+            find: vec!["unrar".into()],
+            args: [unrar.clone(), unrar],
+            prints_links: false,
+            prints_copies: false,
             bad_checksum: Some(3),
-            ..program(
-                UNRAR,
-                &["unrar"],
-                &["p", "-mt1", "-inul", "-p-", "-ver", "--"],
-            )
         },
         Program {
-            prints_links: true,
+            name: "7-Zip",
             // Not the `7z` in `$PATH`, which may be a script.
-            ..program(
-                "7-Zip",
-                &["/usr/lib/7zip/7z", "/usr/lib/p7zip/7z", "7zz"],
-                // Messages apart from the data; one thread.
-                &["x", "-so", "-bso2", "-mmt=off", "-p-", "--"],
-            )
-        },
-        Program {
-            // libarchive 3.8 prints zeros without end for an empty file,
-            // and 3.7 and 3.8 stop at the first folder or link.
-            any_archive: false,
-            ..program("bsdtar", &["bsdtar"], &["-xOf"])
+            find: ["/usr/lib/7zip/7z", "/usr/lib/p7zip/7z", "7zz"]
+                .map(String::from)
+                .to_vec(),
+            args: [seven("-trar"), seven("-trar5")],
+            prints_links: true,
+            prints_copies: true,
+            bad_checksum: None,
         },
     ]
 }
@@ -135,6 +128,36 @@ pub(super) struct Shared {
     /// The copy of a solid archive on the disk. Locked while it is made, so
     /// that there is only one.
     copy: Mutex<Option<Arc<Copied>>>,
+    /// Of a solid archive: every file behind it would take unpacking all
+    /// that is before it, to fail again.
+    damage: Mutex<Option<Damage>>,
+    /// Reads that wait for a program to be allowed to run.
+    queued: AtomicUsize,
+}
+
+/// Where a solid archive cannot be unpacked any further.
+#[derive(Debug)]
+struct Damage {
+    /// The first byte, of which part, that cannot be had.
+    from: (usize, u64),
+    /// By these: with another installed it is worth a try.
+    programs: Vec<&'static str>,
+    kind: io::ErrorKind,
+    what: String,
+}
+
+impl Damage {
+    /// What a reader of `part` is told.
+    fn error(&self, part: usize) -> io::Error {
+        io::Error::new(
+            self.kind,
+            if self.from.0 < part {
+                format!("a file before it, which it builds on: {}", self.what)
+            } else {
+                self.what.clone()
+            },
+        )
+    }
 }
 
 impl Drop for Shared {
@@ -175,12 +198,19 @@ impl RarState {
             patience,
             silence,
             copy: Mutex::default(),
+            damage: Mutex::default(),
+            queued: AtomicUsize::new(0),
         }))
     }
 
     /// Programs started so far.
     pub fn started(&self) -> u64 {
         self.0.started.load(Ordering::Relaxed)
+    }
+
+    /// Reads that wait for a program to be allowed to run.
+    pub fn queued(&self) -> usize {
+        self.0.queued.load(Ordering::Relaxed)
     }
 
     /// Programs that wait: for the next member, and for the next read of a
@@ -236,7 +266,7 @@ pub(super) fn installed(known: &[Program], order: &Order) -> Result<Vec<(Program
     for p in known {
         let names: Vec<&str> = p.find.iter().map(String::as_str).collect();
         match Tool::find(&names) {
-            Ok(_) if !p.any_archive && !order.only_files => unfit = Some(p.name),
+            Ok(_) if p.prints_copies && order.vague_copies => unfit = Some(p.name),
             Ok(tool) => there.push((p.clone(), tool)),
             Err(StartError::NoTool) => {}
             Err(e) => return Err(refused(e.to_string())),
@@ -245,12 +275,12 @@ pub(super) fn installed(known: &[Program], order: &Order) -> Result<Vec<(Program
     match unfit {
         _ if !there.is_empty() => Ok(there),
         Some(name) => Err(refused(format!(
-            "it is in a solid archive with folders, links or empty files, which {name} can\u{2019}t \
-             unpack reliably. Install unrar or 7-Zip"
+            "it is in a solid archive with copies of files that have no checksum, which {name} \
+             can\u{2019}t unpack reliably. Install unrar"
         ))),
         None => Err(refused(
-            "it is compressed, and no program that can unpack it is installed. Install unrar, \
-             7-Zip or bsdtar",
+            "it is compressed, and no program that can unpack it is installed. Install unrar or \
+             7-Zip",
         )),
     }
 }
@@ -447,6 +477,13 @@ impl Packed {
     /// from make room for it, now or as soon as they have not been for long
     /// enough: so nobody waits for himself, or two for each other.
     fn turn(&self, gone: &AtomicBool) -> io::Result<Turn> {
+        self.shared.queued.fetch_add(1, Ordering::Relaxed);
+        let turn = self.wait_for_turn(gone);
+        self.shared.queued.fetch_sub(1, Ordering::Relaxed);
+        turn
+    }
+
+    fn wait_for_turn(&self, gone: &AtomicBool) -> io::Result<Turn> {
         let budget = &self.shared.budget;
         let mut seen = budget.moves();
         let mut until = Instant::now() + self.shared.patience;
@@ -480,14 +517,23 @@ impl Packed {
     fn start(&self, (program, tool): &(Program, Tool), gone: &AtomicBool) -> io::Result<Run> {
         let ppmd = if self.order.old { PPMD } else { 0 };
         let memory = self.order.dictionary + ALLOWANCE + ppmd;
+        // A copy on the disk can take long, and needs neither of the others.
+        let mut archive = None;
+        if self.copy_in_memory() == 0 {
+            archive = Some(self.archive(gone)?);
+        }
+        // Then the turn: who waits for one takes no memory from others.
+        let turn = self.turn(gone)?;
         let charge = self.shared.budget.charge_patiently(
             memory + self.copy_in_memory(),
             self.shared.patience,
             &|| gone.load(Ordering::Relaxed),
         )?;
-        let archive = self.archive(gone)?;
-        let turn = self.turn(gone)?;
-        let total = self.order.total(program.prints_links);
+        let archive = match archive {
+            Some(a) => a,
+            None => self.archive(gone)?,
+        };
+        let total = self.order.total(Prints::of(program));
         let limits = Limits {
             memory,
             // An hour, and a second for each MiB.
@@ -496,7 +542,9 @@ impl Packed {
             // comes before it is printed too, and so breaks the silence.
             silence: self.shared.silence,
         };
-        let out = sandbox::start_in(turn, tool, &program.args, &archive.file, total, limits)
+        let [old, new] = &program.args;
+        let args = if self.order.old { old } else { new };
+        let out = sandbox::start_in(turn, tool, args, &archive.file, total, limits)
             .map_err(no_program)?;
         self.shared.started.fetch_add(1, Ordering::Relaxed);
         Ok(Run::new(
@@ -509,9 +557,41 @@ impl Packed {
         ))
     }
 
+    fn names(&self) -> Vec<&'static str> {
+        self.programs.iter().map(|(p, _)| p.name).collect()
+    }
+
+    /// The error of a read that ends at `end` of the part, if it is known to
+    /// run into damage.
+    fn known_damage(&self, end: u64) -> Option<io::Error> {
+        let known = self.shared.damage.lock();
+        let known = known.unwrap_or_else(PoisonError::into_inner);
+        let part = self.part_number();
+        known
+            .as_ref()
+            .filter(|d| self.in_order() && d.from <= (part, end) && d.programs == self.names())
+            .map(|d| d.error(part))
+    }
+
+    /// Nothing can be had `from` there on; returns what to say about it.
+    fn found_damage(&self, from: (usize, u64), e: &io::Error) -> io::Error {
+        let damage = Damage {
+            from,
+            programs: self.names(),
+            kind: e.kind(),
+            what: e.to_string(),
+        };
+        let error = damage.error(self.part_number());
+        if self.in_order() {
+            let known = self.shared.damage.lock();
+            *known.unwrap_or_else(PoisonError::into_inner) = Some(damage);
+        }
+        error
+    }
+
     /// The programs that were tried ended without a word.
     fn damaged(&self) -> io::Error {
-        let names: Vec<&str> = self.programs.iter().map(|(p, _)| p.name).collect();
+        let names = self.names();
         let help = if names.contains(&UNRAR) {
             ""
         } else {
@@ -590,6 +670,11 @@ impl Unpack for Packed {
         gone: &Arc<AtomicBool>,
     ) -> io::Result<Vec<u8>> {
         let part = self.part_number();
+        if let Some(e) = self.known_damage(at + len as u64) {
+            return Err(e);
+        }
+        // Where nothing at all was printed.
+        const START: (usize, u64) = (0, 1);
         let own = worker.take().and_then(Ticket::redeem);
         let own = own.filter(|r| r.can_reach(part, at));
         let mut run = match own {
@@ -604,7 +689,9 @@ impl Unpack for Packed {
             let mut r = match run.take() {
                 Some(r) => r,
                 None => {
-                    let p = left.next().ok_or_else(|| self.damaged())?;
+                    let p = left
+                        .next()
+                        .ok_or_else(|| self.found_damage(START, &self.damaged()))?;
                     by = Some(&p.0);
                     self.start(p, gone)?
                 }
@@ -629,17 +716,24 @@ impl Unpack for Packed {
                     if let Some(p) = by
                         && p.bad_checksum.is_some_and(|s| status.code() == Some(s))
                     {
-                        return Err(io::Error::new(
+                        let e = io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("the archive is damaged: {} finds a wrong checksum", p.name),
-                        ));
+                        );
+                        return Err(self.found_damage(START, &e));
                     }
                     failed = true;
                 }
                 // Nor is it a matter of trying again, if another found
                 // nothing in it either.
                 Err(Failure::Failed(e)) if failed && RunError::of(&e) == Some(RunError::Silent) => {
-                    return Err(self.damaged());
+                    return Err(self.found_damage(START, &self.damaged()));
+                }
+                Err(Failure::Failed(e)) if e.kind() == io::ErrorKind::InvalidData => {
+                    let (at_part, at) = r.place();
+                    // It stopped there, or all of the part is wrong.
+                    let size = self.order.parts.get(at_part).map_or(0, |p| p.size);
+                    return Err(self.found_damage((at_part, size.min(at + 1)), &e));
                 }
                 Err(Failure::Failed(e)) => return Err(e),
             }

@@ -15,7 +15,7 @@ use duet_types::{Caps, EntryKind, Result, VfsError};
 use duet_vfs::AsyncReadSeek;
 use duet_vfs::mount::{BlockingSource, MountSource};
 
-use super::run::{Order, Part};
+use super::run::{Order, Part, What};
 use super::single::Single;
 use super::unpack::{
     DECODER_MEMORY, How, Packed, Program, RarState, installed, is_local, may_copy, programs,
@@ -155,11 +155,12 @@ fn order(headers: &Headers, hold: &mut dyn FnMut(u64) -> Result<()>) -> Result<O
     if !headers.solid && !headers.members.iter().any(solid) {
         return Ok(None);
     }
-    // Whether the program has anything to print: a special file's data (of
-    // no use) too, but none that only leads to another member.
+    // Whether a program has anything to print: a special file's data (of no
+    // use) too. For a hard link none does, whatever size it says it has; for
+    // a copy 7-Zip does, but not if it says 0.
     let has_data = |m: &&Member| {
-        let own = matches!(m.kind, Kind::File | Kind::Symlink(None) | Kind::Special);
-        own && m.size.is_none_or(|n| n > 0)
+        !matches!(m.kind, Kind::Dir | Kind::Symlink(Some(_)) | Kind::SameAs(_))
+            && m.size.is_none_or(|n| n > 0)
     };
     let with_data = || headers.members.iter().filter(has_data);
     let n = with_data().count();
@@ -167,14 +168,24 @@ fn order(headers: &Headers, hold: &mut dyn FnMut(u64) -> Result<()>) -> Result<O
     hold((n * size_of::<Part>() + blake2s * 48) as u64)?;
     let mut order = Order {
         parts: Vec::with_capacity(n),
-        only_files: headers
-            .members
-            .iter()
-            .all(|m| m.kind == Kind::File && has_data(&m)),
         old: headers.version == Version::V4,
         ..Order::default()
     };
     for m in with_data() {
+        if matches!(m.kind, Kind::CopyOf(_)) {
+            // With a password the checksum may be keyed.
+            let checked = (m.crc.is_some() || m.blake2.is_some()) && m.encryption.is_none();
+            match m.size.filter(|_| checked) {
+                Some(size) => order.parts.push(Part {
+                    at: m.data_at,
+                    size,
+                    sums: sums(m),
+                    what: What::Copy,
+                }),
+                None => order.vague_copies = true,
+            }
+            continue;
+        }
         let trouble = match (State::of(m), m.size) {
             (State::Encrypted, _) => Some("encrypted"),
             (State::Unknown, _) => Some("packed by a version of RAR that Duet doesn\u{2019}t know"),
@@ -193,7 +204,11 @@ fn order(headers: &Headers, hold: &mut dyn FnMut(u64) -> Result<()>) -> Result<O
             at: m.data_at,
             size: m.size.unwrap_or(m.packed),
             sums: sums(m),
-            link: m.kind == Kind::Symlink(None),
+            what: if m.kind == Kind::Symlink(None) {
+                What::Link
+            } else {
+                What::File
+            },
         });
     }
     Ok(Some(order))
@@ -332,7 +347,7 @@ impl ArchiveFormat for RarFormat {
         let any_same = headers
             .members
             .iter()
-            .any(|m| matches!(m.kind, Kind::SameAs(_)));
+            .any(|m| matches!(m.kind, Kind::SameAs(_) | Kind::CopyOf(_)));
         for (i, m) in headers.members.iter().enumerate() {
             if i % 1024 == 0 {
                 cancelled()?;
@@ -376,7 +391,7 @@ impl ArchiveFormat for RarFormat {
                         data,
                     }
                 }
-                Kind::SameAs(of) => {
+                Kind::SameAs(of) | Kind::CopyOf(of) => {
                     let found = files.find(of).cloned();
                     let Some(file) = found.filter(|f| !contradicts(m, f)) else {
                         // To a later member, to none, or to one it says it
@@ -534,7 +549,7 @@ impl RarFormat {
             at: data.at,
             size,
             sums: data.sums.clone(),
-            link: false,
+            what: What::File,
         };
         let (how, order) = match &data.order {
             Some(order) => {
@@ -563,7 +578,7 @@ impl RarFormat {
                     parts: vec![part.clone()],
                     old: matches!(data.packing, Packing::V4 { .. }),
                     dictionary,
-                    only_files: true,
+                    vague_copies: false,
                     trouble: None,
                 };
                 (How::Alone(one), Arc::new(order))

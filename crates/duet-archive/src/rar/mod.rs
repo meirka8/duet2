@@ -106,9 +106,10 @@ pub enum Kind {
     Dir,
     /// `None` for one whose target is its data.
     Symlink(Option<Vec<u8>>),
-    /// The same file as an earlier member of that name: a hard link, or a
-    /// copy stored once.
+    /// The same file as an earlier member of that name: a hard link.
     SameAs(Vec<u8>),
+    /// A copy of an earlier member of that name, stored once.
+    CopyOf(Vec<u8>),
     /// A pipe, device or socket.
     Special,
 }
@@ -344,7 +345,7 @@ impl<R: Read + Seek> Chain<'_, R> {
             }
         }
         let target = match &m.kind {
-            Kind::Symlink(Some(t)) | Kind::SameAs(t) => (t.len(), t.capacity()),
+            Kind::Symlink(Some(t)) | Kind::SameAs(t) | Kind::CopyOf(t) => (t.len(), t.capacity()),
             _ => (0, 0),
         };
         self.names += (m.name.len() + target.0) as u64;

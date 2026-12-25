@@ -318,8 +318,8 @@ fn record(r: &mut Fields<'_>, m: &mut Member) -> Result<()> {
             m.kind = match kind {
                 // Of Unix, of Windows, a junction.
                 1..=3 => Kind::Symlink(Some(target)),
-                // A hard link, a copy.
-                4 | 5 => Kind::SameAs(target),
+                4 => Kind::SameAs(target),
+                5 => Kind::CopyOf(target),
                 _ => Kind::Special,
             };
         }

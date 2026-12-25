@@ -204,8 +204,14 @@ impl Confinement {
             // SAFETY: a limit of this process, and room for it.
             check(unsafe { libc::prlimit(0, resource, std::ptr::null(), &mut now) }.into())?;
             let most = most.min(now.rlim_max);
+            // At the hard limit the kernel kills, as anybody could; a second
+            // before, it says why (`SIGXCPU`).
+            let first = match resource {
+                libc::RLIMIT_CPU if most > 1 => most - 1,
+                _ => most,
+            };
             let limit = libc::rlimit {
-                rlim_cur: most,
+                rlim_cur: first,
                 rlim_max: most,
             };
             // SAFETY: the same, the other way round.
