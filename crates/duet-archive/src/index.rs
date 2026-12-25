@@ -144,6 +144,8 @@ pub struct ArchiveIndex<L> {
     rejected_total: u64,
     members: u64,
     total_size: u64,
+    /// See [`IndexBuilder::mark_confidential`].
+    confidential: bool,
     /// The container file this index was built from (`container.rs`).
     container: Option<crate::container::ContainerIdentity>,
 }
@@ -354,6 +356,12 @@ impl<L> ArchiveIndex<L> {
             NodeKind::Dir { children } => Some(children.iter().map(|(n, &c)| (&**n, c))),
             _ => None,
         }
+    }
+
+    /// Whether the names were encrypted
+    /// ([`IndexBuilder::mark_confidential`]).
+    pub fn is_confidential(&self) -> bool {
+        self.confidential
     }
 
     /// Metadata of node `id` itself (a link is not followed).
@@ -623,6 +631,7 @@ impl<L> IndexBuilder<L> {
                 rejected_total: 0,
                 members: 0,
                 total_size: 0,
+                confidential: false,
                 container: None,
             },
             name_bytes: 0,
@@ -631,6 +640,13 @@ impl<L> IndexBuilder<L> {
 
     pub fn limits(&self) -> &ArchiveLimits {
         &self.limits
+    }
+
+    /// The names themselves were encrypted: the index and everything it
+    /// leads to is confidential, whether a member's data is encrypted or
+    /// not.
+    pub fn mark_confidential(&mut self) {
+        self.index.confidential = true;
     }
 
     pub fn name_options(&self) -> &NameOptions {

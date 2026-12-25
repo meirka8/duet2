@@ -322,7 +322,6 @@ impl FileSystem for Confined {
                     from: src.name(),
                     to_dir: dst.dirfd(),
                     to: dst.name(),
-                    same_folder: from.parent() == to.parent(),
                 },
                 "renameat2",
                 from,

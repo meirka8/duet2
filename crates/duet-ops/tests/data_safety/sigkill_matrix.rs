@@ -1150,8 +1150,18 @@ fn rename_sigkill_after_the_old_name_was_given_back_only_the_private_name_goes()
                     std::fs::hard_link(old, aside).unwrap();
                 }
             };
-            let left = rename_killed_with_old_name_set_aside(&world, resume_it, true, then);
-            assert_eq!(left, [] as [PathBuf; 0], "given back: {given_back}");
+            // A link to what is at the old name can have been there before
+            // the job, so it does not say that the rename was finished.
+            let finished = !given_back;
+            let left = rename_killed_with_old_name_set_aside(&world, resume_it, finished, then);
+            // Then something is at the new name, and that is reported.
+            let new = world.root.join("dst/a.bin");
+            let told = if resume_it && given_back {
+                vec![new]
+            } else {
+                vec![]
+            };
+            assert_eq!(left, told, "given back: {given_back}");
             assert!(world.capture().partials().is_empty());
             let old = std::fs::read(world.root.join("src/a.bin")).unwrap();
             assert_eq!(old, b"saved");
@@ -2346,19 +2356,16 @@ fn rename_sigkill_in_a_folder_that_cannot_be_listed_is_settled() {
     }
 }
 
-/// The scratch files that tell how links are numbered, from a kill between
-/// making and removing them.
+/// The scratch files that show whether inode numbers can be trusted, from a
+/// kill between making and removing them: nothing has been renamed yet.
 #[test]
-fn rename_sigkill_while_looking_at_link_numbers_leaves_no_scratch_file() {
+fn rename_sigkill_while_looking_at_inode_numbers_leaves_no_scratch_file() {
     for resume_it in [true, false] {
-        let mut world = World::new();
-        let folder = duet_vfs::failpoint::NO_FLAGS_OWN_NUMBERS;
-        world.root = world.root.join(folder);
-        std::fs::create_dir(&world.root).unwrap();
+        let world = world_without_rename_flags();
         let scenario = scenarios::rename(&world);
         let spec = scenario.spec(&world, Backend::Local);
         crash_at(&world, &spec, "vfs.rename.numbers");
-        assert_eq!(world.capture().partials().len(), 2);
+        assert_eq!(world.capture().partials().len(), 3);
         let report = world.scan(JOB).unwrap();
         if resume_it {
             resume(&world, Backend::Local, &report);
@@ -2367,11 +2374,49 @@ fn rename_sigkill_while_looking_at_link_numbers_leaves_no_scratch_file() {
         }
         assert!(world.capture().partials().is_empty());
         let names = ["src/a.bin", "dst/a.bin"].map(|n| world.root.join(n).exists());
-        assert_eq!(
-            names,
-            [true, true],
-            "as in the row for the kill after the link"
-        );
+        assert_eq!(names, [!resume_it, resume_it]);
         assert_nothing_left_to_recover(&world);
+    }
+}
+
+/// A private-looking name that is a hard link to the source from before the
+/// job, and a kill before the rename: the name goes, but the rename has not
+/// been done, whether or not something is at the new name.
+#[test]
+fn rename_sigkill_before_the_rename_beside_a_planted_link_is_not_called_done() {
+    for resume_it in [true, false] {
+        for taken in ["", "other", "same file"] {
+            let world = world_without_rename_flags();
+            let scenario = scenarios::rename(&world);
+            let spec = scenario.spec(&world, Backend::Local);
+            crash_at(&world, &spec, "step.before_effect@0");
+            let (old, new) = (world.root.join("src/a.bin"), world.root.join("dst/a.bin"));
+            let planted = world.root.join("src/.duet-partial-1f-a.bin.renamed");
+            std::fs::hard_link(&old, &planted).unwrap();
+            match taken {
+                "other" => std::fs::write(&new, b"other").unwrap(),
+                "same file" => std::fs::hard_link(&old, &new).unwrap(),
+                _ => {}
+            }
+            let mine = std::fs::read(&old).unwrap();
+            let report = world.scan(JOB).unwrap();
+            if resume_it {
+                let resumed = resume(&world, Backend::Local, &report);
+                assert_eq!(resumed.decision.already_applied, [] as [u32; 0], "{taken}");
+                let report = resumed.report.expect("the rename is still to be done");
+                assert_eq!(report.skipped.is_empty(), taken.is_empty(), "{report:?}");
+            } else {
+                discard(&world, Backend::Local, &report);
+            }
+            assert!(!planted.exists());
+            let moved = resume_it && taken.is_empty();
+            assert_eq!(std::fs::read(&old).ok(), (!moved).then(|| mine.clone()));
+            if moved {
+                assert_eq!(std::fs::read(&new).unwrap(), mine);
+            } else if taken == "other" {
+                assert_eq!(std::fs::read(&new).unwrap(), b"other");
+            }
+            assert_nothing_left_to_recover(&world);
+        }
     }
 }

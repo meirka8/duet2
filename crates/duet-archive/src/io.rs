@@ -163,20 +163,26 @@ impl RangeReader {
     }
 }
 
+/// Where a seek leads, in a stream of `len` bytes read up to `current`.
+/// Past the end is allowed, as for files.
+pub(crate) fn seek_target(position: io::SeekFrom, current: u64, len: u64) -> io::Result<u64> {
+    match position {
+        io::SeekFrom::Start(n) => Some(n),
+        io::SeekFrom::End(d) => len.checked_add_signed(d),
+        io::SeekFrom::Current(d) => current.checked_add_signed(d),
+    }
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "seek to a negative or overflowing position",
+        )
+    })
+}
+
 impl AsyncSeek for RangeReader {
     fn start_seek(self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
         let this = self.get_mut();
-        let target = match position {
-            io::SeekFrom::Start(n) => Some(n),
-            io::SeekFrom::End(d) => this.len.checked_add_signed(d),
-            io::SeekFrom::Current(d) => this.pos.checked_add_signed(d),
-        }
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to a negative or overflowing position",
-            )
-        })?;
+        let target = seek_target(position, this.pos, this.len)?;
         this.pos = target;
         this.inner_pos = None;
         Ok(())

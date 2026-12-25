@@ -29,6 +29,7 @@ use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
 use super::crypto::Body;
+use crate::io::seek_target;
 
 fn crc_mismatch(expected: u32, got: u32) -> io::Error {
     io::Error::new(
@@ -50,20 +51,6 @@ fn truncated() -> io::Error {
         "the member's compressed data ends before its declared size (truncated or corrupt \
          archive)",
     )
-}
-
-pub(super) fn seek_target(position: io::SeekFrom, current: u64, len: u64) -> io::Result<u64> {
-    match position {
-        io::SeekFrom::Start(n) => Some(n),
-        io::SeekFrom::End(d) => len.checked_add_signed(d),
-        io::SeekFrom::Current(d) => current.checked_add_signed(d),
-    }
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "seek to a negative or overflowing position",
-        )
-    })
 }
 
 enum Phase {

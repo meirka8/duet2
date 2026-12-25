@@ -2,7 +2,7 @@
 //! Member streams of compressed (and sparse) tar archives.
 //!
 //! A [`MemberStream`] is an `AsyncRead + AsyncSeek` of one member. Its bytes
-//! come from the archive's tail ring or the member's spill (`spill.rs`) when
+//! come from the archive's tail ring or the member's spill (`solid/spill.rs`) when
 //! they hold them, else from a [`Positioned`] decoder -- a codec decoder
 //! over the container plus the decompressed offset it has reached --
 //! driven chunk by chunk on the runtime's blocking pool (the codecs are
@@ -32,74 +32,23 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, SeekFrom};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use duet_types::{ErrorKind, VfsError};
-use duet_vfs::AsyncReadSeek;
 use duet_vfs::mount::MountSource;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::codec::{self, Codec, Decode, MemBudget, SeekShared, Source, abandoned};
+use super::codec::{self, Codec, Decode, SeekShared, Source};
 use super::header::Chunk;
-use super::spill::{MemberSpill, MemberSpills};
-
-/// A `VfsError` as an `io::Error` that keeps what matters of its kind
-/// (`Retryable` becomes `TimedOut`, which maps back to `Retryable` and
-/// which no reader retries in a loop).
-// Callers hold the `Box` every `Result` carries.
-#[allow(clippy::boxed_local)]
-pub fn vfs_to_io(e: Box<VfsError>) -> io::Error {
-    let kind = match e.kind() {
-        ErrorKind::NotFound => io::ErrorKind::NotFound,
-        ErrorKind::Permission => io::ErrorKind::PermissionDenied,
-        ErrorKind::Retryable => io::ErrorKind::TimedOut,
-        _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, *e)
-}
-
-/// The container read synchronously, from a blocking-pool thread.
-pub struct SyncSource {
-    inner: Box<dyn AsyncReadSeek>,
-    handle: Handle,
-}
-
-impl SyncSource {
-    /// Opens `src`'s container (the framework checks it is still the file
-    /// that was indexed). Blocks: call from the blocking pool only.
-    pub fn open(handle: &Handle, src: &MountSource) -> io::Result<Self> {
-        let inner = handle
-            .block_on(crate::container::open_container(src))
-            .map_err(vfs_to_io)?;
-        Ok(SyncSource {
-            inner,
-            handle: handle.clone(),
-        })
-    }
-}
-
-impl Read for SyncSource {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let SyncSource { inner, handle } = self;
-        handle.block_on(inner.read(buf))
-    }
-}
-
-impl Seek for SyncSource {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let SyncSource { inner, handle } = self;
-        handle.block_on(inner.seek(pos))
-    }
-}
-
-/// How often (in decompressed bytes) a read checks its cancel flag.
-pub const CANCEL_GRAIN: usize = 64 * 1024;
+use crate::io::seek_target;
+use crate::solid::budget::{MemBudget, abandoned};
+use crate::solid::source::{CANCEL_GRAIN, SyncSource};
+use crate::solid::spill::{MemberSpill, MemberSpills};
 
 fn cancelled(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Relaxed)
@@ -640,17 +589,7 @@ impl AsyncRead for MemberStream {
 impl AsyncSeek for MemberStream {
     fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
         let this = self.get_mut();
-        let target = match position {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(d) => this.size.checked_add_signed(d),
-            SeekFrom::Current(d) => this.pos.checked_add_signed(d),
-        }
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to a negative or overflowing position",
-            )
-        })?;
+        let target = seek_target(position, this.pos, this.size)?;
         // Nothing moves until the next read: it fetches from wherever
         // `pos` is then (the buffer and any read in flight are tagged
         // with the offset they hold).

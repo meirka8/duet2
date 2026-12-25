@@ -152,6 +152,14 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.aes]
 opt-level = 3
+# 7z: half a million rounds of SHA-256 per password, PPMd, and the readers
+# every unpacked byte passes through.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.ppmd-rust]
+opt-level = 3
+[profile.dev.package.sevenz-rust2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

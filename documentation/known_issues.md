@@ -592,8 +592,22 @@ source: the only copy.
 **Now:** the planner compares each top-level source's `(dev, ino)` with
 its destination's and refuses the whole plan with "… are the same file;
 nothing can be copied or moved onto itself" (the dialog stays open), as
-Total Commander does. What this changes and what is left:
+Total Commander does. On a drive that does not number its files (inode number
+0, some FUSE drivers) the folders decide, with every symlink resolved. Where
+they cannot be told apart either (two paths that differ only in case, or on
+different mounts of one drive), the plan is refused with "it cannot be told
+whether … is the same file", also when it is another file. What this changes
+and what is left:
 
+- **On a drive without file numbers one folder can pass for two.** Paths on one
+  mount that differ in more than case count as two folders. That is wrong where
+  the driver itself shows a folder under two names: DOS short names
+  (`PROGRA~1`), or a driver that follows links itself. The file is then not
+  recognised as the same one. No driver that does both is known.
+- **Before Linux 5.8 the kernel does not say which mount a path is on.** There
+  every copy or move within a drive without file numbers is refused if its
+  destination has an entry of that name already, whatever is chosen for
+  conflicts. Remove or rename that entry first.
 - **Duplicating a file in its own directory is refused.** F5 with both
   panels on one directory used to reach the conflict prompt, where
   Auto-rename made a copy named `a (2).txt`; it is now an error. TC
@@ -852,14 +866,15 @@ its last step; the sources stayed. Now:
   lost.
 - **Folders, and files on a drive without hard links** (or a file that may
   not be linked), are looked up and then renamed plainly. So are files where
-  the driver gives every *name* its own inode number, as sshfs does: there
-  Duet could not tell a second link from another file. It finds that out with
-  two empty scratch files and takes its link back. A folder still cannot
+  the driver's inode numbers do not say which file is which (sshfs gives
+  every *name* its own, others one for all): there Duet could not tell a second
+  link from another file. It finds that out beforehand with three empty scratch
+  files, once per mount. A folder still cannot
   replace anything but an empty folder. For a **file** there is a gap between
   the look and the rename, one system call to the next (tens of microseconds
   on a local driver, about one round trip on a network one): a file that
   another program creates there under the same name in that gap is replaced.
-  The same gap is there before a link is taken back. No safer way exists on
+  No safer way exists on
   such a drive, so Duet does not refuse.
 - **Overwriting** goes the way it always did without `RENAME_EXCHANGE`: one
   atomic rename over the old file, one at a time per folder.
@@ -867,6 +882,12 @@ its last step; the sources stayed. Now:
   changed: the kernel checks that before the driver refuses the flag. After
   another error (I/O, a drive pulled out) the step fails and says which two
   names the file has now. Nothing is lost.
+- **A file without a number** (0) on a drive that numbers others is renamed
+  plainly as well. Two files without one are never taken for the same.
+- **If a driver's numbers stop telling files apart** after Duet looked at the
+  scratch files, or a file has no number any more, the first file moved there
+  keeps both names, and the step fails saying so. Delete the old name by hand.
+  The files after it are renamed plainly.
 - **Killed right after the link**, a file being moved has both names, whole
   under each. Two hard links that were there before the job look exactly the
   same, so neither a resumed job nor "discard" removes one: the resumed job
@@ -881,13 +902,41 @@ its last step; the sources stayed. Now:
   `ignore_case`): the driver treats both spellings as one file and may do
   nothing. The job then reports the item as skipped and asks to rename it to a
   different name first.
+- **A driver that gives every file the same inode number** (none is known; a
+  small one was made to test it): a job refuses to overwrite there after its
+  first file, saying that it "was already written by this job", because it
+  knows its own files by number. Nothing is lost. The number 0 counts as none.
+- **A power cut, or a drive pulled out without unmounting it, soon after a
+  move within the drive** can cost the moved files on ntfs-3g: it keeps no
+  journal, and the removal of the old name can reach the disk before the new
+  one. Any program's rename has that weakness there (`mv` as well), and the job
+  reports a move done before it is on the disk. A flush between the two would
+  prevent it, at some 25 ms a file on an SSD (2000 files: 49 s instead of
+  0.3 s), so Duet does without. Unmount the drive before you unplug it. A move
+  from another drive is flushed before anything is removed.
+- **DATA LOSS, not fixed yet: a file moved onto itself through a second mount
+  of the same storage is deleted** (safety audit, 2026-12-25; older than the
+  renames above). Example: one server folder mounted twice with sshfs, a file
+  moved from one mount to the same folder in the other, and "Overwrite"
+  chosen. The two mounts have different device numbers, so Duet takes the
+  file for another one, replaces it with its own copy and removes the
+  "source", which is that copy. The same happens on overlayfs from the upper
+  layer into the merged folder. Copies, "Overwrite if older" and "Rename
+  automatically" lose nothing. Until it is fixed: do not move between two
+  mounts of the same storage.
+- **Search on a drive whose driver follows links itself** can go round in a
+  tree with two links that point upwards, practically without end. Cancel
+  works. No such driver is known.
 - **Before Linux 6.8** Duet does not remember what it found out about a
-  drive's links (there is no mount number that is never reused). On sshfs that
-  means a link, two scratch files and their removal for every moved file.
+  drive's links (there is no mount number that is never reused), and makes the
+  scratch files for every file moved within such a drive: about 0.2 ms on
+  ntfs-3g, several round trips on sshfs.
 
 Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
 the refusals simulated, once with links, once without, and once with an inode
-number per name; and on a small libfuse driver of that last kind. sshfs itself,
+number per name, one for all files, or a new one at every look; and on a small
+libfuse driver of each of these kinds (`scripts/data-safety-fuse.sh`; not run
+in CI). sshfs itself,
 NFS and SMB have not been tried.
 
 ## FR-CFG-07 / T-5.3.1, T-5.3.2: the trash of a drive
@@ -928,8 +977,8 @@ yours.
 
 **A move into the trash that fails** (a file you may not move, a name taken
 meanwhile) removes the `.trashinfo` written for it. One can stay behind if the
-drive goes away at that moment, or if Duet is killed and the job then
-discarded; it describes a file that is not in the trash, and is harmless.
+drive goes away at that moment, if Duet is killed and the job then discarded
+or resumed, or if another job wrote it; it describes a file that is not in the trash, and is harmless.
 
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 
@@ -1030,8 +1079,9 @@ it was copied, or still has the copy's content.
   were removed before. Programs that only read (players, running programs,
   libraries, fonts) are no reason.
   From the last look until the file is gone, a program that opens it for writing
-  has to wait, for well under a millisecond as a rule, and not while files are
-  compared; one that asks not to wait (`O_NONBLOCK`) gets an error in that
+  has to wait, for well under a millisecond as a rule (at most about 45 s,
+  `lease-break-time`, if Duet is stopped or the drive hangs at that moment; what
+  it writes then is lost), and not while files are compared; one that asks not to wait (`O_NONBLOCK`) gets an error in that
   moment. If one is waiting already, the file stays.
   This is known on ext2/3/4, btrfs, XFS, F2FS, tmpfs, FAT, exFAT, NTFS (ntfs3)
   and FUSE drives (ntfs-3g, sshfs), for programs on this machine and files of
@@ -1058,7 +1108,7 @@ it was copied, or still has the copy's content.
   being compared is not noticed.
 - **Two saves within 2 s on a FAT drive**: a file saved, moved at once and
   saved again with the same length while Duet compares it has the same time
-  both times, and the second save is lost (safety audit, 1 of 12 with a
+  both times, and the second save is lost (safety audits, up to 3 of 12 with a
   150 MB file). exFAT and ext4 were not affected.
 - **A program that keeps a file mapped into memory** (databases, some editors
   and virtual machines) can go on writing to it without the time changing,
@@ -1862,6 +1912,8 @@ that does not do yet is the next section.
   archive changed" until it is refreshed (F2). No wrong data is read.
 - **While a tar is open its file is held open,** so another program's
   unmount of that drive can be refused. Duet's own unmount closes it first.
+  A 7z's is held for a minute after a file in it was read, and for as long
+  as the viewer shows one.
 - **Zip times without a time zone are shown as stored,** times on disk as
   UTC, so the same file can differ by the zone's offset.
 - **A command typed while `cd` is still on its way waits for it** and runs
@@ -2148,6 +2200,60 @@ listings add at planning; forward `confined` through the test wrappers.
 - **A member whose local header disagrees with the central directory**
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
+
+## T-6.1.5 (read): what the 7z backend does not do yet
+
+**Found during:** T-6.1.5 read part, 7z half (branch
+`feature/phase-6-7z-rar-read`, 2026-12-25, Phase 6 plan B8). RAR is the
+second half; writing 7z is B13.
+
+- **There is no password prompt yet,** as for zip. An archive whose names
+  are encrypted (`7z -mhe=on`) does not open at all and says it is
+  password-protected; in the others, the encrypted files do.
+- **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
+  They are listed, and opening one names the method. 7-Zip uses these in a
+  7z only when told to (Brotli and LZ4 come from modified versions). The
+  list does not show beforehand which files that concerns. A block that
+  needs more than 1152 MiB of memory to unpack is refused the same way
+  (`-md=1536m`), and so is a zstd one with a window over 128 MiB.
+- **Split archives (`.7z.001`) and self-extracting ones (`.exe`) do not
+  open.** The first part of a split one says what it is.
+- **The first look at a file deep in a large solid block takes a while:**
+  everything before it in the block is unpacked first. A file read again,
+  or backwards, is kept in the cache folder as it is unpacked (T-6.1.4, up
+  to 256 MiB per file). One that a password protects never is, be it by
+  itself, by the archive's encrypted names, or as part of an encrypted
+  archive further out: reading backwards in that unpacks its block again
+  about once per 768 KiB, and jumping back does each time.
+- **Reading many files is one pass per block only in the archive's own
+  order** (`read_locality`), and nothing asks for that order yet: the copy
+  planner takes files by name. 7-Zip sorts large blocks by file type, so
+  there the two differ. Measured in name order on one block: 200 files of
+  8 types unpack it 4.5 times, 800 files of 20 types 26.7 times. Copying
+  out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
+- **A hostile archive can waste time and memory** (safety audit,
+  2026-12-25; nothing is lost and nothing wrong is shown). A small archive
+  whose header passes through dozens of filters kept one processor core busy
+  for 39 s, and leaving the archive does not stop that. With a password
+  entered, many encryption layers cost about half a second each. The memory
+  limits count per open archive: four hostile ones together took 4 GB. To
+  come: a cap on filters per block, cancel while a header is read, and one
+  limit for the whole program.
+- **How soon a wrong password shows.** 7z has no quick check. A new
+  password is tried on the file that takes the least unpacking, up to
+  16 MiB, before the first file is read. If there is none, the verdict
+  comes at the end of the file as "wrong password or damaged file", and the
+  password is asked for again. An archive whose files have different
+  passwords takes one at a time; where a large block and a small one
+  differ, the large one's password can be refused because it does not open
+  the small one.
+- **Symbolic links whose target cannot be read cheaply are not shown** and
+  count as hidden: encrypted ones, those in a block Duet cannot unpack, and
+  those behind more than 256 MiB of other data (or of decoder memory, all
+  in all).
+- **A name that is not valid UTF-16 refuses the whole archive.** Windows
+  allows such names; they are very rare.
+- **Times are exact, owners are not stored** (a limit of the format).
 
 ## T-6.1.4: what the tar family does not do yet
 

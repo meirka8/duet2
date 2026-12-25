@@ -159,7 +159,7 @@ pub struct Live {
 /// `stat` keeps answering as when the archive was stored.
 #[derive(Clone)]
 pub struct LiveFs {
-    inner: MemFs,
+    pub inner: MemFs,
     pub live: Arc<Mutex<Live>>,
 }
 
