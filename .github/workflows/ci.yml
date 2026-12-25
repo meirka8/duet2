@@ -127,20 +127,31 @@ jobs:
           }
           sudo dmsetup targets
           sudo dmsetup targets | grep -q '^flakey'
-      # Real NTFS, FAT and exFAT images, one of them a memory stick unplugged
-      # in the middle of a move; without the tools those cases skip,
-      # which DUET_REQUIRE_DRIVE_TOOLS below turns into a failure.
-      - name: Install the NTFS and exFAT tools
+      # Real NTFS, FAT, exFAT, XFS, F2FS and btrfs images, among them memory
+      # sticks unplugged in the middle of a job; without the tools those cases
+      # skip, which DUET_REQUIRE_DRIVE_TOOLS below turns into a failure.
+      - name: Install the tools and drivers of the drives under test
         run: |
-          command -v ntfs-3g && command -v mkfs.ntfs && command -v mkfs.exfat && command -v mkfs.vfat || {
+          command -v ntfs-3g && command -v mkfs.ntfs && command -v mkfs.exfat && command -v mkfs.vfat && command -v mkfs.xfs && command -v mkfs.f2fs && command -v mkfs.btrfs || {
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ntfs-3g exfatprogs dosfstools
+            sudo apt-get install -y --no-install-recommends ntfs-3g exfatprogs dosfstools xfsprogs f2fs-tools btrfs-progs
+          }
+          # One by one: `modprobe a b` takes `b` for an option of `a`.
+          load() { for driver in f2fs btrfs ntfs3 exfat; do sudo modprobe "$driver" || return 1; done; }
+          load || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            load
           }
       # One at a time: each case owns a loop device and a device-mapper
       # target.
       - run: cargo nextest run -p duet-ops --test data_safety --run-ignored ignored-only --test-threads 1 --no-fail-fast
         env:
           DUET_REQUIRE_DRIVE_TOOLS: "1"
+      # What the drives' drivers said, for a case that failed or got stuck.
+      - name: The kernel's log
+        if: failure()
+        run: sudo dmesg | tail -n 400
 
   supply-chain:
     name: cargo-deny (advisories, licenses, bans, sources)

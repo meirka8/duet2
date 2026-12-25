@@ -284,6 +284,41 @@ fn replaced(e: Errno) -> bool {
 /// How often a call is made again after [`replaced`].
 const TRIES: usize = 16;
 
+/// Before the next try: on a busy machine the driver can be made to wait
+/// between its two steps, longer than all the tries take.
+///
+/// It sleeps on the thread it is called on, which for `LocalFs` is an async
+/// worker, like the calls themselves: 1 ms (the kernel may round it up a
+/// little) from the fourth try on, so 12 to 13 ms for a name that is really
+/// gone, once for each of the few loops of a rename.
+fn pause_after(tries: usize) {
+    if tries >= 4 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// `call`, made again if there is nothing at the old name: ntfs-3g replaces a
+/// file in two steps, and in between has none of that name. `ENOENT` if it is
+/// really gone; then the call has done nothing.
+fn while_missing<T>(
+    call: impl Fn() -> std::result::Result<T, Errno>,
+) -> std::result::Result<T, Errno> {
+    let mut answer = call();
+    for tries in 1..TRIES {
+        if !matches!(answer, Err(Errno::NOENT)) {
+            break;
+        }
+        pause_after(tries);
+        answer = call();
+    }
+    answer
+}
+
+/// What is at the old name ([`while_missing`]).
+fn source_there(fs: &impl Calls) -> std::result::Result<Source, Errno> {
+    while_missing(|| fs.source())
+}
+
 /// Whether the error means that the filesystem has no hard links at all.
 fn links_unknown(e: Errno) -> bool {
     matches!(e, Errno::NOSYS | Errno::OPNOTSUPP) || e.raw_os_error() == ENOTSUPP
@@ -298,11 +333,11 @@ fn cannot_link(e: Errno) -> bool {
 }
 
 fn run(fs: &impl Calls, known: &Known) -> std::result::Result<(), Failed> {
-    match fs.flagged() {
+    match while_missing(|| fs.flagged()) {
         Err(e) if flag_refused(e) => {}
         other => return Ok(other?),
     }
-    let mut source = fs.source()?;
+    let mut source = source_there(fs)?;
     let links = known.get(source.mount);
     if !source.is_dir
         && !links.none
@@ -313,7 +348,7 @@ fn run(fs: &impl Calls, known: &Known) -> std::result::Result<(), Failed> {
             || fs.link(),
             || {
                 // `ENOENT` from here if it is really gone.
-                source = fs.source()?;
+                source = source_there(fs)?;
                 Ok(fs.is_staged() || source.ino.is_some())
             },
         );
@@ -355,10 +390,11 @@ fn while_replaced(
     mut ours: impl FnMut() -> std::result::Result<bool, Errno>,
 ) -> std::result::Result<Option<std::result::Result<(), Errno>>, Errno> {
     let mut answer = call();
-    for _ in 0..TRIES {
+    for tries in 1..=TRIES {
         if !answer.is_err_and(replaced) {
             break;
         }
+        pause_after(tries);
         if !ours()? {
             return Ok(None);
         }
@@ -405,11 +441,20 @@ fn remove_old_name(
             Err(_) => Ok(true),
         },
     );
-    let Some(aside) = aside? else {
-        return match instead.get() {
-            None => Ok(()),
-            Some(same) => not_ours(fs, source, known, same),
-        };
+    // It can have been done whatever the answer is (a server that did it
+    // answers the repeated request with "no such file"). Then what was moved is
+    // at the private name, and that can be what another program had just saved.
+    let done = |answer: std::result::Result<(), Errno>| answer.is_ok() || fs.at_aside().is_ok();
+    let aside = match aside? {
+        Some(answer) if done(answer) => Ok(()),
+        Some(answer) => answer,
+        None if done(Err(Errno::NOENT)) => Ok(()),
+        None => {
+            return match instead.get() {
+                None => Ok(()),
+                Some(same) => not_ours(fs, source, known, same),
+            };
+        }
     };
     match aside {
         Ok(()) => {}

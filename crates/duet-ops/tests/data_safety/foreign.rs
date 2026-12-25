@@ -320,7 +320,7 @@ fn a_local_partial_beside_a_foreign_one_is_still_removed() {
     // does the resume or discard, as before.
     std::fs::remove_file(&partial).unwrap();
     std::fs::create_dir(&partial).unwrap();
-    assert!(block_on(prepare_resume(&LocalFs, &report)).is_err());
+    assert!(block_on(prepare_resume(&LocalFs, &report, &d.world.state)).is_err());
     std::fs::remove_dir(&partial).unwrap();
     write_file(&partial, b"half");
 

@@ -346,13 +346,16 @@ pub fn regular_file_blocking(fd: &OwnedFd, p: &VPath) -> Result<()> {
     fs::fcntl_setfl(fd, flags - OFlags::NONBLOCK).map_err(|e| rustix_err("fcntl", p, e))
 }
 
+/// Its source is an `ELOOP`: a caller that has to know whether the drive itself
+/// failed (`duet_ops`) can tell from it that it was not asked for anything.
 fn refused(p: &VPath, why: &str) -> Box<VfsError> {
     Box::new(
         VfsError::new(
             ErrorKind::Fatal,
             format!("refused: {why}; nothing was done"),
         )
-        .with_path(p.clone()),
+        .with_path(p.clone())
+        .with_source(std::io::Error::from(Errno::LOOP)),
     )
 }
 
