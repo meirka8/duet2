@@ -530,6 +530,7 @@ impl PathBarState {
             self.cancel(window, cx);
             return;
         };
+        let target = self.current.as_meant(target);
 
         if self.awaiting.as_ref() == Some(&target) {
             return;
@@ -608,6 +609,7 @@ impl PathBarState {
         let Some((parent, prefix)) = split_parent_prefix(&expanded_text) else {
             return;
         };
+        let parent = self.current.as_meant(parent);
 
         let (tx, rx) = tokio::sync::oneshot::channel::<Vec<String>>();
         let list_dir = parent.clone();

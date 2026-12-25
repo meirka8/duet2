@@ -133,6 +133,8 @@ pub enum Drive {
 pub struct FaultFs {
     shared: Arc<Shared>,
     drive: Drive,
+    /// The drive has one, so that what failed once shows for good.
+    has_a_journal: bool,
     /// `Some`: this backend has a whole-filesystem flush (`LocalFs`'s),
     /// and its first `failing` calls fail with `errno`. `None`: it has
     /// none, as for the sweeps.
@@ -156,6 +158,7 @@ impl FaultFs {
                 dir_syncs: AtomicU64::new(0),
             }),
             drive,
+            has_a_journal: true,
             flush_faults: None,
         })
     }
@@ -172,6 +175,7 @@ impl FaultFs {
                 dir_syncs: AtomicU64::new(0),
             }),
             drive: Drive::Plain,
+            has_a_journal: true,
             flush_faults: Some(FlushFaults {
                 failing,
                 errno,
@@ -413,6 +417,10 @@ impl FileSystem for FaultFs {
     fn sync_handles_supported(&self) -> bool {
         true
     }
+    /// A device that is gone does not show what was written to it.
+    async fn confirm_flushed(&self, p: &VPath) -> VfsResult<()> {
+        self.shared.vfs_gate(p)
+    }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         let Some(faults) = &self.flush_faults else {
             return Ok(SyncFsOutcome::Unsupported);
@@ -424,6 +432,9 @@ impl FileSystem for FaultFs {
             ));
         }
         LocalFs.sync_fs(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        self.has_a_journal && LocalFs.journal_is_certain(p).await
     }
     /// (One mark, in the destination, is made anyway: this backend does not
     /// say that it can swap entries, as an ordinary drive does.)
@@ -899,8 +910,19 @@ fn a_failed_window_flush_publishes_nothing_and_journals_no_success() {
         rerun,
         4,
     );
+    // The links were made, and reported because their flush failed too: the
+    // re-run finds them there.
+    let links = scenario.plan.steps.iter().filter_map(|step| match step {
+        Step::Symlink { link_path, .. } => Some(link_path),
+        _ => None,
+    });
+    let links: Vec<_> = links.collect();
     assert!(
-        rerun_report.errors.is_empty() && rerun_report.skipped.is_empty(),
+        rerun_report.errors.is_empty()
+            && rerun_report
+                .skipped
+                .iter()
+                .all(|s| links.contains(&&s.path)),
         "{rerun_report:?}"
     );
     check_finished(&before, &scenario.plan, &world.capture())

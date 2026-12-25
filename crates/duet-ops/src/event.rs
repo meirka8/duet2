@@ -79,8 +79,9 @@ pub struct ProgressSnapshot {
     pub stalled_ms: Option<u64>,
     /// Every copy has been handed over in full (or will never be: skipped,
     /// failed) and the job is still running -- batched copies waiting for
-    /// their flush, metadata steps: milliseconds since then. `None` while
-    /// there is copying left. Keeps counting while the job is paused: the
+    /// their flush, metadata steps, the flush of its links and folders
+    /// (also in a job that copies nothing): milliseconds since then. `None`
+    /// while there is copying left. Keeps counting while the job is paused: the
     /// flush a pause starts runs on.
     #[serde(default)]
     pub finishing_ms: Option<u64>,
@@ -116,7 +117,8 @@ pub enum JobEvent {
         job_id: JobId,
         totals: PlanTotals,
     },
-    /// Execution of `plan.steps` began.
+    /// Execution of `plan.steps` begins, and the job's journal has it on disk
+    /// (`JobStarted`).
     Started {
         job_id: JobId,
     },
@@ -170,9 +172,13 @@ pub enum JobEvent {
     /// (design.md §9.3: "pause the whole queue, not just the job").
     /// `path` is the path the failing operation reported, when it
     /// reported one: what the UI names as the full filesystem.
+    /// `shows_free`: the bytes it shows as free, if that is enough for the
+    /// step, so that it is not the obvious kind of full (a quota, a folder that
+    /// takes no more names).
     QueuePausedForSpace {
         job_id: JobId,
         path: Option<VPath>,
+        shows_free: Option<u64>,
     },
     Paused {
         job_id: JobId,

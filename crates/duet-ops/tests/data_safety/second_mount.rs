@@ -338,6 +338,11 @@ impl FileSystem for TwoMounts {
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
         LocalFs.sync(&self.at(p)).await
     }
+    /// (Else a resume would leave every source because of the drive: here only
+    /// the two mounts are to be a reason.)
+    async fn journal_is_certain(&self, _: &VPath) -> bool {
+        true
+    }
 }
 
 /// Every entry below `dir` with what it holds. What goes away meanwhile (a
@@ -630,7 +635,9 @@ fn a_move_between_two_folders_is_not_stopped() {
             assert_eq!(tree(&a), BTreeMap::new(), "{driver:?}");
             assert_eq!(tree(&b), before, "{driver:?}");
             let marks = fs.marks.lock().unwrap();
-            assert_eq!(marks.len(), 8, "{driver:?} {files}: {marks:#?}");
+            // (Two of them ask which drive the inner folder is made on, and
+            // removed from: `drives::Watched`.)
+            assert_eq!(marks.len(), 10, "{driver:?} {files}: {marks:#?}");
         }
     }
 }
@@ -1596,10 +1603,13 @@ fn only_removals(fs: &dyn FileSystem, plan: Plan) -> Plan {
         plan,
         incomplete_steps: Vec::new(),
         orphaned_partials: Vec::new(),
+        withdrawn: Vec::new(),
         unsuccessful_steps: Vec::new(),
         last_outcome: None,
     };
-    block_on(prepare_resume(fs, &interrupted)).unwrap().plan
+    let state = tempfile::TempDir::new().unwrap();
+    let resume = prepare_resume(fs, &interrupted, state.path());
+    block_on(resume).unwrap().plan
 }
 
 /// On two real mounts, `DUET_TEST_FROM` and `DUET_TEST_TO`, of one folder that
