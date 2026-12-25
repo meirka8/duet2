@@ -339,7 +339,7 @@ pub(crate) mod sources;
 /// module doc comment's concurrency section and [`copy_file_step`]'s
 /// per-chunk check — never pre-empts a syscall in flight.
 #[derive(Debug, Clone)]
-pub struct ExecutionControl(Arc<AtomicU8>);
+pub struct ExecutionControl(Arc<AtomicU8>, crate::Published);
 
 const RUNNING: u8 = 0;
 const PAUSED: u8 = 1;
@@ -361,7 +361,12 @@ impl Default for ExecutionControl {
 
 impl ExecutionControl {
     pub fn new() -> Self {
-        ExecutionControl(Arc::new(AtomicU8::new(RUNNING)))
+        ExecutionControl(Arc::new(AtomicU8::new(RUNNING)), Default::default())
+    }
+
+    /// What the job has put at its destinations so far.
+    pub fn published(&self) -> &crate::Published {
+        &self.1
     }
 
     pub fn pause(&self) {
@@ -827,7 +832,9 @@ where
     let planned = planned_at(ctx, step_index, at);
     match identity {
         Identity::Before { from, .. } => {
-            let inode = inode_of(&ctx.fs.entry_identity(from).await?);
+            let file = ctx.fs.entry_identity(from).await?;
+            ctx.control.published().note(step_index, &file);
+            let inode = inode_of(&file);
             if let Some(inode) = inode {
                 ctx.own.record_inode(inode);
             }
@@ -869,15 +876,11 @@ where
         }
         Identity::After(at) => {
             create.await?;
-            if let Some(inode) = ctx
-                .fs
-                .entry_identity(at)
-                .await
-                .ok()
-                .as_ref()
-                .and_then(inode_of)
-            {
-                ctx.own.record_inode(inode);
+            if let Ok(entry) = ctx.fs.entry_identity(at).await {
+                ctx.control.published().note(step_index, &entry);
+                if let Some(inode) = inode_of(&entry) {
+                    ctx.own.record_inode(inode);
+                }
             }
         }
     }
@@ -3749,10 +3752,12 @@ async fn exchange_in(
     dest: &VPath,
     occupant: (u64, u64),
 ) -> Result<Option<StepAttempt>> {
-    let Some(mine) = inode_of(&ctx.fs.entry_identity(from).await?) else {
+    let file = ctx.fs.entry_identity(from).await?;
+    let Some(mine) = inode_of(&file) else {
         return rename_over(ctx, step_index, from, dest).await.map(Some);
     };
     ctx.own.record_inode(mine);
+    ctx.control.published().note(step_index, &file);
     if let Err(e) = ctx.fs.rename(from, dest, RenameFlags::EXCHANGE).await {
         match ctx.fs.entry_identity(from).await {
             Ok(id) if inode_of(&id) == Some(mine) => {

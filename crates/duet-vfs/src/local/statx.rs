@@ -288,23 +288,31 @@ fn number(got: bool, ino: u64) -> Option<u64> {
     (got && ino != 0).then_some(ino)
 }
 
-/// The device and inode of `name` itself (a symlink is not followed), and
-/// whether it is a directory, from a `statx` that asks for nothing else.
+/// Which entry `name` itself is (a symlink is not followed), from a `statx`
+/// that asks for nothing else.
 pub fn entry_identity(
     dir_fd: impl AsFd,
     name: impl rustix::path::Arg,
-) -> Result<(u64, Option<u64>, Option<bool>), Errno> {
+) -> Result<crate::EntryIdentity, Errno> {
     guard::assert_not_ui_thread();
     let st = fs::statx(
         dir_fd.as_fd(),
         name,
         AtFlags::SYMLINK_NOFOLLOW,
-        fs::StatxFlags::INO | fs::StatxFlags::TYPE,
+        fs::StatxFlags::INO | fs::StatxFlags::TYPE | fs::StatxFlags::BTIME,
     )?;
+    let made = fs::StatxFlags::TYPE | fs::StatxFlags::BTIME;
+    let made = (st.stx_mask & made.bits() == made.bits())
+        .then(|| (mode_to_kind(st.stx_mode), statx_ts(st.stx_btime)));
     let ino = number(st.stx_mask & fs::StatxFlags::INO.bits() != 0, st.stx_ino);
     let is_dir = (st.stx_mask & fs::StatxFlags::TYPE.bits() != 0)
         .then(|| fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory);
-    Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), ino, is_dir))
+    Ok(crate::EntryIdentity {
+        dev: Some(fs::makedev(st.stx_dev_major, st.stx_dev_minor)),
+        ino,
+        is_dir,
+        made,
+    })
 }
 
 #[cfg(test)]

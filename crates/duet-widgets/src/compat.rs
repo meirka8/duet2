@@ -225,4 +225,23 @@ mod held_key_tests {
             &[(F8, u32::MAX - 5, first), (F8, 10, held), (F8, 8, held)],
         );
     }
+
+    /// A repeat delay above a second, with the release and without it.
+    #[test]
+    fn the_first_repeat_may_come_late() {
+        check(
+            "the release is seen",
+            &[
+                (F8, 0, Some(false)),
+                (F8, 1500, None),
+                (F8, 1500, Some(true)),
+            ],
+        );
+        let mut keys = HeldKey::default();
+        // Both are read before the first press is handled.
+        keys.will_repeat(F8, 1500);
+        assert!(!keys.press(F8, 0));
+        assert!(keys.press(F8, 1500));
+        assert!(!keys.press(F8, 3000), "once");
+    }
 }

@@ -1632,8 +1632,10 @@ file. What that leaves:
 - **A program that saves by writing a new file over the old one** (many
   editors do) makes another file of it: F8 on it asks once more and says that
   it was replaced, until the user moves the cursor or marks it again. Not
-  so for a file the user's own copy or move put there. While such a job
-  runs, everything it is to write counts as written by it.
+  so for the very file the user's own copy or move put there -- unless the
+  drive does not say when a file was made, or the job failed: then it is
+  asked about as well. An older file that another program moves there
+  (`mv`) is another file, whatever its time says.
 - **After a restart** the file under a tab's cursor is known by its name
   only: one that was replaced while Duet was not running is not noticed.
   The same for a folder returned to through the history.
@@ -1661,8 +1663,13 @@ compared. The panel uses the same rule. What is left:
   time says only that something in it changed.
 - What the user was asked about again and confirmed goes even if it is being
   written to, so that no file is refused for ever. Without a time of creation
-  a second replacement under the same inode number then passes as well; on FAT,
-  exFAT and FUSE any does after a second Enter.
+  that takes a second Enter, after which another replacement under the same
+  inode number passes as well; on FAT, exFAT and FUSE, any without a time of
+  creation, or with the same one.
+- Other drives that change their numbers ask once more than needed: CIFS with
+  `noserverino`, overlayfs in some set-ups, vboxsf.
+- Files without a date on FAT (cameras: it reads as 1 January 1980) are
+  compared by modification time and size.
 - On X11 a key held down while the window is without the keyboard for over a
   second counts as pressed anew when it comes back.
 - The check is made right before the job is queued. A file replaced after

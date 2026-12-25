@@ -579,6 +579,10 @@ impl X11Client {
                                         || key_press.time.saturating_sub(key_release.time) > 20
                                     {
                                         events.push(Event::KeyRelease(key_release));
+                                    } else {
+                                        // DUET PATCH (key repeats)
+                                        let held_key = &mut self.0.borrow_mut().held_key;
+                                        held_key.will_repeat(key_press.detail, key_press.time);
                                     }
                                 }
                                 events.push(Event::KeyPress(key_press));

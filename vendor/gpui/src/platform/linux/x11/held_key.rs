@@ -22,7 +22,11 @@ const STILL_DOWN: Time = 1000;
 /// The key pressed last. Kept when the window loses the keyboard: the key may
 /// be down all along.
 #[derive(Default)]
-pub(crate) struct HeldKey(Option<Press>);
+pub(crate) struct HeldKey {
+    last: Option<Press>,
+    /// Presses still to come that the server made: [`Self::will_repeat`].
+    repeats: Vec<(Key, Time)>,
+}
 
 struct Press {
     key: Key,
@@ -31,6 +35,15 @@ struct Press {
 }
 
 impl HeldKey {
+    /// The press of `key` at `now`, which is not handled yet, came with a
+    /// release that is not going to be: only the server does that, however
+    /// long the key was down before.
+    pub(crate) fn will_repeat(&mut self, key: Key, now: Time) {
+        let recent = |&(_, at): &(Key, Time)| now.wrapping_sub(at) <= STILL_DOWN;
+        self.repeats.retain(recent);
+        self.repeats.push((key, now));
+    }
+
     /// Whether this press is a repeat.
     pub(crate) fn press(&mut self, key: Key, now: Time) -> bool {
         // Times can be out of order by a little.
@@ -38,14 +51,17 @@ impl HeldKey {
             let since = now.wrapping_sub(then);
             since <= limit || since > Time::MAX / 2
         };
-        let is_held = self.0.as_ref().is_some_and(|last| {
-            last.key == key
-                && match last.released {
-                    Some(at) => within(at, TOO_SOON),
-                    None => within(last.pressed, STILL_DOWN),
-                }
-        });
-        self.0 = Some(Press {
+        let known = self.repeats.iter().position(|&it| it == (key, now));
+        let known = known.map(|ix| self.repeats.swap_remove(ix)).is_some();
+        let is_held = known
+            || self.last.as_ref().is_some_and(|last| {
+                last.key == key
+                    && match last.released {
+                        Some(at) => within(at, TOO_SOON),
+                        None => within(last.pressed, STILL_DOWN),
+                    }
+            });
+        self.last = Some(Press {
             key,
             pressed: now,
             released: None,
@@ -54,7 +70,7 @@ impl HeldKey {
     }
 
     pub(crate) fn release(&mut self, key: Key, now: Time) {
-        if let Some(last) = &mut self.0
+        if let Some(last) = &mut self.last
             && last.key == key
         {
             last.released = Some(now);

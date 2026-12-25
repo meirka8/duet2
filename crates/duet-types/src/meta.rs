@@ -190,11 +190,18 @@ impl Metadata {
             ino: self.ino,
             number_changes: self.number_changes,
             kind: self.kind,
-            // A backend that has no birth time may say so with zero.
-            created: self.created.filter(|at| *at != Timestamp::EPOCH),
+            created: self.created.filter(|at| self.says_when_made(*at)),
             modified: self.modified,
             size: self.size,
         })
+    }
+
+    /// Whether `created` is a time and not the lack of one. A backend that
+    /// has none may say so with zero; on FAT the empty date, which cameras
+    /// write, reads as 1 January 1980 in the local time.
+    fn says_when_made(&self, created: Timestamp) -> bool {
+        const JANUARY_2_1980: i64 = 315_619_200;
+        created != Timestamp::EPOCH && !(self.number_changes && created.secs < JANUARY_2_1980)
     }
 
     pub fn is_dir(&self) -> bool {
@@ -242,15 +249,15 @@ impl FileIdentity {
     }
 
     /// Whether `now` may go when the user was told that a file was replaced,
-    /// and said that this one may. As [`Self::is_same_file`], but one that is
-    /// written to all the time is not asked about for ever, nor one whose
-    /// number alone is another. `again`: they have said so twice, which is
-    /// enough where neither can be relied on.
+    /// and said that this one may. As [`Self::is_same_file`], or it differs in
+    /// its number alone. `again`: they have said so twice, which is enough for
+    /// one that is written to all the time, on a drive that does not say when
+    /// a file was made or that changes its number.
     pub fn is_what_was_accepted(&self, now: &Self, again: bool) -> bool {
         let is = |file: &Self| (file.dev, file.kind, file.created);
         let content = |file: &Self| (file.modified, file.size);
         is(self) == is(now)
-            && ((self.ino.is_some() && self.ino == now.ino)
+            && ((self.ino.is_some() && self.ino == now.ino && (self.created.is_some() || again))
                 || content(self) == content(now)
                 || (again && self.number_changes))
     }
@@ -354,7 +361,6 @@ mod tests {
         ));
     }
 
-    /// FAT: a file that was not used for a while has another number.
     /// Said once more that it may go, a file goes: whatever the drive does
     /// with its number, and however often it is written to.
     #[test]
@@ -369,7 +375,9 @@ mod tests {
         for changes in [false, true] {
             let then = file(7, 1, changes);
             let goes = |now, again| then.is_what_was_accepted(&now, again);
-            assert!(goes(file(7, 2, changes), false), "written to");
+            // Or another one that was given the number of the last.
+            assert!(!goes(file(7, 2, changes), false), "written to");
+            assert!(goes(file(7, 2, changes), true), "written to");
             assert!(!then.is_same_file(&file(7, 2, changes)), "asked once");
             assert!(goes(file(8, 1, changes), false), "only renumbered");
             assert!(!goes(file(8, 2, changes), false), "another one");
@@ -382,12 +390,36 @@ mod tests {
         }
     }
 
+    /// The empty date of a FAT drive is no time of creation.
+    #[test]
+    fn files_without_a_date_are_told_apart() {
+        let file = |created, size, changes| {
+            let mut meta = Metadata::minimal(EntryKind::File);
+            (meta.dev, meta.ino, meta.size) = (Some(1), Some(7), size);
+            meta.number_changes = changes;
+            meta.created = Some(Timestamp::new(created, 0));
+            meta.identity().unwrap()
+        };
+        // Midnight on 1 January 1980, west and east of Greenwich.
+        for empty in [
+            315_532_800,
+            315_532_800 + 12 * 3600,
+            315_532_800 - 14 * 3600,
+        ] {
+            assert!(!file(empty, 1, true).is_same_file(&file(empty, 2, true)));
+            assert!(file(empty, 1, false).is_same_file(&file(empty, 2, false)));
+        }
+        let real = 1_000_000_000;
+        assert!(file(real, 1, true).is_same_file(&file(real, 2, true)));
+    }
+
+    /// FAT: a file that was not used for a while has another number.
     #[test]
     fn a_number_that_changes_says_nothing() {
         for (f_type, last) in [(0xef53, true), (0x4d44, false), (0x2011_bab0, false)] {
             assert_eq!(numbers_last(f_type), last);
         }
-        for created in [None, Some(Timestamp::new(50, 0))] {
+        for created in [None, Some(Timestamp::new(1_000_000_000, 0))] {
             let mut meta = Metadata::minimal(EntryKind::File);
             (meta.dev, meta.ino, meta.number_changes) = (Some(1), Some(7), true);
             meta.created = created;
@@ -399,7 +431,7 @@ mod tests {
             meta.ino = None;
             assert!(then.is_same_file(&meta.identity().unwrap()));
             match created {
-                Some(_) => meta.created = Some(Timestamp::new(150, 0)),
+                Some(_) => meta.created = Some(Timestamp::new(1_000_000_001, 0)),
                 None => meta.modified = Some(Timestamp::new(150, 0)),
             }
             assert!(!then.is_same_file(&meta.identity().unwrap()));

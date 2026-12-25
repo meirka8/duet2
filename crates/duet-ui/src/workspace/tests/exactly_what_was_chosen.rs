@@ -635,3 +635,58 @@ fn enter_held_down_in_a_text_field_answers_nothing(cx: &mut TestAppContext) {
         assert_eq!(jobs(&workspace, vcx), 0, "nothing edited");
     });
 }
+
+/// The user's copy is there, and another program replaces it before the panel
+/// has read the folder again: that one is not theirs, whatever its time.
+#[gpui::test]
+fn what_replaced_the_users_copy_is_not_their_choice(cx: &mut TestAppContext) {
+    let settings = delete_settings("permanent", "never", true).replace(
+        "[trash]",
+        "default_conflict_policy = \"overwrite\"\n\n[trash]",
+    );
+    with_configured_workspace(cx, Some(&settings), |workspace, vcx, _| {
+        for (marked, old) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = folder();
+            let new = tempfile::tempdir().unwrap();
+            std::fs::write(new.path().join("a"), "the user's own").unwrap();
+            let right = workspace.read_with(vcx, |ws, cx| ws.table_on(PanelSide::Right, cx));
+            navigate_panel_to(vcx, &right, new.path().to_path_buf());
+            let table = at(&workspace, vcx, dir.path(), "a");
+            if marked {
+                vcx.simulate_keystrokes("insert");
+            }
+            vcx.simulate_keystrokes("tab");
+            right.update(vcx, |t, cx| t.select_file_by_name("a", cx));
+            let held = crate::file_table::listing_gate::hold(dir.path());
+            vcx.simulate_keystrokes("f5");
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["copy/move"]);
+            let before = jobs(&workspace, vcx);
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            wait_until(vcx, |vcx| {
+                let jobs = workspace.read_with(vcx, |ws, _| ws.queue.snapshot());
+                let over =
+                    |job: &duet_ops::Job| matches!(job.state, duet_ops::JobState::Terminal { .. });
+                jobs.len() > before && jobs.iter().all(over)
+            });
+            let a = dir.path().join("a");
+            assert_eq!(std::fs::read(&a).unwrap(), b"the user's own");
+            let foreign = new.path().join("foreign");
+            std::fs::write(&foreign, "PRECIOUS").unwrap();
+            if old {
+                let then = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+                let file = std::fs::File::open(&foreign).unwrap();
+                file.set_modified(then).unwrap();
+            }
+            std::fs::rename(&foreign, &a).unwrap();
+            drop(held);
+            settle(vcx);
+            vcx.simulate_keystrokes("tab");
+            let why = table.read_with(vcx, |t, cx| t.file_targets(cx).why());
+            assert_eq!(why.len(), 1, "marked {marked}, old {old}: {why:?}");
+            vcx.simulate_keystrokes("f8");
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["delete"]);
+            assert_eq!(std::fs::read(&a).unwrap(), b"PRECIOUS");
+            vcx.simulate_keystrokes("escape");
+        }
+    });
+}

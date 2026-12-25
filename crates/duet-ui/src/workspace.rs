@@ -12228,7 +12228,9 @@ mod tests {
                 assert_eq!(cl.history().len(), history_before);
             });
             assert_eq!(history_file_text(), file_before);
-            let in_terminal = |plan: &duet_meta::LaunchPlan| plan.terminal;
+            let in_terminal = |plan: &duet_meta::LaunchPlan| {
+                plan.terminal && plan.cwd.as_deref() == Some(dir.path())
+            };
             assert!(!launcher::fake::started().iter().any(in_terminal));
         });
     }

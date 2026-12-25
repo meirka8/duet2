@@ -831,12 +831,26 @@ mod tests {
             ["launch", "spawn"].join("::"),
             ["cx", "open_url("].join("."),
         ];
-        let start = ["fn start_", "program("].concat();
+        let command = ["Command", "new("].join("::");
+        // Duet itself as the SVG helper, and `mkfifo` in tests.
+        let commands = ["svg_helper.rs", "viewer/worker.rs", "workspace.rs"];
         for path in found {
             let text = std::fs::read_to_string(&path).unwrap();
             let calls: usize = real.iter().map(|call| text.matches(call).count()).sum();
-            let here = text.contains(&start);
+            let here = path.ends_with("src/launcher.rs");
             assert_eq!(calls, usize::from(here), "{}", path.display());
+            let allowed = commands.iter().any(|name| path.ends_with(name));
+            assert!(allowed || !text.contains(&command), "{}", path.display());
+            // Under its bare name it would not be found above.
+            let imports = text
+                .split("\nuse ")
+                .skip(1)
+                .chain(text.split(" use ").skip(1));
+            for import in imports.filter_map(|rest| rest.split(';').next()) {
+                let mut names = import.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+                let starts = import.starts_with("duet_meta") && names.any(|name| name == "spawn");
+                assert!(!starts, "{}: use {import}", path.display());
+            }
         }
     }
 

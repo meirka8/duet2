@@ -688,7 +688,7 @@ impl FileTableDelegate {
     /// Whether the cursor is on another `name` than the file `id`, and not
     /// because the user put it there.
     fn replaced(&self, name: &str, id: Id, own: &OwnRemovals) -> Option<Moved> {
-        (differ(id, self.cursor_id()) && !own.wrote(name)).then(|| Moved {
+        (differ(id, self.cursor_id()) && !own.wrote(name, self.cursor_id())).then(|| Moved {
             from: name.to_string(),
             how: How::Replaced,
             id,
@@ -703,9 +703,19 @@ impl FileTableDelegate {
 
     /// Those that the user put there are their choice.
     pub(super) fn accept_own_files(&mut self, own: &OwnRemovals) {
+        let cursor = self.cursor_id();
         let moved = &mut self.unchosen.moved;
-        moved.take_if(|moved| moved.how == How::Replaced && own.wrote(&moved.from));
-        self.unchosen.replaced.retain(|name| !own.wrote(name));
+        moved.take_if(|moved| moved.how == How::Replaced && own.wrote(&moved.from, cursor));
+        if self.unchosen.replaced.is_empty() {
+            return;
+        }
+        let entries = self.model.entries();
+        for id in self.model.selection().iter().map(EntryId::new) {
+            let name = entries.name(id);
+            if own.wrote(name, entries.identity(id)) {
+                self.unchosen.replaced.remove(name);
+            }
+        }
     }
 
     /// The entries that are marked, but are not the files that were.
@@ -720,7 +730,7 @@ impl FileTableDelegate {
                 let name = entries.name(id);
                 place.unchosen.replaced.contains(name)
                     || differ(place.mark_ids.get(name).copied(), entries.identity(id))
-                        && !own.wrote(name)
+                        && !own.wrote(name, entries.identity(id))
             })
             .map(|id| entries.name(id).to_string())
             .collect()
@@ -1337,9 +1347,10 @@ mod tests {
                 let listed = entries(&now);
                 let named = listed.iter().map(|e| (e.name.as_str(), &e.metadata));
                 assert!(files.asks_what_jobs_removed(named, true));
-                let wrote = if own { "a" } else { "b" };
+                let file = |ix: usize| listed[ix].metadata.identity().map(|file| file.key());
+                // Not own: the user did put a file there, but this is another.
+                let removals = OwnRemovals::of_written("a", file(usize::from(!own)));
                 let sort = files.model().sort_options();
-                let removals = OwnRemovals::of_written(wrote);
                 files.apply_live_listing(listed, None, true, sort, true, &removals);
                 assert_eq!(files.file_targets().names(), ["a"]);
                 assert_eq!(files.file_targets().are_the_users_choice(), own);

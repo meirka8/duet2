@@ -11,10 +11,11 @@
 //! the paths of its plan, before its first step runs.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use duet_ops::{Job, JobOutcome, JobState, QueueManager, Step};
+use duet_ops::{Job, JobOutcome, JobState, Published, QueueManager, Step};
 use duet_types::{MountId, Timestamp, VPath};
 use gpui::{App, Global};
 
@@ -39,7 +40,8 @@ pub(crate) struct OwnJobs {
     /// The folder's path.
     dir: String,
     since: Timestamp,
-    jobs: Vec<Job>,
+    /// Each with what it has put at its destinations.
+    jobs: Vec<(Job, Published)>,
 }
 
 impl OwnJobs {
@@ -49,7 +51,14 @@ impl OwnJobs {
             .into_iter()
             .flatten()
             .filter_map(Weak::upgrade)
-            .flat_map(|queue| queue.jobs_where(|job| did_something(job, since)))
+            .flat_map(|queue| {
+                let jobs = queue.jobs_where(|job| did_something(job, since));
+                let with_files = move |job: Job| {
+                    let published = queue.published(job.id).unwrap_or_default();
+                    (job, published)
+                };
+                jobs.into_iter().map(with_files)
+            })
             .collect();
         Self {
             // A path that is not UTF-8 has no jobs.
@@ -73,9 +82,9 @@ impl OwnJobs {
 
     fn look_through(&self) -> OwnRemovals {
         let mut own = self.renames();
-        for job in &self.jobs {
+        for (job, published) in &self.jobs {
             removed_by(job, self.since, &self.dir, &mut own.gone);
-            written_by(job, self.since, &self.dir, &mut own.written);
+            written_by(job, published, &self.dir, &mut own.written);
         }
         own
     }
@@ -85,11 +94,11 @@ impl OwnJobs {
     pub(crate) fn renames(&self) -> OwnRemovals {
         OwnRemovals {
             gone: HashSet::new(),
-            written: HashSet::new(),
+            written: HashMap::new(),
             renamed: self
                 .jobs
                 .iter()
-                .filter_map(|job| self.rename(job))
+                .filter_map(|(job, _)| self.rename(job))
                 .collect(),
         }
     }
@@ -119,7 +128,8 @@ impl OwnJobs {
 #[derive(Default)]
 pub(crate) struct OwnRemovals {
     gone: HashSet<String>,
-    written: HashSet<String>,
+    /// The files themselves, by [`duet_types::FileIdentity::key`].
+    written: HashMap<String, Vec<NonZeroU64>>,
     renamed: HashMap<String, String>,
 }
 
@@ -134,10 +144,14 @@ impl OwnRemovals {
                     .any(|(slash, _)| self.gone.contains(&name[..slash])))
     }
 
-    /// Whether what is called `name` now is what the user put there, maybe
-    /// over another file.
-    pub(crate) fn wrote(&self, name: &str) -> bool {
-        self.written.contains(name)
+    /// Whether `file`, which is called `name` now, is what the user put
+    /// there, maybe over another one. Not if that cannot be told.
+    pub(crate) fn wrote(&self, name: &str, file: Option<NonZeroU64>) -> bool {
+        file.is_some_and(|file| {
+            self.written
+                .get(name)
+                .is_some_and(|own| own.contains(&file))
+        })
     }
 
     /// The name `name` has now, if the user renamed it, however often.
@@ -163,9 +177,9 @@ impl OwnRemovals {
     }
 
     #[cfg(test)]
-    pub(crate) fn of_written(name: &str) -> Self {
+    pub(crate) fn of_written(name: &str, file: Option<NonZeroU64>) -> Self {
         Self {
-            written: HashSet::from([name.to_string()]),
+            written: HashMap::from([(name.to_string(), file.into_iter().collect())]),
             ..Self::default()
         }
     }
@@ -248,12 +262,15 @@ fn removed_by(job: &Job, since: Timestamp, dir: &str, gone: &mut HashSet<String>
     }
 }
 
-/// Adds the paths below `dir` that `job` puts files or links at.
-fn written_by(job: &Job, since: Timestamp, dir: &str, written: &mut HashSet<String>) {
-    let Some(not_run) = steps_not_run(job, since) else {
-        return;
-    };
-    // An answer to a conflict may have been another name.
+/// Adds what `job` has put at paths below `dir`.
+fn written_by(
+    job: &Job,
+    published: &Published,
+    dir: &str,
+    written: &mut HashMap<String, Vec<NonZeroU64>>,
+) {
+    // An answer to a conflict may have been another name. Until the job is
+    // over it is not known: its file is not found under the planned one.
     let landed: HashMap<u32, &VPath> = match &job.state {
         JobState::Terminal { report, .. } => {
             let landed = report.landed.iter();
@@ -261,23 +278,13 @@ fn written_by(job: &Job, since: Timestamp, dir: &str, written: &mut HashSet<Stri
         }
         _ => HashMap::new(),
     };
-    for (index, step) in (0..).zip(&job.plan.steps) {
-        let (Step::CopyFile { dest, .. }
-        | Step::Reflink { dest, .. }
-        | Step::Rename { dest, .. }
-        | Step::Link { dest, .. }
-        | Step::Symlink {
-            link_path: dest, ..
-        }) = step
-        else {
-            continue;
-        };
-        if not_run.contains(&index) || step.depends_on().is_some_and(|on| not_run.contains(&on)) {
-            continue;
+    published.each(|index, file| {
+        let planned = || job.plan.steps.get(index as usize)?.written_path();
+        let dest = landed.get(&index).copied().or_else(planned);
+        if let Some(name) = dest.and_then(|dest| below(dir, dest)) {
+            written.entry(name.to_string()).or_default().push(file);
         }
-        let dest = landed.get(&index).copied().unwrap_or(dest);
-        written.extend(below(dir, dest).map(str::to_string));
-    }
+    });
 }
 
 #[cfg(test)]
@@ -363,46 +370,6 @@ mod tests {
         );
     }
 
-    /// What a job puts into the folder is the user's, under the name it got.
-    #[test]
-    fn a_job_writes_what_it_did_not_skip() {
-        let copy = |name: &str| Step::CopyFile {
-            source: vpath("/s/x"),
-            dest: vpath(&format!("/d/{name}")),
-            size: 1,
-            conflict: None,
-        };
-        let written = |state: JobState| {
-            let steps = vec![copy("a"), copy("b"), copy("c")];
-            let job = Job {
-                plan: Arc::new(Plan::new(steps, PlanOptions::default())),
-                ..job(state)
-            };
-            let jobs = OwnJobs {
-                dir: "/d".to_string(),
-                since: Timestamp::new(10, 0),
-                jobs: vec![job],
-            };
-            let own = jobs.look_through();
-            let mut names = vec!["a", "b", "c", "c (2)"];
-            names.retain(|name| own.wrote(name));
-            names
-        };
-        assert_eq!(written(JobState::Queued), [""; 0]);
-        assert_eq!(written(over(JobOutcome::Failed, 11, &[])), [""; 0]);
-        assert_eq!(written(over(JobOutcome::Completed, 9, &[])), [""; 0]);
-        let running = JobState::Running { current_step: 0 };
-        assert_eq!(written(running), ["a", "b", "c"]);
-        let mut state = over(JobOutcome::CompletedWithSkips, 11, &[1]);
-        if let JobState::Terminal { report, .. } = &mut state {
-            report.landed = vec![duet_ops::Landing {
-                step_index: 2,
-                dest: vpath("/d/c (2)"),
-            }];
-        }
-        assert_eq!(written(state), ["a", "c (2)"]);
-    }
-
     #[test]
     fn other_jobs_take_nothing() {
         for state in [
@@ -462,7 +429,10 @@ mod tests {
             let jobs = OwnJobs {
                 dir: "/d".to_string(),
                 since: Timestamp::new(10, 0),
-                jobs,
+                jobs: jobs
+                    .into_iter()
+                    .map(|job| (job, Published::default()))
+                    .collect(),
             };
             jobs.renames().new_name(name).map(str::to_string)
         };

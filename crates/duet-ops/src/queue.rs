@@ -437,6 +437,13 @@ impl QueueManager {
         state.jobs.get(&id).map(|entry| look(&entry.job))
     }
 
+    /// What job `id` has put at its destinations; `None` if it never ran.
+    pub fn published(&self, id: JobId) -> Option<crate::Published> {
+        let state = self.state.lock().unwrap();
+        let control = state.jobs.get(&id)?.control.as_ref()?;
+        Some(control.published().clone())
+    }
+
     pub fn job(&self, id: JobId) -> Option<Job> {
         let state = self.state.lock().unwrap();
         state.jobs.get(&id).map(|e| e.job.clone())

@@ -585,13 +585,8 @@ impl FileSystem for Confined {
     /// extended attributes, ACL or label, unlike `stat`.
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
         let at = self.roots.resolve(p)?;
-        let (dev, ino, is_dir) = statx::entry_identity(at.dirfd(), at.name())
-            .map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
-        Ok(crate::EntryIdentity {
-            dev: Some(dev),
-            ino,
-            is_dir,
-        })
+        statx::entry_identity(at.dirfd(), at.name())
+            .map_err(|e| super::pathutil::rustix_err("statx", p, e))
     }
 }
 
