@@ -187,6 +187,12 @@ pub struct Plan {
     /// path as they did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<JobRoot>,
+    /// In a resumed move, how the sources looked just before they were
+    /// compared with the copies an earlier run made: the job may start much
+    /// later, and removes only what still looks like that. Never written to
+    /// a journal, since another resume compares again.
+    #[serde(skip)]
+    pub(crate) looks: crate::executor::sources::Looks,
 }
 
 /// When `meta`'s entry was made. The epoch is what a filesystem without
@@ -387,6 +393,7 @@ impl Plan {
             claimed: Vec::new(),
             landed: Vec::new(),
             roots: Vec::new(),
+            looks: Default::default(),
         }
     }
 

@@ -1007,10 +1007,29 @@ interrupted job had begun or finished
 - **A hard link or symlink can still replace a file**, when the job
   overwrites and somebody puts the file there between the resume's check
   and the moment the link is made. Copies and renames cannot.
-- **What changes after the comparison is not noticed**: a source edited,
-  or a copy deleted, between the resume and the removal of that source --
-  or before a *second* resume, whose removals no longer say which copy they
-  stood on.
+- **A copy deleted after the comparison is not noticed**, between the
+  resume and the removal of its source, or before a *second* resume, whose
+  removals no longer say which copy they stood on. (A source edited after
+  the comparison is noticed, and stays.)
+
+## FR-OPS-01/05: files saved while they are copied or moved
+
+**Found during:** the review of the renames without flags, 2026-12-25. A
+move to another drive removes a source only if it still looks as it did when
+it was copied, or still has the copy's content.
+
+- **A file saved after its copy stays** and is listed as skipped; the
+  destination has the older content. The user moves it again.
+- **A hard link that is another file by then is copied itself**, so the names
+  are no longer links of each other at the destination.
+- **Two moments remain.** A save between the last look and the removal right
+  after it is lost: no call does both. So is a change that keeps size and
+  modification time, or, on FAT and FUSE drives, a replacement that does.
+- **Hard links are read again on drives without reliable file numbers**
+  (ntfs-3g and other FUSE drivers, remotes): each is compared with the copy
+  before it is linked, which costs as much as copying it.
+- **A plain copy does not say that a file changed after it was copied**, as
+  before.
 
 ## FR-OPS-07: what the device guard does not catch
 

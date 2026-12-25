@@ -501,6 +501,8 @@ pub(crate) fn non_regular_step(source: &VPath, dest: VPath, meta: &Metadata, car
 /// (like every other `SetMeta`) is deferred to the end of the plan --
 /// see [`DeferredLink`]'s own doc comment.
 struct DeferredLink {
+    /// This occurrence itself, in the source tree.
+    entry_source: VPath,
     /// The already-planned `CopyFile` destination this hardlinks to.
     source: VPath,
     /// This occurrence's own destination.
@@ -663,6 +665,7 @@ pub async fn plan_copy(
             EntryKind::File => {
                 if let Some((link_source, link_depends_on)) = hardlinks.lookup(&meta) {
                     deferred_links.push(DeferredLink {
+                        entry_source: source.clone(),
                         source: link_source,
                         dest,
                         depends_on: link_depends_on,
@@ -736,6 +739,7 @@ pub async fn plan_copy(
                             hardlinks.lookup(&entry.metadata)
                         {
                             deferred_links.push(DeferredLink {
+                                entry_source: source,
                                 source: link_source,
                                 dest,
                                 depends_on: link_depends_on,
@@ -782,6 +786,7 @@ pub async fn plan_copy(
         steps.push(Step::Link {
             source: link.source,
             dest: link.dest,
+            original: Some(link.entry_source),
             depends_on: Some(link.depends_on),
         });
     }

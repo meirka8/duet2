@@ -622,8 +622,13 @@ fn step_paths(step: &Step) -> Vec<&VPath> {
         Step::CopyFile { source, dest, .. }
         | Step::Reflink { source, dest, .. }
         | Step::Rename { source, dest, .. }
-        | Step::Link { source, dest, .. }
         | Step::Verify { source, dest, .. } => vec![source, dest],
+        Step::Link {
+            source,
+            dest,
+            original,
+            ..
+        } => [source, dest].into_iter().chain(original).collect(),
         Step::Symlink { link_path, .. } => vec![link_path],
         Step::SetMeta { target, .. } | Step::Remove { target, .. } => vec![target],
         Step::WriteTrashInfo { info_path, .. } => vec![info_path],

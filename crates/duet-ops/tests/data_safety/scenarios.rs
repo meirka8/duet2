@@ -227,6 +227,7 @@ pub fn link(world: &World) -> Scenario {
         vec![Step::Link {
             source: vp(&source),
             dest: vp(&world.root.join("dst/a.link")),
+            original: None,
             depends_on: None,
         }],
     )
@@ -865,6 +866,7 @@ pub fn storm(world: &World, kind: StormKind, count: usize) -> Scenario {
             StormKind::Link => Step::Link {
                 source: vp(&source),
                 dest: vp(&dst.join(&name)),
+                original: None,
                 depends_on: None,
             },
             StormKind::RemoveFile => Step::Remove {

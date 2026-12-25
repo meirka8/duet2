@@ -325,6 +325,8 @@ use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
+pub(crate) mod sources;
+
 /// A cheaply cloneable, three-state cooperative control flag for a single
 /// running job: `Running`, `Paused`, or `Cancelled`. A single `AtomicU8`
 /// rather than two independent `AtomicBool`s (mirroring `planner::
@@ -485,6 +487,8 @@ struct ExecutorContext {
     /// Which destination folders are known to be on disk under their own
     /// names, for `durable_publish` jobs (`crate::durability::Folders`).
     folders: Arc<Folders>,
+    /// How the sources looked when they were copied.
+    sources: Arc<sources::Sources>,
 }
 
 /// Whether `plan` contains a step that removes something *because* another
@@ -2312,6 +2316,7 @@ pub async fn execute(
         guard,
         own: Arc::new(OwnOutputs::default()),
         folders: Arc::new(Folders::default()),
+        sources: Arc::default(),
     };
 
     let totals = regime_totals(&plan.steps);
@@ -3226,12 +3231,14 @@ fn permission_hint(kind: ErrorKind, message: &str) -> String {
 }
 
 /// The `.duet-partial-<rand>-<name>` sibling path a `CopyFile`/`Reflink`
-/// step stages through, chosen once and recorded in the step's `Intent`
+/// step (or a `Link` that has to copy) stages through, chosen once and recorded in the step's `Intent`
 /// record before any side effect -- `None` for step kinds that don't stage
 /// through a partial at all.
 fn copy_partial_name(step: &Step) -> Option<String> {
     match step {
-        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } => {
+        // (A link copies the file itself if it turns out to be another one:
+        // `sources::copy_instead`.)
+        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. } => {
             dest.inner().file_name().map(partial_file_name)
         }
         _ => None,
@@ -3321,6 +3328,7 @@ async fn dispatch_step(
             size,
             conflict,
         } => {
+            sources::before_copy(ctx, step_index, source).await;
             copy_file_step(
                 ctx,
                 step_index,
@@ -3347,13 +3355,40 @@ async fn dispatch_step(
             let target = ctx.own.follow(&ctx.plan, *depends_on, target);
             set_meta_step(&*ctx.fs, &target, patch).await
         }
-        Step::Remove { target, mode, .. } => remove_step(&*ctx.fs, target, *mode).await,
+        Step::Remove {
+            target,
+            mode,
+            depends_on,
+        } => {
+            if *mode == RemoveMode::File
+                && let Some(kept) =
+                    sources::before_removal(ctx, step_index, target, *depends_on).await?
+            {
+                return Ok(kept);
+            }
+            remove_step(&*ctx.fs, target, *mode).await
+        }
         Step::Link {
             source,
             dest,
+            original,
             depends_on,
         } => {
             let source = ctx.own.follow(&ctx.plan, *depends_on, source);
+            if let Some(original) = original
+                && let Some(copied) = sources::copy_instead(
+                    ctx,
+                    step_index,
+                    original,
+                    &source,
+                    dest,
+                    *depends_on,
+                    partial_name,
+                )
+                .await?
+            {
+                return Ok(copied);
+            }
             link_step(ctx, step_index, &source, dest).await
         }
         Step::Symlink {
@@ -8933,6 +8968,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            sources: Arc::default(),
         };
 
         let step = Step::CopyFile {
@@ -9482,6 +9518,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            sources: Arc::default(),
         };
 
         let step1 = Step::CopyFile {
@@ -9719,6 +9756,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            sources: Arc::default(),
         };
         let mut report = JobReport::default();
         for (i, step) in steps.iter().enumerate() {
@@ -10236,6 +10274,7 @@ mod tests {
                 Step::Link {
                     source: vpath_for(&dst.path().join("never-created.txt")),
                     dest: vpath_for(&link_dest),
+                    original: None,
                     depends_on: Some(0),
                 },
             ],
@@ -11276,6 +11315,7 @@ mod tests {
             guard: Arc::new(DeviceGuard::new(&[])),
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
+            sources: Arc::default(),
         };
         (ctx, counters)
     }

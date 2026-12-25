@@ -95,6 +95,12 @@ Same-filesystem move via `renameat2(RENAME_NOREPLACE)`; where the filesystem ref
 
 Hardlink `dest` to `source` via `linkat`.
 
+In a copy or a move the step also names the entry of the source tree it
+stands for (`original`). If that is not the file `source` was copied from,
+the step copies it to `dest` like a `CopyFile` step, through the partial its
+`Intent` names, and the `CopyFile` rows apply. A crash after the copy has its
+name and before its time and mode are set leaves it with those of the moment.
+
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
 | 1 | Before `Intent` fsync'd | No record | `dest` does not exist; `source`'s link count unchanged. | `link_sigkill_before_intent_leaves_no_trace` |
@@ -409,6 +415,9 @@ was first run, and each is now pinned by the test named:
 | 23 | A resume made a hard link again that was done and gone since, without comparing the copy it links to with the source about to go. | **Data loss when, between a crash and the resume, the link is deleted and the other name of the file is edited or damaged:** the last copy of the original was removed. (Safety audit of the fix for 21 and 22.) | `mover::tests::a_resumed_move_compares_a_hard_linked_file_before_it_removes_it` |
 | 24 | A resume of a cancelled move dropped the removals the job had not reached. | No loss: the files were copied, the sources stayed, and nothing was said. (Review of the fix for 21 and 22.) | `mover::tests::a_cancelled_move_that_is_resumed_removes_its_sources` |
 | 25 | A resume took "cannot look" for "changed": with the drive not mounted, or under another device number after a reboot, every finished copy became a skip and the journal was closed. | No loss, but the job could not be resumed any more. The folders of the job are looked at before anything is decided. (Same review.) | `recovery::tests::a_resume_decides_nothing_while_a_folder_of_the_job_is_away`, `recovery::tests::a_resume_knows_its_folders_under_another_device_number`, `mover::tests::a_resumed_move_says_when_it_could_not_compare` |
+| 26 | A running move removed its sources without looking at them again, and made every hard link of a file from the one copy, whatever the other names were by then. | **Data loss when a file is saved while it is being moved to another drive:** the new save was removed, or, if it replaced one of several hard links, the content of the other. Every source is looked at just before it is copied, before a link stands in for it and before it is removed. A name that is another file by then is copied itself; a source changed after its copy stays, and the report says so. | `source_changed::*` |
+| 27 | Files were taken for hard links of one another by device, number, size and time. On a drive whose driver gives all files one number, two pairs of links could be one group. | **Data loss on a move, wrong content under a name on a copy, without an error.** Where numbers prove nothing the content decides before a link is made. (Safety audit of the renames without flags.) | `source_changed::different_files_with_one_number_are_copied_each` |
+| 28 | "Re-run failed" removed a source whose removal had failed before, without comparing it with the copy again. | **Data loss when the source is edited between the job and the re-run.** Each such removal waits for a comparison of the content. | `source_changed::a_rerun_removes_only_what_is_still_what_was_copied` |
 
 ### What recovery does with a row's journal state
 

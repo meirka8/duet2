@@ -399,6 +399,7 @@ pub async fn plan_move(
         steps.push(Step::Link {
             source: link.link_source,
             dest: link.dest,
+            original: Some(link.entry_source.clone()),
             depends_on: Some(link.depends_on),
         });
         file_sources.push((link.entry_source, dest, (steps.len() - 1) as u32));
