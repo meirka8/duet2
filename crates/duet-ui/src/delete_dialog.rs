@@ -109,7 +109,7 @@ use gpui::{
 use tokio::sync::watch;
 
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
-use crate::dialog_job::report_job_outcome;
+use crate::dialog_job::{Planning, Plans, begin_planning, hint_or_preparing, report_job_outcome};
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
 use crate::location::{escape_to_tell_apart, name_for_title, title_line};
 use crate::workspace::{NoticeLevel, Workspace};
@@ -191,10 +191,8 @@ pub(crate) struct DeleteDialogState {
     /// line.
     non_empty_dir_names: Vec<String>,
     focus_handle: FocusHandle,
-    /// Guards against a double-Enter re-entering [`Self::confirm`] while a
-    /// previous `plan_delete` is still running off the UI thread -- same
-    /// reasoning as `CopyMoveDialogState::planning_in_progress`.
-    planning_in_progress: bool,
+    /// A request is running.
+    planning: Option<Planning>,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -315,6 +313,12 @@ pub(crate) enum WriteProtectedAnswer {
     Skip(Vec<VPath>),
 }
 
+impl Plans for DeleteDialogState {
+    fn planning(&mut self) -> &mut Option<Planning> {
+        &mut self.planning
+    }
+}
+
 impl DeleteDialogState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -347,7 +351,7 @@ impl DeleteDialogState {
             permanent_forced,
             non_empty_dir_names,
             focus_handle,
-            planning_in_progress: false,
+            planning: None,
             workspace,
             tokio_handle,
             queue,
@@ -615,7 +619,7 @@ impl DeleteDialogState {
     /// state either) -- and once Enter was pressed: the request already
     /// running was planned for the mode shown when it started.
     fn toggle_trash_permanent(&mut self, cx: &mut Context<Self>) {
-        if self.permanent_forced || self.planning_in_progress || self.write_protected.is_some() {
+        if self.permanent_forced || self.planning.is_some() || self.write_protected.is_some() {
             return;
         }
         self.permanent = !self.permanent;
@@ -629,6 +633,7 @@ impl DeleteDialogState {
         if let Some(token) = self.in_flight.take() {
             token.cancel();
         }
+        self.planning = None;
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_delete_dialog(window, cx);
@@ -644,7 +649,7 @@ impl DeleteDialogState {
     /// failure it stays open with the error surfaced as a toast. With the
     /// write-protected prompt showing, Enter takes its focused answer.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning_in_progress {
+        if self.planning.is_some() {
             return;
         }
         let too_soon = self
@@ -694,10 +699,11 @@ impl DeleteDialogState {
         cancel: CancelToken,
         cx: &mut Context<Self>,
     ) {
-        self.planning_in_progress = true;
+        // It has a token of its own to be given up by.
+        drop(begin_planning(self, cx));
         self.in_flight = Some(cancel);
         self.enter_ignored = false;
-        cx.notify();
+        let queue = self.queue.clone();
         let workspace = self.workspace.clone();
         let targets = self.targets.clone();
         // Weak, so that a closed dialog is dropped (and its request
@@ -710,7 +716,7 @@ impl DeleteDialogState {
                     permanent,
                 })) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.planning_in_progress = false;
+                        this.planning = None;
                         this.in_flight = None;
                         this.ask_about_write_protected(*plan, paths, permanent, cx);
                     });
@@ -718,7 +724,7 @@ impl DeleteDialogState {
                 }
                 Ok(Ok(DeleteStart::Replaced(paths))) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.planning_in_progress = false;
+                        this.planning = None;
                         this.in_flight = None;
                         this.ask_about_replaced(paths, cx);
                     });
@@ -726,6 +732,12 @@ impl DeleteDialogState {
                 }
                 Ok(Ok(DeleteStart::Cancelled)) => return,
                 Ok(Ok(DeleteStart::Enqueued(job))) => {
+                    // Esc came just as it got into the queue.
+                    let wanted = this.update(cx, |this, _| this.planning.is_some());
+                    if !wanted.unwrap_or(false) {
+                        let _ = queue.cancel(job);
+                        return;
+                    }
                     // Only now: until here nothing was done to them, and the
                     // user could still say no.
                     let _ = workspace.update(cx, |workspace, cx| {
@@ -737,7 +749,7 @@ impl DeleteDialogState {
                 Err(e) => Err(e),
             };
             let _ = this.update(cx, |this, cx| {
-                this.planning_in_progress = false;
+                this.planning = None;
                 this.in_flight = None;
                 cx.notify();
             });
@@ -752,6 +764,9 @@ impl DeleteDialogState {
 
     /// Moves the write-protected prompt's focus one answer along.
     fn move_write_protected_focus(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.planning.is_some() {
+            return;
+        }
         if let Some(prompt) = &mut self.write_protected {
             prompt.focused = prompt.focused.step(forward);
             cx.notify();
@@ -769,7 +784,7 @@ impl DeleteDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.planning_in_progress {
+        if self.planning.is_some() {
             return;
         }
         if choice == WriteProtectedChoice::Cancel {
@@ -808,6 +823,9 @@ impl DeleteDialogState {
         self.await_request(rx, cancel, cx);
     }
 }
+
+/// In place of the hint while a request takes its time.
+const PREPARING: &str = "Preparing the delete\u{2026} (Esc cancels)";
 
 /// Hands a planned delete to the queue. Opens the job's journal: call it
 /// on the core runtime.
@@ -898,7 +916,11 @@ fn spawn_answer(
     answer: WriteProtectedAnswer,
 ) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    #[cfg(test)]
+    let gate = crate::dialog_job::planning_gate::current();
     tokio_handle.spawn(async move {
+        #[cfg(test)]
+        crate::dialog_job::planning_gate::pass(gate).await;
         let checked = match not_as_asked(&request, &cancel).await {
             Ok(checked) => checked,
             Err(answer) => {
@@ -1311,6 +1333,7 @@ impl Render for DeleteDialogState {
             }
             return div()
                 .id("delete-dialog")
+                .debug_selector(|| "delete-dialog".into())
                 .key_context("DeleteDialog")
                 .track_focus(&self.focus_handle)
                 .flex()
@@ -1326,7 +1349,7 @@ impl Render for DeleteDialogState {
                 )
                 .child(div().child(ask))
                 .child(choices)
-                .child(
+                .child(hint_or_preparing(
                     div()
                         .text_size(px(11.))
                         .text_color(tokens.color.statusbar_fg)
@@ -1334,7 +1357,10 @@ impl Render for DeleteDialogState {
                             "Skipped files stay where they are and are listed in the job's \
                              report. Tab or arrows to choose, Enter to confirm.",
                         ),
-                )
+                    &self.planning,
+                    PREPARING,
+                    tokens,
+                ))
                 .children(
                     self.enter_ignored
                         .then(|| hint_line(self.hint(), true, tokens)),
@@ -1376,6 +1402,7 @@ impl Render for DeleteDialogState {
 
         div()
             .id("delete-dialog")
+            .debug_selector(|| "delete-dialog".into())
             .key_context("DeleteDialog")
             .track_focus(&self.focus_handle)
             .flex()
@@ -1416,10 +1443,19 @@ impl Render for DeleteDialogState {
                     .text_color(tokens.color.error)
                     .child(warning)
             }))
-            .child(hint_line(self.hint(), self.enter_ignored, tokens))
+            .child(hint_or_preparing(
+                hint_line(self.hint(), self.enter_ignored, tokens),
+                &self.planning,
+                PREPARING,
+                tokens,
+            ))
             .on_action(cx.listener(|this, _: &ToggleTrashPermanent, _window, cx| {
                 this.toggle_trash_permanent(cx);
             }))
+            // Nothing to go to; not the panel's Tab either, which would take
+            // the keyboard away from the dialog.
+            .on_action(|_: &DeleteDialogFocusNext, _, _| {})
+            .on_action(|_: &DeleteDialogFocusPrev, _, _| {})
             .on_action(cx.listener(|this, _: &ConfirmDelete, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &CancelDelete, window, cx| this.cancel(window, cx)))
     }
@@ -1491,7 +1527,11 @@ pub(crate) fn spawn_delete_job(
     cancel: CancelToken,
 ) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    #[cfg(test)]
+    let gate = crate::dialog_job::planning_gate::current();
     tokio_handle.spawn(async move {
+        #[cfg(test)]
+        crate::dialog_job::planning_gate::pass(gate).await;
         if let Err(answer) = not_as_asked(&request, &cancel).await {
             let _ = tx.send(answer);
             return;

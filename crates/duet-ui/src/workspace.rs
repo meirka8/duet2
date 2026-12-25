@@ -63,6 +63,7 @@ use crate::copy_move_dialog::{ConflictChoice, CopyMoveDialogState, bind_copy_mov
 use crate::delete_dialog::{
     DeleteDialogState, DeleteStart, ENTER_HELD, Known, Listed, bind_delete_dialog_keys,
 };
+use crate::dialog_job::Plans;
 use crate::drive_menu::{
     DriveAction, DriveBackend, DriveMenu, DriveMenuEvent, bind_drive_menu_keys,
 };
@@ -4049,6 +4050,7 @@ impl Workspace {
             // It may be the dialog itself that is closing it.
             let workspace = cx.entity();
             cx.defer(move |cx| {
+                dialog.update(cx, |dialog, _| *dialog.planning() = None);
                 if dialog.read(cx).kind() == JobKind::Move {
                     workspace.update(cx, |this, cx| this.nothing_goes(cx));
                 }
@@ -4460,7 +4462,7 @@ impl Workspace {
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
     /// `Window`.
     pub(crate) fn close_delete_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.delete_dialog = None;
+        give_up_planning(self.delete_dialog.take(), cx);
         self.nothing_goes(cx);
         if let Some(handle) = self.delete_dialog_previous_focus.take() {
             window.focus(&handle);
@@ -4847,7 +4849,7 @@ impl Workspace {
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
     /// `Window`.
     pub(crate) fn close_mkdir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mkdir_dialog = None;
+        give_up_planning(self.mkdir_dialog.take(), cx);
         if let Some(handle) = self.mkdir_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -4920,7 +4922,7 @@ impl Workspace {
     }
 
     pub(crate) fn close_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.rename_dialog = None;
+        give_up_planning(self.rename_dialog.take(), cx);
         if let Some(handle) = self.rename_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -5007,7 +5009,7 @@ impl Workspace {
     }
 
     pub(crate) fn close_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.link_dialog = None;
+        give_up_planning(self.link_dialog.take(), cx);
         if let Some(handle) = self.link_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -5214,7 +5216,7 @@ impl Workspace {
     }
 
     pub(crate) fn close_attributes_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.attributes_dialog = None;
+        give_up_planning(self.attributes_dialog.take(), cx);
         if let Some(handle) = self.attributes_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -5862,7 +5864,7 @@ impl Workspace {
     /// Mirrors `close_delete_dialog` exactly -- always has a live
     /// `Window`.
     pub(crate) fn close_job_report_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.job_report_dialog = None;
+        give_up_planning(self.job_report_dialog.take(), cx);
         if let Some(handle) = self.job_report_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -7107,6 +7109,14 @@ fn copy_move_dialog_overlay(
                     this.close_copy_move_dialog(window, cx);
                 })),
         )
+}
+
+/// A dialog that is closed gives up the job it is preparing, before anything
+/// else happens. It may be the dialog itself that is closing it.
+fn give_up_planning<D: Plans>(dialog: Option<Entity<D>>, cx: &mut Context<Workspace>) {
+    if let Some(dialog) = dialog {
+        cx.defer(move |cx| dialog.update(cx, |dialog, _| *dialog.planning() = None));
+    }
 }
 
 /// T-5.2.6's delete confirmation overlay -- same `.occlude()`-backdrop/card
@@ -8407,6 +8417,7 @@ mod tests {
     mod focus_after_clicks;
     mod path_bar_leaves;
     mod stale_rows;
+    mod while_planning;
 
     /// Marks the calling thread as the UI thread for both guards
     /// (`duet_vfs::local` and `duet_config::guard`) until dropped.

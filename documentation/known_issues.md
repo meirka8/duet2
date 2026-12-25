@@ -1935,7 +1935,9 @@ side, shows them.
 - **The operation-queue check is Duet's own queued jobs only, and by
   path.** An unfinished copy, move or delete in the queue with a step under
   the drive's mount points blocks unmount and eject. Not seen: a job still
-  being planned in its dialog (it is not in the queue until planning ends),
+  being planned in its dialog (it is not in the queue until planning ends;
+  the dialog says "Preparing the copy…" when that takes a while, and Esc
+  gives it up),
   a job started while polkit's prompt for the unmount is up, a job that
   reaches the drive through a symlink, and steps on a nested mount (inside
   an archive) -- to revisit when pack/unpack lands. The executor's own

@@ -253,7 +253,7 @@ pub(crate) struct TrashDialogState {
     /// `true` while a restore/purge batch is running -- guards against a
     /// double-Enter/double-`D`/double-`E` re-entering [`Self::run_jobs`]
     /// while a previous one is still in flight, same reasoning as every
-    /// sibling dialog's own `planning_in_progress`/`busy` guard.
+    /// sibling dialog's own `planning`/`busy` guard.
     busy: bool,
     /// See the module doc comment's "confirmation gate" section.
     confirm_armed: Option<(ConfirmKind, Instant)>,
