@@ -75,6 +75,32 @@ pub(super) fn entry_is_only_a_name(f_type: i64) -> bool {
     )
 }
 
+/// What an entry's inode number means to the job guard
+/// ([`duet_types::numbers_on`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Numbering {
+    /// It is the entry's own.
+    Own,
+    /// The kernel gives it one when it loads it, and another one when it
+    /// loads it again after dropping it from its cache.
+    Lent {
+        /// A folder keeps its time of birth. exFAT sets it anew whenever an
+        /// entry is renamed in the folder (Linux 6.6 to 6.18).
+        birth_stays: bool,
+    },
+}
+
+pub(super) fn numbers(f_type: i64) -> Numbering {
+    match duet_types::numbers_on(f_type) {
+        duet_types::Numbers::Lent => Numbering::Lent {
+            birth_stays: f_type != EXFAT,
+        },
+        // A FUSE drive's are compared as if they were kept: that can refuse
+        // a folder that is the right one, and accepts no wrong one.
+        duet_types::Numbers::Kept | duet_types::Numbers::Unsure => Numbering::Own,
+    }
+}
+
 /// `EXT4_SUPER_MAGIC`, and that of ext2 and ext3.
 const EXT: i64 = 0xef53;
 

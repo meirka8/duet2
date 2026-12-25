@@ -158,7 +158,10 @@ pub use executor::{ControlState, ExecutionControl, execute, suggested_concurrenc
 pub use job::{
     Job, JobId, JobKind, JobOutcome, JobReport, JobState, RenamedEntry, SkipEntry, StepFailure,
 };
-pub use journal::{Journal, JournalReader, JournalRecord, RecoveryReport, Scanned, StepOutcome};
+pub use journal::{
+    Interrupted, Journal, JournalReader, JournalRecord, NotTaken, RecoveryReport, Scanned,
+    StepOutcome,
+};
 pub use mover::plan_move;
 pub use plan::{Durability, JobRoot, Landing, Plan, PlanOptions, PlanTotals, SameNameRename};
 pub use planner::{CancelToken, PlannerError, plan_copy};

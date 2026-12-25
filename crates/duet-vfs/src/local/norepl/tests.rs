@@ -33,6 +33,10 @@ struct Fake {
     no_scratch: bool,
     /// The call of that name fails once, without effect.
     stale: Cell<Option<(&'static str, Errno)>>,
+    /// So many looks at the old name find nothing there.
+    hidden: Cell<usize>,
+    /// And so many after the old name was set aside.
+    hidden_then: Cell<usize>,
     /// The call of that name does its work and answers this.
     done_and: Cell<Option<(&'static str, Errno)>>,
     /// The old name goes at the next link.
@@ -65,6 +69,8 @@ impl Fake {
             without_number: &[],
             no_scratch: false,
             stale: Cell::new(None),
+            hidden: Cell::new(0),
+            hidden_then: Cell::new(0),
             done_and: Cell::new(None),
             vanish: Cell::new(false),
             meddle: Cell::new(None),
@@ -134,6 +140,10 @@ impl Calls for Fake {
     fn source(&self) -> std::result::Result<Source, Errno> {
         self.did("source");
         self.once_stale("source")?;
+        if self.hidden.get() > 0 {
+            self.hidden.set(self.hidden.get() - 1);
+            return Err(Errno::NOENT);
+        }
         Ok(Source {
             mount: self.mount,
             dev: 1,
@@ -220,6 +230,7 @@ impl Calls for Fake {
             Ok(())
         });
         self.did("set_aside");
+        self.hidden.set(self.hidden_then.take());
         self.answer("set_aside", r)
     }
 
@@ -234,7 +245,7 @@ impl Calls for Fake {
     }
 
     fn link_back(&self) -> Answer {
-        let r = if self.at("from").is_some() {
+        let r = if self.at("from").is_some() && self.hidden.get() == 0 {
             Err(Errno::EXIST)
         } else {
             self.link_back.map(|()| {
@@ -651,6 +662,38 @@ fn a_name_that_is_missing_for_a_moment_is_looked_for_again() {
         assert_eq!(run(&f, &Known::new()), Ok(()), "{call}");
         assert_eq!((f.at("from"), f.at("to")), (None, Some(1)), "{call}");
     }
+    for staged in [false, true] {
+        let f = Fake {
+            staged,
+            ..Fake::new()
+        };
+        f.hidden.set(3);
+        assert_eq!(run(&f, &Known::new()), Ok(()));
+        assert_eq!((f.at("from"), f.at("to")), (None, Some(1)));
+    }
+    let f = Fake::new();
+    f.gone_after.set(Some("flagged"));
+    assert_eq!(run(&f, &Known::new()), Err(Failed::Errno(Errno::NOENT)));
+    assert_eq!(f.at("to"), None);
+}
+
+/// What was set aside is not renamed back over a file saved since, although
+/// there is none of that name for a moment.
+#[test]
+fn what_is_put_back_replaces_no_file_that_is_missing_for_a_moment() {
+    let f = Fake {
+        link_back: Err(Errno::PERM),
+        ..Fake::new()
+    };
+    f.meddle.set(Some(("link", "from", 50)));
+    f.then.set(Some(("set_aside", "from", 51)));
+    f.hidden_then.set(3);
+    let r = run(&f, &Known::new());
+    assert_eq!(r, Err(Failed::Aside(Errno::EXIST)));
+    assert_eq!(
+        (f.at("from"), f.at("to"), f.at("aside")),
+        (Some(51), Some(1), Some(50))
+    );
 }
 
 /// A server can do what it was asked and answer the repeated request with "no
