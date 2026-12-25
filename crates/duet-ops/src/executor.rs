@@ -3846,6 +3846,13 @@ async fn replace_rename(
             }
             Ok(()) => return Ok(StepAttempt::Done(StepOutcome::Succeeded)),
             Err(e) if flags == RenameFlags::NO_REPLACE && e.kind() == ErrorKind::Conflict => {}
+            // (The kernel's words name the staged copy.)
+            Err(e) if e.kind() == ErrorKind::Conflict => {
+                return Err(match ctx.fs.stat(dest, false).await {
+                    Ok(there) if there.is_dir() => folder_in_the_way(ctx, from, dest).await,
+                    _ => e,
+                });
+            }
             Err(e) => return Err(e),
         }
     }
@@ -3856,6 +3863,17 @@ async fn replace_rename(
         )
         .with_path(dest.clone()),
     ))
+}
+
+/// Why `from` was not renamed over the folder `dest`.
+async fn folder_in_the_way(ctx: &ExecutorContext, from: &VPath, dest: &VPath) -> Box<VfsError> {
+    let is_dir = matches!(ctx.fs.stat(from, false).await, Ok(meta) if meta.is_dir());
+    let why = match is_dir {
+        true => "a folder that is not empty",
+        false => "a folder, and a file does not replace one",
+    };
+    let message = format!("{dest} is {why}; it was left as it is");
+    Box::new(VfsError::new(ErrorKind::Conflict, message).with_path(dest.clone()))
 }
 
 /// Replaces the entry at `dest` (`occupant`: a file, checked not to be

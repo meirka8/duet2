@@ -116,7 +116,7 @@ use std::sync::Arc;
 use duet_index::DirectoryModel;
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictResolver, JobKind, PlanOptions, PlannerError,
-    QueueManager, plan_copy, plan_move,
+    QueueManager, Target, plan_copy, plan_move,
 };
 use duet_types::{EntryKind, VPath};
 use duet_vfs::{FileSystem, LocalFs};
@@ -401,6 +401,16 @@ impl CopyMoveDialogState {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_destination(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.destination.set_value(text, window, cx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn destination_value(&self, cx: &App) -> String {
         self.destination.value(cx)
     }
@@ -543,13 +553,10 @@ impl CopyMoveDialogState {
                 return;
             }
             let cancel = CancelToken::new();
+            let dest = Target::typed(&dest_vpath, &dest_text);
             let plan_result = match kind {
-                JobKind::Copy => {
-                    plan_copy(fs.as_ref(), &sources, &dest_vpath, options, &cancel).await
-                }
-                JobKind::Move => {
-                    plan_move(fs.as_ref(), &sources, &dest_vpath, options, &cancel).await
-                }
+                JobKind::Copy => plan_copy(fs.as_ref(), &sources, dest, options, &cancel).await,
+                JobKind::Move => plan_move(fs.as_ref(), &sources, dest, options, &cancel).await,
                 other => unreachable!(
                     "the copy/move dialog only ever plans JobKind::Copy/Move, got {other:?}"
                 ),
@@ -621,6 +628,17 @@ impl CopyMoveDialogState {
         }
     }
 
+    /// What becomes of a destination that is not there. (Whether it is, only
+    /// the disk could tell; so could it whether the source is a folder.)
+    fn what_is_made(&self) -> &'static str {
+        if self.sources.len() == 1 {
+            "If it isn\u{2019}t there: with a / at the end a new folder, otherwise a file\u{2019}s \
+             new name"
+        } else {
+            "A folder that isn\u{2019}t there yet is made"
+        }
+    }
+
     /// The question: a single source by name, as in the delete dialog;
     /// several are counted.
     pub(crate) fn headline(&self) -> String {
@@ -671,6 +689,12 @@ impl Render for CopyMoveDialogState {
                 },
             )
             .child(self.destination.element(cx))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(tokens.color.statusbar_fg)
+                    .child(self.what_is_made()),
+            )
             .child(
                 div()
                     .text_size(px(11.))

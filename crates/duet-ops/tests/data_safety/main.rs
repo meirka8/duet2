@@ -61,6 +61,7 @@ mod foreign;
 mod harness;
 mod linked_folder;
 mod model;
+mod new_name;
 mod no_rename_flags;
 mod permissions;
 mod privileged;

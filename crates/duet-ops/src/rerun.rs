@@ -121,6 +121,25 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
         .collect();
     redo.extend(compared);
 
+    // An empty source folder goes only for one that is there: made again, which
+    // does nothing if it still is. (Under another name it was made for good.)
+    let folders: Vec<u32> = redo
+        .iter()
+        .filter_map(|&index| match original.steps.get(index as usize) {
+            Some(Step::Remove {
+                mode: RemoveMode::EmptyDir,
+                depends_on,
+                ..
+            }) => *depends_on,
+            _ => None,
+        })
+        .filter(|made| {
+            let mut landed = original.landed.iter().chain(&report.landed);
+            landed.all(|landing| landing.step_index != *made)
+        })
+        .collect();
+    redo.extend(folders);
+
     include_consequences(original, &mut redo);
 
     let copies = copies_of_ungated(original, &redo, &report.landed);

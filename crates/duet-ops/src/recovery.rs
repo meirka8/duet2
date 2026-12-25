@@ -77,6 +77,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
+use crate::destination::file_in_the_way;
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
 use crate::journal::RecoveryReport;
@@ -950,14 +951,18 @@ async fn remove_if_present(fs: &dyn FileSystem, path: &VPath) -> Result<()> {
     match fs.remove(path, RemoveKind::File).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Err(e) => match path.parent() {
+            Some(dir) if file_in_the_way(fs, &dir).await.is_some() => Ok(()),
+            _ => Err(e),
+        },
     }
 }
 
 /// Removes every entry of `dir` named like a backend staging sibling of
 /// `final_name` (`.duet-partial-<rand>-<final_name>`, the shape
 /// `duet_vfs::local`'s `open_write` uses). A directory that cannot be
-/// listed because it is not there has nothing to sweep.
+/// listed because it is not there, or a file is in its place, has nothing to
+/// sweep.
 pub(crate) async fn remove_staging_siblings(
     fs: &dyn FileSystem,
     dir: &VPath,
@@ -969,7 +974,12 @@ pub(crate) async fn remove_staging_siblings(
             && name.ends_with(&suffix)
             && name.len() > ".duet-partial-".len() + suffix.len()
     })
-    .await?;
+    .await;
+    let stale = match stale {
+        // (The job met it, and skipped what was to go below it.)
+        Err(_) if file_in_the_way(fs, dir).await.is_some() => return Ok(()),
+        stale => stale?,
+    };
     for path in stale {
         remove_if_present(fs, &path).await?;
     }

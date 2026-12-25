@@ -18,7 +18,7 @@ use duet_vfs::{FileSystem, LocalFs};
 
 use crate::enospc::in_namespace;
 use crate::harness::{
-    Backend, ChildSpec, JOB, World, block_on, crash_at, resume, run_job, vp, write_file,
+    Backend, Child, ChildSpec, JOB, World, block_on, crash_at, resume, run_job, vp, write_file,
 };
 use crate::model::Tree;
 use crate::same_name::{FoldCaseFs, NOCASE};
@@ -207,25 +207,142 @@ fn a_destination_that_becomes_a_file_is_a_failure() {
     }
 }
 
+/// [`sources`], with empty folders in `a`.
+fn with_empty_folders(dir: &Path) -> [PathBuf; 3] {
+    let from = sources(dir);
+    std::fs::create_dir_all(from[1].join("empty/deep")).unwrap();
+    from
+}
+
 /// A file is where a folder of the job is to go, and the answer is to skip: what
-/// was to go into the folder is skipped with it, for that reason.
+/// was to go into the folder is skipped with it, for that reason, and a move
+/// removes none of it, no empty folder either. A re-run once the file is gone
+/// does the rest.
 #[test]
 fn what_was_to_go_into_a_folder_that_was_skipped_is_skipped() {
     for backend in [Backend::Local, Backend::Buffered] {
-        let world = World::new();
-        let from = sources(&world.root.join("from"));
-        let dest = world.root.join("dest");
+        for kind in KINDS {
+            let context = format!("{backend:?} {kind:?}");
+            let world = World::with_second_device();
+            let from = with_empty_folders(&world.root.join("from"));
+            let dest = world.far().join("dest");
+            write_file(&dest.join("a"), b"a file");
+            let plan = plan(&LocalFs, kind, &from, &dest).unwrap();
+            let report = run_job(backend.fs(), &world.state, JOB, kind, plan.clone(), 2);
+            assert!(report.errors.is_empty(), "{context}: {report:?}");
+            let kept = report
+                .skipped
+                .iter()
+                .filter(|s| s.reason.contains("was kept"));
+            assert_eq!(kept.count(), 5, "f, sub, g, empty, deep: {report:?}");
+            assert_eq!(std::fs::read(dest.join("a")).unwrap(), b"a file");
+            assert_eq!(std::fs::read(dest.join("two")).unwrap(), b"two");
+            for left in ["empty/deep", "sub/g", "f"] {
+                assert!(from[1].join(left).exists(), "{context}: {left}");
+            }
+
+            std::fs::remove_file(dest.join("a")).unwrap();
+            let again = plan_from_report(&plan, &report);
+            let report = run_job(backend.fs(), &world.state, JOB + 1, kind, again, 2);
+            assert!(report.errors.is_empty(), "{context}: {report:?}");
+            all_there(&world, &dest, kind, &context);
+            assert!(dest.join("a/empty/deep").is_dir(), "{context}");
+        }
+    }
+}
+
+/// The same, killed at every step and resumed.
+#[test]
+fn a_resumed_move_removes_no_empty_folder_that_was_not_made() {
+    let world = World::with_second_device();
+    let from = with_empty_folders(&world.root.join("from"));
+    let steps = plan(&LocalFs, JobKind::Move, &from[1..2], &world.far().join("d"));
+    // (Without the one that makes `d`, which is there below.)
+    for step in 0..steps.unwrap().steps.len() - 1 {
+        let world = World::with_second_device();
+        let from = with_empty_folders(&world.root.join("from"));
+        let dest = world.far().join("dest");
         write_file(&dest.join("a"), b"a file");
-        let plan = plan(&LocalFs, JobKind::Copy, &from, &dest).unwrap();
-        let report = run_job(backend.fs(), &world.state, JOB, JobKind::Copy, plan, 2);
-        assert!(report.errors.is_empty(), "{backend:?}: {report:?}");
-        let kept = report
-            .skipped
-            .iter()
-            .filter(|s| s.reason.contains("was kept"));
-        assert_eq!(kept.count(), 3, "f, sub and g: {report:?}");
+        let spec = ChildSpec {
+            state_dir: world.state.clone(),
+            job_id: JOB,
+            kind: JobKind::Move,
+            plan: plan(&LocalFs, JobKind::Move, &from[1..2], &dest).unwrap(),
+            concurrency: 1,
+            backend: Backend::Local,
+            linger: false,
+        };
+        // (A step that is held back is never reached.)
+        let point = format!("step.before_effect@{step}");
+        Child::spawn(&world, &spec, Some(&point)).wait();
+        if let Some(report) = world.scan(JOB) {
+            resume(&world, Backend::Local, &report);
+        }
+        for left in ["empty/deep", "sub/g", "f"] {
+            assert!(from[1].join(left).exists(), "{step}: {left}");
+        }
         assert_eq!(std::fs::read(dest.join("a")).unwrap(), b"a file");
-        assert_eq!(std::fs::read(dest.join("two")).unwrap(), b"two");
+    }
+}
+
+/// An empty folder that cannot be made stays where it is: one error, and a
+/// re-run moves it. One that is there already is as good as made.
+#[test]
+fn an_empty_folder_goes_only_once_there_is_another() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::with_second_device();
+    let from = world.root.join("from");
+    let empty = from.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let dest = world.far().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let mode = |at: &Path, mode| {
+        std::fs::set_permissions(at, PermissionsExt::from_mode(mode)).unwrap();
+    };
+    let run = |job, plan| {
+        let fs = Arc::new(LocalFs);
+        run_job(fs, &world.state, JOB + job, JobKind::Move, plan, 1)
+    };
+    let only = std::slice::from_ref(&empty);
+    let first = plan(&LocalFs, JobKind::Move, only, &dest).unwrap();
+    mode(&dest, 0o555);
+    let report = run(0, first.clone());
+    mode(&dest, 0o755);
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(empty.is_dir());
+
+    // Now the removal alone fails; and what was made is gone by the next time.
+    mode(&from, 0o555);
+    let again = plan_from_report(&first, &report);
+    let report = run(1, again.clone());
+    mode(&from, 0o755);
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    std::fs::remove_dir(dest.join("empty")).unwrap();
+    let report = run(2, plan_from_report(&again, &report));
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(dest.join("empty").is_dir() && !empty.exists());
+
+    std::fs::create_dir(&empty).unwrap();
+    let report = run(3, plan(&LocalFs, JobKind::Move, only, &dest).unwrap());
+    assert!(
+        report.errors.is_empty() && report.skipped.is_empty(),
+        "{report:?}"
+    );
+    assert!(dest.join("empty").is_dir() && !empty.exists());
+}
+
+/// A link to a folder in `a` whose own name no `VPath` can have.
+#[test]
+fn a_folder_is_not_carried_into_itself_below_a_name_that_is_not_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let world = World::new();
+    let from = sources(&world.root);
+    let odd = from[1].join(std::ffi::OsStr::from_bytes(b"\xff"));
+    std::fs::create_dir_all(odd.join("in")).unwrap();
+    for (name, to) in [("odd", odd.clone()), ("deeper", odd.join("in"))] {
+        let link = world.root.join(name);
+        symlink(to, &link).unwrap();
+        refused_as_into_itself(&LocalFs, &from, &from[1], &link);
     }
 }
 
@@ -383,6 +500,21 @@ fn a_new_name_that_is_taken_as_well_is_asked_about() {
             assert!(!report.skipped.is_empty(), "{context}");
             check(&world, &[], &context);
 
+            // A folder, which no file replaces.
+            let world = World::new();
+            std::fs::create_dir_all(world.root.join("dest/dir")).unwrap();
+            let overwrite = ConflictResolution::once(ConflictPolicy::Overwrite);
+            let answers = vec![to(&world, "dir"), overwrite];
+            let (report, asked) = run_with_answers(at(&world), backend, kind, answers, None);
+            assert_eq!(asked, ["one", "dir"], "{report:?}");
+            assert_eq!(report.errors.len(), 1, "{report:?}");
+            let says = format!("{} is a folder", vp(&world.root.join("dest/dir")));
+            let said = &report.errors[0].message;
+            assert!(said.contains(&says) && !said.contains("partial"), "{said}");
+            assert!(world.root.join("from/one").exists());
+            let left = Tree::capture(&[world.root.join("dest")]).partials();
+            assert!(left.is_empty(), "{left:?}");
+
             // The same one for ever.
             let world = World::new();
             let answers = vec![to(&world, "x")];
@@ -400,7 +532,8 @@ fn a_new_name_that_is_taken_as_well_is_asked_about() {
 const KILLED: &str = "DUET_KILLED_WHEN_ASKED_AGAIN";
 
 /// Killed while the user is asked about the second name: the resume replaces
-/// nothing, leaves nothing staged, and carries the file over under a free name.
+/// nothing, leaves nothing staged, and carries the file over under a free name or
+/// says that it did not.
 #[test]
 fn a_job_killed_when_it_asks_again_is_resumed_without_loss() {
     if let Ok(base) = std::env::var(KILLED) {
@@ -433,9 +566,13 @@ fn a_job_killed_when_it_asks_again_is_resumed_without_loss() {
         }
         let mut carried = std::fs::read_dir(&dest).unwrap();
         let carried = carried.any(|e| std::fs::read(e.unwrap().path()).unwrap() == b"one");
-        assert!(carried, "{kind:?}: {resumed:?}");
         let source = world.root.join("from/one").exists();
-        assert_eq!(source, kind == JobKind::Copy, "{resumed:?}");
+        // A rename that cannot be told from a finished one may stay undone, but
+        // is reported.
+        let skipped = resumed.as_ref().is_some_and(|r| !r.skipped.is_empty());
+        let is_kept = kind == JobKind::Move && source && skipped;
+        assert!(carried || is_kept, "{kind:?}: {resumed:?}");
+        assert_eq!(source, kind == JobKind::Copy || is_kept, "{resumed:?}");
         let partials = Tree::capture(&[dest]).partials();
         assert!(partials.is_empty(), "{kind:?}: {partials:?}");
     }

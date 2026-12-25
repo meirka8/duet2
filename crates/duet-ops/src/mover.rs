@@ -97,7 +97,8 @@ use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
-use crate::destination::Destination;
+use crate::destination::{Destination, Target};
+use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{
     CancelToken, Carry, HardlinkGraph, PlannerError, TopLevel, metadata_to_patch, non_regular_step,
@@ -155,8 +156,9 @@ struct DeferredLink {
     depends_on: u32,
 }
 
-/// Walks `sources` (each moved as a child of `dest_dir`, keeping its own
-/// basename — mirroring `plan_copy`'s own convention) and returns the
+/// Walks `sources` (each moved as a child of `dest`, keeping its own
+/// basename, or the only one to the new name `dest` is — mirroring
+/// `plan_copy`'s own convention) and returns the
 /// materialised, totalled [`Plan`] a `JobKind::Move` job would run. Async
 /// and cancellable per design.md §9.3, via the same [`CancelToken`]
 /// `plan_copy` uses.
@@ -169,11 +171,11 @@ struct DeferredLink {
 pub async fn plan_move(
     fs: &dyn FileSystem,
     sources: &[VPath],
-    dest_dir: &VPath,
+    dest: impl Into<Target<'_>>,
     options: PlanOptions,
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
-    let destination = Destination::new(fs, dest_dir).await?;
+    let destination = Destination::new(fs, sources, dest.into(), cancel).await?;
     let mut steps = destination.steps();
     // The folders this job works in and their devices, so the executor
     // can stop it if one is unmounted underneath it (`crate::anchor`).
@@ -186,7 +188,7 @@ pub async fn plan_move(
     // planned for them -- see `crate::planner`'s "Items with the same
     // name": a move of `a/mod.rs` and `b/mod.rs` must not end with one file.
     let (top_level, renamed) =
-        top_level_destinations(fs, sources, dest_dir, &destination, "moved", cancel).await?;
+        top_level_destinations(fs, sources, &destination, JobKind::Move, cancel).await?;
     // Of the folder itself: a link to it can be on another drive.
     let dest_dev = destination.dev;
     for TopLevel {
@@ -232,7 +234,8 @@ pub async fn plan_move(
     // (phase 2.5) instead of a second `CopyFile` -- see `HardlinkGraph`'s
     // own doc comment.
     let mut queue: VecDeque<PendingDir> = VecDeque::new();
-    let mut source_dirs: Vec<VPath> = Vec::new();
+    // Each with the step that makes its counterpart.
+    let mut source_dirs: Vec<(VPath, u32)> = Vec::new();
     let mut deferred_meta: Vec<DeferredMeta> = Vec::new();
     let mut deferred_links: Vec<DeferredLink> = Vec::new();
     let mut hardlinks = HardlinkGraph::default();
@@ -263,7 +266,7 @@ pub async fn plan_move(
                     dest: entry.dest.clone(),
                     meta: entry.meta.clone(),
                 });
-                source_dirs.push(entry.source.clone());
+                source_dirs.push((entry.source.clone(), (steps.len() - 1) as u32));
                 queue.push_back(PendingDir {
                     source: entry.source.clone(),
                     dest: entry.dest.clone(),
@@ -342,7 +345,7 @@ pub async fn plan_move(
                             dest: dest.clone(),
                             meta: entry.metadata.clone(),
                         });
-                        source_dirs.push(source.clone());
+                        source_dirs.push((source.clone(), (steps.len() - 1) as u32));
                         queue.push_back(PendingDir { source, dest });
                     }
                     EntryKind::File => {
@@ -460,15 +463,16 @@ pub async fn plan_move(
     // Phase 4: remove now-hopefully-empty source directories, deepest
     // first -- reversing BFS discovery order puts every depth-N directory
     // before any depth-(N-1) one, which is exactly "children before
-    // parents." No `depends_on` needed: `executor::remove_step` already
-    // treats `ENOTEMPTY` (a directory that still has something left
-    // inside it, because a contained copy failed or was skipped) as a
-    // self-explanatory `Skipped`, not an error.
-    for dir_source in source_dirs.into_iter().rev() {
+    // parents." One that still has something in it (a contained copy failed
+    // or was skipped) refuses to go: `executor::remove_step` reports the
+    // `ENOTEMPTY` as `Skipped`. An empty one would not refuse, so each is
+    // gated on the step that makes its counterpart, which the executor
+    // flushes before the removal (`executor::settle_made_entry`).
+    for (dir_source, made_by) in source_dirs.into_iter().rev() {
         steps.push(Step::Remove {
             target: dir_source,
             mode: RemoveMode::EmptyDir,
-            depends_on: None,
+            depends_on: Some(made_by),
         });
     }
 

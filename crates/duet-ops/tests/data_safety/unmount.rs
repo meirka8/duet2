@@ -635,9 +635,10 @@ fn assert_sources_intact(world: &World, before: &Tree, src: &Path) {
 }
 
 /// The stopped move is re-run ("re-run failed") while the drive is still
-/// away. Every copy had succeeded, so the rebuilt plan's removals carry no
-/// `depends_on`: they are still held back by the destination's anchor, and
-/// no source goes.
+/// away. Every copy had succeeded, so the rebuilt plan's removals wait for a
+/// comparison and for the folder to be made again. Also one that waits for
+/// nothing (as every folder's once did) is held back by the destination's anchor,
+/// and no source goes.
 #[test]
 fn a_rerun_of_a_stopped_move_removes_no_source_while_the_drive_is_still_away() {
     let world = World::with_second_device();
@@ -656,21 +657,18 @@ fn a_rerun_of_a_stopped_move_removes_no_source_while_the_drive_is_still_away() {
     assert!(fs.is_unmounted());
     assert_stopped(&report, "the destination folder");
     let rerun = plan_from_report(&plan, &report);
-    assert!(
-        rerun.steps.iter().any(|step| matches!(
-            step,
-            duet_ops::Step::Remove {
-                depends_on: None,
-                ..
-            }
-        )),
-        "the fixture must exercise ungated removals: {:?}",
-        rerun.steps
-    );
-    let refused = run_job(fs.clone(), &world.state, 3, JobKind::Move, rerun, 1);
-    assert_stopped(&refused, "is no longer one (is the drive mounted?)");
-    assert_nothing_done_while_unmounted(&fs);
-    assert_sources_intact(&world, &before, &src);
+    let mut ungated = rerun.clone();
+    let mut gates = ungated.steps.iter_mut().filter_map(|step| match step {
+        duet_ops::Step::Remove { depends_on, .. } => Some(depends_on),
+        _ => None,
+    });
+    assert!(gates.all(|gate| gate.take().is_some()), "{rerun:?}");
+    for (job, plan) in [(3, rerun), (4, ungated)] {
+        let refused = run_job(fs.clone(), &world.state, job, JobKind::Move, plan, 1);
+        assert_stopped(&refused, "is no longer one (is the drive mounted?)");
+        assert_nothing_done_while_unmounted(&fs);
+        assert_sources_intact(&world, &before, &src);
+    }
 
     fs.remount();
     let finished = run_job(

@@ -13100,6 +13100,36 @@ mod tests {
         });
     }
 
+    /// The `/` at the end of the field decides, and only the dialog sees it.
+    #[gpui::test]
+    fn f5_with_one_file_takes_a_new_name_or_makes_a_folder(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            std::fs::write(from.path().join("hello.txt"), b"hello world").unwrap();
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            navigate_panel_to(vcx, &table, from.path().to_path_buf());
+            for (typed, at) in [("new.txt", "new.txt"), ("folder/", "folder/hello.txt")] {
+                let left = workspace
+                    .read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+                vcx.update(|window, _cx| window.focus(&left));
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                vcx.dispatch_action(CopyDialog);
+                let dialog = workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.clone().unwrap());
+                let text = format!("{}/{typed}", to.path().display());
+                vcx.update(|window, cx| {
+                    dialog.update(cx, |dialog, cx| dialog.set_destination(&text, window, cx));
+                });
+                vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+                wait_until(vcx, |vcx| {
+                    to.path().join(at).is_file()
+                        && workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.is_none())
+                });
+                assert_eq!(std::fs::read(to.path().join(at)).unwrap(), b"hello world");
+            }
+        });
+    }
+
     fn model_has_name(vcx: &mut VisualTestContext, table: &Entity<FileTable>, name: &str) -> bool {
         table.read_with(vcx, |table, cx| {
             table

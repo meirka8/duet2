@@ -2,7 +2,8 @@
 //! Where a copy or move cannot go, whatever the user answers: into a folder it
 //! carries itself, or below a file. The planners refuse the whole job then,
 //! before anything is touched, as Total Commander does. A destination that is
-//! only not there yet is made, by the first steps of the job.
+//! only not there yet is made, by the first steps of the job; or it is the new
+//! name of the one file that goes there ([`Target`]).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,66 @@ use duet_types::{ErrorKind, Metadata, UnixPathBuf, VPath, VfsError};
 use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
 
-use crate::planner::{PlannerError, same_inode};
+use crate::planner::{CancelToken, PlannerError, same_inode};
 use crate::step::Step;
+
+/// Where a copy or move goes: a folder (`From<&VPath>`), or what a user typed.
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+    pub(crate) path: &'a VPath,
+    can_be_a_name: bool,
+}
+
+impl<'a> From<&'a VPath> for Target<'a> {
+    fn from(folder: &'a VPath) -> Self {
+        Target {
+            path: folder,
+            can_be_a_name: false,
+        }
+    }
+}
+
+impl<'a> Target<'a> {
+    /// `path` as it was typed: with a `/` at the end of `text` it is a folder.
+    /// Without, and if there is no folder, it is the new name of the source,
+    /// provided that is one and not a folder.
+    #[must_use]
+    pub fn typed(path: &'a VPath, text: &str) -> Self {
+        let last = text.rsplit('/').next();
+        Target {
+            path,
+            can_be_a_name: !matches!(last, None | Some("" | "." | "..")),
+        }
+    }
+
+    /// The folder and, if the source gets a new one, the name.
+    async fn resolve(self, fs: &dyn FileSystem, sources: &[VPath]) -> (VPath, Option<String>) {
+        let whole = (self.path.clone(), None);
+        let ([source], true) = (sources, self.can_be_a_name) else {
+            return whole;
+        };
+        let (Some(dir), Some(name)) = (self.path.parent(), self.path.inner().file_name()) else {
+            return whole;
+        };
+        if !matches!(fs.stat(source, false).await, Ok(meta) if !meta.is_dir()) {
+            return whole;
+        }
+        let is_a_name = match fs.stat(self.path, true).await {
+            Ok(meta) => !meta.is_dir(),
+            // A link that leads nowhere can be to a folder on a drive that is
+            // away: refused, as for a folder.
+            Err(e) => {
+                matches!(e.kind(), ErrorKind::NotFound | ErrorKind::Conflict)
+                    && fs.stat(self.path, false).await.is_err()
+            }
+        };
+        if is_a_name {
+            (dir, Some(name.to_string()))
+        } else {
+            whole
+        }
+    }
+}
 
 /// `dir`, or the nearest thing above it that is there; and what is not, `dir`
 /// last.
@@ -73,7 +132,9 @@ pub(crate) fn not_a_folder(file: &VPath) -> Box<VfsError> {
 
 /// The destination of a job, and every folder it is in.
 pub(crate) struct Destination {
-    dir: VPath,
+    pub(crate) dir: VPath,
+    /// What the only source is called there, if not as it is.
+    pub(crate) name: Option<String>,
     /// Itself, or the nearest folder above it that is there: the job is anchored
     /// and confined to this one, and flushes the folders it makes below it.
     pub(crate) there: VPath,
@@ -87,15 +148,23 @@ pub(crate) struct Destination {
 
 impl Destination {
     /// # Errors
-    /// If `dir` is a file, or below one, or cannot be looked at.
-    pub(crate) async fn new(fs: &dyn FileSystem, dir: &VPath) -> Result<Self, PlannerError> {
-        let nearest = nearest(fs, dir).await.map_err(PlannerError::Vfs)?;
+    /// If the folder is a file, or below one, or cannot be looked at; or on a
+    /// cancel. (That does not end a look at a drive that hangs.)
+    pub(crate) async fn new(
+        fs: &dyn FileSystem,
+        sources: &[VPath],
+        target: Target<'_>,
+        cancel: &CancelToken,
+    ) -> Result<Self, PlannerError> {
+        let (dir, name) = target.resolve(fs, sources).await;
+        let nearest = nearest(fs, &dir).await.map_err(PlannerError::Vfs)?;
         let meta = nearest.meta;
         if !meta.is_dir() {
             return Err(PlannerError::Vfs(not_a_folder(&nearest.at)));
         }
         let mut found = Destination {
-            dir: dir.clone(),
+            dir,
+            name,
             there: nearest.at,
             dev: meta.dev,
             missing: nearest.missing,
@@ -112,20 +181,28 @@ impl Destination {
         });
         let mut seen = HashSet::new();
         for name in names.await.unwrap_or_default() {
-            let Some(name) = to_vpath(&name) else {
-                continue;
-            };
-            // (Another mount can hide it.)
-            match fs.stat(&name, true).await {
-                Ok(now) if same_inode(&meta, &now) != Some(false) => {}
-                _ => continue,
+            if cancel.is_cancelled() {
+                return Err(PlannerError::Cancelled);
             }
-            let mut next = Some(name);
-            while let Some(folder) = next.take()
-                && seen.insert(folder.clone())
-            {
-                next = folder.parent();
-                if let Ok(meta) = fs.stat(&folder, true).await {
+            // (Another mount can hide it. Of a name that is not valid UTF-8 that
+            // cannot be asked.)
+            if let Some(name) = to_vpath(&name) {
+                match fs.stat(&name, true).await {
+                    Ok(now) if same_inode(&meta, &now) != Some(false) => {}
+                    _ => continue,
+                }
+            }
+            for folder in name.ancestors() {
+                if cancel.is_cancelled() {
+                    return Err(PlannerError::Cancelled);
+                }
+                if !seen.insert(folder.to_path_buf()) {
+                    break;
+                }
+                // (One without such a name is no source: that has a `VPath`.)
+                if let Some(folder) = to_vpath(folder)
+                    && let Ok(meta) = fs.stat(&folder, true).await
+                {
                     found.around.push((folder, meta));
                 }
             }
