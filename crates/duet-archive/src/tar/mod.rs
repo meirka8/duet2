@@ -81,6 +81,7 @@ pub use header::{Chunk, MAX_SPARSE_ENTRIES};
 pub use parse::{MAX_EXTENSIONS, MAX_PAX, MAX_SPARSE_TOTAL};
 pub use stream::{POOL_MAX_MEMORY, POOL_SIZE};
 
+use crate::solid::budget::NoMemory;
 pub use crate::solid::budget::{MOUNT_DECODER_MEMORY, MemBudget};
 pub use crate::solid::spill::{RING_START, SpillConfig, TailRing};
 
@@ -140,7 +141,7 @@ impl Default for TarState {
 impl TarState {
     fn new(decoder_memory: u64, spills: MemberSpills) -> Self {
         let pool = Arc::new(Pool::default());
-        let budget = Arc::new(MemBudget::new(decoder_memory));
+        let budget = MemBudget::new(decoder_memory);
         let weak = Arc::downgrade(&pool);
         budget.set_reclaimer(move || weak.upgrade().is_some_and(|p| p.evict_one()));
         TarState {
@@ -315,6 +316,9 @@ fn codec_error(codec: Codec, e: io::Error) -> Box<VfsError> {
     {
         return BlockingSource::io_error(e);
     }
+    if NoMemory::is(&e) {
+        return Box::new(VfsError::from_io(e));
+    }
     Box::new(VfsError::new(
         ErrorKind::Fatal,
         format!("cannot read the {} stream: {e}", codec.name()),
@@ -355,6 +359,9 @@ impl TarFormat {
         shared: &Arc<SeekShared>,
     ) -> Result<()> {
         let mut rec = Recorder::default();
+        // Reading the list takes the same dictionaries as reading members.
+        let budget = MemBudget::new(self.decoder_memory);
+        budget.set_cancelled(input.cancel_probe());
         let ring = match &src.options.scratch {
             Some(space) if self.spill.tail > 0 => Some(RingWriter::new(
                 space.clone(),
@@ -364,8 +371,8 @@ impl TarFormat {
             _ => None,
         };
         let (total, ring) = {
-            let dec =
-                codec::indexer(codec, &mut *input, &mut rec).map_err(|e| codec_error(codec, e))?;
+            let dec = codec::indexer(codec, &mut *input, &mut rec, Some(budget))
+                .map_err(|e| codec_error(codec, e))?;
             let mut di = DecodedInput {
                 dec,
                 scratch: Vec::new(),

@@ -32,6 +32,9 @@ use duet_types::{ErrorKind, VfsError};
 /// budgeted per mount (`tar::TarFormat::decoder_memory`, 512 MiB). A 7z
 /// keeps its parsed headers (some 200 bytes per member) for as long as its
 /// index, within `sevenz::header_limit`, and has the same decoder budget.
+///
+/// Those are limits per archive. What all open ones hold together, their
+/// decoders and their indexes, is limited in `solid/budget.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchiveLimits {
     /// Members (files, directories, links, and the format's own special

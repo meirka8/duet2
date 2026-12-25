@@ -53,7 +53,7 @@ pub(super) struct Key {
 }
 
 impl Key {
-    fn proven_in(&self, block: usize) -> bool {
+    pub(super) fn proven_in(&self, block: usize) -> bool {
         self.proven
             .lock()
             .unwrap_or_else(|e| e.into_inner())

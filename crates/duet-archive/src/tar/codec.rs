@@ -472,13 +472,14 @@ pub trait Source: Read + Seek + Send {}
 impl<T: Read + Seek + Send> Source for T {}
 
 /// A decoder for the indexing pass from the start of `input`, recording
-/// checkpoints into `rec`.
+/// checkpoints into `rec` and charging its windows to `budget`.
 pub fn indexer<'a, R: Read + Send + 'a>(
     codec: Codec,
     input: R,
     rec: &'a mut Recorder,
+    budget: Option<Arc<MemBudget>>,
 ) -> io::Result<Box<dyn Decode + 'a>> {
-    let _ = &rec;
+    let _ = (&rec, &budget);
     match codec {
         Codec::Plain => Err(io::Error::other("the plain codec is not decoded")),
         #[cfg(feature = "tar-gz")]
@@ -487,21 +488,18 @@ pub fn indexer<'a, R: Read + Send + 'a>(
             Some(rec),
         )?)),
         #[cfg(feature = "tar-zstd")]
-        Codec::Zstd => Ok(Box::new(super::zst::Zst::new(
-            InBuf::new(input, 0),
-            Some(rec),
-        )?)),
+        Codec::Zstd => Ok(Box::new(
+            super::zst::Zst::new(InBuf::new(input, 0), Some(rec))?.with_budget(budget),
+        )),
         #[cfg(feature = "tar-bz2")]
         Codec::Bzip2 => Ok(Box::new(super::bz2::Bz2::new(
             InBuf::new(input, 0),
             Some(rec),
         ))),
         #[cfg(feature = "tar-xz")]
-        Codec::Xz => Ok(Box::new(super::xz::Xz::new(
-            InBuf::new(input, 0),
-            Some(rec),
-            None,
-        ))),
+        Codec::Xz => Ok(Box::new(
+            super::xz::Xz::new(InBuf::new(input, 0), Some(rec), None).with_budget(budget),
+        )),
         #[allow(unreachable_patterns)]
         other => {
             let _ = input;
@@ -605,6 +603,35 @@ mod tests {
         assert_eq!(Codec::detect(&[0x50, 0x2a, 0x4d, 0x18]), Codec::Zstd);
         assert_eq!(Codec::detect(b"ustar"), Codec::Plain);
         assert_eq!(Codec::detect(b""), Codec::Plain);
+    }
+
+    #[cfg(all(feature = "tar-xz", feature = "tar-zstd"))]
+    #[test]
+    fn reading_the_list_charges_its_windows_and_can_be_cancelled() {
+        use std::io::Write;
+        let data = vec![7u8; 3 << 20];
+        let mut w =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(0)).unwrap();
+        w.write_all(&data).unwrap();
+        let xz = w.finish().unwrap();
+        let zst = zstd::encode_all(&data[..], 1).unwrap();
+        for (codec, bytes) in [(Codec::Xz, xz), (Codec::Zstd, zst)] {
+            let mut out = [0u8; 1000];
+            let mut rec = Recorder::default();
+            let budget = MemBudget::new(1 << 30);
+            let mut d = indexer(codec, &bytes[..], &mut rec, Some(budget.clone())).unwrap();
+            assert!(d.decode(&mut out).unwrap() > 0);
+            assert!(budget.used() >= 100_000, "{codec:?}: {}", budget.used());
+            drop(d);
+            assert_eq!(budget.used(), 0);
+            // Nothing is free, and nobody waits any more.
+            let budget = MemBudget::new(1);
+            let _held = budget.charge(1, None).unwrap();
+            budget.set_cancelled(|| true);
+            let mut rec = Recorder::default();
+            let mut d = indexer(codec, &bytes[..], &mut rec, Some(budget)).unwrap();
+            assert!(d.decode(&mut out).is_err());
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ use super::header::{self, BLOCK, Header, Pax};
 use crate::index::{IndexBuilder, MemberMeta, RawKind, RawMember};
 use crate::limits::{ArchiveLimits, ratio_exceeded};
 use crate::member::{MemberPath, RejectReason};
+use crate::solid::budget::NoMemory;
 
 /// The largest PAX extended header (`x` or `g`) read into memory.
 pub const MAX_PAX: u64 = 1 << 20;
@@ -74,6 +75,9 @@ fn io_fatal(at: u64, e: io::Error) -> Box<VfsError> {
         .is_some_and(|inner| inner.is::<duet_vfs::mount::Cancelled>())
     {
         return duet_vfs::mount::BlockingSource::io_error(e);
+    }
+    if NoMemory::is(&e) {
+        return Box::new(VfsError::from_io(e));
     }
     fatal(at, e)
 }

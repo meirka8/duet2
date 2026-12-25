@@ -17,6 +17,12 @@ pub const MAX_BLOCK_MEMORY: u64 = 1152 << 20;
 /// what `zstd` itself accepts without `--long`.)
 const ZSTD_WINDOW: u64 = 128 << 20;
 
+/// The most coders (methods and filters in a row) one block may have. Each
+/// is another pass over every byte. 7-Zip's longest chain is that of an
+/// encrypted executable: BCJ2, a compressor for three of its four streams,
+/// and AES for each.
+pub const MAX_CODERS: usize = 8;
+
 /// Fixed buffers on top of the dictionaries: the container windows, BCJ2's
 /// inputs, the chunk under way.
 const BUFFERS: u64 = 2 << 20;
@@ -31,6 +37,11 @@ pub(super) struct BlockInfo {
     pub(super) encrypted: bool,
     /// A method Duet cannot decode, by name.
     pub(super) unsupported: Option<Box<str>>,
+    /// Coders its data passes through.
+    pub(super) coders: usize,
+    /// Different keys its AES coders derive from the password. Each can take
+    /// most of a second, which nothing interrupts.
+    keys: usize,
     /// Decoder memory, at most.
     pub(super) memory: u64,
     /// Where the data is when it is neither compressed nor encrypted.
@@ -111,6 +122,18 @@ fn dictionary(coder: &Coder, unpacked: u64) -> u64 {
     }
 }
 
+/// What an AES coder derives its key from, besides the password: the work
+/// factor and the salt.
+fn key_of(coder: &Coder) -> (u8, &[u8]) {
+    let p = coder.properties();
+    let (a, b) = (
+        p.first().copied().unwrap_or(0),
+        p.get(1).copied().unwrap_or(0),
+    );
+    let salt = usize::from(a >> 7) + usize::from(b >> 4);
+    (a & 0x3f, p.get(2..2 + salt).unwrap_or_default())
+}
+
 impl BlockInfo {
     /// `index` is `block`'s in `archive`.
     pub(super) fn of(archive: &Archive, index: usize, block: &Block) -> BlockInfo {
@@ -145,11 +168,18 @@ impl BlockInfo {
             .iter()
             .map(|c| dictionary(c, block.get_unpack_size_for_coder(c)))
             .fold(BUFFERS, u64::saturating_add);
+        let mut keys: Vec<_> = block
+            .coders
+            .iter()
+            .filter(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
+            .map(key_of)
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
         BlockInfo {
-            encrypted: block
-                .coders
-                .iter()
-                .any(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256),
+            encrypted: !keys.is_empty(),
+            coders: block.coders.len(),
+            keys: keys.len(),
             unsupported: block
                 .coders
                 .iter()
@@ -169,6 +199,15 @@ impl BlockInfo {
             format!(
                 "it is compressed with {name}, a method Duet can\u{2019}t unpack in 7z archives"
             )
+        } else if self.coders > MAX_CODERS {
+            format!(
+                "it is packed with {} methods in a row, more than the {MAX_CODERS} Duet allows",
+                self.coders
+            )
+        } else if self.keys > 1 {
+            "it needs several keys made from the password at once, which no ordinary 7z archive \
+             does, and which Duet doesn\u{2019}t allow"
+                .into()
         } else if self.memory > MAX_BLOCK_MEMORY {
             format!(
                 "unpacking it takes {} MiB of memory, more than the {} MiB Duet allows",

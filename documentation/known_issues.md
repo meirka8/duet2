@@ -2115,14 +2115,29 @@ second half; writing 7z is B13.
   there the two differ. Measured in name order on one block: 200 files of
   8 types unpack it 4.5 times, 800 files of 20 types 26.7 times. Copying
   out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
-- **A hostile archive can waste time and memory** (safety audit,
-  2026-12-25; nothing is lost and nothing wrong is shown). A small archive
-  whose header passes through dozens of filters kept one processor core busy
-  for 39 s, and leaving the archive does not stop that. With a password
-  entered, many encryption layers cost about half a second each. The memory
-  limits count per open archive: four hostile ones together took 4 GB. To
-  come: a cap on filters per block, cancel while a header is read, and one
-  limit for the whole program.
+- **What a hostile archive can still cost** (after the safety audit of
+  2026-12-25). Leaving an archive while it opens stops the work within
+  64 KiB of unpacked data, except for two things that run to their end:
+  making a key from the password (under a second), and parsing a table of
+  contents that is already unpacked (about a second for a million files).
+  A block or table of contents that passes through more than 8 methods, or
+  needs more than one key made from the password, is refused; 7-Zip's own
+  archives need 8 and 1 at most (an encrypted executable).
+- **All open archives share one memory limit.** Unpacking may take 768 MiB
+  for ordinary archives and 1152 MiB for ones that need more than 288 MiB
+  each, or a single larger one; lists of files 192 MiB, and 832 MiB for
+  lists over 64 MiB each (some 200,000 files). The two kinds do not take
+  from each other, so a huge archive in one panel leaves an ordinary one in
+  the other readable. A second huge one may have to wait up to 10 s for the
+  first to finish, and then says so; a list of files that does not fit is
+  refused at once, with the advice to close another archive. That can also
+  happen with harmless archives of a million files each: the third did not
+  open in a test. Lists kept for closed archives (up to 256 MiB) are not
+  counted. The limits are the same whatever memory the computer has.
+- **An encrypted file without a checksum does not open** unless another file
+  in its block has one and is reached within 16 MiB: Duet could not tell
+  its contents from the noise a wrong password gives. 7-Zip always writes
+  checksums.
 - **How soon a wrong password shows.** 7z has no quick check. A new
   password is tried on the file that takes the least unpacking, up to
   16 MiB, before the first file is read. If there is none, the verdict

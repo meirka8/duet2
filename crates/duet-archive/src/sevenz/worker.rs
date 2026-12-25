@@ -244,7 +244,7 @@ impl Run {
             });
         };
         let charge = block.memory.max(MIN_CHARGE);
-        let _charge = match self.budget.charge(charge, Some(&first.cancel)) {
+        let _charge = match self.budget.charge(charge, Some(&|| cancelled(&first))) {
             Ok(c) => c,
             Err(_) if first.cancel.load(Ordering::Relaxed) => return refuse(Failure::Cancelled),
             Err(e) => return refuse(io_failure(e)),
