@@ -6,7 +6,7 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 
-use super::fast_keys::{dialogs, give_it_time};
+use super::fast_keys::{branch_view_at, dialogs, give_it_time, walked};
 use super::stale_rows::with_no_confirmation;
 use super::*;
 use crate::location::PanelLocation;
@@ -254,6 +254,66 @@ fn the_path_of_a_folder_is_not_given_away_as_another(cx: &mut TestAppContext) {
                 cx,
             );
             assert_eq!(ws.command_line.read(cx).value(cx), "");
+        });
+    });
+}
+
+/// The same in a branch view, whose rows are paths.
+#[gpui::test]
+fn a_branch_view_keeps_the_cursor_and_the_marks_on_the_file(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        each(|broken_first, broken| {
+            for mark in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let made = look_alikes(broken_first, file);
+                std::fs::rename(made.path(), root.path().join("b")).unwrap();
+                let table = branch_view_at(&workspace, vcx, root.path());
+                let row = crate::entry_key::entry_key(&format!("b/{REAL}"), broken).into_owned();
+                table.update(vcx, |t, cx| t.select_file_by_name(&row, cx));
+                if mark {
+                    vcx.simulate_keystrokes("insert");
+                }
+                vcx.simulate_keystrokes("f2");
+                walked(vcx, &table);
+                if mark {
+                    assert_eq!(selected_names_of(vcx, &table), [row]);
+                } else {
+                    assert_eq!(table.read_with(vcx, |t, cx| t.cursor_key(cx)), Some(row));
+                }
+            }
+        });
+    });
+}
+
+/// Ctrl+B again leaves the cursor on the file. (A folder with such a name, or
+/// one that looks like it, is not in a branch view.)
+#[gpui::test]
+fn leaving_a_branch_view_keeps_the_cursor_on_the_file(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        each(|broken_first, broken| {
+            let root = look_alikes(broken_first, file);
+            let table = branch_view_at(&workspace, vcx, root.path());
+            put_on(vcx, &table, broken);
+            vcx.simulate_keystrokes("ctrl-b");
+            wait_until(vcx, |vcx| {
+                table.read_with(vcx, |t, _| !t.is_branch_view() && t.no_reread_in_flight())
+            });
+            assert_on(vcx, &table, broken);
+        });
+    });
+}
+
+/// `session.json` tells them apart too.
+#[gpui::test]
+fn the_session_remembers_which_of_them_the_cursor_was_on(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        each(|broken_first, broken| {
+            let dir = look_alikes(broken_first, file);
+            let table = left_at(&workspace, vcx, dir.path());
+            put_on(vcx, &table, broken);
+            let left = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+            let tab = left.read_with(vcx, |panel, cx| panel.snapshot(cx).tabs.remove(0));
+            assert_eq!(tab.cursor_name, Some(key(broken)));
         });
     });
 }

@@ -92,6 +92,11 @@ pub(super) struct Skips {
     undecodable: u64,
 }
 
+/// What `entry` is found again by.
+fn key(entry: &WalkEntry) -> std::borrow::Cow<'_, str> {
+    crate::entry_key::entry_key(&entry.path, entry.metadata.name_is_lossy)
+}
+
 impl Skips {
     fn count(&mut self, reason: SkipReason) {
         match reason {
@@ -548,13 +553,10 @@ impl FileTable {
                 entries.iter().map(|e| (e.path.as_str(), &e.metadata)),
                 top_ix.filter(|_| !visible.is_empty()),
             );
-            let key = |e: &WalkEntry| {
-                crate::entry_key::entry_key(&e.path, e.metadata.name_is_lossy).into_owned()
-            };
             // A reread's selection, as its entries come back.
             if !restore_selected.is_empty() {
                 for (i, entry) in entries.iter().enumerate() {
-                    if restore_selected.contains(&key(entry)) {
+                    if restore_selected.contains(key(entry).as_ref()) {
                         delegate.model_mut().select(EntryId::new(start + i as u32));
                     }
                 }
@@ -635,7 +637,7 @@ impl FileTable {
         if !restore_selected.is_empty() {
             let mut rest = restore_selected;
             for entry in &entries {
-                rest.remove(&entry.path);
+                rest.remove(key(entry).as_ref());
             }
             branch.restore_selected = rest;
         }

@@ -1787,12 +1787,12 @@ does not do:
   invalid bytes, and marked as such, so none is taken for a file that is
   really called that. Two of them that look the same are one name to a
   refresh: marking one may mark both, a computed size may land on either,
-  and the cursor may move to the other. No command works on either of them
-  (Duet says why). Enter on such a search result leaves the cursor on no
+  and the cursor may move to the other. No command that needs the file
+  works on either of them (Duet says why). Enter on such a search result leaves the cursor on no
   file when several look the same.
 - **A folder whose path is not valid UTF-8** can't be added to the
-  hotlist or copied or inserted as text, and a session with a tab on one
-  is not saved.
+  hotlist or copied or inserted as text, and while a tab is on one, the
+  session (all tabs of both panels) is not saved.
 - **Not refreshed live:** the Tree view's own directory tree, a fed search
   listing (it is not the directory's listing; F2 re-stats its entries),
   and hidden tabs (each compares what it shows with the disk when shown

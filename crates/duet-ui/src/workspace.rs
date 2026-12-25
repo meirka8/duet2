@@ -7533,7 +7533,7 @@ fn update_after<T: 'static>(
 
 /// The entries acted on cannot be named to the file operations.
 const NOT_UTF8: &str = "Duet can\u{2019}t use this name: it, or its folder\u{2019}s path, \
-                        isn\u{2019}t valid UTF-8. Rename it first.";
+                        isn\u{2019}t valid UTF-8. Rename it in a terminal first.";
 
 /// Says that the palette's `title` has no implementation yet.
 fn notify_unwired(title: &str, window: &mut Window, cx: &mut App) {
