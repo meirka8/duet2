@@ -304,6 +304,10 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
         index.heap_bytes() + self.format.locator_bytes(index)
     }
 
+    fn index_confidential(&self, index: &Self::Index) -> bool {
+        index.is_confidential()
+    }
+
     fn instantiate(
         &self,
         mut src: MountSource,

@@ -29,7 +29,9 @@ use duet_types::{ErrorKind, VfsError};
 /// family keeps at most 1 000 000 sparse-map entries per archive (24 bytes
 /// each, 24 MB; `tar::MAX_SPARSE_TOTAL`), at most 16 MiB of gzip
 /// checkpoint windows and 8192 checkpoints, and decoder memory is
-/// budgeted per mount (`tar::TarFormat::decoder_memory`, 512 MiB).
+/// budgeted per mount (`tar::TarFormat::decoder_memory`, 512 MiB). A 7z
+/// keeps its parsed headers (some 200 bytes per member) for as long as its
+/// index, within `sevenz::header_limit`, and has the same decoder budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchiveLimits {
     /// Members (files, directories, links, and the format's own special

@@ -142,7 +142,7 @@ impl<F: ArchiveFormat> FileSystem for ArchiveFs<F> {
             .is_some_and(|member| self.format.is_encrypted(member.data));
         duet_vfs::ContentTraits {
             checked_at_end: encrypted,
-            confidential: encrypted || self.src.confidential,
+            confidential: encrypted || self.index.is_confidential() || self.src.confidential,
         }
     }
 
