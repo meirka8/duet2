@@ -6532,7 +6532,11 @@ mod tests {
 
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         assert_eq!(report.errors[0].kind, ErrorKind::Memory);
-        assert_eq!(report.errors[0].step_index, 0);
+        // Either copy may be the first to open its file.
+        let (failed, copied) = match report.errors[0].step_index {
+            0 => ("a.txt", "b.txt"),
+            _ => ("b.txt", "a.txt"),
+        };
         assert!(report.errors[0].message.contains("injected failure"));
         assert_eq!(report.files_completed, 1, "only the other one");
         assert!(
@@ -6541,9 +6545,9 @@ mod tests {
                 .any(|e| matches!(e, JobEvent::StepSkipped { .. }))
         );
         assert_eq!(open_read_calls.load(Ordering::SeqCst), 2, "one try each");
-        assert!(src.path().join("a.txt").exists());
+        assert!(src.path().join(failed).exists());
         assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 1);
-        assert_eq!(std::fs::read(dst.path().join("b.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(dst.path().join(copied)).unwrap(), b"hello");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
