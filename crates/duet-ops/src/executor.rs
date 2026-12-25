@@ -2349,8 +2349,8 @@ pub async fn execute(
     let mut cancelled = false;
 
     // Nothing is moved or copied onto itself through a second mount.
-    if let Some(reason) =
-        one_folder::find(&ctx.fs, &plan, &ctx.guard, kind == JobKind::Move, job_id).await
+    let (is_move, asks) = (kind == JobKind::Move, ctx.resolver.is_some());
+    if let Some(reason) = one_folder::find(&ctx.fs, &plan, &ctx.guard, is_move, asks, job_id).await
     {
         ctx.guard.stop(reason);
     }

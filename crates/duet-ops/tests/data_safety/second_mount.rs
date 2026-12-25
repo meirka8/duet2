@@ -422,17 +422,7 @@ fn a_resume_does_not_remove_the_file_that_replaced_itself() {
             let copy = world.root.join("a/copy");
             write_file(&copy, b"the file");
             std::fs::rename(&copy, &f).unwrap();
-            let interrupted = RecoveryReport {
-                job_id: JobId(JOB),
-                kind: JobKind::Move,
-                not_started_steps: (1..plan.steps.len() as u32).collect(),
-                plan,
-                incomplete_steps: Vec::new(),
-                orphaned_partials: Vec::new(),
-                unsuccessful_steps: Vec::new(),
-                last_outcome: None,
-            };
-            let left = block_on(prepare_resume(&*fs, &interrupted)).unwrap().plan;
+            let left = only_removals(&*fs, plan);
             let removes = |step: &Step| matches!(step, Step::Remove { .. });
             assert!(left.steps.iter().any(removes), "{context}: {left:?}");
             let report = run_job(fs, &world.state, RESUME_JOB, JobKind::Move, left, 4);
@@ -610,11 +600,29 @@ pub fn killed_at(failpoint: &str, in_source: bool) {
     }
 }
 
+/// What a resume does of `plan`, a move that was killed when everything was
+/// copied and nothing removed.
+fn only_removals(fs: &dyn FileSystem, plan: Plan) -> Plan {
+    let removes =
+        |(index, step): (usize, &Step)| matches!(step, Step::Remove { .. }).then_some(index as u32);
+    let interrupted = RecoveryReport {
+        job_id: JobId(JOB),
+        kind: JobKind::Move,
+        not_started_steps: plan.steps.iter().enumerate().filter_map(removes).collect(),
+        plan,
+        incomplete_steps: Vec::new(),
+        orphaned_partials: Vec::new(),
+        unsuccessful_steps: Vec::new(),
+        last_outcome: None,
+    };
+    block_on(prepare_resume(fs, &interrupted)).unwrap().plan
+}
+
 /// On two real mounts, `DUET_TEST_FROM` and `DUET_TEST_TO`, of one folder that
-/// is at `DUET_TEST_STORE` as well (`scripts/data-safety-fuse.sh`); of two, if
-/// `DUET_TEST_TWO` is not empty. `DUET_TEST_ITEMS=d` moves the folder only.
-/// Without mounts it fills that folder: a
-/// driver may never look again.
+/// is at `DUET_TEST_STORE` as well (`scripts/data-safety-fuse.sh`).
+/// `DUET_TEST_ITEMS=d` moves the folder only. `DUET_TEST_TWO=empty`: they are
+/// two folders, the second one empty; `=alike`: with the same files in it.
+/// Without mounts it fills that folder: a driver may never look again.
 #[test]
 #[ignore = "needs one folder mounted twice"]
 fn on_the_given_mounts() {
@@ -623,28 +631,57 @@ fn on_the_given_mounts() {
     let Some((from, to)) = at("DUET_TEST_FROM").zip(at("DUET_TEST_TO")) else {
         return fill(&store);
     };
-    let two = at("DUET_TEST_TWO").is_some_and(|two| two != Path::new(""));
+    let two = std::env::var("DUET_TEST_TWO").unwrap_or_default();
+    let only_d = std::env::var("DUET_TEST_ITEMS").is_ok_and(|items| items == "d");
     // Both drivers list everything first, as the panels would.
     let entries = tree(&from).len();
     tree(&to);
     let before = tree(&store);
     let world = World::new();
-    let mut sets = vec![&["f", "d"][..], &["f"], &["d"]];
-    if at("DUET_TEST_ITEMS").is_some_and(|items| items == Path::new("d")) {
-        sets.drain(..2);
-    }
-    for (id, items) in (1..).zip(sets) {
+    let fs = Arc::new(LocalFs);
+    let ids = std::cell::Cell::new(0);
+    let run = |kind, plan| {
+        ids.set(ids.get() + 1);
+        run_job(fs.clone(), &world.state, ids.get(), kind, plan, 4)
+    };
+    let planned = |kind, items: &[&str]| {
         let sources: Vec<PathBuf> = items.iter().map(|n| from.join(n)).collect();
         let options = options(ConflictPolicy::Overwrite, false);
-        let plan = plan(&LocalFs, JobKind::Move, &sources, &to, options);
-        let report = run_job(Arc::new(LocalFs), &world.state, id, JobKind::Move, plan, 4);
-        if two {
+        plan(&*fs, kind, &sources, &to, options)
+    };
+    if !two.is_empty() {
+        let moves = |plan: Plan| {
+            let report = run(JobKind::Move, plan);
             assert!(report.errors.is_empty(), "{report:?}");
-            assert_eq!(tree(&to).len(), entries, "{report:?}");
-            assert_eq!(tree(&store).len(), 0, "{report:?}");
-            return;
+            assert!(report.skipped.is_empty(), "{report:?}");
+        };
+        if two == "alike" {
+            let copied = run(JobKind::Copy, planned(JobKind::Copy, &["f", "d"]));
+            assert!(copied.errors.is_empty(), "{copied:?}");
+            moves(only_removals(&*fs, planned(JobKind::Move, &["f"])));
+            assert!(!store.join("f").exists());
+            moves(planned(JobKind::Move, &["d"]));
+        } else {
+            moves(planned(JobKind::Move, &["f", "d"]));
         }
-        assert_eq!(tree(&store), before, "{items:?}: {report:?}");
-        assert_refused(&report, &format!("{items:?}"));
+        assert_eq!(tree(&to).len(), entries);
+        assert_eq!(tree(&store).len(), 0);
+        return;
+    }
+    let mut sets = vec![&["f", "d"][..], &["f"], &["d"]];
+    if only_d {
+        sets.drain(..2);
+    }
+    for items in sets {
+        for killed in [false, true] {
+            let mut plan = planned(JobKind::Move, items);
+            if killed {
+                plan = only_removals(&*fs, plan);
+            }
+            let report = run(JobKind::Move, plan);
+            let context = format!("{items:?}, only removals: {killed}");
+            assert_eq!(tree(&store), before, "{context}: {report:?}");
+            assert_refused(&report, &context);
+        }
     }
 }

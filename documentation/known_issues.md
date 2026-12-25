@@ -924,36 +924,39 @@ its last step; the sources stayed. Now:
   folder too, and removes both at once. That takes about 20 round trips for a
   job (0.4 s at 20 ms each), and about 10 for every further folder that items
   come from, 4 folders at a time; nothing is made between two ordinary local
-  drives. What is left:
-  - **rclone on S3 and other buckets** has no empty folders, so nothing shows
-    up there. Duet compares the remote's name and the path in the mount table;
-    where the names differ (two entries in rclone's configuration for one
-    bucket), it compares the first file that is to be copied with what is
-    there under its name, and refuses the move if size and time are the same.
-    So a move between two really different rclone remotes is refused if that
-    file is there already with the same size and time. And **files can still
-    be lost** where that comparison does not see it: one of the two mounts
-    remembers an older state of that file, or a resumed move has nothing left
-    to copy, only sources to remove. Do not move between two mounts of one
-    bucket.
+  drives.
+  **Where one side is an rclone mount, nothing is made on either side.** The
+  mount table names the remote and the path: if they are the same, it is one
+  folder. If not, a move compares up to 8 files per source folder that it
+  could replace with what the destination has under the same names, by size
+  and time, and is refused if one is the same. What is left:
+  - **A move between rclone mounts of different names or paths is refused if one
+    of these files is there already, the same**, though they can be two
+    accounts. The message says which one; rename it and move again. (Not with
+    "Skip" or "Rename automatically", and not between a local disk and a
+    remote whose size is not that of any disk of this machine.) A resumed
+    move with nothing left but removals is refused there too, as the copies
+    it made look the same: both are there, remove the sources yourself.
+  - **Files can still be lost** if none of the compared files looks the same
+    although the folders are one: the mount remembers an older state of all of
+    them; or a file's times differ between two remotes for one storage. The
+    same with a local folder and an rclone `union` or `combine` that has it
+    in it, or a mount with `--vfs-disk-space-total-size`, whose size says
+    nothing. Do not move between two mounts of one storage.
+  - Two rclone mounts with the same remote name and path from two different
+    configuration files, or with the same `--devname` with a colon in it, count
+    as one folder, and a move between them is refused.
+  - A copy onto itself is refused where the mount table or a plain look shows
+    it. Otherwise the files are replaced by their own copies; nothing is lost,
+    but hard links come apart.
   - Another driver than rclone that remembers a folder's names *and* has no
     empty folders is not noticed at all. None has been tried.
-  - Two rclone mounts with the same remote name and path from two different
-    configuration files count as one folder, and a move between them is
-    refused.
   - Where Duet cannot make a folder in the destination itself (only the ones
-    below can be written to), it compares the first file that is to be copied
-    with what is there under its name. If size and time are the same the move
-    is refused, although it can be a copy; a resumed move with nothing left to
-    copy is not checked there.
+    below can be written to), it compares files as with rclone.
   - A second mount *below* the two folders is found by its path in the mount
     table. If the panel's path goes through a symbolic link, it is not.
-  - A copy onto itself is refused where a plain look shows it (not on rclone).
-    Otherwise the files are replaced by their own copies; nothing is lost,
-    but hard links come apart.
   - If the drive goes away in that moment, the empty folder stays. It can be
-    deleted. rclone can go on listing it for some minutes after a refused
-    move although it is gone.
+    deleted.
 - **Search on a drive whose driver follows links itself** can go round in a
   tree with two links that point upwards, practically without end. Cancel
   works. No such driver is known.

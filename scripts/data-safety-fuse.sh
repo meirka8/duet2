@@ -4,8 +4,9 @@
 # it needs a C compiler, libfuse 3 with headers and fusermount3, but no root.
 #
 # Then moves a folder onto itself through a second mount of it: two of that
-# driver, two of rclone (if it is installed; with a configuration of its own),
-# and overlayfs in a user namespace.
+# driver, rclone (if it is installed; with a configuration of its own, of
+# folders made here), and overlayfs in a user namespace. For rclone also that no
+# mark gets into the remote.
 #
 # Usage: ./scripts/data-safety-fuse.sh [mode...]    (all of them by default;
 #        see crates/duet-ops/tests/fuse/odd_numbers.c; "twice" for the second
@@ -49,55 +50,101 @@ twice() { # <name> <store> <from> <to> [two]: the test on what is mounted.
     fi
 }
 
-second_mounts() {
-    local at n=0 name to two driver
-    for driver in "$dir/driver" rclone; do
-        [ -x "$(command -v "$driver")" ] || { echo "$driver: not installed"; continue; }
-        for two in "" two; do
-            at=$dir/twice/$((n += 1))
-            mkdir -p "$at/store" "$at/other"
-            given_mounts DUET_TEST_STORE="$at/store" || { cat "$dir/log"; return 1; }
-            to=$at/${two:+other}
-            [ -n "$two" ] || to=$at/store
-            name="two mounts by $(basename "$driver") of ${two:-one} storage(s)"
-            if [ "$driver" = rclone ]; then
-                : >"$at/conf"
-                rm "$at/store/d/s" # It shows no symbolic links.
-                local rclone=(rclone --config "$at/conf" --quiet mount --vfs-cache-mode writes)
-                up "$at/a" "${rclone[@]}" --cache-dir "$at/cache-a" "$at/store" "$at/a"
-                # Named otherwise: the mount table does not tell.
-                ln -s "$to" "$at/same"
-                up "$at/b" "${rclone[@]}" --cache-dir "$at/cache-b" "$at/same" "$at/b"
-            else
-                up "$at/a" "$driver" file "$at/store" -f "$at/a"
-                up "$at/b" "$driver" file "$to" -f "$at/b"
-            fi
-            twice "$name" "$at/store" "$at/a" "$at/b" "$two" || bad+=("$name")
-            down
-        done
+# Mounts an rclone remote, with a configuration of its own, and has every call
+# that reaches the mount written down.
+rclone_up() { # <folder of the case> <name of the mount> <remote> [option...]
+    local at=$1 name=$2 remote=$3
+    shift 3
+    up "$at/$name" rclone --config "$at/conf" --cache-dir "$at/cache-$name" -vv \
+        --log-file "$at/log-$name" mount "$remote" "$at/$name" --vfs-cache-mode full \
+        --dir-cache-time 72h "$@"
+}
+# No mark was made, or looked for, through any of the case's rclone mounts.
+nothing_in_the_cloud() { # <name> <folder of the case>
+    local log
+    for log in "$2"/log-*; do
+        grep -q 'Lookup: name="d"' "$log" || { echo "$1: calls are not in $log"; return 1; }
+        if grep -m3 duet-one-folder "$log"; then echo "$1: a mark in the cloud"; return 1; fi
     done
-    # One bucket (no empty folders) under two names: nothing in the mount table
-    # tells either. The server is rclone's own, on this machine only.
-    if [ -x "$(command -v rclone)" ]; then
-        at=$dir/twice/bucket
-        mkdir -p "$at/served/bucket"
-        given_mounts DUET_TEST_STORE="$at/served/bucket" || { cat "$dir/log"; return 1; }
-        rm -r "$at/served/bucket/d/s" "$at/served/bucket/d/empty"
-        for name in one two; do
-            printf '[%s]\ntype = s3\nprovider = Rclone\nendpoint = http://127.0.0.1:18099\n' "$name"
-            printf 'access_key_id = none\nsecret_access_key = none\n'
-        done >"$at/conf"
-        rclone --config /dev/null --quiet serve s3 --addr 127.0.0.1:18099 "$at/served" 2>/dev/null &
-        drivers+=($!) # Ended by `down`, too.
-        sleep 1
-        for name in one two; do
-            up "$at/$name" rclone --config "$at/conf" --quiet --cache-dir "$at/cache-$name" \
-                mount "$name:bucket" "$at/$name" --vfs-cache-mode writes
-        done
-        twice "one bucket by rclone under two names" "$at/served/bucket" "$at/one" "$at/two" ||
-            bad+=(bucket)
+    echo "$1: no mark in the cloud"
+}
+
+filled() { # <folder of the case>: the files, without the links rclone has not
+    mkdir -p "$1/store" "$1/other"
+    given_mounts DUET_TEST_STORE="$1/store" || { cat "$dir/log"; return 1; }
+    rm "$1/store/d/s" "$1/store/d/l2"
+    printf '[cloud]\ntype = local\n' >"$1/conf"
+}
+
+rclone_mounts() {
+    local at n=0 name a b two from to
+    [ -x "$(command -v rclone)" ] || { echo "rclone: not installed"; return 0; }
+    # name | first remote | second remote or "-" for the local folder | two?
+    # (S: the folder, O: another one.)
+    while IFS='|' read -r name a b two; do
+        at=$dir/rclone/$((n += 1))
+        filled "$at"
+        name="rclone, $name"
+        a=${a//S/$at/store} b=${b//S/$at/store} a=${a//O/$at/other} b=${b//O/$at/other}
+        local size=()
+        # Says how big it is, as a real account does.
+        [ "$two" != alike ] || size=(--vfs-disk-space-total-size 15G)
+        from=$at/one to=$at/two
+        if [ "$a" = - ]; then from=$at/store; else rclone_up "$at" one "$a" "${size[@]}"; fi
+        if [ "$b" = - ]; then to=$at/store; else rclone_up "$at" two "$b" "${size[@]}"; fi
+        # As a panel can have it.
+        ln -s "$from" "$at/link"
+        twice "$name" "$at/store" "$at/link" "$to" "$two" || bad+=("$name")
+        nothing_in_the_cloud "$name" "$at" || bad+=("$name (marks)")
         down
-    fi
+    done <<-END
+	one name|cloud:S|cloud:S|
+	one name with options|cloud,links=false:S|cloud,links=false:S|
+	no name|:local:S|:local:S|
+	two names|cloud:S|:local:S|
+	name and name with options|cloud:S|cloud,links=false:S|
+	name and path|cloud:S|S|
+	local folder to itself|-|cloud:S|
+	itself to local folder|cloud:S|-|
+	two folders|cloud:S|cloud:O|empty
+	local folder to another|-|cloud:O|empty
+	local folder to a cloud with the same files|-|cloud:O|alike
+	END
+
+    # One bucket (no empty folders) under two names. The server is rclone's
+    # own, on this machine only.
+    at=$dir/rclone/bucket
+    filled "$at"
+    rm -r "$at/store/d/empty"
+    for name in one two; do
+        printf '[%s]\ntype = s3\nprovider = Rclone\nendpoint = http://127.0.0.1:18099\n' "$name"
+        printf 'access_key_id = none\nsecret_access_key = none\n'
+    done >"$at/conf"
+    rclone --config /dev/null --quiet serve s3 --addr 127.0.0.1:18099 "$at" 2>/dev/null &
+    drivers+=($!) # Ended by `down`, too.
+    sleep 1
+    for name in one two; do rclone_up "$at" $name $name:store; done
+    name="rclone, one bucket under two names"
+    twice "$name" "$at/store" "$at/one" "$at/two" || bad+=("$name")
+    nothing_in_the_cloud "$name" "$at" || bad+=("$name (marks)")
+    down
+}
+
+second_mounts() {
+    local at to two name
+    for two in "" empty; do
+        at=$dir/twice/${two:-one}
+        mkdir -p "$at/store" "$at/other"
+        given_mounts DUET_TEST_STORE="$at/store" || { cat "$dir/log"; return 1; }
+        to=$at/other
+        [ -n "$two" ] || to=$at/store
+        name="two mounts by the driver, ${two:-one folder}"
+        up "$at/a" "$dir/driver" file "$at/store" -f "$at/a"
+        up "$at/b" "$dir/driver" file "$to" -f "$at/b"
+        twice "$name" "$at/store" "$at/a" "$at/b" "$two" || bad+=("$name")
+        down
+    done
+    rclone_mounts
     # A folder that is itself mounted where the job writes.
     at=$dir/twice/below
     mkdir -p "$at/store" "$at/to"
