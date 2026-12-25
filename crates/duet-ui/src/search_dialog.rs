@@ -1047,7 +1047,8 @@ impl SearchDialogState {
     }
 
     /// F3 on a result: the viewer shows it, for one in an archive once that
-    /// is open. A search goes on meanwhile.
+    /// is open. A search goes on meanwhile; a list being made for the panel
+    /// is given up, as by Enter.
     fn view_cursor_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((found, is_folder)) = self.cursor_target() else {
             return;
@@ -1071,6 +1072,8 @@ impl SearchDialogState {
             }
             PanelLocation::Local(_) => {
                 self.viewing = None;
+                self.feeding = None;
+                cx.notify();
                 let place = ViewPlace {
                     location: folder,
                     archive: None,
@@ -1078,6 +1081,8 @@ impl SearchDialogState {
                 self.show_viewer(place, name.into_owned(), window, cx);
             }
             PanelLocation::Virtual(at) => {
+                self.feeding = None;
+                cx.notify();
                 self.view_in_archive(at.clone(), folder, name.into_owned(), window, cx);
             }
         }
@@ -1279,9 +1284,9 @@ impl SearchDialogState {
     fn focus_stop(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
         match stop {
             Stop::Field(ix) => {
-                // The row of the form it is in.
-                let row = [1, 3, 4].get(ix).copied().unwrap_or(6);
-                self.form_scroll.scroll_to_item(row);
+                // Its place among the children of the form.
+                let item = [1, 3, 4].get(ix).copied().unwrap_or(ix + 3);
+                self.form_scroll.scroll_to_item(item);
                 self.inputs[ix].update(cx, |state, cx| focus_at_end(state, window, cx));
             }
             Stop::Results => window.focus(&self.results_focus),
@@ -1574,6 +1579,7 @@ fn switch(
 
 fn field_row(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
     div()
+        .w_full()
         .flex()
         .items_center()
         .gap_2()
@@ -1584,16 +1590,27 @@ fn field_row(label: &'static str, input: &Entity<InputState>) -> impl IntoElemen
                 .whitespace_nowrap()
                 .child(label),
         )
-        .child(div().flex_1().child(Input::new(input)))
+        .child(
+            div()
+                .debug_selector(|| label.into())
+                .flex_1()
+                .child(Input::new(input)),
+        )
 }
 
 fn small_field(label: &'static str, input: &Entity<InputState>, width: f32) -> impl IntoElement {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .gap_1()
         .child(div().flex_none().whitespace_nowrap().child(label))
-        .child(div().w(px(width)).child(Input::new(input)))
+        .child(
+            div()
+                .debug_selector(|| label.into())
+                .w(px(width))
+                .child(Input::new(input)),
+        )
 }
 
 impl Render for SearchDialogState {
@@ -1792,29 +1809,19 @@ impl Render for SearchDialogState {
                     })),
                 );
 
-        let filters = div()
+        let levels = div()
+            .flex_none()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_3()
-            .child(small_field("Size from", &self.inputs[3], 80.))
-            .child(small_field("to", &self.inputs[4], 80.))
-            .child(small_field("Modified after", &self.inputs[5], 150.))
-            .child(small_field("before", &self.inputs[6], 150.))
+            .gap_1()
+            .child(small_field("Subfolder levels", &self.inputs[7], 44.))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(small_field("Subfolder levels", &self.inputs[7], 44.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_size(px(11.))
-                            .text_color(muted)
-                            .child("(empty: all, 0: none)"),
-                    ),
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child("(empty: all, 0: none)"),
             );
 
         let is_low = window.viewport_size().height < px(LOW_WINDOW);
@@ -1925,22 +1932,42 @@ impl Render for SearchDialogState {
             })
             .child(
                 // The list gives way first, down to a few rows; then this
-                // scrolls. What is below stays in sight.
+                // scrolls. What is below stays in sight. Every field is in a
+                // child of its own, for `focus_stop` to scroll to.
                 div()
                     .id("search-form")
+                    .debug_selector(|| "search-form".into())
                     .min_h(px(0.))
                     .flex()
-                    .flex_col()
-                    .map(|form| if is_low { form.gap_1() } else { form.gap_2() })
+                    .flex_wrap()
+                    .items_center()
+                    .content_start()
+                    .gap_x_3()
+                    .map(|form| {
+                        if is_low {
+                            form.gap_y_1()
+                        } else {
+                            form.gap_y_2()
+                        }
+                    })
                     .overflow_y_scroll()
                     .track_scroll(&self.form_scroll)
-                    .child(div().font_weight(FontWeight::BOLD).child("Find files"))
+                    .child(
+                        div()
+                            .w_full()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Find files"),
+                    )
                     .child(field_row("Search for:", &self.inputs[0]))
-                    .child(name_switches)
+                    .child(name_switches.w_full())
                     .child(field_row("Search in:", &self.inputs[1]))
                     .child(field_row("Containing:", &self.inputs[2]))
-                    .child(text_switches)
-                    .child(filters),
+                    .child(text_switches.w_full())
+                    .child(small_field("Size from", &self.inputs[3], 80.))
+                    .child(small_field("to", &self.inputs[4], 80.))
+                    .child(small_field("Modified after", &self.inputs[5], 150.))
+                    .child(small_field("before", &self.inputs[6], 150.))
+                    .child(levels),
             )
             .when_some(cost, |this, (text, warns)| {
                 let color = if warns {

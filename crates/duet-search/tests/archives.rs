@@ -17,6 +17,7 @@ use duet_search::{
     SearchSink, SearchSpec, SkippedArchive, run, start,
 };
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, MountId, Result, Scheme, VPath};
+use duet_vfs::mount::{CacheDirProblem, CacheDirRefused};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
     LocalFs, Mode, MountTable, MountTableConfig, RemoveKind, RenameFlags, Vfs, VolumeStats,
@@ -290,8 +291,17 @@ impl World {
     }
 
     fn archives_that(&self, opens: impl Fn(&str) -> bool + Send + Sync + 'static) -> ArchiveSearch {
+        self.archives_with(self.dir.path().join("mounts"), opens)
+    }
+
+    /// `copies`: the folder for temporary copies.
+    fn archives_with(
+        &self,
+        copies: PathBuf,
+        opens: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> ArchiveSearch {
         let config = MountTableConfig {
-            spill_root: Some(self.dir.path().join("mounts")),
+            spill_root: Some(copies),
             ..MountTableConfig::default()
         };
         ArchiveSearch::new(config, self.limits, self.rt().handle().clone(), opens).unwrap()
@@ -631,6 +641,32 @@ fn what_cannot_be_searched_is_named_and_the_rest_is_searched() {
         ["broken.zip/broken.txt", "locked.zip/secret.txt"]
     );
     assert_eq!(found.progress.archives_skipped, 5);
+}
+
+/// Where others can change the folder for temporary copies, an archive that
+/// needs one is not searched, and the folder is named as the reason.
+#[test]
+fn a_folder_for_copies_that_others_can_change_is_named() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = World::new();
+    let inner = zip(&[("in.txt", b"needle")]);
+    w.put("a.tar.gz", &tar_gz(&[("inner.zip".into(), inner)]));
+    w.put("b.zip", &zip(&[("n.txt", b"needle")]));
+    let open = w.dir.path().canonicalize().unwrap().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let archives = w.archives_with(open.join("mounts"), opens);
+    let found = w.search_with(w.spec("*.txt", Some("needle")), archives);
+    assert_eq!(found.names(), ["b.zip/n.txt"]);
+    assert_eq!(found.skipped.len(), 1, "{:?}", found.skipped);
+    let skipped = &found.skipped[0];
+    assert!(skipped.path.starts_with(w.root().join("a.tar.gz")));
+    assert_eq!(skipped.reason, ErrorKind::Permission);
+    let refused = CacheDirRefused {
+        dir: open,
+        problem: CacheDirProblem::OthersCanChangeIt,
+    };
+    assert_eq!(skipped.cache_dir, Some(refused));
 }
 
 /// Each damaged file may cost a pass over the archive.

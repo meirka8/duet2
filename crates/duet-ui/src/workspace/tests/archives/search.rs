@@ -584,6 +584,36 @@ fn a_long_list_is_made_off_the_ui_thread(cx: &mut TestAppContext) {
     });
 }
 
+/// F3 while a long list is being made gives the list up, as Enter does, and
+/// the viewer is no "other dialog" to it.
+#[gpui::test]
+fn f3_gives_up_a_list_being_made(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        let (table, dialog) = dialog_at(&workspace, vcx, &dir);
+        let mut results = many_results(&dir, 3_000);
+        results[0].place = duet_search::walk::Place::Disk(dir.join("disk.txt"));
+        dialog.update_in(vcx, |d, window, cx| {
+            d.set_results(&dir, results);
+            window.focus(&d.focus_handle(cx));
+        });
+        let held = file_table::listing_gate::hold(&dir);
+        vcx.simulate_keystrokes("alt-l");
+        assert!(status(vcx, &dialog).starts_with("Making the list"));
+        vcx.simulate_keystrokes("f3");
+        assert!(workspace.read_with(vcx, |ws, _| ws.viewer.is_some()));
+        assert!(!status(vcx, &dialog).starts_with("Making the list"));
+        drop(held);
+        give_it_time(vcx, Duration::from_millis(200));
+        assert_eq!(said(vcx, &dialog), "");
+        assert!(workspace.read_with(vcx, |ws, _| ws.viewer.is_some()));
+        assert!(table.read_with(vcx, |t, _| t.fed_listing().is_none()));
+        vcx.dispatch_action(crate::viewer::ViewerClose);
+        assert!(dialog_is_open(&workspace, vcx));
+        assert_eq!(dialog.read_with(vcx, |d, _| d.results().len()), 3_000);
+    });
+}
+
 /// How long the UI thread is held with a million results. By hand, in
 /// release: `cargo test --release -p duet-ui --lib million_results -- --ignored --nocapture`.
 #[gpui::test]
@@ -796,6 +826,8 @@ fn a_search_that_hangs_holds_nothing_up(cx: &mut TestAppContext) {
     use crate::archives::search_gate;
     with_workspace(cx, |workspace, vcx| {
         let (_dir, dir) = tree_with_archives();
+        // A name no other test has: they may share the process.
+        std::fs::copy(dir.join("a.zip"), dir.join("hangs.zip")).unwrap();
         let (_, dialog) = dialog_at(&workspace, vcx, &dir);
         let start = |vcx: &mut VisualTestContext, dialog: &Entity<SearchDialogState>, name| {
             dialog.update_in(vcx, |d, window, cx| {
@@ -805,7 +837,7 @@ fn a_search_that_hangs_holds_nothing_up(cx: &mut TestAppContext) {
             });
             press_enter(vcx);
         };
-        let held = search_gate::hold("a.zip");
+        let held = search_gate::hold("hangs.zip");
         start(vcx, &dialog, "*");
         wait_until(vcx, |_| search_gate::waiting() == 1);
         // Without archives the next one passes the place it hangs at.
@@ -813,14 +845,22 @@ fn a_search_that_hangs_holds_nothing_up(cx: &mut TestAppContext) {
         run_search(vcx, &dialog, "disk.txt", "");
         assert_eq!(search_gate::waiting(), 1, "the first hangs still");
         assert_eq!(found(vcx, &dialog, &dir), ["disk.txt"]);
+        let done = status(vcx, &dialog);
+        // The drive is back while the dialog is open.
+        drop(held);
+        wait_until(vcx, |_| search_gate::waiting() == 0);
+        give_it_time(vcx, Duration::from_millis(100));
+        assert_eq!(found(vcx, &dialog, &dir), ["disk.txt"]);
+        assert_eq!(status(vcx, &dialog), done);
 
+        let held = search_gate::hold("hangs.zip");
         start(vcx, &dialog, "*");
-        wait_until(vcx, |_| search_gate::waiting() == 2);
+        wait_until(vcx, |_| search_gate::waiting() == 1);
         dialog.update_in(vcx, |d, window, cx| d.focus_name_field(window, cx));
         press_escape(vcx);
         press_escape(vcx);
         assert!(!dialog_is_open(&workspace, vcx));
-        assert_eq!(search_gate::waiting(), 2, "closed while both hang");
+        assert_eq!(search_gate::waiting(), 1, "closed while it hangs");
 
         let dialog = open_search_dialog_state(&workspace, vcx);
         dialog.update(vcx, |d, _| d.options_mut().in_archives = false);
@@ -921,6 +961,55 @@ fn the_dialog_with_all_its_lines_fits_a_small_window(cx: &mut TestAppContext) {
             vcx.simulate_keystrokes("alt-s");
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    });
+}
+
+/// In a window too low for the form, Tab brings each field into sight.
+#[gpui::test]
+fn tab_brings_every_field_into_sight(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        std::fs::write(dir.join("bad.zip"), b"PK\x03\x04").unwrap();
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "*", "needle");
+        vcx.simulate_resize(gpui::size(px(480.), px(480.)));
+        dialog.update_in(vcx, |d, window, cx| d.focus_name_field(window, cx));
+        let fields = [
+            "Search for:",
+            "Search in:",
+            "Containing:",
+            "Size from",
+            "to",
+            "Modified after",
+            "before",
+            "Subfolder levels",
+        ];
+        let in_sight = |vcx: &mut VisualTestContext, field: &'static str| {
+            vcx.run_until_parked();
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let form = vcx.debug_bounds("search-form").expect("drawn");
+            let at = vcx.debug_bounds(field).expect("drawn");
+            let whole = at.top() >= form.top() - px(1.) && at.bottom() <= form.bottom() + px(1.);
+            (whole, at, form)
+        };
+        assert!(!in_sight(vcx, fields[7]).0, "the form has to scroll");
+        for keys in ["tab", "shift-tab"] {
+            let mut order = fields.to_vec();
+            if keys == "shift-tab" {
+                // On from the result list.
+                order.reverse();
+            } else {
+                order.remove(0);
+            }
+            for field in order {
+                vcx.simulate_keystrokes(keys);
+                let (whole, at, form) = in_sight(vcx, field);
+                assert!(whole, "{keys} to {field}: {at:?} in {form:?}");
+            }
+            if keys == "tab" {
+                vcx.simulate_keystrokes("tab");
+            }
+        }
     });
 }
 
