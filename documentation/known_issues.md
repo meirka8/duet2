@@ -503,7 +503,8 @@ FR-TOOL-05's saved definitions on top of `SearchSpec`.
   that were appended to, where only the newest version is searched.
 - **A search ends after a million hits, or 512 MiB of them** (with their
   paths and details), on disk as in archives, since the dialog keeps them
-  all. It then says "the first ... found". A narrower mask finds the rest.
+  all. It then says "the first ... found", and a panel fed with them "only
+  the first ...". A narrower mask finds the rest.
 - **Archives are searched one at a time, after all folders,** so results
   from them come last.
 

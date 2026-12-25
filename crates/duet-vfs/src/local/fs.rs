@@ -983,7 +983,6 @@ mod tests {
                         "a plain file: neither encrypted nor checked at its end",
                     ),
                     ("read_locality", "None: a local file has no better order"),
-                    ("left_out", "0: it lists everything"),
                 ],
             );
         }

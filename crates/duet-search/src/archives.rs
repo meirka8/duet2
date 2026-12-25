@@ -54,7 +54,7 @@ use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use duet_archive::{ArchiveLimits, Formats};
@@ -69,7 +69,7 @@ use tokio::runtime::Handle;
 
 use crate::content::FileVerdict;
 use crate::spec::KindFilter;
-use crate::walk::{Place, SearchHit, Worker};
+use crate::walk::{Place, SearchHit, Shared, Worker};
 
 /// How soon a wait for an archive sees that the search was cancelled.
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -298,6 +298,10 @@ pub(crate) struct Dive<'a, 'b> {
     budget: Budget,
     /// The file on disk.
     file: Arc<Path>,
+    /// Of the archives open now, one in the other: what the path of each
+    /// takes, which all hits in it share. 0 once one of them was charged
+    /// with it.
+    owed: Vec<u64>,
 }
 
 /// Searches the archive `file`, of `size` bytes.
@@ -308,6 +312,7 @@ pub(crate) fn search(worker: &mut Worker<'_>, archives: &ArchiveSearch, file: &P
         worker,
         archives,
         file: file.into(),
+        owed: Vec::new(),
     };
     shared.set_archive(Some(file));
     // A parser that panics takes its own archive down, not the search.
@@ -357,11 +362,7 @@ impl Dive<'_, '_> {
     /// Runs `work` on the runtime and waits for it, or for the search to be
     /// cancelled; it is dropped then.
     fn wait<T>(&self, work: impl Future<Output = T>) -> Result<T, Stop> {
-        wait(
-            &self.archives.inner.runtime,
-            &self.worker.shared.cancel,
-            work,
-        )
+        wait(&self.archives.inner.runtime, self.worker.shared, work)
     }
 
     /// `at`: where it is, if in another archive.
@@ -400,6 +401,7 @@ impl Dive<'_, '_> {
         let scheme = scheme.and_then(|s| Scheme::new(s).ok());
         let scheme = scheme.ok_or_else(|| fatal("it is not an archive Duet can open"))?;
         let at = (depth > 1).then(|| file.clone());
+        let own_path = (size_of::<VPath>() + file.to_string().len()) as u64;
         let id = MountId::Nested {
             scheme,
             parent: Arc::new(file),
@@ -412,17 +414,17 @@ impl Dive<'_, '_> {
             .archives
             .fetch_add(1, Ordering::Relaxed);
         let mut trouble = Trouble::default();
+        self.owed.push(own_path);
         let end = self.contents(&lease, shown, &mut trouble);
-        let left_out = lease
-            .fs()
-            .left_out(&VPath::new(lease.id().clone(), UnixPathBuf::root()));
-        if left_out > 0 {
-            trouble.first.get_or_insert_with(|| {
-                fatal(format!(
-                    "{left_out} of its entries are not listed, as they have names that lead out of \
-                     it, or that others have"
-                ))
-            });
+        self.owed.pop();
+        // In the panel's words.
+        let hidden = match lease.hidden_members() {
+            0 => None,
+            1 => Some("1 entry not shown (unsafe or duplicate name)".to_string()),
+            n => Some(format!("{n} entries not shown (unsafe or duplicate names)")),
+        };
+        if let Some(hidden) = hidden {
+            trouble.first.get_or_insert_with(|| fatal(hidden));
         }
         // (Once the budget is spent, the file on disk is reported for that.)
         if let Some(e) = trouble.first
@@ -578,7 +580,7 @@ impl Dive<'_, '_> {
         let mut file = Unpacking {
             file,
             runtime: &inner.runtime,
-            cancel: &shared.cancel,
+            shared,
             left: self.budget.bytes,
             read: 0,
             spent: false,
@@ -591,7 +593,7 @@ impl Dive<'_, '_> {
         let mut verdict = Ok(FileVerdict::Skipped);
         if let Some(content) = shared.search.content.as_ref().filter(|_| found.is_match) {
             let (buf, bytes) = (&mut self.worker.buf, &shared.stats.bytes);
-            verdict = content.check(&mut file, buf, bytes, &shared.cancel);
+            verdict = content.check(&mut file, buf, bytes, &|| shared.cancelled());
         }
         let head = file.head();
         let (read, spent) = (file.read, file.spent);
@@ -624,10 +626,9 @@ impl Dive<'_, '_> {
 
     fn hit(&mut self, at: VPath, metadata: Metadata) {
         let file = self.file.clone();
-        self.worker.hit(SearchHit {
-            place: Place::Archive { file, at },
-            metadata,
-        });
+        let owed = self.owed.iter_mut().map(std::mem::take).sum();
+        let place = Place::Archive { file, at };
+        self.worker.hit(SearchHit { place, metadata }, owed);
     }
 }
 
@@ -656,13 +657,9 @@ fn shown_in(archive: &Path, path: &UnixPathBuf) -> PathBuf {
     shown
 }
 
-fn wait<T>(
-    runtime: &Handle,
-    cancel: &AtomicBool,
-    work: impl Future<Output = T>,
-) -> Result<T, Stop> {
+fn wait<T>(runtime: &Handle, shared: &Shared, work: impl Future<Output = T>) -> Result<T, Stop> {
     let cancelled = async {
-        while !cancel.load(Ordering::Relaxed) {
+        while !shared.cancelled() {
             tokio::time::sleep(CANCEL_POLL).await;
         }
     };
@@ -680,7 +677,7 @@ fn wait<T>(
 struct Unpacking<'a> {
     file: Box<dyn AsyncReadSeek>,
     runtime: &'a Handle,
-    cancel: &'a AtomicBool,
+    shared: &'a Shared,
     left: u64,
     read: u64,
     spent: bool,
@@ -700,7 +697,7 @@ impl Unpacking<'_> {
 
 impl Read for Unpacking<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = wait(self.runtime, self.cancel, self.file.read(buf));
+        let read = wait(self.runtime, self.shared, self.file.read(buf));
         let n = read.map_err(|_| io::Error::other("the search was cancelled"))??;
         self.read += n as u64;
         let head = (self.head_len - self.head.len()).min(n);

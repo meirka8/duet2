@@ -169,14 +169,6 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
-    /// How many entries the backend serving `p` has and does not list,
-    /// because their names cannot be used: in an archive `../x`, `/x`, or
-    /// a name that is taken. The provided body says none.
-    fn left_out(&self, p: &VPath) -> u64 {
-        let _ = p;
-        0
-    }
-
     /// A view of this backend that will not follow a symbolic link in any
     /// folder between one of `roots` and an entry below it (the
     /// symlink-swap guard; design.md §9.3, `docs/crash-safety.md`).

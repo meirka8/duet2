@@ -622,7 +622,8 @@ fn what_cannot_be_searched_is_named_and_the_rest_is_searched() {
     assert!(found.skipped.iter().all(|s| !s.message.is_empty()));
     let hostile = |s: &&SkippedArchive| s.path.ends_with("hostile.zip");
     let hostile = found.skipped.iter().find(hostile).unwrap();
-    assert!(hostile.message.starts_with("2 of"), "{}", hostile.message);
+    let words = "2 entries not shown (unsafe or duplicate names)";
+    assert_eq!(hostile.message, words);
     // Names are no secret there: nothing is left out of a search for them.
     let found = w.search(w.spec("secret.txt broken.txt", None));
     assert_eq!(
@@ -1101,6 +1102,143 @@ fn a_search_ends_when_it_has_found_enough() {
     assert!(find("in", HitLimits { count: 100, ..all }).entries < 5000);
 }
 
+/// All hits in an archive share its path, and it is charged with the first
+/// of them.
+#[test]
+fn the_paths_of_inner_archives_count_as_found() {
+    let w = World::new();
+    let folder = format!("{}/", "x".repeat(184)).repeat(20);
+    for (files, hits) in [(1, 150..300), (10, 1000..2000)] {
+        let names: Vec<String> = (0..files).map(|n| format!("{n}.txt")).collect();
+        let inner: Vec<(&str, &[u8])> = names.iter().map(|n| (&**n, &b"x"[..])).collect();
+        let inner = zip(&inner);
+        let many = (0..500).map(|n| (format!("{folder}{n}.zip"), inner.clone()));
+        w.put("a.tar.gz", &tar_gz(&many.collect::<Vec<_>>()));
+        let compiled = w.spec("?.txt", None).compile().unwrap();
+        let compiled = compiled.in_archives(w.archives()).with_limits(HitLimits {
+            bytes: 1_000_000,
+            ..HitLimits::DEFAULT
+        });
+        let end = run(compiled, Arc::new(|_| {}), Arc::default());
+        assert!(
+            end.more && hits.contains(&end.hits),
+            "{files}: {}",
+            end.hits
+        );
+    }
+
+    // One without a hit is not kept.
+    let mut many: Vec<_> = (0..500)
+        .map(|n| (format!("{folder}{n}.zip"), zip(&[("other", b"x")])))
+        .collect();
+    many.push(("last.zip".into(), zip(&[("1.txt", b"x")])));
+    w.put("a.tar.gz", &tar_gz(&many));
+    let compiled = w.spec("?.txt", None).compile().unwrap();
+    let compiled = compiled.in_archives(w.archives()).with_limits(HitLimits {
+        bytes: 1_000_000,
+        ..HitLimits::DEFAULT
+    });
+    let end = run(compiled, Arc::new(|_| {}), Arc::default());
+    assert_eq!((end.hits, end.more), (1, false));
+}
+
+/// The archive does not answer, and enough is found elsewhere meanwhile.
+#[test]
+fn a_full_search_does_not_wait_for_an_archive() {
+    let w = World::new();
+    w.put("a/a.zip", &zip(&[("big.txt", &noise(4 << 20, 7))]));
+    for n in 0..5 {
+        w.put(&format!("b/{n}.txt"), b"needle");
+    }
+    let watched = Watched::new(1 << 20);
+    let stuck = watched.stuck.clone();
+    let archives = w.archives_that(move |name| {
+        let begun = Instant::now();
+        while name.ends_with(".txt") && name != "big.txt" && !stuck.load(Ordering::SeqCst) {
+            assert!(begun.elapsed() < Duration::from_secs(60));
+            std::thread::yield_now();
+        }
+        opens(name)
+    });
+    archives.table().register_root(MountId::local(), watched);
+    let compiled = w.spec("*.txt", Some("needle")).compile().unwrap();
+    let compiled = compiled.in_archives(archives).with_limits(HitLimits {
+        count: 1,
+        ..HitLimits::DEFAULT
+    });
+    let end = run(compiled, Arc::new(|_| {}), Arc::default());
+    assert_eq!((end.hits, end.more), (1, true));
+}
+
+/// By another with the same names in it, after the first hit. What is found
+/// is from the first one, and the change is reported.
+#[test]
+fn an_archive_replaced_while_it_is_searched() {
+    let large = noise(400_000, 3);
+    let with_needle = [&large[..], b"\nneedle\n"].concat();
+    type Files<'a> = [(&'a str, &'a [u8]); 3];
+    let one: Files = [("a.txt", b"needle"), ("b.txt", &large), ("c.txt", b"hay")];
+    let two: Files = [
+        ("a.txt", b"needle"),
+        ("b.txt", &with_needle),
+        ("c.txt", b"needle"),
+    ];
+    let owned = |files: Files| files.map(|(n, d)| (n.to_string(), d.to_vec()));
+    for (name, one, two) in [
+        ("a.zip", zip(&one), zip(&two)),
+        ("a.tar.gz", tar_gz(&owned(one)), tar_gz(&owned(two))),
+        ("a.7z", sevenz(&owned(one)), sevenz(&owned(two))),
+    ] {
+        let w = World::new();
+        let path = w.put(name, &one);
+        let new = w.dir.path().join("new");
+        std::fs::write(&new, &two).unwrap();
+        let mut spec = w.spec("*.txt", Some("needle"));
+        spec.content.as_mut().unwrap().skip_binary = false;
+        let found = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let sink: SearchSink = Arc::new({
+            let (found, path) = (found.clone(), path.clone());
+            move |event| {
+                let mut found = found.lock().unwrap();
+                match event {
+                    SearchEvent::Hits(hits) => {
+                        if found.0.is_empty() {
+                            std::fs::rename(&new, &path).unwrap();
+                        }
+                        found.0.extend(hits);
+                    }
+                    SearchEvent::ArchiveSkipped(s) => found.1.push(s),
+                    _ => {}
+                }
+            }
+        });
+        let compiled = spec.compile().unwrap().in_archives(w.archives());
+        run(compiled, sink, Arc::default());
+        let (hits, skipped) = std::mem::take(&mut *found.lock().unwrap());
+        let hits: Vec<_> = hits.iter().map(|h| h.shown().into_owned()).collect();
+        assert_eq!(hits, [path.join("a.txt")]);
+        let [s] = &skipped[..] else {
+            panic!("{name}: {skipped:?}")
+        };
+        assert_eq!((s.reason, s.partly), (ErrorKind::Retryable, true), "{s:?}");
+    }
+}
+
+/// The folder wins, whichever comes first, and the file is reported.
+#[test]
+fn a_file_and_a_folder_of_the_same_name() {
+    let (file, inside) = (("x.txt", &b"needle"[..]), ("x.txt/n.txt", &b"needle"[..]));
+    for files in [[file, inside], [inside, file]] {
+        let w = World::new();
+        w.put("a.zip", &zip(&files));
+        let found = w.search(w.spec("*.txt", Some("needle")));
+        assert_eq!(found.names(), ["a.zip/x.txt/n.txt"]);
+        assert_eq!(found.skips(), [("a.zip".into(), ErrorKind::Fatal, true)]);
+        let words = "1 entry not shown (unsafe or duplicate name)";
+        assert_eq!(found.skipped[0].message, words);
+    }
+}
+
 /// Listed as a file, it is a pipe by the time it is opened: nobody writes
 /// into it.
 #[test]
@@ -1262,6 +1400,8 @@ struct Watched {
     read: Arc<AtomicU64>,
     open: Arc<Mutex<Open>>,
     stop_at: u64,
+    /// Somebody waits for an answer that does not come.
+    stuck: Arc<AtomicBool>,
 }
 
 /// Files open for reading, and the most different ones at a time.
@@ -1277,6 +1417,7 @@ impl Watched {
             read: Arc::default(),
             open: Arc::default(),
             stop_at,
+            stuck: Arc::default(),
         })
     }
 }
@@ -1285,6 +1426,7 @@ struct WatchedReader {
     inner: Box<dyn AsyncReadSeek>,
     read: Arc<AtomicU64>,
     left: u64,
+    stuck: Arc<AtomicBool>,
     path: VPath,
     open: Arc<Mutex<Open>>,
 }
@@ -1304,6 +1446,7 @@ impl AsyncRead for WatchedReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         if self.left == 0 {
+            self.stuck.store(true, Ordering::SeqCst);
             return Poll::Pending;
         }
         let before = buf.filled().len();
@@ -1356,6 +1499,7 @@ impl FileSystem for Watched {
             open: self.open.clone(),
             read: self.read.clone(),
             left: self.stop_at,
+            stuck: self.stuck.clone(),
         }))
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {

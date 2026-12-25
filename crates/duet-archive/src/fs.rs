@@ -157,10 +157,6 @@ impl<F: ArchiveFormat> FileSystem for ArchiveFs<F> {
         self.format.locality(self.index.file(id)?.data)
     }
 
-    fn left_out(&self, _: &VPath) -> u64 {
-        self.index.rejected_total()
-    }
-
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
         let listing = (|| {
             let dir = self.lookup(p, true)?;

@@ -309,6 +309,16 @@ pub(crate) fn listing_label(spec: &SearchSpec) -> String {
     label
 }
 
+/// [`listing_label`] for a panel fed with `count` results, which has no
+/// other place to say that there are `more`.
+fn fed_label(label: &str, more: bool, count: usize) -> String {
+    if more {
+        format!("{label} (only the first {})", group_digits(count as u64))
+    } else {
+        label.to_string()
+    }
+}
+
 /// The folder results are named relative to: the root itself, or the
 /// deepest folder every root is under.
 pub(crate) fn common_root(roots: &[PathBuf]) -> PathBuf {
@@ -658,7 +668,7 @@ impl SearchDialogState {
             // (What is in an archive comes with T-6.1.11, step 3.)
             .filter_map(|hit| Some((relative_name(&root, hit.on_disk()?), hit.metadata.clone())))
             .collect();
-        let label = self.results_label.clone();
+        let label = fed_label(&self.results_label, self.progress.more, entries.len());
         let memory = self.memory(cx);
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
@@ -1343,6 +1353,9 @@ mod tests {
         let o = SearchOptions::default();
         let spec = build_spec(&fields("*.rs", "/x"), &o, Path::new("/"), None, 0).unwrap();
         assert_eq!(listing_label(&spec), "*.rs");
+        assert_eq!(fed_label("*.rs", false, 1234), "*.rs");
+        let cut = "*.rs (only the first 1,234)";
+        assert_eq!(fed_label("*.rs", true, 1234), cut);
         let spec = build_spec(
             &SearchFields {
                 content: "todo".into(),

@@ -160,12 +160,6 @@ impl FileSystem for Vfs {
         lease.fs().read_locality(&p)
     }
 
-    /// 0 for a mount that is not open.
-    fn left_out(&self, p: &VPath) -> u64 {
-        self.open_lease(p)
-            .map_or(0, |(p, lease)| lease.fs().left_out(&p))
-    }
-
     /// The same router, with every call handed to the serving backend's
     /// confined view of `roots` (each backend sees all of them and keeps
     /// its own).

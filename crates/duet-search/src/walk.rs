@@ -128,7 +128,7 @@ impl SearchHit {
         Cow::Owned(shown)
     }
 
-    /// What it takes to keep it.
+    /// What it takes to keep it, but for what it shares with others.
     fn bytes(&self) -> u64 {
         let path = match &self.place {
             Place::Disk(path) => path.as_os_str().len(),
@@ -452,8 +452,11 @@ impl Shared {
     }
 
     fn snapshot(&self) -> SearchProgress {
-        let archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
-        let archive = archive.clone();
+        let archive = self
+            .archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         // After that: the one being searched does not count as waiting.
         let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let archives_waiting = queue.archives.len() as u64;
@@ -724,12 +727,9 @@ impl<'a> Worker<'a> {
                     return;
                 }
             };
-            match content.check(
-                &mut file,
-                &mut self.buf,
-                &shared.stats.bytes,
-                &shared.cancel,
-            ) {
+            match content.check(&mut file, &mut self.buf, &shared.stats.bytes, &|| {
+                shared.cancelled()
+            }) {
                 Ok(FileVerdict::Match) => {}
                 Ok(FileVerdict::NoMatch | FileVerdict::Skipped) => return,
                 Err(err) => {
@@ -738,15 +738,19 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        self.hit(SearchHit {
-            metadata: metadata_from_std(&own),
-            place: Place::Disk(path),
-        });
+        self.hit(
+            SearchHit {
+                metadata: metadata_from_std(&own),
+                place: Place::Disk(path),
+            },
+            0,
+        );
     }
 
-    pub(crate) fn hit(&mut self, hit: SearchHit) {
+    /// `shared`: bytes kept along with this hit and later ones.
+    pub(crate) fn hit(&mut self, hit: SearchHit, shared: u64) {
         let (stats, limits) = (&self.shared.stats, self.shared.search.limits);
-        let bytes = hit.bytes();
+        let bytes = hit.bytes() + shared;
         if stats.hit_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > limits.bytes {
             self.shared.full.store(true, Ordering::Relaxed);
             return;
@@ -1167,6 +1171,36 @@ mod tests {
             assert_eq!(names, ["a.rs", "node_modules/f.rs", "sub/c.rs"]);
             assert_eq!(progress.errors, 1);
         }
+    }
+
+    /// The large file takes minutes to read.
+    #[test]
+    fn a_full_search_leaves_the_files_being_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("a/large.txt"), b"");
+        let large = File::create(dir.path().join("a/large.txt")).unwrap();
+        large.set_len(1 << 40).unwrap();
+        for i in 0..100 {
+            write(&dir.path().join(format!("b/{i}.txt")), b"needle");
+        }
+        let compiled = SearchSpec {
+            roots: vec![dir.path().to_path_buf()],
+            content: Some(ContentSpec {
+                text: "needle".into(),
+                skip_binary: false,
+                ..ContentSpec::default()
+            }),
+            ..SearchSpec::default()
+        }
+        .compile()
+        .unwrap()
+        .with_limits(HitLimits {
+            count: 10,
+            ..HitLimits::DEFAULT
+        });
+        let end = run(compiled, Arc::new(|_| {}), Arc::default());
+        assert_eq!((end.hits, end.more), (10, true));
+        assert!(end.bytes < 1 << 40);
     }
 
     #[test]
