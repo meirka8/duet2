@@ -776,6 +776,10 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
         PlannerError::SameFile { source, dest } => format!(
             "{source} and {dest} are the same file; nothing can be copied or moved onto itself"
         ),
+        PlannerError::IntoItself { folder, dest } => format!(
+            "the folder {folder} can\u{2019}t be copied or moved into itself, and {dest} is that \
+             folder or in it. Nothing was changed"
+        ),
     }
 }
 
@@ -790,6 +794,15 @@ mod tests {
         m.size = size;
         m.modified = Some(Timestamp::new(0, 0));
         m
+    }
+
+    #[test]
+    fn a_folder_that_would_go_into_itself_is_named() {
+        let at = |path| Box::new(VPath::local(duet_types::UnixPathBuf::new(path).unwrap()));
+        let (folder, dest) = (at("/src/a"), at("/mnt/sub"));
+        let said = describe_planner_error(&PlannerError::IntoItself { folder, dest });
+        assert!(said.contains("/src/a can\u{2019}t be copied or moved into itself"));
+        assert!(said.contains("/mnt/sub is that folder or in it"), "{said}");
     }
 
     fn model_with(entries: &[(&str, Kind)]) -> DirectoryModel {

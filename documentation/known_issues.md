@@ -721,12 +721,27 @@ and what is left:
   the plan was refused), or if a second hardlink of a file in the source
   tree already sits at exactly the matching destination path. That last
   case is not guarded.
-- **A directory copied or moved into its own subtree is not refused
-  here.** That is a separate guard (TC: "cannot copy a directory into
-  itself"), not yet built.
+- **A folder into itself or one of its own folders** is refused too
+  (2026-12-25, `crates/duet-ops/src/destination.rs`), and with it the whole
+  job, before anything is touched: also through a link, a bind mount or
+  another spelling of the path. What is left:
+  - On a drive that gives all its folders one number, two folders with the same
+    time count as one, so a copy can be refused that would have been possible.
+  - One storage mounted twice under two device numbers (sshfs or rclone twice)
+    is not recognised here, nor is a folder that comes to be inside the source
+    after the job was planned. A rename fails then ("Invalid argument"); a copy
+    ends, because its list of files is made first, but leaves a copy inside the
+    folder.
+- **A destination that is not there is made** (2026-12-25), without a question.
+  So a new *file* name typed for a single file makes a folder of that name and
+  puts the file in it. The folders stay if the job is cancelled. The dialog does
+  not say beforehand that it will make them.
+- **A paste of files that were cut and cannot go there forgets them**: the
+  clipboard is cleared when the job is asked for, not once it is planned. Cut
+  them again.
 
 **To close this out:** accept a file name in the F5/F6 destination for an
-in-place duplicate; add the into-its-own-subtree guard.
+in-place duplicate.
 
 ## FR-OPS-04: items of the same name from a flat list are renamed, and the dialog does not say so yet
 

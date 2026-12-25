@@ -318,11 +318,12 @@ use crate::anchor::{DeviceGuard, Freshness};
 use crate::conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
+use crate::destination::{file_in_the_way, not_a_folder};
 use crate::durability::{Durable, Folders, Participant, SyncTarget, SyncWindow, settle};
 use crate::event::{JobEvent, ProgressSnapshot};
 use crate::job::{JobId, JobKind, JobOutcome, JobReport, StepFailure};
 use crate::journal::{Journal, JournalRecord, StepOutcome};
-use crate::plan::{Durability, Plan};
+use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
 pub(crate) mod one_folder;
@@ -559,6 +560,11 @@ type ReplaceTurn = Arc<tokio::sync::Mutex<()>>;
 /// conflict that needs it.
 #[derive(Default)]
 struct OwnOutputs {
+    /// The destination folder could not be made ([`Plan::makes_first`]): that is
+    /// reported, and not each step that is not tried for it.
+    no_destination: std::sync::atomic::AtomicBool,
+    /// Files where a folder of the job was to go, which the user chose to keep.
+    kept: Mutex<HashSet<VPath>>,
     /// The `WriteTrashInfo` steps whose sidecar this run created, and
     /// whether the entry's name in the trash was taken before.
     sidecars: Mutex<HashMap<u32, bool>>,
@@ -2379,8 +2385,9 @@ pub async fn execute(
                 // A step held back by a *skipped* prerequisite is that
                 // skip's consequence, not news (`StepRun::FollowsSkip`):
                 // recorded so its own dependents follow it, not reported.
-                let follows_skip =
-                    dependency_block_reason(&ctx, step).is_some_and(|blocked| blocked.follows_skip);
+                let follows_skip = ctx.own.no_destination.load(Ordering::Relaxed)
+                    || dependency_block_reason(&ctx, step)
+                        .is_some_and(|blocked| blocked.follows_skip);
                 let outcome = if follows_skip {
                     StepOutcome::Skipped {
                         reason: format!("not attempted: {reason}"),
@@ -2804,8 +2811,8 @@ async fn run_step_with_retry(
             ctx.counters.abandon(step);
             // As in `execute`'s own stop handling: a step that only
             // follows a skipped prerequisite is recorded, not reported.
-            let follows_skip =
-                dependency_block_reason(ctx, step).is_some_and(|blocked| blocked.follows_skip);
+            let follows_skip = ctx.own.no_destination.load(Ordering::Relaxed)
+                || dependency_block_reason(ctx, step).is_some_and(|blocked| blocked.follows_skip);
             let outcome = if follows_skip {
                 StepOutcome::Skipped {
                     reason: format!("not attempted: {reason}"),
@@ -2950,13 +2957,20 @@ async fn run_step_with_retry(
                     }
                     continue;
                 }
-                Err(e) => StepOutcome::Failed(StepFailure {
-                    step_index,
-                    path: step_primary_path(step),
-                    kind: e.kind(),
-                    message: permission_hint(e.kind(), &e.to_string()),
-                }),
+                Err(e) => below_a_file(ctx, step_index, step, e).await,
             }
+        };
+        let outcome = match outcome {
+            StepOutcome::Failed(mut failure) if ctx.plan.makes_destination(step) => {
+                failure.message = format!(
+                    "the destination folder could not be made, so nothing was done: {}",
+                    failure.message
+                );
+                ctx.own.no_destination.store(true, Ordering::Relaxed);
+                ctx.guard.stop(failure.message.clone());
+                StepOutcome::Failed(failure)
+            }
+            outcome => outcome,
         };
         // Progress only: a copy decided any way but `Succeeded` is never
         // handed over, so the estimate stops waiting for it.
@@ -3018,6 +3032,38 @@ async fn run_step_with_retry(
             StepRun::Done(outcome)
         };
     }
+}
+
+/// The outcome of a `step` that ended with `e`. If its destination turned out to
+/// be below a file, that is the reason to give; and if the user chose to keep
+/// that file where a folder of the job was to go, nothing failed.
+async fn below_a_file(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    step: &Step,
+    e: Box<VfsError>,
+) -> StepOutcome {
+    let folder = step.written_path().and_then(VPath::parent);
+    let e = match folder {
+        // (`Fatal`: the backend looks at the folders on the way itself.)
+        Some(folder) if matches!(e.kind(), ErrorKind::Conflict | ErrorKind::Fatal) => {
+            match file_in_the_way(&*ctx.fs, &folder).await {
+                Some(file) if ctx.own.kept.lock().unwrap().contains(&file) => {
+                    let reason = format!("{file} is a file and was kept, so nothing can go in it");
+                    return StepOutcome::Skipped { reason };
+                }
+                Some(file) => not_a_folder(&file),
+                None => e,
+            }
+        }
+        _ => e,
+    };
+    StepOutcome::Failed(StepFailure {
+        step_index,
+        path: step_primary_path(step),
+        kind: e.kind(),
+        message: permission_hint(e.kind(), &e.to_string()),
+    })
 }
 
 /// Best-effort removal of the staging files `step`'s earlier attempts
@@ -3470,13 +3516,27 @@ async fn create_dir_step(
             if existing.is_dir() {
                 return Ok(StepAttempt::Done(StepOutcome::Succeeded));
             }
+            // Whatever the policy: nothing can go below a file, nor elsewhere.
+            if ctx
+                .plan
+                .makes_first
+                .as_ref()
+                .is_some_and(|made| is_within(made, dest))
+            {
+                return Err(not_a_folder(dest));
+            }
             // A non-directory occupies `dest` -- a genuine conflict.
             // `Step::CreateDir` carries no source path (see `mover.rs`'s
             // own doc comment on that gap), so `dest` stands in for both
             // sides of the prompt; a live resolver still gets a real
             // `dest_meta`, just an uninformative `source_meta`.
             let resolution = resolve_conflict(ctx, step_index, None, dest, dest).await?;
-            apply_create_dir_conflict_resolution(ctx, step_index, resolution, dest, mode).await
+            let attempt =
+                apply_create_dir_conflict_resolution(ctx, step_index, resolution, dest, mode).await;
+            if let Ok(StepAttempt::Done(StepOutcome::Skipped { .. })) = &attempt {
+                ctx.own.kept.lock().unwrap().insert(dest.clone());
+            }
+            attempt
         }
         Err(e) => Err(e),
     }
@@ -3605,8 +3665,33 @@ async fn rename_with_conflict_resolution(
         Err(e) if e.kind() != ErrorKind::Conflict => return Err(e),
         Err(_) => {}
     }
-    let resolution = resolve_conflict(ctx, step_index, pre_resolved, source, dest).await?;
-    apply_rename_conflict_resolution(ctx, step_index, resolution, source, from, dest).await
+    let mut at = dest.clone();
+    loop {
+        let resolution = resolve_conflict(ctx, step_index, pre_resolved, source, &at).await?;
+        if &at != dest && resolution.policy != ConflictPolicy::RenameTarget {
+            land(ctx, step_index, &at).await?;
+        }
+        let chosen = resolution.alternate.clone().filter(|name| {
+            // (An answer for all, or the same name once more: nobody may be
+            // there to give another.)
+            resolution.policy == ConflictPolicy::RenameTarget
+                && resolution.scope == ConflictScope::ThisOnly
+                && name != &at
+        });
+        let applied =
+            apply_rename_conflict_resolution(ctx, step_index, resolution, source, from, &at).await;
+        match (applied, chosen) {
+            // The name the user chose is taken as well: ask about that one.
+            (Err(e), Some(name))
+                if e.kind() == ErrorKind::Conflict && ctx.fs.stat(&name, false).await.is_ok() =>
+            {
+                // (Until the answer nothing goes there.)
+                ctx.own.forget_alternate(step_index);
+                at = name;
+            }
+            (applied, _) => return applied,
+        }
+    }
 }
 
 async fn apply_rename_conflict_resolution(
@@ -4004,8 +4089,8 @@ fn planned_at(ctx: &ExecutorContext, step_index: u32, at: &VPath) -> bool {
 /// Renames `from` onto `alt` (an alternate, expected-to-be-free
 /// destination chosen by `RenameTarget`'s resolver answer or
 /// [`auto_rename_target`]) with `NO_REPLACE` -- a second conflict here
-/// (the alternate name itself collided, an extremely unlikely race) is
-/// reported as a failure rather than looped on indefinitely.
+/// (the alternate name itself is taken) is an error, so that what was
+/// staged is removed; [`rename_with_conflict_resolution`] asks again.
 async fn rename_to_alternate(
     ctx: &ExecutorContext,
     step_index: u32,
@@ -4023,12 +4108,10 @@ async fn rename_to_alternate(
     {
         Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
         Err(e) if e.kind() == ErrorKind::Conflict => {
-            Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
-                step_index: 0, // overwritten by the caller
-                path: Some(alt.clone()),
-                kind: ErrorKind::Conflict,
-                message: format!("{alt} also already exists; refusing to guess another name"),
-            })))
+            let message = format!("{alt} also already exists; refusing to guess another name");
+            Err(Box::new(
+                VfsError::new(ErrorKind::Conflict, message).with_path(alt.clone()),
+            ))
         }
         Err(e) => Err(e),
     }
@@ -5237,7 +5320,8 @@ async fn copy_file_step(
             }
             return Ok(StepAttempt::Interrupted);
         }
-        Err(e) if e.kind() == ErrorKind::Conflict => {
+        // (Below a file, nothing is there.)
+        Err(e) if e.kind() == ErrorKind::Conflict && ctx.fs.stat(&partial, false).await.is_ok() => {
             return Ok(StepAttempt::Done(partial_collision(&partial)));
         }
         Err(e) => {

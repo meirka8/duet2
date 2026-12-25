@@ -212,6 +212,15 @@ pub(crate) fn compare_before_removal(mut plan: Plan, copies: &HashMap<VPath, VPa
 /// plan is complete in itself. Shared by [`plan_from_report`] and
 /// [`crate::recovery::prepare_resume`].
 pub(crate) fn include_consequences(original: &Plan, redo: &mut BTreeSet<u32>) {
+    // Without its destination folder the job tried nothing else, and said so once.
+    let makes = |&&index: &&u32| {
+        let step = original.steps.get(index as usize);
+        step.is_some_and(|step| original.makes_destination(step))
+    };
+    if let Some(&first) = redo.iter().find(makes) {
+        redo.extend(first..original.steps.len() as u32);
+    }
+
     // A move into the trash that came to nothing takes its `.trashinfo`
     // away again, so repeating it starts with that (writing one that is
     // still there does nothing).
@@ -379,7 +388,8 @@ pub(crate) fn rebuild_subset(
         .with_renamed(renamed)
         // Identities kept: a re-run right after the guard refused a
         // swapped root must not record the swapped-in folder as the root.
-        .with_roots(original.roots.clone());
+        .with_roots(original.roots.clone())
+        .with_first_made(original.makes_first.clone());
     plan.claimed = claimed;
     plan
 }

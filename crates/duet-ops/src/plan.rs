@@ -187,6 +187,11 @@ pub struct Plan {
     /// path as they did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<JobRoot>,
+    /// The destination folder, if it was not there when the job was planned: the
+    /// first steps make it and what is missing above it. If one of them fails,
+    /// nothing else is tried, and a re-run does all of it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub makes_first: Option<VPath>,
     /// In a resumed move, how the sources and copies looked just before
     /// they were found to be the same: the job need not read them again if
     /// they still look so. Never written to a journal, since another resume
@@ -393,8 +398,21 @@ impl Plan {
             claimed: Vec::new(),
             landed: Vec::new(),
             roots: Vec::new(),
+            makes_first: None,
             looks: Default::default(),
         }
+    }
+
+    pub(crate) fn with_first_made(mut self, destination: Option<VPath>) -> Self {
+        self.makes_first = destination;
+        self
+    }
+
+    /// Whether `step` makes the destination folder, or one above it.
+    pub(crate) fn makes_destination(&self, step: &Step) -> bool {
+        let destination = self.makes_first.as_ref();
+        matches!(step, Step::CreateDir { dest, .. }
+            if destination.is_some_and(|destination| is_within(destination, dest)))
     }
 
     /// The same plan, with `roots` (see [`Plan::roots`]).

@@ -112,6 +112,7 @@ use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
+use crate::destination::Destination;
 use crate::plan::{Plan, PlanOptions, SameNameRename};
 use crate::step::{Step, VerifyAlgorithm};
 
@@ -178,6 +179,12 @@ pub enum PlannerError {
         source: Box<VPath>,
         dest: Box<VPath>,
     },
+    /// The folder `folder` is to go to `dest`, which is that folder or in it
+    /// (`crate::destination`).
+    IntoItself {
+        folder: Box<VPath>,
+        dest: Box<VPath>,
+    },
 }
 
 /// Refuses to plan `source` onto `dest` when both name the same inode --
@@ -234,7 +241,7 @@ pub(crate) async fn refuse_same_file(
 /// Whether `a` and `b` describe the same inode. `None`: a number is missing
 /// (some FUSE drivers, a backend that reports none), and nothing says that
 /// they do not.
-fn same_inode(a: &Metadata, b: &Metadata) -> Option<bool> {
+pub(crate) fn same_inode(a: &Metadata, b: &Metadata) -> Option<bool> {
     let same = |a: Option<u64>, b: Option<u64>| Some(a? == b?);
     match (same(a.dev, b.dev), same(a.ino, b.ino)) {
         (Some(false), _) => Some(false),
@@ -276,11 +283,13 @@ pub(crate) struct TopLevel {
 ///   source's *own* name first, exactly as before renaming existed: a
 ///   source that already sits in `dest_dir` refuses the plan rather than
 ///   being renamed, so no destination of the job is ever one of its
-///   sources.
+///   sources. So does a folder that would go into itself
+///   ([`Destination::refuse_into_itself`]).
 pub(crate) async fn top_level_destinations(
     fs: &dyn FileSystem,
     sources: &[VPath],
     dest_dir: &VPath,
+    destination: &Destination,
     verb: &str,
     cancel: &CancelToken,
 ) -> Result<(Vec<TopLevel>, Vec<SameNameRename>), PlannerError> {
@@ -311,6 +320,7 @@ pub(crate) async fn top_level_destinations(
             .map_err(|_| PlannerError::NoFileName(source.clone()))?;
         let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
         refuse_same_file(fs, source, &meta, &requested).await?;
+        destination.refuse_into_itself(fs, source, &meta).await?;
         let keeps_own_name = !taken.contains(name);
         let dest = if taken.insert(name.to_string()) {
             requested
@@ -634,8 +644,9 @@ pub async fn plan_copy(
     // Nothing writes into another mount yet, and a job that cannot run
     // should not be journalled. This line goes when something does (B10).
     duet_vfs::local::local_path(dest_dir).map_err(PlannerError::Vfs)?;
+    let destination = Destination::new(fs, dest_dir).await?;
 
-    let mut steps = Vec::new();
+    let mut steps = destination.steps();
     let mut queue: VecDeque<PendingDir> = VecDeque::new();
     // T-5.1.6: every entry's own `SetMeta` is deferred to the very end of
     // the plan -- see `DeferredMeta`'s own doc comment for why.
@@ -661,12 +672,12 @@ pub async fn plan_copy(
     // The folders this job works in and their devices, so the executor
     // can stop it if one is unmounted underneath it (`crate::anchor`).
     let mut anchors = AnchorBuilder::default();
-    anchors.destination(fs, dest_dir).await;
+    anchors.destination(fs, &destination.there).await;
 
     // Every top-level item's destination, with items of the same name
     // renamed apart (module doc comment, "Items with the same name").
     let (top_level, renamed) =
-        top_level_destinations(fs, sources, dest_dir, "copied", cancel).await?;
+        top_level_destinations(fs, sources, dest_dir, &destination, "copied", cancel).await?;
     for TopLevel {
         source,
         dest,
@@ -849,7 +860,8 @@ pub async fn plan_copy(
 
     Ok(Plan::new(steps, options)
         .with_anchors(anchors.finish())
-        .with_roots(crate::plan::roots_of(sources, Some(dest_dir)))
+        .with_roots(crate::plan::roots_of(sources, Some(&destination.there)))
+        .with_first_made(destination.makes_first())
         .with_renamed(renamed)
         .with_recorded_roots(fs)
         .await)

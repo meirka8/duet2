@@ -43,6 +43,8 @@
 //!   it, and nothing lands on the filesystem underneath the mount point.
 //! - [`linked_folder`] -- moves into and trashing from folders reached
 //!   through a symbolic link, to the same and to another drive.
+//! - [`destinations`] -- a folder that would go into itself, a destination
+//!   below a file, and a new name for a copy that is taken as well.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.
 //!
@@ -51,6 +53,7 @@
 
 mod checklist;
 mod conflicts;
+mod destinations;
 mod drive_trash;
 mod enospc;
 mod faults;

@@ -97,6 +97,7 @@ use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
+use crate::destination::Destination;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{
     CancelToken, Carry, HardlinkGraph, PlannerError, TopLevel, metadata_to_patch, non_regular_step,
@@ -172,17 +173,12 @@ pub async fn plan_move(
     options: PlanOptions,
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
-    let mut steps: Vec<Step> = Vec::new();
-    // Of the folder itself: a link to it can be on another drive.
-    let dest_dev = fs
-        .stat(dest_dir, true)
-        .await
-        .map_err(PlannerError::Vfs)?
-        .dev;
+    let destination = Destination::new(fs, dest_dir).await?;
+    let mut steps = destination.steps();
     // The folders this job works in and their devices, so the executor
     // can stop it if one is unmounted underneath it (`crate::anchor`).
     let mut anchors = AnchorBuilder::default();
-    anchors.destination(fs, dest_dir).await;
+    anchors.destination(fs, &destination.there).await;
 
     // Phase 1: same-device vs cross-device, per top-level source.
     let mut cross_device: Vec<CrossDeviceEntry> = Vec::new();
@@ -190,7 +186,9 @@ pub async fn plan_move(
     // planned for them -- see `crate::planner`'s "Items with the same
     // name": a move of `a/mod.rs` and `b/mod.rs` must not end with one file.
     let (top_level, renamed) =
-        top_level_destinations(fs, sources, dest_dir, "moved", cancel).await?;
+        top_level_destinations(fs, sources, dest_dir, &destination, "moved", cancel).await?;
+    // Of the folder itself: a link to it can be on another drive.
+    let dest_dev = destination.dev;
     for TopLevel {
         source,
         dest,
@@ -491,7 +489,8 @@ pub async fn plan_move(
 
     Ok(Plan::new(steps, options)
         .with_anchors(anchors.finish())
-        .with_roots(crate::plan::roots_of(sources, Some(dest_dir)))
+        .with_roots(crate::plan::roots_of(sources, Some(&destination.there)))
+        .with_first_made(destination.makes_first())
         .with_renamed(renamed)
         .with_recorded_roots(fs)
         .await)
