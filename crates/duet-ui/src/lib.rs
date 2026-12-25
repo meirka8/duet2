@@ -28,6 +28,7 @@ mod copy_move_dialog;
 mod delete_dialog;
 mod dialog_job;
 mod drive_menu;
+mod entry_key;
 pub mod file_table;
 mod flat_source;
 mod function_bar;

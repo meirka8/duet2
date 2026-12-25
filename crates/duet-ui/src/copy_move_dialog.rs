@@ -744,6 +744,8 @@ pub(crate) fn complete_against_model(
 ) -> Option<String> {
     let mut matches = model
         .ordered_names()
+        // As text, a name that is not valid UTF-8 leads to another folder.
+        .filter(|(id, _)| !model.entries().flags(*id).name_lossy())
         .filter(|(_, name)| name.starts_with(prefix));
     let (id, name) = matches.next()?;
     if matches.next().is_some() {
@@ -967,5 +969,26 @@ mod tests {
             complete_against_model(&model, Path::new("/home/user"), "do"),
             None
         );
+    }
+
+    #[test]
+    fn tab_completes_no_name_that_is_not_valid_text() {
+        for broken_first in [true, false] {
+            let mut model = DirectoryModel::new();
+            for lossy in [broken_first, !broken_first] {
+                let mut meta = meta(Kind::Directory, 0);
+                meta.name_is_lossy = lossy;
+                model.entries_mut().push("x\u{FFFD}y", &meta);
+            }
+            model.sort_by(duet_index::SortColumn::Name, true);
+            let completed = complete_against_model(&model, Path::new("/t"), "x");
+            assert_eq!(completed.as_deref(), Some("/t/x\u{FFFD}y/"));
+        }
+        let mut model = DirectoryModel::new();
+        let mut meta = meta(Kind::Directory, 0);
+        meta.name_is_lossy = true;
+        model.entries_mut().push("x\u{FFFD}y", &meta);
+        model.sort_by(duet_index::SortColumn::Name, true);
+        assert_eq!(complete_against_model(&model, Path::new("/t"), "x"), None);
     }
 }
