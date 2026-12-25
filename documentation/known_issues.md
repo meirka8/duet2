@@ -1680,7 +1680,9 @@ compared. The panel uses the same rule. What is left:
   so one with the old one's modification time (`cp -a`) passes for it, and so
   does any on a drive that makes the number from the path (rclone).
 - What the user was asked about again and confirmed goes even if it is being
-  written to, so that no file is refused for ever. Without a time of creation
+  written to. One that a program keeps replacing by a new file is asked about
+  each time, on a drive that keeps times of creation; stop the program first.
+  Without a time of creation
   that takes a second Enter, after which another replacement under the same
   inode number passes as well; on FAT, exFAT and FUSE, any without a time of
   creation, or with the same one.
