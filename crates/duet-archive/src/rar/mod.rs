@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
-//! RAR archives (T-6.1.5, read only): the headers. Not a format of the
-//! registry yet: opening members comes next.
+//! RAR archives (T-6.1.5, read only): the headers, and [`RarFormat`] over
+//! them for members that are stored. Not in the registry yet: the packed
+//! ones, which is most, come next.
 //!
-//! Two unrelated layouts share the name: that of RAR 1.5 to 4 ([`v4`]) and
-//! that of RAR 5 and later ([`v5`]). Both are a chain of blocks, each a
+//! Two unrelated layouts share the name: that of RAR 1.5 to 4 (`v4`) and
+//! that of RAR 5 and later (`v5`). Both are a chain of blocks, each a
 //! header followed by its data; there is no directory, so reading the
 //! table of contents walks the whole chain, skipping the data.
 //!
@@ -17,9 +18,10 @@
 //! Every header is checked against its checksum, read only as far as its
 //! own length, and followed by the next one strictly later in the file.
 //! Headers are at most 2 MiB; members, bytes of names and declared sizes
-//! are capped by [`ArchiveLimits`]. Data that runs past the end of the
+//! are capped by [`ArchiveLimits`], dictionaries by [`MAX_DICTIONARY`]. Data that runs past the end of the
 //! file, and any header that contradicts itself, refuses the archive.
 
+mod format;
 mod v4;
 mod v5;
 
@@ -28,7 +30,8 @@ use std::io::{Read, Seek, SeekFrom};
 use duet_types::{ErrorKind, Result, Timestamp, VfsError};
 use duet_vfs::mount::BlockingSource;
 
-use crate::limits::ArchiveLimits;
+use crate::limits::{ArchiveLimits, ratio_exceeded};
+pub use format::{EXTENSIONS, RarData, RarFormat};
 
 pub const MAGIC_V4: &[u8] = b"Rar!\x1a\x07\x00";
 pub const MAGIC_V5: &[u8] = b"Rar!\x1a\x07\x01\x00";
@@ -113,6 +116,24 @@ pub enum Method {
         /// Bytes an unpacker needs to look back.
         dictionary: u64,
     },
+    /// By a version of RAR this does not know.
+    Unknown,
+    /// With a dictionary of so many bytes, more than [`MAX_DICTIONARY`].
+    TooLarge(u64),
+}
+
+/// The largest dictionary a member may ask an unpacker for. RAR 5 can write
+/// up to 4 GiB, RAR 7 more.
+pub const MAX_DICTIONARY: u64 = 1 << 30;
+
+impl Method {
+    fn packed(solid: bool, dictionary: u64) -> Method {
+        if dictionary > MAX_DICTIONARY {
+            Method::TooLarge(dictionary)
+        } else {
+            Method::Packed { solid, dictionary }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +142,9 @@ pub struct Member {
     /// components. Not checked in any way: that is `MemberPath`'s.
     pub name: Vec<u8>,
     pub kind: Kind,
+    /// An older version of a file, kept beside the newer ones: which. The
+    /// name ends in `;` and this. 0 if the archive does not say.
+    pub version: Option<u64>,
     /// Where its data is, and how much.
     pub data_at: u64,
     pub packed: u64,
@@ -152,7 +176,7 @@ fn cut() -> Box<VfsError> {
 }
 
 /// Reads the headers of the archive of `size` bytes in `input`. Blocking,
-/// one small read per member. `cancelled` is asked every so often.
+/// at most two small reads per block, fewer where files are small. `cancelled` is asked every so often.
 pub fn read<R: Read + Seek>(
     input: &mut R,
     size: u64,
@@ -161,11 +185,15 @@ pub fn read<R: Read + Seek>(
 ) -> Result<Headers> {
     let mut chain = Chain {
         input,
+        window: Vec::new(),
+        window_at: 0,
         size,
         limits,
         cancelled,
         blocks: 0,
         names: 0,
+        total: 0,
+        run: (0, 0),
     };
     let mut magic = [0u8; 8];
     let have = size.min(8) as usize;
@@ -183,14 +211,26 @@ pub fn read<R: Read + Seek>(
     }
 }
 
+/// Bytes read at once while walking the headers: most are small and, where
+/// the files are too, close together.
+const WINDOW: usize = 4096;
+
 /// The blocks of an archive, read one after another.
 struct Chain<'a, R> {
     input: &'a mut R,
+    /// The last [`WINDOW`] read, and where it is from.
+    window: Vec<u8>,
+    window_at: u64,
     size: u64,
     limits: &'a ArchiveLimits,
     cancelled: &'a dyn Fn() -> Result<()>,
     blocks: u64,
     names: u64,
+    /// The sizes declared so far.
+    total: u64,
+    /// Those of the packed members that build on each other, and what they
+    /// take in the archive.
+    run: (u64, u64),
 }
 
 impl<R: Read + Seek> Chain<'_, R> {
@@ -202,11 +242,33 @@ impl<R: Read + Seek> Chain<'_, R> {
         {
             return Err(cut());
         }
-        let read = self
-            .input
+        if out.len() >= WINDOW {
+            return self.fill(at, out);
+        }
+        let held = |c: &Self| {
+            let from = usize::try_from(at.checked_sub(c.window_at)?).ok()?;
+            Some(from..from + out.len()).filter(|r| r.end <= c.window.len())
+        };
+        let range = match held(self) {
+            Some(range) => range,
+            None => {
+                let mut window = std::mem::take(&mut self.window);
+                window.resize((self.size - at).min(WINDOW as u64) as usize, 0);
+                // Kept only if it was filled.
+                self.fill(at, &mut window)?;
+                (self.window, self.window_at) = (window, at);
+                0..out.len()
+            }
+        };
+        out.copy_from_slice(&self.window[range]);
+        Ok(())
+    }
+
+    fn fill(&mut self, at: u64, out: &mut [u8]) -> Result<()> {
+        self.input
             .seek(SeekFrom::Start(at))
-            .and_then(|_| self.input.read_exact(out));
-        read.map_err(BlockingSource::io_error)
+            .and_then(|_| self.input.read_exact(out))
+            .map_err(BlockingSource::io_error)
     }
 
     /// Counts a block, wanted or not.
@@ -238,6 +300,23 @@ impl<R: Read + Seek> Chain<'_, R> {
             && m.size.is_some_and(|s| s != m.packed)
         {
             return Err(damaged("sizes disagree"));
+        }
+        let size = m.size.unwrap_or(0);
+        self.total = self.total.saturating_add(size);
+        if self.total > self.limits.max_total_size {
+            return Err(self.limits.over_total_size());
+        }
+        // A copy of an earlier file takes next to nothing in a solid
+        // archive, so there it is all of them together that count.
+        if matches!(m.kind, Kind::File | Kind::Symlink(None)) && m.method != Method::Stored {
+            if !matches!(m.method, Method::Packed { solid: true, .. }) {
+                self.run = (0, 0);
+            }
+            self.run.0 = self.run.0.saturating_add(size);
+            self.run.1 = self.run.1.saturating_add(m.packed);
+            if ratio_exceeded(self.limits, self.run.0, self.run.1) {
+                return Err(self.limits.over_ratio());
+            }
         }
         let target = match &m.kind {
             Kind::Symlink(Some(t)) | Kind::SameAs(t) => t.len(),

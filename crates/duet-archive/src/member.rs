@@ -115,6 +115,9 @@ pub enum RejectReason {
     /// An update archive's note that a file is to be deleted (a 7z
     /// "anti-item").
     DeleteMarker,
+    /// The archive does not say how large the file is, and it takes
+    /// unpacking to find out.
+    UnknownSize,
 }
 
 impl fmt::Display for RejectReason {
@@ -150,6 +153,7 @@ impl fmt::Display for RejectReason {
             RejectReason::DeleteMarker => {
                 f.write_str("it marks a file to be deleted and has no contents")
             }
+            RejectReason::UnknownSize => f.write_str("the archive does not say how large it is"),
         }
     }
 }

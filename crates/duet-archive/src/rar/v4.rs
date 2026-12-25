@@ -59,6 +59,7 @@ pub(super) fn read<R: Read + Seek>(chain: &mut Chain<'_, R>) -> Result<Headers> 
         let mut data = 0;
         let mut found = None;
         match kind {
+            MAIN if main => return Err(damaged("it begins twice")),
             MAIN => {
                 // Of no use, but part of what the checksum covers.
                 f.bytes(6)?;
@@ -128,6 +129,14 @@ fn member(f: &mut Fields<'_>, flags: u16, data_at: u64) -> Result<Member> {
     } else {
         name.to_vec()
     };
+    // `name;3`. (Unverified on an archive RAR made.)
+    let old = (flags & 0x800 != 0).then(|| {
+        let number = name.rsplit(|&b| b == b';').next().unwrap_or_default();
+        std::str::from_utf8(number)
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    });
     let salt = if flags & 0x400 != 0 {
         Some(f.array()?)
     } else {
@@ -152,16 +161,16 @@ fn member(f: &mut Fields<'_>, flags: u16, data_at: u64) -> Result<Member> {
             .map(|b| if b == b'\\' { b'/' } else { b })
             .collect(),
         kind: if dir { Kind::Dir } else { kind_of(mode) },
+        version: old,
         data_at,
         packed,
         size: (!unknown).then_some(size),
-        method: if method == 0x30 {
-            Method::Stored
-        } else {
-            Method::Packed {
-                solid: flags & 0x10 != 0,
-                dictionary: (64 << 10) << window.min(6),
+        method: match method {
+            0x30 => Method::Stored,
+            0x31..=0x35 if (13..=36).contains(&version) => {
+                Method::packed(flags & 0x10 != 0, (64 << 10) << window.min(6))
             }
+            _ => Method::Unknown,
         },
         crc: Some(crc),
         blake2: None,

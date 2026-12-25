@@ -66,12 +66,16 @@ pub(super) fn read<R: Read + Seek>(chain: &mut Chain<'_, R>) -> Result<Headers> 
         let mut own = Fields { left: own };
         at = chain.skip(data_at, data)?;
         match kind {
+            MAIN if main => return Err(damaged("it begins twice")),
             MAIN => {
                 let archive = own.number()?;
                 headers.volume = archive & 0x01 != 0;
                 headers.solid = archive & 0x04 != 0;
                 main = true;
             }
+            // Before anything else, or it would hide what follows from us
+            // and not from others.
+            LOCK if main => return Err(damaged("its encryption starts in the middle")),
             LOCK => {
                 headers.locked = Some(lock(&mut own, data_at)?);
                 return Ok(headers);
@@ -195,6 +199,7 @@ fn member(
         } else {
             kind_of(mode)
         },
+        version: None,
         data_at,
         packed,
         size: (flags & 0x08 == 0).then_some(size),
@@ -214,10 +219,17 @@ fn member(
         };
         record(&mut r, &mut m)?;
     }
+    // RAR 4 has it in the name already.
+    if let Some(n) = m.version {
+        m.name.extend(format!(";{n}").bytes());
+    }
     Ok(m)
 }
 
 fn method(packing: u64) -> Method {
+    if packing & 0x3f > 1 || (packing >> 7) & 7 > 5 {
+        return Method::Unknown;
+    }
     if (packing >> 7) & 7 == 0 {
         return Method::Stored;
     }
@@ -229,10 +241,7 @@ fn method(packing: u64) -> Method {
         ((packing >> 10) & 0x1f, (packing >> 15) & 0x1f)
     };
     let base = (128u64 << 10) << power;
-    Method::Packed {
-        solid: packing & 0x40 != 0,
-        dictionary: base + base / 32 * parts,
-    }
+    Method::packed(packing & 0x40 != 0, base + base / 32 * parts)
 }
 
 /// One record of a member's extra area.
@@ -276,6 +285,11 @@ fn record(r: &mut Fields<'_>, m: &mut Member) -> Result<()> {
                 windows_time(r.u64()?)
             };
         }
+        // An older version of the file; 0 would be none.
+        4 => {
+            let _flags = r.number()?;
+            m.version = Some(r.number()?).filter(|&n| n != 0);
+        }
         // Links.
         5 => {
             let kind = r.number()?;
@@ -290,7 +304,7 @@ fn record(r: &mut Fields<'_>, m: &mut Member) -> Result<()> {
                 _ => Kind::Special,
             };
         }
-        // Versions, owners, and what is not known.
+        // Owners, and what is not known.
         _ => {}
     }
     Ok(())

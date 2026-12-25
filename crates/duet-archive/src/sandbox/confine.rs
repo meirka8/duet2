@@ -5,11 +5,13 @@
 //! descriptors and limits, Landlock (which files), and seccomp (which
 //! system calls). Landlock is asked for its first version only (Linux
 //! 5.13); what that version leaves open (truncating, connecting, signals,
-//! devices) the list of system calls closes, on every kernel. Newer
-//! versions close it once more.
+//! devices) the list of system calls is there to close. Newer versions close
+//! it once more, so on a new kernel most tests cannot tell the two apart.
+//! **Tried on Linux 6.18 only**: that the list alone is enough on the older
+//! ones is reasoned, not proven.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, PipeWriter};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::Path;
 
@@ -17,7 +19,7 @@ use landlock::{
     ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
     RulesetAttr, RulesetCreatedAttr, Scope,
 };
-use rustix::process::{Resource, Rlimit, Signal};
+use rustix::process::Signal;
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule, TargetArch,
@@ -48,9 +50,12 @@ pub(super) struct Confinement {
     calls: BpfProgram,
     /// Descriptors the program keeps, besides the standard streams.
     keep: Vec<RawFd>,
-    limits: [(Resource, u64); 5],
+    limits: [(libc::__rlimit_resource_t, u64); 5],
     /// Duet's process id.
     parent: u32,
+    /// Where [`Confinement::enter`] says that it failed: the standard
+    /// library passes on the error, but not whose it is.
+    failed: PipeWriter,
 }
 
 fn no_sandbox(e: impl std::fmt::Display) -> StartError {
@@ -58,46 +63,77 @@ fn no_sandbox(e: impl std::fmt::Display) -> StartError {
     StartError::NoSandbox
 }
 
+/// What the kernel is short of at the moment says nothing about whether it
+/// can confine programs.
+fn short(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
+    )
+}
+
+/// The system's error in `e`, which wraps it any number of times.
+fn cause<'a>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a io::Error> {
+    std::iter::successors(Some(e), |e| e.source()).find_map(|e| e.downcast_ref())
+}
+
+fn failed(e: impl std::error::Error + 'static) -> StartError {
+    match cause(&e) {
+        Some(io) if short(io) => StartError::Io(io::Error::new(io.kind(), e.to_string())),
+        _ => no_sandbox(e),
+    }
+}
+
+/// What it means that [`Confinement::enter`] failed with `e`.
+pub(super) fn not_entered(e: io::Error) -> StartError {
+    failed(e)
+}
+
 impl Confinement {
-    /// `programs` may be executed, `files` read.
+    /// `programs` may be executed, `files` read. A byte in the pipe
+    /// `failed` tells that the child could not be confined.
     pub(super) fn new(
         programs: &[&Path],
         files: &[BorrowedFd<'_>],
         limits: &Limits,
+        failed_in_child: PipeWriter,
     ) -> Result<Confinement, StartError> {
         let mut rules = Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(AccessFs::from_all(ABI::V1))
-            .map_err(no_sandbox)?
+            .map_err(failed)?
             // The rest is a second lock, see above.
             .set_compatibility(CompatLevel::BestEffort)
             .handle_access(AccessFs::from_all(ABI::V5))
             .and_then(|r| r.handle_access(AccessNet::from_all(ABI::V4)))
             .and_then(|r| r.scope(Scope::from_all(ABI::V6)))
             .and_then(|r| r.create())
-            .map_err(no_sandbox)?
+            .map_err(failed)?
             .set_compatibility(CompatLevel::HardRequirement);
         let stores = STORES
             .iter()
             .filter(|s| programs.iter().any(|p| p.starts_with(s)));
         for dir in LIBRARIES.iter().chain(stores) {
-            // Not there: nothing to allow.
-            if let Ok(fd) = PathFd::new(dir) {
-                rules = rules
-                    .add_rule(PathBeneath::new(fd, AccessFs::ReadFile))
-                    .map_err(no_sandbox)?;
-            }
+            let fd = match PathFd::new(dir) {
+                Ok(fd) => fd,
+                Err(e) if cause(&e).is_some_and(short) => return Err(failed(e)),
+                // Not there: nothing to allow.
+                Err(_) => continue,
+            };
+            rules = rules
+                .add_rule(PathBeneath::new(fd, AccessFs::ReadFile))
+                .map_err(failed)?;
         }
         for program in programs {
             let fd = PathFd::new(program).map_err(|e| io::Error::other(e.to_string()))?;
             rules = rules
                 .add_rule(PathBeneath::new(fd, AccessFs::ReadFile | AccessFs::Execute))
-                .map_err(no_sandbox)?;
+                .map_err(failed)?;
         }
         for file in files {
             rules = rules
                 .add_rule(PathBeneath::new(file, AccessFs::ReadFile))
-                .map_err(no_sandbox)?;
+                .map_err(failed)?;
         }
         let rules: Option<OwnedFd> = rules.into();
         Ok(Confinement {
@@ -105,22 +141,30 @@ impl Confinement {
             calls: calls().map_err(no_sandbox)?,
             keep: files.iter().map(|f| f.as_raw_fd()).collect(),
             limits: [
-                (Resource::As, limits.memory),
-                (Resource::Cpu, limits.cpu.as_secs().max(1)),
+                (libc::RLIMIT_AS, limits.memory),
+                (libc::RLIMIT_CPU, limits.cpu.as_secs().max(1)),
                 // No core dump: it could hold decrypted data. 0 would stop
                 // the kernel from writing a file, but not from handing the
                 // dump to a program such as systemd-coredump; 1 stops both.
-                (Resource::Core, 1),
-                (Resource::Fsize, 0),
-                (Resource::Nofile, 64),
+                (libc::RLIMIT_CORE, 1),
+                (libc::RLIMIT_FSIZE, 0),
+                (libc::RLIMIT_NOFILE, 64),
             ],
             parent: std::process::id(),
+            failed: failed_in_child,
         })
     }
 
     /// Confines the calling process, which is about to become the program.
     /// Runs between fork and exec: system calls only.
     pub(super) fn enter(&self) -> io::Result<()> {
+        self.confine().inspect_err(|_| {
+            // Closed by the exec, if it had come to that.
+            let _ = rustix::io::write(&self.failed, &[1]);
+        })
+    }
+
+    fn confine(&self) -> io::Result<()> {
         // Before the check: a parent that ended in between is noticed.
         rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
         let parent = rustix::process::getppid().map(|p| p.as_raw_nonzero().get().cast_unsigned());
@@ -128,11 +172,24 @@ impl Confinement {
             return Err(io::Error::from_raw_os_error(libc::ESRCH));
         }
         for (resource, most) in self.limits {
-            let limit = Rlimit {
-                current: Some(most),
-                maximum: Some(most),
+            // Raising the hard limit Duet itself has is not allowed. Where
+            // that is 0 for core dumps, so is the program's: the kernel then
+            // writes no file but still offers the dump to a dump handler,
+            // and the ones in use (systemd's, apport) respect the 0.
+            // (`rustix`'s getter takes for granted that the call exists.)
+            let mut now = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
             };
-            rustix::process::setrlimit(resource, limit)?;
+            // SAFETY: a limit of this process, and room for it.
+            check(unsafe { libc::prlimit(0, resource, std::ptr::null(), &mut now) }.into())?;
+            let most = most.min(now.rlim_max);
+            let limit = libc::rlimit {
+                rlim_cur: most,
+                rlim_max: most,
+            };
+            // SAFETY: the same, the other way round.
+            check(unsafe { libc::prlimit(0, resource, &limit, std::ptr::null_mut()) }.into())?;
         }
         // Whatever Duet or a C library in it has open: closed by the exec.
         // (Not now: the standard library reports a failed exec through one.)
@@ -149,8 +206,10 @@ impl Confinement {
             // SAFETY: takes numbers only.
             check(unsafe { libc::fcntl(*fd, libc::F_SETFD, 0) }.into())?;
         }
+        // Variadic, and the kernel looks at whole registers.
+        let (yes, zero): (libc::c_ulong, libc::c_ulong) = (1, 0);
         // SAFETY: takes numbers only.
-        check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }.into())?;
+        check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, yes, zero, zero, zero) }.into())?;
         // SAFETY: a ruleset descriptor and no flags.
         check(unsafe {
             libc::syscall(
@@ -173,8 +232,14 @@ fn check(result: libc::c_long) -> io::Result<()> {
 }
 
 /// System calls the program may make with any arguments: memory, reading
-/// and writing what is open, opening (Landlock decides what), clocks,
-/// threads' upkeep, and the end.
+/// and writing what is open, clocks, what a C library sets up for its one
+/// thread, and the end.
+///
+/// No `clone`: a new thread would not have the death signal, so an `exec`
+/// from it would outlive Duet, and threads cost memory no limit here counts.
+/// Of the calls that look at files by name only `stat` in the forms C
+/// libraries use: `unrar` and `7z` do not open an archive without. Landlock
+/// has no say in it, so size and times of any file are to be had.
 const FREE: &[libc::c_long] = &[
     libc::SYS_brk,
     libc::SYS_mmap,
@@ -191,12 +256,8 @@ const FREE: &[libc::c_long] = &[
     libc::SYS_ppoll,
     libc::SYS_close,
     libc::SYS_dup,
-    libc::SYS_openat,
     libc::SYS_fstat,
     libc::SYS_newfstatat,
-    libc::SYS_statx,
-    libc::SYS_faccessat,
-    libc::SYS_readlinkat,
     libc::SYS_fadvise64,
     libc::SYS_execve,
     libc::SYS_exit,
@@ -230,18 +291,26 @@ const FREE: &[libc::c_long] = &[
 
 /// Older forms of the above that only x86-64 has.
 #[cfg(target_arch = "x86_64")]
-const FREE_HERE: &[libc::c_long] = &[
-    libc::SYS_open,
-    libc::SYS_poll,
-    libc::SYS_stat,
-    libc::SYS_lstat,
-    libc::SYS_access,
-    libc::SYS_readlink,
-    libc::SYS_time,
-    libc::SYS_arch_prctl,
-];
+const FREE_HERE: &[libc::c_long] = &[libc::SYS_poll, libc::SYS_time, libc::SYS_arch_prctl];
 #[cfg(not(target_arch = "x86_64"))]
 const FREE_HERE: &[libc::c_long] = &[];
+
+/// What may be asked for when opening: nothing that writes, creates or
+/// empties a file (before Linux 6.2 Landlock lets `O_RDONLY | O_TRUNC` pass
+/// as reading), and no flag this list does not know.
+const OPEN_FLAGS: libc::c_int = libc::O_RDONLY
+    | libc::O_CLOEXEC
+    | libc::O_NOCTTY
+    | libc::O_NONBLOCK
+    | libc::O_DIRECTORY
+    | libc::O_NOFOLLOW
+    | LARGE_FILE;
+
+/// `O_LARGEFILE` as the kernel has it (musl passes it; `libc` says 0).
+#[cfg(target_arch = "x86_64")]
+const LARGE_FILE: libc::c_int = 0o100_000;
+#[cfg(not(target_arch = "x86_64"))]
+const LARGE_FILE: libc::c_int = 0o400_000;
 
 /// The filter: everything not listed fails with `ENOSYS`, as on a kernel
 /// that does not have it, which C libraries are prepared for. (Killing the
@@ -257,16 +326,25 @@ fn calls() -> Result<BpfProgram, seccompiler::BackendError> {
     let equal = |arg: u8, value: u64| {
         SeccompCondition::new(arg, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, value)
     };
-    // Threads, not processes. `clone3` keeps its flags in memory, where a
-    // filter cannot see them: it is not listed, and C libraries use `clone`.
-    let thread = libc::CLONE_THREAD as u64;
-    let is_thread = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Qword,
-        SeccompCmpOp::MaskedEq(thread),
-        thread,
-    )?;
-    rules.insert(libc::SYS_clone, vec![SeccompRule::new(vec![is_thread])?]);
+    // Opening for reading. Landlock decides what.
+    let only_flags = |arg: u8| {
+        let others = u64::from(!OPEN_FLAGS.cast_unsigned());
+        SeccompCondition::new(
+            arg,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(others),
+            0,
+        )
+    };
+    rules.insert(
+        libc::SYS_openat,
+        vec![SeccompRule::new(vec![only_flags(2)?])?],
+    );
+    #[cfg(target_arch = "x86_64")]
+    rules.insert(
+        libc::SYS_open,
+        vec![SeccompRule::new(vec![only_flags(1)?])?],
+    );
     // Its own limits, to look at: not another process's, nor new ones.
     rules.insert(
         libc::SYS_prlimit64,

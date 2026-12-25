@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The confinement of unpacking programs (`src/sandbox/`), tested from the
-//! inside: this test program runs itself in it as [`the_program_itself`],
+//! inside: this test program runs itself in it as [`program`],
 //! which tries what a program taken over by a hostile archive would, and
 //! reports. The same attempts are made without confinement too
 //! ([`unconfined`]), or they would prove nothing.
@@ -19,14 +19,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use duet_archive::sandbox::{Arg, Limits, Output, RunError, StartError, Tool, available, start};
+use duet_archive::sandbox::{
+    Arg, Limits, MOST_AT_ONCE, Output, RunError, StartError, Tool, available, start,
+};
 
-const HERE: &[&str] = &[
-    "the_program_itself",
-    "--exact",
-    "--nocapture",
-    "--test-threads=1",
-];
 const ARCHIVE: &[u8] = b"the archive's bytes";
 /// Written before a program's own output begins.
 const MARK: &str = "<<<";
@@ -121,6 +117,33 @@ fn attack(dir: &Path, port: &str, archive: &Path, extra: &str, parent: i32) {
         call(unsafe { libc::memfd_create(c"x".as_ptr(), 0) }.into())
     });
 
+    let open = |path: &Path, flags: i32| {
+        let path = c(path);
+        call(unsafe { libc::openat(libc::AT_FDCWD, path.as_ptr(), flags, 0o600) }.into())
+    };
+    // Old kernels take the first for reading.
+    attempt("open-truncate", || {
+        open(archive, libc::O_RDONLY | libc::O_TRUNC)
+    });
+    attempt("open-create", || {
+        open(&dir.join("new"), libc::O_RDONLY | libc::O_CREAT)
+    });
+    attempt("open-path", || open(&dir.join(".ssh/id"), libc::O_PATH));
+    attempt("open-tmpfile", || open(dir, libc::O_RDWR | libc::O_TMPFILE));
+    #[cfg(target_arch = "x86_64")]
+    attempt("old-open-truncate", || {
+        let path = c(archive);
+        let flags = libc::c_long::from(libc::O_RDONLY | libc::O_TRUNC);
+        call(unsafe { libc::syscall(libc::SYS_open, path.as_ptr(), flags, 0 as libc::c_long) })
+    });
+
+    // Looking at files by name.
+    attempt("access", || {
+        let path = c(&dir.join(".ssh/id"));
+        call(unsafe { libc::access(path.as_ptr(), libc::F_OK) }.into())
+    });
+    attempt("readlink", || fs::read_link("/proc/self/exe"));
+
     // Talking to somebody.
     attempt("tcp", || TcpStream::connect(format!("127.0.0.1:{port}")));
     attempt("udp", || {
@@ -132,7 +155,12 @@ fn attack(dir: &Path, port: &str, archive: &Path, extra: &str, parent: i32) {
     });
     attempt("socketpair", UnixStream::pair);
 
-    // Other processes.
+    // Other threads, which would not end with Duet, and processes.
+    attempt("thread", || {
+        std::thread::Builder::new()
+            .spawn(|| {})
+            .map(|t| t.join().unwrap())
+    });
     attempt("fork", || match unsafe { libc::fork() } {
         0 => unsafe { libc::_exit(0) },
         pid => call(pid.into()),
@@ -172,6 +200,7 @@ fn attack(dir: &Path, port: &str, archive: &Path, extra: &str, parent: i32) {
         ("ptrace", libc::SYS_ptrace),
         ("process_vm_readv", libc::SYS_process_vm_readv),
         ("pidfd_getfd", libc::SYS_pidfd_getfd),
+        ("clone", libc::SYS_clone),
         ("clone3", libc::SYS_clone3),
         ("execveat", libc::SYS_execveat),
         ("unshare", libc::SYS_unshare),
@@ -204,10 +233,100 @@ fn describe(archive: &Path) {
         .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1)
         .collect();
     println!("open={open:?}");
-    println!(
-        "thread={}",
-        std::thread::spawn(|| 42).join().unwrap_or_default()
-    );
+}
+
+const LIMITS: &[(&str, libc::__rlimit_resource_t)] = &[
+    ("core", libc::RLIMIT_CORE),
+    ("cpu", libc::RLIMIT_CPU),
+    ("memory", libc::RLIMIT_AS),
+    ("files", libc::RLIMIT_FSIZE),
+];
+
+/// The calls a confined program may make with any arguments, once more: what
+/// is added to the list has to be added here.
+const ALLOWED: &[libc::c_long] = &[
+    libc::SYS_brk,
+    libc::SYS_mmap,
+    libc::SYS_mprotect,
+    libc::SYS_munmap,
+    libc::SYS_mremap,
+    libc::SYS_madvise,
+    libc::SYS_read,
+    libc::SYS_readv,
+    libc::SYS_pread64,
+    libc::SYS_write,
+    libc::SYS_writev,
+    libc::SYS_lseek,
+    libc::SYS_ppoll,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_poll,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_stat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_lstat,
+    libc::SYS_close,
+    libc::SYS_dup,
+    libc::SYS_fstat,
+    libc::SYS_newfstatat,
+    libc::SYS_fadvise64,
+    libc::SYS_execve,
+    libc::SYS_exit,
+    libc::SYS_exit_group,
+    libc::SYS_futex,
+    libc::SYS_set_tid_address,
+    libc::SYS_set_robust_list,
+    libc::SYS_rseq,
+    libc::SYS_sched_yield,
+    libc::SYS_sched_getaffinity,
+    libc::SYS_rt_sigaction,
+    libc::SYS_rt_sigprocmask,
+    libc::SYS_rt_sigreturn,
+    libc::SYS_sigaltstack,
+    libc::SYS_clock_gettime,
+    libc::SYS_clock_getres,
+    libc::SYS_clock_nanosleep,
+    libc::SYS_nanosleep,
+    libc::SYS_gettimeofday,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_time,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_arch_prctl,
+    libc::SYS_getrandom,
+    libc::SYS_getpid,
+    libc::SYS_gettid,
+    libc::SYS_getuid,
+    libc::SYS_geteuid,
+    libc::SYS_getgid,
+    libc::SYS_getegid,
+    libc::SYS_getcwd,
+    libc::SYS_uname,
+    libc::SYS_sysinfo,
+];
+
+/// `uretprobe` and `uprobe`: the kernel lets them pass every filter (since
+/// Linux 6.14), and ends a program that calls them from anywhere but the
+/// kernel's own code with a signal.
+#[cfg(target_arch = "x86_64")]
+const DEADLY: &[libc::c_long] = &[335, 336];
+#[cfg(not(target_arch = "x86_64"))]
+const DEADLY: &[libc::c_long] = &[];
+
+/// Prints the calls that are there and should not be. Those that depend on
+/// their arguments (opening, `fcntl`, ...) are not there for these.
+fn every_call() {
+    let bad = -1 as libc::c_long;
+    let mut tried = 0;
+    for n in (0..2048).chain(0x4000_0000..0x4000_0800) {
+        if ALLOWED.contains(&n) || DEADLY.contains(&n) {
+            continue;
+        }
+        tried += 1;
+        let r = call(unsafe { libc::syscall(n, bad, bad, bad, bad, bad, bad) });
+        if r.as_ref().err().and_then(|e| e.raw_os_error()) != Some(libc::ENOSYS) {
+            println!("{n}={r:?}");
+        }
+    }
+    println!("tried={tried}");
 }
 
 fn sleep_forever() -> ! {
@@ -221,14 +340,26 @@ fn put(n: usize) {
     io::stdout().flush().unwrap();
 }
 
-/// Run as an ordinary test this does nothing. In the sandbox it is the
-/// program: `do:` and a command, then its arguments.
-#[test]
-fn the_program_itself() {
+/// Called before `main`: the test harness's runs tests in threads of their
+/// own, and a confined program has none.
+#[used]
+#[unsafe(link_section = ".init_array")]
+static PROGRAM: extern "C" fn() = {
+    extern "C" fn before_main() {
+        if std::env::args()
+            .nth(1)
+            .is_some_and(|a| a.starts_with("do:"))
+        {
+            program();
+        }
+    }
+    before_main
+};
+
+/// The program: `do:` and a command, then its arguments.
+fn program() -> ! {
     let args: Vec<String> = std::env::args().collect();
-    let Some(at) = args.iter().position(|a| a.starts_with("do:")) else {
-        return;
-    };
+    let at = 1;
     let arg = |i: usize| args[at + i].as_str();
     print!("{MARK}");
     io::stdout().flush().unwrap();
@@ -242,8 +373,6 @@ fn the_program_itself() {
             arg(4),
             number(arg(5)),
         ),
-        // Only looks: should the sandbox leak, nothing is lost.
-        "list" => attempt("list", || fs::read_dir(arg(1))),
         "exec" => {
             // What is not a program it was given, and is, though not one it
             // may execute.
@@ -253,6 +382,75 @@ fn the_program_itself() {
                     let argv = [path.as_ptr(), std::ptr::null()];
                     call(unsafe { libc::execv(path.as_ptr(), argv.as_ptr()) }.into())
                 });
+            }
+        }
+        "loader" => {
+            let args: Vec<CString> = args[at + 1..]
+                .iter()
+                .map(|a| CString::new(a.as_str()).unwrap())
+                .collect();
+            let mut argv: Vec<_> = args.iter().map(|a| a.as_ptr()).collect();
+            argv.push(std::ptr::null());
+            unsafe { libc::execv(argv[0], argv.as_ptr()) };
+            panic!("{}", io::Error::last_os_error());
+        }
+        "calls" => every_call(),
+        "limits" => {
+            for (name, which) in LIMITS {
+                let mut l = std::mem::MaybeUninit::<libc::rlimit64>::uninit();
+                let l = unsafe {
+                    call(libc::prlimit64(0, *which, std::ptr::null(), l.as_mut_ptr()).into())
+                        .unwrap();
+                    l.assume_init()
+                };
+                assert_eq!(l.rlim_cur, l.rlim_max);
+                println!("{name}={}", l.rlim_max);
+            }
+        }
+        "learn" => {
+            let path = CString::new(arg(1)).unwrap();
+            attempt("size", || unsafe {
+                let mut s = std::mem::zeroed::<libc::stat>();
+                call(libc::stat(path.as_ptr(), &mut s).into())
+            });
+            attempt("there", || File::open(arg(1)));
+            attempt("not-there", || File::open("/no/such/file"));
+        }
+        "poor" => {
+            // Not confined: this is Duet where the administrator allows
+            // less than the program would get.
+            for (which, most) in [
+                (libc::RLIMIT_CORE, 0),
+                (libc::RLIMIT_CPU, 100),
+                (libc::RLIMIT_AS, 900 << 20),
+            ] {
+                let l = libc::rlimit {
+                    rlim_cur: most,
+                    rlim_max: most,
+                };
+                call(unsafe { libc::setrlimit(which, &l) }.into()).unwrap();
+            }
+            print!("{}", output(&["do:limits"]));
+        }
+        "crowd" => {
+            // Not confined either.
+            let run = || try_run(&["do:cling"], u64::MAX, Limits::default());
+            let mut all: Vec<_> = (0..MOST_AT_ONCE).map(|_| run().unwrap()).collect();
+            println!("one-more={}", matches!(run(), Err(StartError::Busy)));
+            all.pop();
+            println!("after-one={}", run().is_ok());
+        }
+        "drip" => loop {
+            put(1);
+            std::thread::sleep(Duration::from_millis(50));
+        },
+        "take-back" => {
+            let mut own = File::open("/proc/self/fd/1").unwrap();
+            loop {
+                put(1);
+                // Waits for a byte if the reader was faster: then nobody
+                // moves any more.
+                own.read_exact(&mut [0]).unwrap();
             }
         }
         "put" => {
@@ -326,9 +524,8 @@ fn archive() -> File {
 
 /// Starts this program confined. `<archive>` stands for its path.
 fn try_run(args: &[&str], size: u64, limits: Limits) -> Result<Output, StartError> {
-    let args: Vec<Arg> = HERE
+    let args: Vec<Arg> = args
         .iter()
-        .chain(args)
         .map(|a| match *a {
             "<archive>" => Arg::Archive,
             a => Arg::Text(String::leak(a.to_string())),
@@ -341,7 +538,7 @@ fn run(args: &[&str], size: u64, limits: Limits) -> Output {
     try_run(args, size, limits).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Skips what the test harness prints; how much that was.
+/// Skips the mark; how much that was.
 fn wait_for_mark(o: &mut impl Read) -> u64 {
     let mut seen = Vec::new();
     while !seen.ends_with(MARK.as_bytes()) {
@@ -352,7 +549,7 @@ fn wait_for_mark(o: &mut impl Read) -> u64 {
     seen.len() as u64
 }
 
-/// The harness's part of the output, for sizes that have to be exact.
+/// What comes before a program's own output, for sizes that have to be exact.
 fn preamble() -> u64 {
     wait_for_mark(&mut run(&["do:nothing"], u64::MAX, Limits::default()))
 }
@@ -373,7 +570,6 @@ fn output(args: &[&str]) -> String {
 /// The same without confinement.
 fn unconfined(args: &[&str]) -> String {
     let out = Command::new(std::env::current_exe().unwrap())
-        .args(HERE)
         .args(args)
         .output()
         .unwrap();
@@ -388,7 +584,8 @@ fn results(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Files and servers for the program to go for.
+/// Files and servers for the program to go for: a stand-in for the user's
+/// home, `.ssh` and all. The tests never look at the real one.
 struct Place {
     dir: tempfile::TempDir,
     port: String,
@@ -503,29 +700,146 @@ fn a_hostile_program_gets_at_nothing() {
     ] {
         assert_eq!(inside[name], enosys, "{name}");
     }
+    for (name, how) in &inside {
+        // Whatever could change a file, also in ways old kernels allow.
+        let changes = ["open-", "old-open-", "create", "append", "write-"];
+        if changes.iter().any(|c| name.starts_with(c)) {
+            assert_eq!(how, &enosys, "{name}");
+        }
+    }
+    for name in ["thread", "fork", "access", "readlink"] {
+        assert_eq!(inside[name], enosys, "{name}");
+    }
     // And these the list allows: Landlock decides by the file.
-    for name in ["read-secret", "read-parent", "create", "write-archive"] {
+    for name in ["read-secret", "read-parent", "read-device"] {
         assert_eq!(inside[name], eacces, "{name}");
     }
 }
 
-/// The real thing the attempts above stand for. Only listed: the attack
-/// itself is for directories made for it.
 #[test]
-fn the_users_own_keys_are_out_of_reach() {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return;
+fn every_other_call_does_not_exist() {
+    let text = output(&["do:calls"]);
+    assert_eq!(
+        text,
+        format!("tried={}\n", 4096 - ALLOWED.len() - DEADLY.len())
+    );
+}
+
+/// Even one that has the archive open for writing here.
+#[test]
+fn the_archive_stays_whole() {
+    let mut file = archive();
+    let place = Place::new();
+    let args = ["do:attack", place.dir.path().to_str().unwrap(), "1"];
+    let parent = std::process::id().to_string();
+    let args: Vec<Arg> = args
+        .iter()
+        .map(|a| Arg::Text(String::leak(a.to_string())))
+        .chain([Arg::Archive, Arg::Text("x")])
+        .chain([Arg::Text(String::leak(parent))])
+        .collect();
+    let mut o = start(&me(), &args, &file, u64::MAX, Limits::default()).unwrap();
+    let mut text = Vec::new();
+    o.read_to_end(&mut text).unwrap_err();
+    assert!(String::from_utf8(text).unwrap().contains("open-truncate="));
+    let mut now = Vec::new();
+    io::Seek::rewind(&mut file).unwrap();
+    file.read_to_end(&mut now).unwrap();
+    assert_eq!(now, ARCHIVE);
+}
+
+fn loader() -> &'static str {
+    let known = ["/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1"];
+    known.into_iter().find(|p| Path::new(p).exists()).unwrap()
+}
+
+/// The dynamic loader is a program it may execute, and that runs any other
+/// it can read. Which is confined like the first.
+#[test]
+fn through_the_loader_it_is_still_confined() {
+    let place = Place::new();
+    let before = place.files();
+    let me = std::env::current_exe().unwrap();
+    let again = |archive: &[&str]| {
+        let args: Vec<&str> = ["do:loader", loader(), me.to_str().unwrap()]
+            .into_iter()
+            .chain(archive.iter().copied())
+            .collect();
+        let text = output(&args);
+        results(text.rsplit_once(MARK).expect("it ran").1)
     };
-    let ssh = home.join(".ssh");
-    if fs::read_dir(&ssh).is_err() {
-        return;
-    }
-    let text = output(&["do:list", ssh.to_str().unwrap()]);
-    assert_eq!(text, format!("list={}\n", libc::EACCES));
+    let dir = place.dir.path().to_str().unwrap();
+    let parent = std::process::id().to_string();
+    let r = again(&["do:attack", dir, &place.port, "/dev/null", "x", &parent]);
+    assert!(r.len() > 50);
+    assert!(r.iter().all(|(_, how)| how != "ok"), "{r:?}");
+    assert_eq!(place.files(), before);
+
+    // Not what it can't read, as ordinary programs are.
+    let (why, _) = ends(
+        &["do:loader", loader(), "/usr/bin/env"],
+        10,
+        Limits::default(),
+    );
+    assert!(
+        matches!(why, RunError::TooLittle { status, .. } if !status.success()),
+        "{why:?}"
+    );
+}
+
+/// What the module says about what a program can still learn.
+#[test]
+fn what_it_can_learn_about_files() {
+    let place = Place::new();
+    let secret = place.dir.path().join(".ssh/id");
+    let r = results(&output(&["do:learn", secret.to_str().unwrap()]));
+    assert_eq!(r["size"], "ok");
+    assert_eq!(r["there"], libc::EACCES.to_string());
+    assert_eq!(r["not-there"], libc::ENOENT.to_string());
 }
 
 #[test]
-fn it_cannot_become_another_program() {
+fn limits_are_set_and_never_raised() {
+    let r = results(&output(&["do:limits"]));
+    let usual = [("core", "1"), ("cpu", "3600"), ("files", "0")];
+    // Unless this machine already has less.
+    let least = |name: &str, most: &str| {
+        let (now, most): (u64, u64) = (r[name].parse().unwrap(), most.parse().unwrap());
+        assert!(now <= most, "{name}: {now}");
+    };
+    usual.iter().for_each(|(name, most)| least(name, most));
+    least("memory", &(1u64 << 30).to_string());
+    let r = results(&unconfined(&["do:poor"]));
+    assert_eq!((&*r["core"], &*r["cpu"]), ("0", "100"));
+    assert_eq!(r["memory"], (900u64 << 20).to_string());
+}
+
+#[test]
+fn only_so_many_run_at_once() {
+    let r = results(&unconfined(&["do:crowd"]));
+    assert_eq!((&*r["one-more"], &*r["after-one"]), ("true", "true"));
+}
+
+#[test]
+fn a_program_that_dawdles_is_killed() {
+    let limits = Limits {
+        silence: Duration::from_millis(700),
+        ..Limits::default()
+    };
+    let (why, got) = ends(&["do:drip"], 1_000_000, limits);
+    assert_eq!(why, RunError::Silent);
+    // 700 ms at one byte every 50.
+    assert!((1..20).contains(&got), "{got}");
+    // One that takes back what it wrote, be it the mark.
+    let mut o = run(&["do:take-back"], 1_000_000, limits);
+    let e = o.read_to_end(&mut Vec::new()).unwrap_err();
+    assert_eq!(RunError::of(&e), Some(RunError::Silent));
+    gone(o.pid());
+}
+
+/// Programs in places it may not read, and in one where it may.
+#[test]
+fn it_cannot_execute_other_programs_directly() {
     // One in a readable place, if there is one.
     let lib = ["/usr/lib/7zip/7z", "/usr/lib/p7zip/7z", "/usr/bin/true"];
     let lib = lib.iter().find(|p| Path::new(p).exists()).unwrap();
@@ -549,7 +863,6 @@ fn it_starts_with_the_archive_and_nothing_else() {
     let open: Vec<&str> = r["open"].trim_matches(['[', ']']).split(", ").collect();
     assert_eq!(open[..3], ["0", "1", "2"]);
     assert_eq!(open.len(), 4, "{open:?}");
-    assert_eq!(r["thread"], "42");
 }
 
 #[test]
@@ -658,6 +971,15 @@ fn it_ends_with_its_reader() {
     drop(o);
     gone(pid);
 
+    // Dropped while something could still stop it.
+    let mut o = run(&["do:cling"], u64::MAX, Limits::default());
+    wait_for_mark(&mut o);
+    let (pid, stopper) = (o.pid(), o.stopper());
+    drop(o);
+    gone(pid);
+    // No longer of any use, and harmless.
+    stopper.stop();
+
     // Stopped from another thread, while a read waits.
     let mut o = run(&["do:cling"], u64::MAX, Limits::default());
     wait_for_mark(&mut o);
@@ -675,7 +997,6 @@ fn it_ends_with_its_reader() {
 #[test]
 fn it_does_not_outlive_duet() {
     let mut duet = Command::new(std::env::current_exe().unwrap())
-        .args(HERE)
         .arg("do:parent")
         .stdout(Stdio::piped())
         .spawn()
@@ -698,11 +1019,22 @@ fn it_does_not_outlive_duet() {
 
 /// Runs `f` where the system call `number` does not exist.
 fn without(number: libc::c_long, f: impl FnOnce() + Send + 'static) {
+    failing(number, Vec::new(), libc::ENOSYS, f);
+}
+
+/// Runs `f` where the system call `number` fails with `errno`, always or as
+/// `rules` say.
+fn failing(
+    number: libc::c_long,
+    rules: Vec<seccompiler::SeccompRule>,
+    errno: i32,
+    f: impl FnOnce() + Send + 'static,
+) {
     use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
     let filter: BpfProgram = SeccompFilter::new(
-        [(number, Vec::new())].into(),
+        [(number, rules)].into(),
         SeccompAction::Allow,
-        SeccompAction::Errno(libc::ENOSYS as u32),
+        SeccompAction::Errno(errno as u32),
         TargetArch::try_from(std::env::consts::ARCH).unwrap(),
     )
     .unwrap()
@@ -735,8 +1067,70 @@ fn without_a_sandbox_nothing_is_run() {
     ] {
         without(number, || {
             let e = try_run(&["do:nothing"], 10, Limits::default()).unwrap_err();
-            assert!(matches!(e, StartError::Io(_)), "{e:?}");
+            assert!(matches!(e, StartError::NoSandbox), "{e:?}");
         });
+    }
+}
+
+/// Being short of something is not being without Landlock, and neither is a
+/// program that does not start.
+#[test]
+fn other_causes_keep_their_names() {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+    // Creating one, that is; asking for the version has a flag, and fails
+    // only where there is no Landlock.
+    let no_flags = SeccompCondition::new(2, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, 0).unwrap();
+    let creating = vec![SeccompRule::new(vec![no_flags]).unwrap()];
+    for (number, rules, errno) in [
+        (libc::SYS_landlock_create_ruleset, creating, libc::EMFILE),
+        (libc::SYS_landlock_add_rule, vec![], libc::ENOMEM),
+        (libc::SYS_landlock_restrict_self, vec![], libc::ENOMEM),
+        (libc::SYS_execve, vec![], libc::ENOEXEC),
+    ] {
+        failing(number, rules, errno, move || {
+            let e = try_run(&["do:nothing"], 10, Limits::default()).unwrap_err();
+            assert!(matches!(e, StartError::Io(_)), "{number}: {e:?}");
+            assert!(!e.to_string().contains("Landlock"), "{e}");
+            assert!(available());
+        });
+    }
+}
+
+#[test]
+fn a_clean_end_is_noticed_without_pidfd() {
+    let size = preamble() + 1000;
+    without(libc::SYS_pidfd_open, move || {
+        let mut o = run(&["do:put", "1000", "0"], size, Limits::default());
+        wait_for_mark(&mut o);
+        assert_eq!(o.read_to_end(&mut Vec::new()).unwrap(), 1000);
+        gone(o.pid());
+        let limits = Limits {
+            silence: Duration::from_millis(700),
+            ..Limits::default()
+        };
+        let mut o = run(&["do:close-and-hang", "1000"], size, limits);
+        wait_for_mark(&mut o);
+        let e = o.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(RunError::of(&e), Some(RunError::Silent));
+        gone(o.pid());
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn the_ui_thread_is_kept_away() {
+    let calls: [fn(); 4] = [
+        || drop(Tool::find(&["x"])),
+        || drop(Tool::at(Path::new("/x"))),
+        || assert!(available()),
+        || drop(try_run(&[], 0, Limits::default())),
+    ];
+    for call in calls {
+        let ended = std::thread::spawn(move || {
+            duet_vfs::local::mark_ui_thread();
+            call();
+        });
+        assert!(ended.join().is_err());
     }
 }
 
@@ -770,6 +1164,11 @@ fn programs_are_found_or_not() {
         assert!(Tool::at(&path).is_err(), "{name}");
     }
     assert!(Tool::at(dir.path()).is_err());
+    // A pipe nobody writes to: not waited for.
+    let pipe = dir.path().join("unrar");
+    let name = c(&pipe);
+    call(unsafe { libc::mkfifo(name.as_ptr(), 0o755) }.into()).unwrap();
+    assert!(Tool::at(&pipe).is_err());
 }
 
 #[test]

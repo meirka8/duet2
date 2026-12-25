@@ -197,8 +197,8 @@ fn rar_5_details() {
         Block5::link("same", 4, "hash"),
         // Method 3, solid, 128 KiB << 5.
         Block5::packed("packed", 3 << 7 | 0x40 | 5 << 10, 100, b"12"),
-        // RAR 7: version 1, 128 KiB << 16, and a half.
-        Block5::packed("newest", 1 | 1 << 7 | 16 << 10 | 16 << 15, 100, b"12"),
+        // RAR 7: version 1, 128 KiB << 12, and a half.
+        Block5::packed("newest", 1 | 1 << 7 | 12 << 10 | 16 << 15, 100, b"12"),
         Block5 {
             kind: 3,
             ..Block5::file("CMT", b"a comment")
@@ -231,7 +231,7 @@ fn rar_5_details() {
     assert_eq!(m[6].kind, Kind::SameAs(b"hash".to_vec()));
     let packed = |solid, dictionary| Method::Packed { solid, dictionary };
     assert_eq!(m[7].method, packed(true, 4 << 20));
-    assert_eq!(m[8].method, packed(false, (8 << 30) + (4 << 30)));
+    assert_eq!(m[8].method, packed(false, (512 << 20) + (256 << 20)));
     assert_eq!(data(&bytes, &m[9]), b"x");
 }
 
@@ -314,7 +314,13 @@ fn contents(bytes: &[u8]) -> Vec<u8> {
     files.flat_map(|m| data(bytes, m).to_vec()).collect()
 }
 
+/// `DUET_REQUIRE_RAR_TOOLS=1` (set in CI) turns "not installed here" from a
+/// skip into a failure.
 fn missing(tool: &str) {
+    assert!(
+        std::env::var_os("DUET_REQUIRE_RAR_TOOLS").is_none_or(|v| v != "1"),
+        "DUET_REQUIRE_RAR_TOOLS=1 but {tool} is not installed"
+    );
     eprintln!("{tool} is not installed: not compared");
 }
 
@@ -334,6 +340,8 @@ fn unrar_agrees() {
         assert_eq!(theirs, ours);
         let print = [
             text("p"),
+            // Threads are not to be had.
+            text("-mt1"),
             text("-inul"),
             text("-p-"),
             text("--"),
@@ -398,6 +406,115 @@ fn seven_zip_agrees() {
             .flat_map(|m| data(&bytes, m).to_vec())
             .collect();
         assert!(out == ours, "{} {}", out.len(), ours.len());
+    }
+}
+
+/// Three versions of a file, the newest last.
+fn versions() -> [Vec<u8>; 2] {
+    let old5 = |n: u64, data| Block5::file("a.txt", data).record(4, &numbers(&[0, n]));
+    let old4 = |name: &[u8], data| Block4::entry(0x800, 0o100_640, name, &[], data, None);
+    [
+        rar5(&[
+            old5(1, b"first"),
+            old5(2, b"second"),
+            Block5::file("a.txt", b"third"),
+        ]),
+        rar4(&[
+            old4(b"a.txt;1", b"first"),
+            old4(b"a.txt;2", b"second"),
+            Block4::file("a.txt", b"third"),
+        ]),
+    ]
+}
+
+#[test]
+fn older_versions_are_told_apart() {
+    for bytes in versions() {
+        let h = read(&bytes);
+        assert_eq!(names(&h), ["a.txt;1", "a.txt;2", "a.txt"]);
+        let old: Vec<_> = h.members.iter().map(|m| m.version).collect();
+        assert_eq!(old, [Some(1), Some(2), None]);
+
+        let all = [text("lb"), text("-ver"), text("--"), Arg::Archive];
+        let Some((out, ok)) = ask(&["unrar"], &all, &bytes) else {
+            return missing("unrar");
+        };
+        assert!(ok);
+        let theirs: Vec<_> = std::str::from_utf8(&out).unwrap().lines().collect();
+        assert_eq!(theirs, names(&h));
+    }
+    // Said to be one, without a number; and a number that means none.
+    let odd = Block4::entry(0x800, 0o100_640, b"a;b", &[], b"", None);
+    let h = read(&rar4(&[odd]));
+    assert_eq!((names(&h), h.members[0].version), (vec!["a;b"], Some(0)));
+    let none = Block5::file("a", b"").record(4, &numbers(&[0, 0]));
+    let h = read(&rar5(&[none]));
+    assert_eq!((names(&h), h.members[0].version), (vec!["a"], None));
+}
+
+/// Counts how often it is read.
+struct Counting<'a>(Cursor<&'a [u8]>, usize);
+
+impl Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.1 += 1;
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Seek for Counting<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+#[test]
+fn few_reads_are_enough() {
+    let reads = |bytes: &[u8]| {
+        let mut input = Counting(Cursor::new(bytes), 0);
+        let all = ArchiveLimits::DEFAULT;
+        let h = rar::read(&mut input, bytes.len() as u64, &all, &|| Ok(())).unwrap();
+        (h.members.len(), input.1)
+    };
+    let names: Vec<_> = (0..500).map(|i| format!("file {i}")).collect();
+    let archives = |data: &[u8]| {
+        [
+            rar5(
+                &names
+                    .iter()
+                    .map(|n| Block5::file(n, data))
+                    .collect::<Vec<_>>(),
+            ),
+            rar4(
+                &names
+                    .iter()
+                    .map(|n| Block4::file(n, data))
+                    .collect::<Vec<_>>(),
+            ),
+        ]
+    };
+    for bytes in archives(&[0; 10_000]) {
+        let (members, reads) = reads(&bytes);
+        assert_eq!(members, 500);
+        // One each, and the beginning.
+        assert!(reads <= 502, "{reads}");
+    }
+    for bytes in archives(b"small") {
+        let (members, reads) = reads(&bytes);
+        assert_eq!(members, 500);
+        // A header at a window's end is read again with the next.
+        assert!(reads <= bytes.len() / 4000 + 2, "{reads}");
+    }
+    // A header longer than that is read whole.
+    let long = "n".repeat(60_000);
+    for bytes in [
+        rar5(&[Block5::file(&long, b"x"), Block5::file("b", b"y")]),
+        rar4(&[Block4::file(&long, b"x"), Block4::file("b", b"y")]),
+    ] {
+        let h = read(&bytes);
+        assert_eq!(h.members[0].name.len(), 60_000);
+        assert_eq!(data(&bytes, &h.members[1]), b"y");
+        assert!(reads(&bytes).1 < 6);
     }
 }
 
@@ -551,6 +668,87 @@ fn too_much_of_anything_is_refused() {
     assert!(read_with(&rar5(&b), limits).is_err());
     let b = vec![Block5::link("n", 1, &"t".repeat(300)); 4];
     assert!(read_with(&rar5(&b), limits).is_err());
+}
+
+#[test]
+fn declared_sizes_are_capped() {
+    let one = |b: Block5| read_with(&rar5(&[b]), ArchiveLimits::DEFAULT);
+    let e = one(Block5::packed("a", 1 << 7, 1 << 63, b"12")).unwrap_err();
+    assert!(e.message().contains("archive_max_total_size"), "{e}");
+    // Together, and by a link that claims a size.
+    let half = Block5::packed("a", 1 << 7, 1 << 29, &[0; 1 << 20]);
+    let limits = ArchiveLimits {
+        max_total_size: (1 << 30) - 1,
+        ..ArchiveLimits::DEFAULT
+    };
+    assert!(read_with(&rar5(std::slice::from_ref(&half)), limits).is_ok());
+    assert!(read_with(&rar5(&[half.clone(), half]), limits).is_err());
+    let e = one(Block5::packed("a", 1 << 7, 1 << 30, b"12")).unwrap_err();
+    assert!(e.message().contains("archive_max_ratio"), "{e}");
+    let b = Block4::entry(0, 0o100_600, b"a", &[], b"12", Some((2, 1 << 30)));
+    let mut b = [b];
+    b[0].fields[18] = 0x33;
+    let e = error(&rar4(&b));
+    assert!(e.message().contains("archive_max_ratio"), "{e}");
+
+    // Copies in a solid archive cost next to nothing: no bomb, unless all
+    // of it is.
+    let solid = |n: usize| {
+        let mut all = vec![Block5::packed("a", 1 << 7, 100 << 20, &[0; 1 << 20])];
+        all.extend((0..n).map(|_| Block5::packed("b", 1 << 7 | 0x40, 100 << 20, b"12")));
+        read_with(&rar5(&all), ArchiveLimits::DEFAULT)
+    };
+    assert_eq!(solid(5).unwrap().members.len(), 6);
+    assert!(solid(20).is_err());
+}
+
+#[test]
+fn unknown_packing_is_told_apart() {
+    let h = read(&rar5(&[
+        // 504 TiB.
+        Block5::packed("a", 1 | 1 << 7 | 31 << 10 | 31 << 15, 9, b"1"),
+        Block5::packed("b", 1 << 7 | 13 << 10, 9, b"1"),
+        Block5::packed("c", 1 << 7 | 14 << 10, 9, b"1"),
+        Block5::packed("d", 2 | 1 << 7, 9, b"1"),
+        Block5::packed("e", 2, 9, b"1"),
+        Block5::packed("f", 6 << 7, 9, b"1"),
+    ]));
+    let methods: Vec<_> = h.members.iter().map(|m| m.method).collect();
+    let most = Method::Packed {
+        solid: false,
+        dictionary: rar::MAX_DICTIONARY,
+    };
+    assert!(matches!(methods[0], Method::TooLarge(n) if n > 500 << 40));
+    assert_eq!(methods[1..3], [most, Method::TooLarge(2 << 30)]);
+    assert_eq!(methods[3..], [Method::Unknown; 3]);
+
+    for (version, method) in [(29, 0x36), (29, 0x2f), (37, 0x33), (12, 0x33)] {
+        let mut b = Block4::entry(0, 0o100_600, b"a", &[], b"1", Some((1, 9)));
+        b.fields[17..19].copy_from_slice(&[version, method]);
+        assert_eq!(read(&rar4(&[b])).members[0].method, Method::Unknown);
+    }
+}
+
+/// What would let two readers see two archives.
+#[test]
+fn an_archive_begins_once() {
+    let mut key = numbers(&[0, 0]);
+    key.push(15);
+    key.extend([7; 16]);
+    let lock = Block5 {
+        kind: 4,
+        fields: key,
+        ..Block5::default()
+    };
+    let e = error(&rar5(&[Block5::file("a", b"x"), lock.clone()]));
+    assert!(e.message().contains("in the middle"), "{e}");
+    assert!(error(&rar5(&[lock])).message().contains("in the middle"));
+    let e = error(&rar5(&[Block5::file("a", b"x"), Block5::main(0)]));
+    assert!(e.message().contains("begins twice"), "{e}");
+    for flags in [0, 0x80] {
+        let e = error(&rar4(&[Block4::file("a", b"x"), Block4::main(flags)]));
+        assert!(e.message().contains("begins twice"), "{e}");
+    }
 }
 
 #[test]

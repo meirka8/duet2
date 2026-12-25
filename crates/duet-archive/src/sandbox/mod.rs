@@ -7,20 +7,26 @@
 //! it. So it is treated as hostile: it gets the archive, a pipe to write
 //! to, and nothing else. In particular
 //!
-//! - it can open the archive, its own program file, the dynamic loader and
-//!   the system's libraries for reading, and no other file, directory or
-//!   device in any way (Landlock);
-//! - it can create no file, connect to nothing, start no process, signal or
-//!   trace none, and not undo any of this (a list of the system calls it
-//!   may make; all others do not exist for it). It could turn itself into
-//!   another program that is in a library directory, by way of the dynamic
-//!   loader; that one is confined all the same;
+//! - it can read the archive, its own program file, the dynamic loader and
+//!   the system's libraries, and the contents of no other file, directory or
+//!   device (Landlock);
+//! - it can create, change or empty no file, connect to nothing, start no
+//!   process or thread, signal or trace none, and not undo any of this (a
+//!   list of the system calls it may make; all others do not exist for it).
+//!   It could turn itself into another program that is in a library
+//!   directory, by way of the dynamic loader; that one is confined all the
+//!   same;
 //! - it starts with an empty environment, `/` as its directory, no
 //!   descriptor but the archive and the pipe, and limits on memory and
-//!   processor time ([`Limits`]);
+//!   processor time ([`Limits`]), and at most [`MOST_AT_ONCE`] of them run;
 //! - it is killed when its [`Output`] is dropped or stopped, when it is
-//!   silent for too long, when it writes more than it should, and by the
-//!   kernel when Duet ends, however that happens.
+//!   silent or slow for too long, when it writes more than it should, and by
+//!   the kernel when Duet ends, however that happens.
+//!
+//! What it can still find out, and put into its output: which paths exist
+//! (from how opening them fails), with that which processes run, and sizes
+//! and times of files. Looking a path up also reaches the server of a network
+//! mount or an automounter. None of it leaves Duet by itself.
 //!
 //! **Without all of this it is not run.** There is no weaker mode: a kernel
 //! without Landlock gives [`StartError::NoSandbox`].
@@ -29,7 +35,9 @@
 //! program's: callers check sizes and checksums against the headers they
 //! parsed themselves, and pass no member name as an argument.
 //!
-//! [`Output`] blocks: only read it on the blocking pool.
+//! **All of this blocks**, finding a program and asking the kernel too:
+//! only call it on the blocking pool, never on the UI thread (checked in
+//! debug builds). [`Stopper::stop`] and dropping an [`Output`] do not.
 
 mod confine;
 
@@ -37,23 +45,27 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use duet_vfs::local::assert_not_ui_thread;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::OFlags;
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 
 /// Why no program was started.
 #[derive(Debug)]
 pub enum StartError {
-    /// The kernel cannot confine it.
+    /// The kernel cannot confine it, or is not allowed to (in a container).
     NoSandbox,
     /// None is installed.
     NoTool,
+    /// [`MOST_AT_ONCE`] are running, and none ended while this one waited.
+    Busy,
     Io(io::Error),
 }
 
@@ -62,9 +74,13 @@ impl std::fmt::Display for StartError {
         match self {
             StartError::NoSandbox => f.write_str(
                 "Duet runs unpacking programs only when it can shut them off from your files, \
-                 and this system doesn\u{2019}t offer that (Landlock is missing or turned off)",
+                 and this system doesn\u{2019}t offer that (Landlock or seccomp is missing, turned \
+                 off or not allowed)",
             ),
             StartError::NoTool => f.write_str("no program that can unpack it is installed"),
+            StartError::Busy => f.write_str(
+                "too many archives are being unpacked at once. Try again when one is done",
+            ),
             StartError::Io(e) => write!(f, "the unpacking program could not be started: {e}"),
         }
     }
@@ -82,7 +98,8 @@ impl From<io::Error> for StartError {
 /// [`Output::read`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunError {
-    /// It wrote nothing, or did not exit, for [`Limits::silence`].
+    /// It wrote nothing or next to nothing, or did not exit, for
+    /// [`Limits::silence`].
     Silent,
     /// It wrote more than it was asked for.
     TooMuch,
@@ -140,8 +157,9 @@ pub struct Tool {
 
 impl Tool {
     /// The first of `names` that is installed: absolute paths as they are,
-    /// others in the directories of `$PATH` (absolute ones only).
+    /// others in the directories of `$PATH` (absolute ones only). Blocking.
     pub fn find(names: &[&str]) -> Result<Tool, StartError> {
+        assert_not_ui_thread();
         Tool::find_in(names, &std::env::var_os("PATH").unwrap_or_default())
     }
 
@@ -165,10 +183,15 @@ impl Tool {
     }
 
     /// The program at `path`. Scripts are refused: their interpreter would
-    /// have to be allowed too.
+    /// have to be allowed too. Blocking.
     pub fn at(path: &Path) -> io::Result<Tool> {
+        assert_not_ui_thread();
         let path = path.canonicalize()?;
-        let file = File::open(&path)?;
+        // Not waiting for a writer, if it is a pipe.
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&path)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -238,6 +261,8 @@ pub enum Arg {
 pub struct Limits {
     /// How long it may write nothing while output is being waited for. In a
     /// solid archive that includes unpacking everything before the member.
+    /// Waiting uses this up and output refills it, one second for each
+    /// [`RATE`] bytes: a byte now and then does not keep a program alive.
     pub silence: Duration,
     /// Address space: the program with its libraries, and its dictionary.
     pub memory: u64,
@@ -256,13 +281,56 @@ impl Default for Limits {
     }
 }
 
-/// Whether programs can be confined here. Asks the kernel each time.
-pub fn available() -> bool {
-    confine::Confinement::new(&[], &[], &Limits::default()).is_ok()
+/// Bytes per second below which a program counts as (partly) silent.
+pub const RATE: u64 = 4096;
+
+/// Programs running at the same time. Each may take [`Limits::memory`].
+pub const MOST_AT_ONCE: usize = 4;
+
+/// How long [`start`] waits for one of the others to end.
+const TURN: Duration = Duration::from_secs(5);
+
+static RUNNING: Mutex<usize> = Mutex::new(0);
+static ENDED: Condvar = Condvar::new();
+
+/// The right to run a program.
+struct Turn;
+
+impl Turn {
+    fn wait() -> Result<Turn, StartError> {
+        let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut running, _) = ENDED
+            .wait_timeout_while(running, TURN, |n| *n >= MOST_AT_ONCE)
+            .unwrap_or_else(PoisonError::into_inner);
+        if *running >= MOST_AT_ONCE {
+            return Err(StartError::Busy);
+        }
+        *running += 1;
+        Ok(Turn)
+    }
 }
 
-/// Starts `tool` on `archive`, to write exactly `size` bytes. Blocking, but
-/// briefly.
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        ENDED.notify_one();
+    }
+}
+
+/// Whether programs can be confined here, as far as that shows without
+/// starting one ([`start`] may still find that it is not allowed). Asks the
+/// kernel each time. Blocking.
+pub fn available() -> bool {
+    assert_not_ui_thread();
+    let asked = io::pipe()
+        .map_err(StartError::from)
+        .and_then(|(_, tell)| confine::Confinement::new(&[], &[], &Limits::default(), tell));
+    // Not when it is only short of something now.
+    !matches!(asked, Err(StartError::NoSandbox))
+}
+
+/// Starts `tool` on `archive`, to write exactly `size` bytes. Blocking:
+/// briefly, unless [`MOST_AT_ONCE`] are running; then up to five seconds.
 ///
 /// `archive` has to be a regular file. The program gets a descriptor of its
 /// own, opened for reading.
@@ -273,9 +341,11 @@ pub fn start(
     size: u64,
     limits: Limits,
 ) -> Result<Output, StartError> {
+    assert_not_ui_thread();
     if !archive.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
     }
+    let turn = Turn::wait()?;
     // A new open file description: neither write access nor the position is
     // shared. Number 3 at least, out of the way of the standard streams.
     let by_number = |fd: i32| format!("/proc/self/fd/{fd}");
@@ -283,7 +353,8 @@ pub fn start(
     let archive = rustix::io::fcntl_dupfd_cloexec(&archive, 3).map_err(io::Error::from)?;
     let mut programs = vec![tool.path.as_path()];
     programs.extend(tool.loader.as_deref());
-    let confinement = confine::Confinement::new(&programs, &[archive.as_fd()], &limits)?;
+    let (mut told, tell) = io::pipe()?;
+    let confinement = confine::Confinement::new(&programs, &[archive.as_fd()], &limits, tell)?;
 
     let mut command = Command::new(&tool.path);
     for a in args {
@@ -323,22 +394,32 @@ pub fn start(
             let mut child = match command.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = started.send(Err(e));
+                    // The child has ended; with this, no one has the
+                    // writing end any more.
+                    drop(command);
+                    let confined = matches!(told.read(&mut [0; 1]), Ok(0));
+                    let _ = started.send(Err(if confined {
+                        StartError::Io(e)
+                    } else {
+                        confine::not_entered(e)
+                    }));
                     return;
                 }
             };
             // Closes this process's copy of the archive's descriptor.
-            drop((command, archive));
+            drop((command, archive, told));
             let pid = child.id();
             let stdout = child.stdout.take().expect("piped");
             let _ = started.send(Ok((stdout, pid)));
             let result = keep(&mut child, &inbox, silence);
+            // Before anybody hears of it.
+            drop(turn);
             let _ = ended.send(result);
         })?;
     let (stdout, pid) = start
         .recv()
         .map_err(|_| io::Error::other("the thread that starts programs ended"))??;
-    Ok(Output {
+    let output = Output {
         stdout,
         orders,
         end,
@@ -346,8 +427,14 @@ pub fn start(
         size,
         got: 0,
         silence,
+        credit: silence,
         done: None,
-    })
+    };
+    // The program can read its pipe too (`/proc/self/fd/1`) and so take back
+    // what was there a moment ago: a read must never wait.
+    let flags = rustix::fs::fcntl_getfl(&output.stdout).map_err(io::Error::from)?;
+    rustix::fs::fcntl_setfl(&output.stdout, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+    Ok(output)
 }
 
 #[derive(Debug)]
@@ -367,18 +454,21 @@ fn keep(child: &mut Child, inbox: &mpsc::Receiver<Order>, grace: Duration) -> En
         Ok(Order::Kill) | Err(_) => Some(RunError::Stopped),
     };
     if killed.is_none() {
-        killed = Some(RunError::Silent);
         let deadline = Instant::now() + grace;
-        if let Ok(exit) = pidfd_open(Pid::from_child(child), PidfdFlags::empty()) {
-            while Instant::now() < deadline {
-                if readable(&exit, TICK).unwrap_or(false) {
-                    killed = None;
-                    break;
-                }
-                if matches!(inbox.try_recv(), Ok(Order::Kill)) {
-                    killed = Some(RunError::Stopped);
-                    break;
-                }
+        // To hear of its end at once; without, it is asked for every tick.
+        let exit = pidfd_open(Pid::from_child(child), PidfdFlags::empty()).ok();
+        // `child` remembers the status, so waiting for it once more is fine.
+        while !matches!(child.try_wait(), Ok(Some(_))) {
+            if matches!(inbox.try_recv(), Ok(Order::Kill)) {
+                killed = Some(RunError::Stopped);
+                break;
+            }
+            if Instant::now() >= deadline {
+                killed = Some(RunError::Silent);
+                break;
+            }
+            if exit.as_ref().is_none_or(|e| readable(e, TICK).is_err()) {
+                std::thread::sleep(TICK);
             }
         }
     }
@@ -431,6 +521,8 @@ pub struct Output {
     size: u64,
     got: u64,
     silence: Duration,
+    /// What is left of it.
+    credit: Duration,
     /// How it went, once that is known.
     done: Option<Result<(), RunError>>,
 }
@@ -461,6 +553,28 @@ impl Output {
         why
     }
 
+    /// The next of its output, waited for while there is patience left.
+    fn next(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.stdout.read(buf) {
+                Ok(n) => {
+                    let earned = Duration::from_nanos(n as u64 * 1_000_000_000 / RATE);
+                    self.credit = self.silence.min(self.credit + earned);
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            let begun = Instant::now();
+            // Also ends one that takes its output back again and again.
+            if self.credit.is_zero() || !readable(&self.stdout, self.credit)? {
+                return Err(self.give_up(RunError::Silent).io());
+            }
+            self.credit = self.credit.saturating_sub(begun.elapsed());
+        }
+    }
+
     /// Its output is at an end; is it all, and what does it say itself?
     fn finish(&mut self) -> Result<(), RunError> {
         let _ = self.orders.send(Order::Finish);
@@ -481,29 +595,35 @@ impl Output {
     }
 }
 
+impl Drop for Output {
+    /// Also with a [`Stopper`] still around, which keeps the channel open.
+    /// A program that has ended is not there to be killed.
+    fn drop(&mut self) {
+        let _ = self.orders.send(Order::Kill);
+    }
+}
+
 impl Read for Output {
     /// Up to `size` bytes; then `Ok(0)` if the program wrote no more and
     /// exited with success, else an error.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        assert_not_ui_thread();
         if buf.is_empty() {
             return Ok(0);
         }
         if let Some(done) = self.done {
             return done.map(|()| 0).map_err(RunError::io);
         }
-        if !readable(&self.stdout, self.silence)? {
-            return Err(self.give_up(RunError::Silent).io());
-        }
         let left = self.size - self.got;
         if left == 0 {
             // Is there more?
-            return match self.stdout.read(&mut [0u8; 1])? {
+            return match self.next(&mut [0u8; 1])? {
                 0 => self.finish().map(|()| 0).map_err(RunError::io),
                 _ => Err(self.give_up(RunError::TooMuch).io()),
             };
         }
         let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
-        let n = self.stdout.read(&mut buf[..n])?;
+        let n = self.next(&mut buf[..n])?;
         if n == 0 {
             return self.finish().map(|()| 0).map_err(RunError::io);
         }
