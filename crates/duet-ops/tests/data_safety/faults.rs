@@ -562,6 +562,28 @@ fn single_io_error_sweep(
     });
 }
 
+/// The device went away while the job looked whether it had one folder
+/// twice (`executor::one_folder`): its empty mark is still there, and counts
+/// as a scratch file. Fails if anything is in it.
+fn remove_marks_left_behind(world: &World, before: &Tree) {
+    for mark in world.capture().partials() {
+        if mark.to_str().unwrap().ends_with("-duet-one-folder") {
+            let _ = std::fs::remove_dir(mark.join("in"));
+            std::fs::remove_dir(&mark).unwrap();
+            let folder = mark.parent().unwrap();
+            if let Some(crate::model::Node::Dir {
+                mtime: Some((secs, nanos)),
+                ..
+            }) = before.get(folder)
+            {
+                let then = std::time::UNIX_EPOCH + std::time::Duration::new(*secs as u64, *nanos);
+                let folder = std::fs::File::open(folder).unwrap();
+                folder.set_modified(then).unwrap();
+            }
+        }
+    }
+}
+
 /// The device disappears at call k and stays gone until the job has
 /// given up; then it comes back and the failed part is re-run.
 fn device_gone_sweep(
@@ -588,6 +610,7 @@ fn device_gone_sweep(
             !report.errors.is_empty(),
             "{context}: a job whose device vanished cannot report a clean finish: {report:?}"
         );
+        remove_marks_left_behind(&world, &before);
         // With the device still gone: nothing lost, nothing half-made
         // under a real name. Scratch files may remain -- their cleanup
         // failed along with everything else -- but only marked ones.

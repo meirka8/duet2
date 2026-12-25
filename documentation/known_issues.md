@@ -914,16 +914,46 @@ its last step; the sources stayed. Now:
   prevent it, at some 25 ms a file on an SSD (2000 files: 49 s instead of
   0.3 s), so Duet does without. Unmount the drive before you unplug it. A move
   from another drive is flushed before anything is removed.
-- **DATA LOSS, not fixed yet: a file moved onto itself through a second mount
-  of the same storage is deleted** (safety audit, 2026-12-25; older than the
-  renames above). Example: one server folder mounted twice with sshfs, a file
-  moved from one mount to the same folder in the other, and "Overwrite"
-  chosen. The two mounts have different device numbers, so Duet takes the
-  file for another one, replaces it with its own copy and removes the
-  "source", which is that copy. The same happens on overlayfs from the upper
-  layer into the merged folder. Copies, "Overwrite if older" and "Rename
-  automatically" lose nothing. Until it is fixed: do not move between two
-  mounts of the same storage.
+- **One folder mounted twice** (two sshfs, NFS, SMB or rclone mounts of one
+  storage; the upper layer of an overlay and the merged folder): until
+  2026-12-25 a move from one mount to the same folder in the other, with
+  "Overwrite", deleted the files. Now such a job is stopped before its first
+  step, with nothing changed, also when it is resumed or re-run. To find out,
+  Duet makes an empty folder `.duet-partial-...-duet-one-folder` in the
+  destination, and for a move from a network or FUSE drive one in the source's
+  folder too, and removes both at once. That takes about 20 round trips for a
+  job (0.4 s at 20 ms each), and about 10 for every further folder that items
+  come from, 4 folders at a time; nothing is made between two ordinary local
+  drives. What is left:
+  - **rclone on S3 and other buckets** has no empty folders, so nothing shows
+    up there. Duet compares the remote's name and the path in the mount table;
+    where the names differ (two entries in rclone's configuration for one
+    bucket), it compares the first file that is to be copied with what is
+    there under its name, and refuses the move if size and time are the same.
+    So a move between two really different rclone remotes is refused if that
+    file is there already with the same size and time. And **files can still
+    be lost** where that comparison does not see it: one of the two mounts
+    remembers an older state of that file, or a resumed move has nothing left
+    to copy, only sources to remove. Do not move between two mounts of one
+    bucket.
+  - Another driver than rclone that remembers a folder's names *and* has no
+    empty folders is not noticed at all. None has been tried.
+  - Two rclone mounts with the same remote name and path from two different
+    configuration files count as one folder, and a move between them is
+    refused.
+  - Where Duet cannot make a folder in the destination itself (only the ones
+    below can be written to), it compares the first file that is to be copied
+    with what is there under its name. If size and time are the same the move
+    is refused, although it can be a copy; a resumed move with nothing left to
+    copy is not checked there.
+  - A second mount *below* the two folders is found by its path in the mount
+    table. If the panel's path goes through a symbolic link, it is not.
+  - A copy onto itself is refused where a plain look shows it (not on rclone).
+    Otherwise the files are replaced by their own copies; nothing is lost,
+    but hard links come apart.
+  - If the drive goes away in that moment, the empty folder stays. It can be
+    deleted. rclone can go on listing it for some minutes after a refused
+    move although it is gone.
 - **Search on a drive whose driver follows links itself** can go round in a
   tree with two links that point upwards, practically without end. Cancel
   works. No such driver is known.

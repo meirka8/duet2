@@ -34,6 +34,8 @@
 //!   flat list: search results, the branch view) carried into one: each
 //!   arrives under a name of its own, and a job never overwrites what it
 //!   wrote itself.
+//! - [`second_mount`] -- one storage mounted twice: a job that would put a
+//!   file onto itself changes nothing.
 //! - [`swap`] -- a folder swapped for a symbolic link between planning
 //!   and execution: the step reaching through it is refused, and nothing
 //!   outside the tree changes.
@@ -58,6 +60,7 @@ mod permissions;
 mod privileged;
 mod same_name;
 mod scenarios;
+mod second_mount;
 mod sigkill_matrix;
 mod sigkill_sweep;
 mod source_changed;

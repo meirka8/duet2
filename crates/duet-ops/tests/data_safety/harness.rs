@@ -200,6 +200,9 @@ pub enum Backend {
     /// `LocalFs` where another program links the copy itself onto its
     /// destination just before it is swapped in ([`Interloper`]).
     Interloper,
+    /// `LocalFs` with mounts `a` and `b` of two storages
+    /// ([`crate::second_mount::TwoMounts`]).
+    TwoMounts(crate::second_mount::Driver),
 }
 
 impl Backend {
@@ -210,6 +213,7 @@ impl Backend {
             Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
             Backend::Interloper => Arc::new(Interloper),
+            Backend::TwoMounts(driver) => Arc::new(crate::second_mount::TwoMounts::of_two(driver)),
         }
     }
 }

@@ -325,6 +325,7 @@ use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
+pub(crate) mod one_folder;
 pub(crate) mod sources;
 
 /// A cheaply cloneable, three-state cooperative control flag for a single
@@ -2346,6 +2347,13 @@ pub async fn execute(
         landed: Vec::new(),
     };
     let mut cancelled = false;
+
+    // Nothing is moved or copied onto itself through a second mount.
+    if let Some(reason) =
+        one_folder::find(&ctx.fs, &plan, &ctx.guard, kind == JobKind::Move, job_id).await
+    {
+        ctx.guard.stop(reason);
+    }
 
     let mut index = 0usize;
     'steps: while index < plan.steps.len() {

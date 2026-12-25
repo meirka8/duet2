@@ -811,6 +811,16 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
             remove_staging_siblings(fs, &parent, partial_name).await?;
         }
     }
+    // Killed before its first step, it may have left its mark.
+    if report.was_interrupted() && report.not_started_steps.len() == report.plan.steps.len() {
+        use crate::executor::one_folder::{is_mark_of, remove_mark};
+        for anchor in &report.plan.anchors {
+            let marks = siblings(fs, &anchor.path, |n| is_mark_of(n, report.job_id)).await;
+            for mark in marks.unwrap_or_default() {
+                remove_mark(fs, &mark).await;
+            }
+        }
+    }
     for &step_index in &report.incomplete_steps {
         if let Some(Step::WriteTrashInfo { info_path, .. }) =
             report.plan.steps.get(step_index as usize)

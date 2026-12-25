@@ -178,6 +178,10 @@ impl FileSystem for LocalFs {
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         UNCONFINED.exchange_replace_supported(p).await
     }
+
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        UNCONFINED.may_miss_new_names(p).await
+    }
 }
 
 #[async_trait]
@@ -571,6 +575,13 @@ impl FileSystem for Confined {
             magic_to_kind(statfs.f_type),
             FsKind::Ext | FsKind::Btrfs | FsKind::Xfs | FsKind::F2fs | FsKind::Tmpfs
         )
+    }
+
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        // (A folder that cannot be asked may as well.)
+        self.roots.resolve(p).map_or(true, |at| {
+            super::probe::changes_may_bypass_inotify(&at.path()).unwrap_or(true)
+        })
     }
 
     /// One `statx` of the path itself asking for the inode only: no
