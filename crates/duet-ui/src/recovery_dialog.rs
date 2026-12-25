@@ -723,7 +723,10 @@ fn render_report_row(
         .gap_px()
         .px_2()
         .py_1()
-        .when(selected, |this| this.bg(tokens.color.selection_bg))
+        .when(selected, |this| {
+            this.bg(tokens.color.selection_bg)
+                .text_color(tokens.color.selection_fg)
+        })
         .child(
             div()
                 .text_size(px(12.))

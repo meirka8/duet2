@@ -228,10 +228,53 @@ impl OpenError {
                 ),
                 _ => format!(
                     "\u{201c}{name}\u{201d} can\u{2019}t be opened: {}",
-                    escape_for_display(err.message())
+                    archive_trouble(err.message(), false)
                 ),
             },
         })
+    }
+}
+
+/// The formats as `duet-archive` begins its messages with them, and as a
+/// file of the format is called.
+const FORMATS: [(&str, &str); 9] = [
+    ("zip archive", "a zip file"),
+    ("7z archive", "a 7z file"),
+    ("RAR archive", "a RAR file"),
+    ("tar archive", "a tar file"),
+    ("cabinet", "a cabinet file"),
+    ("Debian package", "a Debian package"),
+    ("RPM package", "an RPM package"),
+    ("disc image", "a disc image"),
+    ("ar archive", "an ar archive"),
+];
+
+/// What is wrong with an archive, for the end of a sentence, from the message
+/// of its format. That names the format twice ("zip archive: not a zip
+/// archive: ..."), and of a damaged file says at which byte: that is for the
+/// log. `partly`: it could be opened.
+pub(crate) fn archive_trouble(message: &str, partly: bool) -> String {
+    let format = FORMATS.iter().find_map(|(prefix, file)| {
+        let rest = message.strip_prefix(prefix)?.strip_prefix(": ")?;
+        Some((rest, *file))
+    });
+    let Some((rest, file)) = format else {
+        return escape_for_display(message).into_owned();
+    };
+    let is_damaged = ["not a", "it is not a", "corrupt "]
+        .iter()
+        .any(|start| rest.starts_with(start));
+    if !is_damaged {
+        return escape_for_display(rest).into_owned();
+    }
+    // Nothing is wrong with such a file. The reason is the last part.
+    if rest.contains("not supported") {
+        let why = rest.rsplit(": ").next().unwrap_or(rest);
+        return escape_for_display(why).into_owned();
+    }
+    match partly {
+        true => "it is damaged.".to_string(),
+        false => format!("it is damaged or isn\u{2019}t {file}."),
     }
 }
 
@@ -871,6 +914,69 @@ mod tests {
         match result.unwrap() {
             Arrival::Archive(opened) => opened,
             Arrival::Folder(dir) => panic!("at {}", dir.display()),
+        }
+    }
+
+    #[test]
+    fn a_damaged_archive_is_said_in_plain_words() {
+        for (message, whole, partly) in [
+            (
+                "zip archive: not a zip archive: too short for an end record",
+                "it is damaged or isn\u{2019}t a zip file.",
+                "it is damaged.",
+            ),
+            (
+                "RPM package: corrupt package at offset 0: not an RPM package",
+                "it is damaged or isn\u{2019}t an RPM package.",
+                "it is damaged.",
+            ),
+            (
+                "7z archive: its end is missing",
+                "its end is missing",
+                "its end is missing",
+            ),
+            (
+                "tar archive: corrupt tar archive at offset 9: a continuation (not supported)",
+                "a continuation (not supported)",
+                "a continuation (not supported)",
+            ),
+            (
+                "it is nested\nan",
+                "it is nested[U+000A]an",
+                "it is nested[U+000A]an",
+            ),
+        ] {
+            assert_eq!(archive_trouble(message, false), whole);
+            assert_eq!(archive_trouble(message, true), partly);
+        }
+    }
+
+    /// The messages come from another crate: a file of rubbish by the name of
+    /// each format gives the sentence for it.
+    #[test]
+    fn rubbish_is_said_to_be_no_file_of_its_format() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (dir, _, archives) = fixture(&runtime);
+        for (name, magic, file) in [
+            ("a.zip", &b"PK\x03\x04"[..], "a zip file"),
+            ("a.cab", b"MSCF\0\0\0\0", "a cabinet file"),
+            ("a.a", b"!<arch>\nrubbish", "an ar archive"),
+            ("a.rpm", b"\xed\xab\xee\xdb", "an RPM package"),
+        ] {
+            let path = dir.path().canonicalize().unwrap().join(name);
+            let mut bytes = magic.to_vec();
+            bytes.resize(700, b'x');
+            std::fs::write(&path, bytes).unwrap();
+            let to = Destination::Container(container_path(&path).unwrap());
+            let ticket = OpenTicket::default();
+            let opening = archives.open(to, &ticket);
+            let err = match runtime.block_on(opening) {
+                Err(err) => err,
+                Ok(_) => panic!("{name} was opened"),
+            };
+            let said = err.message(name).unwrap();
+            let end = format!("it is damaged or isn\u{2019}t {file}.");
+            assert!(said.ends_with(&end), "{said}: {}", err.log_text());
         }
     }
 

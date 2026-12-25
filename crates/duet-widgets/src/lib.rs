@@ -18,6 +18,7 @@
 
 pub mod assets;
 pub mod compat;
+pub mod cut;
 pub mod dialog;
 pub mod input;
 pub mod layout;

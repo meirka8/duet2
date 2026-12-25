@@ -435,8 +435,8 @@ write off; a live check of the mouse-only palette path on GNOME and KDE.
 console window; Duet's Enter runs it in a capture pane above the line.
 Since the G3 UAT fix the pane answers prompts: the unterminated prompt
 is the pane's last line and a separate **answer field** takes the
-command field's place (prefix `input ›`, placeholder "Input for “…”
-(Enter sends it, Ctrl+C stops the command)"). Enter sends its text to
+command field's place (prefix `input ›`, placeholder "Enter sends
+input, Ctrl+C stops “…”"). Enter sends its text to
 the command's stdin (echoed after the prompt; `••••` and a masked field
 when the prompt asks for a password, passphrase, PIN or token), Ctrl+D
 ends its input, and Ctrl+C with no text selected stops the command
@@ -454,8 +454,8 @@ text (a fresh field), then hides the pane; if it hid the pane, the next
 Enter shows it again. What the pane still cannot do:
 
 - **Lines entered while a `cd` is on its way wait and then run one by
-  one**, and so do lines entered while others still wait ("Next: …" at
-  the end of the field). Once none waits, what is typed while a command
+  one**, and so do lines entered while others still wait ("Next: …"
+  above the field). Once none waits, what is typed while a command
   runs is that command's input again, as in a terminal: a line typed just
   after the last waiting one started goes to it, not into the queue. The
   waiting lines don't start by themselves once something was typed since
@@ -488,7 +488,7 @@ Enter shows it again. What the pane still cannot do:
 - **A line that can't run leaves the field** (its `cd` failed or was
   given up, Ctrl+C on a command before it, the panel shows another folder
   by then, or the panel is in an archive). It is shown above the field as
-  "Not run" and Up recalls it. It doesn't go back into the field: the next
+  "Not run" until Up has recalled it. It doesn't go back into the field: the next
   line typed would be joined to it.
 - An answer typed **before its prompt arrives** is not masked (the mask
   follows the prompt), and a prompt that ends in a newline, or that
@@ -1820,7 +1820,7 @@ PR #101 (both merged 2026-12-18).
   adds "+N copying alongside"; files that finished copying and wait for
   a batched durability flush are shown as "writing N to disk", not as
   current. Only the source's name is shown, not its target directory.
-  The status-bar tray still shows aggregates only.
+  The operation tray still shows aggregates only.
 - **FR-OPS-03: a copy's progress was what was handed to the kernel, not
   what is on disk** (2026-12-20). Bytes count when
   `copy_file_range`/`write` return, so on a slow disk the bar reached
@@ -2196,6 +2196,35 @@ Duet follows the desktop's light or dark preference whatever
 At 640x600 with the panels one above the other, the command line and the
 F-key bar are pushed out of the window. A larger window, or panels side by
 side, shows them.
+
+## A narrow panel leaves columns out
+
+Name keeps 160 px. In a panel too narrow for that and the rest, Modified is
+drawn narrower, then columns are left out: Attr, Ext, Modified, Size. The
+columns and widths the user set are kept, and come back with the room. The
+header menu says "(no room)" beside a column left out. While the listing is
+sorted by such a column, the footer says so. A
+column can't be dragged so wide that another, or itself, would have to be
+left out.
+
+A name too long for its column keeps its extension and the end of its stem.
+In the Thumbnails view it does not yet. In the search dialog's list a long
+path is cut among its folders, and only then in its name.
+For a result in an archive the archive's name stays in sight beside it.
+Two such names can still look the same ("IMG_2025…_holid.jpeg"). While
+nothing is selected, the footer therefore shows the whole name under the
+cursor, in the place of the counts, when its row had no room for it (a name
+wider than the panel is cut in the middle there too). Not in the Thumbnails
+view.
+
+At the bottom of a narrow window the last function keys are left out; the
+keys work all the same. While a job runs, the operation tray stands at the
+end of the command line's row; in a window narrower than 800 px it leaves
+out the speed.
+
+A panel's footer that doesn't fit is shortened: "0/2 files, 0/1 dir · 0 B/1.4
+KB · 18.3 GB free", without the disk's size. If that doesn't fit either, the
+selected and total bytes go before the free space does.
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 
@@ -3193,10 +3222,9 @@ break, `b` became `ab`.
 
 A field doesn't take a text (pasted, or completed with Tab) with a noncharacter
 (U+FDD0 to U+FDEF) that it uses for line breaks itself, and says so under it; a
-name with such characters can be edited. In the panels, lists
-and questions both are written out, as `[U+000A]` and `[U+FDD0]`; in the path at
-the top of a panel for a folder on disk a line break is a blank and such a
-character `↵`.
+name with such characters can be edited. In the panels, the path
+above them, lists and questions both are written out, as `[U+000A]` and
+`[U+FDD0]`.
 
 The search dialog doesn't look for a text over several lines and says so: files
 are searched line by line.
