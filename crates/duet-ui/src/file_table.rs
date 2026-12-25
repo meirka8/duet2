@@ -1692,10 +1692,10 @@ impl FileTableDelegate {
             }
             _ => None,
         };
-        let count = self.count_matches(&query);
+        let count = (mode == QuickSearchMode::Filter).then(|| self.count_matches(&query));
         if let Some(session) = self.quick_search.as_mut() {
             session.jump_match = found;
-            session.filter_match_count = (mode == QuickSearchMode::Filter).then_some(count);
+            session.filter_match_count = count;
         }
     }
 

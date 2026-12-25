@@ -6418,9 +6418,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_covered() {
-            return;
-        }
         let (side, _, name) = self.command_line_context(cx);
         let table = self.table_on(side, cx);
         let line = self.command_line.read(cx);
@@ -6712,10 +6709,14 @@ impl Render for Workspace {
                 this.open_command_palette(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CmdlineInsertName, window, cx| {
-                this.insert_cursor_name_into_command_line(false, window, cx);
+                if !this.is_covered() {
+                    this.insert_cursor_name_into_command_line(false, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CmdlineInsertPath, window, cx| {
-                this.insert_cursor_name_into_command_line(true, window, cx);
+                if !this.is_covered() {
+                    this.insert_cursor_name_into_command_line(true, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CmdlineFocusHistory, window, cx| {
                 this.focus_command_line(true, window, cx);
@@ -6957,14 +6958,15 @@ impl Render for Workspace {
             .when_some(self.job_report_dialog.clone(), |this, state| {
                 this.child(Layer::JobReport.over_all(job_report_dialog_overlay(&state, cx)))
             })
-            .when_some(self.conflict_dialog.clone(), |this, state| {
-                this.child(Layer::Conflict.over_all(conflict_dialog_overlay(&state, cx)))
-            })
             .when_some(self.recovery_dialog.clone(), |this, state| {
                 this.child(Layer::Recovery.over_all(recovery_dialog_overlay(&state, cx)))
             })
             .when_some(self.trash_dialog.clone(), |this, state| {
                 this.child(Layer::Trash.over_all(trash_dialog_overlay(&state, cx)))
+            })
+            // On top: it comes by itself, over whatever is open.
+            .when_some(self.conflict_dialog.clone(), |this, state| {
+                this.child(Layer::Conflict.over_all(conflict_dialog_overlay(&state, cx)))
             })
     }
 }
