@@ -1015,6 +1015,103 @@ fn tab_brings_every_field_into_sight(cx: &mut TestAppContext) {
     });
 }
 
+/// In the smallest window the form makes room for what was found, and is
+/// there again for the next search.
+#[gpui::test]
+fn the_form_folds_where_there_is_no_room_for_it(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        for ix in 0..30 {
+            std::fs::write(dir.path().join(format!("f{ix:02}.txt")), "needle").unwrap();
+        }
+        let dir = dir.path().canonicalize().unwrap();
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        let draw = |vcx: &mut VisualTestContext| {
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                let _ = vcx.update(|window, cx| window.draw(cx));
+            }
+            dialog.read_with(vcx, |d, _| d.is_folded())
+        };
+        let at = |vcx: &mut VisualTestContext, what| vcx.debug_bounds(what).expect("drawn");
+        assert!(!draw(vcx));
+        let before = at(vcx, "search-results").size.height;
+        search(vcx, &dialog, "*.txt", "needle");
+        assert!(draw(vcx), "folds as the search ends");
+        let list = at(vcx, "search-results");
+        assert!(list.size.height >= before + px(100.), "{before:?} {list:?}");
+        let (line, card) = (at(vcx, "search-folded"), at(vcx, "search-dialog-card"));
+        assert!(line.size.height <= px(24.), "one line: {line:?}");
+        assert!(line.top() >= card.top() && line.right() <= card.right());
+        assert!(line.bottom() <= list.top(), "{line:?} {list:?}");
+        assert!(at(vcx, "search-dialog-hints").bottom() <= card.bottom());
+
+        let field = |vcx: &mut VisualTestContext, field: &'static str| {
+            assert!(!draw(vcx), "{field}");
+            assert!(!list_has_focus(vcx, &dialog), "{field}");
+            let (form, at) = (at(vcx, "search-form"), at(vcx, field));
+            assert!(at.top() >= form.top() - px(1.), "{field}: {at:?} {form:?}");
+            assert!(at.bottom() <= form.bottom() + px(1.), "{at:?} {form:?}");
+        };
+        // Moving in the list leaves it folded; Tab and Shift+Tab don't.
+        vcx.simulate_keystrokes("down pagedown");
+        assert!(draw(vcx));
+        for (there, name, back) in [
+            ("shift-tab", "Subfolder levels", "tab"),
+            ("tab", "Search for:", "shift-tab"),
+        ] {
+            vcx.simulate_keystrokes(there);
+            field(vcx, name);
+            vcx.simulate_keystrokes(back);
+            assert!(draw(vcx), "{back}");
+        }
+        // A switch is turned, and the field it is about has the focus: what
+        // is typed right after it goes there.
+        for (key, ix, name) in [("alt-v", 0, "Search for:"), ("alt-w", 2, "Containing:")] {
+            let was = dialog.read_with(vcx, |d, cx| d.memory(cx));
+            vcx.simulate_keystrokes(key);
+            vcx.simulate_input("x");
+            field(vcx, name);
+            let now = dialog.read_with(vcx, |d, cx| d.memory(cx));
+            let turned = |m: &SearchMemory| (m.options.case_sensitive, m.options.whole_words);
+            assert_ne!(turned(&was), turned(&now), "{key}");
+            let text = |m: &SearchMemory| match ix {
+                0 => m.fields.name.clone(),
+                _ => m.fields.content.clone(),
+            };
+            assert_eq!(text(&now), format!("{}x", text(&was)), "{key}");
+            // Another search folds it again.
+            vcx.simulate_keystrokes("backspace");
+            press_enter(vcx);
+            wait_until(vcx, |vcx| status(vcx, &dialog).starts_with("Done"));
+            wait_until(vcx, |vcx| list_has_focus(vcx, &dialog));
+            assert!(draw(vcx), "{key}");
+        }
+        // So does a click on the line unfold it, and one on a row leaves the
+        // form as it is.
+        let line = at(vcx, "search-folded").center();
+        vcx.simulate_click(line, gpui::Modifiers::none());
+        field(vcx, "Search for:");
+        let row = at(vcx, "search-results").origin + gpui::point(px(40.), px(12.));
+        vcx.simulate_click(row, gpui::Modifiers::none());
+        assert!(!draw(vcx));
+        assert!(list_has_focus(vcx, &dialog));
+        // Where there is room for all of it, it never folds.
+        vcx.simulate_keystrokes("tab shift-tab");
+        assert!(draw(vcx));
+        vcx.simulate_resize(gpui::size(px(1000.), px(900.)));
+        assert!(!draw(vcx));
+        vcx.simulate_keystrokes("tab shift-tab");
+        assert!(!draw(vcx));
+        // Esc closes the dialog from the folded form too.
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        assert!(draw(vcx));
+        vcx.simulate_keystrokes("escape");
+        wait_until(vcx, |vcx| !dialog_is_open(&workspace, vcx));
+    });
+}
+
 /// Why a field didn't take a text is said in a line of its own below the
 /// fields, and the field stays in sight.
 #[gpui::test]

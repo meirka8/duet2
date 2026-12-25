@@ -7973,11 +7973,23 @@ fn footer_text(
         if line_width(&named, window) <= width {
             return (named, true);
         }
+        // That the listing may be out of date has to be seen all the same.
+        let marker = table
+            .live_refresh_marker()
+            .map(|marker| SharedString::from(format!(" \u{b7} {marker}")));
+        let beside = marker.as_ref().map(|marker| line_width(marker, window));
+        let room = width - beside.unwrap_or_default();
         let style = window.text_style();
         let size = style.font_size.to_pixels(window.rem_size());
         let keep = duet_widgets::cut::Keep::Ends;
-        let cut = duet_widgets::cut::fit(&name, keep, width, style.font(), size, window);
-        return (cut.map_or(name, |cut| cut.text), true);
+        let cut = duet_widgets::cut::fit(&name, keep, room, style.font(), size, window);
+        let name = cut.map_or(name, |cut| cut.text);
+        let Some(marker) = marker else {
+            return (name, true);
+        };
+        let text = SharedString::from(format!("{name}{marker}"));
+        let fits = line_width(&text, window) <= width;
+        return (text, fits);
     }
     let shorter = |form| panel_footer_text_as(form, table, cx);
     footer_that_fits(width, long, shorter, window)
@@ -21322,6 +21334,16 @@ mod tests {
                     "{text}"
                 );
             }
+            // That nothing is refreshed is said beside the name alone, too.
+            on(vcx, names[0]);
+            table.update(vcx, |table, cx| table.set_auto_refresh_for_test(false, cx));
+            let whole = "IMG_20251224_183012_holid.jpeg \u{b7} auto-refresh off";
+            let room = vcx.update(|window, _| f32::from(line_width(&whole.into(), window)));
+            assert_eq!(footer(vcx, room + 1.), whole);
+            let text = footer(vcx, room - 20.);
+            assert!(text.contains('\u{2026}'), "{text}");
+            assert!(text.ends_with(" \u{b7} auto-refresh off"), "{text}");
+            table.update(vcx, |table, cx| table.set_auto_refresh_for_test(true, cx));
             // One that is whole in its row leaves the counts.
             on(vcx, "a.txt");
             assert!(footer(vcx, 2000.).starts_with("0 of 3 files"));

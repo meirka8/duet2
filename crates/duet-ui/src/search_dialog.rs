@@ -58,6 +58,12 @@
 //! while the focus is still in a field, the focus moves to the list, as
 //! in TC.
 //!
+//! In a dialog too low for the whole form, the form is folded to one line
+//! while the keyboard is in a list with results, and the list has the room.
+//! Tab, Shift+Tab, a switch's key or a click on the line unfold it, with the
+//! focus in a field. A click on a row doesn't fold it: the rows would move
+//! between the two clicks of a double click.
+//!
 //! # Archives
 //!
 //! With Alt+A (off by default) the files Enter opens as folders are searched
@@ -601,6 +607,16 @@ pub(crate) struct SearchDialogState {
     results_focus: FocusHandle,
     /// The fields, in a window too low for all of the dialog.
     form_scroll: gpui::ScrollHandle,
+    /// The keyboard went to the list: the form is folded if it has to be.
+    may_fold: bool,
+    /// The form is drawn as one line -- see the module documentation.
+    folded: bool,
+    /// The field to focus at the next render, as it unfolds the form.
+    pending_field: Option<usize>,
+    /// The window's height the last time, and the least one that has room
+    /// for the whole form, as far as is known.
+    window_height: Pixels,
+    whole_from: Pixels,
     scroll: UniformListScrollHandle,
     phase: Phase,
     progress: SearchProgress,
@@ -610,9 +626,9 @@ pub(crate) struct SearchDialogState {
     form_error: Option<String>,
     /// [`Self::form_error`] is an answer, not an error.
     is_hint: bool,
-    /// Whether a field's refusal of a text and [`Self::form_error`] were
-    /// drawn the last time.
-    drawn_below: (bool, bool),
+    /// Whether a field's refusal of a text, [`Self::form_error`] and the
+    /// folded form were drawn the last time.
+    drawn_below: (bool, bool, bool),
     handle: Option<SearchHandle>,
     /// Bumped per search; events from an older one are dropped.
     generation: u64,
@@ -691,13 +707,18 @@ impl SearchDialogState {
             cursor: 0,
             results_focus: cx.focus_handle(),
             form_scroll: gpui::ScrollHandle::new(),
+            may_fold: false,
+            folded: false,
+            pending_field: None,
+            window_height: Pixels::ZERO,
+            whole_from: Pixels::ZERO,
             scroll: UniformListScrollHandle::new(),
             phase: Phase::Idle,
             progress: SearchProgress::default(),
             first_error: None,
             form_error: None,
             is_hint: false,
-            drawn_below: (false, false),
+            drawn_below: (false, false, false),
             handle: None,
             generation: 0,
             started: None,
@@ -1331,7 +1352,10 @@ impl SearchDialogState {
                     .state()
                     .update(cx, |state, cx| focus_at_end(state, window, cx));
             }
-            Stop::Results => window.focus(&self.results_focus),
+            Stop::Results => {
+                window.focus(&self.results_focus);
+                self.may_fold = true;
+            }
         }
         cx.notify();
     }
@@ -1357,8 +1381,46 @@ impl SearchDialogState {
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut SearchOptions)) {
+        let before = self.options;
         f(&mut self.options);
+        if self.folded {
+            let (now, content) = (self.options, 2);
+            let of_text = now.text_regex != before.text_regex
+                || now.whole_words != before.whole_words
+                || now.not_containing != before.not_containing
+                || now.encodings != before.encodings
+                || now.skip_binary != before.skip_binary;
+            self.pending_field = Some(if of_text { content } else { 0 });
+        }
         cx.notify();
+    }
+
+    /// Decides whether the form is folded in the frame now drawn.
+    fn fold_or_unfold(&mut self, window: &Window, cx: &App) {
+        if !self.folded {
+            // How much of the form the last frame had no room for.
+            let missing = self.form_scroll.max_offset().height;
+            self.whole_from = if missing < px(1.) {
+                Pixels::ZERO
+            } else {
+                self.window_height + missing
+            };
+        }
+        self.window_height = window.viewport_size().height;
+        if matches!(self.current_stop(window, cx), Some(Stop::Field(_))) {
+            self.may_fold = false;
+        }
+        let has_rows = if self.lists_skipped {
+            !self.skipped.is_empty()
+        } else {
+            !self.results.is_empty()
+        };
+        self.folded = self.may_fold && has_rows && self.window_height < self.whole_from;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_folded(&self) -> bool {
+        self.folded
     }
 
     pub(crate) fn status_text(&self) -> String {
@@ -1758,7 +1820,13 @@ impl Render for SearchDialogState {
             && matches!(self.current_stop(window, cx), Some(Stop::Field(_)))
         {
             window.focus(&self.results_focus);
+            self.may_fold = true;
         }
+        if let Some(ix) = self.pending_field.take() {
+            self.focus_stop(Stop::Field(ix), window, cx);
+        }
+        self.fold_or_unfold(window, cx);
+        let folded = self.folded;
         self.results_focus_is_focused = self.results_focus.is_focused(window);
         // Below the form, whole: the small fields have no room for it. And so
         // it says which field.
@@ -1766,8 +1834,8 @@ impl Render for SearchDialogState {
         let refusal =
             fields.find_map(|(input, field)| input.refusal_of(&format!("\u{201c}{field}\u{201d}")));
         // Such a line takes room from the form, which may have to scroll once
-        // it has its new height.
-        let below = (refusal.is_some(), self.form_error.is_some());
+        // it has its new height. One that unfolds has none before it is drawn.
+        let below = (refusal.is_some(), self.form_error.is_some(), folded);
         if std::mem::replace(&mut self.drawn_below, below) != below {
             cx.defer_in(window, |this, window, cx| {
                 if let Some(Stop::Field(ix)) = this.current_stop(window, cx) {
@@ -1888,7 +1956,7 @@ impl Render for SearchDialogState {
                     })),
                 );
         // (Not above the list of what was left out: the room is needed.)
-        let cost = (o.in_archives && !self.lists_skipped)
+        let cost = (o.in_archives && !self.lists_skipped && !folded)
             .then(|| cost_text(!self.inputs[2].value(cx).is_empty()));
 
         let text_switches =
@@ -2089,6 +2157,32 @@ impl Render for SearchDialogState {
                     dialog.gap_2().p_3()
                 }
             })
+            .when(folded, |this| {
+                this.child(
+                    div()
+                        .id("search-folded")
+                        .debug_selector(|| "search-folded".into())
+                        .flex_none()
+                        .flex()
+                        .gap_3()
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .child(
+                            cut_with_ellipsis(div().flex_1().min_w_0())
+                                .font_weight(FontWeight::BOLD)
+                                .child(SharedString::from(self.results_label.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(tokens.color.accent)
+                                .child("Tab: change the search"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.focus_stop(Stop::Field(0), window, cx)
+                        })),
+                )
+            })
             .child(
                 // The list gives way first, down to a few rows; then this
                 // scrolls. What is below stays in sight. Every field is in a
@@ -2111,6 +2205,7 @@ impl Render for SearchDialogState {
                     })
                     .overflow_y_scroll()
                     .track_scroll(&self.form_scroll)
+                    .when(folded, |form| form.hidden())
                     .child(
                         div()
                             .w_full()

@@ -6589,6 +6589,13 @@ impl FileTable {
         }
     }
 
+    /// As if the setting were `on`, for [`Self::live_refresh_marker`].
+    #[cfg(test)]
+    pub(crate) fn set_auto_refresh_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.live.enabled = on;
+        cx.notify();
+    }
+
     /// Live rereads this tab has started (T-3.2.5).
     #[cfg(test)]
     pub(crate) fn live_rereads(&self) -> u64 {
