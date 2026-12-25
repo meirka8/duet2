@@ -974,8 +974,9 @@ its last step; the sources stayed. Now:
   - A second mount *below* the two folders is found by its path in the mount
     table. If the panel's path goes through a symbolic link, it is not.
   - If the drive goes away in that moment, the empty folder stays. It can be
-    deleted. Cancel ends the job after 2 seconds then, also if the drive does
-    not answer at all.
+    deleted. During this search Cancel ends the job after 2 seconds, also if the
+    drive does not answer at all. A job that is copying already waits for the
+    drive.
   - Where the kernel's mount table cannot be read, nothing is made anywhere and
     files are compared, as with rclone; a second mount *below* the folders is
     not noticed then.

@@ -1036,8 +1036,13 @@ impl Look {
                 // folders below.)
                 _ => Answer::Unknown,
             };
-            // (The answer to a call that worked can get lost.)
-            let is_there = made.as_ref().map_or_else(|e| may_pass(e.kind()), |()| true);
+            // The answer to a call that worked can get lost, and then the next
+            // one finds it there. (Nobody else has the name. If it is the one
+            // in the destination, that is not empty and stays.)
+            let is_there = made.as_ref().map_or_else(
+                |e| may_pass(e.kind()) || e.kind() == ErrorKind::Conflict,
+                |()| true,
+            );
             if is_there && answer != Answer::One {
                 remove_empty(&*self.fs, &mark).await;
             }

@@ -61,6 +61,9 @@ pub struct TwoMounts {
     /// What mount `b` was asked about already, if it shows every entry as it
     /// was before (longer) the first time.
     shown_old: Option<Mutex<HashSet<PathBuf>>>,
+    /// Makes the outer folder of a mark in this folder, but the answer to the
+    /// first call gets lost.
+    loses_answer: Option<PathBuf>,
     /// Calls about marks.
     marks: Mutex<Vec<String>>,
     /// Called at each, before it does anything, with how many there were.
@@ -101,6 +104,7 @@ impl TwoMounts {
             no_mkdir: None,
             whole_seconds: None,
             shown_old: None,
+            loses_answer: None,
             marks: Mutex::default(),
             at_mark: None,
         }
@@ -234,6 +238,15 @@ impl FileSystem for TwoMounts {
             && (hidden || !Path::new(self.at(p).inner().as_str()).exists())
         {
             return Err(error(p, ErrorKind::Permission));
+        }
+        if self.loses_answer.is_some()
+            && self.loses_answer.as_deref() == path.parent()
+            && p.inner().as_str().ends_with("-duet-one-folder")
+            && !Path::new(self.at(p).inner().as_str()).exists()
+        {
+            LocalFs.create_dir(&self.at(p), mode).await?;
+            self.made(p);
+            return Err(error(p, ErrorKind::Fatal));
         }
         match LocalFs.create_dir(&self.at(p), mode).await {
             Err(e) if hidden && e.kind() == ErrorKind::Conflict => {}
@@ -936,6 +949,72 @@ fn a_cancelled_job_leaves_no_mark() {
     }
 }
 
+/// A job that is cancelled at a drive that does not answer, and ends. What is
+/// left of its search waits, in the runtime, until the flag is set.
+fn left_behind(world: &World, hangs_at: usize) -> (tokio::runtime::Runtime, Arc<AtomicBool>) {
+    let (mut fs, plan) = from_many_folders(world);
+    let control = ExecutionControl::new();
+    let (cancels, answers) = (control.clone(), Arc::new(AtomicBool::new(false)));
+    let waits = Arc::clone(&answers);
+    fs.at_mark = Some(Box::new(move |count| {
+        if count >= hangs_at {
+            cancels.cancel();
+            while !waits.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ended = run_on(&runtime, fs, world, JOB, plan, control);
+    if ended.is_none() {
+        answers.store(true, Ordering::SeqCst); // Or the runtime waits for it.
+    }
+    let (report, outcome) = ended.expect("the job ends");
+    assert!(report.errors.is_empty(), "{hangs_at}: {report:?}");
+    assert_eq!(outcome, Some(JobOutcome::Cancelled), "{hangs_at}");
+    (runtime, answers)
+}
+
+/// `None` if it does not end.
+fn run_on(
+    runtime: &tokio::runtime::Runtime,
+    fs: TwoMounts,
+    world: &World,
+    id: u64,
+    plan: Plan,
+    control: ExecutionControl,
+) -> Option<(JobReport, Option<JobOutcome>)> {
+    let journal = Journal::open(JobId(id), &world.state).expect("open journal");
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (fs, id, kind) = (Arc::new(fs), JobId(id), JobKind::Move);
+    let job = execute(fs, id, kind, plan, journal, 4, events, control, None);
+    let limit = std::time::Duration::from_secs(20);
+    let ended = runtime.block_on(async { tokio::time::timeout(limit, tokio::spawn(job)).await });
+    let report = ended.ok()?.unwrap();
+    let mut outcome = None;
+    while let Ok(event) = seen.try_recv() {
+        if let JobEvent::Finished { outcome: found, .. } = event {
+            outcome = Some(found);
+        }
+    }
+    Some((report, outcome))
+}
+
+/// Until what is left of a search has cleaned up.
+#[track_caller]
+fn wait_for(world: &World, then: &BTreeMap<PathBuf, String>, context: &str) {
+    let since = std::time::Instant::now();
+    while tree(&world.root) != *then {
+        let waited = since.elapsed().as_secs();
+        assert!(waited < 20, "{context}: {:?}", tree(&world.root));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// A drive that does not answer, on a runtime with one worker: a cancel ends
 /// the job, and once the drive is back no mark stays.
 #[test]
@@ -943,57 +1022,91 @@ fn a_drive_that_hangs_does_not_hold_a_cancelled_job() {
     // While the first mark is made, while it is looked for, while it is removed.
     for hangs_at in [1, 5, 1 + 60 * 3] {
         let world = World::new();
-        let (mut fs, plan) = from_many_folders(&world);
-        let before = tree(&world.root);
-        let control = ExecutionControl::new();
-        let (cancels, answers) = (control.clone(), Arc::new(AtomicBool::new(false)));
-        let waits = Arc::clone(&answers);
-        fs.at_mark = Some(Box::new(move |count| {
-            if count >= hangs_at {
-                cancels.cancel();
-                while !waits.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-        }));
-        let journal = Journal::open(JobId(JOB), &world.state).expect("open journal");
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let (id, kind) = (JobId(JOB), JobKind::Move);
-        let job = execute(
-            Arc::new(fs),
-            id,
-            kind,
-            plan,
-            journal,
-            4,
-            events,
-            control,
-            None,
-        );
-        let since = std::time::Instant::now();
-        let limit = std::time::Duration::from_secs(20);
-        let ended =
-            runtime.block_on(async { tokio::time::timeout(limit, tokio::spawn(job)).await });
+        let (_runtime, answers) = left_behind(&world, hangs_at);
+        let mut before = tree(&world.root);
+        before.retain(|path, _| !path.to_string_lossy().contains("-duet-one-folder"));
+        assert_eq!(before.len(), 60 * 2 + 2, "{hangs_at}");
         answers.store(true, Ordering::SeqCst);
-        let report = ended.expect("the job ends").unwrap();
-        assert!(report.errors.is_empty(), "{hangs_at}: {report:?}");
-        let mut outcome = None;
-        while let Ok(event) = seen.try_recv() {
-            if let JobEvent::Finished { outcome: found, .. } = event {
-                outcome = Some(found);
+        wait_for(&world, &before, &hangs_at.to_string());
+    }
+}
+
+/// The same move again, and what was left of the first search wakes up while
+/// the second one makes, looks for and removes its marks, or later.
+#[test]
+fn a_search_left_behind_does_not_disturb_the_next_job() {
+    // (Each cancel takes 2 seconds.)
+    std::thread::scope(|threads| {
+        for hangs_at in [1, 5, 1 + 60 * 3] {
+            for wakes_at in [1, 3, 8, 60, 1 + 60 * 3, usize::MAX] {
+                threads.spawn(move || next_to_one_left_behind(hangs_at, wakes_at));
             }
         }
-        assert_eq!(outcome, Some(JobOutcome::Cancelled), "{hangs_at}");
-        // What is left of the search cleans up.
-        while tree(&world.root) != before {
-            let waited = since.elapsed();
-            assert!(waited < 2 * limit, "{hangs_at}: {:?}", tree(&world.root));
-            std::thread::sleep(std::time::Duration::from_millis(20));
+    });
+}
+
+fn next_to_one_left_behind(hangs_at: usize, wakes_at: usize) {
+    let context = format!("{hangs_at} {wakes_at}");
+    let world = World::new();
+    let (runtime, answers) = left_behind(&world, hangs_at);
+    let (a, b) = (world.root.join("a"), world.root.join("b"));
+    let files: Vec<PathBuf> = (0..60).map(|n| a.join(format!("{n}/f{n}"))).collect();
+    let mut then = tree(&world.root);
+    then.retain(|path, _| !path.to_string_lossy().contains("-duet-one-folder"));
+    for file in &files {
+        let content = then.remove(file).unwrap();
+        then.insert(b.join(file.file_name().unwrap()), content);
+    }
+    let mut fs = TwoMounts::new(&world.root, false, Driver::Asks);
+    let options = options(ConflictPolicy::Overwrite, false);
+    let plan = plan(&fs, JobKind::Move, &files, &b, options);
+    let wakes = Arc::clone(&answers);
+    fs.at_mark = Some(Box::new(move |count| {
+        if count == wakes_at {
+            wakes.store(true, Ordering::SeqCst);
+        }
+    }));
+    let control = ExecutionControl::new();
+    let ended = run_on(&runtime, fs, &world, RESUME_JOB, plan, control);
+    let was_woken = answers.swap(true, Ordering::SeqCst);
+    assert_eq!(was_woken, wakes_at != usize::MAX, "{context}");
+    let (report, outcome) = ended.expect(&context);
+    assert!(report.errors.is_empty(), "{context}: {report:?}");
+    assert!(report.skipped.is_empty(), "{context}: {report:?}");
+    assert_eq!(report.files_completed, 60, "{context}");
+    assert_eq!(outcome, Some(JobOutcome::Completed), "{context}");
+    wait_for(&world, &then, &context);
+}
+
+/// The folder is made, the answer does not arrive, and asked again the server
+/// says that it is there already.
+#[test]
+fn a_mark_whose_answer_got_lost_does_not_stay() {
+    for driver in BOTH {
+        for in_folder in ["a", "b"] {
+            for one_storage in [true, false] {
+                let context = format!("{driver:?} {in_folder} {one_storage}");
+                let world = World::new();
+                let (a, b) = (world.root.join("a"), world.root.join("b"));
+                fill(&a);
+                std::fs::create_dir(&b).unwrap();
+                let before = tree(&a);
+                let mut fs = TwoMounts::new(&world.root, one_storage, driver);
+                fs.loses_answer = Some(world.root.join(in_folder));
+                let fs = Arc::new(fs);
+                let options = options(ConflictPolicy::Overwrite, false);
+                let plan = plan(&*fs, JobKind::Move, &[a.join("d")], &b, options);
+                let report = run_job(fs, &world.state, JOB, JobKind::Move, plan, 4);
+                if one_storage {
+                    assert_eq!(tree(&a), before, "{context}: {report:?}");
+                    assert_refused(&report, &context);
+                } else {
+                    assert!(report.errors.is_empty(), "{context}: {report:?}");
+                    let left: Vec<PathBuf> = tree(&a).into_keys().collect();
+                    assert_eq!(left, [a.join("f")], "{context}");
+                    assert_eq!(tree(&b).len(), before.len() - 1, "{context}");
+                }
+            }
         }
     }
 }
