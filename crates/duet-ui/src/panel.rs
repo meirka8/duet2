@@ -34,6 +34,7 @@ use gpui::{
 use crate::columns::ColumnLayoutStore;
 use crate::file_table::{
     FedKind, FileTable, FileTableEvent, FileTableSettings, LockedNavigationHandler, TabRestore,
+    Unchosen,
 };
 use crate::live_refresh::PanelWatch;
 use crate::location::PanelLocation;
@@ -204,11 +205,16 @@ impl TabEntry {
     /// tab is remembered at its locked directory (TC restores it there
     /// after a restart), with no cursor entry when it was elsewhere --
     /// that name belongs to another directory's listing.
-    fn remembered_place(&self, cx: &App) -> (PanelLocation, Option<String>) {
+    /// With what the user had not chosen about the cursor.
+    fn remembered_place(&self, cx: &App) -> (PanelLocation, Option<String>, Unchosen) {
         let table = self.table.read(cx);
         match self.lock.base() {
-            Some(base) if self.away_from_base(cx) => (base.clone(), None),
-            _ => (table.location().clone(), table.cursor_entry_name(cx)),
+            Some(base) if self.away_from_base(cx) => (base.clone(), None, Unchosen::default()),
+            _ => (
+                table.location().clone(),
+                table.cursor_entry_name(cx),
+                table.unchosen(cx),
+            ),
         }
     }
 }
@@ -226,6 +232,7 @@ struct ClosedTab {
     location: PanelLocation,
     lock: TabLock,
     cursor_name: Option<String>,
+    unchosen: Unchosen,
     sort: (SortColumn, bool),
     view: ViewMode,
 }
@@ -305,6 +312,7 @@ impl Panel {
         for tab in tabs {
             let restore = TabRestore {
                 cursor_name: tab.cursor_name,
+                unchosen: Unchosen::from_session(tab.cursor_moved_from),
                 sort: (
                     sort_column_from_session(tab.sort_column, tab.unsorted),
                     tab.sort_ascending,
@@ -573,6 +581,7 @@ impl Panel {
         let restore = TabRestore {
             // Up from the locked tab: the entry on the way back to it.
             cursor_name: from.location().child_towards(&location),
+            unchosen: Unchosen::default(),
             sort: from.sort_state(cx),
             view: from.view_mode(),
         };
@@ -616,6 +625,7 @@ impl Panel {
         let location = self.active_table().read(cx).location().clone();
         let restore = TabRestore {
             cursor_name: None,
+            unchosen: Unchosen::default(),
             sort: self.active_table().read(cx).sort_state(cx),
             view: self.active_table().read(cx).view_mode(),
         };
@@ -635,6 +645,7 @@ impl Panel {
         let lock = active.lock.clone();
         let restore = TabRestore {
             cursor_name: active.table.read(cx).cursor_entry_name(cx),
+            unchosen: active.table.read(cx).unchosen(cx),
             sort: active.table.read(cx).sort_state(cx),
             view: active.table.read(cx).view_mode(),
         };
@@ -644,12 +655,13 @@ impl Panel {
 
     /// What `closed_stack` keeps of a tab being closed.
     fn closed_tab(tab: &TabEntry, cx: &App) -> ClosedTab {
-        let (location, cursor_name) = tab.remembered_place(cx);
+        let (location, cursor_name, unchosen) = tab.remembered_place(cx);
         let table = tab.table.read(cx);
         ClosedTab {
             location,
             lock: tab.lock.clone(),
             cursor_name,
+            unchosen,
             sort: table.sort_state(cx),
             view: table.view_mode(),
         }
@@ -707,6 +719,7 @@ impl Panel {
         };
         let restore = TabRestore {
             cursor_name: closed.cursor_name,
+            unchosen: closed.unchosen,
             sort: closed.sort,
             view: closed.view,
         };
@@ -900,7 +913,12 @@ impl Panel {
                     let table = t.table.read(cx);
                     let (sort_column, sort_ascending) = table.sort_state(cx);
                     let (sort_column, unsorted) = sort_column_to_session(sort_column);
-                    let (location, cursor_name) = t.remembered_place(cx);
+                    let (location, cursor_name, unchosen) = t.remembered_place(cx);
+                    // From an archive the session remembers its folder.
+                    let cursor_moved_from = match &location {
+                        PanelLocation::Local(_) => unchosen.moved_from(),
+                        PanelLocation::Virtual(_) => None,
+                    };
                     let (dir, cursor_name) = location.session_place(cursor_name);
                     let (locked, lock_dir_change) = t.lock.flags();
                     SessionTab {
@@ -908,6 +926,7 @@ impl Panel {
                         locked,
                         lock_dir_change,
                         cursor_name,
+                        cursor_moved_from,
                         sort_column,
                         sort_ascending,
                         unsorted,
@@ -1140,6 +1159,7 @@ mod tests {
             locked,
             lock_dir_change,
             cursor_name: None,
+            cursor_moved_from: None,
             sort_column: SessionSortColumn::Name,
             sort_ascending: true,
             unsorted: false,
@@ -2210,6 +2230,7 @@ mod tests {
                 locked: false,
                 lock_dir_change: false,
                 cursor_name: Some("b_file.txt".to_string()),
+                cursor_moved_from: None,
                 sort_column: SessionSortColumn::Name,
                 sort_ascending: false,
                 unsorted: false,
@@ -2258,6 +2279,7 @@ mod tests {
                 locked: false,
                 lock_dir_change: false,
                 cursor_name: Some("this_file_no_longer_exists.txt".to_string()),
+                cursor_moved_from: None,
                 sort_column: SessionSortColumn::Name,
                 sort_ascending: true,
                 unsorted: false,
@@ -2277,6 +2299,14 @@ mod tests {
                         Some("a_file.txt".to_string()),
                         "falls back to row 0 (name-ascending: a_file.txt) rather than \
                          leaving the cursor unset"
+                    );
+                    // Nobody chose it: delete asks.
+                    assert_eq!(
+                        table.file_targets(cx).why(),
+                        [
+                            "\u{201c}this_file_no_longer_exists.txt\u{201d} is gone, so the \
+                             cursor moved to this file."
+                        ]
                     );
                 });
             },

@@ -5,7 +5,7 @@
 
 use crate::file_table::listing_gate;
 
-use super::archives::{archives, press_on, wait_all_closed, wait_at, where_is, zip};
+use super::archives::{press_on, wait_all_closed, wait_at, where_is, zip};
 use super::stale_rows::{
     box_beside_same_names, left_in, on_parent_row, same_names_everywhere, with_no_confirmation,
 };
@@ -21,7 +21,10 @@ fn feed(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, root: &Path)
     });
 }
 
-fn dialogs(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Vec<&'static str> {
+pub(super) fn dialogs(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+) -> Vec<&'static str> {
     workspace.read_with(vcx, |ws, _| {
         let open = [
             ("copy/move", ws.copy_move_dialog.is_some()),
@@ -40,7 +43,7 @@ fn dialogs(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Vec<&'
 }
 
 /// Lets what runs on other threads end.
-fn give_it_time(vcx: &mut VisualTestContext, time: Duration) {
+pub(super) fn give_it_time(vcx: &mut VisualTestContext, time: Duration) {
     let until = std::time::Instant::now() + time;
     while std::time::Instant::now() < until {
         vcx.run_until_parked();
@@ -68,21 +71,16 @@ fn search_results_let_go_of_the_archive(cx: &mut TestAppContext) {
 #[gpui::test]
 fn an_archive_opened_late_does_not_replace_search_results(cx: &mut TestAppContext) {
     with_no_confirmation(cx, |workspace, vcx| {
-        let (_root, dir, _file) = box_beside_same_names();
+        let (_root, dir, file) = box_beside_same_names();
         focus_left_panel_at(&workspace, vcx, &dir);
         let table = left_active_table(&workspace, vcx);
-        let slow = SlowLocalFs {
-            inner: LocalFs,
-            delay: Duration::from_millis(100),
-        };
-        archives(&workspace, vcx)
-            .table()
-            .register_root(duet_types::MountId::local(), Arc::new(slow));
+        let held = listing_gate::hold(&listing_gate::opening(&file));
         press_on(vcx, &table, "box.zip", "enter");
         table.read_with(vcx, |t, _| assert!(t.is_opening()));
         feed(&workspace, vcx, &dir);
         table.read_with(vcx, |t, _| assert!(!t.is_opening()));
-        give_it_time(vcx, Duration::from_millis(900));
+        drop(held);
+        give_it_time(vcx, Duration::from_millis(200));
         table.read_with(vcx, |t, _| {
             assert!(t.fed_listing().is_some());
             assert_eq!(*t.location(), dir);
@@ -160,6 +158,9 @@ fn an_opening_kept_when_the_shown_place_goes_can_be_given_up(cx: &mut TestAppCon
             let table = left_in(&workspace, vcx, &file);
             let held = listing_gate::hold(&listing_gate::opening(&wanted));
             shown_goes_while_opening(&workspace, vcx, &table, (&file, &wanted));
+            // Until the footer says so, Esc and file keys leave it alone.
+            vcx.executor().advance_clock(Duration::from_secs(1));
+            vcx.run_until_parked();
             vcx.simulate_keystrokes(key);
             assert!(!table.read_with(vcx, |t, _| t.is_opening()));
             drop(held);
@@ -172,30 +173,157 @@ fn an_opening_kept_when_the_shown_place_goes_can_be_given_up(cx: &mut TestAppCon
     });
 }
 
+/// A second archive asked for after the panel has moved on its own takes the
+/// place of the first, which was kept.
+#[gpui::test]
+fn the_last_archive_asked_for_wins_though_the_shown_place_goes(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let (_root, dir, file) = box_beside_same_names();
+        let (_root2, _dir2, first) = box_beside_same_names();
+        let (_root3, _dir3, second) = box_beside_same_names();
+        let table = left_in(&workspace, vcx, &file);
+        let held = listing_gate::hold(&listing_gate::opening(&first));
+        let held_too = listing_gate::hold(&listing_gate::opening(&second));
+        shown_goes_while_opening(&workspace, vcx, &table, (&file, &first));
+        let to = second.clone();
+        workspace.update_in(vcx, |ws, window, cx| {
+            ws.go_to_typed_path(PanelSide::Left, to, |_, _, _| {}, window, cx);
+        });
+        drop(held);
+        give_it_time(vcx, Duration::from_millis(200));
+        assert_eq!(Path::new(&where_is(vcx, &table)), dir, "not the first");
+        assert!(table.read_with(vcx, |t, _| t.is_opening()));
+        drop(held_too);
+        wait_at(vcx, &table, &second);
+        vcx.simulate_keystrokes("alt-left");
+        wait_at(vcx, &table, &dir);
+        wait_all_closed(&workspace, vcx);
+    });
+}
+
+/// The tab is closed while its opening goes on without the place it was
+/// asked for in: nothing stays open, and the other tab is left alone.
+#[gpui::test]
+fn closing_the_tab_gives_up_an_opening_that_was_kept(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let (_root, dir, file) = box_beside_same_names();
+        let (_root2, _dir2, wanted) = box_beside_same_names();
+        focus_left_panel_at(&workspace, vcx, &dir);
+        let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+        panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
+        let table = left_in(&workspace, vcx, &file);
+        let held = listing_gate::hold(&listing_gate::opening(&wanted));
+        shown_goes_while_opening(&workspace, vcx, &table, (&file, &wanted));
+        panel.update_in(vcx, |panel, window, cx| panel.close_active(window, cx));
+        drop(table);
+        drop(held);
+        give_it_time(vcx, Duration::from_millis(200));
+        let left = left_active_table(&workspace, vcx);
+        assert_eq!(Path::new(&where_is(vcx, &left)), dir);
+        assert!(!left.read_with(vcx, |t, _| t.is_opening()));
+        wait_all_closed(&workspace, vcx);
+    });
+}
+
+/// Enter on `fake.zip`, which only has an archive's name, in `shown`, a
+/// folder or an archive; it is read, but the answer is held back.
+fn enter_on_fake(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+    shown: &Path,
+) -> (Entity<FileTable>, listing_gate::Held) {
+    let table = left_in(workspace, vcx, shown);
+    let held = listing_gate::hold(&listing_gate::opening(&shown.join("fake.zip")));
+    focus_left_panel(workspace, vcx);
+    press_on(vcx, &table, "fake.zip", "enter");
+    assert!(table.read_with(vcx, |t, _| t.is_opening()));
+    give_it_time(vcx, Duration::from_millis(300));
+    (table, held)
+}
+
+/// The user hears that `fake.zip` is gone, and nothing was launched.
+fn fake_is_gone(vcx: &mut VisualTestContext, table: &Entity<FileTable>) {
+    wait_until_live(vcx, |vcx| !table.read_with(vcx, |t, _| t.is_opening()));
+    let said = table.read_with(vcx, |t, _| t.last_live_notice().map(str::to_string));
+    let said = said.unwrap_or_default();
+    assert_eq!(said, "\u{201c}fake.zip\u{201d} no longer exists.");
+    give_it_time(vcx, Duration::from_millis(100));
+    assert!(crate::launcher::fake::started().is_empty());
+}
+
 /// Enter on a file that only has an archive's name would launch it. Gone
-/// with its folder, it is not launched, and the user hears that it is gone.
+/// with its folder or archive, it is not launched, and the user hears that
+/// it is gone -- also when a new file has its name by then.
 #[gpui::test]
 fn a_file_that_went_with_its_folder_is_not_launched(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        for what in ["folder", "archive", "made again"] {
+            let (_root, dir, _) = box_beside_same_names();
+            let shown = dir.join("shown.zip");
+            if what == "archive" {
+                std::fs::write(&shown, zip(&[("fake.zip", b"no archive")])).unwrap();
+            } else {
+                std::fs::create_dir(&shown).unwrap();
+                std::fs::write(shown.join("fake.zip"), "no archive").unwrap();
+            }
+            let (table, held) = enter_on_fake(&workspace, vcx, &shown);
+            goes(vcx, &table, &shown);
+            if what == "made again" {
+                std::fs::create_dir(&shown).unwrap();
+                std::fs::write(shown.join("fake.zip"), "another one").unwrap();
+            }
+            drop(held);
+            fake_is_gone(vcx, &table);
+            assert_eq!(Path::new(&where_is(vcx, &table)), dir, "{what}");
+        }
+        wait_all_closed(&workspace, vcx);
+    });
+}
+
+/// The same when the answer comes after the folder was found gone and before
+/// the panel has left it.
+#[gpui::test]
+fn a_file_whose_folder_is_being_left_is_not_launched(cx: &mut TestAppContext) {
     with_no_confirmation(cx, |workspace, vcx| {
         let (_root, dir, _) = box_beside_same_names();
         let sub = dir.join("sub");
         std::fs::create_dir(&sub).unwrap();
-        let fake = sub.join("fake.zip");
-        std::fs::write(&fake, "no archive").unwrap();
-        focus_left_panel_at(&workspace, vcx, &sub);
-        let table = left_active_table(&workspace, vcx);
-        let held = listing_gate::hold(&listing_gate::opening(&fake));
-        press_on(vcx, &table, "fake.zip", "enter");
-        assert!(table.read_with(vcx, |t, _| t.is_opening()));
-        // It has been read when the folder goes.
-        give_it_time(vcx, Duration::from_millis(300));
-        goes(vcx, &table, &sub);
+        std::fs::write(sub.join("fake.zip"), "no archive").unwrap();
+        let (table, held) = enter_on_fake(&workspace, vcx, &sub);
+        std::fs::remove_dir_all(&sub).unwrap();
+        // Its answer is there first, and is heard after the walk up began.
         drop(held);
-        wait_until_live(vcx, |vcx| !table.read_with(vcx, |t, _| t.is_opening()));
+        std::thread::sleep(Duration::from_millis(200));
+        table.update(vcx, |t, cx| t.relocate_for_test(cx));
+        assert!(table.read_with(vcx, |t, _| t.is_opening()));
+        wait_at(vcx, &table, &dir);
+        give_it_time(vcx, Duration::from_millis(500));
+        assert!(crate::launcher::fake::started().is_empty());
+        // Nor was it tried: that no program opens it would be said last.
         let said = table.read_with(vcx, |t, _| t.last_live_notice().map(str::to_string));
         let said = said.unwrap_or_default();
-        assert_eq!(said, "\u{201c}fake.zip\u{201d} no longer exists.");
-        assert_eq!(Path::new(&where_is(vcx, &table)), dir);
+        assert!(said.contains("no longer exists"), "{said}");
+    });
+}
+
+/// The archive asked for is replaced by another of its name while the shown
+/// one goes: what the panel comes to show is the new one.
+#[gpui::test]
+fn an_archive_replaced_while_the_shown_place_goes_is_the_new_one(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let (_root, _dir, file) = box_beside_same_names();
+        let (_root2, dir2, wanted) = box_beside_same_names();
+        let table = left_in(&workspace, vcx, &file);
+        let held = listing_gate::hold(&listing_gate::opening(&wanted));
+        shown_goes_while_opening(&workspace, vcx, &table, (&file, &wanted));
+        give_it_time(vcx, Duration::from_millis(200));
+        let new = dir2.join("new");
+        std::fs::write(&new, zip(&[("new.txt", b"new")])).unwrap();
+        std::fs::rename(&new, &wanted).unwrap();
+        drop(held);
+        wait_at(vcx, &table, &wanted);
+        wait_until_live(vcx, |vcx| table_names(vcx, &table) == ["new.txt"]);
+        assert_eq!(Path::new(&where_is(vcx, &table)), wanted);
     });
 }
 
@@ -253,7 +381,7 @@ fn a_quick_filter_typed_during_a_reread_stays(cx: &mut TestAppContext) {
     });
 }
 
-fn branch_view_at(
+pub(super) fn branch_view_at(
     workspace: &Entity<Workspace>,
     vcx: &mut VisualTestContext,
     root: &Path,
@@ -264,7 +392,7 @@ fn branch_view_at(
     table
 }
 
-fn walked(vcx: &mut VisualTestContext, table: &Entity<FileTable>) {
+pub(super) fn walked(vcx: &mut VisualTestContext, table: &Entity<FileTable>) {
     wait_until(vcx, |vcx| {
         table.read_with(vcx, |t, _| t.is_branch_view() && t.branch_done())
     });
@@ -521,13 +649,13 @@ fn f8_after_a_breadcrumb_is_about_the_entry_on_the_way_back(cx: &mut TestAppCont
 /// A dialog being prepared from the listing of `side`, whose read never
 /// answers, as on a mount that hangs.
 fn prepare_forever(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, side: PanelSide) {
-    workspace.update(vcx, |ws, cx| {
-        let shown = ShownThen::of(&ws.table_on(side, cx), cx);
+    workspace.update_in(vcx, |ws, window, cx| {
+        let shown = ShownThen::of(ws, &ws.table_on(side, cx), window, cx);
         ws.prepare_dialog(shown, Some("sub".to_string()), cx);
     });
 }
 
-fn told(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Vec<String> {
+pub(super) fn told(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Vec<String> {
     workspace.update(vcx, |ws, _| std::mem::take(&mut ws.told))
 }
 
@@ -550,6 +678,100 @@ fn esc_gives_up_a_dialog_whose_read_hangs(cx: &mut TestAppContext) {
         assert_eq!(told(&workspace, vcx), [text], "once for a key held down");
         vcx.simulate_keystrokes("escape f7");
         assert_eq!(dialogs(&workspace, vcx), ["mkdir"]);
+    });
+}
+
+/// Esc keeps that promise wherever the keyboard is, and gives up one thing
+/// at a time.
+#[gpui::test]
+fn esc_gives_up_a_dialog_from_the_command_line_and_quick_view(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (root, _, _) = same_names_everywhere();
+        focus_left_panel_at(&workspace, vcx, root.path());
+        let preparing = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, _| ws.preparing_dialog.is_some())
+        };
+
+        workspace.update_in(vcx, |ws, window, cx| {
+            ws.focus_command_line(false, window, cx);
+        });
+        vcx.simulate_input("ls");
+        prepare_forever(&workspace, vcx, PanelSide::Left);
+        let typed = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, cx| ws.command_line.read(cx).value(cx))
+        };
+        vcx.simulate_keystrokes("escape");
+        assert!(!preparing(vcx), "command line");
+        assert_eq!(typed(vcx), "ls");
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(typed(vcx), "");
+
+        focus_left_panel(&workspace, vcx);
+        vcx.simulate_keystrokes("ctrl-q");
+        workspace.update_in(vcx, |ws, window, cx| {
+            let quick_view = ws.quick_view.as_ref().unwrap().viewer.clone();
+            window.focus(&quick_view.read(cx).focus_handle(cx));
+        });
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        prepare_forever(&workspace, vcx, PanelSide::Left);
+        let open =
+            |vcx: &mut VisualTestContext| workspace.read_with(vcx, |ws, _| ws.quick_view.is_some());
+        vcx.simulate_keystrokes("escape");
+        assert!(!preparing(vcx), "quick view");
+        assert!(open(vcx));
+        prepare_forever(&workspace, vcx, PanelSide::Left);
+        vcx.simulate_keystrokes("f3");
+        assert!(preparing(vcx) && !open(vcx), "F3 closes the quick view");
+    });
+}
+
+/// Esc is the panel's again once the listing the dialog was for is gone.
+#[gpui::test]
+fn esc_is_not_taken_by_a_dialog_for_a_listing_that_is_gone(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (root, sub, _) = same_names_everywhere();
+        focus_left_panel_at(&workspace, vcx, root.path());
+        prepare_forever(&workspace, vcx, PanelSide::Left);
+        focus_left_panel_at(&workspace, vcx, &sub);
+        let table = left_active_table(&workspace, vcx);
+        vcx.simulate_keystrokes("ctrl-p");
+        assert!(table.read_with(vcx, |t, cx| t.quick_search_indicator_text(cx).is_some()));
+        vcx.simulate_keystrokes("escape");
+        assert!(table.read_with(vcx, |t, cx| t.quick_search_indicator_text(cx).is_none()));
+    });
+}
+
+/// A key in the other panel gives up the dialog on its way only when it
+/// opens one itself, and says so.
+#[gpui::test]
+fn a_dialog_on_its_way_is_not_dropped_in_silence(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (root, _, _) = same_names_everywhere();
+        focus_left_panel_at(&workspace, vcx, root.path());
+        let table = left_active_table(&workspace, vcx);
+        table.update(vcx, |t, cx| t.move_cursor_to(0, cx));
+        let given_up = "Cancelled the dialog for \u{201c}sub\u{201d}; nothing was done.";
+        let preparing = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, _| ws.preparing_dialog.is_some())
+        };
+        prepare_forever(&workspace, vcx, PanelSide::Right);
+        told(&workspace, vcx);
+        // Nothing to act on on "..".
+        vcx.simulate_keystrokes("f3 f5 f8 shift-f6 ctrl-a");
+        assert_eq!(dialogs(&workspace, vcx), Vec::<&str>::new());
+        assert!(preparing(vcx), "it is still on its way");
+        assert!(!told(&workspace, vcx).iter().any(|said| said == given_up));
+        vcx.simulate_keystrokes("f7");
+        assert_eq!(dialogs(&workspace, vcx), ["mkdir"]);
+        assert!(!preparing(vcx));
+        assert_eq!(told(&workspace, vcx), [given_up]);
+        vcx.simulate_keystrokes("escape");
+
+        // One prepared after it takes its place as well.
+        prepare_forever(&workspace, vcx, PanelSide::Right);
+        prepare_forever(&workspace, vcx, PanelSide::Left);
+        assert_eq!(told(&workspace, vcx), [given_up]);
+        assert!(preparing(vcx));
     });
 }
 
@@ -601,7 +823,7 @@ fn a_late_answer_opens_nothing(cx: &mut TestAppContext) {
                     "f8" => ws.open_delete_dialog(false, window, cx),
                     _ => ws.open_attributes_dialog(window, cx),
                 }
-                assert!(ws.give_up_preparing(), "{key}");
+                assert!(ws.give_up_preparing(cx), "{key}");
             });
             give_it_time(vcx, Duration::from_millis(100));
             assert_eq!(dialogs(&workspace, vcx), Vec::<&str>::new(), "{key}");
@@ -622,7 +844,7 @@ fn a_late_answer_opens_nothing(cx: &mut TestAppContext) {
 
 /// Shift+F8 without confirmation on a write-protected file, and `meanwhile`
 /// before the question about it can come: it does not, and says so.
-fn write_protected_question_too_late(
+pub(super) fn write_protected_question_too_late(
     cx: &mut TestAppContext,
     meanwhile: impl FnOnce(&mut Workspace, &Path, &mut Window, &mut Context<Workspace>),
     after: impl FnOnce(&Entity<Workspace>, &mut VisualTestContext, &Path),
@@ -672,7 +894,20 @@ fn the_write_protected_question_leaves_another_delete_dialog_as_it_is(cx: &mut T
     write_protected_question_too_late(
         cx,
         |ws, dir, window, cx| {
-            ws.show_delete_dialog(vec![target(dir)], false, false, vec![], None, window, cx);
+            ws.show_delete_dialog(
+                file_keys::DeleteOf {
+                    targets: vec![target(dir)],
+                    listed: Arc::default(),
+                    permanent: false,
+                    permanent_forced: false,
+                    flat: None,
+                    full_unsaid: false,
+                },
+                vec![],
+                vec![],
+                window,
+                cx,
+            );
         },
         |workspace, vcx, dir| {
             let dialog = workspace.read_with(vcx, |ws, _| ws.delete_dialog.clone());
@@ -692,16 +927,11 @@ fn a_filter_ends_with_the_archive_folder_it_was_typed_in(cx: &mut TestAppContext
     with_no_confirmation(cx, |workspace, vcx| {
         let (_root, _dir, file) = box_beside_same_names();
         let table = left_in(&workspace, vcx, &file.join("in"));
-        let slow = SlowLocalFs {
-            inner: LocalFs,
-            delay: Duration::from_millis(2_000),
-        };
-        archives(&workspace, vcx)
-            .table()
-            .register_root(duet_types::MountId::local(), Arc::new(slow));
         std::fs::write(&file, zip(&[("k", b"k"), ("m", b"m"), ("zz", b"z")])).unwrap();
+        let held = listing_gate::hold(&listing_gate::opening(&file));
         vcx.simulate_keystrokes("f2 ctrl-p a");
-        assert_eq!(table_names(vcx, &table), ["a.txt"], "typed in time");
+        assert_eq!(table_names(vcx, &table), ["a.txt"]);
+        drop(held);
         wait_at(vcx, &table, &file);
         assert_eq!(table_names(vcx, &table), ["k", "m", "zz"]);
         let said = table.read_with(vcx, |t, cx| t.quick_search_indicator_text(cx));
@@ -809,7 +1039,7 @@ fn a_job_that_skipped_items_is_summed_up_in_whole_words() {
 
 /// The cursor's file goes and comes back in a second batch, as when a
 /// folder is emptied and copied again: F8 in between or after acts on that
-/// file or on nothing. `replace`: the folder itself goes too.
+/// file, after a question, or on nothing. `replace`: the folder itself goes too.
 fn file_that_goes_and_comes_back(cx: &mut TestAppContext, replace: bool, f8_between: bool) {
     with_no_confirmation(cx, |workspace, vcx| {
         let root = tempfile::tempdir().unwrap();
@@ -836,30 +1066,69 @@ fn file_that_goes_and_comes_back(cx: &mut TestAppContext, replace: bool, f8_betw
                 std::fs::remove_file(dir.join(format!("f{i:02}"))).unwrap();
             }
         }
-        // The wait: whatever the panel does about it, it has done.
-        let settle = |vcx: &mut VisualTestContext| {
-            for _ in 0..60 {
-                vcx.background_executor
-                    .advance_clock(Duration::from_millis(100));
-                vcx.run_until_parked();
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
         settle(vcx);
+        let gone = || -> Vec<String> {
+            (0..20)
+                .map(|i| format!("f{i:02}"))
+                .filter(|name| !dir.join(name).exists())
+                .collect()
+        };
         if f8_between {
+            let left = gone();
             vcx.simulate_keystrokes("f8");
             settle(vcx);
+            assert_eq!(gone(), left, "F8 on a file nobody pointed at");
+            if !replace {
+                let named = cursor_of(vcx, &table).unwrap();
+                assert_eq!(
+                    asked_about(&workspace, vcx),
+                    format!("Delete \u{201c}{named}\u{201d} permanently?")
+                );
+                vcx.simulate_keystrokes("escape");
+            }
+            assert!(dialogs(&workspace, vcx).is_empty());
         }
         make(3..20);
         settle(vcx);
+        if !replace {
+            assert_eq!(cursor_of(vcx, &table).as_deref(), Some("f10"), "it is back");
+        }
         vcx.simulate_keystrokes("f8");
+        if !replace {
+            // Another file of that name: asked about.
+            assert_eq!(
+                asked_about(&workspace, vcx),
+                super::cursor_nobody_placed::question("f10")
+            );
+            assert_eq!(gone(), Vec::<String>::new());
+            vcx.dispatch_action(ConfirmDelete);
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+        }
         settle(vcx);
-        let gone: Vec<String> = (0..20)
-            .map(|i| format!("f{i:02}"))
-            .filter(|name| !dir.join(name).exists())
-            .collect();
-        assert!(gone.is_empty() || gone == ["f10"], "deleted {gone:?}");
+        assert!(dialogs(&workspace, vcx).is_empty());
+        let gone = gone();
+        if replace {
+            assert!(gone.is_empty(), "deleted {gone:?}");
+        } else {
+            assert_eq!(gone, ["f10"]);
+        }
     });
+}
+
+/// The wait: whatever the panel does about a change, it has done.
+pub(super) fn settle(vcx: &mut VisualTestContext) {
+    for _ in 0..60 {
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(100));
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The delete dialog's question.
+pub(super) fn asked_about(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> String {
+    assert_eq!(dialogs(workspace, vcx), ["delete"]);
+    open_delete_dialog_state(workspace, vcx).read_with(vcx, |d, _| d.title_text())
 }
 
 #[gpui::test]
@@ -873,13 +1142,11 @@ fn f8_while_a_folder_is_replaced_in_two_batches_deletes_no_other_file(cx: &mut T
 }
 
 #[gpui::test]
-#[ignore = "known: the cursor takes the row of a file deleted by another program"]
 fn f8_after_files_were_replaced_in_two_batches_deletes_no_other_file(cx: &mut TestAppContext) {
     file_that_goes_and_comes_back(cx, false, false);
 }
 
 #[gpui::test]
-#[ignore = "known: the cursor takes the row of a file deleted by another program"]
 fn f8_while_files_are_replaced_in_two_batches_deletes_no_other_file(cx: &mut TestAppContext) {
     file_that_goes_and_comes_back(cx, false, true);
 }

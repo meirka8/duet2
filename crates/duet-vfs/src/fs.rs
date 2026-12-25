@@ -26,14 +26,25 @@ pub struct DeviceIdentity {
 /// `st_ino`. Two paths with the same identity are one entry (two hard
 /// links, or two names a filesystem folds together). `None` in either
 /// field: the backend cannot say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct EntryIdentity {
     pub dev: Option<u64>,
     pub ino: Option<u64>,
     /// Whether the entry is a directory (a symlink to one is not); `None`:
     /// the backend did not say.
     pub is_dir: Option<bool>,
+    /// What kind of entry it is and when it was made, if the backend says.
+    /// Not compared: one identity may come from a call that did not ask.
+    pub made: Option<(duet_types::EntryKind, duet_types::Timestamp)>,
 }
+
+impl PartialEq for EntryIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.is_dir) == (other.dev, other.ino, other.is_dir)
+    }
+}
+
+impl Eq for EntryIdentity {}
 
 /// One of the roots of [`FileSystem::confined`]: a folder a job's paths
 /// were listed from or write into, and, when known, the folder its path
@@ -730,6 +741,7 @@ pub trait FileSystem: Send + Sync {
             dev: meta.dev,
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
+            made: meta.created.map(|created| (meta.kind, created)),
         })
     }
 

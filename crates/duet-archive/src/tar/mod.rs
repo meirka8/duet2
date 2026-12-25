@@ -67,6 +67,7 @@ mod xz;
 #[cfg(feature = "tar-zstd")]
 mod zst;
 
+use std::collections::HashSet;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
@@ -76,8 +77,10 @@ use duet_vfs::AsyncReadSeek;
 use duet_vfs::mount::{BlockingSource, MountSource};
 use tokio::runtime::Handle;
 
+pub(crate) use codec::{Awaited, Decode, Window, Windowed};
 pub use codec::{Checkpoint, Codec, Restart, SeekIndex, SeekShared};
-pub(crate) use codec::{Window, Windowed};
+#[cfg(feature = "cab")]
+pub(crate) use codec::{InBuf, corrupt};
 pub use header::{Chunk, MAX_SPARSE_ENTRIES};
 pub use parse::{MAX_EXTENSIONS, MAX_PAX, MAX_SPARSE_TOTAL};
 pub use stream::{POOL_MAX_MEMORY, POOL_SIZE};
@@ -92,8 +95,9 @@ use crate::index::{ArchiveIndex, FileMember, IndexBuilder, NodeId};
 use crate::io::RangeReader;
 use crate::registry::has_extension;
 use crate::solid::spill::{MemberSpills, RingWriter};
-use codec::{Awaited, Decode, Recorder};
-use parse::{TarInput, Walk};
+use codec::Recorder;
+pub(crate) use parse::TarInput;
+use parse::Walk;
 use stream::{Ctx, Layout, MemberStream, Pool};
 
 /// Every file name extension the family uses.
@@ -332,6 +336,9 @@ fn codec_error(codec: Codec, e: io::Error) -> Box<VfsError> {
     ))
 }
 
+/// See [`TarFormat::index_with`].
+type Walker<'a> = dyn FnMut(&mut dyn TarInput, Option<u64>) -> Result<u64> + 'a;
+
 impl TarFormat {
     /// Indexes the tar, compressed or not, that is all of `input`: `size`
     /// bytes of the container. Also for the tars other formats contain;
@@ -344,40 +351,47 @@ impl TarFormat {
         out: &mut IndexBuilder<TarData>,
         shared: &Arc<SeekShared>,
     ) -> Result<()> {
+        self.index_with(src, input, size, shared, &mut |input, container| {
+            let cancel = &src.options.cancel;
+            let mut walk = Walk::new(input, out, shared.clone(), container, size, cancel);
+            walk.run()?;
+            if container.is_none() {
+                walk.drain()?;
+            }
+            Ok(walk.pos())
+        })
+    }
+
+    /// [`Self::index`] for any stream of members. `walk` gets the stream
+    /// and, if it is not compressed, its size; it reads a compressed one to
+    /// the end, which verifies the last frame's or member's check and lets
+    /// the seek index cover it all, and returns how long it was.
+    pub(crate) fn index_with(
+        &self,
+        src: &MountSource,
+        input: &mut (impl Read + Seek + Send + Awaited),
+        size: u64,
+        shared: &SeekShared,
+        walk: &mut Walker<'_>,
+    ) -> Result<()> {
         let mut magic = [0u8; Codec::MAGIC_LEN];
         let n = read_full(input, &mut magic).map_err(BlockingSource::io_error)?;
         input
             .seek(SeekFrom::Start(0))
             .map_err(BlockingSource::io_error)?;
         match Codec::detect(&magic[..n]) {
-            Codec::Plain => Self::walk_plain(src, input, size, out, shared),
-            c => self.walk_compressed(c, src, input, size, out, shared),
+            Codec::Plain => {
+                let mut r = PlainInput {
+                    r: BufReader::with_capacity(64 * 1024, input),
+                    pos: 0,
+                    size,
+                };
+                walk(&mut r, Some(size))?;
+                shared.set(Recorder::default().finish(Codec::Plain, size));
+                Ok(())
+            }
+            c => self.walk_compressed(c, src, input, shared, walk),
         }
-    }
-
-    fn walk_plain(
-        src: &MountSource,
-        input: &mut (impl Read + Seek),
-        size: u64,
-        out: &mut IndexBuilder<TarData>,
-        shared: &Arc<SeekShared>,
-    ) -> Result<()> {
-        let mut r = PlainInput {
-            r: BufReader::with_capacity(64 * 1024, input),
-            pos: 0,
-            size,
-        };
-        Walk::new(
-            &mut r,
-            out,
-            shared.clone(),
-            Some(size),
-            size,
-            &src.options.cancel,
-        )
-        .run()?;
-        shared.set(Recorder::default().finish(Codec::Plain, size));
-        Ok(())
     }
 
     fn walk_compressed(
@@ -385,9 +399,8 @@ impl TarFormat {
         codec: Codec,
         src: &MountSource,
         input: &mut (impl Read + Send + Awaited),
-        size: u64,
-        out: &mut IndexBuilder<TarData>,
-        shared: &Arc<SeekShared>,
+        shared: &SeekShared,
+        walk: &mut Walker<'_>,
     ) -> Result<()> {
         let mut rec = Recorder::default();
         // Reading the list takes the same dictionaries as reading members.
@@ -411,20 +424,7 @@ impl TarFormat {
                 pos: 0,
                 ring,
             };
-            let mut walk = Walk::new(
-                &mut di,
-                out,
-                shared.clone(),
-                None,
-                size,
-                &src.options.cancel,
-            );
-            walk.run()?;
-            // Decode to the end: it verifies the last frame's / member's
-            // check, and the seek index then covers the whole stream.
-            walk.drain()?;
-            let total = walk.pos();
-            drop(walk);
+            let total = walk(&mut di, None)?;
             (total, di.ring.take())
         };
         let index = rec.finish(codec, total);
@@ -470,17 +470,13 @@ impl ArchiveFormat for TarFormat {
             .map(std::mem::size_of_val)
             .sum();
         // One seek index, shared by all members of a stream (a `.deb` has
-        // a few streams).
-        let mut streams: Vec<&Arc<SeekShared>> = Vec::new();
-        for f in files() {
-            if !streams.iter().any(|s| Arc::ptr_eq(s, &f.data.seek)) {
-                streams.push(&f.data.seek);
-            }
-        }
-        let seek: usize = streams
-            .iter()
-            .filter_map(|s| s.index())
+        // a few streams, a cabinet up to 65535).
+        let mut seen: HashSet<*const SeekShared> = HashSet::new();
+        let seek: usize = files()
+            .filter(|f| seen.insert(Arc::as_ptr(&f.data.seek)))
+            .filter_map(|f| f.data.seek.index())
             .map(|s| s.window_bytes() + s.points.capacity() * size_of::<codec::Checkpoint>())
+            .map(|n| n + size_of::<SeekShared>())
             .sum();
         (sparse + seek) as u64
     }
