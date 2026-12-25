@@ -9,10 +9,12 @@ mod rar_support;
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use duet_archive::ArchiveLimits;
 use duet_archive::rar::{self, Encryption, Headers, Kind, Lock, Member, Method, Version};
-use duet_archive::sandbox::{Arg, Limits, RunError, Tool, start};
+use duet_archive::sandbox::{Arg, Limits, RunError, Tool, start_heard};
 use duet_types::{ErrorKind, Timestamp, VfsError};
 use rar_support::*;
 
@@ -293,22 +295,121 @@ fn encrypted_headers_are_seen_and_not_guessed_at() {
 
 // ------------------------------------------- what other programs read
 
+/// What a program said and did.
+struct Answer {
+    /// Which program, asked what.
+    asked: String,
+    out: Vec<u8>,
+    /// How the run ended, exit status included.
+    end: RunError,
+    /// The start of its standard error.
+    said: Vec<u8>,
+}
+
+/// More than any archive here holds. A program that goes on printing is
+/// ended there: one did on GitHub's machine, until that had no memory left.
+const PLENTY: u64 = 1 << 20;
+
 /// What `tool` prints for `archive`, confined; `None` if not installed.
-fn ask(tools: &[&str], args: &[Arg], archive: &[u8]) -> Option<(Vec<u8>, bool)> {
+fn ask(tools: &[&str], args: &[Arg], archive: &[u8]) -> Option<Answer> {
     let tool = Tool::find(tools).ok()?;
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(archive).unwrap();
     Some(ask_tool(&tool, args, &file))
 }
 
-fn ask_tool(tool: &Tool, args: &[Arg], file: &File) -> (Vec<u8>, bool) {
-    // However much it is.
-    let mut o = start(tool, args, file, u64::MAX, Limits::default()).unwrap();
+fn ask_tool(tool: &Tool, args: &[Arg], file: &File) -> Answer {
+    let limits = Limits {
+        silence: Duration::from_secs(20),
+        cpu: Duration::from_secs(20),
+        ..Limits::default()
+    };
+    let (heard, says) = std::io::pipe().unwrap();
+    let mut o = start_heard(tool, args, file, PLENTY, limits, says.into()).unwrap();
+    // Until it ends, or says more than anybody wants to know.
+    let hearing = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        heard.take(8 << 10).read_to_end(&mut said).unwrap();
+        said
+    });
+    // For one that is slow, but not so slow that the driver ends it.
+    let (stopper, (done, waits)) = (o.stopper(), mpsc::channel::<()>());
+    std::thread::spawn(move || {
+        if waits.recv_timeout(Duration::from_secs(30)) == Err(mpsc::RecvTimeoutError::Timeout) {
+            stopper.stop();
+        }
+    });
     let mut out = Vec::new();
     let e = o.read_to_end(&mut out).unwrap_err();
-    match RunError::of(&e) {
-        Some(RunError::TooLittle { status, .. }) => (out, status.success()),
-        other => panic!("{other:?}"),
+    drop(done);
+    drop(o);
+    Answer {
+        asked: format!("{} {args:?}", tool.path().display()),
+        out,
+        end: RunError::of(&e).unwrap_or_else(|| panic!("{e}")),
+        said: hearing.join().unwrap(),
+    }
+}
+
+impl Answer {
+    fn ok(&self) -> bool {
+        matches!(self.end, RunError::TooLittle { status, .. } if status.success())
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let out = String::from_utf8_lossy(&self.out);
+        out.lines().map(str::to_owned).collect()
+    }
+}
+
+/// What programs did otherwise than expected. All of it is told at the end:
+/// where they can only be tried in CI, each round has to tell much.
+#[derive(Default)]
+struct Differences(Vec<String>);
+
+impl Differences {
+    /// Whether it went well, and `same` as expected.
+    fn check(&mut self, a: &Answer, same: bool, more: impl FnOnce() -> String) {
+        if a.ok() && same {
+            return;
+        }
+        let (head, tail) = (a.out.len().min(200), a.out.len().saturating_sub(200));
+        self.0.push(format!(
+            "{}\n  ended: {} ({:?})\n  stderr: {}\n  stdout: {} bytes, first \"{}\", last \"{}\"\n  {}",
+            a.asked,
+            a.end,
+            a.end,
+            a.said.escape_ascii(),
+            a.out.len(),
+            a.out[..head].escape_ascii(),
+            a.out[tail..].escape_ascii(),
+            more(),
+        ));
+    }
+
+    /// It printed `expected` and nothing else.
+    fn printed(&mut self, a: &Answer, expected: &[u8]) {
+        self.check(a, a.out == expected, || {
+            let at = a.out.iter().zip(expected).take_while(|(a, b)| a == b);
+            let at = at.count();
+            let part = |b: &[u8]| b[at..b.len().min(at + 120)].escape_ascii().to_string();
+            format!(
+                "{} bytes expected; different from byte {at} on: \"{}\" instead of \"{}\"",
+                expected.len(),
+                part(&a.out),
+                part(expected)
+            )
+        });
+    }
+
+    fn listed(&mut self, a: &Answer, theirs: &[String], expected: &[&str]) {
+        self.check(a, theirs == expected, || {
+            format!("listed {theirs:?}\n  instead of {expected:?}")
+        });
+    }
+
+    fn none(self) {
+        assert!(self.0.is_empty(), "\n{}", self.0.join("\n"));
     }
 }
 
@@ -335,62 +436,61 @@ fn missing(tool: &str) {
 
 #[test]
 fn unrar_agrees() {
+    let mut differences = Differences::default();
     for bytes in [sample5(), sample4()] {
         let list = [text("lb"), text("-p-"), text("--"), Arg::Archive];
-        let Some((out, ok)) = ask(&["unrar"], &list, &bytes) else {
+        let Some(a) = ask(&["unrar"], &list, &bytes) else {
             return missing("unrar");
         };
-        assert!(ok, "{}", String::from_utf8_lossy(&out));
         let h = read(&bytes);
-        let mut theirs: Vec<_> = std::str::from_utf8(&out).unwrap().lines().collect();
-        let mut ours = names(&h);
+        let (mut theirs, mut ours) = (a.lines(), names(&h));
         theirs.sort_unstable();
         ours.sort_unstable();
-        assert_eq!(theirs, ours);
-        let print = [
-            text("p"),
-            // Threads are not to be had.
-            text("-mt1"),
-            text("-inul"),
-            text("-p-"),
-            text("--"),
-            Arg::Archive,
-        ];
-        let (out, ok) = ask(&["unrar"], &print, &bytes).unwrap();
-        assert!(ok);
-        assert_eq!(out.len(), contents(&bytes).len());
-        assert!(out == contents(&bytes));
+        differences.listed(&a, &theirs, &ours);
+        // Threads are not to be had.
+        let print = |quiet| {
+            let args = [text("p"), text("-mt1"), text(quiet), text("-p-")];
+            [&args[..], &[text("--"), Arg::Archive]].concat()
+        };
+        let a = ask(&["unrar"], &print("-inul"), &bytes).unwrap();
+        differences.printed(&a, &contents(&bytes));
+        if !a.ok() {
+            // Once more, for its messages.
+            let a = ask(&["unrar"], &print("-idp"), &bytes).unwrap();
+            differences.check(&a, false, || "(with messages)".into());
+        }
     }
+    differences.none();
 }
 
 #[test]
 fn bsdtar_agrees() {
+    let mut differences = Differences::default();
     for (bytes, plain) in [(sample5(), plain5()), (sample4(), plain4())] {
         let list = [text("-tf"), Arg::Archive];
-        let Some((out, ok)) = ask(&["bsdtar"], &list, &bytes) else {
+        let Some(a) = ask(&["bsdtar"], &list, &bytes) else {
             return missing("bsdtar");
         };
-        assert!(ok, "{}", String::from_utf8_lossy(&out));
-        let h = read(&bytes);
-        let theirs: Vec<_> = std::str::from_utf8(&out)
-            .unwrap()
-            .lines()
-            .map(|l| l.trim_end_matches('/'))
+        let theirs = a.lines();
+        let theirs: Vec<_> = theirs
+            .iter()
+            .map(|l| l.trim_end_matches('/').to_owned())
             .collect();
-        assert_eq!(theirs, names(&h));
+        differences.listed(&a, &theirs, &names(&read(&bytes)));
         // Only files: when it writes to standard output, libarchive 3.7 and
         // 3.8 give up at the first directory of a RAR 5 archive, and 3.7
         // (Ubuntu 24.04) at the first link of a RAR 4 one ("Seek error").
         let print = [text("-xOf"), Arg::Archive];
-        let (out, ok) = ask(&["bsdtar"], &print, &plain).unwrap();
-        assert!(ok);
-        assert!(out == contents(&plain));
+        let a = ask(&["bsdtar"], &print, &plain).unwrap();
+        differences.printed(&a, &contents(&plain));
     }
+    differences.none();
 }
 
 #[test]
 fn seven_zip_agrees() {
     let tools = ["/usr/lib/7zip/7z", "/usr/lib/p7zip/7z", "7zz"];
+    let mut differences = Differences::default();
     for bytes in [sample5(), sample4()] {
         let print = [
             text("x"),
@@ -399,10 +499,9 @@ fn seven_zip_agrees() {
             text("--"),
             Arg::Archive,
         ];
-        let Some((out, ok)) = ask(&tools, &print, &bytes) else {
+        let Some(a) = ask(&tools, &print, &bytes) else {
             return missing("7z");
         };
-        assert!(ok, "{}", String::from_utf8_lossy(&out));
         // It prints a link's target too, where that is data.
         let h = read(&bytes);
         let ours: Vec<u8> = h
@@ -410,8 +509,9 @@ fn seven_zip_agrees() {
             .iter()
             .flat_map(|m| data(&bytes, m).to_vec())
             .collect();
-        assert!(out == ours, "{} {}", out.len(), ours.len());
+        differences.printed(&a, &ours);
     }
+    differences.none();
 }
 
 /// Three versions of a file, the newest last.
@@ -434,6 +534,7 @@ fn versions() -> [Vec<u8>; 2] {
 
 #[test]
 fn older_versions_are_told_apart() {
+    let mut differences = Differences::default();
     for bytes in versions() {
         let h = read(&bytes);
         assert_eq!(names(&h), ["a.txt;1", "a.txt;2", "a.txt"]);
@@ -441,13 +542,12 @@ fn older_versions_are_told_apart() {
         assert_eq!(old, [Some(1), Some(2), None]);
 
         let all = [text("lb"), text("-ver"), text("--"), Arg::Archive];
-        let Some((out, ok)) = ask(&["unrar"], &all, &bytes) else {
+        let Some(a) = ask(&["unrar"], &all, &bytes) else {
             return missing("unrar");
         };
-        assert!(ok);
-        let theirs: Vec<_> = std::str::from_utf8(&out).unwrap().lines().collect();
-        assert_eq!(theirs, names(&h));
+        differences.listed(&a, &a.lines(), &names(&h));
     }
+    differences.none();
     // Said to be one, without a number; and a number that means none.
     let odd = Block4::entry(0x800, 0o100_640, b"a;b", &[], b"", None);
     let h = read(&rar4(&[odd]));
@@ -794,6 +894,25 @@ fn an_unlinked_archive_is_readable() {
     let file = File::options().read(true).write(true).open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert!(!Path::new(&path).exists());
-    let (out, ok) = ask_tool(&tool, &[text("-xOf"), Arg::Archive], &file);
-    assert!(ok && out == contents(&plain5()));
+    let a = ask_tool(&tool, &[text("-xOf"), Arg::Archive], &file);
+    let mut differences = Differences::default();
+    differences.printed(&a, &contents(&plain5()));
+    differences.none();
+}
+
+/// The comparisons themselves must not hang or fill the memory, whatever a
+/// program does; and what it did has to be told.
+#[test]
+fn an_endless_answer_ends() {
+    let endless = "/usr/bin/yes";
+    let Ok(tool) = Tool::find(&[endless]) else {
+        return eprintln!("{endless} is not a program of its own here");
+    };
+    let a = ask_tool(&tool, &[text("y")], &tempfile::tempfile().unwrap());
+    assert_eq!((a.end, a.out.len() as u64), (RunError::TooMuch, PLENTY));
+    let mut d = Differences::default();
+    d.printed(&a, b"y\ny\nn");
+    assert!(d.0[0].contains("different from byte 4 on"), "{}", d.0[0]);
+    let a = ask_tool(&tool, &[text("--no-such")], &tempfile::tempfile().unwrap());
+    assert!(!a.ok() && !a.said.is_empty(), "{:?}", a.end);
 }

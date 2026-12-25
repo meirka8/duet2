@@ -78,10 +78,18 @@ jobs:
       # FR-OPS-05: the POSIX ACL and user-xattr tests skip on a machine
       # whose tmpfs cannot store them; here they must run (GitHub's
       # kernels can).
-      - run: cargo nextest run --workspace
+      - id: tests
+        run: cargo nextest run --workspace
         env:
           DUET_REQUIRE_XATTRS: "1"
           DUET_REQUIRE_RAR_TOOLS: "1"
+      # The unpacking programs run in a sandbox whose list of system calls
+      # was made with other versions than these. When a comparison fails,
+      # show which calls they were refused. (Only watched, not let out.)
+      - name: What the unpacking programs were refused
+        if: failure() && steps.tests.outcome == 'failure'
+        timeout-minutes: 10
+        run: scripts/trace-unpackers.sh
       - run: cargo test --workspace --doc
 
   data-safety-privileged:

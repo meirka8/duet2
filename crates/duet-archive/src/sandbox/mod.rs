@@ -341,6 +341,22 @@ pub fn start(
     size: u64,
     limits: Limits,
 ) -> Result<Output, StartError> {
+    // Messages are text by the archive, of any length. Nobody reads them.
+    start_heard(tool, args, archive, size, limits, Stdio::null())
+}
+
+/// [`start`] with the program's standard error going to `messages`, a pipe:
+/// for tests, to say why a program did not do what it should. It is as
+/// confined as ever, with one more pipe to write to.
+#[doc(hidden)]
+pub fn start_heard(
+    tool: &Tool,
+    args: &[Arg],
+    archive: &File,
+    size: u64,
+    limits: Limits,
+    messages: Stdio,
+) -> Result<Output, StartError> {
     assert_not_ui_thread();
     if !archive.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
@@ -373,8 +389,7 @@ pub fn start(
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        // Text by the archive, of any length. Nobody reads it.
-        .stderr(Stdio::null());
+        .stderr(messages);
     // SAFETY: between fork and exec only calls that are safe in a child of
     // a program with several threads are allowed. `enter` makes system
     // calls on values made before the fork, and neither allocates nor locks.

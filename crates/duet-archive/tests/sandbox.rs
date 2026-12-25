@@ -566,9 +566,12 @@ fn preamble() -> u64 {
     wait_for_mark(&mut run(&["do:nothing"], u64::MAX, Limits::default()))
 }
 
+/// More than any of these runs writes, and no danger to the machine.
+const PLENTY: u64 = 1 << 26;
+
 /// All a confined run prints, however much that is.
 fn output(args: &[&str]) -> String {
-    let mut o = run(args, u64::MAX, Limits::default());
+    let mut o = run(args, PLENTY, Limits::default());
     wait_for_mark(&mut o);
     let mut all = Vec::new();
     let e = o.read_to_end(&mut all).unwrap_err();
@@ -750,7 +753,7 @@ fn the_archive_stays_whole() {
         .chain([Arg::Archive, Arg::Text("x")])
         .chain([Arg::Text(String::leak(parent))])
         .collect();
-    let mut o = start(&me(), &args, &file, u64::MAX, Limits::default()).unwrap();
+    let mut o = start(&me(), &args, &file, PLENTY, Limits::default()).unwrap();
     let mut text = Vec::new();
     o.read_to_end(&mut text).unwrap_err();
     assert!(String::from_utf8(text).unwrap().contains("open-truncate="));
