@@ -796,7 +796,7 @@ impl SearchDialogState {
         )
         .and_then(|spec| spec.compile().map(|c| (spec, c)).map_err(|e| e.to_string()))
         // It may have what was typed in it.
-        .map_err(|message| escape_for_display(&message).into_owned());
+        .map_err(|message| written_out(&message));
         let with_archives = spec.and_then(|(spec, compiled)| {
             if !self.options.in_archives {
                 return Ok((spec, compiled));
@@ -1608,6 +1608,29 @@ fn switch(
         .child(SharedString::from(format!("{label}: {value} ({key})")))
 }
 
+/// The fields, as a message below them names them.
+const FIELDS: [&str; 8] = [
+    "Search for",
+    "Search in",
+    "Containing",
+    "Size from",
+    "Size to",
+    "Modified after",
+    "Modified before",
+    "Subfolder levels",
+];
+
+/// A message with what was typed in it. It can have several lines, indented
+/// ones too: a regular expression's has a mark below the mistake.
+fn written_out(message: &str) -> String {
+    let line = |line: &str| {
+        let text = line.trim_start_matches(' ');
+        let indent = &line[..line.len() - text.len()];
+        format!("{indent}{}", escape_for_display(text))
+    };
+    message.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
 fn field_row(label: &'static str, input: &NameField) -> impl IntoElement + use<> {
     div()
         .w_full()
@@ -1652,8 +1675,11 @@ impl Render for SearchDialogState {
             window.focus(&self.results_focus);
         }
         self.results_focus_is_focused = self.results_focus.is_focused(window);
-        // Below the form, whole: the small fields have no room for it.
-        let refusal = self.inputs.iter().find_map(NameField::refusal);
+        // Below the form, whole: the small fields have no room for it. And so
+        // it says which field.
+        let refusal = self.inputs.iter().zip(FIELDS).find_map(|(input, field)| {
+            Some(SharedString::from(format!("{field}: {}", input.refusal()?)))
+        });
         // Such a line takes room from the form, which may have to scroll once
         // it has its new height.
         let below = (refusal.is_some(), self.form_error.is_some());
