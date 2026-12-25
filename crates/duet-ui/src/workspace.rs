@@ -7884,7 +7884,8 @@ fn scan_startup_recovery_reports(dir: &Path) -> (Vec<RecoveryReport>, Option<Str
         };
         format!(
             "Couldn't read the record of an earlier operation, so it isn't known whether it was \
-             finished: {}{more}. It was left as it is.",
+             finished: {}{more}. A newer version of Duet can read it if it wrote it. Move the \
+             file away to stop this message.",
             path.display()
         )
     });

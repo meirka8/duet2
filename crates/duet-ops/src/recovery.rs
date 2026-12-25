@@ -192,7 +192,7 @@ pub async fn prepare_resume(
     let fs: &dyn FileSystem = guarded.as_deref().unwrap_or(fs);
     // With failed flushes remembered (`crate::drives`).
     let confined = guarded.clone().map(watched);
-    let watched = Watched::borrowed(fs);
+    let watched = Watched::unwritten(fs);
     let fs: &dyn FileSystem = match &confined {
         Some(confined) => &**confined,
         None => &watched,

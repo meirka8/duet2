@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: MIT
+//! The backend a job works with, whose failed writes and flushes are
+//! remembered (the module above).
+
+use std::ops::Deref;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use async_trait::async_trait;
+use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, VPath, VfsError};
+use duet_vfs::{
+    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CommitOutcome, ConfineRoot, ContentTraits,
+    CopyOutcome, DeviceIdentity, DirEntry, EntryIdentity, FileSystem, ListOpts, Mode, PendingBytes,
+    RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts, Writers,
+};
+use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
+use tokio::io::AsyncWrite;
+use tokio::runtime::Handle;
+
+use super::{FileId, Mount, add, file_failed, file_id, remember};
+
+/// What a call does, for what its error means.
+#[derive(Clone, Copy, PartialEq)]
+enum Call {
+    /// It makes sure that what was written is on the drive.
+    Flush,
+    /// It changes something. Refusals are common, and mean nothing.
+    Change,
+}
+
+/// Whether something that was written can be missing on the drive after `e`.
+/// When in doubt it can.
+fn lost_a_write(call: Call, e: &VfsError) -> bool {
+    use std::error::Error as _;
+    let io = e.source().and_then(|s| s.downcast_ref::<std::io::Error>());
+    means_a_lost_write(call, e.kind(), io.and_then(std::io::Error::raw_os_error))
+}
+
+fn means_a_lost_write(call: Call, kind: ErrorKind, errno: Option<i32>) -> bool {
+    match (call, errno) {
+        // Nothing was asked of the drive.
+        (Call::Flush, Some(errno)) => !matches!(
+            errno,
+            libc::ENOENT
+                | libc::ENOTDIR
+                // A commit also gives the file its name.
+                | libc::EEXIST
+                | libc::EISDIR
+                | libc::ENOTEMPTY
+                | libc::EXDEV
+                | libc::ELOOP
+                | libc::ENAMETOOLONG
+                | libc::EACCES
+                | libc::EPERM
+                | libc::EMFILE
+                | libc::ENFILE
+        ),
+        (Call::Flush, None) => !matches!(
+            kind,
+            ErrorKind::NotFound | ErrorKind::Conflict | ErrorKind::CrossMount
+        ),
+        (Call::Change, errno) => matches!(
+            errno,
+            Some(
+                libc::EIO
+                    | libc::ENXIO
+                    | libc::ENODEV
+                    | libc::ENOMEDIUM
+                    | libc::EROFS
+                    | libc::ETIMEDOUT
+                    | libc::EREMOTEIO
+                    | libc::EBADMSG
+                    | libc::EUCLEAN
+                    | libc::ENOTCONN
+                    | libc::ECONNABORTED
+                    | libc::ESHUTDOWN
+            )
+        ),
+    }
+}
+
+/// Puts a failed drive in the job's journal, and returns once it is there;
+/// `false` if it cannot be written.
+pub(crate) type Tell = Box<dyn Fn(Mount) -> BoxFuture<'static, bool> + Send + Sync>;
+
+/// A backend whose failed writes and flushes are remembered (module docs):
+/// each is noted before its answer is given, so that no caller can forget to,
+/// and none that has stopped waiting is needed for it.
+pub(crate) struct Watched<F> {
+    fs: F,
+    notes: Arc<Notes>,
+}
+
+#[derive(Default)]
+struct Notes {
+    tell: Option<Tell>,
+    /// What the journal has.
+    told: Mutex<Vec<Mount>>,
+}
+
+impl<F> Watched<F> {
+    /// For a job whose journal has `known`, and is written to with `tell`.
+    pub(crate) fn new(fs: F, tell: Tell, known: Vec<Mount>) -> Self {
+        Watched {
+            fs,
+            notes: Arc::new(Notes {
+                tell: Some(tell),
+                told: Mutex::new(known),
+            }),
+        }
+    }
+
+    /// Without a journal: the job it prepares has all that is known in its own.
+    pub(crate) fn unwritten(fs: F) -> Self {
+        Watched {
+            fs,
+            notes: Arc::default(),
+        }
+    }
+}
+
+impl Notes {
+    /// A write to the drive of the first of `at` that is there failed.
+    async fn drive_failed(&self, fs: &dyn FileSystem, at: &[VPath]) {
+        for at in at {
+            let Some(mount) = Mount::of(fs, at).await else {
+                continue;
+            };
+            if !fs.journal_is_certain(at).await {
+                self.mount_failed(mount).await;
+            }
+            return;
+        }
+    }
+
+    async fn mount_failed(&self, mount: Mount) {
+        let mount = mount.everywhere().await;
+        remember(std::slice::from_ref(&mount));
+        let Some(tell) = &self.tell else {
+            return;
+        };
+        // Another failure of the same drive meanwhile waits for a record of
+        // its own: this one may not be written yet.
+        let is_told = self
+            .told
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|told| told == &mount || told.may_be(&mount) && told.shares_an_id(&mount));
+        if !is_told && tell(mount.clone()).await {
+            add(&mut self.told.lock().unwrap(), &mount);
+        }
+    }
+}
+
+/// Where to ask which drive `p` itself is on: the folder it is in, which
+/// may be the only thing left.
+fn around(p: &VPath) -> Vec<VPath> {
+    p.parent().into_iter().chain([p.clone()]).collect()
+}
+
+impl<F> Watched<F>
+where
+    F: Deref + Send + Sync,
+    F::Target: FileSystem,
+{
+    async fn note<T>(&self, call: Call, at: &[VPath], answer: Result<T>) -> Result<T> {
+        if let Err(e) = &answer
+            && lost_a_write(call, e)
+        {
+            self.notes.drive_failed(self, at).await;
+        }
+        answer
+    }
+
+    /// Remembers that the content of `p` could not be written, if that is what
+    /// `answer` says.
+    async fn note_file(&self, p: &VPath, answer: &Result<()>) {
+        if let Err(e) = answer
+            && lost_a_write(Call::Flush, e)
+            && let Some(id) = file_id(self, p).await
+        {
+            file_failed(id);
+        }
+    }
+
+    /// The mount `p` is on, unless a failed write there says nothing about the
+    /// others: for what is written to later, and cannot ask then.
+    async fn in_question(&self, p: &VPath) -> Option<Mount> {
+        let at = p.parent()?;
+        if self.fs.journal_is_certain(&at).await {
+            return None;
+        }
+        Mount::of(self, &at).await
+    }
+}
+
+// A provided method left out would answer for the wrapper, not for the backend,
+// and a new way to write or flush would go unwatched.
+#[deny(clippy::missing_trait_methods)]
+#[async_trait]
+impl<F> FileSystem for Watched<F>
+where
+    F: Deref + Send + Sync,
+    F::Target: FileSystem,
+{
+    fn scheme(&self) -> &'static str {
+        self.fs.scheme()
+    }
+
+    fn caps(&self) -> Caps {
+        self.fs.caps()
+    }
+
+    fn caps_for(&self, p: &VPath) -> Caps {
+        self.fs.caps_for(p)
+    }
+
+    fn content_traits(&self, p: &VPath) -> ContentTraits {
+        self.fs.content_traits(p)
+    }
+
+    fn read_locality(&self, p: &VPath) -> Option<u64> {
+        self.fs.read_locality(p)
+    }
+
+    fn confined(&self, roots: &[ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
+        let fs = self.fs.confined(roots)?;
+        let notes = Arc::clone(&self.notes);
+        Some(Arc::new(Watched { fs, notes }))
+    }
+
+    fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
+        self.fs.read_dir(p, opts)
+    }
+
+    async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
+        self.fs.stat(p, follow).await
+    }
+
+    async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
+        self.fs.volume_stats(p).await
+    }
+
+    async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
+        self.fs.open_read(p).await
+    }
+
+    async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
+        self.fs.open_regular(p).await
+    }
+
+    async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {
+        self.fs.hold_off_writers(p).await
+    }
+
+    async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
+        let opened = self.fs.open_write(p, o).await;
+        let inner = self.note(Call::Change, &around(p), opened).await?;
+        Ok(match self.in_question(p).await {
+            None => inner,
+            Some(mount) => Box::new(WatchedWriter {
+                inner,
+                mount,
+                notes: Arc::clone(&self.notes),
+                failed: false,
+            }),
+        })
+    }
+
+    async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> Result<()> {
+        let made = self.fs.create_dir(p, mode).await;
+        self.note(Call::Change, &around(p), made).await
+    }
+
+    async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
+        let removed = self.fs.remove(p, kind).await;
+        self.note(Call::Change, &around(p), removed).await
+    }
+
+    async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
+        let renamed = self.fs.rename(from, to, flags).await;
+        self.note(Call::Change, &around(to), renamed).await
+    }
+
+    async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
+        let linked = self.fs.link(source, dest).await;
+        self.note(Call::Change, &around(dest), linked).await
+    }
+
+    async fn symlink(&self, target: &str, link_path: &VPath) -> Result<()> {
+        let linked = self.fs.symlink(target, link_path).await;
+        self.note(Call::Change, &around(link_path), linked).await
+    }
+
+    async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
+        let set = self.fs.set_meta(p, m).await;
+        self.note(Call::Change, &around(p), set).await
+    }
+
+    fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
+        self.fs.watch(p)
+    }
+
+    async fn server_side_copy(
+        &self,
+        from: &VPath,
+        to: &VPath,
+        on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+    ) -> Result<CopyOutcome> {
+        let copied = self.fs.server_side_copy(from, to, on_progress).await;
+        if matches!(&copied, Err(e) if e.path() == Some(from)) {
+            // It could not be read.
+            return copied;
+        }
+        self.note(Call::Change, &around(to), copied).await
+    }
+
+    async fn sync(&self, p: &VPath) -> Result<()> {
+        let flushed = self.fs.sync(p).await;
+        self.note_file(p, &flushed).await;
+        // A folder that is a symlink is flushed where it leads.
+        let at: Vec<VPath> = [p.clone()].into_iter().chain(p.parent()).collect();
+        self.note(Call::Flush, &at, flushed).await
+    }
+
+    async fn sync_published(&self, p: &VPath) -> Result<()> {
+        let flushed = self.fs.sync_published(p).await;
+        self.note_file(p, &flushed).await;
+        self.note(Call::Flush, &around(p), flushed).await
+    }
+
+    async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+        let confirmed = self.fs.confirm_flushed(p).await;
+        self.note_file(p, &confirmed).await;
+        let mut at = around(p);
+        // `p` may be the top folder of the drive, or a symlink to a folder.
+        if confirmed.is_err() && matches!(self.fs.stat(p, true).await, Ok(meta) if meta.is_dir()) {
+            at.reverse();
+        }
+        self.note(Call::Flush, &at, confirmed).await
+    }
+
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        self.fs.entry_is_only_a_name(dir).await
+    }
+
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        self.fs.journal_is_certain(p).await
+    }
+
+    async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
+        let flushed = self.fs.sync_fs(p).await;
+        let at: Vec<VPath> = [p.clone()].into_iter().chain(p.parent()).collect();
+        self.note(Call::Flush, &at, flushed).await
+    }
+
+    async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
+        let Some(inner) = self.fs.sync_handle(p).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(WatchedHandle {
+            inner,
+            mount: self.in_question(p).await,
+            // (It may have another name by then.)
+            file: file_id(self, p).await,
+            notes: Arc::clone(&self.notes),
+            runtime: Handle::current(),
+        })))
+    }
+
+    fn sync_handles_supported(&self) -> bool {
+        self.fs.sync_handles_supported()
+    }
+
+    fn pending_writeback_bytes(&self) -> Option<u64> {
+        self.fs.pending_writeback_bytes()
+    }
+
+    fn pending_writeback_upper_bound(&self) -> Option<u64> {
+        self.fs.pending_writeback_upper_bound()
+    }
+
+    async fn device_of(&self, p: &VPath) -> Result<DeviceIdentity> {
+        self.fs.device_of(p).await
+    }
+
+    async fn entry_identity(&self, p: &VPath) -> Result<EntryIdentity> {
+        self.fs.entry_identity(p).await
+    }
+
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        self.fs.exchange_replace_supported(p).await
+    }
+}
+
+struct WatchedWriter {
+    inner: Box<dyn AsyncWriteCommit>,
+    mount: Mount,
+    notes: Arc<Notes>,
+    /// A write failed: noted by the call that ends the writer.
+    failed: bool,
+}
+
+impl WatchedWriter {
+    fn saw<T>(&mut self, answer: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+        if let Poll::Ready(Err(e)) = &answer {
+            let kind = ErrorKind::from_io_error(e);
+            if means_a_lost_write(Call::Change, kind, e.raw_os_error()) {
+                // At once, too: it may only be dropped.
+                remember(std::slice::from_ref(&self.mount));
+                self.failed = true;
+            }
+        }
+        answer
+    }
+}
+
+#[deny(clippy::missing_trait_methods)]
+impl AsyncWrite for WatchedWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let answer = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.saw(answer)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let answer = Pin::new(&mut self.inner).poll_flush(cx);
+        self.saw(answer)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let answer = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.saw(answer)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let answer = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.saw(answer)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+#[deny(clippy::missing_trait_methods)]
+#[async_trait]
+impl AsyncWriteCommit for WatchedWriter {
+    async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
+        let committed = self.inner.commit().await;
+        if self.failed || matches!(&committed, Err(e) if lost_a_write(Call::Flush, e)) {
+            self.notes.mount_failed(self.mount).await;
+        }
+        committed
+    }
+
+    async fn abort(self: Box<Self>) -> Result<()> {
+        if self.failed {
+            self.notes.mount_failed(self.mount).await;
+        }
+        self.inner.abort().await
+    }
+}
+
+struct WatchedHandle {
+    inner: Box<dyn SyncHandle>,
+    /// See [`Watched::in_question`].
+    mount: Option<Mount>,
+    file: Option<FileId>,
+    notes: Arc<Notes>,
+    runtime: Handle,
+}
+
+#[deny(clippy::missing_trait_methods)]
+impl SyncHandle for WatchedHandle {
+    fn start_writeback(&self) {
+        self.inner.start_writeback();
+    }
+
+    /// (Not called on a thread of the runtime: it blocks for the drive.)
+    fn sync_data(&self) -> Result<()> {
+        let flushed = self.inner.sync_data();
+        if matches!(&flushed, Err(e) if lost_a_write(Call::Flush, e)) {
+            if let Some(file) = self.file {
+                file_failed(file);
+            }
+            if let Some(mount) = self.mount.clone() {
+                self.runtime.block_on(self.notes.mount_failed(mount));
+            }
+        }
+        flushed
+    }
+
+    fn pending_bytes(&self) -> PendingBytes {
+        self.inner.pending_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_and_what_is_not_there_are_no_lost_writes() {
+        for (call, errno, lost) in [
+            (Call::Flush, libc::EIO, true),
+            (Call::Flush, libc::ENOSPC, true),
+            (Call::Flush, libc::EROFS, true),
+            (Call::Flush, libc::EINVAL, true),
+            (Call::Flush, libc::ENOENT, false),
+            (Call::Flush, libc::EACCES, false),
+            (Call::Flush, libc::EEXIST, false),
+            (Call::Change, libc::EIO, true),
+            (Call::Change, libc::EROFS, true),
+            (Call::Change, libc::ENODEV, true),
+            (Call::Change, libc::ENOSPC, false),
+            (Call::Change, libc::EEXIST, false),
+            (Call::Change, libc::EOPNOTSUPP, false),
+        ] {
+            let e = VfsError::from_io(std::io::Error::from_raw_os_error(errno));
+            assert_eq!(lost_a_write(call, &e), lost, "{e:?}");
+        }
+        // Found out by reading back.
+        let e = VfsError::new(ErrorKind::Fatal, "it is damaged");
+        assert!(lost_a_write(Call::Flush, &e));
+        assert!(!lost_a_write(Call::Change, &e));
+        let e = VfsError::new(ErrorKind::NotFound, "it is gone");
+        assert!(!lost_a_write(Call::Flush, &e));
+    }
+
+    /// A failure is in the journal only once it is written there; and what was
+    /// confined goes on noting for the same job.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failure_is_told_until_it_was_written_also_by_a_confined_view() {
+        use duet_vfs::LocalFs;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let path = |p: &str| VPath::local(duet_types::UnixPathBuf::new(p).unwrap());
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&asked);
+        // The journal cannot be written the first time.
+        let tell: Tell = Box::new(move |_| {
+            let written = count.fetch_add(1, Ordering::SeqCst) > 0;
+            Box::pin(async move { written })
+        });
+        let fs = Watched::new(Arc::new(LocalFs) as Arc<dyn FileSystem>, tell, Vec::new());
+        let proc = ConfineRoot {
+            path: path("/proc"),
+            identity: None,
+        };
+        let confined = fs.confined(&[proc]).expect("LocalFs has such a view");
+        // It cannot be flushed, which is no answer from a drive that works.
+        let file = path("/proc/version");
+        confined.sync(&file).await.unwrap_err();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        fs.sync(&file).await.unwrap_err();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        confined.sync(&file).await.unwrap_err();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+}

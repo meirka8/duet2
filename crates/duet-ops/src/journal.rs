@@ -377,6 +377,32 @@ impl Journal {
         Ok(Journal { job_id, path, file })
     }
 
+    /// Makes the journal of a new job. One of that number that is there already
+    /// is another job's, and is not touched: the new one gets the next number
+    /// that is free ([`Journal::job_id`]), and records it.
+    ///
+    /// # Errors
+    /// As for [`Journal::open`].
+    pub fn create(job_id: JobId, state_dir: &Path) -> Result<Self> {
+        let dir = jobs_dir(state_dir);
+        std::fs::create_dir_all(&dir).map_err(io_error)?;
+        let mut number = job_id.0;
+        let (path, file) = loop {
+            let path = dir.join(format!("{number}.journal"));
+            let mut options = std::fs::OpenOptions::new();
+            match options.append(true).create_new(true).open(&path) {
+                Ok(file) => break (path, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                Err(e) => return Err(io_error(e)),
+            }
+        };
+        // As in `open`.
+        let dir_handle = std::fs::File::open(&dir).map_err(io_error)?;
+        dir_handle.sync_all().map_err(io_error)?;
+        let job_id = JobId(number);
+        Ok(Journal { job_id, path, file })
+    }
+
     /// Makes an existing journal safe to append to.
     ///
     /// A crash can leave the file ending mid-record: a `SIGKILL` that
@@ -450,7 +476,7 @@ impl Journal {
         &self.path
     }
 
-    /// The job this journal belongs to.
+    /// The number this journal has, which its first record repeats.
     pub fn job_id(&self) -> JobId {
         self.job_id
     }
@@ -1436,6 +1462,21 @@ mod tests {
 
     /// One journal nobody can read hides none of the others; and it is not
     /// written to, nor cut, nor taken for finished.
+    /// A new job never writes into another one's journal.
+    #[test]
+    fn a_new_journal_takes_the_next_free_number() {
+        let dir = TempDir::new().unwrap();
+        let text = |id: u64| dir.path().join("jobs").join(format!("{id}.journal"));
+        for (asked, got) in [(5, 5), (7, 7), (5, 6), (5, 8), (9, 9)] {
+            let journal = Journal::create(JobId(asked), dir.path()).unwrap();
+            assert_eq!(journal.job_id(), JobId(got));
+            assert_eq!(journal.path(), text(got));
+            assert_eq!(std::fs::read(text(got)).unwrap(), b"");
+            std::fs::write(text(got), format!("{got}")).unwrap();
+        }
+        assert_eq!(std::fs::read(text(5)).unwrap(), b"5");
+    }
+
     #[test]
     fn an_unreadable_journal_is_reported_and_left_and_the_others_are_read() {
         let dir = TempDir::new().unwrap();

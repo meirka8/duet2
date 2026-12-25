@@ -360,7 +360,7 @@ impl RecoveryDialogState {
                 "nothing left to resume: every interrupted step had already taken effect"
                     .to_string()
             } else {
-                let new_job_id = queue.enqueue(
+                queue.enqueue(
                     report.kind,
                     resume.plan,
                     0,
@@ -369,7 +369,7 @@ impl RecoveryDialogState {
                     JOB_CONCURRENCY,
                     Some(resolver),
                 );
-                format!("resumed as job #{}", new_job_id.0)
+                "resumed".to_string()
             };
             let resolved = Journal::open(job_id, &state_dir)
                 .and_then(|journal| journal.resolve(&report, &reason))

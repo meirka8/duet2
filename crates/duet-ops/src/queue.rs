@@ -149,10 +149,9 @@ struct QueueState {
 }
 
 /// The number of the first job of a queue: the time in microseconds. A job's
-/// number names its journal, journals are kept, and one that exists is
-/// appended to: counted from 0 in every session, a new job would write into the
-/// journal of an earlier one, perhaps interrupted, which nobody could read
-/// after that.
+/// number names its journal, and journals are kept. If there is one of that name
+/// all the same (the clock was set back), the journal gets another number
+/// ([`Journal::create`]).
 fn first_id() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     now.map_or(0, |now| u64::try_from(now.as_micros()).unwrap_or(0))
@@ -212,7 +211,7 @@ impl QueueManager {
     /// [`JobId`]; the job starts right away if a concurrency slot is free
     /// (and the queue isn't currently space-paused), otherwise it waits
     /// `Queued` in priority order. `state_dir` is where this job's own
-    /// crash-safety journal (`crate::journal::Journal::open`) is opened —
+    /// crash-safety journal (`crate::journal::Journal::create`) is made —
     /// same convention `execute`'s own tests use, just performed
     /// internally here rather than by the caller.
     #[allow(clippy::too_many_arguments)]
@@ -532,7 +531,7 @@ fn spawn_job(
         let runtime = task_runtime;
         // Opening the journal creates directories and fsyncs: blocking
         // I/O, kept off whatever thread started the job.
-        let opened = tokio::task::spawn_blocking(move || Journal::open(id, &state_dir))
+        let opened = tokio::task::spawn_blocking(move || Journal::create(id, &state_dir))
             .await
             .map_err(|e| e.to_string())
             .and_then(|opened| opened.map_err(|e| e.to_string()));

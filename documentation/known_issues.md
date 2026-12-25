@@ -22,7 +22,7 @@ journal (FAT, exFAT, NTFS, `ext4` or `ext2` made without one):
   once, and no later flush says that something is missing. Since 2026-12-25
   Duet remembers it for as long as the drive stays mounted, also after a
   restart (`docs/crash-safety.md`, "Drives a source is not left to"): copies
-  are made, sources stay, and the report asks to plug the drive in again.
+  are made, sources stay, and the report asks to mount the drive again.
   What is left: a copy whose source was removed in the moments before the
   failure was reported; a failure only another program was told of (Duet's
   own flush of a *file* still finds out, that of a folder does not); and Duet
@@ -872,6 +872,9 @@ keeps its source. What is left:
   journal record reads a journal holding one followed by further records
   as corrupt ("not a torn tail") and does not offer it for recovery. The
   same goes for the records `Withdrawing` and `DriveFailed` (2026-12-25).
+  Where such a record is the last line, that build takes it for a torn one:
+  resuming or discarding the job there cuts it off, and a `DriveFailed` lost
+  that way no longer keeps the sources of later moves.
   And a build from before 2026-12-25 then lists no interrupted job at all,
   because one unreadable journal fails its whole check. Finished jobs count
   as well: their journals are kept. To go back, move

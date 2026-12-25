@@ -2446,6 +2446,8 @@ pub async fn execute(
     resolver: Option<Arc<dyn ConflictResolver>>,
 ) -> JobReport {
     let started_at = Timestamp::from(SystemTime::now());
+    // (Not always the job's: `Journal::create`.)
+    let journal_id = journal.job_id();
     let journal = JournalHandle::spawn(journal);
 
     // For the journal, so that whoever goes on with the job knows.
@@ -2459,7 +2461,7 @@ pub async fn execute(
     let _ = events.send(JobEvent::Started { job_id });
     if let Err(e) = journal
         .append(JournalRecord::JobStarted {
-            job_id,
+            job_id: journal_id,
             started_at,
             plan: plan.clone(),
             kind,
@@ -6057,10 +6059,12 @@ impl JournalHandle {
         Box::new(move |mount| {
             let journal = tx.upgrade().map(|tx| JournalHandle { tx });
             Box::pin(async move {
-                if let Some(journal) = journal {
-                    // One that cannot be written fails the job by itself.
-                    let _ = journal.append(JournalRecord::DriveFailed { mount }).await;
-                }
+                let Some(journal) = journal else {
+                    return false;
+                };
+                // One that cannot be written fails the job by itself.
+                let record = JournalRecord::DriveFailed { mount };
+                journal.append(record).await.is_ok()
             })
         })
     }

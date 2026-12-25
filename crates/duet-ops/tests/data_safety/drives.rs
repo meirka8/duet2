@@ -4,13 +4,16 @@
 //! The kernel reports a failed write once. On a drive without a journal what
 //! was lost with it can be a folder's list of names or the drive's list of used
 //! blocks, and every later flush says that all is well. [`DriveFs`] plays such a
-//! drive at [`World::far`]: one of its flushes, whichever call makes it, fails,
+//! drive at [`World::far`]: one of its flushes, whichever call makes it, or one
+//! write to it fails,
 //! and from then on no removal of a source is acceptable until the drive was
 //! mounted again. The real ones are in `privileged`.
 
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use duet_ops::{
@@ -19,13 +22,14 @@ use duet_ops::{
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
-    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DeviceIdentity, DirEntry,
-    FileSystem, ListOpts, LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle,
-    VolumeStats, WriteOpts,
+    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CommitOutcome, CopyOutcome, DeviceIdentity,
+    DirEntry, FileSystem, ListOpts, LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome,
+    SyncHandle, VolumeStats, WriteOpts,
 };
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWrite;
 
 use crate::harness::{
     Backend, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, resume, run_job, run_to_end,
@@ -41,12 +45,22 @@ const MARKER: &str = "duet-drive";
 const UNIQUE: u64 = 1 << 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fails {
+    Flush,
+    /// To an open file, so that no copy is left to the kernel.
+    Write,
+    Rename,
+    CreateDir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drive {
     /// Its mount id is this and `UNIQUE`, or, on an older Linux, this alone.
     pub mounted: u64,
     pub old_linux: bool,
-    /// The flush that fails (the first is 1).
+    /// The call of this kind that fails (the first is 1).
     pub failing: Option<u64>,
+    pub fails: Fails,
     /// It has a flush for everything on it at once.
     pub whole_flush: bool,
     pub journal: bool,
@@ -58,6 +72,7 @@ impl Drive {
             mounted: 1,
             old_linux: false,
             failing: None,
+            fails: Fails::Flush,
             whole_flush: false,
             journal: false,
         }
@@ -72,27 +87,28 @@ impl Drive {
     }
 }
 
-struct Flushes {
+struct Faults {
     failing: Option<u64>,
+    fails: Fails,
     made: AtomicU64,
     failed: AtomicBool,
 }
 
-impl Flushes {
-    fn next(&self) -> VfsResult<()> {
-        if Some(self.made.fetch_add(1, Ordering::SeqCst) + 1) != self.failing {
+impl Faults {
+    /// A call of the kind `call` is made.
+    fn next(&self, call: Fails) -> std::io::Result<()> {
+        if call != self.fails || Some(self.made.fetch_add(1, Ordering::SeqCst) + 1) != self.failing
+        {
             return Ok(());
         }
         self.failed.store(true, Ordering::SeqCst);
-        Err(Box::new(VfsError::from_io(
-            std::io::Error::from_raw_os_error(5),
-        )))
+        Err(std::io::Error::from_raw_os_error(5))
     }
 }
 
 pub struct DriveFs {
     drive: Drive,
-    flushes: Arc<Flushes>,
+    faults: Arc<Faults>,
     /// Sources cannot be removed.
     sources_stuck: bool,
     /// Removed elsewhere after the drive had failed.
@@ -109,8 +125,9 @@ impl DriveFs {
     pub fn new(drive: Drive) -> DriveFs {
         DriveFs {
             drive,
-            flushes: Arc::new(Flushes {
+            faults: Arc::new(Faults {
                 failing: drive.failing,
+                fails: drive.fails,
                 made: AtomicU64::new(0),
                 failed: AtomicBool::new(false),
             }),
@@ -127,9 +144,14 @@ impl DriveFs {
     }
 
     fn flush(&self, p: &VPath) -> VfsResult<()> {
+        self.reached(Fails::Flush, p)
+    }
+
+    fn reached(&self, call: Fails, p: &VPath) -> VfsResult<()> {
         match on_drive(p) {
-            true => self.flushes.next().inspect_err(|_| {
+            true => self.faults.next(call).map_err(|e| {
                 *self.failed_at.lock().unwrap() = Some(p.clone());
+                Box::new(VfsError::from_io(e))
             }),
             false => Ok(()),
         }
@@ -138,7 +160,7 @@ impl DriveFs {
 
 struct Handle {
     inner: Box<dyn SyncHandle>,
-    flushes: Arc<Flushes>,
+    faults: Arc<Faults>,
 }
 
 impl SyncHandle for Handle {
@@ -146,8 +168,43 @@ impl SyncHandle for Handle {
         self.inner.start_writeback();
     }
     fn sync_data(&self) -> VfsResult<()> {
-        self.flushes.next()?;
+        let flushed = self.faults.next(Fails::Flush);
+        flushed.map_err(|e| Box::new(VfsError::from_io(e)))?;
         self.inner.sync_data()
+    }
+}
+
+struct Writer {
+    inner: Box<dyn AsyncWriteCommit>,
+    faults: Arc<Faults>,
+}
+
+impl AsyncWrite for Writer {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if let Err(e) = self.faults.next(Fails::Write) {
+            return Poll::Ready(Err(e));
+        }
+        Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+#[async_trait]
+impl AsyncWriteCommit for Writer {
+    async fn commit(self: Box<Self>) -> VfsResult<CommitOutcome> {
+        self.inner.commit().await
+    }
+    async fn abort(self: Box<Self>) -> VfsResult<()> {
+        self.inner.abort().await
     }
 }
 
@@ -182,9 +239,17 @@ impl FileSystem for DriveFs {
         LocalFs.open_read(p).await
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
-        LocalFs.open_write(p, o).await
+        let inner = LocalFs.open_write(p, o).await?;
+        Ok(match on_drive(p) {
+            false => inner,
+            true => Box::new(Writer {
+                inner,
+                faults: Arc::clone(&self.faults),
+            }),
+        })
     }
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
+        self.reached(Fails::CreateDir, p)?;
         LocalFs.create_dir(p, mode).await
     }
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
@@ -193,13 +258,14 @@ impl FileSystem for DriveFs {
                 let e = std::io::Error::from_raw_os_error(1);
                 return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
             }
-            if !self.drive.journal && self.flushes.failed.load(Ordering::SeqCst) {
+            if !self.drive.journal && self.faults.failed.load(Ordering::SeqCst) {
                 self.gone_too_late.lock().unwrap().push(p.to_string());
             }
         }
         LocalFs.remove(p, kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
+        self.reached(Fails::Rename, to)?;
         LocalFs.rename(from, to, flags).await
     }
     async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
@@ -220,6 +286,9 @@ impl FileSystem for DriveFs {
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> VfsResult<CopyOutcome> {
+        if self.drive.fails == Fails::Write {
+            return Ok(CopyOutcome::Unsupported);
+        }
         LocalFs.server_side_copy(from, to, on_progress).await
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
@@ -239,7 +308,7 @@ impl FileSystem for DriveFs {
         Ok(inner.map(|inner| -> Box<dyn SyncHandle> {
             Box::new(Handle {
                 inner,
-                flushes: Arc::clone(&self.flushes),
+                faults: Arc::clone(&self.faults),
             })
         }))
     }
@@ -355,8 +424,8 @@ impl Moved {
         assert!(late.is_empty(), "{what}: removed all the same: {late:?}");
         check_no_content_lost(&before, &self.world.capture(), &[])
             .unwrap_or_else(|why| panic!("{what}: {why}"));
-        let failed = fs.flushes.failed.load(Ordering::SeqCst);
-        (report, failed, fs.flushes.made.load(Ordering::SeqCst))
+        let failed = fs.faults.failed.load(Ordering::SeqCst);
+        (report, failed, fs.faults.made.load(Ordering::SeqCst))
     }
 
     fn sources(&self) -> Vec<&'static str> {
@@ -403,26 +472,49 @@ fn mentions(report: &JobReport, what: &str) -> bool {
 /// again a new move takes them all.
 #[test]
 fn a_flush_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again() {
-    for whole_flush in [false, true] {
-        let good = Drive {
-            whole_flush,
-            ..Drive::new()
-        };
+    let whole_flush = Drive {
+        whole_flush: true,
+        ..Drive::new()
+    };
+    a_failure_keeps_every_source(&[(Drive::new(), 10), (whole_flush, 10)]);
+}
+
+/// The same for a failed write to an open file, and for a folder that could not
+/// be made and a name that could not be given.
+#[test]
+fn a_write_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again() {
+    let of = |fails| Drive {
+        fails,
+        mounted: 100_000,
+        ..Drive::new()
+    };
+    a_failure_keeps_every_source(&[
+        (of(Fails::Write), 3),
+        (of(Fails::CreateDir), 3),
+        (of(Fails::Rename), 3),
+    ]);
+}
+
+/// Of each drive every such call fails, one after the other: more than the
+/// number beside it.
+fn a_failure_keeps_every_source(drives: &[(Drive, u64)]) {
+    for (nth, (good, at_least)) in drives.iter().enumerate() {
+        let (good, at_least) = (*good, *at_least);
         let mut failing = 0;
         loop {
             failing += 1;
-            let what = format!("flush {failing} fails, whole flush: {whole_flush}");
+            let what = format!("{failing} fails, {good:?}");
             let moved = Moved::new();
             // A drive of its own each time: what failed is remembered.
             let drive = Drive {
-                mounted: failing * 2 + u64::from(whole_flush) * 10_000,
+                mounted: good.mounted + failing * 2 + nth as u64 * 10_000,
                 failing: Some(failing),
                 ..good
             };
             let plan = moved.plan(drive);
             let (report, failed, _) = moved.run(DriveFs::new(drive), JOB, &plan, &what);
             if !failed {
-                assert!(failing > 10, "{failing} flushes: {report:?}");
+                assert!(failing > at_least, "{what}: {report:?}");
                 assert!(moved.sources().is_empty(), "{what}: {report:?}");
                 break;
             }
@@ -436,7 +528,10 @@ fn a_flush_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again(
             let (again, _, _) = moved.run(DriveFs::new(healthy), RESUME_JOB, &rerun, &what);
             assert_eq!(moved.sources(), left, "{what}, re-run: {again:?}");
             if !left.is_empty() {
-                assert!(mentions(&again, "plug it in again"), "{what}: {again:?}");
+                assert!(
+                    mentions(&again, "Unmount it and mount it again"),
+                    "{what}: {again:?}"
+                );
             }
             // By hand, too.
             let (again, _, _) = moved.run(DriveFs::new(healthy), 990, &moved.plan(healthy), &what);
@@ -518,7 +613,7 @@ fn a_flush_that_failed_in_a_copy_keeps_the_sources_of_a_later_move() {
             let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
             let state = &moved.world.state;
             let report = run_job(shared, state, JOB, JobKind::Copy, planned, 4);
-            let failed = fs.flushes.failed.load(Ordering::SeqCst);
+            let failed = fs.faults.failed.load(Ordering::SeqCst);
             let plan = moved.plan(healthy);
             let (after, _, _) = moved.run(DriveFs::new(healthy), RESUME_JOB, &plan, &what);
             if !failed {
@@ -527,7 +622,10 @@ fn a_flush_that_failed_in_a_copy_keeps_the_sources_of_a_later_move() {
                 break;
             }
             assert_eq!(moved.sources(), NAMES, "{what}: {after:?}");
-            assert!(mentions(&after, "plug it in again"), "{what}: {after:?}");
+            assert!(
+                mentions(&after, "Unmount it and mount it again"),
+                "{what}: {after:?}"
+            );
         }
     }
 }
@@ -609,7 +707,10 @@ fn a_drive_that_failed_is_still_known_after_a_restart() {
         let resumed = resume(&moved.world, Backend::Drive(healthy), &report);
         let resumed = resumed.report.expect("work was left");
         assert_eq!(moved.sources(), NAMES, "{resumed:?}");
-        assert!(mentions(&resumed, "plug it in again"), "{resumed:?}");
+        assert!(
+            mentions(&resumed, "Unmount it and mount it again"),
+            "{resumed:?}"
+        );
         assert!(moved.all_arrived(), "{resumed:?}");
         // The resume's own journal passes it on.
         let passed_on = read_journal(&moved.world.state, RESUME_JOB);
@@ -640,7 +741,10 @@ fn a_drive_that_failed_before_a_restart_keeps_the_sources_of_a_new_move() {
     let plan = moved.plan(healthy);
     let (report, _, _) = moved.run(DriveFs::new(healthy), RESUME_JOB, &plan, "a new move");
     assert_eq!(moved.sources(), NAMES, "{report:?}");
-    assert!(mentions(&report, "plug it in again"), "{report:?}");
+    assert!(
+        mentions(&report, "Unmount it and mount it again"),
+        "{report:?}"
+    );
 }
 
 /// A resume after the drive was mounted again finishes the copies and keeps
