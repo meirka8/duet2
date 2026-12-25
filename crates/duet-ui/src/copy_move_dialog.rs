@@ -115,12 +115,14 @@ use std::sync::Arc;
 
 use duet_index::DirectoryModel;
 use duet_ops::{
-    CancelToken, ConflictPolicy, ConflictResolver, JobKind, PlanOptions, PlannerError,
-    QueueManager, ShownFolder, Target, plan_copy, plan_move,
+    ConflictPolicy, ConflictResolver, JobKind, PlanOptions, PlannerError, QueueManager,
+    ShownFolder, Target, plan_copy, plan_move,
 };
 use duet_types::{EntryKind, VPath};
 use duet_vfs::{FileSystem, LocalFs};
-use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField};
+use duet_widgets::input::{
+    Escape, IndentInline, InputEvent, InputState, NameField, focus_and_select,
+};
 use duet_widgets::theme::TokenPalette;
 use gpui::{
     App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
@@ -129,7 +131,12 @@ use gpui::{
 
 use gpui::prelude::FluentBuilder as _;
 
+use crate::as_shown::AsShown;
 use crate::delete_dialog::{whole_name_line, why_line};
+use crate::dialog_job::{
+    Handover, JobStart, NoPlan, NotPrepared, Planning, Plans, Prepared, checked, hint_or_preparing,
+    planning_cover, start_job,
+};
 use crate::file_table::local_vpath;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
 use crate::location::{name_for_title, title_line};
@@ -285,12 +292,8 @@ pub(crate) struct CopyMoveDialogState {
     /// priority than whatever's already running now, not a separate
     /// concept from priority itself.
     queued: bool,
-    /// Guards against a double-`Enter` re-entering `confirm` while a
-    /// previous plan is still being computed off the UI thread -- there's
-    /// no progress indicator in this dialog (T-5.2.2's job), so nothing
-    /// else stops a second Enter from starting a second, redundant
-    /// `plan_copy`/`plan_move` against the same sources.
-    planning_in_progress: bool,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -310,19 +313,27 @@ pub(crate) struct CopyMoveDialogState {
     /// T-6.1.13: set when the sources come from a flat listing (a branch
     /// view or fed search results) -- see `crate::flat_source`.
     flat: Option<FlatSource>,
+    /// What the files were when the key was pressed.
+    shown: Option<AsShown>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
     /// What the field started with.
     initial: String,
     /// The folder that is, and which one it was: as the other
     /// panel shows it. Only what is typed after it is made.
-    shown: Option<(VPath, Option<ShownFolder>)>,
+    starts_in: Option<(VPath, Option<ShownFolder>)>,
     /// The only source is a folder, as its panel shows it.
     one_folder: bool,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
     /// as this view exists -- dropped (and the subscription cancelled)
     /// when `Workspace` sets `copy_move_dialog` back to `None`.
     _subscriptions: Vec<Subscription>,
+}
+
+impl Plans for CopyMoveDialogState {
+    fn planning(&mut self) -> &mut Planning {
+        &mut self.planning
+    }
 }
 
 impl CopyMoveDialogState {
@@ -343,9 +354,9 @@ impl CopyMoveDialogState {
         let destination = NameField::new(&initial_destination, "Destination directory", window, cx);
         let _subscriptions =
             vec![cx.subscribe_in(destination.state(), window, Self::on_destination_event)];
-        destination
-            .state()
-            .update(cx, |state, cx| state.focus(window, cx));
+        destination.state().update(cx, |state, cx| {
+            focus_and_select(state, usize::MAX, window, cx)
+        });
 
         Self {
             kind,
@@ -354,15 +365,16 @@ impl CopyMoveDialogState {
             conflict_choice: initial_conflict_choice,
             verify: false,
             queued: false,
-            planning_in_progress: false,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
             state_dir,
             conflict_resolver,
             flat: None,
+            shown: None,
             why: Vec::new(),
-            shown: local_vpath(Path::new(&initial_destination))
+            starts_in: local_vpath(Path::new(&initial_destination))
                 .ok()
                 .map(|folder| (folder, None)),
             initial: initial_destination,
@@ -382,6 +394,11 @@ impl CopyMoveDialogState {
         self.flat = flat;
     }
 
+    /// What the panel showed of the files.
+    pub(crate) fn set_shown(&mut self, shown: AsShown) {
+        self.shown = Some(shown);
+    }
+
     /// Why the dialog is about a file the user did not choose, if it is.
     pub(crate) fn set_why(&mut self, why: Vec<String>) {
         self.why = why;
@@ -389,7 +406,7 @@ impl CopyMoveDialogState {
 
     /// Which folder the one the field started with is.
     pub(crate) fn set_shown_folder(&mut self, which: Option<ShownFolder>) {
-        if let Some((_, shown)) = &mut self.shown {
+        if let Some((_, shown)) = &mut self.starts_in {
             *shown = which;
         }
     }
@@ -419,6 +436,14 @@ impl CopyMoveDialogState {
         self.conflict_choice
     }
 
+    /// Everything the job is made from, for the tests.
+    #[cfg(test)]
+    pub(crate) fn chosen(&self, cx: &App) -> String {
+        let destination = self.destination_value(cx);
+        let (choice, verify, queued) = (self.conflict_choice, self.verify, self.queued);
+        format!("{destination} {choice:?} verify {verify} queued {queued}")
+    }
+
     #[cfg(test)]
     pub(crate) fn destination_is_focused(&self, window: &Window, cx: &App) -> bool {
         gpui::Focusable::focus_handle(self.destination.state().read(cx), cx).is_focused(window)
@@ -442,34 +467,39 @@ impl CopyMoveDialogState {
     /// See the module doc comment's "Catching Enter/Escape/Tab" section:
     /// `InputState::enter` always emits `PressEnter`, live-`Window` or
     /// not (this callback always has one -- it only ever fires from a
-    /// real keypress). `confirm` itself needs no `Window` -- it only ever
-    /// reads/spawns, and defers its one close-path `Window` need (see
-    /// `Workspace::close_copy_move_dialog_deferred`'s doc comment) -- so
-    /// `_window` here is `subscribe_in`'s callback shape, not something
-    /// this handler itself uses.
+    /// real keypress).
     fn on_destination_event(
         &mut self,
         _emitter: &Entity<InputState>,
         event: &InputEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let InputEvent::PressEnter { .. } = event {
-            self.confirm(cx);
+            self.confirm(window, cx);
         }
     }
 
     fn set_conflict_choice(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         self.conflict_choice = choice;
         cx.notify();
     }
 
     fn toggle_verify(&mut self, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         self.verify = !self.verify;
         cx.notify();
     }
 
     fn toggle_queued(&mut self, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         self.queued = !self.queued;
         cx.notify();
     }
@@ -477,6 +507,7 @@ impl CopyMoveDialogState {
     /// Escape: cancel without doing anything, exactly like
     /// `HotlistDelegate::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_copy_move_dialog(window, cx);
@@ -486,6 +517,9 @@ impl CopyMoveDialogState {
     /// Tab, inside the destination field -- see the module doc comment's
     /// "Tab-completion" section for the full, deliberately narrow scope.
     fn try_complete_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         let text = self.destination.value(cx);
         let Some((parent, prefix)) = split_parent_prefix(&text) else {
             return;
@@ -522,8 +556,8 @@ impl CopyMoveDialogState {
     /// `Workspace::push_pending_notice` (this callback has no live
     /// `Window` -- see that method's own doc comment for why) rather than
     /// closing and losing the sources/options the user already set up.
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.planning_in_progress {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.planning.takes_enter(cx) {
             return;
         }
 
@@ -552,8 +586,6 @@ impl CopyMoveDialogState {
             return;
         };
 
-        self.planning_in_progress = true;
-
         let kind = self.kind;
         let sources = self.sources.clone();
         let (default_conflict, conflict_resolver) =
@@ -565,22 +597,16 @@ impl CopyMoveDialogState {
         };
         let priority = if self.queued { 10 } else { 0 };
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let queue = self.queue.clone();
-        let workspace = self.workspace.clone();
-        let this_entity = cx.entity();
         let flat = self.flat.clone();
         let moved = self.sources.clone();
-        let shown = self.shown.clone();
+        let starts_in = self.starts_in.clone();
 
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.tokio_handle.spawn(async move {
-            if let Err(message) = check_flat(flat.clone(), &sources).await {
-                let _ = tx.send(Err(format!("Couldn't plan the operation: {message}")));
-                return;
-            }
-            let cancel = CancelToken::new();
+        let handover = Handover::new();
+        let cancel = handover.token().clone();
+        let work = async move {
+            check_flat(flat.clone(), &sources).await?;
             let mut dest = Target::typed(&dest_vpath, &dest_text);
-            if let Some((folder, which)) = &shown {
+            if let Some((folder, which)) = &starts_in {
                 dest = dest.starting_from(folder, *which);
             }
             let plan_result = match kind {
@@ -590,60 +616,31 @@ impl CopyMoveDialogState {
                     "the copy/move dialog only ever plans JobKind::Copy/Move, got {other:?}"
                 ),
             };
-            let outcome = match plan_result {
-                Ok(mut plan) => Ok({
-                    crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
-                    queue.enqueue(
-                        kind,
-                        plan,
-                        priority,
-                        fs,
-                        state_dir,
-                        JOB_CONCURRENCY,
-                        conflict_resolver,
-                    )
-                }),
-                Err(err) => Err(plan_failure("Couldn't plan the operation", kind, &err)),
-            };
-            let _ = tx.send(outcome);
-        });
-
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await;
-            let _ = this_entity.update(cx, |this, cx| {
-                this.planning_in_progress = false;
-                cx.notify();
-            });
-            match outcome {
-                Ok(Ok(job)) => {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        if kind == JobKind::Move {
-                            workspace.files_go(&moved, job, cx);
-                        }
-                        workspace.close_copy_move_dialog_deferred(cx);
-                    });
-                }
-                Ok(Err(message)) => {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.push_pending_notice(
-                            crate::workspace::NoticeLevel::Error,
-                            message,
-                            cx,
-                        );
-                    });
-                }
-                Err(_) => {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.push_pending_notice(
-                            crate::workspace::NoticeLevel::Error,
-                            crate::dialog_job::NOT_STARTED.to_string(),
-                            cx,
-                        );
-                    });
-                }
+            let mut plan = plan_result.map_err(|err| NoPlan::of(kind, &err))?;
+            crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
+            Ok::<_, NoPlan>(Prepared {
+                kind,
+                plan,
+                priority,
+                fs,
+                state_dir,
+                resolver: conflict_resolver,
+            })
+        };
+        let work = checked::<NotPrepared, _>(self.shown.clone(), work, handover.token().clone());
+        let start = JobStart {
+            tokio_handle: self.tokio_handle.clone(),
+            queue: self.queue.clone(),
+            workspace: self.workspace.clone(),
+            handover,
+        };
+        let started = move |workspace: &mut Workspace, job, cx: &mut Context<Workspace>| {
+            if kind == JobKind::Move {
+                workspace.files_go(&moved, job, cx);
             }
-        })
-        .detach();
+            workspace.close_copy_move_dialog_deferred(cx);
+        };
+        start_job(self, start, work, started, window, cx);
     }
 }
 
@@ -697,6 +694,7 @@ impl Render for CopyMoveDialogState {
 
         div()
             .id("copy-move-dialog")
+            .relative()
             .key_context("CopyMoveDialog")
             .flex()
             .flex_col()
@@ -745,12 +743,20 @@ impl Render for CopyMoveDialogState {
                         "Verify: {verify_label} (Ctrl+K)    Mode: {mode_label} (Ctrl+J)"
                     )),
             )
-            .child(
+            .child(hint_or_preparing(
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child("Enter to confirm, Esc to cancel, Tab to complete the destination"),
-            )
+                &self.planning,
+                if self.kind == JobKind::Move {
+                    "Preparing the move\u{2026} (Esc cancels)"
+                } else {
+                    "Preparing the copy\u{2026} (Esc cancels)"
+                },
+                tokens,
+            ))
+            .children(planning_cover(&self.planning))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 this.try_complete_destination(window, cx);
@@ -778,7 +784,10 @@ impl Render for CopyMoveDialogState {
 fn what_was_typed(text: &str, initial: &str, home: Option<&Path>) -> String {
     let blank = [' ', '\t', '\r', '\n'];
     let typed = text.trim_matches(blank);
-    if text == initial || typed == initial.trim_matches(blank) {
+    let around = text.split_once(initial).filter(|_| !initial.is_empty());
+    if around.is_some_and(|(before, after)| {
+        before.trim_matches(blank).is_empty() && after.trim_matches(blank).is_empty()
+    }) {
         return initial.to_string();
     }
     let rest = typed.strip_prefix('~');
@@ -838,22 +847,7 @@ pub(crate) fn complete_against_model(
     Some(completed)
 }
 
-/// What to say when a copy or move was not planned: `what`, and why.
-pub(crate) fn plan_failure(what: &str, kind: JobKind, err: &PlannerError) -> String {
-    let why = describe_planner_error(err);
-    if matches!(err, PlannerError::DestinationGone { .. }) {
-        let done = if kind == JobKind::Move {
-            "moved"
-        } else {
-            "copied"
-        };
-        format!("{why}. Nothing was {done}.")
-    } else {
-        format!("{what}: {why}")
-    }
-}
-
-/// Renders a [`PlannerError`] for a user-facing toast -- `PlannerError`
+/// Renders a [`PlannerError`] for a user-facing message -- `PlannerError`
 /// itself only derives `Debug` (there's no reason for `duet-ops` to carry
 /// a `Display` impl purely for these callers), so this is the one place
 /// that turns one into a readable message. `pub(crate)` because
@@ -877,7 +871,7 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
             if *replaced {
                 format!(
                     "The folder \u{201c}{folder}\u{201d} is not the one that was shown: it was \
-                     replaced, or its drive taken out or changed"
+                     replaced, or its drive taken out or changed. Look at the panel and try again"
                 )
             } else {
                 format!("The folder \u{201c}{folder}\u{201d} is no longer there")
@@ -927,6 +921,10 @@ mod tests {
             // The folder the field started with is called so.
             ("/to/photos ", "/to/photos "),
             ("/to/photos  ", "/to/photos "),
+            ("\n/to/photos \n", "/to/photos "),
+            // Another one.
+            ("/to/photos", "/to/photos"),
+            ("/to/photos\n", "/to/photos"),
             ("/to/photos /new ", "/to/photos /new"),
             ("~", "/home/me"),
             (" ~/x ", "/home/me/x"),

@@ -110,6 +110,15 @@ const CHANGES_BYPASS_INOTIFY: &[i64] = &[
     0x1373_9001u32 as i64, // ORANGEFS (pvfs2)
 ];
 
+/// Whether the time of birth of a folder on this filesystem says little: on
+/// overlayfs it is another one once something is written into a folder of the lower
+/// layer, which is copied up then. Blocking.
+pub fn births_change(dir: &Path) -> bool {
+    const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+    guard::assert_not_ui_thread();
+    fs::statfs(dir).is_ok_and(|on| on.f_type == OVERLAYFS_SUPER_MAGIC)
+}
+
 /// Whether the filesystem holding `dir` can change behind the local
 /// kernel's back (a network filesystem or FUSE), so that an inotify watch
 /// on it misses changes made elsewhere. One `statfs`, nothing written --

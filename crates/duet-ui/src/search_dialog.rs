@@ -116,7 +116,9 @@ use duet_search::{
 };
 use duet_types::{EntryKind, ErrorKind, VPath};
 use duet_vfs::mount::{CacheDirProblem, CacheDirRefused};
-use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline};
+use duet_widgets::input::{
+    Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, focus_and_select,
+};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -128,6 +130,7 @@ use gpui::{
 
 use crate::archives::{Archives, OpenError, OpenTicket};
 use crate::dialog_job::focus_at_end;
+use crate::entry_key::listed_name;
 use crate::file_table::{fed_model, write_date, write_size};
 use crate::location::{PanelLocation, escape_for_display};
 use crate::viewer::ViewPlace;
@@ -654,9 +657,9 @@ impl SearchDialogState {
             .iter()
             .map(|input| cx.subscribe_in(input.state(), window, Self::on_input_event))
             .collect();
-        inputs[0]
-            .state()
-            .update(cx, |state, cx| focus_at_end(state, window, cx));
+        inputs[0].state().update(cx, |state, cx| {
+            focus_and_select(state, usize::MAX, window, cx)
+        });
         Self {
             inputs,
             options: memory.options,
@@ -1088,11 +1091,20 @@ impl SearchDialogState {
         }
         match &found {
             PanelLocation::Local(path) if path.to_str().is_none() => {
-                let name = escape_for_display(&name);
-                let message = format!(
-                    "The name of \u{201c}{name}\u{201d} is not valid text (UTF-8), so Duet \
-                     can\u{2019}t view it."
-                );
+                let message = match folder.up_to_valid() {
+                    Some((_, broken)) => {
+                        let folder = escape_for_display(listed_name(&broken));
+                        format!(
+                            "The name of the folder \u{201c}{folder}\u{201d} is not valid text \
+                             (UTF-8), so Duet can\u{2019}t view what is in it."
+                        )
+                    }
+                    None => format!(
+                        "The name of \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet \
+                         can\u{2019}t view it.",
+                        escape_for_display(&name)
+                    ),
+                };
                 self.say(message, cx);
             }
             PanelLocation::Local(_) => {

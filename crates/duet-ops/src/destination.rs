@@ -13,7 +13,8 @@ use duet_types::{ErrorKind, Metadata, Timestamp, UnixPathBuf, VPath, VfsError};
 use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
 
-use crate::plan::is_within;
+use crate::anchor::AnchorRole;
+use crate::plan::{NO_MOUNT_IDS, Plan, birth_of, is_within};
 use crate::planner::{CancelToken, PlannerError, is_another, numbers, same_inode};
 use crate::step::Step;
 
@@ -29,6 +30,20 @@ pub struct Target<'a> {
     shown: Option<(&'a VPath, Option<ShownFolder>)>,
 }
 
+/// Both are known, and not the same.
+fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+    a.is_some() && b.is_some() && a != b
+}
+
+/// See [`duet_vfs::local::births_change`].
+async fn births_change(folder: &VPath) -> bool {
+    let Ok(folder) = local_path(folder) else {
+        return false;
+    };
+    let ask = move || duet_vfs::local::births_change(&folder);
+    tokio::task::spawn_blocking(ask).await.unwrap_or(false)
+}
+
 /// Which folder a listing was of, from the `stat` taken for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShownFolder {
@@ -40,10 +55,9 @@ pub struct ShownFolder {
 impl ShownFolder {
     /// Whether the folder `path`, which looks like `now`, can be this one.
     async fn is(self, fs: &dyn FileSystem, path: &VPath, now: &Metadata) -> bool {
-        let differ =
-            |a: Option<Timestamp>, b: Option<Timestamp>| a.is_some() && b.is_some() && a != b;
+        let born = duet_vfs::known_birth(self.created);
         now.dev.is_none_or(|dev| dev == self.dev)
-            && !differ(self.created, now.created)
+            && (!differ(born, birth_of(now)) || births_change(path).await)
             // (FAT gives a folder another number each time it is loaded.)
             && (now.ino.is_none_or(|ino| ino == self.ino)
                 || !fs.exchange_replace_supported(path).await)
@@ -178,6 +192,16 @@ pub(crate) fn a_link_in_the_way(link: &VPath) -> Box<VfsError> {
     Box::new(VfsError::new(ErrorKind::Conflict, message).with_path(link.clone()))
 }
 
+/// A folder, as far as that can be compared.
+struct Seen {
+    dev: Option<u64>,
+    /// If it is certain to keep it.
+    ino: Option<u64>,
+    /// Unless that can change.
+    born: Option<Timestamp>,
+    mount: Option<u64>,
+}
+
 /// The destination of a job, and every folder it is in.
 pub(crate) struct Destination {
     pub(crate) dir: VPath,
@@ -192,6 +216,9 @@ pub(crate) struct Destination {
     /// Itself too, as far as it is there, and under each of its names: a folder
     /// mounted a second time (a bind mount) is in other folders there.
     around: Vec<(VPath, Metadata)>,
+    /// What `there` was when it was looked at, for [`Self::confirm`].
+    seen: Seen,
+    has_numbers: bool,
     /// Two numbers are two folders there ([`FileSystem::exchange_replace_supported`]).
     /// FAT gives a folder another one each time it is loaded.
     numbers_tell: bool,
@@ -240,13 +267,30 @@ impl Destination {
         if !meta.is_dir() {
             return Err(PlannerError::Vfs(not_a_folder(&nearest.at)));
         }
+        let numbers_tell = fs.exchange_replace_supported(&nearest.at).await;
+        let born = birth_of(&meta);
+        let seen = Seen {
+            dev: meta.dev,
+            ino: meta.ino.filter(|_| numbers_tell),
+            born: match born {
+                Some(_) if births_change(&nearest.at).await => None,
+                born => born,
+            },
+            mount: fs
+                .device_of(&nearest.at)
+                .await
+                .ok()
+                .and_then(|on| on.mount_id),
+        };
         let mut found = Destination {
+            seen,
+            has_numbers: meta.dev.is_some() && meta.ino.is_some(),
             dir,
             name,
             dev: meta.dev,
             missing: nearest.missing,
             around: Vec::new(),
-            numbers_tell: fs.exchange_replace_supported(&nearest.at).await,
+            numbers_tell,
             there: nearest.at,
         };
         let Ok(path) = local_path(&found.there) else {
@@ -286,6 +330,40 @@ impl Destination {
             }
         }
         Ok(found)
+    }
+
+    /// `plan`, whose roots were recorded just now, if the folder it is confined to
+    /// is the one that was looked at at the start: what is recorded is what the
+    /// job then holds on to, and planning can take minutes.
+    ///
+    /// # Errors
+    /// If it is not.
+    pub(crate) fn confirm(&self, plan: Plan) -> Result<Plan, PlannerError> {
+        let mut roots = plan.roots.iter();
+        let root = roots.find(|r| r.role == AnchorRole::Destination && r.path == self.there);
+        let gone = |replaced| PlannerError::DestinationGone {
+            folder: Box::new(self.there.clone()),
+            replaced,
+        };
+        let seen = &self.seen;
+        if let Some(root) = root {
+            let Some((dev, ino)) = root.identity else {
+                // (Or the backend has no numbers.)
+                return match self.has_numbers {
+                    true => Err(gone(false)),
+                    false => Ok(plan),
+                };
+            };
+            let mount = root.mount.as_ref().map(|mount| mount.id);
+            if differ(seen.dev, Some(dev))
+                || differ(seen.ino, Some(ino))
+                || differ(seen.born, root.born)
+                || differ(seen.mount, mount.filter(|id| *id != NO_MOUNT_IDS))
+            {
+                return Err(gone(true));
+            }
+        }
+        Ok(plan)
     }
 
     /// What makes it, for the start of a plan ([`crate::Plan::makes_first`]).

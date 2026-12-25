@@ -10,9 +10,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, ClipboardItem, Entity, EntityInputHandler as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 
 pub use gpui_component::input::*;
@@ -26,6 +26,26 @@ pub fn is_line_break(c: char) -> bool {
         c,
         '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
     )
+}
+
+/// Focuses a field with its first `chars` characters selected, for a text that
+/// typing replaces. The field may not have been drawn yet.
+pub fn focus_and_select(
+    state: &mut InputState,
+    chars: usize,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) {
+    let text: String = state.value().chars().take(chars).collect();
+    if !text.is_empty() {
+        // The widget selects by its action only, which reaches a field that is
+        // drawn. An input method selects as well: it writes the same text
+        // again, and the end of what it selects counts from the end of that.
+        let all = 0..text.encode_utf16().count();
+        state.replace_and_mark_text_in_range(Some(all), &text, Some(0..0), window, cx);
+        state.unmark_text(window, cx);
+    }
+    state.focus(window, cx);
 }
 
 /// Every line break there is, for [`Codes`].
@@ -431,6 +451,35 @@ mod tests {
             assert_eq!(value(fields, vcx), "/a\nb/");
             (0..texts.len()).for_each(|_| vcx.dispatch_action(Redo));
             assert_eq!(value(fields, vcx), "/\u{1d11e}\n/much longer/x");
+        });
+    }
+
+    /// Typing replaces what is selected, and an undo brings it back.
+    #[gpui::test]
+    fn the_first_characters_are_selected(cx: &mut gpui::TestAppContext) {
+        with_field(cx, "\u{1d11e}\n\u{5d0}.txt", |fields, vcx| {
+            for (chars, then) in [(3, "new.txt"), (usize::MAX, "new")] {
+                fields.update_in(vcx, |f, window, cx| {
+                    f.name
+                        .state()
+                        .update(cx, |state, cx| focus_and_select(state, chars, window, cx));
+                });
+                assert_eq!(value(fields, vcx), "\u{1d11e}\n\u{5d0}.txt");
+                vcx.simulate_input("new");
+                assert_eq!(value(fields, vcx), then);
+                while value(fields, vcx) != "\u{1d11e}\n\u{5d0}.txt" {
+                    vcx.dispatch_action(Undo);
+                }
+            }
+            // The cursor is at the end of it, where typing goes on from.
+            fields.update_in(vcx, |f, window, cx| {
+                f.name
+                    .state()
+                    .update(cx, |state, cx| focus_and_select(state, 3, window, cx));
+            });
+            vcx.simulate_keystrokes("end");
+            vcx.simulate_input("2");
+            assert_eq!(value(fields, vcx), "\u{1d11e}\n\u{5d0}.txt2");
         });
     }
 

@@ -213,7 +213,7 @@ pub struct Plan {
 }
 
 /// When `meta`'s entry was made, if that says anything.
-fn birth_of(meta: &Metadata) -> Option<Timestamp> {
+pub(crate) fn birth_of(meta: &Metadata) -> Option<Timestamp> {
     duet_vfs::known_birth(meta.created)
 }
 
@@ -232,7 +232,7 @@ pub struct RootMount {
 }
 
 /// The backend gives none (Linux before 5.8).
-const NO_MOUNT_IDS: u64 = 0;
+pub(crate) const NO_MOUNT_IDS: u64 = 0;
 
 /// No mount has this id.
 const NO_MOUNT: u64 = u64::MAX;

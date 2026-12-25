@@ -781,7 +781,7 @@ fn what_was_moved_into_an_unconfirmed_destination_is_not_moved_again() {
     }
 }
 
-fn shown(folder: &Path) -> ShownFolder {
+pub fn shown(folder: &Path) -> ShownFolder {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(folder).unwrap();
     ShownFolder {
