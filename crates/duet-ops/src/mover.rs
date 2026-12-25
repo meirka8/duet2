@@ -173,8 +173,9 @@ pub async fn plan_move(
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
     let mut steps: Vec<Step> = Vec::new();
+    // Of the folder itself: a link to it can be on another drive.
     let dest_dev = fs
-        .stat(dest_dir, false)
+        .stat(dest_dir, true)
         .await
         .map_err(PlannerError::Vfs)?
         .dev;
