@@ -241,6 +241,13 @@ pub struct MountOptions {
     /// Counts this open in [`super::MountTable::busy`]. Filled in by the
     /// mount table; whatever the caller put here is replaced.
     pub busy: Option<super::BusyGuard>,
+    /// The mount serves work the user is not looking at: a format takes the
+    /// memory for it from a budget of its own, and refuses rather than waits
+    /// where that is too small, so that nothing a panel opens has to make do
+    /// with less. Filled in by the mount table
+    /// ([`super::MountTableConfig::background`]); whatever the caller put
+    /// here is replaced.
+    pub background: bool,
 }
 
 impl fmt::Debug for MountOptions {
@@ -250,6 +257,7 @@ impl fmt::Debug for MountOptions {
             .field("cancel", &self.cancel.is_cancelled())
             .field("progress", &self.progress.is_some())
             .field("scratch", &self.scratch.is_some())
+            .field("background", &self.background)
             .finish()
     }
 }

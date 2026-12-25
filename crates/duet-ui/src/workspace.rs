@@ -3916,6 +3916,12 @@ impl Workspace {
 
     /// Whether a dialog that takes the keyboard is open.
     fn a_dialog_is_open(&self) -> bool {
+        self.search_dialog.is_some() || self.another_dialog_is_open()
+    }
+
+    /// The same, but for the search dialog: a job's question, say, that
+    /// came up over it.
+    fn another_dialog_is_open(&self) -> bool {
         self.copy_move_dialog.is_some()
             || self.delete_dialog.is_some()
             || self.mkdir_dialog.is_some()
@@ -3925,7 +3931,6 @@ impl Workspace {
             || self.attributes_dialog.is_some()
             || self.recovery_dialog.is_some()
             || self.trash_dialog.is_some()
-            || self.search_dialog.is_some()
             || self.job_report_dialog.is_some()
             || self.conflict_dialog.is_some()
     }
@@ -3993,6 +3998,11 @@ impl Workspace {
         if source_table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
             return;
         }
+        // Shown with another character it would be another folder.
+        let Some(initial_destination) = dest_dir.to_str().map(str::to_owned) else {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        };
         if kind == JobKind::Move {
             source_table.update(cx, |table, cx| table.expect_next(cx));
         }
@@ -4004,8 +4014,6 @@ impl Workspace {
             window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         }
-
-        let initial_destination = dest_dir.to_string_lossy().into_owned();
 
         self.copy_move_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
@@ -4571,6 +4579,18 @@ impl Workspace {
             return;
         };
         table.update(cx, |table, cx| table.accept_cursor(cx));
+        self.show_viewer(place, files, file_ix, side, window, cx);
+    }
+
+    fn show_viewer(
+        &mut self,
+        place: crate::viewer::ViewPlace,
+        files: Vec<String>,
+        file_ix: usize,
+        side: PanelSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.viewer_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
         let state =
@@ -4773,7 +4793,10 @@ impl Workspace {
         let Some(dir) = self.require_local(side, LocalAction::CreateFolder, window, cx) else {
             return;
         };
-        let mut initial = dir.to_string_lossy().into_owned();
+        let Some(mut initial) = dir.to_str().map(str::to_owned) else {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        };
         if !initial.ends_with('/') {
             initial.push('/');
         }
@@ -4992,10 +5015,11 @@ impl Workspace {
 
         // The base name: a fed search result (T-5.3.7) is named by its
         // relative path, and the link goes straight into `dest_dir`.
-        let initial_link_path = dest_dir
-            .join(crate::file_table::base_name(&name))
-            .to_string_lossy()
-            .into_owned();
+        let link_path = dest_dir.join(crate::file_table::base_name(&name));
+        let Some(initial_link_path) = link_path.to_str().map(str::to_owned) else {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        };
 
         self.link_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
@@ -5388,7 +5412,9 @@ impl Workspace {
         self.search_dialog_previous_focus = window.focused(cx);
         let memory = self.search_memory.clone();
         let workspace = cx.entity().downgrade();
-        let state = cx.new(|cx| SearchDialogState::new(memory, base, workspace, window, cx));
+        let runtime = self.tokio_handle.clone();
+        let state =
+            cx.new(|cx| SearchDialogState::new(memory, base, runtime, workspace, window, cx));
         self.show_dialog(|ws| &mut ws.search_dialog, state, cx);
     }
 
@@ -5413,7 +5439,8 @@ impl Workspace {
     /// [`Self::close_search_dialog`] for a click outside the dialog, the
     /// one close path that does not start inside it.
     fn close_search_dialog_from_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &self.search_dialog else {
+        // The viewer covers the dialog (F3 on a result).
+        let (Some(dialog), None) = (&self.search_dialog, &self.viewer) else {
             return;
         };
         let memory = dialog.read(cx).memory(cx);
@@ -5436,7 +5463,7 @@ impl Workspace {
     }
 
     /// Alt+L in the dialog ("feed to panel"): closes it and shows
-    /// `entries` -- named relative to `root` -- as a synthetic listing in
+    /// `model` -- named relative to `root` -- as a synthetic listing in
     /// the panel it was opened from (`Panel::feed_listing`, which also
     /// focuses that panel). A quick view on that side is closed first: the
     /// results are meant to be seen.
@@ -5445,7 +5472,7 @@ impl Workspace {
         memory: SearchMemory,
         root: PathBuf,
         label: String,
-        entries: Vec<(String, duet_types::Metadata)>,
+        model: duet_index::DirectoryModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5455,34 +5482,58 @@ impl Workspace {
         }
         let panel = self.search_target_panel();
         panel.update(cx, |panel, cx| {
-            panel.feed_listing(root, label, entries, window, cx)
+            panel.feed_listing(root, label, model, window, cx)
         });
         cx.notify();
     }
 
     /// Enter on a search result ("go to file"): closes the dialog and
     /// opens the result's folder in the panel it was opened from, with the
-    /// cursor on the result.
+    /// cursor on the result, which may be in an archive.
     pub(crate) fn go_to_search_result(
         &mut self,
         memory: SearchMemory,
-        path: PathBuf,
+        found: &PanelLocation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dismiss_search_dialog(memory);
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        let (Some(folder), Some(name)) = (found.parent(), found.file_name()) else {
             return;
         };
-        let (dir, name) = (dir.to_path_buf(), name.to_string_lossy().into_owned());
-        let panel = self.search_target_panel();
-        let table = panel.read(cx).active_table().clone();
-        table.update(cx, |table, cx| {
-            table.navigate_to_and_select(dir, name, window, cx);
+        let name = name.into_owned();
+        self.search_target_panel().update(cx, |panel, cx| {
+            panel.go_to_found(folder, name, window, cx);
         });
-        let handle = table.read(cx).focus_handle(cx);
-        window.focus(&handle);
         cx.notify();
+    }
+
+    /// Whether the search dialog has nothing above it. What it was asked for
+    /// and took a while must not take the keyboard from there.
+    pub(crate) fn search_dialog_is_on_top(&self) -> bool {
+        !self.another_dialog_is_open() && !self.an_overlay_is_open()
+    }
+
+    /// How the panel the dialog acts on sorts.
+    pub(crate) fn search_target_sort(&self, cx: &App) -> duet_index::SortOptions {
+        let table = self.search_target_panel().read(cx).active_table().read(cx);
+        table.state().read(cx).delegate().model().sort_options()
+    }
+
+    /// F3 on a search result: the viewer opens over the dialog, which is
+    /// there again when it closes. `false` if something else is above it.
+    pub(crate) fn view_search_result(
+        &mut self,
+        place: crate::viewer::ViewPlace,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let free = self.search_dialog_is_on_top();
+        if free {
+            self.show_viewer(place, vec![name], 0, self.search_target_side, window, cx);
+        }
+        free
     }
 
     /// [`crate::copy_move_dialog::CopyMoveDialogState::try_complete_destination`]'s
@@ -6811,6 +6862,10 @@ impl Render for Workspace {
             .child(self.command_line_row(cx))
             .child(self.status_bar_row(cx))
             .child(self.function_key_bar(cx))
+            // Under the viewer, which F3 on a result opens.
+            .when_some(self.search_dialog.clone(), |this, state| {
+                this.child(search_dialog_overlay(&state, viewport_height, cx))
+            })
             .when_some(self.viewer.clone(), |this, state| {
                 this.child(viewer_overlay(&state, cx))
             })
@@ -6858,9 +6913,6 @@ impl Render for Workspace {
             })
             .when_some(self.trash_dialog.clone(), |this, state| {
                 this.child(trash_dialog_overlay(&state, cx))
-            })
-            .when_some(self.search_dialog.clone(), |this, state| {
-                this.child(search_dialog_overlay(&state, viewport_height, cx))
             })
     }
 }
@@ -6911,7 +6963,9 @@ fn search_dialog_overlay(
         .child(
             gpui::div()
                 .id("search-dialog-card")
+                .debug_selector(|| "search-dialog-card".into())
                 .occlude()
+                .overflow_hidden()
                 .w(px(820.))
                 .max_w(gpui::relative(0.95))
                 .h(height)
@@ -8436,6 +8490,7 @@ mod tests {
     mod exactly_what_was_chosen;
     mod fast_keys;
     mod focus_after_clicks;
+    mod line_breaks;
     mod path_bar_leaves;
     mod stale_rows;
     mod while_planning;
@@ -19044,7 +19099,7 @@ mod tests {
 
             run_search(vcx, &dialog, "*.rs", "");
             let mut found: Vec<PathBuf> = dialog.read_with(vcx, |d, _| {
-                d.results().iter().map(|h| h.path.clone()).collect()
+                d.results().iter().map(|h| h.shown().into_owned()).collect()
             });
             found.sort();
             assert_eq!(
@@ -19055,7 +19110,7 @@ mod tests {
             // Content, case-insensitive by default, across both extensions.
             run_search(vcx, &dialog, "*", "todo");
             let mut found: Vec<PathBuf> = dialog.read_with(vcx, |d, _| {
-                d.results().iter().map(|h| h.path.clone()).collect()
+                d.results().iter().map(|h| h.shown().into_owned()).collect()
             });
             found.sort();
             assert_eq!(
@@ -19067,7 +19122,7 @@ mod tests {
             dialog.update(vcx, |d, _| d.options_mut().case_sensitive = true);
             run_search(vcx, &dialog, "*", "TODO");
             let found: Vec<PathBuf> = dialog.read_with(vcx, |d, _| {
-                d.results().iter().map(|h| h.path.clone()).collect()
+                d.results().iter().map(|h| h.shown().into_owned()).collect()
             });
             assert_eq!(found, [dir.path().join("a.rs")]);
         });
@@ -19088,6 +19143,26 @@ mod tests {
                 assert!(dialog.form_error().is_some_and(|e| e.contains("lots")));
                 assert!(!dialog.is_running());
                 assert!(dialog.results().is_empty());
+            });
+        });
+    }
+
+    /// The mark stays below the mistake.
+    #[gpui::test]
+    fn a_bad_regular_expression_is_told_in_lines(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = search_tree();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let dialog = open_search_dialog_state(&workspace, vcx);
+            dialog.update_in(vcx, |dialog, window, cx| {
+                dialog.options_mut().name_regex = true;
+                dialog.set_field(0, "a(\u{202e}", window, cx);
+            });
+            press_enter(vcx);
+            dialog.read_with(vcx, |dialog, _| {
+                let error = dialog.form_error().expect("it isn't one");
+                assert!(error.contains("\n    a([U+202E]\n     ^"), "{error}");
+                assert!(!error.contains("[U+000A]"), "{error}");
             });
         });
     }

@@ -13,6 +13,11 @@ workspace = true
 
 [dependencies]
 duet-types = { path = "../duet-types" }
+# Searching inside archives (T-6.1.11): the mount table and the formats.
+duet-vfs = { path = "../duet-vfs" }
+duet-archive = { path = "../duet-archive" }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
+futures-util.workspace = true
 # Name masks compile to one byte regex each, and content search is a byte
 # regex too (design.md §9.7: "regex via `regex`"). Both already in the
 # lock file through other crates; this only names them directly.
@@ -30,3 +35,12 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile = "3.12"
+# Archives to search, made by the crates duet-archive reads them with or
+# tests against; all in the lock file already.
+flate2 = "1.1"
+crc32fast = "1.5"
+tar = { version = "0.4", default-features = false }
+sevenz-rust2 = { version = "=0.30.0", default-features = false, features = ["compress", "ppmd"] }
+async-trait.workspace = true
+futures-core.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

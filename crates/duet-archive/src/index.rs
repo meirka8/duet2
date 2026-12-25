@@ -157,6 +157,8 @@ pub struct ArchiveIndex<L> {
     /// The program's memory it was charged while it was read, until its
     /// mount takes that over.
     charge: Mutex<Option<IndexCharge>>,
+    /// See [`IndexBuilder::for_background`].
+    background: bool,
 }
 
 /// A node of an [`ArchiveIndex`].
@@ -360,7 +362,7 @@ impl<L> ArchiveIndex<L> {
         if let Some(c) = read {
             return Ok(c);
         }
-        let mut c = IndexCharge::default();
+        let mut c = IndexCharge::for_mount(self.background);
         c.set(self.bytes).map_err(no_memory)?;
         Ok(c)
     }
@@ -712,6 +714,7 @@ impl<L> IndexBuilder<L> {
                 container: None,
                 bytes: 0,
                 charge: Mutex::default(),
+                background: false,
             },
             name_bytes: 0,
             charge: IndexCharge::default(),
@@ -719,6 +722,14 @@ impl<L> IndexBuilder<L> {
             grown: 0,
             folder: None,
         }
+    }
+
+    /// Takes its memory, and its mounts', from the budget for background
+    /// work (`MountOptions::background`). Before anything is added.
+    pub(crate) fn for_background(mut self, background: bool) -> Self {
+        self.charge = IndexCharge::for_mount(background);
+        self.index.background = background;
+        self
     }
 
     pub fn limits(&self) -> &ArchiveLimits {

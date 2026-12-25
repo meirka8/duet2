@@ -59,6 +59,12 @@ pub struct MountTableConfig {
     /// tenth of the cache volume. A spill also never leaves less than a
     /// twentieth of the volume free.
     pub spill_budget: Option<u64>,
+    /// Whether what is opened here is work the user is not looking at (a
+    /// search through archives). It then lives on less, and on its own:
+    /// formats take memory from a budget that panels do not share
+    /// ([`MountOptions::background`]), and the spill files leave a tenth of
+    /// the volume free and take a twentieth of it by default.
+    pub background: bool,
 }
 
 impl Default for MountTableConfig {
@@ -69,6 +75,7 @@ impl Default for MountTableConfig {
             index_cache_bytes: DEFAULT_INDEX_CACHE_BYTES,
             spill_root: spill::default_spill_root(),
             spill_budget: None,
+            background: false,
         }
     }
 }
@@ -532,6 +539,7 @@ impl MountTable {
             config.spill_root.clone(),
             config.spill_budget,
             handle.clone(),
+            config.background,
         ));
         MountTable {
             inner: Arc::new(Inner {
@@ -1172,6 +1180,20 @@ impl MountTable {
                 self.drop_cached_spills().await?;
                 match area.reserve(size).await? {
                     Ok(r) => r,
+                    Err(short) if short.disk => {
+                        return Err(Box::new(
+                            VfsError::new(
+                                ErrorKind::Space,
+                                format!(
+                                    "this container must be copied locally to be opened, but \
+                                     the disk for local copies is nearly full: its {} bytes \
+                                     do not fit into the {} that may be used",
+                                    short.needed, short.limit
+                                ),
+                            )
+                            .with_path(path.clone()),
+                        ));
+                    }
                     Err(short) => {
                         return Err(Box::new(
                             VfsError::new(
@@ -1238,6 +1260,7 @@ impl MountTable {
     ) -> Result<MountSource> {
         let mut options = options.clone();
         options.scratch = super::scratch::ScratchSpace::of(self.inner.spill.clone());
+        options.background = self.inner.config.background;
         if options.secrets.is_none() {
             options.secrets = self.inner.secret_source().clone();
         }

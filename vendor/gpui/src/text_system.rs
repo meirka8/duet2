@@ -359,9 +359,10 @@ impl WindowTextSystem {
     /// Shape the given line, at the given font_size, for painting to the screen.
     /// Subsets of the line can be styled independently with the `runs` parameter.
     ///
-    /// Note that this method can only shape a single line of text. It will panic
-    /// if the text contains newlines. If you need to shape multiple lines of text,
-    /// use [`Self::shape_text`] instead.
+    /// Note that this method can only shape a single line of text. If you need to
+    /// shape multiple lines of text, use [`Self::shape_text`] instead.
+    /// DUET PATCH (line breaks): it panicked if the text contains newlines; they
+    /// are drawn as blanks now, see `LineLayoutCache::layout_line`.
     pub fn shape_line(
         &self,
         text: SharedString,
@@ -369,11 +370,6 @@ impl WindowTextSystem {
         runs: &[TextRun],
         force_width: Option<Pixels>,
     ) -> ShapedLine {
-        debug_assert!(
-            text.find('\n').is_none(),
-            "text argument should not contain newlines"
-        );
-
         let mut decoration_runs = SmallVec::<[DecorationRun; 32]>::new();
         for run in runs {
             if let Some(last_run) = decoration_runs.last_mut()

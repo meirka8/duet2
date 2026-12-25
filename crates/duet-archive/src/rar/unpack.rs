@@ -42,7 +42,7 @@ use rustix::fs::{MemfdFlags, Mode, SealFlags};
 use tokio::runtime::Handle;
 
 use super::refused;
-use super::run::{self, Failure, Order, Part, Prints, Run, Ticket};
+use super::run::{self, Failure, Order, Part, Prints, Run, Ticket, Whose};
 use super::single::Single;
 use crate::sandbox::{self, Arg, LOOK, Limits, RunError, StartError, Tool, Turn};
 use crate::solid::budget::{CHARGE_WAIT, MemBudget, abandoned};
@@ -205,7 +205,7 @@ impl Default for RarState {
     fn default() -> Self {
         let none = crate::solid::spill::SpillConfig::OFF;
         let limits = [CHARGE_WAIT, Limits::default().silence, FORGET];
-        RarState::new(DECODER_MEMORY, limits, MemberSpills::new(None, none))
+        RarState::new(DECODER_MEMORY, limits, MemberSpills::new(None, none), false)
     }
 }
 
@@ -218,10 +218,11 @@ impl RarState {
         memory: u64,
         [patience, silence, forget]: [Duration; 3],
         spills: MemberSpills,
+        background: bool,
     ) -> Self {
         let id = run::unique();
-        let budget = MemBudget::new(memory);
-        budget.set_reclaimer(move |which| run::evict(Some(id), which));
+        let budget = MemBudget::for_mount(memory, background);
+        budget.set_reclaimer(move |which| run::evict(Whose::Mount(id), which));
         RarState(Arc::new(Shared {
             id,
             budget,
@@ -508,7 +509,8 @@ impl Packed {
 
     /// Waits until a program may be started. Those that are not being read
     /// from make room for it, now or as soon as they have not been for long
-    /// enough: so nobody waits for himself, or two for each other.
+    /// enough: so nobody waits for himself, or two for each other. For a
+    /// background mount only those of background mounts do.
     fn turn(&self, gone: &AtomicBool) -> io::Result<Turn> {
         self.shared.queued.fetch_add(1, Ordering::Relaxed);
         let turn = self.wait_for_turn(gone);
@@ -517,14 +519,19 @@ impl Packed {
     }
 
     fn wait_for_turn(&self, gone: &AtomicBool) -> io::Result<Turn> {
-        let budget = &self.shared.budget;
-        let mut seen = budget.moves();
+        let background = self.shared.budget.is_background();
+        let whose = if background {
+            Whose::Background
+        } else {
+            Whose::Anybody
+        };
+        let mut seen = MemBudget::moves_of_all();
         let mut until = Instant::now() + self.shared.patience;
         // Looks after an eviction before there is another.
         let mut ending = 0;
         let mut look = Duration::ZERO;
         loop {
-            if let Some(turn) = Turn::wait(look) {
+            if let Some(turn) = Turn::wait(look, background) {
                 return Ok(turn);
             }
             look = LOOK;
@@ -533,10 +540,10 @@ impl Packed {
             }
             if ending > 0 {
                 ending -= 1;
-            } else if run::evict(None, &|_| true) {
+            } else if run::evict(whose, &|_| true) {
                 ending = 10;
             }
-            let now = budget.moves();
+            let now = MemBudget::moves_of_all();
             if now != seen {
                 (seen, until) = (now, Instant::now() + self.shared.patience);
             }

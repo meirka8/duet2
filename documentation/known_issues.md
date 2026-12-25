@@ -463,8 +463,8 @@ begin-move`) before the application sees it. F9 opens the same dialog
 (design.md Appendix A.4) -- TC's F9 opens a menu bar Duet does not have
 -- as does the palette's `tool.search` row; the palette lists only the
 TC chord. (2)
-Search walks the local filesystem only -- not inside archives (that is
-T-6.1.11) and not through other VFS backends. (3) A regex content search
+Search walks the local filesystem only, not other VFS backends; for
+archives see the next section. (3) A regex content search
 is UTF-8 only (the dialog refuses a regex with another encoding chosen);
 the UTF-16 and code-page encodings apply to literal text. Whole words
 use ASCII word boundaries and apply to the UTF-8 form only. A match
@@ -481,8 +481,9 @@ after a job) drops entries that are gone but does not add new matches;
 search again for those. That includes an entry renamed with Shift+F6
 (which renames it in its own folder): it drops out of the listing. (7) Saved search definitions (FR-TOOL-05, P2)
 and a "search in results" mode are not implemented. The result list
-shows names, sizes and dates, not the matching line, and has no F3
-view key: Enter goes to the file, Alt+L feeds the panel.
+shows names, sizes and dates, not the matching line. F3 there views the
+one result under the cursor: Ctrl+PgDn in that viewer does not go to the
+next.
 
 **Root cause:** scope. GNOME's grab is outside the application;
 archive search is its own WBS row; VFS-backed traversal needs the async
@@ -497,10 +498,73 @@ because its entries resolve through the same `current_dir.join(name)`
 as a listed directory's.
 
 **To close this out:** show Duet's own additions (F9) in the
-palette next to the TC chords; T-6.1.11 for archives; a `FileSystem`-based walker
+palette next to the TC chords; a `FileSystem`-based walker
 for remote backends; per-encoding regex translation for the common
 subset (literal runs plus classes); a `fed` record in `session.json`;
 FR-TOOL-05's saved definitions on top of `SearchSpec`.
+
+## FR-TOOL-04 / T-6.1.11: searching inside archives
+
+**Found during:** T-6.1.11, step 1 (branch `feature/phase-6-archive-search`),
+2026-12-25.
+
+- **Off by default,** as in Total Commander. Alt+A in the dialog (Duet's own
+  key) turns it on, and the dialog then says what it costs. It stays on until it is
+  turned off or Duet is closed, like the dialog's other switches.
+- **Results in archives can't be fed to a panel yet.** Alt+L lists the
+  results on disk, and says how many it left out: in a notice, and in the
+  panel's header for as long as the list is shown. If all the results are
+  in archives, it feeds nothing and says why.
+- **Going to a result opens the archive as the panel would.** What changed
+  since the search is said, and the panel goes as far as there is a way:
+  to the nearest folder in the archive, or to the folder around it, there
+  onto the archive if it can't be opened. A file
+  replaced by another of the same name is not told apart.
+- **A panel can fail to open an archive the search went into,** and says
+  why: it holds the lists of the archives that are open, and a search has
+  memory of its own.
+- **The list of archives not fully searched has the first 1,000,** and says
+  how many there are.
+- **Only files that Enter opens as a folder are looked into,** by name.
+  Packages and documents that are zip or ar files inside (`.deb`, `.jar`,
+  `.docx`, `.epub`) are not, nor is an archive without its extension. One
+  that is excluded, as a file (`| old.zip`) or as a folder (`| old.zip/`),
+  is not either.
+- **Archives with a password are left out,** and counted. The names in
+  them are searched unless those are encrypted too.
+- **A few archives that a panel opens are left out:** those that take more
+  than 288 MiB to unpack, or 256 MiB for their list of files (some 900,000
+  entries), so that a search never takes the memory of an open panel; and
+  those whose temporary copy needs the last tenth of the disk.
+- **`.rar` files are not searched** (RAR is not registered). What to know
+  before it is: a search runs at most two of the four programs, for an
+  archive and for one that it is in, and never ends a panel's. But what
+  such a program could take is counted as it is for a panel, and a search
+  has 288 MiB: compressed files of RAR 4 archives (388 MiB each) and those
+  with a dictionary over 160 MiB would be left out, and a RAR archive in
+  another only read if both dictionaries are small.
+- **An archive that unpacks to too much is searched in part:** the limits on
+  size and expansion (`[vfs]` in `settings.toml`) apply to all archives
+  inside one file together.
+- **An archive with two names** (a hard link, or a followed symbolic link)
+  is searched once, under the name found first.
+- **Links inside an archive are never followed,** also with "follow
+  symlinks": what they lead to is in the same archive.
+- **A damaged archive is given up after 16 files that cannot be read.**
+- **An archive with entries Duet does not list is reported as searched in
+  part,** with their number: names that are absolute or lead out of it
+  (`../`), and names that occur twice. The last is common in `.tar` files
+  that were appended to, where only the newest version is searched.
+- **A search ends after a million hits, or 512 MiB of them** (with their
+  paths and details), on disk as in archives, since the dialog keeps them
+  all. It then says "the first ... found", and a panel fed with them
+  "first ... of ...". A narrower mask finds the rest.
+- **Feeding a panel a million results holds the window for about 0.6 s**
+  (measured in release), while the panel makes the text of its rows, as it
+  does for any folder of that size. The list itself is made and sorted
+  beside it (about 1 s; Esc gives up).
+- **Archives are searched one at a time, after all folders,** so results
+  from them come last.
 
 ## FR-OPS-01: what a copy or move does not carry over, and says so
 
@@ -2790,3 +2854,28 @@ When the shown folder is deleted, the panel moves to the nearest folder that
 exists, with the cursor on `..`. If that folder has an entry with the deleted
 folder's name (for example a file replaced it), the cursor goes onto that
 entry, so a file key pressed at that moment acts on it.
+
+## Names with a line break in them
+
+In a field for a name or a path (F5, F6, Shift+F6, F7, the link, search and
+conflict dialogs, the path bar) the sign `↵` stands for a line break. A name
+that has this character itself looks the same there; what is typed is that
+character, though, and no line break.
+The name is used with its line break, and a
+text copied from the field has it too. Of a pasted text the line breaks
+around it are dropped and the others kept, with a sign; before, `a`, line
+break, `b` became `ab`.
+
+A field doesn't take a text (pasted, or completed with Tab) with a noncharacter
+(U+FDD0 to U+FDEF) that it uses for line breaks itself, and says so under it; a
+name with such characters can be edited. In the panels, lists
+and questions both are written out, as `[U+000A]` and `[U+FDD0]`; in the path at
+the top of a panel for a folder on disk a line break is a blank and such a
+character `↵`.
+
+The search dialog doesn't look for a text over several lines and says so: files
+are searched line by line.
+
+The other fields (the mask dialog, the attributes dialog, the viewer's Find
+and Go to) drop a pasted `\n`, and show the rarer line breaks as a blank. The
+command line refuses several lines.

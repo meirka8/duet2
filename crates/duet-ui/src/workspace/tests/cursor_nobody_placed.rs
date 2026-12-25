@@ -119,6 +119,12 @@ fn jobs_over(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, count: 
     });
 }
 
+/// `found` as a list to feed to a panel.
+fn unsorted(found: &[(String, Metadata)]) -> duet_index::DirectoryModel {
+    let found = found.iter().map(|(name, meta)| (name.clone(), meta));
+    file_table::fed_model(found, Default::default())
+}
+
 #[gpui::test]
 fn f8_three_times_deletes_three_files_without_a_question(cx: &mut TestAppContext) {
     with_no_confirmation(cx, |workspace, vcx| {
@@ -477,7 +483,7 @@ fn a_flat_listing_asks_as_well(cx: &mut TestAppContext) {
             panel.feed_listing(
                 dir.path().to_path_buf(),
                 "found".into(),
-                found.to_vec(),
+                unsorted(&found),
                 window,
                 cx,
             );
@@ -709,7 +715,7 @@ fn lost_marks_in_a_flat_listing_ask_as_well(cx: &mut TestAppContext) {
         let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
         panel.update_in(vcx, |panel, window, cx| {
             let root = dir.path().to_path_buf();
-            panel.feed_listing(root, "found".into(), found.to_vec(), window, cx);
+            panel.feed_listing(root, "found".into(), unsorted(&found), window, cx);
         });
         let table = left_active_table(&workspace, vcx);
         mark(vcx, &table, "sub/e");

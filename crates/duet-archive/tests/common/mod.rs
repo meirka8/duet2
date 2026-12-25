@@ -445,8 +445,18 @@ impl ReadOnlyBackend for ArBackend {
     }
 }
 
+/// Whether a test has its process to itself, as with nextest; not so with
+/// `cargo test`. One that needs it skips itself otherwise.
+pub fn own_process() -> bool {
+    let own = std::env::var_os("NEXTEST").is_some();
+    if !own {
+        eprintln!("SKIPPED: needs a process of its own (cargo nextest run)");
+    }
+    own
+}
+
 /// Other open archives whose lists of files leave room for small ones only.
-/// Needs a process of its own (nextest): the limits are shared.
+/// Only with [`own_process`]: the limits are shared.
 pub fn no_room_for_lists() -> Vec<duet_archive::IndexBuilder<()>> {
     let full = || {
         let mut b = duet_archive::IndexBuilder::new(
