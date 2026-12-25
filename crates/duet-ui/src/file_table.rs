@@ -8121,6 +8121,11 @@ pub(crate) mod listing_gate {
         Held(gate)
     }
 
+    /// What to [`hold`] so that a typed `path` is not even looked up.
+    pub(crate) fn lookup(path: &Path) -> PathBuf {
+        Path::new("lookup").join(path.strip_prefix("/").unwrap_or(path))
+    }
+
     impl Drop for Held {
         fn drop(&mut self) {
             let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
@@ -8137,12 +8142,12 @@ pub(crate) mod listing_gate {
     }
 
     #[derive(PartialEq)]
-    pub(super) enum Pass {
+    pub(crate) enum Pass {
         Go,
         Lost,
     }
 
-    pub(super) async fn pass(dir: &Path) -> Pass {
+    pub(crate) async fn pass(dir: &Path) -> Pass {
         let gate = {
             let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
             held.iter().find(|(d, _)| d == dir).map(|(_, g)| g.clone())

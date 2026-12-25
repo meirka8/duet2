@@ -205,6 +205,10 @@ impl FileTable {
                         return;
                     }
                 }
+                #[cfg(test)]
+                if let Destination::Path(path) = &to {
+                    super::listing_gate::pass(&super::listing_gate::lookup(path)).await;
+                }
                 let _ = tx.send(archives.open(to, &ticket).await);
             }
         });

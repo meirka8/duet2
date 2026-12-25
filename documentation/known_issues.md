@@ -296,6 +296,43 @@ so the rest of the keystrokes never run as a command. Esc drops typed
 text (a fresh field), then hides the pane; if it hid the pane, the next
 Enter shows it again. What the pane still cannot do:
 
+- **Lines entered while a `cd` is on its way wait and then run one by
+  one**, and so do lines entered while others still wait ("Next: …" at
+  the end of the field). Once none waits, what is typed while a command
+  runs is that command's input again, as in a terminal: a line typed just
+  after the last waiting one started goes to it, not into the queue. The
+  waiting lines don't start by themselves once something was typed since
+  the last Enter, even if it was cleared again, because a command takes the
+  keyboard for its input: the label says so, and Enter (also in the empty
+  field) starts them. Tab completes nothing while a `cd` or lines wait.
+- **A password typed ahead**, straight after a slow `cd` and before the
+  command that will ask for it even runs, is a waiting line like any other
+  at first, and shown as one. As soon as a command before it shows a
+  password prompt (the words above), or leaves one behind, or `sudo` or
+  `doas` prints any message of its own, all the lines still waiting are
+  dropped: not run, not in the history, and no longer shown ("2 lines were
+  not run: …"). That is a guess from the output, and in these cases the
+  password does run as a command, or is kept in the history:
+  - other programs that ask in other words or another language, or fail
+    without a prompt that Duet can see (`ssh`, which wants a terminal);
+  - a program left in the background (`… &`) that asks after its command
+    line has ended: the next line has started by then;
+  - `sudo` that still remembers the password and doesn't ask: the line runs
+    as a command, as it would in a terminal;
+  - the `cd` fails, or Esc or Ctrl+C gives the lines up before the command
+    has asked: they are listed as "Not run", and Up recalls them.
+
+  The history file is readable to its owner only (`0600`).
+- **The command line holds one line.** Pasting several is refused with a
+  notice, in the answer field too; line breaks at the ends are dropped. A
+  file name with a line break in it can't be inserted. Undo and Redo work
+  within the line being typed and put the cursor at its end; they don't
+  bring back a line that was entered (Up does).
+- **A line that can't run leaves the field** (its `cd` failed or was
+  given up, Ctrl+C on a command before it, the panel shows another folder
+  by then, or the panel is in an archive). It is shown above the field as
+  "Not run" and Up recalls it. It doesn't go back into the field: the next
+  line typed would be joined to it.
 - An answer typed **before its prompt arrives** is not masked (the mask
   follows the prompt), and a prompt that ends in a newline, or that
   doesn't match the words above, never masks: such a password shows on
@@ -329,7 +366,9 @@ Enter shows it again. What the pane still cannot do:
   first instant of a command (before the shell has started the
   program) can be absorbed by dash, which catches SIGINT in `-c` mode;
   the second press (SIGKILL) always works. Any terminal running dash
-  has the same race.
+  has the same race, and `fish` can lose a Ctrl+C that comes while it is
+  just being started. The lines waiting behind the command are given up
+  on the first press all the same.
 - Output is plain text (no colours, no cursor control): the last 2000
   lines, each cut at 4 KiB; a `\r` progress bar shows only its latest
   state.
@@ -1935,8 +1974,8 @@ that does not do yet is the next section.
 - **A command typed while `cd` is still on its way waits for it** and runs
   in the new folder. If the `cd` fails, is cancelled with Esc or another
   navigation takes over, or the user has gone to the other panel or tab,
-  the command is not run and stays typed. A line changed meanwhile is
-  not run either.
+  the command is not run, but shown above the field as "Not run"; Up
+  recalls it (FR-TOOL-06 above).
 - **When an archive goes away by itself** (deleted, or its drive is
   unmounted) the panel shows the folder it was in with the cursor on `..`,
   not on the archive, so that a key pressed at that moment hits no file.

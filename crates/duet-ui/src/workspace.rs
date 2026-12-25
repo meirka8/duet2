@@ -2543,7 +2543,9 @@ impl Workspace {
                 true
             }
             "cmdline.interrupt" => {
-                self.command_line.update(cx, |cl, cx| cl.interrupt(cx));
+                self.command_line.update(cx, |cl, cx| {
+                    cl.interrupt(cx) || cl.interrupt_waiting(window, cx)
+                });
                 true
             }
             "cmdline.end_input" => {
@@ -6276,7 +6278,8 @@ impl Workspace {
 
     /// `cmdline.insert_name` / `cmdline.insert_path` (Ctrl+Enter /
     /// Ctrl+Shift+Enter): the cursor entry's name or full path, shell-
-    /// quoted, appended to the command line. Focus stays where it is, as
+    /// quoted, appended to the command line; always the path while a `cd` is
+    /// on its way. Focus stays where it is, as
     /// in TC -- the user is either typing a command or picking files.
     pub(crate) fn insert_cursor_name_into_command_line(
         &mut self,
@@ -6291,6 +6294,8 @@ impl Workspace {
         let Some(dir) = self.require_local(side, LocalAction::InsertName, window, cx) else {
             return;
         };
+        // The name alone would be another file where the line runs.
+        let full_path = full_path || self.command_line.read(cx).may_run_elsewhere();
         let text = if full_path {
             dir.join(&name).to_string_lossy().into_owned()
         } else {
@@ -8294,6 +8299,7 @@ mod tests {
 
     use super::*;
 
+    mod command_lines;
     mod fast_keys;
     mod path_bar_leaves;
     mod stale_rows;
@@ -12203,10 +12209,16 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             focus_left_panel_at(&workspace, vcx, dir.path());
             let _ = vcx.update(|window, cx| window.draw(cx));
-            let line = "printf 'Password: '; sleep 0.3; echo noise; sleep 0.3";
+            // Each step waits for the test: on a busy machine the prompt used
+            // to be over before the first look at it, which then waited for
+            // it in vain.
+            let line = "printf 'Password: '; until [ -e go1 ]; do sleep 0.02; done; \
+                        echo noise; until [ -e go2 ]; do sleep 0.02; done";
+            let step = |name| std::fs::write(dir.path().join(name), "").unwrap();
             let cl = start_prompting(&workspace, vcx, line, "Password: ", true);
             let history_before = cl.read_with(vcx, |cl, _| cl.history().len());
             vcx.simulate_input("hun");
+            step("go1");
             wait_until_no_draw(vcx, |vcx| {
                 cl.read_with(vcx, |cl, _| cl.output_lines().any(|l| l.ends_with("noise")))
             });
@@ -12214,6 +12226,7 @@ mod tests {
                 cl.read_with(vcx, |cl, _| cl.is_masked()),
                 "a line keeps the mask"
             );
+            step("go2");
             wait_until_no_draw(vcx, |vcx| {
                 cl.read_with(vcx, |cl, _| {
                     cl.run_info().is_some_and(|r| r.status.is_some())
