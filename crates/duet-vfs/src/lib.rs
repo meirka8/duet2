@@ -41,7 +41,8 @@ pub mod walk;
 pub use copy::CopyOutcome;
 pub use dir_entry::DirEntry;
 pub use fs::{
-    ConfineRoot, ContentTraits, DeviceIdentity, EntryIdentity, FileSystem, WriterHold, Writers,
+    ConfineRoot, ContentTraits, DeviceIdentity, EntryIdentity, FileIdentity, FileSystem,
+    WriterHold, Writers,
 };
 pub use io::{AsyncReadSeek, AsyncWriteCommit, CommitOutcome};
 pub use list_opts::{ListFields, ListOpts};

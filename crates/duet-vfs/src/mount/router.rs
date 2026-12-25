@@ -407,6 +407,20 @@ impl FileSystem for Vfs {
         self.on(&lease).confirm_flushed(p).await
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        match self.lease(dir).await {
+            Ok((dir, lease)) => self.on(&lease).entry_is_only_a_name(&dir).await,
+            Err(_) => false,
+        }
+    }
+
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        match self.lease(p).await {
+            Ok((p, lease)) => self.on(&lease).journal_is_certain(&p).await,
+            Err(_) => false,
+        }
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
@@ -451,6 +465,12 @@ impl FileSystem for Vfs {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
         self.on(&lease).entry_identity(p).await
+    }
+
+    async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        self.on(&lease).file_identity(p).await
     }
 
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {

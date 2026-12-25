@@ -33,6 +33,8 @@ struct Fake {
     no_scratch: bool,
     /// The call of that name fails once, without effect.
     stale: Cell<Option<(&'static str, Errno)>>,
+    /// The call of that name does its work and answers this.
+    done_and: Cell<Option<(&'static str, Errno)>>,
     /// The old name goes at the next link.
     vanish: Cell<bool>,
     /// Another program's doing, right after the call of that name.
@@ -63,6 +65,7 @@ impl Fake {
             without_number: &[],
             no_scratch: false,
             stale: Cell::new(None),
+            done_and: Cell::new(None),
             vanish: Cell::new(false),
             meddle: Cell::new(None),
             then: Cell::new(None),
@@ -94,6 +97,17 @@ impl Fake {
         }
     }
 
+    /// The answer of `call`, whose work is `done`.
+    fn answer(&self, call: &str, done: Answer) -> Answer {
+        match self.done_and.get() {
+            Some((c, e)) if c == call && done.is_ok() => {
+                self.done_and.set(None);
+                Err(e)
+            }
+            _ => done,
+        }
+    }
+
     fn at(&self, name: &str) -> Option<u64> {
         self.entries.borrow().get(name).copied()
     }
@@ -119,6 +133,7 @@ impl Fake {
 impl Calls for Fake {
     fn source(&self) -> std::result::Result<Source, Errno> {
         self.did("source");
+        self.once_stale("source")?;
         Ok(Source {
             mount: self.mount,
             dev: 1,
@@ -128,6 +143,7 @@ impl Calls for Fake {
     }
 
     fn flagged(&self) -> Answer {
+        self.once_stale("flagged")?;
         let r = match self.flag {
             // A kernel without the call looks nothing up.
             Err(Errno::NOSYS) => Err(Errno::NOSYS),
@@ -140,7 +156,7 @@ impl Calls for Fake {
             e => e,
         };
         self.did("flagged");
-        r
+        self.answer("flagged", r)
     }
 
     fn taken(&self) -> std::result::Result<bool, Errno> {
@@ -153,7 +169,7 @@ impl Calls for Fake {
         self.did("plain");
         self.plain?;
         self.rename();
-        Ok(())
+        self.answer("plain", Ok(()))
     }
 
     fn link(&self) -> Answer {
@@ -170,14 +186,14 @@ impl Calls for Fake {
             self.entries.borrow_mut().insert("to", ino + own);
         });
         self.did("link");
-        r
+        self.answer("link", r)
     }
 
     fn unlink(&self) -> Answer {
         self.did("unlink");
         self.unlink?;
         self.entries.borrow_mut().remove("from");
-        Ok(())
+        self.answer("unlink", Ok(()))
     }
 
     fn at_new(&self) -> std::result::Result<Id, Errno> {
@@ -204,7 +220,7 @@ impl Calls for Fake {
             Ok(())
         });
         self.did("set_aside");
-        r
+        self.answer("set_aside", r)
     }
 
     fn at_aside(&self) -> std::result::Result<Id, Errno> {
@@ -214,7 +230,7 @@ impl Calls for Fake {
     fn unlink_aside(&self) -> Answer {
         self.did("unlink_aside");
         self.entries.borrow_mut().remove("aside");
-        Ok(())
+        self.answer("unlink_aside", Ok(()))
     }
 
     fn link_back(&self) -> Answer {
@@ -227,14 +243,14 @@ impl Calls for Fake {
             })
         };
         self.did("link_back");
-        r
+        self.answer("link_back", r)
     }
 
     fn rename_back(&self) -> Answer {
         self.did("rename_back");
         let ino = self.entries.borrow_mut().remove("aside").unwrap();
         self.entries.borrow_mut().insert("from", ino);
-        Ok(())
+        self.answer("rename_back", Ok(()))
     }
 
     fn numbers_tell_files(&self) -> std::result::Result<bool, Errno> {
@@ -624,6 +640,77 @@ fn a_name_replaced_under_the_call_is_looked_up_again() {
     f.vanish.set(true);
     let r = run(&f, &Known::new());
     assert_eq!(r, Err(Failed::Errno(Errno::NOENT)));
+}
+
+/// While ntfs-3g replaces a file, there is none of that name for a moment.
+#[test]
+fn a_name_that_is_missing_for_a_moment_is_looked_for_again() {
+    for call in ["flagged", "source"] {
+        let f = Fake::new();
+        f.stale.set(Some((call, Errno::NOENT)));
+        assert_eq!(run(&f, &Known::new()), Ok(()), "{call}");
+        assert_eq!((f.at("from"), f.at("to")), (None, Some(1)), "{call}");
+    }
+}
+
+/// A server can do what it was asked and answer the repeated request with "no
+/// such file", or the answer is lost. Nothing is lost with it, whoever saves
+/// in between; and nothing is left under the private name without a word.
+#[test]
+fn a_call_that_did_its_work_and_says_otherwise_loses_nothing() {
+    let calls = [
+        "flagged",
+        "link",
+        "unlink",
+        "set_aside",
+        "unlink_aside",
+        "link_back",
+        "plain",
+        "rename_back",
+    ];
+    for e in [Errno::NOENT, Errno::STALE, Errno::IO] {
+        for call in calls {
+            for saved_after in ["", "flagged", "link", "set_aside"] {
+                for mut f in ways().into_iter().chain(ways()) {
+                    f.link_back = f.link_back.and(match call {
+                        "rename_back" => Err(Errno::PERM),
+                        _ => Ok(()),
+                    });
+                    if call == "plain" {
+                        f.link = Err(Errno::PERM);
+                    }
+                    if call == "flagged" {
+                        f.flag = Ok(());
+                    }
+                    f.done_and.set(Some((call, e)));
+                    // (Nobody else writes to a staging name.)
+                    if !saved_after.is_empty() && !f.staged {
+                        f.meddle.set(Some((saved_after, "from", 50)));
+                    }
+                    let r = run(&f, &Known::new());
+                    let case = format!("{call} {e:?} {saved_after:?} {r:?}");
+                    let has = |ino| ["from", "to", "aside"].iter().any(|n| f.at(n) == Some(ino));
+                    let saved = !saved_after.is_empty() && !f.staged && f.meddle.get().is_none();
+                    // (What is saved before the link replaces the file.)
+                    assert!(has(1) || saved, "{case}");
+                    assert!(!saved || has(50), "{case}");
+                    if !matches!(r, Err(Failed::Aside(_))) {
+                        assert_eq!(f.at("aside"), None, "{case}");
+                    }
+                }
+            }
+        }
+    }
+    // The save of another program, moved to the private name by the very
+    // call that says there was nothing to move.
+    for e in [Errno::NOENT, Errno::STALE] {
+        let f = Fake::new();
+        f.meddle.set(Some(("link", "from", 50)));
+        f.done_and.set(Some(("set_aside", e)));
+        run(&f, &Known::new()).unwrap();
+        let names = (f.at("from"), f.at("to"), f.at("aside"));
+        assert_eq!(names, (Some(50), Some(1), None));
+    }
 }
 
 /// Saved twice, once before the old name was set aside and once after:

@@ -21,6 +21,7 @@ mod meta;
 mod mount;
 mod path;
 mod pct;
+mod size;
 
 pub use caps::Caps;
 pub use container::{ContainerMatch, ContainerStamp};
@@ -29,3 +30,4 @@ pub use error::{ErrorKind, Result, VfsError, errno};
 pub use meta::{EntryKind, FileIdentity, FileKey, MetaPatch, Metadata, Timestamp, numbers_last};
 pub use mount::{Authority, MountId, Scheme};
 pub use path::{MAX_PARSE_NESTING, PathParseError, UnixPathBuf, VPath};
+pub use size::write_byte_count;

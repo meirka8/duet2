@@ -29,7 +29,7 @@ use duet_vfs::{FileSystem, LocalFs};
 
 use crate::harness::{
     Backend, Child, ChildEnd, JOB, Resumed, World, assert_nothing_left_to_recover, block_on,
-    crash_at, discard, resume, vp,
+    crash_at, discard, resume, vp, write_file,
 };
 use crate::model::{
     Node, StepStatus, Tree, check_carried_over, check_finished, check_interrupted,
@@ -510,8 +510,17 @@ fn copy_rows_before_publish(opts: fn() -> CopyOpts) {
 /// (`copy.data_synced`). Under `SIGKILL` the three look the same on disk;
 /// they differ in what a power cut would keep, which `privileged::` tests.
 fn copy_rows_staged_not_renamed(opts: fn() -> CopyOpts, failpoint: &str, backends: &[Backend]) {
+    copy_rows_staged(opts, failpoint, backends, &[false, true]);
+}
+
+fn copy_rows_staged(
+    opts: fn() -> CopyOpts,
+    failpoint: &str,
+    backends: &[Backend],
+    replacing: &[bool],
+) {
     for &backend in backends {
-        for replacing in [false, true] {
+        for &replacing in replacing {
             row(
                 |w| {
                     let opts = opts();
@@ -711,6 +720,115 @@ fn copyfile_sigkill_after_rename_before_entry_sync_dest_correct_recovery_treats_
     for backend in [Backend::Local, Backend::Buffered] {
         copy_rows_renamed(CopyOpts::small, "copy.awaiting_entry_sync@0", backend);
     }
+}
+
+/// The published copy could not be flushed on a drive where that can leave
+/// it unreadable: it has just been given its scratch name back, on its way
+/// out. Nothing is under the final name, and recovery clears up and copies
+/// again.
+#[test]
+fn copyfile_sigkill_while_withdrawing_a_copy_leaves_a_marked_partial() {
+    copy_rows_staged(
+        CopyOpts::small,
+        "copy.withdrawn@0",
+        &[Backend::Stick],
+        &[false],
+    );
+}
+
+/// The same on a filesystem that takes no rename flags (ntfs-3g). The copy
+/// goes back to the name the journal has in one step: a private name on the
+/// way, which no record has, would keep a whole copy after a crash.
+#[test]
+fn copyfile_sigkill_while_withdrawing_without_rename_flags_takes_no_private_name() {
+    let setup = |w: &World| scenarios::copy_file(w, CopyOpts::small());
+    row_in(
+        world_without_rename_flags,
+        setup,
+        Backend::Stick,
+        "copy.withdrawn@0",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_absent("dst/a.bin");
+            c.assert_unchanged("src/a.bin");
+            let report = c.report();
+            let [(0, name)] = &report.orphaned_partials[..] else {
+                panic!("{:?}", report.orphaned_partials);
+            };
+            assert_eq!(c.partials(), [c.path("dst").join(name)]);
+        },
+        |_| {},
+    );
+    withdrawn_without_a_trace(&world_without_rename_flags());
+}
+
+/// The withdrawal is journaled before the name goes: killed right after, the
+/// copy still has its final name.
+#[test]
+fn copyfile_sigkill_before_a_withdrawal_leaves_the_copy_under_its_name() {
+    row(
+        |w| scenarios::copy_file(w, CopyOpts::small()),
+        Backend::Stick,
+        "journal.withdrawing.after_fsync@0",
+        |c| {
+            c.assert_status(0, "in-flight");
+            c.assert_content_of("dst/a.bin", "src/a.bin");
+            c.assert_unchanged("src/a.bin");
+            assert_eq!(c.report().withdrawn, [0]);
+            assert!(c.partials().is_empty());
+        },
+    );
+}
+
+/// Another program had put its own file under the final name in the moment
+/// the copy was withdrawn, and that has the scratch name now: neither a
+/// resume nor a discard removes it, and the user is told where it is.
+#[test]
+fn copyfile_sigkill_after_withdrawing_another_programs_file_it_is_left_and_reported() {
+    for resume_it in [true, false] {
+        let world = World::new();
+        let spec = scenarios::copy_file(&world, CopyOpts::small()).spec(&world, Backend::Stick);
+        crash_at(&world, &spec, "copy.withdrawn@0");
+        let partial = world.capture().partials().remove(0);
+        std::fs::write(&partial, b"theirs").unwrap();
+        let report = world.scan(JOB).unwrap();
+        let left: Vec<PathBuf> = if resume_it {
+            let done = resume(&world, Backend::Local, &report).report.unwrap();
+            assert!(done.errors.is_empty(), "{done:?}");
+            let copy = std::fs::read(world.root.join("dst/a.bin")).unwrap();
+            assert_eq!(copy, std::fs::read(world.root.join("src/a.bin")).unwrap());
+            done.skipped.iter().map(|s| real(&s.path)).collect()
+        } else {
+            let left = block_on(duet_ops::discard_orphaned_partials(
+                &LocalFs,
+                &report,
+                &world.state,
+            ))
+            .unwrap();
+            discard(&world, Backend::Local, &report);
+            left.left.iter().map(real).collect()
+        };
+        assert_eq!(left, std::slice::from_ref(&partial));
+        assert_eq!(std::fs::read(&partial).unwrap(), b"theirs");
+        assert_nothing_left_to_recover(&world);
+    }
+}
+
+/// Copies onto a drive (`world.root` is on it) whose flush of the finished
+/// copy fails: the copy is taken away again, by way of no private name.
+pub fn withdrawn_without_a_trace(world: &World) {
+    let spec = scenarios::copy_file(world, CopyOpts::small()).spec(world, Backend::Stick);
+    // The crash point of a name on its way to a private one: not reached.
+    let child = Child::spawn(world, &spec, Some("vfs.rename.set_aside"));
+    let ChildEnd::Finished(report) = child.wait() else {
+        panic!("the withdrawal went through a private name");
+    };
+    let [error] = &report.errors[..] else {
+        panic!("{report:?}");
+    };
+    assert!(error.message.contains("removed again"), "{error:?}");
+    assert!(world.capture().partials().is_empty());
+    assert!(!world.root.join("dst/a.bin").exists());
 }
 
 #[test]
@@ -1052,6 +1170,50 @@ fn rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names() {
     }
 }
 
+/// The same on the way to a name "auto-rename" chose, which nothing had then:
+/// the resume makes no third name, and says which two there are.
+#[test]
+fn rename_sigkill_between_link_and_unlink_to_an_alternate_name_is_reported() {
+    use duet_ops::{CancelToken, ConflictPolicy, JobKind, PlanOptions, plan_move};
+    for saved_over in [false, true] {
+        let world = world_without_rename_flags();
+        let (old, theirs) = (world.root.join("src/a.bin"), world.root.join("dst/a.bin"));
+        write_file(&old, b"mine");
+        write_file(&theirs, b"theirs");
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::AutoRename,
+            ..PlanOptions::default()
+        };
+        let (from, to) = ([vp(&old)], vp(&world.root.join("dst")));
+        let plan = block_on(plan_move(
+            &LocalFs,
+            &from,
+            &to,
+            options,
+            &CancelToken::new(),
+        ));
+        let spec = Scenario::planned(JobKind::Move, plan.unwrap()).spec(&world, Backend::Local);
+        crash_at(&world, &spec, "vfs.rename.linked");
+        if saved_over {
+            std::fs::remove_file(&old).unwrap();
+            write_file(&old, b"saved since");
+        }
+        let before = world.capture();
+        let report = world.scan(JOB).unwrap();
+        let alternate = real(&report.plan.landed[0].dest);
+        assert_eq!(std::fs::read(&alternate).unwrap(), b"mine");
+        let resumed = resume(&world, Backend::Local, &report).report.unwrap();
+        assert_eq!(world.capture(), before);
+        let [skipped] = &resumed.skipped[..] else {
+            panic!("{resumed:?}");
+        };
+        assert_eq!(real(&skipped.path), alternate);
+        let two_names = skipped.reason.contains("the same file as");
+        assert_eq!(two_names, !saved_over, "{skipped:?}");
+        assert_nothing_left_to_recover(&world);
+    }
+}
+
 #[test]
 fn rename_sigkill_with_old_name_set_aside_resume_finds_it_done_and_cleans_up() {
     row_in(
@@ -1092,7 +1254,12 @@ fn rename_killed_with_old_name_set_aside(
         let skipped = resumed.report.map(|r| r.skipped).unwrap_or_default();
         skipped.iter().map(|s| real(&s.path)).collect()
     } else {
-        let left = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
+        let left = block_on(duet_ops::discard_orphaned_partials(
+            &LocalFs,
+            &report,
+            &world.state,
+        ))
+        .unwrap();
         discard(world, Backend::Local, &report);
         assert_eq!(left.unseen, []);
         left.left.iter().map(real).collect()

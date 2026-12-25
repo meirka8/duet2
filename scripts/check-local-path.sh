@@ -41,6 +41,7 @@ crates/duet-ops/src/anchor.rs | new | 1 | map key; anchor_of compares the mount 
 crates/duet-ops/src/anchor.rs | anchor_of | 1 | map key, looked up together with the mount
 crates/duet-ops/src/anchor.rs | verify | 1 | shown
 crates/duet-ops/src/anchor.rs | halt | 1 | shown
+crates/duet-ops/src/durability.rs | settle | 1 | shown in the message
 crates/duet-ops/src/executor.rs | own_key | 1 | hashed together with the mount
 crates/duet-ops/src/executor/one_folder.rs | relative | 2 | names below a folder, joined to another VPath; is_within compares the mounts
 crates/duet-ops/src/executor/one_folder.rs | moved_folders_around | 1 | names, joined to another VPath and compared

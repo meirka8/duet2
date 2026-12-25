@@ -272,3 +272,67 @@ of the cost is reopening the root by its full path on every call; keeping
 each root open for the job would remove it, but a paused job would then
 hold its drive busy, against the device guard's design (`duet_ops`'s
 `anchor` module). Large files are unaffected (a few calls per file).
+
+## Measured 2026-12-24: plain copies to a memory stick, really done
+
+`copy_bench` (release), `batched`, concurrency 4, in a virtual machine
+(Linux 6.18, 4 CPUs) onto a 2 GiB disk limited to 150 writes and 20 MB a
+second, a model of a USB stick and not a measurement of one. 1,000 files
+of 10 kB in 10 folders, and one file of 300 MB. After each run the disk
+was cut off at once and looked at again. "Before" is #127.
+
+| | Before | Files damaged | After | Files damaged |
+|---|---|---|---|---|
+| FAT32, 1,000 small (5 and 8 runs) | 12.8-13.3 s | 1000 | 11.6-12.4 s | 0 |
+| FAT32, one large (2, 3) | 15.6 s | 1 | 15.3-15.5 s | 0 |
+| exFAT, 1,000 small (5 each) | 13.7-13.8 s | 0 | 11.7-12.1 s, once 19.7 s | 0 |
+| exFAT, one large (1, 2) | 15.2 s | 0 | 15.1-15.2 s | 0 |
+| ext4, 1,000 small (4) | 0.73-0.89 s | 0 | 0.76-0.92 s | 0 |
+
+The confirmation costs nothing measurable because the window now makes FAT
+and exFAT durable with one `syncfs` instead of a flush per file. One exFAT
+run took 19.7 s: most likely its `syncfs` overran the 2 s budget and the window
+flushed its files one by one beside it. A longer budget (30 s) did not
+help on FAT32 (13.2-14.0 s). For comparison, `per_file` on FAT32: 34-35 s; and a
+window that cannot use `syncfs` at all: 16.6 s.
+
+That last figure is what a stick costs whose `syncfs` overruns its budget
+every time: slower than before (12.8-13.3 s), not faster. There the window
+flushes file by file, and each file twice: its content under the partial
+name, and, because FAT keeps the size and first block with the name, again
+under the final one. Before, the second flush was missing, and with it
+every one of the 1,000 files after the disk was cut off. It is kept: the
+cost is that of the guarantee, and only `syncfs` has it for less.
+
+## Measured 2026-12-25: moving and resuming empty folders
+
+`copy_bench move` (release) of a folder with 1,000 empty ones from a tmpfs
+to btrfs on an NVMe drive in use, journal on the tmpfs, three runs each,
+taking turns; and `prepare_resume` of a job with 2,000 finished folders.
+
+| | One flush for each | One for all |
+|---|---|---|
+| move, 1,000 folders | 13.5-19.8 s | 0.40-1.08 s |
+| resume, 2,000 folders | 25.6 s (review) | 0.18-0.58 s |
+
+With the journal on the same btrfs both take about 40 s: each removal's
+intent and completion are an `fsync` of their own, as they were before.
+
+## Measured 2026-12-24: a move of many small folders to another drive
+
+`copy_bench move` (release), concurrency 4: 200 files of 10 kB, each in a
+folder of its own, onto a freshly made filesystem in a virtual machine
+(Linux 6.18, 4 CPUs) on a 2 GiB disk limited to 150 writes and 20 MB a
+second; source and journal on another, unlimited one. Three runs each. A
+model of a slow disk: no seek times, so not a measurement of a hard disk.
+
+| | Before (8acc2ea) | After | Flushes before | after |
+|---|---|---|---|---|
+| ext4 | 7.6-7.7 s | 4.7-4.9 s | 894-924 | 474-514 |
+| FAT32 | 12.7-12.9 s | 11.1-11.9 s | 1002 | 804 |
+
+"After" flushes the folder that holds the 200 new folders once instead of
+once per folder, and lets files that go to different folders wait for
+their own only. It includes everything the safety audit added: the
+destination folder's own name, the read-back on ext4 (one 4 KiB read per
+file) and, for empty folders, the folder itself.

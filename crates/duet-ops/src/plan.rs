@@ -187,6 +187,17 @@ pub struct Plan {
     /// path as they did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<JobRoot>,
+    /// The mounts the job writes to, as far as a later one has to know
+    /// (`crate::drives`). Empty for a fresh plan, and in journals written
+    /// before the field existed, which then counts as "not known".
+    #[serde(default, skip_serializing_if = "crate::drives::Drives::is_empty")]
+    pub drives: crate::drives::Drives,
+    /// The interrupted job this one goes on with, which it therefore takes the
+    /// place of from its `JobStarted` on, also if Duet ends before that job's
+    /// journal is closed: only this one is offered again
+    /// ([`crate::JournalReader::scan_each`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) goes_on_with: Option<crate::JobId>,
     /// In a resumed move, how the sources and copies looked just before
     /// they were found to be the same: the job need not read them again if
     /// they still look so. Never written to a journal, since another resume
@@ -393,6 +404,8 @@ impl Plan {
             claimed: Vec::new(),
             landed: Vec::new(),
             roots: Vec::new(),
+            drives: Default::default(),
+            goes_on_with: None,
             looks: Default::default(),
         }
     }

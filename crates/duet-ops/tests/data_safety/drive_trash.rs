@@ -115,6 +115,7 @@ pub fn interrupted(kind: JobKind, plan: Plan) -> RecoveryReport {
         not_started_steps: (1..plan.steps.len() as u32).collect(),
         plan,
         orphaned_partials: Vec::new(),
+        withdrawn: Vec::new(),
         unsuccessful_steps: Vec::new(),
         last_outcome: None,
     }
@@ -123,7 +124,11 @@ pub fn interrupted(kind: JobKind, plan: Plan) -> RecoveryReport {
 /// Resuming is refused, and so the journal stays.
 #[track_caller]
 pub fn assert_waits_for_the_drive(report: &RecoveryReport) {
-    let resumed = block_on(duet_ops::prepare_resume(&LocalFs, report));
+    let resumed = block_on(duet_ops::prepare_resume(
+        &LocalFs,
+        report,
+        crate::harness::no_journals(),
+    ));
     assert!(
         matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
         "{resumed:?}"
@@ -168,13 +173,22 @@ fn restore_and_purge_wait_for_a_drive_that_is_away() {
         let mut failed = report.clone();
         failed.unsuccessful_steps = std::mem::take(&mut failed.incomplete_steps);
         for report in [&report, &failed] {
-            let discarded = block_on(duet_ops::discard_orphaned_partials(&LocalFs, report));
+            let discarded = block_on(duet_ops::discard_orphaned_partials(
+                &LocalFs,
+                report,
+                crate::harness::no_journals(),
+            ));
             let expected = if purge { &[][..] } else { &unseen };
             assert_eq!(discarded.unwrap().unseen, expected);
         }
         std::fs::remove_dir(&drive).unwrap();
         std::fs::rename(&elsewhere, &drive).unwrap();
-        let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+        let resumed = block_on(duet_ops::prepare_resume(
+            &LocalFs,
+            &report,
+            crate::harness::no_journals(),
+        ))
+        .unwrap();
         clean(&run(Backend::Local, kind, resumed.plan));
         assert!(!entry.content_path.exists() && !entry.info_path.exists());
         assert_eq!(entry.original_path.exists(), !purge);

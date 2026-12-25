@@ -162,6 +162,14 @@ impl FileSystem for LocalFs {
         UNCONFINED.confirm_flushed(p).await
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        UNCONFINED.entry_is_only_a_name(dir).await
+    }
+
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        UNCONFINED.journal_is_certain(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         UNCONFINED.sync_fs(p).await
     }
@@ -188,6 +196,10 @@ impl FileSystem for LocalFs {
 
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
         UNCONFINED.entry_identity(p).await
+    }
+
+    async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
+        UNCONFINED.file_identity(p).await
     }
 
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
@@ -284,6 +296,8 @@ impl FileSystem for Confined {
         Ok(VolumeStats {
             total_bytes: stats.f_blocks.saturating_mul(stats.f_frsize),
             available_bytes: stats.f_bavail.saturating_mul(stats.f_frsize),
+            // (No count at all: btrfs, FAT.)
+            free_inodes: (stats.f_files > 0).then_some(stats.f_favail),
         })
     }
 
@@ -470,16 +484,21 @@ impl FileSystem for Confined {
         // the flush of a folder that has taken this one's place says
         // nothing about an entry that is not in it.
         let before = super::settle::entry_in(&dir, p)?;
-        if !only_a_name && !rustix::fs::FileType::from_raw_mode(before.st_mode).is_symlink() {
+        let is_link = rustix::fs::FileType::from_raw_mode(before.st_mode).is_symlink();
+        if !only_a_name && !is_link {
             self.sync(p).await?;
         }
         super::settle::flush(&dir, &parent)?;
+        if is_link && super::settle::a_link_needs_syncfs(statfs.f_type, before.st_dev) {
+            rustix::fs::syncfs(&dir)
+                .map_err(|e| super::pathutil::rustix_err("syncfs", &parent, e))?;
+        }
         let after = super::settle::entry_in(&dir, p)?;
         // (FAT and exFAT number an inode anew whenever they load it.)
         if only_a_name && (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino) {
             return Err(Box::new(
                 VfsError::new(
-                    ErrorKind::Fatal,
+                    ErrorKind::Conflict,
                     "another entry took this one's place while it was being flushed",
                 )
                 .with_path(p.clone()),
@@ -513,6 +532,33 @@ impl FileSystem for Confined {
         }
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        super::guard::assert_not_ui_thread();
+        self.roots
+            .resolve(dir)
+            .and_then(|at| open_for_sync(&at, dir, "openat(statfs)"))
+            .is_ok_and(|fd| {
+                rustix::fs::fstatfs(&fd)
+                    .is_ok_and(|s| super::settle::entry_is_only_a_name(s.f_type))
+            })
+    }
+
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        super::guard::assert_not_ui_thread();
+        let Ok(at) = self.roots.resolve(p) else {
+            return false;
+        };
+        // `O_PATH`: also of what the user may not read.
+        let flags = rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(at.dirfd(), at.name(), flags, RustixMode::empty());
+        fd.is_ok_and(|fd| {
+            let st = rustix::fs::fstat(&fd);
+            let statfs = rustix::fs::fstatfs(&fd);
+            matches!((st, statfs), (Ok(st), Ok(statfs))
+                if super::settle::journal_is_certain(statfs.f_type, st.st_dev))
+        })
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         super::guard::assert_not_ui_thread();
         super::pathutil::check_local(p)?;
@@ -529,6 +575,11 @@ impl FileSystem for Confined {
         // sees it -- a mount can change between a caller's `stat` and here.
         let device = rustix::fs::fstat(&fd).ok().map(|st| st.st_dev);
         rustix::fs::syncfs(&fd).map_err(|e| super::pathutil::rustix_err("syncfs", p, e))?;
+        if is_fat(statfs.f_type) {
+            // FAT's `syncfs` hands everything to the drive but does not
+            // tell it to empty its own cache; its `fsync` does.
+            rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))?;
+        }
         Ok(SyncFsOutcome::Synced { device })
     }
 
@@ -627,6 +678,12 @@ impl FileSystem for Confined {
     async fn entry_identity(&self, p: &VPath) -> Result<crate::EntryIdentity> {
         let at = self.roots.resolve(p)?;
         statx::entry_identity(at.dirfd(), at.name())
+            .map_err(|e| super::pathutil::rustix_err("statx", p, e))
+    }
+
+    async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
+        let at = self.roots.resolve(p)?;
+        statx::file_identity(at.dirfd(), at.name())
             .map_err(|e| super::pathutil::rustix_err("statx", p, e))
     }
 }
@@ -795,14 +852,26 @@ fn release_at_least(release: &str, (major, minor): (u32, u32)) -> bool {
 /// recognises, and `tmpfs` (nothing to flush). Anything else -- network
 /// filesystems (whose `syncfs` does not commit to the server everywhere),
 /// FUSE (no `syncfs` before 5.15, and then only where the server
-/// implements it), FAT, NTFS -- gets [`SyncFsOutcome::Unsupported`] and so
+/// implements it), NTFS -- gets [`SyncFsOutcome::Unsupported`] and so
 /// one `fsync` per path: slower, never weaker.
+///
+/// FAT and exFAT are trusted too, followed by an `fsync` (see `sync_fs`).
+/// Their `syncfs` writes every file's size and first block into its
+/// directory entry, which no `fsync` of the folder does, and returns the
+/// error of the block device's own write-back, where those entries and the
+/// allocation table are written -- which an `fsync` of the file does not
+/// look at when the kernel happened to write them first.
 fn syncfs_is_trusted_on(f_type: i64) -> bool {
     use super::probe::{FsKind, magic_to_kind};
     matches!(
         magic_to_kind(f_type),
         FsKind::Ext | FsKind::Btrfs | FsKind::Xfs | FsKind::F2fs | FsKind::Tmpfs
-    )
+    ) || is_fat(f_type)
+}
+
+/// FAT (`MSDOS_SUPER_MAGIC`) or exFAT (`EXFAT_SUPER_MAGIC`).
+fn is_fat(f_type: i64) -> bool {
+    matches!(f_type, 0x4d44 | 0x2011_BAB0)
 }
 
 #[cfg(test)]
@@ -878,6 +947,26 @@ mod tests {
             });
         });
         assert_eq!(seen[0], 0, "{seen:?}");
+    }
+
+    /// The same as the provided implementation's, without its cost.
+    #[tokio::test]
+    async fn a_file_is_recognised_by_a_bare_statx_as_by_its_metadata() {
+        let dir = TempDir::new().unwrap();
+        let vp = |name: &str| {
+            VPath::local(UnixPathBuf::new(dir.path().join(name).to_str().unwrap()).unwrap())
+        };
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
+        let meta = LocalFs.stat(&vp("file"), false).await.unwrap();
+        let found = LocalFs.file_identity(&vp("file")).await.unwrap().unwrap();
+        assert_eq!((Some(found.dev), Some(found.ino)), (meta.dev, meta.ino));
+        assert_eq!(found.created, meta.created);
+        for other in [vp("link"), vp(".")] {
+            assert_eq!(LocalFs.file_identity(&other).await.unwrap(), None);
+        }
+        let none = LocalFs.file_identity(&vp("none")).await.unwrap_err();
+        assert_eq!(none.kind(), ErrorKind::NotFound);
     }
 
     /// `entry_identity` names the entry itself: a file's inode, a
@@ -1806,7 +1895,9 @@ mod tests {
         assert!(syncfs_is_trusted_on(0x0102_1994)); // tmpfs
         assert!(!syncfs_is_trusted_on(0x6969)); // NFS
         assert!(!syncfs_is_trusted_on(0x6573_5546)); // FUSE
-        assert!(!syncfs_is_trusted_on(0x4d44)); // FAT
+        assert!(syncfs_is_trusted_on(0x4d44)); // FAT
+        assert!(syncfs_is_trusted_on(0x2011_BAB0)); // exFAT
+        assert!(!syncfs_is_trusted_on(0x7366_746e)); // NTFS
     }
 
     /// `$TMPDIR` is tmpfs on a workstation but the ext4 root disk on a CI
