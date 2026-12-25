@@ -1658,6 +1658,11 @@ left out.
 A name too long for its column keeps its extension and the end of its stem.
 In the Thumbnails view and the search dialog's list it does not yet.
 
+A line break in a folder's name is written `\n` in the path bar and the tab.
+In the path bar's field, where the text is also what Enter goes by, a sign
+stands for it (`␤`, or another if the path has that one itself); a path
+copied from the field has the sign.
+
 At the bottom of a narrow window the theme's name and the last function
 keys are left out; the keys work all the same.
 

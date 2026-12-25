@@ -36,7 +36,7 @@ use crate::file_table::{
     FedKind, FileTable, FileTableEvent, FileTableSettings, LockedNavigationHandler, TabRestore,
 };
 use crate::live_refresh::PanelWatch;
-use crate::location::PanelLocation;
+use crate::location::{PanelLocation, escape_for_display};
 use crate::view_mode::ViewMode;
 
 /// `duet_config::SessionSortColumn` (plus `SessionTab::unsorted`) ->
@@ -256,6 +256,12 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// What the tab strip shows, without the headers' own truncation.
+    #[cfg(test)]
+    pub(crate) fn tab_labels_for_test(&self, cx: &App) -> Vec<SharedString> {
+        self.tabs.iter().map(|tab| tab_label(tab, cx)).collect()
+    }
+
     /// Builds a panel from `tabs` (as loaded from `session.json`, or a
     /// single synthetic entry at the process's cwd on first launch / a
     /// corrupt session -- see `workspace.rs`'s session-loading code).
@@ -1065,7 +1071,9 @@ fn tab_label(tab: &TabEntry, cx: &App) -> SharedString {
     let table = tab.table.read(cx);
     let here = match table.fed_listing() {
         // T-5.3.7: a fed search result set.
-        Some(fed) if fed.kind == FedKind::Search => format!("Search: {}", fed.label),
+        Some(fed) if fed.kind == FedKind::Search => {
+            format!("Search: {}", escape_for_display(&fed.label))
+        }
         // T-6.1.13: a branch view of the tab's directory.
         Some(_) => format!("Branch: {}", table.location().label()),
         None => table.location().label(),

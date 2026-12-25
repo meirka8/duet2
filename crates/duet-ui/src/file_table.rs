@@ -157,7 +157,12 @@ fn fitted_text(
 ) -> AnyElement {
     let style = window.text_style();
     let size = style.font_size.to_pixels(window.rem_size());
-    match cut::fit(&text, keep, px(room), style.font(), size, window) {
+    // Room for all of it in bold, the widest it gets, if some of it is.
+    let mut font = style.font();
+    if ranges.as_ref().is_some_and(|ranges| !ranges.is_empty()) {
+        font.weight = FontWeight::BOLD;
+    }
+    match cut::fit(&text, keep, px(room), font, size, window) {
         None => marked_text(text, ranges),
         Some(cut) => {
             let ranges = ranges.map(|r| r.into_iter().flat_map(|r| cut.place(r)).collect());
@@ -426,11 +431,11 @@ pub(crate) fn inactive_cursor_frame(color: gpui::Hsla) -> gpui::Div {
     div().absolute().inset_0().border_2().border_color(color)
 }
 
-/// The active cursor's fill, under the cells of its row and over whatever
-/// background the row has.
-fn cursor_fill(color: gpui::Hsla) -> gpui::Div {
+/// The fill of the active cursor's row or of a marked one: under the cells and
+/// over the row's background, which the widget replaces under the mouse.
+fn row_fill(name: &'static str, color: gpui::Hsla) -> gpui::Div {
     div()
-        .debug_selector(|| "file-table-cursor-fill".into())
+        .debug_selector(|| name.into())
         .absolute()
         .inset_0()
         .bg(color)
@@ -3007,13 +3012,15 @@ impl TableDelegate for FileTableDelegate {
         let paint = CursorPaint::for_row(is_cursor, self.panel_active);
 
         let row = match paint {
-            // Over the row, not its background: the widget replaces that
-            // under the mouse, and `cursor_fg` is only readable on this.
+            // `cursor_fg` is only readable on this.
             CursorPaint::Filled => row
                 .relative()
                 .text_color(tokens.color.cursor_fg)
-                .child(cursor_fill(tokens.color.cursor_bg)),
-            CursorPaint::None | CursorPaint::Frame if selected => row.bg(tokens.color.selection_bg),
+                .child(row_fill("file-table-cursor-fill", tokens.color.cursor_bg)),
+            CursorPaint::None | CursorPaint::Frame if selected => row.relative().child(row_fill(
+                "file-table-marked-fill",
+                tokens.color.selection_bg,
+            )),
             CursorPaint::None | CursorPaint::Frame => row,
         };
         // FR-NAV-02: the inactive panel's cursor is a frame over the
@@ -3097,16 +3104,22 @@ impl TableDelegate for FileTableDelegate {
         // element's own text-alignment style -- is what actually works.
         // `w_full()` first so there's room within the cell to align into
         // (this div would otherwise shrink-wrap to the text's own width).
-        // The column without the widget's padding, given rather than left to
-        // the layout, and the text's part of it (without `px_2`).
+        // The column without the widget's padding, and the text's part of it
+        // (without `px_2`).
         let width = self.shown.get(col_ix).map_or(0., |c| c.width) - CELL_PADDING;
         let room = width - f32::from(window.rem_size());
         let mut cell = div()
             .id(("file-cell", row_ix as u64 * 8 + col_ix as u64))
-            .w(px(width))
             .px_2()
             .overflow_hidden()
             .whitespace_nowrap();
+        // Name's is given, as its text was cut to it; the others follow the
+        // column while it is dragged.
+        cell = if kind == Some(ColumnKind::Name) {
+            cell.w(px(width))
+        } else {
+            cell.w_full()
+        };
         if kind.is_some_and(ColumnKind::right_aligned) {
             cell = cell.text_right();
         }

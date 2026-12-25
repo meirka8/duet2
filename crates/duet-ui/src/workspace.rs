@@ -7803,7 +7803,8 @@ fn panel_header_footer(panel: &Entity<Panel>, cx: &App) -> (PanelHeader, SharedS
         location: table.location().clone(),
         fed: table.fed_listing().map(|fed| match fed.kind {
             file_table::FedKind::Search => {
-                SharedString::from(format!("Search results: {}", fed.label))
+                let label = crate::location::escape_for_display(&fed.label);
+                SharedString::from(format!("Search results: {label}"))
             }
             file_table::FedKind::Branch => SharedString::from(table.branch_header_text()),
         }),
@@ -8790,6 +8791,79 @@ mod tests {
             assert_eq!(fill(vcx), before);
             let panel = vcx.debug_bounds("workspace-left-panel").unwrap();
             assert!(before.size.width >= panel.size.width - px(4.), "{before:?}");
+        });
+    }
+
+    /// So does a marked row's tint.
+    #[gpui::test]
+    fn a_marked_row_keeps_its_tint_under_the_mouse(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["a.txt", "b.txt"] {
+                std::fs::write(dir.path().join(name), "a").unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            table.update(vcx, |t, cx| t.select_file_by_name("a.txt", cx));
+            // Marks it and moves the cursor to the next.
+            vcx.simulate_keystrokes("insert");
+            let fill = |vcx: &mut VisualTestContext| {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                let marked = vcx.debug_bounds("file-table-marked-fill");
+                marked.expect("a marked row is tinted")
+            };
+            let before = fill(vcx);
+            assert_ne!(Some(before), vcx.debug_bounds("file-table-cursor-fill"));
+            vcx.simulate_mouse_move(before.center(), None, gpui::Modifiers::none());
+            assert_eq!(fill(vcx), before);
+        });
+    }
+
+    /// A line break in a folder's name, with text of both directions around
+    /// it, is escaped in the path bar and the tab, has a sign in the path
+    /// bar's field, and Enter there leads to that folder.
+    #[gpui::test]
+    fn a_folder_with_a_line_break_in_its_name_is_drawn(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let broken = dir.path().join("two\n\u{5d0}\u{5d1}\u{5d2}");
+            let inner = broken.join("inner");
+            std::fs::create_dir_all(&inner).unwrap();
+            let escaped = "two\\n\u{5d0}\u{5d1}\u{5d2}";
+
+            for place in [&inner, &broken] {
+                focus_left_panel_at(&workspace, vcx, place);
+                let _ = vcx.update(|window, cx| window.draw(cx));
+            }
+            let labels =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).tab_labels_for_test(cx));
+            assert_eq!(labels, [escaped]);
+            let last = crate::path_bar::breadcrumb_segments(broken.as_path())
+                .pop()
+                .unwrap();
+            assert_eq!(last.label, escaped);
+
+            let bar = open_path_bar_state(&workspace, vcx);
+            bar.read_with(vcx, |bar, cx| {
+                assert_eq!(bar.value(cx), broken.to_string_lossy());
+            });
+            vcx.simulate_keystrokes("/ i tab");
+            wait_until(vcx, |vcx| {
+                bar.read_with(vcx, |bar, cx| {
+                    bar.value(cx) == format!("{}/", inner.display())
+                })
+            });
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            // Not the key: a simulated Enter also types a line break.
+            vcx.update(|window, cx| bar.update(cx, |bar, cx| bar.confirm(window, cx)));
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.path_bar.is_none())
+            });
+            workspace.read_with(vcx, |ws, cx| {
+                let table = ws.left_panel.read(cx).active_table().read(cx);
+                assert_eq!(*table.location(), *inner.as_path());
+            });
         });
     }
 

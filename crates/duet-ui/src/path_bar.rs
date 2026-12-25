@@ -120,7 +120,7 @@ pub(crate) fn scroll_hint_window(window_start: usize, selected: usize, visible: 
 }
 
 use crate::archives::OpenError;
-use crate::location::PanelLocation;
+use crate::location::{PanelLocation, escape_for_display};
 use crate::workspace::{NoticeLevel, PanelSide, Workspace, not_a_folder};
 
 /// Breadcrumb click handler: called with the clicked segment's target.
@@ -143,7 +143,10 @@ pub(crate) fn breadcrumb_segments(location: impl Into<PanelLocation>) -> Vec<Seg
         .into()
         .segments()
         .into_iter()
-        .map(|(label, target)| Segment { label, target })
+        .map(|(label, target)| Segment {
+            label: escape_for_display(&label).into_owned(),
+            target,
+        })
         .collect()
 }
 
@@ -285,6 +288,44 @@ pub(crate) fn split_parent_prefix(text: &str) -> Option<(PathBuf, String)> {
     Some((parent.to_path_buf(), prefix.to_string()))
 }
 
+/// `text` for the field, which can't draw a line break: a character `text`
+/// doesn't have stands for each kind of one. The second value says which, for
+/// [`with_line_breaks`].
+fn one_line(text: &str) -> (String, Vec<(char, char)>) {
+    let mut stand_ins: Vec<(char, char)> = Vec::new();
+    let mut signs = "\u{2424}\u{240d}\u{240a}\u{21b5}\u{23ce}\u{240b}\u{240c}\u{241c}\u{241d}\u{241e}\u{241f}\u{b6}"
+        .chars()
+        .filter(|sign| !text.contains(*sign));
+    let shown = text
+        .chars()
+        .map(|c| {
+            if !cut::is_line_break(c) {
+                return c;
+            }
+            if let Some((sign, _)) = stand_ins.iter().find(|(_, is)| *is == c) {
+                return *sign;
+            }
+            let Some(sign) = signs.next() else {
+                return char::REPLACEMENT_CHARACTER;
+            };
+            stand_ins.push((sign, c));
+            sign
+        })
+        .collect();
+    (shown, stand_ins)
+}
+
+/// The path meant by `shown`, the field's text.
+fn with_line_breaks(shown: &str, stand_ins: &[(char, char)]) -> String {
+    shown
+        .chars()
+        .map(|c| {
+            let real = stand_ins.iter().find(|(sign, _)| *sign == c);
+            real.map_or(c, |(_, is)| *is)
+        })
+        .collect()
+}
+
 /// A path bar in its *editing* face, owned by `Workspace` while open
 /// (`Workspace::path_bar`), one at a time -- opening it on the other panel
 /// closes this one first.
@@ -294,6 +335,9 @@ pub(crate) struct PathBarState {
     /// resolve against, and what `Esc` leaves untouched.
     current: PanelLocation,
     input: Entity<InputState>,
+    /// The characters the field shows for line breaks, and what they are
+    /// ([`one_line`]).
+    stand_ins: Vec<(char, char)>,
     /// Ambiguous-Tab hint: the directory names the last completion attempt
     /// found. Cleared on every edit.
     candidates: Vec<String>,
@@ -332,10 +376,10 @@ impl PathBarState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial = current.path_text();
+        let (initial, stand_ins) = one_line(&current.path_text());
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("Type a directory path");
-            state.set_value(initial.clone(), window, cx);
+            state.set_value(initial, window, cx);
             state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
             state
         });
@@ -345,6 +389,7 @@ impl PathBarState {
             side,
             current,
             input,
+            stand_ins,
             candidates: Vec::new(),
             candidate_parent: None,
             selected: None,
@@ -381,7 +426,17 @@ impl PathBarState {
     }
 
     pub(crate) fn value(&self, cx: &App) -> String {
-        self.input.read(cx).value().to_string()
+        with_line_breaks(&self.input.read(cx).value(), &self.stand_ins)
+    }
+
+    /// Writes `value` into the field, the cursor after it.
+    fn write(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (shown, stand_ins) = one_line(value);
+        self.stand_ins = stand_ins;
+        self.input.update(cx, |state, cx| {
+            state.set_value(shown, window, cx);
+            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
+        });
     }
 
     #[cfg(test)]
@@ -413,15 +468,12 @@ impl PathBarState {
     /// Test seam: replaces the field's text as if typed.
     #[cfg(test)]
     pub(crate) fn set_value_for_test(
-        &self,
+        &mut self,
         value: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.input.update(cx, |state, cx| {
-            state.set_value(value.to_string(), window, cx);
-            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-        });
+        self.write(value, window, cx);
     }
 
     fn on_input_event(
@@ -477,11 +529,8 @@ impl PathBarState {
         if !value.ends_with('/') {
             value.push('/');
         }
-        self.programmatic_value = Some(value.clone());
-        self.input.update(cx, |state, cx| {
-            state.set_value(value, window, cx);
-            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-        });
+        self.write(&value, window, cx);
+        self.programmatic_value = Some(value);
         cx.notify();
     }
 
@@ -609,11 +658,8 @@ impl PathBarState {
             let _ = this.update_in(cx, |this, window, cx| {
                 let (completed, candidates) = completion_for(&parent, &prefix, &names);
                 if let Some(value) = completed {
-                    this.programmatic_value = Some(value.clone());
-                    this.input.update(cx, |state, cx| {
-                        state.set_value(value.clone(), window, cx);
-                        state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-                    });
+                    this.write(&value, window, cx);
+                    this.programmatic_value = Some(value);
                 }
                 this.clear_candidates();
                 if !candidates.is_empty() {
@@ -630,7 +676,10 @@ impl PathBarState {
 impl Render for PathBarState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
-        let error: Option<SharedString> = self.error.clone().map(SharedString::from);
+        let error = self
+            .error
+            .as_deref()
+            .map(|error| SharedString::new(escape_for_display(error)));
         let hint = (!self.candidates.is_empty()).then(|| {
             let start = self.window_start.min(self.candidates.len());
             let end = (start + HINT_VISIBLE).min(self.candidates.len());
@@ -646,7 +695,7 @@ impl Render for PathBarState {
                 row = row.child(SharedString::from(format!("+{before} …")));
             }
             for (ix, name) in self.candidates[start..end].iter().enumerate() {
-                let mut item = div().child(SharedString::from(name.clone()));
+                let mut item = div().child(SharedString::new(escape_for_display(name)));
                 if Some(start + ix) == self.selected {
                     item = item
                         .font_weight(FontWeight::BOLD)
@@ -852,6 +901,21 @@ mod tests {
             ]
         );
         assert_eq!(breadcrumb_segments(Path::new("/")), vec![seg("/", "/")]);
+    }
+
+    #[test]
+    fn a_line_break_is_shown_as_a_sign_and_meant_as_itself() {
+        assert_eq!(one_line("/a b"), ("/a b".to_string(), vec![]));
+        for path in [
+            "/two\nlines\n",
+            "/\u{2424}/\n\r\n",
+            "/\u{1c}\u{1d}\u{1e}\u{85}\u{2029}\n\r",
+        ] {
+            let (shown, stand_ins) = one_line(path);
+            assert!(!shown.contains(cut::is_line_break), "{shown:?}");
+            assert_eq!(shown.chars().count(), path.chars().count());
+            assert_eq!(with_line_breaks(&shown, &stand_ins), path);
+        }
     }
 
     #[test]

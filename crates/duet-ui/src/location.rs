@@ -192,9 +192,12 @@ impl PanelLocation {
 
     /// A short name to show, for a tab: the last component (the archive's
     /// own name at its root), or the whole location when there is none.
+    /// Escaped ([`escape_for_display`]), on disk too: it is drawn as one line.
     pub(crate) fn label(&self) -> String {
         let name = match self {
-            PanelLocation::Local(_) => self.file_name().map(Cow::into_owned),
+            PanelLocation::Local(_) => self
+                .file_name()
+                .map(|name| escape_for_display(&name).into_owned()),
             PanelLocation::Virtual(at) => at
                 .inner()
                 .file_name()
