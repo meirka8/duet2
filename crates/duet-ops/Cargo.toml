@@ -57,6 +57,8 @@ blake3.workspace = true
 failpoints = ["duet-vfs/failpoints"]
 
 [dev-dependencies]
+# `mmap`, to stand in for a program that has a file mapped.
+libc.workspace = true
 # The data-safety suite (`tests/data_safety`, T-10.2.1) kills a child copy
 # of the test binary at named crash points, which only exist when this
 # crate is built with `failpoints`. A dev-dependency on the crate itself is
