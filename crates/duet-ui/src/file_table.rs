@@ -5781,8 +5781,10 @@ impl FileTable {
 
     /// Esc in the panel: ends a quick search if one runs, else stops
     /// opening an archive, else cancels the directory sizes being computed
-    /// (FR-SEL-02), else takes the notices down: an error stays until then.
-    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// (FR-SEL-02). Otherwise it is the workspace's, which gives up a paste
+    /// that is being prepared, or else takes the notices down: an error stays
+    /// until then.
+    fn escape(&mut self, cx: &mut Context<Self>) {
         if self.state.read(cx).delegate().quick_search.is_some() {
             self.exit_quick_search(cx);
         // T-6.1.13: Esc first stops a branch view still listing.
@@ -5790,7 +5792,7 @@ impl FileTable {
             && !self.stop_branch_walk(cx)
             && !self.cancel_dir_sizes(cx)
         {
-            window.clear_notifications(cx);
+            cx.propagate();
         }
     }
 
@@ -7898,8 +7900,8 @@ impl Render for FileTable {
                 this.exit_quick_search_if_jump(cx);
                 this.move_cursor_by_page(1, cx);
             }))
-            .on_action(cx.listener(|this, _: &QuickSearchCancel, window, cx| {
-                this.escape(window, cx);
+            .on_action(cx.listener(|this, _: &QuickSearchCancel, _window, cx| {
+                this.escape(cx);
             }))
             .on_action(cx.listener(|this, _: &QuickFilterToggle, _window, cx| {
                 this.toggle_quick_filter(cx);

@@ -55,7 +55,10 @@ use gpui::{
     Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
-use crate::dialog_job::{focus_at_end, report_job_outcome, spawn_plan_and_enqueue};
+use crate::dialog_job::{
+    Handover, JobStart, Planning, Plans, focus_at_end, hint_or_preparing, planning_cover, prepare,
+    start_job,
+};
 use crate::file_table::local_vpath;
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -65,10 +68,8 @@ pub(crate) struct MkdirDialogState {
     /// Pre-filled with the active panel's folder plus a trailing
     /// `/`, so the user only has to type the new segment(s).
     destination: NameField,
-    /// Guards against a double-Enter re-entering [`Self::confirm`] while a
-    /// previous `plan_mkdir` is still running off the UI thread -- same
-    /// reasoning as `CopyMoveDialogState::planning_in_progress`.
-    planning_in_progress: bool,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -79,13 +80,19 @@ pub(crate) struct MkdirDialogState {
     /// guessing a location for a job's crash-safety journal.
     state_dir: Option<PathBuf>,
     /// The workspace's one live, interactive resolver -- see
-    /// `crate::dialog_job::spawn_plan_and_enqueue`'s doc comment for why
+    /// `crate::dialog_job::prepare`'s doc comment for why
     /// even a `mkdir` wants one (a non-directory already occupying the
     /// target is a real, promptable conflict).
     conflict_resolver: Arc<dyn ConflictResolver>,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long as
     /// this view exists.
     _subscriptions: Vec<Subscription>,
+}
+
+impl Plans for MkdirDialogState {
+    fn planning(&mut self) -> &mut Planning {
+        &mut self.planning
+    }
 }
 
 impl MkdirDialogState {
@@ -109,7 +116,7 @@ impl MkdirDialogState {
 
         Self {
             destination,
-            planning_in_progress: false,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -157,17 +164,18 @@ impl MkdirDialogState {
         &mut self,
         _emitter: &Entity<InputState>,
         event: &InputEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let InputEvent::PressEnter { .. } = event {
-            self.confirm(cx);
+            self.confirm(window, cx);
         }
     }
 
     /// Escape: cancel without doing anything, exactly like
     /// `CopyMoveDialogState::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_mkdir_dialog(window, cx);
@@ -175,14 +183,14 @@ impl MkdirDialogState {
     }
 
     /// Enter: `plan_mkdir` + `QueueManager::enqueue`, both off the UI
-    /// thread (`crate::dialog_job::spawn_plan_and_enqueue`), bridged back
+    /// thread (`crate::dialog_job::prepare`), bridged back
     /// with `cx.spawn`. On success the dialog closes without waiting for
     /// the job itself (TC's own "dialog closes, operation proceeds in
     /// background" convention); on failure it stays open with the error as
     /// a toast, so the user can fix the path they typed rather than start
     /// over.
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.planning_in_progress {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
             return;
         }
 
@@ -210,32 +218,23 @@ impl MkdirDialogState {
             return;
         };
 
-        self.planning_in_progress = true;
-
-        let rx = spawn_plan_and_enqueue(
-            &self.tokio_handle,
+        let work = prepare(
             JobKind::CreateDir,
-            self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
             None,
             move |fs| async move { plan_mkdir(fs.as_ref(), &dest).await },
         );
-        let workspace = self.workspace.clone();
-        let this_entity = cx.entity();
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await;
-            let _ = this_entity.update(cx, |this, cx| {
-                this.planning_in_progress = false;
-                cx.notify();
-            });
-            if report_job_outcome(outcome, &workspace, cx) {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.close_mkdir_dialog_deferred(cx);
-                });
-            }
-        })
-        .detach();
+        let start = JobStart {
+            tokio_handle: self.tokio_handle.clone(),
+            queue: self.queue.clone(),
+            workspace: self.workspace.clone(),
+            handover: Handover::new(),
+        };
+        let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
+            workspace.close_mkdir_dialog_deferred(cx)
+        };
+        start_job(self, start, work, started, window, cx);
     }
 }
 
@@ -244,6 +243,7 @@ impl Render for MkdirDialogState {
         let tokens = TokenPalette::current(cx);
         div()
             .id("mkdir-dialog")
+            .relative()
             .key_context("MkdirDialog")
             .flex()
             .flex_col()
@@ -255,12 +255,16 @@ impl Render for MkdirDialogState {
                     .child("Create directory:"),
             )
             .child(self.destination.element(cx))
-            .child(
+            .child(hint_or_preparing(
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child("Nested paths (a/b/c) are created in one go. Enter to confirm, Esc to cancel."),
-            )
+                &self.planning,
+                "Preparing the new folder\u{2026} (Esc cancels)",
+                tokens,
+            ))
+            .children(planning_cover(&self.planning))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
     }
 }

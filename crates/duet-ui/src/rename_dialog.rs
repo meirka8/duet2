@@ -85,7 +85,10 @@ use gpui::{
     Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
-use crate::dialog_job::{focus_at_end, report_job_outcome, spawn_plan_and_enqueue};
+use crate::dialog_job::{
+    Handover, JobStart, Planning, Plans, focus_at_end, hint_or_preparing, planning_cover, prepare,
+    start_job,
+};
 use crate::flat_source::FlatSource;
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -141,7 +144,8 @@ pub(crate) struct RenameDialogState {
     extension: Option<String>,
     /// The editable half: pre-filled with the stem only.
     stem_input: NameField,
-    planning_in_progress: bool,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -151,6 +155,12 @@ pub(crate) struct RenameDialogState {
     /// folders are checked before planning (`crate::flat_source`).
     flat: Option<FlatSource>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Plans for RenameDialogState {
+    fn planning(&mut self) -> &mut Planning {
+        &mut self.planning
+    }
 }
 
 impl RenameDialogState {
@@ -183,7 +193,7 @@ impl RenameDialogState {
             original_name,
             extension,
             stem_input,
-            planning_in_progress: false,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -231,15 +241,16 @@ impl RenameDialogState {
         &mut self,
         _emitter: &Entity<InputState>,
         event: &InputEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let InputEvent::PressEnter { .. } = event {
-            self.confirm(cx);
+            self.confirm(window, cx);
         }
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_rename_dialog(window, cx);
@@ -249,7 +260,7 @@ impl RenameDialogState {
     /// Enter: rejoins stem + extension, plans the rename, enqueues it --
     /// the plan itself is synchronous and infallible-ish
     /// (`plan_rename_in_place` needs no `FileSystem` at all), but it still
-    /// goes through `crate::dialog_job::spawn_plan_and_enqueue` because
+    /// goes through `crate::dialog_job::prepare` because
     /// `QueueManager::enqueue` synchronously opens the job's journal file,
     /// and design.md §8.2's "main thread does no I/O, ever" covers that.
     ///
@@ -259,8 +270,8 @@ impl RenameDialogState {
     /// `rename(2)` (which under the executor's `Skip` default would be
     /// reported as a skipped step, i.e. visible noise in the operation
     /// manager for a request that meant nothing).
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.planning_in_progress {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
             return;
         }
 
@@ -296,37 +307,28 @@ impl RenameDialogState {
             return;
         };
 
-        self.planning_in_progress = true;
-
         let source = self.source.clone();
-        let rx = spawn_plan_and_enqueue(
-            &self.tokio_handle,
+        let work = prepare(
             // A rename *is* a move, as far as the queue's own vocabulary
             // goes (`JobKind` has no `Rename` variant, and `plan_move`
             // emits the very same `Step::Rename` for a same-device move) --
             // the operation manager labels this "Move", which is honest.
             JobKind::Move,
-            self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
             self.flat.clone().map(|flat| (flat, vec![source.clone()])),
             move |_fs| async move { plan_rename_in_place(&source, &new_name, PlanOptions::default()) },
         );
-        let workspace = self.workspace.clone();
-        let this_entity = cx.entity();
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await;
-            let _ = this_entity.update(cx, |this, cx| {
-                this.planning_in_progress = false;
-                cx.notify();
-            });
-            if report_job_outcome(outcome, &workspace, cx) {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.close_rename_dialog_deferred(cx);
-                });
-            }
-        })
-        .detach();
+        let start = JobStart {
+            tokio_handle: self.tokio_handle.clone(),
+            queue: self.queue.clone(),
+            workspace: self.workspace.clone(),
+            handover: Handover::new(),
+        };
+        let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
+            workspace.close_rename_dialog_deferred(cx)
+        };
+        start_job(self, start, work, started, window, cx);
     }
 }
 
@@ -336,6 +338,7 @@ impl Render for RenameDialogState {
         let suffix = self.extension.clone();
         div()
             .id("rename-dialog")
+            .relative()
             .key_context("RenameDialog")
             .flex()
             .flex_col()
@@ -367,7 +370,7 @@ impl Render for RenameDialogState {
                         )
                     }),
             )
-            .child(
+            .child(hint_or_preparing(
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
@@ -376,7 +379,11 @@ impl Render for RenameDialogState {
                             .to_string(),
                         None => "Enter to confirm, Esc to cancel.".to_string(),
                     }),
-            )
+                &self.planning,
+                "Preparing the rename\u{2026} (Esc cancels)",
+                tokens,
+            ))
+            .children(planning_cover(&self.planning))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
     }
 }
