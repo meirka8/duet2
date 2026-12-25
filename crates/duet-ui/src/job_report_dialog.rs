@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn error_path_falls_back_for_a_failure_with_no_path_at_all() {
-        let f = failure(None, ErrorKind::Fatal, "failed to journal JobStarted");
+        let f = failure(None, ErrorKind::Fatal, "couldn't write the job's record");
         assert_eq!(error_path(&f), "(no path)");
     }
 

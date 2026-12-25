@@ -77,7 +77,7 @@ use std::sync::Arc;
 
 use duet_ops::{ConflictResolver, JobKind, PlanOptions, QueueManager, plan_rename_in_place};
 use duet_types::VPath;
-use duet_widgets::input::{Escape, InputEvent, InputState, NameField};
+use duet_widgets::input::{Escape, InputEvent, InputState, NameField, focus_and_select};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -86,8 +86,7 @@ use gpui::{
 };
 
 use crate::dialog_job::{
-    Handover, JobStart, Planning, Plans, focus_at_end, hint_or_preparing, planning_cover, prepare,
-    start_job,
+    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
 };
 use crate::flat_source::FlatSource;
 use crate::workspace::{NoticeLevel, Workspace};
@@ -184,9 +183,9 @@ impl RenameDialogState {
         let (stem, extension) = split_stem_extension(&original_name);
         let stem_input = NameField::new(&stem, "New name", window, cx);
         let _subscriptions = vec![cx.subscribe_in(stem_input.state(), window, Self::on_stem_event)];
-        stem_input
-            .state()
-            .update(cx, |state, cx| focus_at_end(state, window, cx));
+        stem_input.state().update(cx, |state, cx| {
+            focus_and_select(state, usize::MAX, window, cx)
+        });
 
         Self {
             source,

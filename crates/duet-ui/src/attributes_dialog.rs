@@ -98,7 +98,7 @@ use std::time::Instant;
 
 use duet_ops::{ConflictResolver, JobKind, QueueManager, plan_attributes};
 use duet_types::{MetaPatch, Timestamp, VPath};
-use duet_widgets::input::{Escape, Input, InputEvent, InputState};
+use duet_widgets::input::{Escape, Input, InputEvent, InputState, focus_and_select};
 use duet_widgets::theme::TokenPalette;
 use gpui::{
     App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -322,13 +322,19 @@ impl AttributesDialogState {
             cx.subscribe_in(&accessed, window, Self::on_plain_field_event),
         ];
         // Focus goes on the octal field -- the one a user reaching for
-        // "chmod" is overwhelmingly likely to want. `InputState::focus`
+        // "chmod" is overwhelmingly likely to want. `focus_and_select`
         // rather than `dialog_job::focus_at_end`: unlike every pre-filled
         // field in the T-5.2.7 dialogs, a permission value is something
-        // the user *replaces* wholesale (`755`), not something they extend,
-        // and `Ctrl+A` (select-all, inside `InputState`'s own key context)
-        // is right there for doing so.
-        mode_octal.update(cx, |state, cx| state.focus(window, cx));
+        // the user *replaces* wholesale (`755`), not something they extend:
+        // it is selected. In the others the cursor is at the end.
+        for field in [&mode_symbolic, &modified, &accessed] {
+            field.update(cx, |state, cx| {
+                crate::dialog_job::focus_at_end(state, window, cx);
+            });
+        }
+        mode_octal.update(cx, |state, cx| {
+            focus_and_select(state, usize::MAX, window, cx);
+        });
 
         Self {
             targets,
