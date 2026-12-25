@@ -1205,36 +1205,6 @@ mod tests {
         }
     }
 
-    /// The large file takes minutes to read.
-    #[test]
-    fn a_full_search_leaves_the_files_being_read() {
-        let dir = tempfile::tempdir().unwrap();
-        write(&dir.path().join("a/large.txt"), b"");
-        let large = File::create(dir.path().join("a/large.txt")).unwrap();
-        large.set_len(1 << 40).unwrap();
-        for i in 0..100 {
-            write(&dir.path().join(format!("b/{i}.txt")), b"needle");
-        }
-        let compiled = SearchSpec {
-            roots: vec![dir.path().to_path_buf()],
-            content: Some(ContentSpec {
-                text: "needle".into(),
-                skip_binary: false,
-                ..ContentSpec::default()
-            }),
-            ..SearchSpec::default()
-        }
-        .compile()
-        .unwrap()
-        .with_limits(HitLimits {
-            count: 10,
-            ..HitLimits::DEFAULT
-        });
-        let end = run(compiled, Arc::new(|_| {}), Arc::default());
-        assert_eq!((end.hits, end.more), (10, true));
-        assert!(end.bytes < 1 << 40);
-    }
-
     #[test]
     fn cancelling_stops_the_walk_and_reports_it() {
         let dir = tempfile::tempdir().unwrap();

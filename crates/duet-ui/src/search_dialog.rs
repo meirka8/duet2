@@ -343,15 +343,20 @@ pub(crate) fn listing_label(spec: &SearchSpec) -> String {
 
 /// [`listing_label`] for a panel fed with what a search found on disk:
 /// `found` results, less the `left_out` ones in archives. It has no other
-/// place to say that there are `more`.
+/// place to say that there are `more`. That comes first: a tab cuts the end
+/// off.
 fn fed_label(label: &str, more: bool, found: usize, left_out: usize) -> String {
-    let (found, left) = (group_digits(found as u64), group_digits(left_out as u64));
-    match (more, left_out) {
-        (false, 0) => label.to_string(),
-        (true, 0) => format!("{label} (only the first {found})"),
-        (false, _) => format!("{label} (without {left} in archives)"),
-        (true, _) => format!("{label} (only the first {found}, without {left} in archives)"),
+    let mut fed = label.to_string();
+    if more {
+        fed = format!("first {} of {fed}", group_digits(found as u64));
     }
+    if left_out > 0 {
+        fed.push_str(&format!(
+            " (without {} in archives)",
+            group_digits(left_out as u64)
+        ));
+    }
+    fed
 }
 
 /// The notice for a panel fed without `count` results.
@@ -1932,11 +1937,11 @@ mod tests {
         let spec = build_spec(&fields("*.rs", "/x"), &o, Path::new("/"), None, 0).unwrap();
         assert_eq!(listing_label(&spec), "*.rs");
         assert_eq!(fed_label("*.rs", false, 1234, 0), "*.rs");
-        let cut = "*.rs (only the first 1,234)";
+        let cut = "first 1,234 of *.rs";
         assert_eq!(fed_label("*.rs", true, 1234, 0), cut);
         let without = "*.rs (without 12 in archives)";
         assert_eq!(fed_label("*.rs", false, 1234, 12), without);
-        let both = "*.rs (only the first 1,234, without 12 in archives)";
+        let both = "first 1,234 of *.rs (without 12 in archives)";
         assert_eq!(fed_label("*.rs", true, 1234, 12), both);
         let spec = build_spec(
             &SearchFields {

@@ -1142,6 +1142,86 @@ fn the_paths_of_inner_archives_count_as_found() {
     assert_eq!((end.hits, end.more), (1, false));
 }
 
+/// The outer archive's path is there once for all in it.
+#[test]
+fn hits_share_the_paths_of_outer_archives() {
+    let w = World::new();
+    let inner = zip(&[("1.txt", b"x")]);
+    w.put("a.zip", &zip(&[("b.zip", &inner), ("c.zip", &inner)]));
+    let found = w.search(w.spec("?.txt", None));
+    let outer = |hit: &SearchHit| {
+        let MountId::Nested { parent, .. } = hit.in_archive().unwrap().mount().clone() else {
+            panic!("{hit:?}")
+        };
+        let MountId::Nested { parent, .. } = parent.mount().clone() else {
+            panic!("{hit:?}")
+        };
+        parent
+    };
+    let [a, b] = &found.hits[..] else {
+        panic!("{:?}", found.names())
+    };
+    assert!(Arc::ptr_eq(&outer(a), &outer(b)));
+}
+
+/// Archives on disk with one hit each: their path is kept three times.
+#[test]
+fn the_paths_of_archives_on_disk_count_as_found() {
+    let w = World::new();
+    let folder = format!("{}/", "x".repeat(199)).repeat(17);
+    let archive = zip(&[("1.txt", b"x")]);
+    for n in 0..300 {
+        w.put(&format!("{folder}{n}.zip"), &archive);
+    }
+    let compiled = w.spec("?.txt", None).compile().unwrap();
+    let compiled = compiled.in_archives(w.archives()).with_limits(HitLimits {
+        bytes: 1_000_000,
+        ..HitLimits::DEFAULT
+    });
+    let end = run(compiled, Arc::new(|_| {}), Arc::default());
+    assert!(end.more && (70..100).contains(&end.hits), "{}", end.hits);
+}
+
+/// Of a file on disk that takes minutes to read. The others are held back
+/// until that has begun.
+#[test]
+fn a_full_search_leaves_the_files_being_read() {
+    let w = World::new();
+    let large = w.put("a/large.txt", b"");
+    let large = std::fs::File::options().write(true).open(large).unwrap();
+    large.set_len(1 << 40).unwrap();
+    for n in 0..5 {
+        w.put(&format!("b/{n}.txt"), b"needle");
+    }
+    let reading = Arc::new(AtomicBool::new(false));
+    let archives = w.archives_that({
+        let reading = reading.clone();
+        move |name| {
+            let begun = Instant::now();
+            while name != "large.txt" && !reading.load(Ordering::SeqCst) {
+                assert!(begun.elapsed() < Duration::from_secs(60));
+                std::thread::yield_now();
+            }
+            false
+        }
+    });
+    let mut spec = w.spec("*.txt", Some("needle"));
+    spec.content.as_mut().unwrap().skip_binary = false;
+    let compiled = spec.compile().unwrap().in_archives(archives);
+    let compiled = compiled.with_limits(HitLimits {
+        count: 1,
+        ..HitLimits::DEFAULT
+    });
+    let sink: SearchSink = Arc::new(move |event| {
+        if let SearchEvent::Progress(p) = event {
+            reading.fetch_or(p.bytes > 0, Ordering::SeqCst);
+        }
+    });
+    let end = run(compiled, sink, Arc::default());
+    assert_eq!((end.hits, end.more), (1, true));
+    assert!((1..1 << 40).contains(&end.bytes), "{}", end.bytes);
+}
+
 /// The archive does not answer, and enough is found elsewhere meanwhile.
 #[test]
 fn a_full_search_does_not_wait_for_an_archive() {
