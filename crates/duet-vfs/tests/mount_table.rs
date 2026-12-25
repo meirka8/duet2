@@ -1693,6 +1693,8 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
     // The newest version stored *and* retired, and the lock writers take.
     let settled = Arc::new(AtomicUsize::new(0));
     let writer = Arc::new(tokio::sync::Mutex::new(0u64));
+    // How many versions somebody began to store, and how many are stored.
+    let puts = Arc::new([const { AtomicUsize::new(0) }; 2]);
 
     let shown = async |lease: &MountLease, p: &VPath| -> usize {
         let text = read(lease.fs().as_ref(), p).await;
@@ -1701,7 +1703,7 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
     let mut tasks = Vec::new();
     for t in 0..TASKS {
         let (w, outer, inner) = (w.clone(), outer.clone(), inner.clone());
-        let (settled, writer) = (settled.clone(), writer.clone());
+        let (settled, writer, puts) = (settled.clone(), writer.clone(), puts.clone());
         tasks.push(tokio::spawn(async move {
             let mut rng = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t + 1) | 1;
             let mut held: Option<(VPath, MountLease, usize)> = None;
@@ -1714,7 +1716,9 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
                     0 => {
                         let mut n = writer.lock().await;
                         *n += 1;
+                        puts[0].fetch_add(1, Ordering::SeqCst);
                         w.remote.put("/o.zip", &version(*n));
+                        puts[1].fetch_add(1, Ordering::SeqCst);
                         w.table.retire(outer.mount());
                         settled.store(*n as usize, Ordering::SeqCst);
                     }
@@ -1733,7 +1737,18 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
                     5 => held = None,
                     _ => {
                         let at_least = settled.load(Ordering::SeqCst);
-                        let lease = w.table.mount(p.mount(), "tab").await.unwrap();
+                        // Written while it was copied: once more.
+                        let lease = loop {
+                            let stored = puts[1].load(Ordering::SeqCst);
+                            match w.table.mount(p.mount(), "tab").await {
+                                Ok(lease) => break lease,
+                                Err(e) => {
+                                    assert_eq!(e.kind(), ErrorKind::Retryable, "{e}");
+                                    let begun = puts[0].load(Ordering::SeqCst);
+                                    assert!(begun > stored, "nobody wrote: {e}");
+                                }
+                            }
+                        };
                         let got = shown(&lease, p).await;
                         assert!(got >= at_least, "version {got} after {at_least} settled");
                         held = Some((p.clone(), lease, got));
@@ -1761,6 +1776,138 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
     assert_eq!(w.table.cached_indexes(), 0);
     w.table.reap();
     assert_eq!(w.table.spill_bytes(), 0);
+}
+
+/// Replaces the container while it is parsed.
+struct Overtaken(Arc<ToyProvider>, MemFs);
+
+#[async_trait]
+impl TypedProvider for Overtaken {
+    type Index = Members;
+
+    fn scheme(&self) -> &'static str {
+        "zip"
+    }
+
+    async fn open_index(&self, src: &MountSource) -> Result<Arc<Members>> {
+        let index = TypedProvider::open_index(self.0.as_ref(), src).await?;
+        self.1.put("/a.zip", &toy(&[("f", b"something longer")]));
+        Ok(index)
+    }
+
+    fn hidden_members(&self, _: &Members) -> u64 {
+        0
+    }
+
+    fn index_bytes(&self, _: &Members) -> u64 {
+        0
+    }
+
+    fn index_confidential(&self, _: &Members) -> bool {
+        false
+    }
+
+    fn instantiate(&self, src: MountSource, members: Arc<Members>) -> Result<Arc<dyn FileSystem>> {
+        TypedProvider::instantiate(self.0.as_ref(), src, members)
+    }
+}
+
+/// An archive that did not hold still while it was opened: a copy of it is
+/// not used. One read in place can be looked at (its members fail to open if
+/// they changed), but its stamp has no ctime, so that it is never the `Same`
+/// later, its index is not kept, and no job reads from it.
+#[tokio::test]
+async fn a_container_changed_while_it_was_opened_is_vouched_for_by_nobody() {
+    use duet_types::{ContainerMatch, Timestamp};
+    type Ctime = fn(u64) -> Timestamp;
+    // Which looks find another one. The first two are before the copy, three
+    // in the open for it, and one after it; without a copy the third is
+    // after the parse.
+    let still: Ctime = |_| Timestamp::new(5, 0);
+    let other_opened: Ctime = |n| Timestamp::new(5, u32::from((2..=4).contains(&n)));
+    let while_copied: Ctime = |n| Timestamp::new(5, u32::from(n == 5));
+    let while_parsed: Ctime = |n| Timestamp::new(5, u32::from(n == 2));
+    let (copied, in_place) = (Caps::empty(), MemFs::DEFAULT_CAPS);
+    for (what, caps, ctime, overtaken) in [
+        ("at rest", copied, still, false),
+        ("at rest, in place", in_place, still, false),
+        // The copy stays what it is.
+        ("replaced after it was copied", copied, still, true),
+        ("replaced while it was parsed", in_place, still, true),
+        ("written while it was parsed", in_place, while_parsed, false),
+        (
+            "written while it was parsed, shown",
+            in_place,
+            while_parsed,
+            false,
+        ),
+        (
+            "parsed, asked for again, shown",
+            in_place,
+            while_parsed,
+            false,
+        ),
+        ("another file copied", copied, other_opened, false),
+        ("written while it was copied", copied, while_copied, false),
+    ] {
+        let remote = MemFs::new().with_caps(caps).with_ctime(ctime);
+        let w = world_with(|_| {}, remote);
+        w.remote.put("/a.zip", &toy(&[("f", b"one")]));
+        if overtaken {
+            let p = Overtaken(w.zip.clone(), w.remote.clone());
+            w.table.register_provider(Arc::new(p)).unwrap();
+        }
+        let id = vp("zip:sftp://host/a.zip!/f");
+        let opened = w.table.mount(id.mount(), "job").await;
+        if what.contains("copied") && !overtaken {
+            let e = opened.map(|_| ()).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Retryable, "{what}");
+            assert!(e.message().contains("open it again"), "{what}: {e}");
+            assert_eq!(w.table.live(), [], "{what}");
+            w.table.mount(id.mount(), "tab").await.unwrap();
+            continue;
+        }
+        let lease = opened.unwrap();
+        let stamp = lease.container().unwrap();
+        let settled = !what.contains("parsed");
+        let (changed, found) = match settled {
+            true => (Some(Timestamp::new(5, 0)), ContainerMatch::Same),
+            false => (None, ContainerMatch::Perhaps),
+        };
+        assert_eq!(stamp.changed, changed, "{what}");
+        assert_eq!(stamp.compare(&stamp), found, "{what}");
+        assert_eq!(read(lease.fs().as_ref(), &id).await, b"one", "{what}");
+        let vfs = Vfs::new(w.table.clone());
+        let shown = what.ends_with("shown").then(|| lease.clone());
+        let pinned = vfs.pinned([lease]).await;
+        if settled {
+            drop(pinned.unwrap());
+        } else {
+            let e = pinned.map(|_| ()).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Fatal, "{what}");
+            assert!(e.message().contains("kept changing"), "{what}: {e}");
+        }
+        if let Some(shown) = shown {
+            // The file is as it was found, but this mount is not to be had.
+            // Only who asks for it has it read again.
+            assert!(w.table.is_current(&shown).await.unwrap());
+            assert!(w.table.refresh(&shown).await.unwrap());
+            if what.contains("asked") {
+                assert!(!w.table.refresh_asked(&shown).await.unwrap());
+                let anew = w.table.mount(id.mount(), "tab").await.unwrap();
+                assert!(w.table.refresh_asked(&anew).await.unwrap());
+                vfs.pinned([anew]).await.unwrap();
+                // One that shows the retired mount does not disturb it.
+                assert!(!w.table.refresh_asked(&shown).await.unwrap());
+                continue;
+            }
+            let options = MountOptions::default();
+            let pinned = vfs.pin([id.mount()], "job", options).await.unwrap();
+            assert!(pinned.pins()[0].container().unwrap().changed.is_some());
+            continue;
+        }
+        assert_eq!(w.table.cached_indexes(), usize::from(settled), "{what}");
+    }
 }
 
 // ------------------------------------------------------------ path display

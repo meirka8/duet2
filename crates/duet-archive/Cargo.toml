@@ -121,6 +121,10 @@ name = "tar"
 required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]
 
 [[test]]
+name = "pinned"
+required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd", "sevenz", "cab"]
+
+[[test]]
 name = "browse"
 required-features = ["sevenz"]
 

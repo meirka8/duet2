@@ -255,11 +255,23 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
         // spill copy is private and never rewritten.
         let mut drifts = false;
         let mut identity = None;
+        let mut checked = src.clone();
         if !src.spilled {
             let meta = src.fs.stat(&src.path, true).await?;
             drifts = ctime_drifts(src.fs.as_ref(), &src.path, &meta).await?;
-            identity = Some(ContainerIdentity::of(&meta));
+            let found = ContainerIdentity::of(&meta);
+            identity = Some(found);
+            checked.fs = Arc::new(VerifyingFs {
+                inner: src.fs.clone(),
+                path: src.path.clone(),
+                identity: ContainerIdentity {
+                    changed: found.changed.filter(|_| !drifts),
+                    ..found
+                },
+                shown: shown.clone(),
+            });
         }
+        let src = &checked;
         let mut builder = IndexBuilder::new(self.limits, self.format.name_options(), src.size)
             .for_background(src.options.background);
         match self.format.parse_mode() {
