@@ -7,8 +7,8 @@
 //! `rayon` thread pool sharing the read-only directory fd (safe: the
 //! `stat` family does not mutate fd state, so concurrent calls against the
 //! same `BorrowedFd` from multiple threads are sound). `AT_STATX_DONT_SYNC`
-//! skips forcing a synced view — irrelevant/free on local disks, and this
-//! backend is local-only.
+//! skips forcing a synced view — irrelevant/free on local disks; see
+//! [`sync_as_needed`] for FUSE drives.
 //!
 //! Thread pool sizing follows S-4 §2.3's measured scaling curve: 12-16
 //! threads captures essentially all the achievable win on this hardware
@@ -83,6 +83,18 @@ fn fields_to_mask(fields: ListFields) -> StatxFlags {
         mask |= StatxFlags::INO;
     }
     mask
+}
+
+/// `AT_STATX_DONT_SYNC`, unless an inode number is asked for. Until
+/// somebody has asked the driver, the kernel gives the top folder of a FUSE
+/// drive the number 1; `fstat`, which the job guard compares with, asks (5 on
+/// ntfs-3g), and the folder would count as replaced.
+fn sync_as_needed(mask: StatxFlags) -> AtFlags {
+    if mask.contains(StatxFlags::INO) {
+        AtFlags::empty()
+    } else {
+        AtFlags::STATX_DONT_SYNC
+    }
 }
 
 fn mode_to_kind(stx_mode: u16) -> EntryKind {
@@ -164,7 +176,7 @@ pub fn batch_stat(
     }
     guard::assert_not_ui_thread();
     let mask = fields_to_mask(fields);
-    let at_flags = AtFlags::STATX_DONT_SYNC
+    let at_flags = sync_as_needed(mask)
         | if follow_symlinks {
             AtFlags::empty()
         } else {
@@ -205,7 +217,7 @@ pub fn stat_one(
 ) -> Result<Metadata, Errno> {
     guard::assert_not_ui_thread();
     let mask = fields_to_mask(fields);
-    let at_flags = AtFlags::STATX_DONT_SYNC
+    let at_flags = sync_as_needed(mask)
         | if follow_symlinks {
             AtFlags::empty()
         } else {
@@ -267,7 +279,7 @@ pub fn rename_source(
     let st = fs::statx(
         dir_fd.as_fd(),
         name,
-        AtFlags::STATX_DONT_SYNC | AtFlags::SYMLINK_NOFOLLOW,
+        AtFlags::SYMLINK_NOFOLLOW,
         fs::StatxFlags::INO
             | fs::StatxFlags::TYPE
             | fs::StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE),

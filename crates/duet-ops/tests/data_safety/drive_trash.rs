@@ -136,7 +136,10 @@ pub fn interrupted(kind: JobKind, plan: Plan) -> RecoveryReport {
 pub fn assert_waits_for_the_drive(report: &RecoveryReport) {
     let resumed = block_on(duet_ops::prepare_resume(&LocalFs, report));
     assert!(
-        matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
+        matches!(
+            resumed,
+            Err(duet_ops::ResumeError::Away { .. } | duet_ops::ResumeError::NeverAgain { .. })
+        ),
         "{resumed:?}"
     );
 }

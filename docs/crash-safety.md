@@ -450,7 +450,11 @@ where it now does:
   one counts as the same only with the same inode number *and* the same
   time of birth (`JobRoot::born`), which no program can set. Where that is
   not known (a journal from before the field, a filesystem without birth
-  times, the root folder of a FAT drive) the resume is refused.
+  times, the root folder of a FAT drive) the resume is refused. On FAT and
+  exFAT that is for good once the drive was taken out
+  (`ResumeError::NeverAgain`). A discard is not held up by it: it touches
+  nothing in such a folder and names the partial that may be left
+  (`Discarded::partials`).
 - **Resuming replaces nothing that is there when it looks.** A step the
   journal has a record of is run again only when nothing is at its
   destination, or exactly what the step makes. Anything else stays, and so does the source, whatever the job's

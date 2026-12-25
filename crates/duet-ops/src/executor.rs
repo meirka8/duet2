@@ -1040,7 +1040,8 @@ async fn replace_turn<'a>(ctx: &'a ExecutorContext, dest: &VPath) -> Result<Turn
     }
 }
 
-/// Whether replaces on device `dev` take entry turns ([`replace_turn`]).
+/// Whether replaces on device `dev` take entry turns ([`replace_turn`]). Only
+/// where an entry's number is its own and stays the same.
 ///
 /// Asked of `dest`'s folder, never of `dest` (a symlink there would answer
 /// for the filesystem it points into), and only when the folder is on
@@ -1236,12 +1237,12 @@ async fn land(ctx: &ExecutorContext, step_index: u32, alt: &VPath) -> Result<()>
 enum Look {
     /// One entry, or two links to one file.
     Same,
-    /// Two numbers. Where a driver gives every name its own, that can be one
-    /// entry all the same.
+    /// Two numbers. Where a driver gives every name its own, or one was
+    /// changed in between, that can be one entry all the same.
     Apart,
-    /// One of the two is not there.
+    /// The second is not there.
     Gone,
-    /// There are none, or they never held still.
+    /// There are none.
     Unknown,
 }
 
@@ -1249,37 +1250,22 @@ enum Look {
 /// just probed (`a_inode`).
 ///
 /// FAT and exFAT give an entry another number when it is loaded again, which
-/// can happen between two probes. So two numbers are two entries only if `a`
-/// has the same one after `b` was asked: it was then loaded all along, and
-/// under either name would have answered the same.
+/// can happen between two probes: [`Look::Apart`] is not certain there
+/// either.
 async fn compare_numbers(
     ctx: &ExecutorContext,
-    a: &VPath,
     a_inode: Option<(u64, u64)>,
     b: &VPath,
 ) -> Result<Look> {
-    let mut a_inode = a_inode;
-    for _ in 0..IDENTITY_TRIES {
-        if a_inode.is_none() {
-            return Ok(Look::Unknown);
-        }
-        match ctx.fs.entry_identity(b).await {
-            Ok(id) if inode_of(&id) == a_inode => return Ok(Look::Same),
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Look::Gone),
-            Err(e) => return Err(e),
-        }
-        let now = match ctx.fs.entry_identity(a).await {
-            Ok(id) => inode_of(&id),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Look::Gone),
-            Err(e) => return Err(e),
-        };
-        if now == a_inode {
-            return Ok(Look::Apart);
-        }
-        a_inode = now;
+    if a_inode.is_none() {
+        return Ok(Look::Unknown);
     }
-    Ok(Look::Unknown)
+    match ctx.fs.entry_identity(b).await {
+        Ok(id) if inode_of(&id) == a_inode => Ok(Look::Same),
+        Ok(_) => Ok(Look::Apart),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Look::Gone),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether the entry at `candidate` is the one at `dest`, whose inode the
@@ -1287,8 +1273,9 @@ async fn compare_numbers(
 /// moment ([`compare_numbers`]). `candidate` is under the same key
 /// ([`own_key`]), so it counts as the same unless it is certainly another:
 /// "not the same" lets an overwrite replace what may be the only copy of an
-/// item already moved. Two numbers are not enough for that, since a driver
-/// (sshfs) may give every name its own: both names have to be listed.
+/// item already moved. Two numbers are not enough for that
+/// ([`Look::Apart`]) except where a number is an entry's own for as long as
+/// it exists ([`entry_turns_on`]): elsewhere both names have to be listed.
 async fn same_entry(
     ctx: &ExecutorContext,
     dest: &VPath,
@@ -1298,10 +1285,16 @@ async fn same_entry(
     if candidate == dest {
         return Ok(true);
     }
-    match compare_numbers(ctx, dest, dest_inode, candidate).await? {
+    match compare_numbers(ctx, dest_inode, candidate).await? {
         Look::Same | Look::Unknown => Ok(true),
         Look::Gone => Ok(false),
-        Look::Apart => Ok(!both_listed(ctx, dest, candidate).await),
+        Look::Apart => {
+            let own = match dest_inode {
+                Some((dev, _)) => entry_turns_on(ctx, dest, dev).await,
+                None => false,
+            };
+            Ok(!own && !both_listed(ctx, dest, candidate).await)
+        }
     }
 }
 
@@ -1325,10 +1318,6 @@ async fn both_listed(ctx: &ExecutorContext, a: &VPath, b: &VPath) -> bool {
     };
     listed(ctx, &[&a, &b]).await == Some(vec![true, true])
 }
-
-/// How often [`compare_numbers`] asks again because the number of an entry
-/// changed while it compared two.
-const IDENTITY_TRIES: usize = 16;
 
 /// `Some(path)` when the entry occupying `dest` is this job's own output,
 /// with the path it was written under. Called only on a conflict, before
@@ -4073,7 +4062,7 @@ async fn one_file(ctx: &ExecutorContext, a: &VPath, b: &VPath) -> bool {
     let Ok(id) = ctx.fs.entry_identity(a).await else {
         return false;
     };
-    let look = compare_numbers(ctx, a, inode_of(&id), b).await;
+    let look = compare_numbers(ctx, inode_of(&id), b).await;
     id.is_dir != Some(true) && matches!(look, Ok(Look::Same))
 }
 
@@ -4121,13 +4110,18 @@ async fn nothing_happened(
 /// behind FUSE the kernel remembers it for each name, one of them perhaps
 /// from before the second link, and NTFS counts a short DOS name as a link.
 async fn listed(ctx: &ExecutorContext, paths: &[&VPath]) -> Option<Vec<bool>> {
-    let mut found = Vec::new();
+    let mut found: Vec<VPath> = Vec::new();
+    let mut read: Vec<VPath> = Vec::new();
     for path in paths {
-        let (dir, name) = (path.parent()?, path.inner().file_name()?);
-        let here = crate::recovery::siblings(&*ctx.fs, &dir, |n| n == name).await;
-        found.push(!here.ok()?.is_empty());
+        let dir = path.parent()?;
+        if !read.contains(&dir) {
+            let names: Vec<_> = paths.iter().filter_map(|p| p.inner().file_name()).collect();
+            let here = crate::recovery::siblings(&*ctx.fs, &dir, |n| names.contains(&n)).await;
+            found.extend(here.ok()?);
+            read.push(dir);
+        }
     }
-    Some(found)
+    Some(paths.iter().map(|path| found.contains(path)).collect())
 }
 
 fn skip_attempt(dest: &VPath, reason: &str) -> StepAttempt {
@@ -11230,6 +11224,10 @@ mod tests {
         fail_partial_sync: bool,
         fail_dir_sync: bool,
         fail_commit: bool,
+        /// Numbers are known to be an entry's own (`false`: not known).
+        own_numbers: bool,
+        /// How often a folder was read.
+        listings: Arc<AtomicU64>,
     }
 
     impl FaultFs {
@@ -11239,6 +11237,8 @@ mod tests {
                 fail_partial_sync: false,
                 fail_dir_sync: false,
                 fail_commit: false,
+                own_numbers: false,
+                listings: Arc::default(),
             }
         }
     }
@@ -11299,6 +11299,7 @@ mod tests {
             p: &VPath,
             opts: duet_vfs::ListOpts,
         ) -> futures_util::stream::BoxStream<'_, Result<Vec<duet_vfs::DirEntry>>> {
+            self.listings.fetch_add(1, Ordering::SeqCst);
             LocalFs.read_dir(p, opts)
         }
         async fn stat(&self, p: &VPath, follow: bool) -> Result<duet_types::Metadata> {
@@ -11356,6 +11357,9 @@ mod tests {
                 return Ok(duet_vfs::CopyOutcome::Unsupported);
             }
             LocalFs.server_side_copy(from, to, on_progress).await
+        }
+        async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+            self.own_numbers && LocalFs.exchange_replace_supported(p).await
         }
         async fn sync(&self, p: &VPath) -> Result<()> {
             let is_dir = p == &vpath_for(&self.dest_dir);
@@ -11438,6 +11442,62 @@ mod tests {
             dest: vpath_for(&dst.join("big.bin")),
             size: SIZE as u64,
             conflict: None,
+        }
+    }
+
+    /// Two numbers are two entries on a filesystem known for that, and no
+    /// folder is read for it: with thousands of names that differ only in
+    /// case that took minutes, and in one that cannot be listed the second of
+    /// two was refused. Anywhere else the names decide.
+    #[tokio::test]
+    async fn a_folder_is_read_only_where_numbers_can_deceive() {
+        let (dst, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let at = |name: &str| vpath_for(&dst.path().join(name));
+        for name in ["README", "readme"] {
+            std::fs::write(dst.path().join(name), b"").unwrap();
+        }
+        if !LocalFs
+            .exchange_replace_supported(&vpath_for(dst.path()))
+            .await
+        {
+            eprintln!("skipped: not one of the filesystems known for their numbers");
+            return;
+        }
+        for (own_numbers, readings) in [(true, 0), (false, 1)] {
+            let mut fs = FaultFs::new(dst.path());
+            fs.own_numbers = own_numbers;
+            let read = Arc::clone(&fs.listings);
+            let (ctx, _) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, false);
+            let id = LocalFs.entry_identity(&at("README")).await.unwrap();
+            let same = same_entry(&ctx, &at("README"), inode_of(&id), &at("readme")).await;
+            assert!(!same.unwrap());
+            assert_eq!(read.load(Ordering::SeqCst), readings);
+        }
+    }
+
+    /// Two names in one folder are looked for in one reading of it, each
+    /// only as it is written there.
+    #[tokio::test]
+    async fn two_names_in_one_folder_are_looked_for_in_one_reading() {
+        let (dst, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        for name in ["a.txt", "sub"] {
+            std::fs::create_dir(dst.path().join(name)).unwrap();
+        }
+        std::fs::write(dst.path().join("sub/A.txt"), b"").unwrap();
+        let fs = FaultFs::new(dst.path());
+        let read = Arc::clone(&fs.listings);
+        let (ctx, _) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, false);
+        let at = |name: &str| vpath_for(&dst.path().join(name));
+        for (one, two, expected, readings) in [
+            ("a.txt", "A.txt", [true, false], 1),
+            ("sub", "a.txt", [true, true], 1),
+            // In one of the two folders only.
+            ("A.txt", "sub/A.txt", [false, true], 2),
+        ] {
+            read.store(0, Ordering::SeqCst);
+            let found = listed(&ctx, &[&at(one), &at(two)]).await;
+            assert_eq!(found.as_deref(), Some(&expected[..]), "{one} {two}");
+            assert_eq!(read.load(Ordering::SeqCst), readings, "{one} {two}");
         }
     }
 

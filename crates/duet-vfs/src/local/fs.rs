@@ -562,7 +562,9 @@ impl FileSystem for Confined {
         let Ok(at) = self.roots.resolve(p) else {
             return false;
         };
-        let Ok(fd) = open_for_sync(&at, p, "openat(statfs)") else {
+        // `O_PATH`: also a folder the user may write to and not list.
+        let flags = rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC;
+        let Ok(fd) = rustix::fs::openat(at.dirfd(), at.name(), flags, RustixMode::empty()) else {
             return false;
         };
         let Ok(statfs) = rustix::fs::fstatfs(&fd) else {

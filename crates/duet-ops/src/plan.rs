@@ -618,6 +618,12 @@ mod tests {
         assert_eq!(told.dev.zip(told.ino), plan.roots[0].identity);
         assert!(told.born.is_some(), "a filesystem with times of birth");
         assert_eq!(told.born, plan.roots[0].born);
+        // The ids of mounts start again at every boot.
+        let mount = plan.roots[0].mount.as_mut().expect("a mount id");
+        assert_eq!(told.mount, Some(mount.id));
+        mount.boot.push('x');
+        let told = plan.confine_roots()[0].identity.unwrap();
+        assert_eq!(told.mount, Some(super::NO_MOUNT));
     }
 
     /// A flat listing's folder replaces the source roots inside it (whole

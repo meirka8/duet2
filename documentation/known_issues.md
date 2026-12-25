@@ -726,9 +726,9 @@ keeps its source. What is left:
   job is refused and nothing is changed. What remains:
   - A stick that was taken out, or only mounted again, since the job was
     planned is refused, also when it is the same one: a waiting or paused
-    job, "Re-run failed", a resume, and removing a partial file by
-    "Discard". The files have to be copied or moved anew; an interrupted job
-    stays in the list. This goes for jobs in the drive's top folder too.
+    job, "Re-run failed" and a resume. The files have to be copied or moved
+    anew. An interrupted job can be discarded; a partial file it left is then
+    not removed, but named. This goes for jobs in the drive's top folder too.
     Duet does not look at a drive's own id (volume ID) yet, which could tell.
   - A job in the journal of an older Duet has no mount recorded and is
     refused on such a drive.
@@ -736,7 +736,9 @@ keeps its source. What is left:
     There a folder that has another number when the job starts is always
     refused (after a wait in the queue with little memory free, say, or on a
     resume), and a job in a drive's *top* folder does not notice another
-    stick in its place, unless it had already started.
+    stick in its place, unless it had already started: a delete, a copy with
+    "overwrite", "Re-run failed" and a resume then act on that other stick
+    (seen on 6.6). Only the drive's volume ID could tell.
   - A folder without a known time of birth (dated 1980-01-01 by a camera, or
     `mount -t msdos`) is refused once it has another number at the start.
   - FAT and exFAT keep that time to 10 ms. Two folders made by one program
@@ -746,6 +748,9 @@ keeps its source. What is left:
     every copy into it does (measured on Linux 6.6, 6.12 and 6.18). If the
     folder also got another number since the job was planned, the job is
     refused ("the drive does not say whether ...").
+  - On exFAT a folder with the same number on the same mount is taken for the
+    job's whatever its time of birth, which changes by itself there. Another
+    folder can only have that number if the kernel gave it out again.
   - A job that gets no watch (the user's inotify limit) compares its folders
     like that for every item, and can stop half way on exFAT.
 - **Drives where every name has its own number and case does not count**
@@ -1039,8 +1044,8 @@ interrupted job had begun or finished
   times, and the root folder of a FAT drive give nothing to recognise it
   by: the resume is refused, nothing is changed, and the job stays in the
   list until the drive has its old number again or the job is discarded
-  (the files are then copied or moved anew). If the job left a partial file
-  there, discarding it is refused as well, and it is offered at every start.
+  (the files are then copied or moved anew). Discarding it does not touch
+  what is in that folder: it names the partial file that may be left there.
 - **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs
   rollback or a block-level clone at the same path can look like the same
   folder. A move compares every source with its copy before removing it, so

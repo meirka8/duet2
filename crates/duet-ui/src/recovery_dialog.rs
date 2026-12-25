@@ -757,20 +757,38 @@ fn left_behind(discarded: &Discarded) -> Option<String> {
              start with “.duet-partial-” may be left there."
         )
     });
-    match (left, unseen) {
-        (Some(left), Some(unseen)) => Some(format!("{left} {unseen}")),
-        (left, unseen) => left.or(unseen),
+    let partials = named(&discarded.partials).map(|files| {
+        format!(
+            "The job was discarded, but Duet can't tell whether its folder is still the one it \
+             was working in, so it removed nothing there. A partial file may be left: {files}."
+        )
+    });
+    let told: Vec<String> = [left, unseen, partials].into_iter().flatten().collect();
+    (!told.is_empty()).then(|| told.join(" "))
+}
+
+fn folder_in(role: AnchorRole) -> &'static str {
+    match role {
+        AnchorRole::Destination => "The destination folder",
+        AnchorRole::Source => "The folder the files come from",
     }
 }
 
 /// What the user is told when a resume was refused and nothing was run.
 fn not_resumed(error: &ResumeError) -> String {
     match error {
+        ResumeError::NeverAgain { role, error } => {
+            let at = error.path().map(path_str).unwrap_or_default();
+            format!(
+                "Duet can't tell whether {} ({at}) is still the one this job was working in: FAT \
+                 and exFAT drives don't say once they were taken out or the computer was \
+                 restarted. The job can't be resumed: discard it, then start the operation \
+                 again. Nothing was changed.",
+                folder_in(*role).to_lowercase(),
+            )
+        }
         ResumeError::Away { role, error } => {
-            let folder = match role {
-                AnchorRole::Destination => "The destination folder",
-                AnchorRole::Source => "The folder the files come from",
-            };
+            let folder = folder_in(*role);
             format!(
                 "{folder} isn't there or isn't the same one ({error}). Is the drive connected? \
                  Nothing was changed; you can resume later."
@@ -826,6 +844,30 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_job_that_can_never_be_resumed_is_not_put_off() {
+        let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
+            .with_path(vpath("/mnt/stick/dst"));
+        let text = not_resumed(&ResumeError::NeverAgain {
+            role: AnchorRole::Destination,
+            error: Box::new(error),
+        });
+        assert!(text.contains("can't be resumed: discard it"), "{text}");
+        assert!(text.contains("the destination folder (/mnt/stick/dst)"));
+        assert!(!text.contains("later") && !text.contains("connected?"));
+    }
+
+    #[test]
+    fn a_partial_file_that_may_be_left_is_named() {
+        let discarded = Discarded {
+            partials: vec![vpath("/mnt/stick/.duet-partial-1-a")],
+            ..Discarded::default()
+        };
+        let text = left_behind(&discarded).unwrap();
+        assert!(text.contains("/mnt/stick/.duet-partial-1-a"), "{text}");
+        assert!(left_behind(&Discarded::default()).is_none());
     }
 
     fn create_dir(path: &str) -> Step {

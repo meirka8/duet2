@@ -366,6 +366,67 @@ fn ntfs_3g_every_kind_of_job_works() {
     crate::drive_trash::run_hostile_trash(&fs.mnt);
 }
 
+/// The first thing done on a freshly mounted ntfs-3g drive is a copy into its
+/// top folder, or a move out of it. That folder has another inode number until
+/// somebody asks the driver, so nothing may look at the drive before the job;
+/// with an owner given at mounting, the kernel would do so itself.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn ntfs_3g_a_job_in_the_top_folder_right_after_mounting() {
+    if !installed("ntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: ntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let world = World::new();
+    let here = world.root.join("here");
+    write_file(&here.join("dir/file"), b"mine");
+    let mount = || {
+        let scratch = scratch();
+        let (image, mnt) = (scratch.path().join("fs.img"), scratch.path().join("mnt"));
+        let (image, at) = (image.to_str().unwrap(), mnt.to_str().unwrap());
+        device(&["ntfs-up", image, at, "64", "no-owner"]);
+        LoopFs {
+            _scratch: scratch,
+            mnt,
+        }
+    };
+    let (options, cancel) = (PlanOptions::default, CancelToken::new());
+    let run = |fs: &LoopFs, moving: bool, from: &Path, to: &Path| {
+        let (sources, to) = ([vp(from)], vp(to));
+        let (kind, plan) = if moving {
+            let plan = block_on(plan_move(&LocalFs, &sources, &to, options(), &cancel));
+            (JobKind::Move, plan)
+        } else {
+            let plan = block_on(plan_copy(&LocalFs, &sources, &to, options(), &cancel));
+            (JobKind::Copy, plan)
+        };
+        let state = World::new();
+        let report = crate::harness::run_job(
+            Backend::Local.fs(),
+            &state.state,
+            JOB,
+            kind,
+            plan.unwrap(),
+            8,
+        );
+        assert!(
+            report.errors.is_empty(),
+            "{:?}: {:?}",
+            fs.mnt,
+            report.errors
+        );
+    };
+
+    let fs = mount();
+    run(&fs, false, &here.join("dir"), &fs.mnt);
+    assert_eq!(std::fs::read(fs.mnt.join("dir/file")).unwrap(), b"mine");
+    let fs = mount();
+    run(&fs, true, &here.join("dir"), &fs.mnt);
+    assert_eq!(std::fs::read(fs.mnt.join("dir/file")).unwrap(), b"mine");
+    run(&fs, true, &fs.mnt.join("dir"), &here);
+    assert_eq!(std::fs::read(here.join("dir/file")).unwrap(), b"mine");
+}
+
 /// The trash of a drive that is pulled out before the job got to it, with the
 /// file in the drive's top folder, which then is the job's only folder: a
 /// resume waits, also when the mount point is gone as well.
@@ -921,9 +982,28 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                 let plan = serde_json::from_str(&text).unwrap();
                 let report = crate::drive_trash::interrupted(*kind, plan);
                 let resumed = block_on(prepare_resume(&LocalFs, &report));
-                assert!(resumed.is_err(), "{kind:?}: {resumed:?}");
-                let _ = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report));
+                assert!(
+                    matches!(resumed, Err(duet_ops::ResumeError::NeverAgain { .. })),
+                    "{kind:?}: {resumed:?}"
+                );
+                block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
                 untouched("resumed or discarded");
+                // One that had left a partial file: somebody else's may have
+                // that name here. The job is given up all the same.
+                let is_copy = |step: &Step| matches!(step, Step::CopyFile { .. });
+                if let (JobKind::Copy, Some(copy)) =
+                    (kind, report.plan.steps.iter().position(is_copy))
+                {
+                    let name = ".duet-partial-1-DSC1.JPG";
+                    let mut report = report.clone();
+                    report.orphaned_partials = vec![(copy as u32, name.to_string())];
+                    std::fs::write(folder.join(name), b"theirs").unwrap();
+                    let discarded =
+                        block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
+                    assert_eq!(discarded.partials, [vp(&folder.join(name))]);
+                    assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"theirs");
+                    std::fs::remove_file(folder.join(name)).unwrap();
+                }
             }
             let e = block_on(waiting.remove(&vp(&photo), duet_vfs::RemoveKind::File)).unwrap_err();
             assert_eq!(e.kind(), duet_types::ErrorKind::Fatal, "{e}");

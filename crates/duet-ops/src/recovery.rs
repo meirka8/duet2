@@ -71,6 +71,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
+use duet_vfs::local::NeverKnownAgain;
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
 use tokio::io::AsyncReadExt;
@@ -128,15 +129,35 @@ pub enum ResumeError {
         role: AnchorRole,
         error: Box<VfsError>,
     },
+    /// Such a folder is on a FAT or exFAT drive that was taken out or mounted
+    /// again since: nothing there will ever say that it is the one it was, so
+    /// the job can only be discarded. Nothing was touched.
+    NeverAgain {
+        role: AnchorRole,
+        error: Box<VfsError>,
+    },
     /// An orphaned partial could not be removed
     /// ([`discard_orphaned_partials`]). No step was run.
     Partial(Box<VfsError>),
 }
 
+impl ResumeError {
+    /// `error`: why the folder in this role is not to be used.
+    fn of(role: AnchorRole, error: Box<VfsError>) -> ResumeError {
+        use std::error::Error;
+        match error.source() {
+            Some(why) if why.is::<NeverKnownAgain>() => ResumeError::NeverAgain { role, error },
+            _ => ResumeError::Away { role, error },
+        }
+    }
+}
+
 impl std::fmt::Display for ResumeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ResumeError::Away { error, .. } | ResumeError::Partial(error) => error.fmt(f),
+            ResumeError::Away { error, .. }
+            | ResumeError::NeverAgain { error, .. }
+            | ResumeError::Partial(error) => error.fmt(f),
         }
     }
 }
@@ -175,7 +196,7 @@ pub async fn prepare_resume(
     roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
     // What a rename left there decides whether it is run again.
-    if let Some((_, e)) = cleared.unseen.pop() {
+    if let Some((_, e)) = cleared.refused.pop().or_else(|| cleared.unseen.pop()) {
         return Err(ResumeError::Partial(e));
     }
     // Inspected under the job's own symlink-swap guard too, so a step is
@@ -481,10 +502,7 @@ async fn roots_are_there(
                 None => None,
             },
         };
-        let away = problem.map(|error| ResumeError::Away {
-            role: root.role,
-            error,
-        });
+        let away = problem.map(|error| ResumeError::of(root.role, error));
         match (root.role, away) {
             (AnchorRole::Destination, Some(away)) => return Err(away),
             (AnchorRole::Destination, None) => {}
@@ -496,7 +514,11 @@ async fn roots_are_there(
     let copies = matches!(report.kind, JobKind::Copy | JobKind::Move);
     if sources.iter().all(Option::is_some)
         && let Some(away) = sources.into_iter().flatten().find(|away| {
-            copies || matches!(away, ResumeError::Away { error, .. } if error.kind() == ErrorKind::Fatal)
+            copies
+                || match away {
+                    ResumeError::Away { error, .. } => error.kind() == ErrorKind::Fatal,
+                    _ => true,
+                }
         })
     {
         return Err(away);
@@ -509,10 +531,7 @@ async fn roots_are_there(
 async fn refused_by(guard: &dyn FileSystem, root: &VPath) -> Option<Box<VfsError>> {
     let entry = root.join(".duet-still-there").ok()?;
     let refused = guard.entry_identity(&entry).await.err()?;
-    (refused.kind() == ErrorKind::Fatal).then(|| {
-        let why = refused.message().to_string();
-        Box::new(VfsError::new(ErrorKind::Fatal, why).with_path(root.clone()))
-    })
+    (refused.kind() == ErrorKind::Fatal).then(|| Box::new(refused.with_path(root.clone())))
 }
 
 /// A copy or link a resumed job leaves alone, with whatever it was made
@@ -747,10 +766,12 @@ async fn same_entry(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Same {
 /// it is neither removed nor renamed; the user has to be told. A folder where
 /// such a file may be but that cannot be looked at (its drive is away, or no
 /// longer recognised) does not stop the discard: the job would come back at
-/// every start. It is named in [`Discarded::unseen`].
+/// every start. It is named in [`Discarded::unseen`]. Nor does a partial in a
+/// folder that is not the one the job was planned for, or that cannot be told
+/// any more: it is not touched, and named in [`Discarded::partials`].
 ///
 /// # Errors
-/// The first removal that fails for any reason other than `NotFound`. The
+/// The first removal that fails for any other reason than those. The
 /// caller must then *not* close the job's journal: a partial still on
 /// disk, unaccounted for, would never be offered for cleanup again.
 pub async fn discard_orphaned_partials(
@@ -761,6 +782,7 @@ pub async fn discard_orphaned_partials(
     Ok(Discarded {
         left: cleared.left,
         unseen: cleared.unseen.into_iter().map(|(dir, _)| dir).collect(),
+        partials: cleared.refused.into_iter().map(|(file, _)| file).collect(),
     })
 }
 
@@ -771,6 +793,9 @@ pub struct Discarded {
     pub left: Vec<VPath>,
     /// Folders that could not be searched for private files.
     pub unseen: Vec<VPath>,
+    /// Partial files that may be left: what is in the place of the job's
+    /// folder is another one, or cannot be told to be the same.
+    pub partials: Vec<VPath>,
 }
 
 /// What [`clear_up`] found.
@@ -779,6 +804,8 @@ struct Cleared {
     left: Vec<VPath>,
     /// Folders that could not be searched for them, and why.
     unseen: Vec<(VPath, Box<VfsError>)>,
+    /// Partial files the job's guard does not let us near, and why.
+    refused: Vec<(VPath, Box<VfsError>)>,
     /// Renames found finished by the private file they had left.
     finished: BTreeSet<u32>,
 }
@@ -790,6 +817,20 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
     let plan = report.plan.clone().with_roots_as_numbered_now(fs).await;
     let confined = plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
+    // Why the job's folder above `path` is refused, if it is, and not just
+    // something on the way, which the user can put right.
+    let refusal = async |path: &VPath| {
+        let roots = plan.roots.iter().map(|root| &root.path);
+        let root = roots
+            .filter(|root| crate::plan::is_within(path, root))
+            .max_by_key(|root| root.inner().as_str().len());
+        match (&confined, root) {
+            (Some(guard), Some(root)) => refused_by(&**guard, root).await,
+            _ => None,
+        }
+    };
+    let mut refused = Vec::new();
+    let mut unseen = Vec::new();
     for (step_index, partial_name) in &report.orphaned_partials {
         // A stale or foreign step index names nothing to delete --
         // `orphaned_partial_path` degrades to `None` for it.
@@ -799,9 +840,16 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
         if out_of_reach(fs, &path) {
             continue;
         }
-        remove_if_present(fs, &path).await?;
-        if let Some(parent) = path.parent() {
-            remove_staging_siblings(fs, &parent, partial_name).await?;
+        let removed = async {
+            remove_if_present(fs, &path).await?;
+            match path.parent() {
+                Some(parent) => remove_staging_siblings(fs, &parent, partial_name).await,
+                None => Ok(()),
+            }
+        };
+        match removed.await {
+            Err(e) if refusal(&path).await.is_some() => refused.push((path, e)),
+            removed => removed?,
         }
     }
     for &step_index in &report.incomplete_steps {
@@ -810,10 +858,19 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
             && let (Some(parent), Some(name)) = (info_path.parent(), info_path.inner().file_name())
             && !out_of_reach(fs, info_path)
         {
-            remove_staging_siblings(fs, &parent, name).await?;
+            // (Listing the folder itself is not refused, only what is in it.)
+            if let Some(e) = refusal(info_path).await {
+                unseen.push((parent, e));
+            } else {
+                remove_staging_siblings(fs, &parent, name).await?;
+            }
         }
     }
-    settle_set_aside(fs, report).await
+    let mut cleared = settle_set_aside(fs, report).await?;
+    unseen.retain(|(dir, _)| !cleared.unseen.iter().any(|(seen, _)| seen == dir));
+    cleared.unseen.append(&mut unseen);
+    cleared.refused = refused;
+    Ok(cleared)
 }
 
 /// Clears up after renames cut short while their old name was set aside, as
@@ -833,6 +890,7 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
     let mut cleared = Cleared {
         left: Vec::new(),
         unseen: Vec::new(),
+        refused: Vec::new(),
         finished: BTreeSet::new(),
     };
     let mut listed: HashMap<VPath, Vec<VPath>> = HashMap::new();
@@ -1327,6 +1385,88 @@ mod tests {
         let resume = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
         assert_eq!(resume.plan.roots, now, "the resumed job's own guard");
         assert!(!dir.path().join("dst/.duet-partial-1-a").exists());
+    }
+
+    /// The job's folder is another one now, or cannot be told any more: a
+    /// discard touches nothing there, says which partial may be left, and is
+    /// done. (It would be offered at every start for ever.) One that cannot
+    /// be removed for another reason still keeps the job.
+    #[tokio::test]
+    async fn a_discard_ends_although_the_jobs_folder_is_another_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut report = interrupted_copy(dir.path()).await;
+        let partial = dir.path().join("dst/.duet-partial-1-a");
+        report.plan.steps.push(Step::WriteTrashInfo {
+            info_path: vpath(dir.path().join("dst/a.trashinfo").to_str().unwrap()),
+            content: "x".into(),
+        });
+        report.incomplete_steps.push(1);
+        std::fs::rename(dir.path().join("dst"), dir.path().join("away")).unwrap();
+        std::fs::create_dir(dir.path().join("dst")).unwrap();
+        // Somebody else's, of that very name.
+        std::fs::write(&partial, b"theirs").unwrap();
+        let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report)
+            .await
+            .unwrap();
+        assert_eq!(
+            discarded.partials,
+            [vpath(partial.to_str().unwrap())],
+            "{discarded:?}"
+        );
+        let folder = vpath(dir.path().join("dst").to_str().unwrap());
+        assert_eq!(discarded.unseen, [folder]);
+        assert_eq!(std::fs::read(&partial).unwrap(), b"theirs");
+        assert_eq!(
+            refused(&report).await,
+            (AnchorRole::Destination, ErrorKind::Fatal)
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let report = interrupted_copy(dir.path()).await;
+        let partial = dir.path().join("dst/.duet-partial-1-a");
+        std::fs::remove_file(&partial).unwrap();
+        std::fs::create_dir(&partial).unwrap();
+        discard_orphaned_partials(&duet_vfs::LocalFs, &report)
+            .await
+            .unwrap_err();
+    }
+
+    /// Only where nothing will ever tell the folder again is the user told
+    /// that the job cannot be resumed.
+    #[test]
+    fn a_folder_that_is_never_known_again_is_told_from_one_that_is_away() {
+        let error = || VfsError::new(ErrorKind::Fatal, "refused");
+        let of = |error| ResumeError::of(AnchorRole::Source, Box::new(error));
+        assert!(matches!(of(error()), ResumeError::Away { .. }));
+        assert!(matches!(
+            of(error().with_source(NeverKnownAgain)),
+            ResumeError::NeverAgain { .. }
+        ));
+    }
+
+    /// A delete or a rename may have taken its folder away itself, so one
+    /// that is gone is no reason to refuse; another one in its place is.
+    #[tokio::test]
+    async fn a_resumed_delete_needs_its_folder_only_if_another_one_is_there() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut report = interrupted_copy(dir.path()).await;
+        report.kind = JobKind::Delete { permanent: true };
+        report.orphaned_partials.clear();
+        report.plan.roots.remove(0);
+        report.plan.steps = vec![Step::Remove {
+            target: vpath(dir.path().join("src/a").to_str().unwrap()),
+            mode: RemoveMode::File,
+            depends_on: None,
+        }];
+        std::fs::rename(dir.path().join("src"), dir.path().join("away")).unwrap();
+        let resume = prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        assert!(resume.plan.steps.is_empty());
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a"), b"theirs").unwrap();
+        assert_eq!(
+            refused(&report).await,
+            (AnchorRole::Source, ErrorKind::Fatal)
+        );
     }
 
     /// The report never speaks of a source that is gone, or that there was

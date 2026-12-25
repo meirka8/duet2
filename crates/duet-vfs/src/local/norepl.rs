@@ -264,6 +264,20 @@ fn replaced(e: Errno) -> bool {
 /// How often a call is made again after [`replaced`].
 const TRIES: usize = 16;
 
+/// What is at the old name, where the kernel has just found something. Asked
+/// again if there is nothing: ntfs-3g replaces a file in two steps, and in
+/// between has none of that name. `ENOENT` if it is really gone.
+fn source_there(fs: &impl Calls) -> std::result::Result<Source, Errno> {
+    let mut source = fs.source();
+    for _ in 1..TRIES {
+        if !matches!(source, Err(Errno::NOENT)) {
+            break;
+        }
+        source = fs.source();
+    }
+    source
+}
+
 /// Whether the error means that the filesystem has no hard links at all.
 fn links_unknown(e: Errno) -> bool {
     matches!(e, Errno::NOSYS | Errno::OPNOTSUPP) || e.raw_os_error() == ENOTSUPP
@@ -282,7 +296,7 @@ fn run(fs: &impl Calls, known: &Known) -> std::result::Result<(), Failed> {
         Err(e) if flag_refused(e) => {}
         other => return Ok(other?),
     }
-    let mut source = fs.source()?;
+    let mut source = source_there(fs)?;
     let links = known.get(source.mount);
     // Nobody else writes to a staging name: no number is needed for it.
     let usable = !links.none && (fs.is_staged() || links.same_number != Some(false));
@@ -294,8 +308,7 @@ fn run(fs: &impl Calls, known: &Known) -> std::result::Result<(), Failed> {
             if !link.is_err_and(replaced) {
                 break;
             }
-            // `ENOENT` from here if it is really gone.
-            source = fs.source()?;
+            source = source_there(fs)?;
             link = fs.link();
         }
         match link {
@@ -709,6 +722,8 @@ mod tests {
         no_scratch: bool,
         /// The call of that name fails once, without effect.
         stale: Cell<Option<(&'static str, Errno)>>,
+        /// So many looks at the old name find nothing there.
+        hidden: Cell<usize>,
         /// The old name goes at the next link.
         vanish: Cell<bool>,
         /// Another program's doing, right after the call of that name.
@@ -738,6 +753,7 @@ mod tests {
                 own_numbers: false,
                 no_scratch: false,
                 stale: Cell::new(None),
+                hidden: Cell::new(0),
                 vanish: Cell::new(false),
                 meddle: Cell::new(None),
                 then: Cell::new(None),
@@ -786,6 +802,10 @@ mod tests {
     impl Calls for Fake {
         fn source(&self) -> std::result::Result<Source, Errno> {
             self.did("source");
+            if self.hidden.get() > 0 {
+                self.hidden.set(self.hidden.get() - 1);
+                return Err(Errno::NOENT);
+            }
             Ok(Source {
                 mount: self.mount,
                 dev: 1,
@@ -928,6 +948,25 @@ mod tests {
         run(&f, &Known::new()).unwrap();
         assert_eq!(f.calls(), ["flagged"]);
         assert_eq!((f.at("from"), f.at("to")), (None, Some(1)));
+    }
+
+    /// Another program replaces the old name through a driver that has no file
+    /// of that name for a moment: the entry is not taken for gone.
+    #[test]
+    fn a_name_that_is_missing_for_a_moment_is_looked_for_again() {
+        for staged in [false, true] {
+            let f = Fake {
+                staged,
+                ..Fake::new()
+            };
+            f.hidden.set(3);
+            run(&f, &Known::new()).unwrap();
+            assert_eq!((f.at("from"), f.at("to")), (None, Some(1)));
+        }
+        let f = Fake::new();
+        f.gone_after.set(Some("flagged"));
+        assert_eq!(run(&f, &Known::new()), Err(Failed::Errno(Errno::NOENT)));
+        assert_eq!(f.at("to"), None);
     }
 
     #[test]

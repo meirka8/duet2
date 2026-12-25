@@ -143,11 +143,13 @@ impl Loc {
 }
 
 /// The roots of a confined view, as local paths. Built once per view.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Roots {
     roots: Vec<Root>,
     /// Shared by the clones of the view.
     watches: Option<Arc<Watches>>,
+    /// [`numbers`]; the tests say themselves.
+    numbers: fn(&OwnedFd) -> Numbers,
 }
 
 /// One root: its path and, when known, the folder it must still be (what
@@ -158,7 +160,7 @@ struct Root {
     identity: Option<Recorded>,
     /// Set by the first call below this root that was let through; shared
     /// by the clones of the view.
-    held: Arc<OnceLock<Option<Held>>>,
+    known: Arc<OnceLock<Known>>,
 }
 
 /// The folder a root was when the job was planned.
@@ -168,6 +170,18 @@ struct Recorded {
     ino: u64,
     born: Option<Timestamp>,
     mount: Option<u64>,
+}
+
+/// What the first call below a root found out, for the later ones.
+#[derive(Debug, Clone, Copy)]
+enum Known {
+    /// Numbers there are a folder's own. (Not asked again: `fstatfs` can be a
+    /// question to a FUSE driver or a server.)
+    Own,
+    /// They are lent, and there is no watch to be had: compared as at first,
+    /// every time.
+    Lent,
+    Held(Held),
 }
 
 /// A folder whose number the kernel cannot change until its watch ends, on a
@@ -259,6 +273,7 @@ impl Roots {
     pub const EMPTY: Roots = Roots {
         roots: Vec::new(),
         watches: None,
+        numbers,
     };
 
     /// The local roots among `roots` (others belong to other backends).
@@ -276,7 +291,7 @@ impl Roots {
                         mount: id.mount,
                     })
                 }),
-                held: Arc::default(),
+                known: Arc::default(),
             })
             .collect();
         out.sort_by(|a, b| (a.path.as_str(), a.identity).cmp(&(b.path.as_str(), b.identity)));
@@ -293,6 +308,7 @@ impl Roots {
         Roots {
             roots: out,
             watches: Some(Arc::default()),
+            numbers,
         }
     }
 
@@ -323,8 +339,7 @@ impl Roots {
         };
         let below = &comps[depth..];
         let (name, folders) = below.split_last().expect("strictly below the root");
-        let watches = self.watches.as_deref();
-        let at = resolve_beneath(root, watches, folders, name, p)?;
+        let at = self.resolve_beneath(root, folders, name, p)?;
         self.hold_the_others(root);
         Ok(at)
     }
@@ -334,20 +349,42 @@ impl Roots {
     /// not find it under another number then. One that does not pass is
     /// refused when the job gets there.
     fn hold_the_others(&self, root: &Root) {
-        let (Some(watches), Some(Some(_))) = (&self.watches, root.held.get()) else {
+        let (Some(watches), Some(Known::Held(_))) = (&self.watches, root.known.get()) else {
             return;
         };
         if watches.all_asked.set(()).is_err() {
             return;
         }
         for other in &self.roots {
-            if let (Some(recorded), None) = (other.identity, other.held.get())
+            if let (Some(recorded), None) = (other.identity, other.known.get())
                 && let Ok(fd) = open_root(other)
             {
                 let p = VPath::local(other.path.clone());
-                let _ = check_root(&fd, recorded, &other.held, Some(watches), numbers, &p);
+                let known = &other.known;
+                let _ = check_root(&fd, recorded, known, Some(watches), self.numbers, &p);
             }
         }
+    }
+
+    fn resolve_beneath(&self, root: &Root, folders: &[&str], name: &str, p: &VPath) -> Result<Loc> {
+        super::guard::assert_not_ui_thread();
+        if folders.contains(&"..") || *name == *".." {
+            return Err(refused(p, "the path climbs out of its folder (\"..\")"));
+        }
+        let root_fd = open_root(root).map_err(|e| rustix_err("openat(root)", p, e))?;
+        if let Some(recorded) = root.identity {
+            let watches = self.watches.as_deref();
+            check_root(&root_fd, recorded, &root.known, watches, self.numbers, p)?;
+        }
+        let dir = if folders.is_empty() {
+            root_fd
+        } else {
+            open_folders(&root_fd, folders).map_err(|e| folder_err(p, e))?
+        };
+        Ok(Loc {
+            dir: Some(Arc::new(dir)),
+            name: PathBuf::from(OsStr::from_bytes(name.as_bytes())),
+        })
     }
 }
 
@@ -358,32 +395,6 @@ static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
 fn open_root(root: &Root) -> std::result::Result<OwnedFd, Errno> {
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
     fs::openat(CWD, root.path.as_str(), flags, Mode::empty())
-}
-
-fn resolve_beneath(
-    root: &Root,
-    watches: Option<&Watches>,
-    folders: &[&str],
-    name: &str,
-    p: &VPath,
-) -> Result<Loc> {
-    super::guard::assert_not_ui_thread();
-    if folders.contains(&"..") || *name == *".." {
-        return Err(refused(p, "the path climbs out of its folder (\"..\")"));
-    }
-    let root_fd = open_root(root).map_err(|e| rustix_err("openat(root)", p, e))?;
-    if let Some(recorded) = root.identity {
-        check_root(&root_fd, recorded, &root.held, watches, numbers, p)?;
-    }
-    let dir = if folders.is_empty() {
-        root_fd
-    } else {
-        open_folders(&root_fd, folders).map_err(|e| folder_err(p, e))?
-    };
-    Ok(Loc {
-        dir: Some(Arc::new(dir)),
-        name: PathBuf::from(OsStr::from_bytes(name.as_bytes())),
-    })
 }
 
 /// The number of the root folder of a FAT or exFAT drive, the one folder
@@ -403,6 +414,24 @@ const ANOTHER_DRIVE: &str = "the drive with the folder the job works in was take
 const UNKNOWN: &str = "the drive does not say whether the folder the job works in is still the \
                        one it was planned for";
 
+/// The source of an error that refuses a job's folder for good: on FAT and
+/// exFAT nothing will tell that folder again, whichever drive is connected.
+/// (Where numbers are a folder's own, the right drive may just be away.)
+#[derive(Debug)]
+pub struct NeverKnownAgain;
+
+impl std::fmt::Display for NeverKnownAgain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the folder cannot be recognised any more")
+    }
+}
+
+impl std::error::Error for NeverKnownAgain {}
+
+fn refused_for_good(p: &VPath, why: &str) -> Box<VfsError> {
+    Box::new(refused(p, why).with_source(NeverKnownAgain))
+}
+
 /// `Err` unless the opened `root` is the folder the job was planned for.
 /// Everything is asked of the descriptor the call then works in; the path
 /// is not looked up again.
@@ -416,29 +445,34 @@ const UNKNOWN: &str = "the drive does not say whether the folder the job works i
 fn check_root(
     root: &OwnedFd,
     recorded: Recorded,
-    held: &OnceLock<Option<Held>>,
+    known: &OnceLock<Known>,
     watches: Option<&Watches>,
     numbers: impl Fn(&OwnedFd) -> Numbers,
     p: &VPath,
 ) -> Result<()> {
-    if let (Some(Some(held)), Some(watches)) = (held.get(), watches) {
+    if let (Some(Known::Held(held)), Some(watches)) = (known.get(), watches) {
         let st = fs::fstat(root).map_err(|e| rustix_err("fstat(root)", p, e))?;
         return if !watches.holds(held) {
-            Err(refused(p, ANOTHER_DRIVE))
+            Err(refused_for_good(p, ANOTHER_DRIVE))
         } else if (st.st_dev, st.st_ino) != (held.dev, held.ino) {
             Err(refused(p, REPLACED))
         } else {
             Ok(())
         };
     }
-    let numbers = numbers(root);
+    let numbers = match known.get() {
+        Some(Known::Own) => Numbers::Own,
+        _ => numbers(root),
+    };
     still_the_folder(root, recorded, numbers, p)?;
-    if held.get().is_none() {
+    if known.get().is_none() {
         // Of two calls at once the second's is dropped: both had the folder
         // open, so both saw one number.
-        let _ = held.set(match numbers {
-            Numbers::Own => None,
-            Numbers::Lent { .. } => watches.and_then(|watches| watches.hold(root)),
+        let _ = known.set(match numbers {
+            Numbers::Own => Known::Own,
+            Numbers::Lent { .. } => watches
+                .and_then(|watches| watches.hold(root))
+                .map_or(Known::Lent, Known::Held),
         });
     }
     Ok(())
@@ -467,13 +501,10 @@ fn still_the_folder(root: &OwnedFd, recorded: Recorded, numbers: Numbers, p: &VP
             Err(refused(p, REPLACED))
         };
     };
-    if st.st_dev != recorded.dev {
-        return Err(refused(p, REPLACED));
-    }
     let now = super::statx::opened_identity(root).map_err(|e| rustix_err("statx(root)", p, e))?;
     let same_mount = super::statx::same_mount(recorded.mount, now.mount);
-    if same_mount == Some(false) {
-        return Err(refused(p, ANOTHER_DRIVE));
+    if same_mount == Some(false) || st.st_dev != recorded.dev {
+        return Err(refused_for_good(p, ANOTHER_DRIVE));
     }
     let same_birth = recorded.born.zip(now.born).map(|(then, now)| then == now);
     let is_it = if same_number {
@@ -485,7 +516,7 @@ fn still_the_folder(root: &OwnedFd, recorded: Recorded, numbers: Numbers, p: &VP
     if is_it {
         Ok(())
     } else {
-        Err(refused(p, UNKNOWN))
+        Err(refused_for_good(p, UNKNOWN))
     }
 }
 
@@ -777,7 +808,11 @@ mod tests {
                 dev: is.dev + 1,
                 ..is
             };
-            assert!(check(elsewhere, numbers).unwrap_err().contains("replaced"));
+            let why = match numbers {
+                Numbers::Own => "replaced",
+                _ => "taken out",
+            };
+            assert!(check(elsewhere, numbers).unwrap_err().contains(why));
         }
         assert!(
             check(renumbered, Numbers::Own)
@@ -873,12 +908,12 @@ mod tests {
             ..recorded(&opened(&other))
         };
         let p = vp(&base.path().join("x"));
-        let (held, watches) = (OnceLock::new(), Watches::default());
+        let (known, watches) = (OnceLock::new(), Watches::default());
         let check = |dir: &Path, recorded, numbers| {
             check_root(
                 &opened(dir),
                 recorded,
-                &held,
+                &known,
                 Some(&watches),
                 |_| numbers,
                 &p,
@@ -886,7 +921,10 @@ mod tests {
             .map_err(|e| e.to_string())
         };
         assert_eq!(check(&mine, is, VFAT), Ok(()));
-        assert!(matches!(held.get(), Some(Some(_))), "a watch (inotify)");
+        assert!(
+            matches!(known.get(), Some(Known::Held(_))),
+            "a watch (inotify)"
+        );
         assert_eq!(check(&mine, is, VFAT), Ok(()));
         let e = check(&other, passes, VFAT).unwrap_err();
         assert!(e.contains("replaced"), "{e}");
@@ -895,21 +933,119 @@ mod tests {
         assert!(e.contains("removed"), "{e}");
 
         // Nothing is kept where numbers are a folder's own, or refused.
-        let held = OnceLock::new();
+        let known = OnceLock::new();
         let check = |recorded, numbers| {
             check_root(
                 &opened(&other),
                 recorded,
-                &held,
+                &known,
                 Some(&watches),
                 |_| numbers,
                 &p,
             )
         };
         assert!(check(is, Numbers::Own).is_err());
-        assert!(held.get().is_none());
+        assert!(known.get().is_none());
         assert!(check(passes, Numbers::Own).is_ok());
-        assert!(matches!(held.get(), Some(None)));
+        assert!(matches!(known.get(), Some(Known::Own)));
+    }
+
+    /// What the numbers mean is asked once where they are a folder's own;
+    /// where they are lent and cannot be watched, no later call may take them
+    /// for its own.
+    #[test]
+    fn a_filesystem_is_asked_once_what_its_numbers_mean() {
+        let base = TempDir::new().unwrap();
+        let is = recorded(&opened(base.path()));
+        let p = vp(&base.path().join("x"));
+        for (lent, asked_again) in [(Numbers::Own, 0), (VFAT, 3)] {
+            let (known, asked) = (OnceLock::new(), std::cell::Cell::new(0));
+            let check = |recorded| {
+                let numbers = |_: &OwnedFd| {
+                    asked.set(asked.get() + 1);
+                    lent
+                };
+                check_root(&opened(base.path()), recorded, &known, None, numbers, &p)
+            };
+            assert!(check(is).is_ok());
+            asked.set(0);
+            for _ in 0..2 {
+                assert!(check(is).is_ok());
+            }
+            // The same number on another mount.
+            let before = Recorded { mount: None, ..is };
+            assert_eq!(check(before).is_err(), lent == VFAT);
+            assert_eq!(asked.get(), asked_again, "{lent:?}");
+        }
+    }
+
+    /// The first call that holds its root holds the other folders of the job
+    /// as well, once, and only those it was planned for.
+    #[test]
+    fn the_first_root_held_holds_the_others() {
+        let base = TempDir::new().unwrap();
+        let at = |name: &str| base.path().join(name);
+        for name in ["first", "other", "replaced"] {
+            std::fs::create_dir(at(name)).unwrap();
+        }
+        let root = |name: &str, mount_is: bool| {
+            let is = recorded(&opened(&at(name)));
+            crate::ConfineRoot {
+                path: vp(&at(name)),
+                identity: Some(crate::EntryIdentity {
+                    dev: Some(is.dev),
+                    ino: Some(is.ino),
+                    is_dir: None,
+                    born: is.born,
+                    mount: is.mount.filter(|_| mount_is),
+                }),
+            }
+        };
+        let mut roots = Roots::new(&[
+            root("first", true),
+            root("other", true),
+            root("replaced", false),
+        ]);
+        roots.numbers = |_| VFAT;
+        let held = |name: &str| {
+            let of = |r: &&Root| r.path.as_str() == at(name).to_str().unwrap();
+            let root = roots.roots.iter().find(of).unwrap();
+            matches!(root.known.get(), Some(Known::Held(_)))
+        };
+        assert!(roots.resolve(&vp(&at("replaced").join("x"))).is_err());
+        assert!(!held("other"), "nothing was let through yet");
+        roots.resolve(&vp(&at("first").join("x"))).unwrap();
+        assert!(held("first") && held("other") && !held("replaced"));
+        // From then on the other one is known by the number it had.
+        std::fs::rename(at("other"), at("moved")).unwrap();
+        std::fs::create_dir(at("other")).unwrap();
+        assert!(roots.resolve(&vp(&at("other").join("x"))).is_err());
+        assert!(roots.resolve(&vp(&at("first").join("x"))).is_ok());
+    }
+
+    /// Lost events may have been the end of any watch.
+    #[test]
+    fn no_folder_counts_as_held_after_events_were_lost() {
+        use rustix::fs::inotify::{self, WatchFlags};
+        let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events");
+        let limit: usize = limit.unwrap().trim().parse().unwrap();
+        if limit > 100_000 {
+            eprintln!("skipped: the queue is too long to fill");
+            return;
+        }
+        let base = TempDir::new().unwrap();
+        let watches = Watches::default();
+        let held = watches.hold(&opened(base.path())).expect("a watch");
+        assert!(watches.holds(&held));
+        let noisy = base.path().join("noisy");
+        std::fs::write(&noisy, b"").unwrap();
+        let inotify = watches.inotify.get().unwrap().as_ref().unwrap();
+        inotify::add_watch(inotify, &noisy, WatchFlags::OPEN | WatchFlags::CLOSE).unwrap();
+        for _ in 0..limit / 2 + 10 {
+            std::fs::File::open(&noisy).unwrap();
+        }
+        assert!(!watches.holds(&held));
+        assert!(!watches.holds(&held), "nor later");
     }
 
     /// A user may have 128 inotify instances for all their programs.
