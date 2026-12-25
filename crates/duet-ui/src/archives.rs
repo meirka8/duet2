@@ -802,6 +802,18 @@ mod tests {
         }
     }
 
+    /// What helps is only in the message: closing another archive.
+    #[test]
+    fn a_lack_of_memory_is_said_as_it_is() {
+        let why = "its list of files takes 50 MiB. Close one and try again";
+        let e = OpenError::from(Box::new(VfsError::new(ErrorKind::Memory, why)));
+        let shown = e.message("a.7z").unwrap();
+        assert_eq!(
+            shown,
+            format!("\u{201c}a.7z\u{201d} can\u{2019}t be opened: {why}")
+        );
+    }
+
     #[test]
     fn the_settings_reach_the_mount_table() {
         let default = limits_from(&duet_config::VfsSettings::default());

@@ -55,11 +55,13 @@
 //!   (`duet-ops` `metadata_to_patch` copies them today).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
 
 use duet_types::{EntryKind, ErrorKind, Metadata, Result, Timestamp, UnixPathBuf, VfsError};
 
 use crate::limits::{ArchiveLimits, ratio_exceeded};
 use crate::member::{MemberPath, NameOptions, RejectReason, decode_link_target, display_raw};
+use crate::solid::budget::{IndexCharge, NoMemory};
 
 /// Links followed in one lookup before it fails (Linux's `MAXSYMLINKS`).
 pub const MAX_LINK_HOPS: usize = 40;
@@ -134,7 +136,7 @@ pub(crate) struct Node<L> {
 
 /// An archive's parsed table of contents: the tree, what was rejected, and
 /// totals. Plain data, so the mount table may cache it across teardown.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ArchiveIndex<L> {
     nodes: Vec<Node<L>>,
     /// Every link's resolution, computed once in `IndexBuilder::finish`:
@@ -150,6 +152,11 @@ pub struct ArchiveIndex<L> {
     folders_are_roots: bool,
     /// The container file this index was built from (`container.rs`).
     container: Option<crate::container::ContainerIdentity>,
+    /// Bytes it holds, once measured.
+    bytes: u64,
+    /// The program's memory it was charged while it was read, until its
+    /// mount takes that over.
+    charge: Mutex<Option<IndexCharge>>,
 }
 
 /// A node of an [`ArchiveIndex`].
@@ -327,6 +334,35 @@ impl<L> ArchiveIndex<L> {
 
     pub(crate) fn set_container(&mut self, id: Option<crate::container::ContainerIdentity>) {
         self.container = id;
+    }
+
+    /// Bytes it holds in all, once [`Self::measured`].
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Notes what it holds beyond [`Self::heap_bytes`], and corrects its
+    /// charge from an estimate to that.
+    pub(crate) fn measured(&mut self, locators: u64) -> Result<()> {
+        self.bytes = self.heap_bytes() + locators;
+        let charge = self.charge.get_mut().unwrap_or_else(|e| e.into_inner());
+        match charge {
+            Some(c) => c.set(self.bytes).map_err(no_memory),
+            None => Ok(()),
+        }
+    }
+
+    /// The charge of a mount of this index: the one it was read with, or a
+    /// new one for an index from the mount table's cache. (There it is not
+    /// charged: the cache has a limit of its own.)
+    pub(crate) fn mount_charge(&self) -> Result<IndexCharge> {
+        let read = self.charge.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(c) = read {
+            return Ok(c);
+        }
+        let mut c = IndexCharge::default();
+        c.set(self.bytes).map_err(no_memory)?;
+        Ok(c)
     }
 
     pub(crate) fn node(&self, id: NodeId) -> &Node<L> {
@@ -621,6 +657,10 @@ impl<L> ArchiveIndex<L> {
     }
 }
 
+fn no_memory(e: NoMemory) -> Box<VfsError> {
+    Box::new(VfsError::new(ErrorKind::Memory, e.to_string()))
+}
+
 fn limit(msg: String) -> Box<VfsError> {
     Box::new(VfsError::new(ErrorKind::Fatal, msg))
 }
@@ -634,9 +674,17 @@ pub struct IndexBuilder<L> {
     container_size: u64,
     index: ArchiveIndex<L>,
     name_bytes: u64,
+    /// The program's memory it has taken: for what the format parses
+    /// ([`Self::hold`]) and, by estimate, for the nodes.
+    charge: IndexCharge,
+    held: u64,
+    grown: u64,
     /// See [`Self::enter_folder`].
     folder: Option<(Box<str>, NodeId)>,
 }
+
+/// Nodes are charged in steps of this many bytes.
+const CHARGE_STEP: u64 = 1 << 20;
 
 impl<L> IndexBuilder<L> {
     /// A builder for an archive of `container_size` bytes whose names are
@@ -662,8 +710,13 @@ impl<L> IndexBuilder<L> {
                 confidential: false,
                 folders_are_roots: false,
                 container: None,
+                bytes: 0,
+                charge: Mutex::default(),
             },
             name_bytes: 0,
+            charge: IndexCharge::default(),
+            held: 0,
+            grown: 0,
             folder: None,
         }
     }
@@ -699,6 +752,30 @@ impl<L> IndexBuilder<L> {
         self.index.nodes.len()
     }
 
+    /// Charges `bytes` the format needs while it parses, or keeps in its
+    /// locators, to the memory all open archives share; call it before
+    /// allocating them. Replaces what an earlier call charged.
+    pub fn hold(&mut self, bytes: u64) -> Result<()> {
+        self.held = bytes;
+        self.settle()
+    }
+
+    fn settle(&mut self) -> Result<()> {
+        let all = self.held.saturating_add(self.grown);
+        self.charge.set(all).map_err(no_memory)
+    }
+
+    /// Counts a node's memory, more or less: it is measured in the end.
+    fn grow(&mut self, text: usize) -> Result<()> {
+        // The node, in a vector that doubles; its map entry; its text.
+        let node = size_of::<Node<L>>() * 3 / 2 + 64 + text;
+        self.grown += node as u64;
+        if self.held + self.grown >= self.charge.bytes() + CHARGE_STEP {
+            self.settle()?;
+        }
+        Ok(())
+    }
+
     /// Charges `bytes` of stored text (a name, a link target) against
     /// `max_name_bytes`.
     fn charge_name(&mut self, bytes: usize) -> Result<()> {
@@ -732,6 +809,10 @@ impl<L> IndexBuilder<L> {
             )));
         }
         self.charge_name(name.len())?;
+        self.grow(match &kind {
+            NodeKind::Symlink { target } => name.len() + target.len(),
+            _ => name.len(),
+        })?;
         if let NodeKind::Symlink { target } = &kind {
             self.charge_name(target.len())?;
         }
@@ -984,6 +1065,7 @@ impl<L> IndexBuilder<L> {
                 "archive members left out of the listing"
             );
         }
+        self.index.charge = Mutex::new(Some(self.charge));
         Ok(self.index)
     }
 }
@@ -1005,6 +1087,12 @@ mod tests {
 
     fn builder() -> IndexBuilder<u32> {
         IndexBuilder::new(ArchiveLimits::DEFAULT, NameOptions::UNIX, 1 << 30)
+    }
+
+    #[test]
+    fn a_lack_of_memory_keeps_its_kind() {
+        let e = no_memory(NoMemory("close one".into()));
+        assert_eq!((e.kind(), e.message()), (ErrorKind::Memory, "close one"));
     }
 
     fn file(b: &mut IndexBuilder<u32>, name: &str, data: u32) {
@@ -1415,6 +1503,26 @@ mod tests {
         assert!(took.as_secs() < 30, "took {took:?}");
         // 40 hops: one more link in front is a loop.
         assert!(idx.lookup(&p("/l0"), true).is_ok());
+    }
+
+    #[test]
+    fn an_index_is_charged_until_its_mount_is_gone() {
+        let mut b = builder();
+        b.hold(3 << 20).unwrap();
+        for i in 0..30_000 {
+            file(&mut b, &format!("dir{}/{i}", i % 100), 1);
+        }
+        let estimate = b.charge.bytes() - b.held;
+        let mut idx = b.finish().unwrap();
+        idx.measured(1000).unwrap();
+        assert_eq!(idx.bytes(), idx.heap_bytes() + 1000);
+        // Near enough while it is being read.
+        let n = idx.heap_bytes();
+        assert!(estimate > n / 2 && estimate < n * 2, "{estimate} for {n}");
+        assert_eq!(idx.mount_charge().unwrap().bytes(), idx.bytes());
+        // From the mount table's cache: charged anew.
+        assert!(idx.charge.lock().unwrap().is_none());
+        assert_eq!(idx.mount_charge().unwrap().bytes(), idx.bytes());
     }
 
     #[test]

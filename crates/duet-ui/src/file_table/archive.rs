@@ -77,6 +77,8 @@ pub(super) struct Opening {
     by_path: bool,
     /// It takes long enough to say so.
     shown: bool,
+    /// Commands wait for it ([`FileTable::hold_commands`]).
+    holds_commands: bool,
 }
 
 impl Drop for Opening {
@@ -226,6 +228,7 @@ impl FileTable {
             file,
             by_path: after.is_some(),
             shown: false,
+            holds_commands: false,
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SHOW_OPENING_AFTER).await;
@@ -499,6 +502,19 @@ impl FileTable {
     /// opened, the panel is again where it says it is, and Esc cancels.
     pub(crate) fn is_leaving(&self) -> bool {
         self.opening.as_ref().is_some_and(|o| o.by_path && !o.shown)
+    }
+
+    /// Whether Esc in the panel lets the opening go on.
+    pub(super) fn goes_on_after_esc(&self) -> bool {
+        self.is_leaving() && self.opening.as_ref().is_some_and(|o| !o.holds_commands)
+    }
+
+    /// Commands were entered to run where the opening leads. Esc gives them
+    /// up, and it with them, from the start.
+    pub(crate) fn hold_commands(&mut self) {
+        if let Some(opening) = &mut self.opening {
+            opening.holds_commands = true;
+        }
     }
 
     /// Drops whatever is being opened, silently: a navigation takes over.

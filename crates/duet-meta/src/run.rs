@@ -121,13 +121,16 @@ pub enum RunEvent {
 /// What [`RunControl::interrupt`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Interrupt {
-    /// SIGINT went to the command's process group.
+    /// SIGINT went to the command's process group, or, if the command had
+    /// not started yet, it will not start. Caught in the act of starting it
+    /// gets the signal at once, which some shells ignore that early: the
+    /// second interrupt always works.
     Interrupted,
     /// A second interrupt: SIGKILL went to the group. Whether everything
     /// is gone shows in [`RunEvent::Exited`] (processes that left the
     /// group are out of reach).
     KillSent,
-    /// Nothing to signal: not started yet, or already exited.
+    /// Nothing to signal: already exited.
     NotRunning,
 }
 
@@ -161,6 +164,148 @@ struct Tail {
     bytes: Vec<u8>,
     /// A [`RunEvent::Partial`] is outstanding (sent, tail not yet read).
     notified: bool,
+    /// What was taken away of the line that `bytes` goes on with, for
+    /// telling a prompt that comes in pieces.
+    taken: Vec<u8>,
+    /// See [`OutputTail::asked_for_secret`].
+    asked: bool,
+}
+
+impl Tail {
+    /// The unterminated line, what was taken of it included.
+    fn whole(&self) -> Vec<u8> {
+        [self.taken.as_slice(), &self.bytes].concat()
+    }
+}
+
+/// Whether a prompt asks for a secret, so the reply is masked. The
+/// words are `password`, `passphrase`, `PIN` and `token`, whole words,
+/// case-insensitively: the prompt ends with one (ignoring a `:` and
+/// blanks: `Password:`, `API token`), or it ends with `:` and has one
+/// earlier (`Enter passphrase for key 'k':`). `[sudo] …:` is `sudo`'s in
+/// any language. Colours and other escape sequences don't count.
+pub fn is_secret_prompt(prompt: &str) -> bool {
+    in_either_reading(prompt, asks_in_words)
+}
+
+/// Whether an output line says that a secret was asked for, or could not be:
+/// a prompt left behind (`Password:`), or any message of `sudo` or `doas`,
+/// whatever its language. Lines that only mention a password don't count.
+fn is_missed_secret_prompt(line: &str) -> bool {
+    in_either_reading(line, |line| {
+        let line = line.trim();
+        (line.ends_with(':') && asks_in_words(line))
+            || line.starts_with("sudo:")
+            || line.starts_with("doas:")
+    })
+}
+
+/// [`is_secret_prompt`] for plain text.
+fn asks_in_words(prompt: &str) -> bool {
+    const WORDS: [&str; 4] = ["password", "passphrase", "pin", "token"];
+    let trimmed = prompt.trim_end();
+    let colon = trimmed.ends_with(':');
+    let lower = trimmed.trim_end_matches(':').trim_end().to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.last() {
+        Some(last) if WORDS.contains(last) => true,
+        _ => {
+            colon
+                && (trimmed.trim_start().starts_with("[sudo]")
+                    || words.iter().any(|w| WORDS.contains(w)))
+        }
+    }
+}
+
+/// `judge` of `text` as a terminal would show it. An escape sequence or
+/// another control character may stand inside a word (a colour) or between
+/// two (moving the cursor): it is left out in one reading, a blank in the
+/// other.
+fn in_either_reading(text: &str, judge: impl Fn(&str) -> bool) -> bool {
+    if !text.contains(char::is_control) {
+        return judge(text);
+    }
+    judge(&without_escapes(text, "")) || judge(&without_escapes(text, " "))
+}
+
+/// `text` with `gap` for each escape sequence and control character; a
+/// backspace takes the character before it away.
+fn without_escapes(text: &str, gap: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        rest = match c {
+            '\x1b' => after_escape(after),
+            '\u{9b}' => after_csi(after),
+            '\x08' => {
+                out.pop();
+                rest = after;
+                continue;
+            }
+            c if c == '\t' || !c.is_control() => {
+                out.push(c);
+                rest = after;
+                continue;
+            }
+            _ => after,
+        };
+        out.push_str(gap);
+    }
+    out
+}
+
+/// What follows the escape sequence whose ESC came just before `text`. An
+/// ESC inside one starts the next.
+fn after_escape(text: &str) -> &str {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some('[') => after_csi(chars.as_str()),
+        // OSC and the like (titles, links): up to BEL, ST or ESC \. One that
+        // doesn't end hides nothing: only its start is dropped.
+        Some(']' | 'P' | '_' | '^' | 'X') => {
+            let body = chars.as_str();
+            match body.find(['\x07', '\u{9c}', '\x1b']) {
+                Some(end) => {
+                    let end = &body[end..];
+                    end.strip_prefix("\x1b\\")
+                        .or_else(|| end.strip_prefix(['\x07', '\u{9c}']))
+                        .unwrap_or(body)
+                }
+                None => body,
+            }
+        }
+        // A character set and the like: one more character.
+        Some(' '..='/') => {
+            let end = text.trim_start_matches(|c| (' '..='/').contains(&c));
+            end.strip_prefix(|c| c != '\x1b').unwrap_or(end)
+        }
+        Some('\x1b') | None => text,
+        Some(_) => chars.as_str(),
+    }
+}
+
+/// What follows a CSI sequence (colours, cursor): it goes up to its final
+/// character.
+fn after_csi(text: &str) -> &str {
+    match text.find(|c| ('@'..='~').contains(&c) || c == '\x1b') {
+        Some(end) => text[end..]
+            .strip_prefix(|c| c != '\x1b')
+            .unwrap_or(&text[end..]),
+        None => "",
+    }
+}
+
+/// Whether `bytes`, a line `ended` by a line break or not yet, asks for a
+/// secret, or did before a `\r` rewrote it.
+fn asks_for_secret(bytes: &[u8], ended: bool) -> bool {
+    bytes.split(|&b| b == b'\r').any(|part| {
+        let part = String::from_utf8_lossy(part);
+        is_missed_secret_prompt(&part) || (!ended && is_secret_prompt(&part))
+    })
 }
 
 /// The unterminated output of a run, readable after the run's
@@ -195,17 +340,38 @@ impl OutputTail {
         (!bytes.is_empty()).then(|| decode_line(&bytes))
     }
 
+    /// The command has asked for a secret, or tried to, at any time: told by
+    /// the reader as the output comes, so that no prompt is missed that was
+    /// answered or over before the caller looked. Set before the event for
+    /// that output is sent.
+    pub fn asked_for_secret(&self) -> bool {
+        self.lock().asked
+    }
+
+    /// The unterminated line asks for a secret, also when a first part of it
+    /// has been taken away.
+    pub fn at_secret_prompt(&self) -> bool {
+        let whole = self.lock().whole();
+        is_secret_prompt(&decode_line(&whole))
+    }
+
     /// Takes the tail away (it is being answered).
     fn take(&self) -> Vec<u8> {
         let mut tail = self.lock();
         tail.notified = false;
-        std::mem::take(&mut tail.bytes)
+        let bytes = std::mem::take(&mut tail.bytes);
+        tail.taken.extend_from_slice(&bytes);
+        // What follows an answered secret prompt is a prompt of its own.
+        if tail.taken.len() > TAIL_CAP || is_secret_prompt(&decode_line(&tail.taken)) {
+            tail.taken.clear();
+        }
+        bytes
     }
 }
 
 /// The caller's handle on a captured command: input and signals.
 /// Dropping it closes the command's stdin and hangs up a group that is
-/// still running.
+/// still running, or keeps a command from starting.
 pub struct RunControl {
     input: mpsc::Sender<InputMsg>,
     state: Arc<Mutex<ProcState>>,
@@ -270,10 +436,14 @@ impl RunControl {
     /// SIGKILL after that (for a program that ignores SIGINT).
     pub fn interrupt(&self) -> Interrupt {
         let mut state = lock_state(&self.state);
-        if state.pgid.is_none() || state.exited {
+        if state.exited {
             return Interrupt::NotRunning;
         }
         state.interrupts += 1;
+        if state.pgid.is_none() {
+            // `RunStart::run` looks at the count.
+            return Interrupt::Interrupted;
+        }
         let (signal, outcome) = if state.interrupts == 1 {
             (Signal::INT, Interrupt::Interrupted)
         } else {
@@ -296,9 +466,14 @@ impl RunControl {
     }
 
     /// SIGHUP to the group if it is still running: what closing a
-    /// terminal does. For application quit, where nothing is dropped.
+    /// terminal does. A command not started yet does not start any more.
+    /// For application quit, where nothing is dropped.
     pub fn hang_up(&self) {
-        lock_state(&self.state).signal(Signal::HUP);
+        let mut state = lock_state(&self.state);
+        if state.pgid.is_none() && !state.exited {
+            state.interrupts = state.interrupts.max(1);
+        }
+        state.signal(Signal::HUP);
     }
 }
 
@@ -319,6 +494,20 @@ impl RunStart {
     {
         let on_event: Arc<dyn Fn(RunEvent) + Send + Sync> = Arc::new(on_event);
         let started = Instant::now();
+        {
+            let mut state = lock_state(&self.state);
+            if state.interrupts > 0 {
+                state.exited = true;
+                drop(state);
+                on_event(RunEvent::Exited {
+                    status: RunStatus::Signal(Signal::INT.as_raw()),
+                    elapsed: Duration::ZERO,
+                    output_open: false,
+                    group_alive: false,
+                });
+                return;
+            }
+        }
         let (mut child, output, stdin) = match spawn_child(shell, line, cwd) {
             Ok(spawned) => spawned,
             Err(message) => {
@@ -327,7 +516,20 @@ impl RunStart {
             }
         };
         let pgid = Pid::from_child(&child);
-        lock_state(&self.state).pgid = Some(pgid);
+        {
+            let mut state = lock_state(&self.state);
+            state.pgid = Some(pgid);
+            // Interrupted while it was being started.
+            match state.interrupts {
+                0 => {}
+                1 => {
+                    state.signal(Signal::INT);
+                }
+                _ => {
+                    state.signal(Signal::KILL);
+                }
+            }
+        }
 
         // stdin: written by its own thread, so a command that never reads
         // can't block anyone but this thread.
@@ -556,7 +758,9 @@ fn read_output(mut output: impl std::io::Read, tail: &OutputTail, mut emit: impl
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let notify = {
+        let mut before = Vec::new();
+        let mut rest = Vec::new();
+        let (notify, asked) = {
             let mut tail = tail.lock();
             tail.bytes.extend_from_slice(&buf[..n]);
             let mut start = 0;
@@ -565,6 +769,12 @@ fn read_output(mut output: impl std::io::Read, tail: &OutputTail, mut emit: impl
                 start += off + 1;
             }
             tail.bytes.drain(..start);
+            if start > 0 {
+                before = std::mem::take(&mut tail.taken);
+            }
+            if !tail.asked {
+                rest = tail.whole();
+            }
             // A `\r` that isn't the last byte (which may be half of a
             // `\r\n`) rewinds the line: keep what follows it.
             let len = tail.bytes.len();
@@ -573,6 +783,7 @@ fn read_output(mut output: impl std::io::Read, tail: &OutputTail, mut emit: impl
                 .rposition(|&b| b == b'\r')
             {
                 tail.bytes.drain(..=cr);
+                tail.taken.clear();
             }
             if tail.bytes.len() > TAIL_CAP {
                 // Cut at a character boundary: an incomplete UTF-8
@@ -585,8 +796,18 @@ fn read_output(mut output: impl std::io::Read, tail: &OutputTail, mut emit: impl
             if notify {
                 tail.notified = true;
             }
-            notify
+            (notify, tail.asked)
         };
+        if !asked {
+            let asks = asks_for_secret(&rest, false)
+                || lines.iter().enumerate().any(|(ix, line)| match ix {
+                    0 => asks_for_secret(&[before.as_slice(), line].concat(), true),
+                    _ => asks_for_secret(line, true),
+                });
+            if asks {
+                tail.lock().asked = true;
+            }
+        }
         for line in lines.drain(..) {
             emit(RunEvent::Line(decode_line(&line)));
         }
@@ -945,11 +1166,51 @@ pub(crate) mod tests {
         );
     }
 
+    /// Ctrl+C, quitting, or the control being dropped, before the start.
+    #[test]
+    fn a_command_stopped_before_it_starts_never_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let stops: [fn(RunControl) -> Option<RunControl>; 3] = [
+            |control| {
+                assert_eq!(control.interrupt(), Interrupt::Interrupted);
+                Some(control)
+            },
+            |control| {
+                control.hang_up();
+                Some(control)
+            },
+            |_| None,
+        ];
+        for (ix, stop) in stops.into_iter().enumerate() {
+            let (control, start) = run_channel();
+            let control = stop(control);
+            let (tx, rx) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            // Trying to start this would be reported first.
+            start.run("/definitely/not/a/shell", "x", dir.path(), move |e| {
+                let _ = tx.lock().unwrap().send(e);
+            });
+            let first = rx.recv_timeout(LONG).unwrap();
+            assert!(
+                matches!(
+                    first,
+                    RunEvent::Exited {
+                        status: RunStatus::Signal(2),
+                        ..
+                    }
+                ),
+                "{ix}: {first:?}"
+            );
+            if let Some(control) = control {
+                assert_eq!(control.interrupt(), Interrupt::NotRunning);
+            }
+        }
+    }
+
     #[test]
     fn interrupt_after_exit_does_nothing_and_a_bad_shell_reports_itself() {
         let dir = tempfile::tempdir().unwrap();
         let (control, start) = run_channel();
-        assert_eq!(control.interrupt(), Interrupt::NotRunning, "not started");
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         start.run("true", "", dir.path(), move |e| {
@@ -959,7 +1220,7 @@ pub(crate) mod tests {
         wait_for(&rx, &mut events, |e| matches!(e, RunEvent::Exited { .. }));
         assert_eq!(control.interrupt(), Interrupt::NotRunning, "exited");
 
-        let (_, start) = run_channel();
+        let (_control, start) = run_channel();
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         start.run("/definitely/not/a/shell", "x", dir.path(), move |e| {
@@ -1039,6 +1300,61 @@ pub(crate) mod tests {
         assert_eq!(joined, text);
         assert!(!joined.contains('\u{FFFD}'));
         assert!(lines(&events).len() >= 2, "it was cut");
+    }
+
+    /// Also when nobody looks before it is over.
+    #[test]
+    fn a_secret_asked_for_is_told_from_other_output() {
+        struct Pieces<'a>(std::slice::Iter<'a, &'a str>, OutputTail);
+        impl std::io::Read for Pieces<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(piece) = self.0.next() else {
+                    return Ok(0);
+                };
+                if *piece == "ENTER" {
+                    self.1.take();
+                    return self.read(buf);
+                }
+                buf[..piece.len()].copy_from_slice(piece.as_bytes());
+                Ok(piece.len())
+            }
+        }
+        let asked = |pieces: &[&str]| {
+            let tail = OutputTail::default();
+            read_output(Pieces(pieces.iter(), tail.clone()), &tail, |_| {});
+            tail.asked_for_secret()
+        };
+        for pieces in [
+            &["Password: "][..],
+            &["Password: \n"],
+            &["a\nPassword: \r          \rdone\n"],
+            &["Enter PIN"],
+            &["Pass", "word: "],
+            &["Pass", "ENTER", "word: "],
+            &["Pass", "ENTER", "wo", "ENTER", "rd: \nb\n"],
+            &["[sudo] Passwort für me: "],
+            &["sudo: Zum Lesen des Kennworts ist ein Terminal erforderlich\n"],
+            &["sudo: a password is required\n"],
+            &["doas: a tty is required\n"],
+        ] {
+            assert!(asked(pieces), "{pieces:?}");
+        }
+        for pieces in [
+            &["password\nmy token\npassword.txt\n"][..],
+            &["Name: ", "ENTER", "City: "],
+            &["pseudo: x\n"],
+            &["Pass", "ENTER", "\n", "word: "],
+        ] {
+            assert!(!asked(pieces), "{pieces:?}");
+        }
+
+        // An answered prompt does not colour the next one on its line.
+        let tail = OutputTail::default();
+        tail.lock().bytes = b"Password: ".to_vec();
+        assert!(tail.at_secret_prompt());
+        tail.take();
+        tail.lock().bytes = b"Name: ".to_vec();
+        assert!(!tail.at_secret_prompt());
     }
 
     #[test]

@@ -5740,7 +5740,7 @@ impl FileTable {
         if self.state.read(cx).delegate().quick_search.is_some() {
             self.exit_quick_search(cx);
         // T-6.1.13: Esc first stops a branch view still listing.
-        } else if (self.is_leaving() || !self.cancel_opening(cx))
+        } else if (self.goes_on_after_esc() || !self.cancel_opening(cx))
             && !self.stop_branch_walk(cx)
             && !self.cancel_dir_sizes(cx)
         {
@@ -8289,7 +8289,7 @@ pub(crate) mod listing_gate {
     static HELD: Mutex<Vec<(PathBuf, Arc<Semaphore>)>> = Mutex::new(Vec::new());
 
     /// What [`hold`] takes to keep back the answer to opening the archive
-    /// `file` instead of a listing.
+    /// `file`, or a typed path, instead of a listing.
     pub(crate) fn opening(file: &Path) -> PathBuf {
         file.join("\0opening")
     }
@@ -8320,12 +8320,12 @@ pub(crate) mod listing_gate {
     }
 
     #[derive(PartialEq)]
-    pub(super) enum Pass {
+    pub(crate) enum Pass {
         Go,
         Lost,
     }
 
-    pub(super) async fn pass(dir: &Path) -> Pass {
+    pub(crate) async fn pass(dir: &Path) -> Pass {
         let gate = {
             let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
             held.iter().find(|(d, _)| d == dir).map(|(_, g)| g.clone())

@@ -453,11 +453,12 @@ fn no_palette_command_reaches_a_real_file_from_an_archive(cx: &mut TestAppContex
                 .into_iter()
                 .map(str::to_string)
                 .collect();
-            // Whatever ran would be in the history, and have an answer
-            // field, before its process did anything.
+            // Whatever ran would be in the history, not said to be refused,
+            // or have an answer field, before its process did anything.
             workspace.read_with(vcx, |ws, cx| {
                 let cl = ws.command_line.read(cx);
-                if cl.history().len() != 0 || cl.answer_entity().is_some() {
+                let recorded = cl.history().len() != 0 && cl.not_run_text().is_empty();
+                if recorded || cl.run_info().is_some() || cl.answer_entity().is_some() {
                     open.push("the command line".to_string());
                 }
             });
@@ -535,8 +536,9 @@ fn the_command_line_runs_only_cd_in_an_archive(cx: &mut TestAppContext) {
             vcx.run_until_parked();
             assert_eq!(take_refusal(vcx), Some(LocalAction::RunCommand));
             cl.read_with(vcx, |cl, cx| {
-                assert_eq!(cl.value(cx), "rm a.txt", "the line stays");
-                assert_eq!(cl.history().len(), 0);
+                assert_eq!(cl.value(cx), "", "nothing can be joined to it");
+                assert!(cl.not_run_text().contains("rm a.txt"));
+                assert_eq!(cl.history().get(0), Some("rm a.txt"), "Up recalls it");
             });
         }
         decoy.assert_untouched("commands");
@@ -1389,6 +1391,12 @@ fn run_line(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, line: &s
     });
 }
 
+fn not_run(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> String {
+    workspace.read_with(vcx, |ws, cx| {
+        ws.command_line.read(cx).not_run_text().to_string()
+    })
+}
+
 fn typed_line(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> String {
     workspace.read_with(vcx, |ws, cx| ws.command_line.read(cx).value(cx))
 }
@@ -1435,7 +1443,7 @@ fn a_command_typed_after_cd_runs_in_the_new_folder(cx: &mut TestAppContext) {
 
 /// The `cd` fails, is cancelled, is overtaken by another navigation, or
 /// the user goes to the other panel: the command does not run at all, and
-/// stays typed.
+/// is shown as not run.
 #[gpui::test]
 fn a_command_typed_after_a_cd_that_leads_nowhere_does_not_run(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
@@ -1452,7 +1460,8 @@ fn a_command_typed_after_a_cd_that_leads_nowhere_does_not_run(cx: &mut TestAppCo
             for place in [&dir, &other] {
                 assert!(!place.join("made").exists(), "{what}: {}", place.display());
             }
-            assert_eq!(typed_line(&workspace, vcx), "echo x > made", "{what}");
+            assert_eq!(typed_line(&workspace, vcx), "", "{what}");
+            assert!(not_run(&workspace, vcx).contains("echo x > made"), "{what}");
         };
         run_line(&workspace, vcx, "cd nowhere");
         run_line(&workspace, vcx, "echo x > made");
@@ -1929,7 +1938,8 @@ fn a_command_typed_after_cd_in_a_locked_tab_runs_in_the_new_tab(cx: &mut TestApp
             take_refusal(vcx) == Some(LocalAction::RunCommand)
         });
         assert!(!dir.join("made").exists());
-        assert_eq!(typed_line(&workspace, vcx), "echo x > made");
+        assert_eq!(typed_line(&workspace, vcx), "");
+        assert!(not_run(&workspace, vcx).contains("echo x > made"));
         let shown = active_table_on(&workspace, vcx, PanelSide::Left);
         assert_eq!(where_is(vcx, &shown), dir.join("a.zip").to_string_lossy());
     });

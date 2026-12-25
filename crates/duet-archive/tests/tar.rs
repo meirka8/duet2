@@ -7,8 +7,10 @@
 
 mod common;
 mod tar_util;
+mod zip_crypto_support;
+mod zip_support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common::*;
 use duet_archive::tar::{Codec, SeekShared, TarData, TarFormat, seek_index_of};
@@ -19,6 +21,7 @@ use duet_vfs::{FileSystem, ListOpts, TypedProvider};
 use futures_util::StreamExt;
 use tar_util::*;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use zip_crypto_support::{Live, LiveFs};
 
 // ------------------------------------------------------------ conformance
 
@@ -1268,7 +1271,10 @@ impl Raw {
     async fn new(bytes: &[u8], fmt: TarFormat, scratch: bool, limits: ArchiveLimits) -> Raw {
         let mem = MemFs::new();
         mem.put("/t.tar", bytes);
-        let mut src = source(mem, "/t.tar", "tar");
+        Raw::of(source(mem, "/t.tar", "tar"), fmt, scratch, limits).await
+    }
+
+    async fn of(mut src: MountSource, fmt: TarFormat, scratch: bool, limits: ArchiveLimits) -> Raw {
         let tmp = scratch.then(|| tempfile::tempdir().unwrap());
         if let Some(t) = &tmp {
             src.options.scratch = Some(ScratchSpace::standalone(t.path().join("mounts"), None));
@@ -1384,6 +1390,16 @@ async fn large_dictionaries_are_not_pooled_and_huge_ones_refused() {
     assert_eq!(raw.read(&members[1].0).await, members[1].1);
     assert_eq!(raw.state.idle_decoders(), 0);
     assert_eq!(raw.state.decoder_memory().used(), 0);
+    // 128 MiB (property 30), the most there may be: its decoder needs a
+    // little more than the dictionary.
+    let raw = Raw::new(
+        &xz_with_dict_prop(&tar, 30),
+        TarFormat::default(),
+        false,
+        ArchiveLimits::DEFAULT,
+    )
+    .await;
+    assert_eq!(raw.read(&members[1].0).await, members[1].1);
     // 256 MiB (property 32): over the per-block limit, refused at indexing.
     let err = parse(&xz_with_dict_prop(&tar, 32))
         .await
@@ -1453,6 +1469,76 @@ async fn a_dropped_read_stops_decoding() {
         0,
         "the abandoned decoder is dropped"
     );
+}
+
+/// Nor does one that is given any amount of data to make nothing of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_read_stops_though_nothing_is_unpacked() {
+    let mut w = TarW::new();
+    w.file("last", b"end");
+    let tar = w.finish();
+    // Some 27 MiB of empty frames between the header and the data.
+    let mut bytes = zst(&tar[..512]);
+    bytes.extend(zstd::encode_all(&b""[..], 1).unwrap().repeat(3_000_000));
+    bytes.extend(zst(&tar[512..]));
+    let mem = MemFs::new();
+    mem.put("/t.tar", &bytes);
+    let live = Arc::new(Mutex::new(Live {
+        bytes,
+        fault: None,
+        stall: None,
+        given: 0,
+    }));
+    let mut src = source(mem.clone(), "/t.tar", "tar");
+    src.fs = Arc::new(LiveFs {
+        inner: mem,
+        live: live.clone(),
+    });
+    let raw = Raw::of(src, TarFormat::default(), false, ArchiveLimits::DEFAULT).await;
+    live.lock().unwrap().given = 0;
+    let given = || live.lock().unwrap().given;
+    let mut r = raw.open("last").await;
+    // Every open reader of the container holds one.
+    let resting = Arc::strong_count(&live);
+    {
+        let mut buf = [0u8; 3];
+        let mut read = std::pin::pin!(r.read(&mut buf));
+        while given() < 2 << 20 {
+            let waits = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(read.as_mut().poll(cx).is_pending())
+            });
+            assert!(waits.await, "it was to take longer");
+            tokio::task::yield_now().await;
+        }
+    }
+    drop(r);
+    let (at, begun) = (given(), std::time::Instant::now());
+    let memory = raw.state.decoder_memory();
+    while Arc::strong_count(&live) > resting || memory.used() > 0 {
+        assert!(begun.elapsed() < std::time::Duration::from_secs(20));
+        tokio::task::yield_now().await;
+    }
+    assert!(given() - at <= 1 << 20, "{} more bytes", given() - at);
+}
+
+#[tokio::test]
+async fn only_the_decoder_asked_for_is_ended() {
+    let (tar, members) = many(2, 1000);
+    let raw = Raw::new(
+        &xz(&tar, None),
+        TarFormat::default(),
+        false,
+        ArchiveLimits::DEFAULT,
+    )
+    .await;
+    raw.read(&members[0].0).await;
+    let used = raw.state.decoder_memory().used();
+    assert!(raw.state.idle_decoders() == 1 && used > 0);
+    assert!(!raw.state.evict_one(&|_| false));
+    assert_eq!(raw.state.idle_decoders(), 1);
+    assert!(raw.state.evict_one(&|n| n == used));
+    assert_eq!(raw.state.idle_decoders(), 0);
+    assert_eq!(raw.state.decoder_memory().used(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
