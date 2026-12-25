@@ -481,8 +481,9 @@ after a job) drops entries that are gone but does not add new matches;
 search again for those. That includes an entry renamed with Shift+F6
 (which renames it in its own folder): it drops out of the listing. (7) Saved search definitions (FR-TOOL-05, P2)
 and a "search in results" mode are not implemented. The result list
-shows names, sizes and dates, not the matching line, and has no F3
-view key: Enter goes to the file, Alt+L feeds the panel.
+shows names, sizes and dates, not the matching line. F3 there views the
+one result under the cursor: Ctrl+PgDn in that viewer does not go to the
+next.
 
 **Root cause:** scope. GNOME's grab is outside the application;
 archive search is its own WBS row; VFS-backed traversal needs the async
@@ -507,9 +508,23 @@ FR-TOOL-05's saved definitions on top of `SearchSpec`.
 **Found during:** T-6.1.11, step 1 (branch `feature/phase-6-archive-search`),
 2026-12-25.
 
-- **The search dialog cannot turn it on yet.** The engine is there; the
-  switch, the line on what it costs, the list of archives left out and
-  going to a result come with the next steps.
+- **Off by default,** as in Total Commander. Alt+A in the dialog (Duet's own
+  key) turns it on, and the dialog then says what it costs. It stays on until it is
+  turned off or Duet is closed, like the dialog's other switches.
+- **Results in archives can't be fed to a panel yet.** Alt+L lists the
+  results on disk, and says how many it left out: in a notice, and in the
+  panel's header for as long as the list is shown. If all the results are
+  in archives, it feeds nothing and says why.
+- **Going to a result opens the archive as the panel would.** What changed
+  since the search is said, and the panel goes as far as there is a way:
+  to the nearest folder in the archive, or to the folder around it, there
+  onto the archive if it can't be opened. A file
+  replaced by another of the same name is not told apart.
+- **A panel can fail to open an archive the search went into,** and says
+  why: it holds the lists of the archives that are open, and a search has
+  memory of its own.
+- **The list of archives not fully searched has the first 1,000,** and says
+  how many there are.
 - **Only files that Enter opens as a folder are looked into,** by name.
   Packages and documents that are zip or ar files inside (`.deb`, `.jar`,
   `.docx`, `.epub`) are not, nor is an archive without its extension. One
@@ -544,6 +559,10 @@ FR-TOOL-05's saved definitions on top of `SearchSpec`.
   paths and details), on disk as in archives, since the dialog keeps them
   all. It then says "the first ... found", and a panel fed with them
   "first ... of ...". A narrower mask finds the rest.
+- **Feeding a panel a million results holds the window for about 0.6 s**
+  (measured in release), while the panel makes the text of its rows, as it
+  does for any folder of that size. The list itself is made and sorted
+  beside it (about 1 s; Esc gives up).
 - **Archives are searched one at a time, after all folders,** so results
   from them come last.
 

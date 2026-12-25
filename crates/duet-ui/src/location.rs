@@ -628,7 +628,10 @@ impl LocalAction {
                 "Names from an archive can\u{2019}t be used in the command line: commands \
                  can\u{2019}t reach them."
             }
-            Self::Search => "Searching in archives isn\u{2019}t available yet.",
+            Self::Search => {
+                "A search can\u{2019}t start inside an archive. Search from the folder the archive \
+                 is in, with Search archives (Alt+A) on."
+            }
             Self::TreeView => "The tree view isn\u{2019}t available in an archive.",
         }
     }

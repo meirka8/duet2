@@ -23,7 +23,7 @@ Preconditions are boolean predicates over UI-state context terms, evaluated by t
 
 ## Summary
 
-Total entries: **313**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
+Total entries: **315**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
 
 ---
 
@@ -279,11 +279,13 @@ Total entries: **313**, across 23 categories. Every id named in `design.md` §9.
 | search.by_size | Add a size-range filter | Search | `dialog` | FR-TOOL-04 |
 | search.by_date | Add a date-range filter | Search | `dialog` | FR-TOOL-04 |
 | search.by_attributes | Add an attribute filter | Search | `dialog` | FR-TOOL-04 |
-| search.in_archives | Include archive contents in the search | Search | `dialog` | FR-TOOL-04, T-6.1.11 |
+| search.in_archives | Include archive contents in the search | Search | `dialog` | Alt+A in the dialog; FR-TOOL-04, T-6.1.11 |
+| search.show_skipped | List the archives that were not searched, or only in part | Search | `dialog` | Alt+S in the dialog; T-6.1.11 |
 | search.feed_to_panel | Feed search results into a panel as a synthetic listing | Search | `search.has_results` | FR-TOOL-04 |
 | search.save_definition | Save the current search as a reusable definition | Search | `dialog` | FR-TOOL-05 |
 | search.load_definition | Load a saved search definition | Search | `dialog` | FR-TOOL-05 |
-| search.open_result | Open the location of a selected result | Search | `search.has_results` | |
+| search.open_result | Open the location of a selected result | Search | `search.has_results` | Enter in the result list |
+| search.view_result | View a selected result | Search | `search.has_results` | F3 in the result list; the dialog is there again when the viewer closes |
 
 ## Multi-rename
 

@@ -17,7 +17,7 @@ fn feed(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, root: &Path)
         root.to_path_buf(),
     );
     panel.update_in(vcx, |panel, window, cx| {
-        panel.feed_listing(root, "found".into(), Vec::new(), window, cx);
+        panel.feed_listing(root, "found".into(), Default::default(), window, cx);
     });
 }
 
