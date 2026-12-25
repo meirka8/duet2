@@ -253,7 +253,7 @@ pub(crate) fn build_spec(
     now: i64,
 ) -> Result<SearchSpec, String> {
     // The panel's own folder as it is, whatever is in its name.
-    let roots = if Path::new(&fields.roots) == base {
+    let roots = if fields.roots == base.to_string_lossy() {
         vec![base.to_path_buf()]
     } else {
         parse_roots(&fields.roots, base, home)

@@ -381,3 +381,183 @@ fn a_line_break_pasted_into_a_name_is_kept(cx: &mut TestAppContext) {
         assert_eq!(listed(dir.path()).len(), 5);
     });
 }
+
+/// Edits undone all the way leave the name as it was, on disk too.
+#[gpui::test]
+fn an_undo_in_the_rename_dialog_keeps_the_line_break(cx: &mut TestAppContext) {
+    use duet_widgets::input::{SelectAll, Undo};
+    with_workspace(cx, |workspace, vcx| {
+        let at = on_broken_names(&workspace, vcx, "x\ny");
+        for more in ["", "b"] {
+            vcx.dispatch_action(RenameDialog);
+            let dialog = open_rename_dialog_state(&workspace, vcx);
+            draw(vcx);
+            vcx.simulate_input("a");
+            vcx.dispatch_action(SelectAll);
+            vcx.simulate_input("z");
+            for _ in 0..4 {
+                vcx.dispatch_action(Undo);
+            }
+            assert_eq!(dialog.read_with(vcx, |d, cx| d.stem_value(cx)), at.name);
+            vcx.simulate_input(more);
+            press_enter(vcx);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.rename_dialog.is_none())
+            });
+        }
+        wait_until(vcx, |_| !at.file.exists());
+        let names = listed(&at.from);
+        assert!(names == ["x\nyb"] || names == ["bx\ny"], "{names:?}");
+    });
+}
+
+/// F5, F6, F7 and the links don't take a folder whose path isn't UTF-8 for
+/// the one it looks like.
+#[gpui::test]
+fn a_folder_that_is_not_utf8_is_not_written_as_another(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStrExt as _;
+    with_workspace(cx, |workspace, vcx| {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let odd = root.path().join(std::ffi::OsStr::from_bytes(b"in\xffto"));
+        for dir in [&from, &odd, &root.path().join("in\u{fffd}to")] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(from.join("a.txt"), b"a").unwrap();
+        let right =
+            workspace.read_with(vcx, |ws, cx| ws.right_panel.read(cx).active_table().clone());
+        navigate_panel_to(vcx, &right, odd.clone());
+        focus_left_panel_at(&workspace, vcx, &from);
+        let left = left_active_table(&workspace, vcx);
+        left.update(vcx, |t, cx| t.select_file_by_name("a.txt", cx));
+        let opened = |vcx: &mut VisualTestContext| {
+            draw(vcx);
+            workspace.read_with(vcx, |ws, _| {
+                ws.copy_move_dialog.is_some()
+                    || ws.link_dialog.is_some()
+                    || ws.mkdir_dialog.is_some()
+            })
+        };
+        vcx.dispatch_action(CopyDialog);
+        assert!(!opened(vcx));
+        vcx.dispatch_action(MoveDialog);
+        assert!(!opened(vcx));
+        vcx.dispatch_action(SymlinkDialog);
+        assert!(!opened(vcx));
+        focus_left_panel_at(&workspace, vcx, &odd);
+        vcx.dispatch_action(MkdirDialog);
+        assert!(!opened(vcx));
+        // The other panel shows an ordinary folder now: F5 works.
+        navigate_panel_to(vcx, &right, root.path().to_path_buf());
+        focus_left_panel_at(&workspace, vcx, &from);
+        vcx.dispatch_action(CopyDialog);
+        assert!(opened(vcx));
+    });
+}
+
+/// Two quick edits around the line break, undone at once, in every field that
+/// decides where a file goes; with the names that look like it beside it.
+#[gpui::test]
+fn an_undo_leads_to_no_other_file_or_folder(cx: &mut TestAppContext) {
+    edit_undo_and_enter(cx, &["copy", "move", "rename"]);
+}
+
+/// By itself: every key is slow while the job waits for the answer.
+#[gpui::test]
+fn an_undo_in_the_conflict_dialog_leads_to_no_other_file(cx: &mut TestAppContext) {
+    edit_undo_and_enter(cx, &["conflict"]);
+}
+
+fn edit_undo_and_enter(cx: &mut TestAppContext, dialogs: &[&str]) {
+    fn edit_and_undo(vcx: &mut VisualTestContext) {
+        vcx.simulate_keystrokes("home");
+        vcx.simulate_input("x");
+        vcx.simulate_keystrokes("end");
+        vcx.simulate_input("y");
+        // Two undos if the machine was slower than a second between them.
+        vcx.simulate_keystrokes("ctrl-z ctrl-z");
+        draw(vcx);
+    }
+    const NAME: &str = "a\nb";
+    const ALIKE: [&str; 2] = ["a\u{2424}b", "a\u{21b5}b"];
+    with_workspace(cx, |workspace, vcx| {
+        for &what in dialogs {
+            let at = on_broken_names(&workspace, vcx, NAME);
+            let alike = ALIKE.map(|name| at.into.with_file_name(name));
+            alike
+                .iter()
+                .for_each(|dir| std::fs::create_dir(dir).unwrap());
+            let closed = |ws: &Workspace| {
+                ws.copy_move_dialog.is_none()
+                    && ws.rename_dialog.is_none()
+                    && ws.conflict_dialog.is_none()
+            };
+            match what {
+                "rename" => {
+                    vcx.dispatch_action(RenameDialog);
+                    open_rename_dialog_state(&workspace, vcx);
+                }
+                "move" => vcx.dispatch_action(MoveDialog),
+                _ => vcx.dispatch_action(CopyDialog),
+            }
+            draw(vcx);
+            if what == "conflict" {
+                std::fs::write(at.into.join(NAME), b"old").unwrap();
+                press_enter(vcx);
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some())
+                });
+                vcx.dispatch_action(ConflictRename);
+                draw(vcx);
+            }
+            edit_and_undo(vcx);
+            if what == "conflict" {
+                vcx.simulate_keystrokes("end");
+                vcx.simulate_input("2");
+            }
+            press_enter(vcx);
+            let there = match what {
+                "rename" => at.file.clone(),
+                "conflict" => at.into.join("a\nb2"),
+                _ => at.into.join(NAME),
+            };
+            wait_until(vcx, |vcx| {
+                there.is_file() && workspace.read_with(vcx, |ws, _| closed(ws))
+            });
+            for dir in &alike {
+                assert_eq!(listed(dir), [""; 0], "{what}");
+            }
+            let left: &[&str] = if what == "move" { &[] } else { &[NAME] };
+            assert_eq!(listed(&at.from), left, "{what}");
+            match what {
+                "rename" => assert_eq!(listed(&at.into), [""; 0]),
+                "conflict" => assert_eq!(listed(&at.into), [NAME, "a\nb2"]),
+                _ => assert_eq!(listed(&at.into), [NAME], "{what}"),
+            }
+        }
+    });
+}
+
+/// A sign typed over the line break, or beside it, is what the file is called.
+#[gpui::test]
+fn a_typed_sign_is_in_the_name(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        for (keys, name) in [
+            ("home right shift-right", "a\u{2424}b"),
+            ("home right", "a\u{2424}\nb"),
+            ("home right right", "a\n\u{2424}b"),
+        ] {
+            let at = on_broken_names(&workspace, vcx, "a\nb");
+            vcx.dispatch_action(RenameDialog);
+            open_rename_dialog_state(&workspace, vcx);
+            draw(vcx);
+            vcx.simulate_keystrokes(keys);
+            vcx.simulate_input("\u{2424}");
+            press_enter(vcx);
+            wait_until(vcx, |vcx| {
+                !at.file.exists() && workspace.read_with(vcx, |ws, _| ws.rename_dialog.is_none())
+            });
+            assert_eq!(listed(&at.from), [name]);
+        }
+    });
+}

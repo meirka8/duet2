@@ -2741,11 +2741,16 @@ entry, so a file key pressed at that moment acts on it.
 ## Names with a line break in them
 
 In a field for a name or a path (F5, F6, Shift+F6, F7, the link, search and
-conflict dialogs, the path bar) a sign stands for a line break, `␤` or another
-if the text has that one itself. The name is used with its line break, and a
+conflict dialogs, the path bar) the sign `↵` stands for a line break. A name
+that has this character itself looks the same there; what is typed is that
+character, though, and no line break.
+The name is used with its line break, and a
 text copied from the field has it too. Of a pasted text the line breaks
 around it are dropped and the others kept, with a sign; before, `a`, line
 break, `b` became `ab`.
+
+A field doesn't take a pasted text with a noncharacter (U+FDD0 to U+FDEF) that
+it uses for line breaks itself; a name with such characters can be edited.
 
 The other fields (the mask dialog, the attributes dialog, the viewer's Find
 and Go to) drop a pasted `\n`, and show the rarer line breaks as a blank. The

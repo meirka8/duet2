@@ -3986,6 +3986,11 @@ impl Workspace {
         if source_table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
             return;
         }
+        // Shown with another character it would be another folder.
+        let Some(initial_destination) = dest_dir.to_str().map(str::to_owned) else {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        };
         if kind == JobKind::Move {
             source_table.update(cx, |table, cx| table.expect_next(cx));
         }
@@ -3997,8 +4002,6 @@ impl Workspace {
             window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         }
-
-        let initial_destination = dest_dir.to_string_lossy().into_owned();
 
         self.copy_move_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
@@ -4755,7 +4758,10 @@ impl Workspace {
         let Some(dir) = self.require_local(side, LocalAction::CreateFolder, window, cx) else {
             return;
         };
-        let mut initial = dir.to_string_lossy().into_owned();
+        let Some(mut initial) = dir.to_str().map(str::to_owned) else {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        };
         if !initial.ends_with('/') {
             initial.push('/');
         }
@@ -4974,10 +4980,11 @@ impl Workspace {
 
         // The base name: a fed search result (T-5.3.7) is named by its
         // relative path, and the link goes straight into `dest_dir`.
-        let initial_link_path = dest_dir
-            .join(crate::file_table::base_name(&name))
-            .to_string_lossy()
-            .into_owned();
+        let link_path = dest_dir.join(crate::file_table::base_name(&name));
+        let Some(initial_link_path) = link_path.to_str().map(str::to_owned) else {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        };
 
         self.link_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();

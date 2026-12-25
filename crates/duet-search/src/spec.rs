@@ -193,7 +193,8 @@ impl SearchSpec {
 /// `home`, relative ones resolved against `base` (the panel's folder).
 pub fn parse_roots(text: &str, base: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     text.split(';')
-        .map(str::trim)
+        // Not a line break, which can be the end of a name.
+        .map(|s| s.trim_matches([' ', '\t']))
         .filter(|s| !s.is_empty())
         .map(|s| {
             let expanded = match (s.strip_prefix('~'), home) {
@@ -402,6 +403,11 @@ mod tests {
             vec![PathBuf::from("/panel/~other")]
         );
         assert!(parse_roots(" ; ", base, Some(home)).is_empty());
+        // The end of a name, not a blank around it.
+        assert_eq!(
+            parse_roots("/a\n ;\t/other", base, Some(home)),
+            [PathBuf::from("/a\n"), PathBuf::from("/other")]
+        );
     }
 
     #[test]

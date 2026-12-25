@@ -7,12 +7,11 @@
 //! breaks in them.
 
 use std::cell::RefCell;
-use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, ClipboardItem, Entity, EntityInputHandler as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, Styled as _, Subscription, Window, div,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
 };
 
 pub use gpui_component::input::*;
@@ -26,112 +25,55 @@ pub fn is_line_break(c: char) -> bool {
     )
 }
 
-/// The characters shown for line breaks, the usual ones first.
-const SIGNS: &str = "\u{2424}\u{240d}\u{240a}\u{21b5}\u{23ce}\u{240b}\u{240c}\u{241c}\u{241d}\u{241e}\u{241f}\u{b6}";
+/// Every line break there is, for [`Codes`].
+const LINE_BREAKS: [char; 8] = [
+    '\n', '\r', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
+];
 
-/// A text as a field shows it: with a sign for every line break, which can't
-/// be seen there and stops the cursor. Where the signs are is remembered, so
-/// that the same character typed by the user is that character.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct OneLine {
-    shown: String,
-    /// Where in `shown` a sign is, and for which line break.
-    breaks: Vec<(usize, char)>,
-}
+/// What a field holds for each line break, which can't be seen there and
+/// stops the cursor: a Unicode noncharacter, U+FDD0 to U+FDEF, drawn as `\u{21b5}`
+/// (`vendor/README.md`). Nobody types one and it has no other meaning, so it
+/// is that line break wherever an edit, an undo or an input method puts it.
+///
+/// Those that the first text of the field has itself are not used. (With more
+/// than 24 of them a line break may be left without one: it stays as it is.)
+struct Codes([Option<char>; 8]);
 
-impl OneLine {
-    fn new(text: &str) -> Self {
-        let mut signs = SIGNS.chars().filter(|sign| !text.contains(*sign));
-        let mut chosen: Vec<(char, char)> = Vec::new();
-        let mut line = Self::default();
-        for c in text.chars() {
-            if !is_line_break(c) {
-                line.shown.push(c);
-                continue;
-            }
-            let sign = match chosen.iter().find(|(_, is)| *is == c) {
-                Some((sign, _)) => *sign,
-                None => {
-                    let sign = signs.next().unwrap_or(char::REPLACEMENT_CHARACTER);
-                    chosen.push((sign, c));
-                    sign
+impl Codes {
+    fn for_text(text: &str) -> Self {
+        let mut free = ('\u{fdd0}'..='\u{fdef}').filter(|code| !text.contains(*code));
+        // Those the text needs come first.
+        let mut codes = Self([None; 8]);
+        for needed in [true, false] {
+            for (code, is) in codes.0.iter_mut().zip(LINE_BREAKS) {
+                if text.contains(is) == needed {
+                    *code = free.next();
                 }
-            };
-            line.breaks.push((line.shown.len(), c));
-            line.shown.push(sign);
-        }
-        line
-    }
-
-    /// The text meant by the part `range` of what is shown.
-    fn meant(&self, range: Range<usize>) -> String {
-        let mut breaks = self.breaks.iter().peekable();
-        let mut text = String::new();
-        for (ix, c) in self.shown.char_indices() {
-            let real = breaks.next_if(|(at, _)| *at == ix).map_or(c, |b| b.1);
-            if range.contains(&ix) {
-                text.push(real);
             }
         }
-        text
+        codes
     }
 
-    /// What is shown after `shown` became `now`, and the part of it that is
-    /// new. The line breaks outside of that part are still there.
-    fn edited(&self, now: String) -> (Self, Range<usize>) {
-        let common = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
-            a.zip(b)
-                .take_while(|(a, b)| a == b)
-                .map(|(c, _)| c.len_utf8())
-                .sum::<usize>()
+    /// What the field holds for `text`. `None` if `text` has one of the codes
+    /// itself, which would be taken for a line break.
+    fn encode(&self, text: &str) -> Option<String> {
+        if text.contains(|c| self.0.contains(&Some(c))) {
+            return None;
+        }
+        let code = |c| {
+            let ix = LINE_BREAKS.iter().position(|is| *is == c)?;
+            self.0[ix]
         };
-        let start = common(&mut self.shown.chars(), &mut now.chars());
-        let end = common(
-            &mut self.shown[start..].chars().rev(),
-            &mut now[start..].chars().rev(),
-        );
-        let (old_end, new_end) = (self.shown.len() - end, now.len() - end);
-        let breaks = self.breaks.iter().filter_map(|&(at, c)| match at {
-            at if at < start => Some((at, c)),
-            at if at >= old_end => Some((at - old_end + new_end, c)),
-            _ => None,
-        });
-        let breaks = breaks.collect();
-        (Self { shown: now, breaks }, start..new_end)
-    }
-}
-
-/// What the text of a [`NameField`] means.
-#[derive(Default)]
-struct Meaning {
-    line: OneLine,
-    /// The texts before edits that took line breaks out, for an undo.
-    earlier: Vec<OneLine>,
-}
-
-impl Meaning {
-    /// The field shows `now`, after a key, an undo, or something of ours.
-    fn follow(&mut self, now: &str) {
-        if self.line.shown == now {
-            return;
-        }
-        let (line, new) = self.line.edited(now.to_string());
-        let undone = (!new.is_empty())
-            .then(|| {
-                let same = |e: &&OneLine| {
-                    e.shown == now && e.breaks.iter().any(|(at, _)| new.contains(at))
-                };
-                self.earlier.iter().rev().find(same).cloned()
-            })
-            .flatten();
-        self.replace(undone.unwrap_or(line));
+        Some(text.chars().map(|c| code(c).unwrap_or(c)).collect())
     }
 
-    fn replace(&mut self, line: OneLine) {
-        let old = std::mem::replace(&mut self.line, line);
-        if old.breaks.len() > self.line.breaks.len() && !self.earlier.contains(&old) {
-            self.earlier.push(old);
-        }
+    /// The text the field means when it holds `held`.
+    fn decode(&self, held: &str) -> String {
+        let line_break = |c| {
+            let ix = self.0.iter().position(|code| *code == Some(c))?;
+            Some(LINE_BREAKS[ix])
+        };
+        held.chars().map(|c| line_break(c).unwrap_or(c)).collect()
     }
 }
 
@@ -141,14 +83,13 @@ thread_local! {
 }
 
 /// A field for a file's name or path, which may have a line break in it: the
-/// field shows a sign for it, and [`Self::value`] has the line break again.
-/// So has a text copied from the field; one that is pasted loses the line
-/// breaks around it, and its others are kept. Draw it with [`Self::element`],
-/// and read and write the text here, not through [`Self::state`].
+/// field shows a sign for it, and [`Self::value`] has the line break. So has
+/// a text copied from the field; one that is pasted loses the line breaks
+/// around it, and its others are kept. Draw it with [`Self::element`], and
+/// read and write the text here, not through [`Self::state`].
 pub struct NameField {
     state: Entity<InputState>,
-    meaning: Rc<RefCell<Meaning>>,
-    _changes: Subscription,
+    codes: Rc<Codes>,
 }
 
 impl NameField {
@@ -158,29 +99,16 @@ impl NameField {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let line = OneLine::new(value);
+        let codes = Codes::for_text(value);
+        let held = codes.encode(value).expect("codes the text doesn't have");
         let state = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(line.shown.clone())
+                .default_value(held)
                 .placeholder(placeholder)
-        });
-        let meaning = Rc::new(RefCell::new(Meaning {
-            line,
-            earlier: Vec::new(),
-        }));
-        // Every edit by itself: several at once can't be told apart.
-        let changes = window.subscribe(&state, cx, {
-            let meaning = meaning.clone();
-            move |state, event, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    meaning.borrow_mut().follow(&state.read(cx).value());
-                }
-            }
         });
         Self {
             state,
-            meaning,
-            _changes: changes,
+            codes: Rc::new(codes),
         }
     }
 
@@ -190,31 +118,30 @@ impl NameField {
     }
 
     pub fn value(&self, cx: &App) -> String {
-        let mut meaning = self.meaning.borrow_mut();
-        meaning.follow(&self.state.read(cx).value());
-        meaning.line.meant(0..usize::MAX)
+        self.codes.decode(&self.state.read(cx).value())
     }
 
+    /// A `value` with a noncharacter that this field uses for a line break is
+    /// not taken: the field keeps what it has.
     pub fn set_value(&self, value: &str, window: &mut Window, cx: &mut App) {
-        let line = OneLine::new(value);
-        let shown = line.shown.clone();
-        self.meaning.borrow_mut().replace(line);
-        self.state
-            .update(cx, |state, cx| state.set_value(shown, window, cx));
+        if let Some(held) = self.codes.encode(value) {
+            self.state
+                .update(cx, |state, cx| state.set_value(held, window, cx));
+        }
     }
 
     /// The field, as wide as its parent.
     pub fn element(&self) -> impl IntoElement + use<> {
         let copy = |cut: bool| {
-            let (state, meaning) = (self.state.clone(), self.meaning.clone());
+            let (state, codes) = (self.state.clone(), self.codes.clone());
             move |window: &mut Window, cx: &mut App| {
-                if copy_from(&state, &meaning, cut, window, cx) {
+                if copy_from(&state, &codes, cut, window, cx) {
                     cx.stop_propagation();
                 }
             }
         };
         let (copy, cut) = (copy(false), copy(true));
-        let (state, meaning) = (self.state.clone(), self.meaning.clone());
+        let (state, codes) = (self.state.clone(), self.codes.clone());
         // Before the widget's own handlers.
         div()
             .w_full()
@@ -222,7 +149,7 @@ impl NameField {
             .capture_action(move |_: &Cut, window, cx| cut(window, cx))
             .capture_action(move |_: &Paste, window, cx| {
                 cx.stop_propagation();
-                paste_into(&state, &meaning, window, cx);
+                paste_into(&state, &codes, window, cx);
             })
             .child(Input::new(&self.state))
     }
@@ -232,33 +159,20 @@ impl NameField {
 /// widget copies it.
 fn copy_from(
     state: &Entity<InputState>,
-    meaning: &RefCell<Meaning>,
+    codes: &Codes,
     cut: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    let selected = state.update(cx, |state, cx| state.selected_text_range(true, window, cx));
-    let Some(selected) = selected.map(|selection| selection.range) else {
+    let held = state.update(cx, |state, cx| {
+        let selected = state.selected_text_range(true, window, cx)?.range;
+        state.text_for_range(selected, &mut None, window, cx)
+    });
+    let Some(held) = held else {
         return false;
     };
-    let text = {
-        let mut meaning = meaning.borrow_mut();
-        meaning.follow(&state.read(cx).value());
-        let line = &meaning.line;
-        let mut utf16 = 0;
-        let mut range = line.shown.len()..line.shown.len();
-        for (ix, c) in line.shown.char_indices() {
-            if utf16 == selected.start {
-                range.start = ix;
-            }
-            if utf16 == selected.end {
-                range.end = ix;
-            }
-            utf16 += c.len_utf16();
-        }
-        line.meant(range)
-    };
-    if !text.contains(is_line_break) {
+    let text = codes.decode(&held);
+    if text == held {
         return false;
     }
     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -269,59 +183,20 @@ fn copy_from(
     true
 }
 
-fn paste_into(
-    state: &Entity<InputState>,
-    meaning: &RefCell<Meaning>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+/// Pastes, unless the text has a noncharacter that the field uses.
+fn paste_into(state: &Entity<InputState>, codes: &Codes, window: &mut Window, cx: &mut App) {
     let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
         return;
     };
     let ours = COPIED.with_borrow(|copied| *copied == text);
-    let pasted = OneLine::new(if ours {
+    let text = if ours {
         &text
     } else {
         text.trim_matches(is_line_break)
-    });
-    let selected = state.update(cx, |state, cx| {
-        let selected = state.selected_text_range(true, window, cx);
-        state.replace(pasted.shown.clone(), window, cx);
-        selected
-    });
-    let now = state.read(cx).value();
-    let mut meaning = meaning.borrow_mut();
-    // Where it went, by the selection: by the texts alone, one like the text
-    // it replaced would not be seen.
-    let start = selected.map_or(0, |selected| {
-        let mut utf16 = 0;
-        let before = now.char_indices().find(|(_, c)| {
-            let found = utf16 >= selected.range.start;
-            utf16 += c.len_utf16();
-            found
-        });
-        before.map_or(now.len(), |(ix, _)| ix)
-    });
-    let end = start + pasted.shown.len();
-    if now.get(start..end) != Some(pasted.shown.as_str()) {
-        // Refused by the field.
-        return;
+    };
+    if let Some(held) = codes.encode(text) {
+        state.update(cx, |state, cx| state.replace(held, window, cx));
     }
-    let old_end = meaning.line.shown.len() + end - now.len();
-    let old = meaning.line.breaks.iter();
-    let mut breaks: Vec<_> = old
-        .filter_map(|&(at, c)| match at {
-            at if at < start => Some((at, c)),
-            at if at >= old_end => Some((at - old_end + end, c)),
-            _ => None,
-        })
-        .chain(pasted.breaks.iter().map(|&(at, c)| (at + start, c)))
-        .collect();
-    breaks.sort_unstable();
-    meaning.replace(OneLine {
-        shown: now.to_string(),
-        breaks,
-    });
 }
 
 #[cfg(test)]
@@ -329,47 +204,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_line_break_is_shown_as_a_sign_and_meant_as_itself() {
-        assert_eq!(OneLine::new("/a b").breaks, []);
-        for path in [
-            "/two\nlines\n",
-            "/\u{2424}/\n\r\n",
-            "/\u{1c}\u{1d}\u{1e}\u{85}\u{2028}\u{2029}\n\r",
+    fn the_field_holds_a_code_for_every_line_break() {
+        assert_eq!(Codes::for_text("").encode("/a b").unwrap(), "/a b");
+        let all: String = LINE_BREAKS.iter().collect();
+        let others: String = ('\u{fdd0}'..='\u{fde7}').collect();
+        let every: String = ('\u{fdd0}'..='\u{fdef}').collect();
+        for text in [
+            "/two\nlines\n".to_string(),
+            format!("/{all}\u{2424}{all}"),
+            // With codes in it: 24 leave enough, 32 none.
+            format!("/{others}{all}"),
+            format!("/{every}{all}"),
         ] {
-            let line = OneLine::new(path);
-            assert!(!line.shown.contains(is_line_break), "{line:?}");
-            assert_eq!(line.shown.chars().count(), path.chars().count());
-            assert_eq!(line.meant(0..usize::MAX), path);
+            let codes = Codes::for_text(&text);
+            let held = codes.encode(&text).unwrap();
+            assert_eq!(held.contains(is_line_break), text.contains(&every));
+            assert_eq!(codes.decode(&held), text);
         }
-    }
-
-    /// What the text means after the field showed each of `shown`.
-    fn after(text: &str, shown: &[&str]) -> String {
-        let mut meaning = Meaning {
-            line: OneLine::new(text),
-            earlier: Vec::new(),
-        };
-        shown.iter().for_each(|now| meaning.follow(now));
-        meaning.line.meant(0..usize::MAX)
-    }
-
-    #[test]
-    fn a_sign_is_a_line_break_only_where_it_was_one() {
-        let shown = "x\u{2424}y";
-        // Edits around it.
-        let around = ["ax\u{2424}y", "ax\u{2424}y\u{e9}", "a\u{2424}y\u{e9}"];
-        assert_eq!(after("x\ny", &around), "a\ny\u{e9}");
-        // Another beside it, deleted, and typed anew.
-        assert_eq!(after("x\ny", &["x\u{2424}\u{2424}y"]), "x\n\u{2424}y");
-        assert_eq!(
-            after("x\ny", &["xy", "x\u{2424}\u{2424}y"]),
-            "x\u{2424}\u{2424}y"
-        );
-        // All of it typed over.
-        assert_eq!(after("x\ny", &["x", "x\u{2424}", shown]), shown);
-        // All of it deleted, and that undone.
-        assert_eq!(after("x\ny", &["", shown]), "x\ny");
-        assert_eq!(after("x\ny", &["y", "", "y", shown]), "x\ny");
+        assert!(LINE_BREAKS.iter().all(|c| is_line_break(*c)));
+        // One the field uses is not taken for a line break.
+        assert_eq!(Codes::for_text("").encode("a\u{fdd0}"), None);
     }
 
     /// Every kind of line break, between text of both directions, shaped as
@@ -435,14 +289,14 @@ mod tests {
         fields.read_with(vcx, |fields, cx| fields.name.value(cx))
     }
 
-    fn shown(fields: &Entity<Fields>, vcx: &mut gpui::VisualTestContext) -> String {
+    fn held(fields: &Entity<Fields>, vcx: &mut gpui::VisualTestContext) -> String {
         fields.read_with(vcx, |f, cx| f.name.state().read(cx).value().to_string())
     }
 
     #[gpui::test]
     fn a_name_field_has_the_text_it_was_given(cx: &mut gpui::TestAppContext) {
         with_field(cx, "a\nb", |fields, vcx| {
-            assert_eq!(shown(fields, vcx), "a\u{2424}b");
+            assert_eq!(held(fields, vcx), "a\u{fdd0}b");
             assert_eq!(value(fields, vcx), "a\nb");
             fields.update_in(vcx, |f, window, cx| {
                 f.name.set_value("\u{2424}\n", window, cx);
@@ -495,8 +349,264 @@ mod tests {
                 vcx.write_to_clipboard(ClipboardItem::new_string(format!("{c}a{c}b{c}")));
                 vcx.dispatch_action(Paste);
                 assert_eq!(value(fields, vcx), format!("a{c}bd"), "{c:?}");
-                assert!(!shown(fields, vcx).contains(is_line_break));
+                assert!(!held(fields, vcx).contains(is_line_break));
             });
         }
+    }
+
+    /// Of an undo, of a composition after a pause, of texts that look alike.
+    #[gpui::test]
+    fn undo_and_redo_bring_the_line_breaks_back(cx: &mut gpui::TestAppContext) {
+        fn both_ways(fields: &Entity<Fields>, vcx: &mut gpui::VisualTestContext, now: &str) {
+            assert_eq!(value(fields, vcx), now);
+            for _ in 0..2 {
+                vcx.dispatch_action(Undo);
+                assert_eq!(value(fields, vcx), "x\ny");
+                vcx.dispatch_action(Redo);
+                assert_eq!(value(fields, vcx), now);
+            }
+        }
+        for pasted in ["p\nq", "x\u{2424}y"] {
+            with_field(cx, "x\ny", |fields, vcx| {
+                vcx.write_to_clipboard(ClipboardItem::new_string(pasted.into()));
+                vcx.dispatch_action(SelectAll);
+                vcx.dispatch_action(Paste);
+                both_ways(fields, vcx, pasted);
+            });
+        }
+        with_field(cx, "x\ny", |fields, vcx| {
+            std::thread::sleep(PAUSE);
+            vcx.dispatch_action(SelectAll);
+            compose(fields, vcx, "\u{306b}");
+            compose(fields, vcx, "\u{65e5}");
+            commit(fields, vcx, "\u{65e5}\u{672c}");
+            both_ways(fields, vcx, "\u{65e5}\u{672c}");
+        });
+    }
+
+    /// One typed over a selected line break, or beside one, or deleted there.
+    #[gpui::test]
+    fn a_typed_sign_beside_a_line_break_is_that_character(cx: &mut gpui::TestAppContext) {
+        for sign in ["\u{2424}", "\u{21b5}"] {
+            with_field(cx, "a\nb", |fields, vcx| {
+                vcx.simulate_keystrokes("home right shift-right");
+                vcx.simulate_input(sign);
+                assert_eq!(value(fields, vcx), format!("a{sign}b"));
+            });
+            with_field(cx, "a\nb", |fields, vcx| {
+                vcx.simulate_keystrokes("home right");
+                vcx.simulate_input(sign);
+                assert_eq!(value(fields, vcx), format!("a{sign}\nb"));
+                vcx.simulate_keystrokes("right");
+                vcx.simulate_input(sign);
+                assert_eq!(value(fields, vcx), format!("a{sign}\n{sign}b"));
+                vcx.dispatch_action(Backspace);
+                assert_eq!(value(fields, vcx), format!("a{sign}\nb"));
+                vcx.simulate_keystrokes("home right delete");
+                assert_eq!(value(fields, vcx), "a\nb");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_paste_into_a_composition_keeps_its_line_breaks(cx: &mut gpui::TestAppContext) {
+        with_field(cx, "x\ny", |fields, vcx| {
+            compose(fields, vcx, "\u{306b}");
+            vcx.write_to_clipboard(ClipboardItem::new_string("p\nq".into()));
+            vcx.dispatch_action(Paste);
+            let now = value(fields, vcx);
+            assert_eq!(now.matches('\n').count(), 2, "{now:?}");
+            assert!(!now.contains('\u{306b}'));
+        });
+    }
+
+    /// Longer than what the widget undoes at once.
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(1050);
+
+    fn compose(fields: &Entity<Fields>, vcx: &mut gpui::VisualTestContext, text: &str) {
+        let state = fields.read_with(vcx, |f, _| f.name.state().clone());
+        state.update_in(vcx, |state, window, cx| {
+            state.replace_and_mark_text_in_range(None, text, None, window, cx);
+        });
+    }
+
+    fn commit(fields: &Entity<Fields>, vcx: &mut gpui::VisualTestContext, text: &str) {
+        let state = fields.read_with(vcx, |f, _| f.name.state().clone());
+        state.update_in(vcx, |state, window, cx| {
+            state.replace_text_in_range(None, text, window, cx);
+        });
+    }
+
+    /// Xorshift: the same edits in every run.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+
+        fn text(&mut self, longest: usize) -> String {
+            const CHARS: [char; 7] = ['a', 'b', ' ', '\n', '\r', '\u{2424}', '\u{21b5}'];
+            (0..1 + self.below(longest))
+                .map(|_| CHARS[self.below(CHARS.len())])
+                .collect()
+        }
+    }
+
+    /// The text without its difference between line breaks and signs.
+    fn look(text: &str) -> String {
+        let sign = |c| is_line_break(c) || ['\u{2424}', '\u{21b5}'].contains(&c);
+        text.replace(sign, "?")
+    }
+
+    /// Takes back (or does again) the last edits of one version, as the widget
+    /// does. An edit is its version and the texts before and after it.
+    type Edits = Vec<(u32, String, String)>;
+    fn step_back(from: &mut Edits, to: &mut Edits, redo: bool) -> Option<String> {
+        let version = from.last()?.0;
+        let mut text = None;
+        while let Some(edit) = from.pop_if(|edit| edit.0 == version) {
+            text = Some(if redo { edit.2.clone() } else { edit.1.clone() });
+            to.push(edit);
+        }
+        text
+    }
+
+    /// Random edits of `cases` fields, with undo and redo, against a model.
+    /// Returns how many fields were followed to the end: where the widget
+    /// undoes in other steps than the model, the rest is not compared.
+    fn random_edits(cx: &mut gpui::TestAppContext, cases: u64, pauses: bool) -> u64 {
+        let mut followed = 0;
+        for case in 1..=cases {
+            let mut random = Random(case.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            (0..5).for_each(|_| _ = random.below(2));
+            let start = random.text(6);
+            with_field(cx, &start, |fields, vcx| {
+                let mut text = start.clone();
+                let mut log = format!("{start:?}");
+                let (mut undos, mut redos) = (Edits::new(), Edits::new());
+                let (mut version, mut undone) = (0, false);
+                // The widget still has what was undone before other edits,
+                // and does it again anywhere.
+                let mut stale = false;
+                let mut began = std::time::Instant::now();
+                for _ in 0..1 + random.below(8) {
+                    let op = random.below(12);
+                    if op >= 8 {
+                        let redo = op >= 10 && undone;
+                        if redo && stale {
+                            return;
+                        }
+                        let now = if redo {
+                            step_back(&mut redos, &mut undos, true)
+                        } else {
+                            step_back(&mut undos, &mut redos, false)
+                        };
+                        let Some(now) = now else { continue };
+                        if redo {
+                            vcx.dispatch_action(Redo);
+                        } else {
+                            vcx.dispatch_action(Undo);
+                            undone = true;
+                        }
+                        text = now;
+                        log += if redo { ", redo" } else { ", undo" };
+                    } else {
+                        if undone {
+                            stale |= !redos.is_empty();
+                            redos.clear();
+                            undone = false;
+                        }
+                        if pauses && random.below(3) == 0 {
+                            std::thread::sleep(PAUSE);
+                            version += 1;
+                            began = std::time::Instant::now();
+                            log += ", pause";
+                        }
+                        let mut chars: Vec<char> = text.chars().collect();
+                        let from = random.below(chars.len() + 1);
+                        let to = from + random.below(2) * random.below(chars.len() - from + 1);
+                        fields.update_in(vcx, |f, window, cx| {
+                            f.name.state().update(cx, |state, cx| {
+                                let at = Position::new(0, from as u32);
+                                state.set_cursor_position(at, window, cx);
+                            });
+                        });
+                        (from..to).for_each(|_| vcx.simulate_keystrokes("shift-right"));
+                        let selected: String = chars[from..to].iter().collect();
+                        let mut part = from..to;
+                        let mut new = String::new();
+                        match op {
+                            0 | 1 => {
+                                new = ["a", " ", "\u{2424}", "\u{21b5}"][random.below(4)].into();
+                                vcx.simulate_input(&new);
+                            }
+                            2 => {
+                                vcx.dispatch_action(Backspace);
+                                if from == to {
+                                    part.start = from.saturating_sub(1);
+                                }
+                            }
+                            3 => {
+                                vcx.dispatch_action(Delete);
+                                if from == to {
+                                    part.end = (to + 1).min(chars.len());
+                                }
+                            }
+                            4 | 5 if from == to => continue,
+                            4 => vcx.dispatch_action(Copy),
+                            5 => vcx.dispatch_action(Cut),
+                            _ => {
+                                let paste = random.text(3);
+                                vcx.write_to_clipboard(ClipboardItem::new_string(paste.clone()));
+                                let ours = COPIED.with_borrow(|copied| *copied == paste);
+                                new = if ours {
+                                    paste
+                                } else {
+                                    paste.trim_matches(is_line_break).into()
+                                };
+                                vcx.dispatch_action(Paste);
+                            }
+                        }
+                        log += &format!(", edit {op} at {from}..{to} {new:?}");
+                        if op == 4 || op == 5 {
+                            let copied = vcx.read_from_clipboard().and_then(|item| item.text());
+                            assert_eq!(copied, Some(selected), "{log}");
+                        }
+                        if op == 4 || (part.is_empty() && new.is_empty()) {
+                            continue;
+                        }
+                        let before = text;
+                        chars.splice(part, new.chars());
+                        text = chars.into_iter().collect();
+                        undos.push((version, before, text.clone()));
+                    }
+                    let now = value(fields, vcx);
+                    // So slow that the widget may undo in smaller steps.
+                    let slow = began.elapsed() > PAUSE / 2;
+                    if slow || look(&now) != look(&text) {
+                        return;
+                    }
+                    assert_eq!(now, text, "{log}");
+                }
+                followed += 1;
+            });
+        }
+        followed
+    }
+
+    #[gpui::test]
+    fn random_edits_keep_every_line_break(cx: &mut gpui::TestAppContext) {
+        let followed = random_edits(cx, 60, false);
+        assert!(followed > 10, "{followed}");
+    }
+
+    #[gpui::test]
+    fn random_edits_with_pauses_keep_every_line_break(cx: &mut gpui::TestAppContext) {
+        // On a busy machine perhaps none is followed to the end.
+        random_edits(cx, 3, true);
     }
 }

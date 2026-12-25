@@ -217,7 +217,9 @@ after it run in different directions.
 
 - `text_system/line_layout.rs`, `LineLayoutCache::layout_line`: the platform
   gets the text with a blank of as many bytes for each of them, so every
-  index stays right. All text but single characters goes through here.
+  index stays right. The noncharacters U+FDD0 to U+FDEF, which
+  `duet_widgets::input::NameField` holds for line breaks, become `↵` (three
+  bytes, as they have). All text but single characters goes through here.
 - `text_system.rs`, `shape_line`: the assertion is gone.
 - `platform.rs`, `NoopTextSystem::layout_line` (the tests' text system):
   asserts that no such character arrives, as the tests don't run

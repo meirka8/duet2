@@ -680,7 +680,8 @@ impl PlatformTextSystem for NoopTextSystem {
         // DUET PATCH (line breaks): so that a test notices what would panic in
         // cosmic-text. One character alone is measured by `LineWrapper`.
         assert!(
-            text.chars().nth(1).is_none() || !text.contains(crate::is_line_break),
+            text.chars().nth(1).is_none()
+                || !text.contains(|c| crate::is_line_break(c) || crate::is_line_break_code(c)),
             "more than one line to lay out: {text:?}"
         );
         let mut position = px(0.);
