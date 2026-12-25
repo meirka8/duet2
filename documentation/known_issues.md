@@ -599,6 +599,15 @@ different mounts of one drive), the plan is refused with "it cannot be told
 whether … is the same file", also when it is another file. What this changes
 and what is left:
 
+- **On a drive without file numbers one folder can pass for two.** Paths on one
+  mount that differ in more than case count as two folders. That is wrong where
+  the driver itself shows a folder under two names: DOS short names
+  (`PROGRA~1`), or a driver that follows links itself. The file is then not
+  recognised as the same one. No driver that does both is known.
+- **Before Linux 5.8 the kernel does not say which mount a path is on.** There
+  every copy or move within a drive without file numbers is refused if its
+  destination has an entry of that name already, whatever is chosen for
+  conflicts. Remove or rename that entry first.
 - **Duplicating a file in its own directory is refused.** F5 with both
   panels on one directory used to reach the conflict prompt, where
   Auto-rename made a copy named `a (2).txt`; it is now an error. TC
@@ -873,8 +882,10 @@ its last step; the sources stayed. Now:
   changed: the kernel checks that before the driver refuses the flag. After
   another error (I/O, a drive pulled out) the step fails and says which two
   names the file has now. Nothing is lost.
+- **A file without a number** (0) on a drive that numbers others is renamed
+  plainly as well. Two files without one are never taken for the same.
 - **If a driver's numbers stop telling files apart** after Duet looked at the
-  scratch files, the first file moved there keeps both names, and the step
+  scratch files, or a file has no number any more, the first file moved there keeps both names, and the step
   fails saying so. Delete the old name by hand. The files after it are renamed
   plainly.
 - **Killed right after the link**, a file being moved has both names, whole

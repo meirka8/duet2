@@ -7,6 +7,7 @@
 // file      one number per file, as it should be
 // name      libfuse's own: one per name, so two for a file with two links
 // zero      0 for every file
+// some      0 for every file but Duet's scratch files
 // one       7 for every file
 // changing  another at every look
 // later     as "file", until Duet has looked at its scratch files; then as
@@ -34,9 +35,14 @@ static const char *rel(const char *p) { return p[1] ? p + 1 : "."; }
 static int ret(int r) { return r < 0 ? -errno : 0; }
 static int is(const char *m) { return !strcmp(mode, m); }
 
-static void number(struct stat *st) {
+static int is_scratch(const char *p) {
+    size_t n = strlen(p), s = strlen(SCRATCH);
+    return n > s && !strcmp(p + n - s, SCRATCH);
+}
+
+static void number(const char *p, struct stat *st) {
     if (S_ISDIR(st->st_mode) && !is("zero")) return;
-    if (is("zero")) st->st_ino = 0;
+    if (is("zero") || (is("some") && !is_scratch(p))) st->st_ino = 0;
     if (is("one")) st->st_ino = 7;
     if (is("changing") || (is("later") && atomic_load(&scratch_seen)))
         st->st_ino = atomic_fetch_add(&looks, 1);
@@ -45,7 +51,7 @@ static void number(struct stat *st) {
 static int o_getattr(const char *p, struct stat *st, struct fuse_file_info *fi) {
     int r = fi ? fstat(fi->fh, st) : fstatat(root, rel(p), st, AT_SYMLINK_NOFOLLOW);
     if (r < 0) return -errno;
-    number(st);
+    number(p, st);
     return 0;
 }
 static int o_readdir(const char *p, void *buf, fuse_fill_dir_t fill, off_t off,
@@ -100,8 +106,7 @@ static int o_mkdir(const char *p, mode_t m) { return ret(mkdirat(root, rel(p), m
 static int o_rmdir(const char *p) { return ret(unlinkat(root, rel(p), AT_REMOVEDIR)); }
 static int o_unlink(const char *p) {
     int r = ret(unlinkat(root, rel(p), 0));
-    size_t n = strlen(p), s = strlen(SCRATCH);
-    if (n > s && !strcmp(p + n - s, SCRATCH)) atomic_store(&scratch_seen, 1);
+    if (is_scratch(p)) atomic_store(&scratch_seen, 1);
     return r;
 }
 static int o_rename(const char *from, const char *to, unsigned flags) {

@@ -40,6 +40,10 @@ pub fn local_path(p: &VPath) -> Result<PathBuf> {
 /// once every symlink is resolved, and are not if those paths are on one mount
 /// and differ in more than case. `None`: it cannot be told (a folder can be at
 /// two paths of different mounts, by a bind mount). Blocks on the filesystem.
+///
+/// `Some(false)` is no strict proof: a driver can show one folder under two
+/// names that are no symlinks (DOS short names, a driver that follows links
+/// itself), and those count as two.
 pub fn same_folder(a: &VPath, b: &VPath) -> Option<bool> {
     super::guard::assert_not_ui_thread();
     let real = |p: &VPath| std::fs::canonicalize(local_path(p).ok()?).ok();

@@ -38,11 +38,13 @@
 //! another at every look. So before the first link on a mount Duet looks at
 //! empty files of its own ([`SCRATCH`]): one, a link to it, and another. If
 //! the first two do not have one number, or the third has it as well, files
-//! are renamed by 2 there. Only a staging file is linked all the same: its
-//! old name is Duet's alone and goes without a look. If the file to remove
-//! then does not seem to be the one that was linked, it is looked at again:
-//! where the numbers have stopped telling, it probably is, and is left under
-//! both names, with an error that says so.
+//! are renamed by 2 there, and so is a file that has no number itself. Only a
+//! staging file is linked all the same: its old name is Duet's alone and goes
+//! without a look. If the file to remove then does not seem to be the one that
+//! was linked, the scratch files are made again: where the numbers have stopped
+//! telling, it probably is, and is left under both names, with an error that
+//! says so. The same if one of the two has no number: that never makes them
+//! one file ([`same_file`]).
 //!
 //! **Durability**: nothing is flushed. After a power cut a file renamed by 1
 //! can have both names or, where the driver keeps no journal (ntfs-3g), none,
@@ -223,6 +225,15 @@ impl From<Errno> for Failed {
 /// Device and inode.
 type Id = (u64, Option<u64>);
 
+/// Whether two names are one file. `None`: a number is missing, so that
+/// cannot be told.
+fn same_file(a: Id, b: Id) -> Option<bool> {
+    if a.0 != b.0 {
+        return Some(false);
+    }
+    Some(a.1? == b.1?)
+}
+
 impl Source {
     fn id(&self) -> Id {
         (self.dev, self.ino)
@@ -296,24 +307,26 @@ fn run(fs: &impl Calls, known: &Known) -> std::result::Result<(), Failed> {
     if !source.is_dir
         && !links.none
         // Nobody else writes to a staging name: no number is needed for it.
-        && (fs.is_staged() || numbers_tell_files(fs, &source, known))
+        && (fs.is_staged() || source.ino.is_some() && numbers_tell_files(fs, &source, known))
     {
         let link = while_replaced(
             || fs.link(),
             || {
                 // `ENOENT` from here if it is really gone.
                 source = fs.source()?;
-                Ok(true)
+                Ok(fs.is_staged() || source.ino.is_some())
             },
         );
         match link? {
+            // The file there now has no number.
+            None => {}
             Some(Err(e)) if cannot_link(e) => {
                 if links_unknown(e) {
                     known.learn(source.mount, |links| links.none = true);
                 }
             }
             Some(Err(e)) => return Err(e.into()),
-            _ => {
+            Some(Ok(())) => {
                 // T-10.2.1 crash point: the entry has both names.
                 crate::failpoint::hit("vfs.rename.linked", 0);
                 return remove_old_name(fs, &source, known);
@@ -374,24 +387,28 @@ fn remove_old_name(
         Err(Errno::NOENT) => return Err(Errno::NOENT.into()),
         Err(e) => return Err(Failed::BothNames(e)),
     };
-    let gone = std::cell::Cell::new(false);
+    // Whether what is there instead is the linked file; `None`: nothing is.
+    let instead = std::cell::Cell::new(None);
     let aside = while_replaced(
         || fs.set_aside(),
         || match fs.source() {
             // Gone, or another file: the old name is not ours any more.
             Err(Errno::NOENT) => {
-                gone.set(true);
+                instead.set(None);
                 Ok(false)
             }
-            Ok(now) => Ok(now.id() == linked),
+            Ok(now) => {
+                let same = same_file(now.id(), linked);
+                instead.set(Some(same));
+                Ok(same == Some(true))
+            }
             Err(_) => Ok(true),
         },
     );
     let Some(aside) = aside? else {
-        return if gone.get() {
-            Ok(())
-        } else {
-            not_ours(fs, source, known)
+        return match instead.get() {
+            None => Ok(()),
+            Some(same) => not_ours(fs, source, known, same),
         };
     };
     match aside {
@@ -403,8 +420,9 @@ fn remove_old_name(
     // T-10.2.1 crash point: the second name is the private one.
     crate::failpoint::hit("vfs.rename.set_aside", 0);
     let aside = fs.at_aside().map_err(Failed::Aside)?;
+    let same = same_file(aside, linked);
     let mut is_left = true;
-    if aside != linked {
+    if same != Some(true) {
         // Saved over the old name since the link (or the new name has been
         // replaced): it goes back where it was.
         is_left = give_back(fs).map_err(Failed::Aside)?;
@@ -415,8 +433,8 @@ fn remove_old_name(
             Err(e) => return Err(Failed::Aside(e)),
         }
     }
-    if aside != linked {
-        not_ours(fs, source, known)?;
+    if same != Some(true) {
+        not_ours(fs, source, known, same)?;
     }
     if aside == source.id() && aside != linked {
         // The new name is not ours any more, and the file is where it was.
@@ -439,17 +457,20 @@ fn numbers_tell_files(fs: &impl Calls, source: &Source, known: &Known) -> bool {
     answer
 }
 
-/// What is at the old name is another file than the one that was linked, by
-/// its number, and stays. An error if the numbers no longer tell files apart:
-/// then it can be the same one, under two names.
-fn not_ours(fs: &impl Calls, source: &Source, known: &Known) -> std::result::Result<(), Failed> {
-    match fs.numbers_tell_files() {
-        Ok(false) => {
-            known.learn(source.mount, |links| links.numbers = Some(false));
-            Err(Failed::BothNames(Errno::EXIST))
-        }
-        _ => Ok(()),
+/// What is at the old name is not (`same`: [`same_file`]) known to be the file
+/// that was linked, and stays. An error if a number is missing, or the numbers
+/// no longer tell files apart: then it can be the same one, under two names.
+fn not_ours(
+    fs: &impl Calls,
+    source: &Source,
+    known: &Known,
+    same: Option<bool>,
+) -> std::result::Result<(), Failed> {
+    if same.is_some() && fs.numbers_tell_files() != Ok(false) {
+        return Ok(());
     }
+    known.learn(source.mount, |links| links.numbers = Some(false));
+    Err(Failed::BothNames(Errno::EXIST))
 }
 
 /// Gives what was set aside its old name again, without replacing. Whether
@@ -480,8 +501,10 @@ fn unlink_old(
     known: &Known,
 ) -> std::result::Result<(), Failed> {
     match fs.source() {
-        Ok(now) if now.id() == linked => {}
-        Ok(_) => return not_ours(fs, source, known),
+        Ok(now) => match same_file(now.id(), linked) {
+            Some(true) => {}
+            same => return not_ours(fs, source, known, same),
+        },
         Err(Errno::NOENT) => return Ok(()),
         Err(e) => return Err(Failed::BothNames(e)),
     }
@@ -498,8 +521,12 @@ fn unlink_old(
 /// put at the new name since is left, and then nothing of ours is there.
 fn undo_link(fs: &impl Calls, linked: Id, e: Errno) -> Failed {
     let undone = match fs.at_new() {
-        Ok(new) if new == linked => matches!(fs.unlink_new(), Ok(()) | Err(Errno::NOENT)),
-        Ok(_) | Err(Errno::NOENT) => true,
+        Ok(new) => match same_file(new, linked) {
+            Some(true) => matches!(fs.unlink_new(), Ok(()) | Err(Errno::NOENT)),
+            Some(false) => true,
+            None => false,
+        },
+        Err(Errno::NOENT) => true,
         Err(_) => false,
     };
     if undone {

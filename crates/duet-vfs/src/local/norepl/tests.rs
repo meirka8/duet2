@@ -27,6 +27,8 @@ struct Fake {
     own_numbers: bool,
     /// Every file has the same.
     one_number: bool,
+    /// These have none.
+    without_number: &'static [u64],
     /// The scratch files cannot be made.
     no_scratch: bool,
     /// The call of that name fails once, without effect.
@@ -58,6 +60,7 @@ impl Fake {
             staged: false,
             own_numbers: false,
             one_number: false,
+            without_number: &[],
             no_scratch: false,
             stale: Cell::new(None),
             vanish: Cell::new(false),
@@ -97,6 +100,9 @@ impl Fake {
 
     fn number(&self, name: &str) -> std::result::Result<Option<u64>, Errno> {
         let ino = self.at(name).ok_or(Errno::NOENT)?;
+        if self.without_number.contains(&ino) {
+            return Ok(None);
+        }
         Ok(Some(if self.one_number { 1 } else { ino }))
     }
 
@@ -670,6 +676,84 @@ fn numbers_that_stop_telling_are_noticed_and_said() {
         assert_eq!(f.at("aside"), None);
         // The next file there is renamed without a link.
         assert_eq!(known.get(Some(7)).numbers, Some(false));
+    }
+}
+
+/// The scratch files have numbers, the file has none, from the start or once
+/// it was saved over: it is not linked.
+#[test]
+fn a_file_without_a_number_is_renamed_plainly() {
+    for replaced in [false, true] {
+        let f = Fake {
+            without_number: if replaced { &[50] } else { &[1] },
+            ..Fake::new()
+        };
+        if replaced {
+            f.meddle.set(Some(("scratch", "from", 50)));
+            f.stale.set(Some(("link", Errno::NOENT)));
+        }
+        run(&f, &Known::new()).unwrap();
+        let to = if replaced { 50 } else { 1 };
+        assert_eq!((f.at("from"), f.at("to")), (None, Some(to)));
+        let calls = f.calls();
+        assert!(calls.contains(&"plain") && !calls.contains(&"link"));
+    }
+}
+
+/// Saved over just before the link and again after it, both times by a file
+/// without a number: the two are not taken for one, whichever way the old name
+/// was to go.
+#[test]
+fn two_files_without_a_number_are_not_one() {
+    for way in ["set aside", "set aside at the second try", "too long"] {
+        let f = Fake {
+            without_number: &[50, 51],
+            set_aside: match way {
+                "too long" => Err(Errno::NAMETOOLONG),
+                _ => Ok(()),
+            },
+            ..Fake::new()
+        };
+        if way == "set aside at the second try" {
+            f.stale.set(Some(("set_aside", Errno::NOENT)));
+        }
+        f.meddle.set(Some(("scratch", "from", 50)));
+        f.then.set(Some(("link", "from", 51)));
+        let known = Known::new();
+        let r = run(&f, &known);
+        assert_eq!(r, Err(Failed::BothNames(Errno::EXIST)), "{way}");
+        let names = (f.at("from"), f.at("to"), f.at("aside"));
+        assert_eq!(names, (Some(51), Some(50), None), "{way}");
+        assert_eq!(known.get(Some(7)).numbers, Some(false), "{way}");
+    }
+}
+
+/// The link is taken back only if it is known to be the one that was made.
+#[test]
+fn a_file_without_a_number_at_the_new_name_is_not_removed() {
+    for way in [Errno::PERM, Errno::NAMETOOLONG] {
+        for after in [None, Some("set_aside"), Some("unlink")] {
+            let f = Fake {
+                without_number: &[60],
+                set_aside: Err(way),
+                unlink: Err(Errno::PERM),
+                ..Fake::new()
+            };
+            let long = way == Errno::NAMETOOLONG;
+            if after == Some("unlink") && !long {
+                continue;
+            }
+            if let Some(after) = after {
+                f.meddle.set(Some((after, "to", 60)));
+            }
+            let r = run(&f, &Known::new());
+            let (want, to) = match after {
+                None => (Failed::Errno(Errno::PERM), None),
+                Some(_) => (Failed::BothNames(Errno::PERM), Some(60)),
+            };
+            assert_eq!(r, Err(want), "{way} {after:?}");
+            assert_eq!((f.at("from"), f.at("to")), (Some(1), to), "{way} {after:?}");
+        }
     }
 }
 

@@ -311,6 +311,20 @@ impl DirSizeService {
     }
 }
 
+/// The inode number of an entry in `dir`, if it has one: some FUSE drivers
+/// give every file 0.
+#[cfg(not(test))]
+fn inode_number(_: &Path, meta: &fs::Metadata) -> Option<u64> {
+    Some(meta.ino()).filter(|&ino| ino != 0)
+}
+
+/// A drive without numbers, for tests: a folder `no-numbers`.
+#[cfg(test)]
+fn inode_number(dir: &Path, meta: &fs::Metadata) -> Option<u64> {
+    let numbered = dir.iter().all(|name| name != "no-numbers");
+    Some(if numbered { meta.ino() } else { 0 }).filter(|&ino| ino != 0)
+}
+
 /// Iterative (not recursive-call) tree walk so a pathologically deep tree
 /// can't blow the worker thread's stack, checking `cancel` before every
 /// directory entry -- the promptness T-3.2.8's AC asks to be demonstrated,
@@ -322,7 +336,8 @@ impl DirSizeService {
 /// unreadable folder deep inside a home directory must not make the whole
 /// size unavailable. Directories on another filesystem than the root's
 /// are not entered, and a file with several hard links counts once (see
-/// the module doc comment).
+/// the module doc comment), but under each name on a drive that does not
+/// number its files, where another file cannot be told from a link.
 fn walk(root: &Path, cancel: &AtomicBool) -> SizeOutcome {
     let root_dev = match fs::metadata(root) {
         Ok(meta) => meta.dev(),
@@ -356,7 +371,9 @@ fn walk(root: &Path, cancel: &AtomicBool) -> SizeOutcome {
                 if meta.dev() == root_dev {
                     stack.push(entry.path());
                 }
-            } else if meta.nlink() <= 1 || linked.insert((meta.dev(), meta.ino())) {
+            } else if meta.nlink() <= 1
+                || inode_number(&dir, &meta).is_none_or(|ino| linked.insert((meta.dev(), ino)))
+            {
                 size.bytes = size.bytes.saturating_add(meta.len());
             }
         }
@@ -466,6 +483,18 @@ mod tests {
         fs::hard_link(dir.path().join("a.bin"), dir.path().join("sub/b.bin")).unwrap();
         fs::write(dir.path().join("c.bin"), vec![b'y'; 7]).unwrap();
         assert_eq!(walk(dir.path(), &AtomicBool::new(false)), bytes(107));
+    }
+
+    #[test]
+    fn files_without_a_number_are_not_taken_for_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("no-numbers");
+        fs::create_dir(&root).unwrap();
+        for (name, len) in [("a", 100), ("b", 7)] {
+            fs::write(root.join(name), vec![b'x'; len]).unwrap();
+            fs::hard_link(root.join(name), root.join(format!("{name}2"))).unwrap();
+        }
+        assert_eq!(walk(&root, &AtomicBool::new(false)), bytes(214));
     }
 
     #[test]

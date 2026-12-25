@@ -7,7 +7,7 @@
 #        see crates/duet-ops/tests/fuse/odd_numbers.c)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-[ $# -gt 0 ] || set -- file name zero one changing later
+[ $# -gt 0 ] || set -- file name zero some one changing later
 
 dir=$(mktemp -d)
 driver=
