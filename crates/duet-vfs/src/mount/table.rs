@@ -876,6 +876,7 @@ impl MountTable {
         src.options.cancel = CancelToken::new();
         src.options.busy = None;
         let hidden = provider.hidden_members(&index);
+        let confidential = traits.confidential || provider.index_confidential(&index);
         let index_bytes = known.map_or_else(|| provider.index_bytes(&index), |(_, bytes)| bytes);
         let fs = provider.instantiate(src, index.clone())?;
 
@@ -900,7 +901,7 @@ impl MountTable {
             parent: parent_lease,
             hidden,
             spill,
-            confidential: traits.confidential,
+            confidential,
             index,
             fingerprint,
             parse: known.map_or(serial, |(parse, _)| parse),
@@ -1551,6 +1552,10 @@ mod tests {
 
         fn index_bytes(&self, _: &()) -> u64 {
             0
+        }
+
+        fn index_confidential(&self, _: &()) -> bool {
+            false
         }
 
         fn instantiate(&self, _: MountSource, _: Arc<()>) -> Result<Arc<dyn FileSystem>> {

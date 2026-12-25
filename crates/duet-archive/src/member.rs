@@ -112,6 +112,9 @@ pub enum RejectReason {
     /// A symbolic link whose target is unusable (NUL, undecodable, too
     /// long).
     BadLinkTarget,
+    /// An update archive's note that a file is to be deleted (a 7z
+    /// "anti-item").
+    DeleteMarker,
 }
 
 impl fmt::Display for RejectReason {
@@ -144,6 +147,9 @@ impl fmt::Display for RejectReason {
                 f.write_str("other members lie below it, so it is shown as a directory")
             }
             RejectReason::BadLinkTarget => f.write_str("the link target is not usable"),
+            RejectReason::DeleteMarker => {
+                f.write_str("it marks a file to be deleted and has no contents")
+            }
         }
     }
 }

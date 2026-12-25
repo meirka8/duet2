@@ -89,8 +89,8 @@
 //! and node counts.
 
 mod cd;
-mod crypto;
-mod stream;
+pub(crate) mod crypto;
+pub(crate) mod stream;
 
 use async_trait::async_trait;
 use duet_types::{Caps, EntryKind, ErrorKind, Result, Timestamp, VfsError};
@@ -891,10 +891,10 @@ async fn local_data_start(
 }
 
 /// Passwords tried per open, whatever the source keeps answering.
-const MAX_ATTEMPTS: u32 = 8;
+pub(crate) const MAX_ATTEMPTS: u32 = 8;
 
 /// A password for `src` from its secret source, if it has one.
-async fn ask(src: &MountSource, attempt: u32) -> Option<Secret> {
+pub(crate) async fn ask(src: &MountSource, attempt: u32) -> Option<Secret> {
     src.options.secrets.as_ref()?.secret(&src.id, attempt).await
 }
 

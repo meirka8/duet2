@@ -105,8 +105,8 @@ use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use zeroize::Zeroizing;
 
-use super::stream::{INPUT, SKIP_PER_POLL, seek_target};
-use crate::io::RangeReader;
+use super::stream::{INPUT, SKIP_PER_POLL};
+use crate::io::{RangeReader, seek_target};
 
 /// A member encrypted with a password that passed the quick check failed
 /// its integrity check: the password is wrong after all, or the file is

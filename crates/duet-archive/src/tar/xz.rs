@@ -25,7 +25,8 @@ use std::sync::Arc;
 use lzma_rust2::{Action, FilterConfig, FilterType, Lzma2Stream, Status};
 use sha2::Digest;
 
-use super::codec::{Charge, Decode, InBuf, MemBudget, Recorder, Restart, corrupt, truncated};
+use super::codec::{Decode, InBuf, Recorder, Restart, corrupt, truncated};
+use crate::solid::budget::{Charge, MemBudget};
 
 /// The most memory one block's decoder may need: 128 MiB (`xz -9` and
 /// `-9e` need 65 MiB; larger dictionaries are custom settings).
