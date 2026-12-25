@@ -1,23 +1,24 @@
 # Vendored, patched dependencies (ADR-007)
 
-This directory holds byte-for-byte copies of two crates.io releases with a
+This directory holds byte-for-byte copies of three crates.io releases with a
 small local patch each, wired in through the root `Cargo.toml`'s
 `[patch.crates-io]` table. Nothing else in the workspace is aware of them:
 every crate still declares the same versions it always did (`gpui = "0.2.2"`,
-and `blade-graphics 0.7.1` via gpui), Cargo just resolves those two
-packages from here instead of the registry.
+`blade-graphics 0.7.1` via gpui, and `lzxd = "=0.2.7"`), Cargo just resolves
+those packages from here instead of the registry.
 
 | Directory | Upstream | Patch |
 |---|---|---|
-| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the three patches described at the end of this file |
+| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the five patches described at the end of this file |
 | `blade-graphics/` | `blade-graphics 0.7.1` (crates.io) | `src/vulkan/mod.rs`: `Frame::is_out_of_date()` accessor (the field it reads is private upstream) |
+| `lzxd/` | `lzxd 0.2.7` (crates.io) | `src/lib.rs`: three mistakes in reading LZX, see the end of this file |
 
 Everything not needed to *build* was dropped from the copies (gpui's
 `examples/`, `docs/`, `tests/` and their `[[example]]`/`[[test]]` targets;
-blade-graphics's `etc/`; both registry `Cargo.lock`s). The sources are
-otherwise untouched, and every patched hunk is marked `DUET PATCH`.
+blade-graphics's `etc/`; lzxd's `.github/`, `.gitignore`, `.cargo-ok` and
+`Cargo.toml.orig`; the registry `Cargo.lock`s). The sources are otherwise untouched, and every patched hunk is marked `DUET PATCH`.
 
-## Why
+## Why (gpui, blade-graphics)
 
 Reported during UAT on 2026-09-03 (GNOME 4x / Mutter, Wayland): maximizing
 the Duet window made it freeze "at a random time" afterwards, the window
@@ -61,7 +62,7 @@ frame from `acquire_frame`.
    directory here and its `[patch.crates-io]` line; if not, copy the new
    source over the directory, re-apply the `DUET PATCH` hunks, and trim the
    same non-build files.
-   `gpui/` can only go when the three patches at the end of this file are
+   `gpui/` can only go when the five patches at the end of this file are
    upstream or no longer needed as well; until then drop just the
    `blade_renderer.rs` hunk.
 3. Rebuild, then run the verification recipe below against the real
@@ -131,6 +132,46 @@ X11 is untouched (`x11-clipboard` serves one target); see
 `documentation/known_issues.md`. Grep for `DUET PATCH (T-5.3.3)` when
 upgrading gpui; upstream tracking issue: none filed yet.
 
+## Patch: which key presses are repeats (`DUET PATCH (key repeats)` hunks)
+
+F8 or Enter held down must not delete one file after another or answer a
+question (T-5.2.6), but an action is not told whether its key is held, and
+on X11 `KeyDownEvent::is_held` was always `false`.
+
+- `app.rs`, `window.rs`: `KeystrokeEvent::is_held`, so that a keystroke
+  interceptor, which runs before the key's action, can tell
+  (`duet_widgets::compat::track_key_repeats`).
+- `platform/linux/x11/held_key.rs` (new; tested in
+  `duet_widgets::compat::held_key_tests`), used by `x11/client.rs`:
+  `is_held` for a press at most 40 ms after the key's release, by the
+  server's clock, at most 1 s after its last press if no release was seen,
+  or with a release that `process_x11_events` drops, whatever the delay.
+  Kept when the window loses the keyboard. A key held down while the window
+  is without the keyboard for more than 1 s counts as pressed anew.
+
+Wayland needs nothing: gpui repeats keys itself there and says so. Drop the
+hunks if upstream passes `is_held` on to interceptors or actions.
+
+## Patch: lzxd (T-6.1.6, cabinets)
+
+Three things 0.2.7, the latest version, gets wrong. The reference is
+libmspack, the library of `cabextract`.
+
+- **A call target of 0** (`postprocess`): `is_positive()` where the format
+  says `>= 0`. An x86 call to the first byte of the data comes out with a
+  wrong target, without an error.
+- **An uncompressed block of odd size that ends with its chunk**: the byte
+  that pads it was skipped when the next block began, in the next chunk,
+  which is then misread. An intact cabinet was refused.
+- **A match that refers to data before the start** or past the window: it
+  copied whatever the window held (or panicked, with overflow checks). Now
+  `DecodeFailed::InvalidOffset`.
+
+Nothing was reported upstream so far. `duet-archive/tests/cab.rs` has a test
+for each (`lzx_in_every_layout`, `distances_to_nothing_are_errors`) and
+compares with `cabextract` and `bsdtar` on random data
+(`other_programs_translate_calls_alike`); run them on a bump.
+
 ## Patch: no client borrow while calling into the app (`DUET PATCH (appearance re-entrancy)` hunks)
 
 A change of the desktop's light/dark setting could end Duet with "RefCell
@@ -173,3 +214,27 @@ break a line before any character not listed there, so a notification read
 them. `?` is left alone, because upstream breaks URLs there. Covered by
 `duet_widgets::compat::tests::text_does_not_break_before_an_apostrophe`.
 Not filed upstream yet.
+
+## Patch: a line break in one line of text (`DUET PATCH (line breaks)` hunks)
+
+A file name may contain a line break. Text shaped as one line with a
+character that begins a paragraph (`\n`, `\r`, U+001C to U+001E, U+0085,
+U+2028, U+2029) ended Duet: in a debug build at an assertion in
+`WindowTextSystem::shape_line` (`\n` only, which `gpui-component`'s `Input`
+runs into), in every build at one in cosmic-text
+(`ShapeLine::build`, `assert_eq!(line_rtl, rtl)`) when the parts before and
+after it run in different directions.
+
+- `text_system/line_layout.rs`, `LineLayoutCache::layout_line`: the platform
+  gets the text with a blank of as many bytes for each of them, so every
+  index stays right. The noncharacters U+FDD0 to U+FDEF, which
+  `duet_widgets::input::NameField` holds for line breaks, become `↵` (three
+  bytes, as they have). All text but single characters goes through here.
+- `text_system.rs`, `shape_line`: the assertion is gone.
+- `platform.rs`, `NoopTextSystem::layout_line` (the tests' text system):
+  asserts that no such character arrives, as the tests don't run
+  cosmic-text.
+
+Covered by `duet-ui`'s `workspace::tests::line_breaks` and
+`duet_widgets::input::tests::a_line_break_does_not_stop_the_drawing`. Not
+filed upstream yet.

@@ -452,6 +452,12 @@ impl ListingFingerprint {
                 .modified
                 .map(|t| (t.secs, t.nanos))
                 .hash(&mut h);
+            // Another file under the same name, too.
+            entry
+                .metadata
+                .identity()
+                .map(|file| file.key())
+                .hash(&mut h);
             // XOR-fold: `read_dir` order does not matter.
             acc ^= h.finish();
         }
@@ -482,6 +488,8 @@ pub(crate) enum ThrottleStep {
 #[derive(Debug)]
 pub(crate) struct RefreshThrottle {
     interval: Duration,
+    #[cfg(test)]
+    longest: Duration,
     last: Option<Instant>,
     dirty: bool,
     scheduled: bool,
@@ -491,6 +499,8 @@ impl Default for RefreshThrottle {
     fn default() -> Self {
         RefreshThrottle {
             interval: MIN_REFRESH_INTERVAL,
+            #[cfg(test)]
+            longest: Duration::ZERO,
             last: None,
             dirty: false,
             scheduled: false,
@@ -543,6 +553,17 @@ impl RefreshThrottle {
         self.interval = elapsed
             .saturating_mul(COST_FACTOR)
             .clamp(MIN_REFRESH_INTERVAL, MAX_ARCHIVE_INTERVAL);
+        #[cfg(test)]
+        {
+            self.longest = self.longest.max(self.interval);
+        }
+    }
+
+    /// The longest interval an archive has asked for so far: the next look,
+    /// at one that is not being written any more, is quick again.
+    #[cfg(test)]
+    pub(crate) fn longest(&self) -> Duration {
+        self.longest
     }
 
     /// Another place is shown: what the last one cost says nothing.

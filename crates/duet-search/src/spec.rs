@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 
 use regex::bytes::{Regex, RegexBuilder};
 
+use crate::archives::ArchiveSearch;
 use crate::content::{ContentError, ContentMatcher, ContentSpec};
 use crate::mask::{MaskError, NameMask};
+use crate::walk::HitLimits;
 
 /// Which kinds of entry may be reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -126,6 +128,13 @@ impl NameMatcher {
             NameMatcher::Regex(_) => false,
         }
     }
+
+    pub fn excludes_archive(&self, name: &[u8]) -> bool {
+        match self {
+            NameMatcher::Mask(mask) => mask.excludes_archive(name),
+            NameMatcher::Regex(_) => false,
+        }
+    }
 }
 
 /// A validated, compiled [`SearchSpec`] -- what [`crate::start`] runs.
@@ -141,9 +150,38 @@ pub struct CompiledSearch {
     pub(crate) follow_symlinks: bool,
     pub(crate) one_filesystem: bool,
     pub(crate) max_depth: Option<u32>,
+    pub(crate) archives: Option<ArchiveSearch>,
+    pub(crate) limits: HitLimits,
 }
 
 impl CompiledSearch {
+    /// Searches inside archives too. That is a lot more work for a content
+    /// search: all files in them are unpacked.
+    pub fn in_archives(mut self, archives: ArchiveSearch) -> Self {
+        self.archives = Some(archives);
+        self
+    }
+
+    /// Instead of [`HitLimits::DEFAULT`].
+    pub fn with_limits(mut self, limits: HitLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Whether an entry's size and modification time (in Unix seconds)
+    /// pass. A folder has no size, and an entry without a time is neither
+    /// before nor after one.
+    pub(crate) fn admits(&self, is_dir: bool, size: u64, modified: Option<i64>) -> bool {
+        let (min, max) = self.size;
+        let (after, before) = self.modified;
+        let sized = (min.is_none() && max.is_none())
+            || (!is_dir && min.is_none_or(|m| size >= m) && max.is_none_or(|m| size <= m));
+        let dated = (after.is_none() && before.is_none())
+            || modified
+                .is_some_and(|t| after.is_none_or(|a| t >= a) && before.is_none_or(|b| t <= b));
+        sized && dated
+    }
+
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
     }
@@ -185,6 +223,8 @@ impl SearchSpec {
             follow_symlinks: self.follow_symlinks,
             one_filesystem: self.one_filesystem,
             max_depth: self.max_depth,
+            archives: None,
+            limits: HitLimits::DEFAULT,
         })
     }
 }
@@ -193,7 +233,8 @@ impl SearchSpec {
 /// `home`, relative ones resolved against `base` (the panel's folder).
 pub fn parse_roots(text: &str, base: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     text.split(';')
-        .map(str::trim)
+        // Not a line break, which can be the end of a name.
+        .map(|s| s.trim_matches([' ', '\t']))
         .filter(|s| !s.is_empty())
         .map(|s| {
             let expanded = match (s.strip_prefix('~'), home) {
@@ -402,6 +443,11 @@ mod tests {
             vec![PathBuf::from("/panel/~other")]
         );
         assert!(parse_roots(" ; ", base, Some(home)).is_empty());
+        // The end of a name, not a blank around it.
+        assert_eq!(
+            parse_roots("/a\n ;\t/other", base, Some(home)),
+            [PathBuf::from("/a\n"), PathBuf::from("/other")]
+        );
     }
 
     #[test]

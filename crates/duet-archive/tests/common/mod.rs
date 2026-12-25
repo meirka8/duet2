@@ -444,3 +444,70 @@ impl ReadOnlyBackend for ArBackend {
         }
     }
 }
+
+/// Whether a test has its process to itself, as with nextest; not so with
+/// `cargo test`. One that needs it skips itself otherwise.
+pub fn own_process() -> bool {
+    let own = std::env::var_os("NEXTEST").is_some();
+    if !own {
+        eprintln!("SKIPPED: needs a process of its own (cargo nextest run)");
+    }
+    own
+}
+
+/// Other open archives whose lists of files leave room for small ones only.
+/// Only with [`own_process`]: the limits are shared.
+pub fn no_room_for_lists() -> Vec<duet_archive::IndexBuilder<()>> {
+    let full = || {
+        let mut b = duet_archive::IndexBuilder::new(
+            duet_archive::ArchiveLimits::DEFAULT,
+            duet_archive::member::NameOptions::UNIX,
+            1,
+        );
+        b.hold(64 << 20).unwrap();
+        b
+    };
+    vec![full(), full(), full()]
+}
+
+/// Whether a test that needs `program` can run. `DUET_REQUIRE_IMAGE_TOOLS`
+/// (set in CI) makes a missing one a failure.
+pub fn have_tool(program: &str) -> bool {
+    let there = std::process::Command::new(program)
+        .arg("--version")
+        .output()
+        .is_ok();
+    let required = std::env::var_os("DUET_REQUIRE_IMAGE_TOOLS").is_some();
+    assert!(there || !required, "{program} is not installed");
+    if !there {
+        eprintln!("SKIPPED: {program} is not installed");
+    }
+    there
+}
+
+/// `one`, with `x`s in its file `a`, is replaced by `two`, with `y`s there,
+/// while it is open: nothing of `two` is read by `one`'s table.
+pub async fn replaced_while_open(scheme: &str, one: &[u8], two: &[u8]) {
+    async fn read(fs: &dyn FileSystem, p: &VPath) -> Result<Vec<u8>, String> {
+        use tokio::io::AsyncReadExt;
+        let mut r = fs.open_read(p).await.map_err(|e| e.to_string())?;
+        let mut v = Vec::new();
+        r.read_to_end(&mut v).await.map_err(|e| e.to_string())?;
+        Ok(v)
+    }
+    let w = World::plain();
+    let path = w.dir.path().join("container");
+    std::fs::write(&path, one).unwrap();
+    let on_disk = VPath::local(UnixPathBuf::new(path.to_str().unwrap()).unwrap());
+    let a = nested(scheme, on_disk).join("a").unwrap();
+    let old = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert_eq!(read(&**old.fs(), &a).await.unwrap(), [b'x'; 3000]);
+    let new = path.with_extension("new");
+    std::fs::write(&new, two).unwrap();
+    std::fs::rename(&new, &path).unwrap();
+    let e = read(&**old.fs(), &a).await.unwrap_err();
+    assert!(e.contains("the archive changed"), "{e}");
+    assert!(!w.table.refresh(&old).await.unwrap());
+    let new = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert_eq!(read(&**new.fs(), &a).await.unwrap(), [b'y'; 3000]);
+}

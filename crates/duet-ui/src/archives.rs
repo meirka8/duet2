@@ -21,8 +21,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use duet_archive::{ArchiveLimits, Formats, has_extension};
+use duet_search::ArchiveSearch;
 use duet_types::{EntryKind, ErrorKind, MountId, Scheme, UnixPathBuf, VPath, VfsError};
-use duet_vfs::mount::{CancelToken, MountOptions, OpenPhase, OpenProgress};
+use duet_vfs::mount::{
+    CacheDirProblem, CacheDirRefused, CancelToken, MountOptions, OpenPhase, OpenProgress,
+};
 use duet_vfs::{
     DirEntry, FileSystem, ListFields, ListOpts, LocalFs, MountLease, MountTable, MountTableConfig,
     Vfs,
@@ -35,7 +38,7 @@ use crate::location::escape_for_display;
 /// What Enter opens as a folder by its name. Everything else is launched,
 /// the documents and packages that happen to be zip or ar files included
 /// (`.docx`, `.jar`, `.epub`, `.deb`, ...); Ctrl+PgDn enters those.
-const ENTER_EXTENSIONS: &[&str] = &["zip", "7z", "iso", "a", "ar"];
+const ENTER_EXTENSIONS: &[&str] = &["zip", "7z", "iso", "cab", "a", "ar"];
 
 /// Whether Enter opens a file of this name as a folder.
 pub(crate) fn enter_opens(name: &str) -> bool {
@@ -63,6 +66,9 @@ pub(crate) fn limits_from(settings: &duet_config::VfsSettings) -> (usize, Archiv
 pub(crate) struct Archives {
     vfs: Vfs,
     formats: Arc<Formats>,
+    /// What the settings allow, for a search too.
+    config: MountTableConfig,
+    limits: ArchiveLimits,
 }
 
 impl gpui::Global for Archives {}
@@ -156,11 +162,49 @@ impl From<Box<VfsError>> for OpenError {
 }
 
 impl OpenError {
+    /// For the log, to be written with `?`: it can hold a path as an
+    /// archive has it.
+    pub(crate) fn log_text(&self) -> String {
+        match self {
+            OpenError::Failed(err) => err.to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+
     /// The notice for `name`, a file or path as the user knows it: one
     /// whole message per case, ready to become Fluent messages (T-9.1.14).
     /// `None` when there is nothing to say (the user cancelled).
     pub(crate) fn message(&self, name: &str) -> Option<String> {
         let name = escape_for_display(name);
+        // Not the archive but the folder its temporary copy would go to.
+        if let OpenError::Failed(err) = self
+            && let Some(refused) = std::error::Error::source(&**err)
+                .and_then(|source| source.downcast_ref::<CacheDirRefused>())
+        {
+            let dir = refused.dir.to_string_lossy();
+            let dir = escape_for_display(&dir);
+            return Some(match refused.problem {
+                CacheDirProblem::OthersCanChangeIt => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: Duet keeps its temporary \
+                     copies in \u{201c}{dir}\u{201d}, and other users can change that folder. \
+                     Take their write permission away and try again."
+                ),
+                CacheDirProblem::BelongsToAnotherUser => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: Duet keeps its temporary \
+                     copies in \u{201c}{dir}\u{201d}, and that folder belongs to another user."
+                ),
+                CacheDirProblem::NotAFolder => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: Duet keeps its temporary \
+                     copies in \u{201c}{dir}\u{201d}, and that is a link or a file, not a \
+                     folder."
+                ),
+                CacheDirProblem::NoAccess => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: Duet keeps its temporary \
+                     copies in \u{201c}{dir}\u{201d}, and you don\u{2019}t have permission \
+                     to use that folder."
+                ),
+            });
+        }
         Some(match self {
             OpenError::Cancelled => return None,
             OpenError::NotAnArchive => {
@@ -330,16 +374,34 @@ impl Archives {
         limits: ArchiveLimits,
         runtime: tokio::runtime::Handle,
     ) -> Self {
-        let table = MountTable::with_runtime(config, runtime);
+        let table = MountTable::with_runtime(config.clone(), runtime);
         table.register_root(MountId::local(), Arc::new(LocalFs));
         let formats = Formats::builtin();
         if let Err(err) = formats.register_all(&table, limits) {
-            tracing::error!(target: "duet_ui::archives", "archive formats not registered: {err}");
+            tracing::error!(target: "duet_ui::archives", err = ?err.to_string(), "archive formats not registered");
         }
         Archives {
             vfs: Vfs::new(table),
             formats: Arc::new(formats),
+            config,
+            limits,
         }
+    }
+
+    /// What one search goes into archives with, under the panels' limits but
+    /// apart from what they have open: the files Enter opens as folders.
+    pub(crate) fn for_search(
+        &self,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<ArchiveSearch, Box<VfsError>> {
+        #[cfg(test)]
+        let opens = |name: &str| {
+            search_gate::pass(name);
+            enter_opens(name)
+        };
+        #[cfg(not(test))]
+        let opens = enter_opens;
+        ArchiveSearch::new(self.config.clone(), self.limits, runtime, opens)
     }
 
     /// The app's mount table; made here, with the default settings, if
@@ -365,7 +427,7 @@ impl Archives {
             Ok(0) => {}
             Ok(n) => tracing::info!(target: "duet_ui::archives", "removed {n} stale temporary copies"),
             Err(err) => {
-                tracing::warn!(target: "duet_ui::archives", "stale temporary copies not removed: {err}");
+                tracing::warn!(target: "duet_ui::archives", err = ?err.to_string(), "stale temporary copies not removed");
             }
         });
     }
@@ -443,7 +505,7 @@ impl Archives {
             Err(OpenError::Failed(err))
                 if err.kind() == ErrorKind::Fatal && !self.begins_like_one(file).await =>
             {
-                tracing::info!(target: "duet_ui::archives", "not an archive: {err}");
+                tracing::info!(target: "duet_ui::archives", err = ?err.to_string(), "not an archive");
                 Err(OpenError::NotAnArchive)
             }
             result => result,
@@ -699,6 +761,50 @@ pub(crate) async fn list_nearest(
     }
 }
 
+/// Has a search hang at a file, as on a drive that does not answer: its
+/// thread waits and sees no cancelling.
+#[cfg(test)]
+pub(crate) mod search_gate {
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    /// The name searches hang at, and how many do.
+    static HELD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
+    static CHANGED: Condvar = Condvar::new();
+
+    fn held() -> MutexGuard<'static, (Option<String>, usize)> {
+        HELD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets the searches go on when dropped.
+    pub(crate) struct Held;
+
+    pub(crate) fn hold(name: &str) -> Held {
+        held().0 = Some(name.to_string());
+        Held
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            held().0 = None;
+            CHANGED.notify_all();
+        }
+    }
+
+    /// How many searches hang now.
+    pub(crate) fn waiting() -> usize {
+        held().1
+    }
+
+    pub(super) fn pass(name: &str) {
+        let mut state = held();
+        while state.0.as_deref() == Some(name) {
+            state.1 += 1;
+            state = CHANGED.wait(state).unwrap_or_else(|e| e.into_inner());
+            state.1 -= 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,6 +866,18 @@ mod tests {
             Arrival::Archive(opened) => opened,
             Arrival::Folder(dir) => panic!("at {}", dir.display()),
         }
+    }
+
+    /// What helps is only in the message: closing another archive.
+    #[test]
+    fn a_lack_of_memory_is_said_as_it_is() {
+        let why = "its list of files takes 50 MiB. Close one and try again";
+        let e = OpenError::from(Box::new(VfsError::new(ErrorKind::Memory, why)));
+        let shown = e.message("a.7z").unwrap();
+        assert_eq!(
+            shown,
+            format!("\u{201c}a.7z\u{201d} can\u{2019}t be opened: {why}")
+        );
     }
 
     #[test]

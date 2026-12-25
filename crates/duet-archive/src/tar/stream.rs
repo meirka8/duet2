@@ -48,7 +48,7 @@ use super::header::Chunk;
 use crate::io::seek_target;
 use crate::solid::BEHIND;
 use crate::solid::budget::{MemBudget, abandoned};
-use crate::solid::source::{CANCEL_GRAIN, SyncSource};
+use crate::solid::source::{Attended, CANCEL_GRAIN, Caller, SyncSource};
 use crate::solid::spill::{MemberSpill, MemberSpills};
 
 fn cancelled(cancel: &AtomicBool) -> bool {
@@ -63,27 +63,33 @@ pub struct Positioned {
     end: u64,
     shared: Arc<SeekShared>,
     counts: bool,
+    caller: Caller,
 }
 
 impl Positioned {
-    /// A decoder at the checkpoint nearest before `target`.
+    /// A decoder at the checkpoint nearest before `target`, for a reader
+    /// that is gone once `cancel` is set.
     pub fn open(
         shared: &Arc<SeekShared>,
         src: &MountSource,
         handle: &Handle,
         target: u64,
         budget: Option<Arc<MemBudget>>,
+        cancel: &Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let index = shared
             .index()
             .ok_or_else(|| io::Error::other("the archive's seek index is not built yet"))?;
         let cp = index.checkpoint_for(target);
-        let whole = SyncSource::open(handle, src)?;
+        let caller = Caller::default();
+        caller.set(cancel);
+        // One who gives up loses the decoder anyway: no grace.
+        let whole = Attended::new(SyncSource::open(handle, src)?, caller.clone(), 0);
         let source: Box<dyn Source> = match shared.window() {
             Some(w) => Box::new(Windowed::new(whole, w)?),
             None => Box::new(whole),
         };
-        let dec = codec::reader(index, cp, source, budget)?;
+        let dec = codec::reader(index, cp, source, budget, caller.clone())?;
         shared.count_opened();
         Ok(Positioned {
             dec,
@@ -91,6 +97,7 @@ impl Positioned {
             end: index.total_out,
             shared: shared.clone(),
             counts: index.codec != Codec::Plain,
+            caller,
         })
     }
 
@@ -166,7 +173,8 @@ impl Positioned {
     }
 
     /// Reads exactly `out.len()` bytes at `target`.
-    fn read_at(&mut self, target: u64, out: &mut [u8], cancel: &AtomicBool) -> io::Result<()> {
+    fn read_at(&mut self, target: u64, out: &mut [u8], cancel: &Arc<AtomicBool>) -> io::Result<()> {
+        self.caller.set(cancel);
         if target
             .checked_add(out.len() as u64)
             .is_none_or(|e| e > self.end)
@@ -207,7 +215,12 @@ impl Pool {
     /// before it, and about as close as the checkpoint a new one would
     /// start from (`worth_continuing`) -- or starts a new one. A taken
     /// decoder's container is checked to be the indexed file again.
-    pub fn acquire(&self, ctx: &Ctx, target: u64) -> io::Result<Positioned> {
+    pub fn acquire(
+        &self,
+        ctx: &Ctx,
+        target: u64,
+        cancel: &Arc<AtomicBool>,
+    ) -> io::Result<Positioned> {
         let taken = {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             let best = idle
@@ -233,6 +246,7 @@ impl Pool {
                 &ctx.handle,
                 target,
                 Some(ctx.budget.clone()),
+                cancel,
             ),
         }
     }
@@ -264,13 +278,14 @@ impl Pool {
         self.idle.lock().map(|i| i.len()).unwrap_or(0)
     }
 
-    /// Drops the oldest idle decoder; `false` if there is none.
-    pub fn evict_one(&self) -> bool {
-        let d = self
-            .idle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front();
+    /// Drops the oldest idle decoder that holds an amount of memory `which`
+    /// picks; `false` if there is none.
+    pub fn evict_one(&self, which: &dyn Fn(u64) -> bool) -> bool {
+        let d = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let i = idle.iter().position(|d| which(d.memory()));
+            i.and_then(|i| idle.remove(i))
+        };
         d.is_some()
     }
 
@@ -455,7 +470,7 @@ impl Job {
                 if let Some(d) = other {
                     self.ctx.pool.release(d);
                 }
-                self.ctx.pool.acquire(&self.ctx, target)
+                self.ctx.pool.acquire(&self.ctx, target, &self.cancel)
             }
         }
     }

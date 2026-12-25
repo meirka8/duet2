@@ -67,6 +67,7 @@ mod xz;
 #[cfg(feature = "tar-zstd")]
 mod zst;
 
+use std::collections::HashSet;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
@@ -76,12 +77,15 @@ use duet_vfs::AsyncReadSeek;
 use duet_vfs::mount::{BlockingSource, MountSource};
 use tokio::runtime::Handle;
 
+pub(crate) use codec::{Awaited, Decode, Window, Windowed};
 pub use codec::{Checkpoint, Codec, Restart, SeekIndex, SeekShared};
-pub(crate) use codec::{Window, Windowed};
+#[cfg(feature = "cab")]
+pub(crate) use codec::{InBuf, corrupt};
 pub use header::{Chunk, MAX_SPARSE_ENTRIES};
 pub use parse::{MAX_EXTENSIONS, MAX_PAX, MAX_SPARSE_TOTAL};
 pub use stream::{POOL_MAX_MEMORY, POOL_SIZE};
 
+use crate::solid::budget::NoMemory;
 pub use crate::solid::budget::{MOUNT_DECODER_MEMORY, MemBudget};
 pub use crate::solid::spill::{RING_START, SpillConfig, TailRing};
 
@@ -91,8 +95,9 @@ use crate::index::{ArchiveIndex, FileMember, IndexBuilder, NodeId};
 use crate::io::RangeReader;
 use crate::registry::has_extension;
 use crate::solid::spill::{MemberSpills, RingWriter};
-use codec::{Decode, Recorder};
-use parse::{TarInput, Walk};
+use codec::Recorder;
+pub(crate) use parse::TarInput;
+use parse::Walk;
 use stream::{Ctx, Layout, MemberStream, Pool};
 
 /// Every file name extension the family uses.
@@ -132,18 +137,17 @@ pub struct TarState {
 impl Default for TarState {
     fn default() -> Self {
         TarState::new(
-            MOUNT_DECODER_MEMORY,
+            MemBudget::for_mount(MOUNT_DECODER_MEMORY, false),
             MemberSpills::new(None, SpillConfig::OFF),
         )
     }
 }
 
 impl TarState {
-    fn new(decoder_memory: u64, spills: MemberSpills) -> Self {
+    fn new(budget: Arc<MemBudget>, spills: MemberSpills) -> Self {
         let pool = Arc::new(Pool::default());
-        let budget = Arc::new(MemBudget::new(decoder_memory));
         let weak = Arc::downgrade(&pool);
-        budget.set_reclaimer(move || weak.upgrade().is_some_and(|p| p.evict_one()));
+        budget.set_reclaimer(move |which| weak.upgrade().is_some_and(|p| p.evict_one(which)));
         TarState {
             pool,
             budget,
@@ -174,6 +178,12 @@ impl TarState {
     /// Member spill files held.
     pub fn spill_files(&self) -> usize {
         self.spills.files()
+    }
+
+    /// Test hook: what the budget does when it needs room.
+    #[doc(hidden)]
+    pub fn evict_one(&self, which: &dyn Fn(u64) -> bool) -> bool {
+        self.pool.evict_one(which)
     }
 
     /// Test hook: makes member spill writes fail (as a full disk).
@@ -316,11 +326,17 @@ fn codec_error(codec: Codec, e: io::Error) -> Box<VfsError> {
     {
         return BlockingSource::io_error(e);
     }
+    if NoMemory::is(&e) {
+        return Box::new(VfsError::from_io(e));
+    }
     Box::new(VfsError::new(
         ErrorKind::Fatal,
         format!("cannot read the {} stream: {e}", codec.name()),
     ))
 }
+
+/// See [`TarFormat::index_with`].
+type Walker<'a> = dyn FnMut(&mut dyn TarInput, Option<u64>) -> Result<u64> + 'a;
 
 impl TarFormat {
     /// Indexes the tar, compressed or not, that is all of `input`: `size`
@@ -329,10 +345,33 @@ impl TarFormat {
     pub(crate) fn index(
         &self,
         src: &MountSource,
-        input: &mut (impl Read + Seek + Send),
+        input: &mut (impl Read + Seek + Send + Awaited),
         size: u64,
         out: &mut IndexBuilder<TarData>,
         shared: &Arc<SeekShared>,
+    ) -> Result<()> {
+        self.index_with(src, input, size, shared, &mut |input, container| {
+            let cancel = &src.options.cancel;
+            let mut walk = Walk::new(input, out, shared.clone(), container, size, cancel);
+            walk.run()?;
+            if container.is_none() {
+                walk.drain()?;
+            }
+            Ok(walk.pos())
+        })
+    }
+
+    /// [`Self::index`] for any stream of members. `walk` gets the stream
+    /// and, if it is not compressed, its size; it reads a compressed one to
+    /// the end, which verifies the last frame's or member's check and lets
+    /// the seek index cover it all, and returns how long it was.
+    pub(crate) fn index_with(
+        &self,
+        src: &MountSource,
+        input: &mut (impl Read + Seek + Send + Awaited),
+        size: u64,
+        shared: &SeekShared,
+        walk: &mut Walker<'_>,
     ) -> Result<()> {
         let mut magic = [0u8; Codec::MAGIC_LEN];
         let n = read_full(input, &mut magic).map_err(BlockingSource::io_error)?;
@@ -340,46 +379,32 @@ impl TarFormat {
             .seek(SeekFrom::Start(0))
             .map_err(BlockingSource::io_error)?;
         match Codec::detect(&magic[..n]) {
-            Codec::Plain => Self::walk_plain(src, input, size, out, shared),
-            c => self.walk_compressed(c, src, input, size, out, shared),
+            Codec::Plain => {
+                let mut r = PlainInput {
+                    r: BufReader::with_capacity(64 * 1024, input),
+                    pos: 0,
+                    size,
+                };
+                walk(&mut r, Some(size))?;
+                shared.set(Recorder::default().finish(Codec::Plain, size));
+                Ok(())
+            }
+            c => self.walk_compressed(c, src, input, shared, walk),
         }
-    }
-
-    fn walk_plain(
-        src: &MountSource,
-        input: &mut (impl Read + Seek),
-        size: u64,
-        out: &mut IndexBuilder<TarData>,
-        shared: &Arc<SeekShared>,
-    ) -> Result<()> {
-        let mut r = PlainInput {
-            r: BufReader::with_capacity(64 * 1024, input),
-            pos: 0,
-            size,
-        };
-        Walk::new(
-            &mut r,
-            out,
-            shared.clone(),
-            Some(size),
-            size,
-            &src.options.cancel,
-        )
-        .run()?;
-        shared.set(Recorder::default().finish(Codec::Plain, size));
-        Ok(())
     }
 
     fn walk_compressed(
         &self,
         codec: Codec,
         src: &MountSource,
-        input: &mut (impl Read + Send),
-        size: u64,
-        out: &mut IndexBuilder<TarData>,
-        shared: &Arc<SeekShared>,
+        input: &mut (impl Read + Send + Awaited),
+        shared: &SeekShared,
+        walk: &mut Walker<'_>,
     ) -> Result<()> {
         let mut rec = Recorder::default();
+        // Reading the list takes the same dictionaries as reading members.
+        let budget = MemBudget::for_mount(self.decoder_memory, src.options.background);
+        budget.set_cancelled(input.abandoned());
         let ring = match &src.options.scratch {
             // Nothing a password protects goes to the disk.
             Some(space) if self.spill.tail > 0 && !src.confidential => Some(RingWriter::new(
@@ -390,28 +415,15 @@ impl TarFormat {
             _ => None,
         };
         let (total, ring) = {
-            let dec =
-                codec::indexer(codec, &mut *input, &mut rec).map_err(|e| codec_error(codec, e))?;
+            let dec = codec::indexer(codec, &mut *input, &mut rec, Some(budget))
+                .map_err(|e| codec_error(codec, e))?;
             let mut di = DecodedInput {
                 dec,
                 scratch: Vec::new(),
                 pos: 0,
                 ring,
             };
-            let mut walk = Walk::new(
-                &mut di,
-                out,
-                shared.clone(),
-                None,
-                size,
-                &src.options.cancel,
-            );
-            walk.run()?;
-            // Decode to the end: it verifies the last frame's / member's
-            // check, and the seek index then covers the whole stream.
-            walk.drain()?;
-            let total = walk.pos();
-            drop(walk);
+            let total = walk(&mut di, None)?;
             (total, di.ring.take())
         };
         let index = rec.finish(codec, total);
@@ -457,17 +469,13 @@ impl ArchiveFormat for TarFormat {
             .map(std::mem::size_of_val)
             .sum();
         // One seek index, shared by all members of a stream (a `.deb` has
-        // a few streams).
-        let mut streams: Vec<&Arc<SeekShared>> = Vec::new();
-        for f in files() {
-            if !streams.iter().any(|s| Arc::ptr_eq(s, &f.data.seek)) {
-                streams.push(&f.data.seek);
-            }
-        }
-        let seek: usize = streams
-            .iter()
-            .filter_map(|s| s.index())
+        // a few streams, a cabinet up to 65535).
+        let mut seen: HashSet<*const SeekShared> = HashSet::new();
+        let seek: usize = files()
+            .filter(|f| seen.insert(Arc::as_ptr(&f.data.seek)))
+            .filter_map(|f| f.data.seek.index())
             .map(|s| s.window_bytes() + s.points.capacity() * size_of::<codec::Checkpoint>())
+            .map(|n| n + size_of::<SeekShared>())
             .sum();
         (sparse + seek) as u64
     }
@@ -567,7 +575,7 @@ impl ArchiveFormat for TarFormat {
         _index: &ArchiveIndex<Self::Locator>,
     ) -> Result<Self::MountState> {
         Ok(TarState::new(
-            self.decoder_memory,
+            MemBudget::for_mount(self.decoder_memory, src.options.background),
             MemberSpills::new(src.options.scratch.clone(), self.spill),
         ))
     }
@@ -582,4 +590,28 @@ pub fn seek_index_of(index: &ArchiveIndex<TarData>) -> Option<Arc<SeekShared>> {
     (0..index.node_count())
         .filter_map(|i| u32::try_from(i).ok())
         .find_map(|id| index.file(id).map(|f| f.data.seek.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lack_of_memory_keeps_its_kind() {
+        let e = || io::Error::new(io::ErrorKind::OutOfMemory, NoMemory("close one".into()));
+        let damage = || io::Error::new(io::ErrorKind::InvalidData, "bad");
+        for (none, bad) in [
+            (
+                codec_error(Codec::Plain, e()),
+                codec_error(Codec::Plain, damage()),
+            ),
+            (parse::io_fatal(7, e()), parse::io_fatal(7, damage())),
+        ] {
+            assert_eq!(
+                (none.kind(), none.message()),
+                (ErrorKind::Memory, "close one")
+            );
+            assert_eq!(bad.kind(), ErrorKind::Fatal);
+        }
+    }
 }

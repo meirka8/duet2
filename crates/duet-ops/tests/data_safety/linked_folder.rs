@@ -6,7 +6,7 @@
 //!
 //! `world.root` and `world.far()` are on two devices.
 
-use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,7 +17,8 @@ use duet_ops::{
 };
 use duet_vfs::LocalFs;
 
-use crate::drive_trash::{plan_trashing, turn_at_the_shared_trash};
+use crate::drive_trash::plan_trashing;
+use crate::enospc::in_namespace;
 use crate::harness::{
     Backend, ChildSpec, JOB, World, block_on, crash_at, resume, run_job, vp, write_file,
 };
@@ -254,13 +255,6 @@ fn a_killed_move_through_a_link_is_finished_by_a_resume() {
     }
 }
 
-/// The top folder of the drive `path` is on.
-fn top_of(path: &Path) -> PathBuf {
-    let dev = |p: &Path| p.metadata().unwrap().dev();
-    let same = path.ancestors().take_while(|p| dev(p) == dev(path));
-    same.last().unwrap().to_path_buf()
-}
-
 /// Trashes `target`, which is really at `really`, into the trash of `drive`
 /// (`None`: the home trash), finds it there and puts it back.
 fn trash_and_restore(world: &World, target: &Path, really: &Path, drive: Option<&Path>) {
@@ -288,18 +282,18 @@ fn trash_and_restore(world: &World, target: &Path, really: &Path, drive: Option<
     let plan = block_on(plan_trash_restore(&LocalFs, entries, options, &cancel));
     clean(&run(world, JobKind::RestoreFromTrash, plan.unwrap()));
     assert!(target.symlink_metadata().is_ok());
-    if drive.is_some() {
-        // Only if nothing else is in it.
-        for dir in [trash.join("files"), trash.join("info"), trash.into()] {
-            let _ = std::fs::remove_dir(dir);
-        }
-    }
 }
+
+// On a drive of its own, never on one the user has a trash on: `drive` is
+// where that is mounted.
 
 #[test]
 fn a_link_goes_to_the_trash_of_the_drive_it_is_on() {
-    let _turn = turn_at_the_shared_trash();
-    let world = World::with_second_device();
+    in_namespace("a_link_goes_to_the_trash_of_the_drive_it_is_on");
+}
+
+pub fn trashes_a_link(drive: &Path) {
+    let world = World::with_far(drive.join("world"));
     let (near, far) = (&world.root, world.far());
     write_file(&far.join("folder/f"), b"far");
     write_file(&near.join("folder/f"), b"near");
@@ -315,27 +309,25 @@ fn a_link_goes_to_the_trash_of_the_drive_it_is_on() {
     }
     let link = far.join("link");
     symlink(near.join("folder"), &link).unwrap();
-    trash_and_restore(&world, &link, &link, Some(&top_of(far)));
+    trash_and_restore(&world, &link, &link, Some(drive));
     assert_eq!(std::fs::read(near.join("folder/f")).unwrap(), b"near");
     assert_eq!(std::fs::read(far.join("folder/f")).unwrap(), b"far");
 }
 
 #[test]
 fn what_is_in_a_linked_folder_goes_to_that_drives_trash() {
-    let _turn = turn_at_the_shared_trash();
-    let world = World::with_second_device();
+    in_namespace("what_is_in_a_linked_folder_goes_to_that_drives_trash");
+}
+
+pub fn trashes_through_a_link(drive: &Path) {
+    let world = World::with_far(drive.join("world"));
     let (near, far) = (&world.root, world.far());
     write_file(&far.join("folder/sub/f"), b"far");
     write_file(&near.join("folder/sub/f"), b"near");
     symlink(far.join("folder"), near.join("link")).unwrap();
     symlink(near.join("folder"), far.join("link")).unwrap();
     let really = far.join("folder/sub/f");
-    trash_and_restore(
-        &world,
-        &near.join("link/sub/f"),
-        &really,
-        Some(&top_of(far)),
-    );
+    trash_and_restore(&world, &near.join("link/sub/f"), &really, Some(drive));
     assert_eq!(std::fs::read(really).unwrap(), b"far");
     let there = far.join("link/sub/f");
     trash_and_restore(&world, &there, &near.join("folder/sub/f"), None);
@@ -345,10 +337,13 @@ fn what_is_in_a_linked_folder_goes_to_that_drives_trash() {
 /// The path the user typed is always UTF-8, where it leads need not be.
 #[test]
 fn what_could_not_be_restored_to_its_folder_is_not_trashed() {
+    in_namespace("what_could_not_be_restored_to_its_folder_is_not_trashed");
+}
+
+pub fn does_not_trash_from_a_folder_without_a_name(drive: &Path) {
     use std::os::unix::ffi::OsStrExt;
 
-    let _turn = turn_at_the_shared_trash();
-    let world = World::with_second_device();
+    let world = World::with_far(drive.join("world"));
     let folder = world.far().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
     write_file(&folder.join("f"), b"far");
     symlink(&folder, world.root.join("link")).unwrap();

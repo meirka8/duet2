@@ -104,29 +104,6 @@ fn cut(text: &str, chars: &[(usize, f32)], ellipsis: f32, available: f32, keep: 
     }
 }
 
-/// Whether text goes on in a new line (a new paragraph, for the shaping) after
-/// `c`. Text with one can't be shaped as a line: it panics.
-pub fn is_line_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}')
-}
-
-/// `text` with a blank of as many bytes for every line break.
-fn on_one_line(text: &SharedString) -> SharedString {
-    if !text.contains(is_line_break) {
-        return text.clone();
-    }
-    let mut line = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c.len_utf8() {
-            _ if !is_line_break(c) => line.push(c),
-            1 => line.push(' '),
-            2 => line.push('\u{a0}'),
-            _ => line.push('\u{2002}'),
-        }
-    }
-    line.into()
-}
-
 fn shape(text: &SharedString, font: &Font, size: Pixels, window: &Window) -> gpui::ShapedLine {
     let run = TextRun {
         len: text.len(),
@@ -138,7 +115,7 @@ fn shape(text: &SharedString, font: &Font, size: Pixels, window: &Window) -> gpu
     };
     window
         .text_system()
-        .shape_line(on_one_line(text), size, &[run], None)
+        .shape_line(text.clone(), size, &[run], None)
 }
 
 /// How wide `text` (one line) is drawn. Remembered, as by [`fit`].
@@ -391,12 +368,10 @@ mod tests {
             let font = window.text_style().font();
             let size = gpui::px(12.);
             for c in (0..=0x10ffff).filter_map(char::from_u32) {
-                if !is_line_break(c) {
+                if !crate::input::is_line_break(c) {
                     continue;
                 }
                 let text = SharedString::from(format!("two{c}\u{5d0}\u{5d1}{c}"));
-                let line = on_one_line(&text);
-                assert!(!line.contains(is_line_break) && line.len() == text.len());
                 let wide = width(&text, &font, size, window);
                 assert_eq!(width(&text, &font, size, window), wide);
                 fit(&text, Keep::Ends, wide / 2., font.clone(), size, window);

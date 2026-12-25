@@ -247,7 +247,7 @@ fn local_segments(dir: &Path) -> Vec<(String, PanelLocation)> {
     for component in dir.components() {
         let label = match component {
             Component::RootDir => "/".to_string(),
-            Component::Normal(name) => name.to_string_lossy().into_owned(),
+            Component::Normal(name) => escape_for_display(&name.to_string_lossy()).into_owned(),
             Component::CurDir | Component::ParentDir | Component::Prefix(_) => continue,
         };
         so_far.push(component);
@@ -273,10 +273,7 @@ fn virtual_segments(at: &VPath) -> Vec<(String, PanelLocation)> {
     }
     let mut segments = match here.mount().parent() {
         Some(container) => match local_path(container) {
-            Ok(archive) => local_segments(&archive)
-                .into_iter()
-                .map(|(label, target)| (escape_for_display(&label).into_owned(), target))
-                .collect(),
+            Ok(archive) => local_segments(&archive),
             Err(_) => virtual_segments(container),
         },
         None => vec![(
@@ -320,27 +317,136 @@ fn virtual_text(at: &VPath) -> String {
     text
 }
 
-/// `text` with every control character, line separator and bidirectional
-/// formatting character written out (`\n`, `\u{202e}`), so that a hostile
-/// name can neither break the line nor display as a different one.
+/// `text` with every character that shows as nothing, or that changes how
+/// others show, written out (`[U+000A]`, `[U+200B]`), and a space at either
+/// end (`[U+0020]`), so that a hostile name can neither break the line nor
+/// display as a different one. A name that has such a text in it for real
+/// shows with its bracket written out (`[U+005B]U+0020]`). Joiners and
+/// variation selectors stay where a script or an emoji needs them
+/// ([`is_hidden`]).
 ///
-/// Text without any, nearly all there is, comes back as it is.
+/// Text without any of this, nearly all there is, comes back as it is.
 pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
-    // Every one of them is a control byte, DEL, or begins with a byte from
-    // 0xC2 (U+0080..), 0xD8 (U+061C) or 0xE2 (U+2000..) on.
-    let suspect = |b: u8| b < 0x20 || b == 0x7f || matches!(b, 0xc2 | 0xd8 | 0xe2);
-    if !text.bytes().any(suspect) || !text.chars().any(is_hidden) {
+    write_out(text, false)
+}
+
+/// [`escape_for_display`] for a question about a file, where two names must
+/// not look alike: every space that is not the ordinary one (no-break, em,
+/// ideographic) is written out too, wherever it is.
+pub(crate) fn escape_to_tell_apart(text: &str) -> Cow<'_, str> {
+    write_out(text, true)
+}
+
+fn write_out(text: &str, spaces: bool) -> Cow<'_, str> {
+    // Every one of them is a control byte, DEL, `[`, or begins with one of
+    // these: 0xC2 (U+0080..), 0xCD (U+034F), 0xD8 (U+061C), 0xE1 (U+115F..),
+    // 0xE2 (U+2000..), 0xE3 (U+3164), 0xEF (U+FE00..), 0xF0 (U+1D173..),
+    // 0xF3 (U+E0000..).
+    let suspect = |b: u8| {
+        b < 0x20
+            || matches!(
+                b,
+                0x7f | b'[' | 0xc2 | 0xcd | 0xd8 | 0xe1 | 0xe2 | 0xe3 | 0xef | 0xf0 | 0xf3
+            )
+    };
+    let at_an_end = text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace);
+    if !at_an_end && !text.bytes().any(suspect) {
         return Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if is_hidden(c) {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
+    let first = text.len() - text.trim_start().len();
+    let last = text.trim_end().len();
+    let mut out = String::new();
+    // Up to where `out` has `text`.
+    let mut done = 0;
+    let mut before = None;
+    for (at, c) in text.char_indices() {
+        let end = at + c.len_utf8();
+        if at < first
+            || at >= last
+            || c == '[' && written_out(&text[at..]).is_some()
+            || spaces && c != ' ' && c.is_whitespace()
+            || is_hidden(c, before, text[end..].chars().next())
+        {
+            out.push_str(&text[done..at]);
+            out.push_str(&format!("[U+{:04X}]", u32::from(c)));
+            done = end;
+        }
+        if c != '\u{fe0f}' {
+            before = Some(c);
         }
     }
+    if done == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[done..]);
     Cow::Owned(out)
+}
+
+/// How long the character is that `text` begins with as
+/// [`escape_for_display`] writes it out, if it does.
+fn written_out(text: &str) -> Option<usize> {
+    let digits = text.strip_prefix("[U+")?;
+    let count = digits.bytes().take_while(u8::is_ascii_hexdigit).count();
+    ((4..=6).contains(&count) && digits[count..].starts_with(']'))
+        .then_some("[U+".len() + count + 1)
+}
+
+/// A name as a dialog's title says it, and the whole of it when that is
+/// not what the title shows: two names that differ in the middle must not
+/// look alike where one of them is about to be deleted.
+pub(crate) fn name_for_title(name: &str) -> (String, Option<String>) {
+    /// About two lines of the dialog.
+    const NAME: usize = 56;
+    let whole = escape_to_tell_apart(name);
+    match shorten_middle(&whole, NAME) {
+        Cow::Borrowed(_) => (whole.into_owned(), None),
+        Cow::Owned(short) => (short, Some(whole.into_owned())),
+    }
+}
+
+/// `text`, a name as [`escape_for_display`] has it in a sentence, cut into
+/// the pieces a line may break between: each written-out character
+/// (`[U+0001]`) is one. Text without any comes back whole.
+fn unbroken_pieces(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    // Up to where `pieces` have it.
+    let mut done = 0;
+    for (at, _) in text.match_indices('[') {
+        if let Some(len) = written_out(&text[at..]) {
+            if at > done {
+                pieces.push(&text[done..at]);
+            }
+            pieces.push(&text[at..at + len]);
+            done = at + len;
+        }
+    }
+    if done < text.len() {
+        pieces.push(&text[done..]);
+    }
+    pieces
+}
+
+/// A dialog's title with a name in it. GPUI breaks lines at punctuation,
+/// so a written-out character could end one line and begin the next; here
+/// each is an element of its own, which does not break.
+pub(crate) fn title_line(title: String) -> gpui::Div {
+    use gpui::prelude::FluentBuilder as _;
+    use gpui::{ParentElement as _, Styled as _};
+    let line = gpui::div();
+    let pieces = unbroken_pieces(&title);
+    if pieces.len() < 2 {
+        return line.child(title);
+    }
+    // Words, so that lines are filled as usual.
+    let words = pieces
+        .into_iter()
+        .flat_map(|piece| piece.split_inclusive(' '));
+    line.flex().flex_wrap().children(words.map(|word| {
+        gpui::div()
+            .max_w_full()
+            .when(written_out(word).is_some(), |word| word.whitespace_nowrap())
+            .child(word.to_string())
+    }))
 }
 
 /// `text` in at most `budget` characters: the middle gives way, so that
@@ -358,17 +464,120 @@ pub(crate) fn shorten_middle(text: &str, budget: usize) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// A character that shows as nothing, or changes how others show.
-fn is_hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{61c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        )
+/// A character that shows as nothing, or changes how others show, between
+/// `before` (the last one that is not U+FE0F) and `after`.
+///
+/// Three kinds are part of ordinary names and hidden only elsewhere, as
+/// between Latin letters, where they do nothing but make two names look
+/// alike:
+/// - U+200D joins the parts of an emoji, forms conjuncts next to a virama
+///   in the scripts of India, and shows a letter's joined form at the end
+///   of an Arabic word;
+/// - U+200C keeps letters apart in Arabic script (Persian writes it inside
+///   words) and next to a virama;
+/// - variation selectors pick an emoji's colour form or the variant of a
+///   Chinese character, as in Japanese names.
+fn is_hidden(c: char, before: Option<char>, after: Option<char>) -> bool {
+    let virama = |c: Option<char>| c.is_some_and(is_virama);
+    let joining = |c: Option<char>| c.is_some_and(is_joining_letter);
+    let emoji = |c: Option<char>| c.is_some_and(is_pictograph);
+    match c {
+        '\u{200d}' => {
+            !(virama(before)
+                || virama(after)
+                || emoji(before) && emoji(after)
+                || joining(before) && !joining(after))
+        }
+        '\u{200c}' => !(virama(before) || virama(after) || joining(before) && joining(after)),
+        '\u{fe0e}' | '\u{fe0f}' => {
+            let keycap = matches!(before, Some('0'..='9' | '#' | '*')) && after == Some('\u{20e3}');
+            !(emoji(before) || keycap)
+        }
+        '\u{fe00}'..='\u{fe0d}' | '\u{e0100}'..='\u{e01ef}' => !matches!(
+            before,
+            Some('\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
+        ),
+        '\u{180b}'..='\u{180d}' => !matches!(before, Some('\u{1820}'..='\u{18aa}')),
+        // Noncharacters: a name's own, drawn like a line break otherwise.
+        '\u{fdd0}'..='\u{fdef}' => true,
+        _ => {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{ad}'
+                        | '\u{34f}'
+                        | '\u{61c}'
+                        | '\u{115f}'
+                        | '\u{1160}'
+                        | '\u{17b4}'
+                        | '\u{17b5}'
+                        | '\u{180e}'
+                        | '\u{180f}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{2800}'
+                        | '\u{3164}'
+                        | '\u{feff}'
+                        | '\u{ffa0}'
+                        | '\u{fff0}'..='\u{fffb}'
+                        | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}'
+                        | '\u{e0000}'..='\u{e0fff}'
+                )
+        }
+    }
+}
+
+/// The sign that joins two consonants in a script of India or its kin.
+fn is_virama(c: char) -> bool {
+    matches!(
+        c,
+        '\u{94d}'
+            | '\u{9cd}'
+            | '\u{a4d}'
+            | '\u{acd}'
+            | '\u{b4d}'
+            | '\u{bcd}'
+            | '\u{c4d}'
+            | '\u{ccd}'
+            | '\u{d4d}'
+            | '\u{dca}'
+            | '\u{f84}'
+            | '\u{1039}'
+            | '\u{103a}'
+            | '\u{17d2}'
+    )
+}
+
+/// A letter or mark of a script whose letters join: Arabic, Syriac, N'Ko,
+/// Mongolian.
+fn is_joining_letter(c: char) -> bool {
+    matches!(
+        c,
+        '\u{620}'..='\u{65f}'
+            | '\u{66e}'..='\u{6d3}'
+            | '\u{6d5}'..='\u{6dc}'
+            | '\u{6ee}'..='\u{6ef}'
+            | '\u{6fa}'..='\u{77f}'
+            | '\u{7ca}'..='\u{7ea}'
+            | '\u{860}'..='\u{8ff}'
+            | '\u{1820}'..='\u{18aa}'
+    )
+}
+
+/// What an emoji is made of.
+fn is_pictograph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
+            | '\u{2190}'..='\u{27bf}'
+            | '\u{2900}'..='\u{2bff}'
+            | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}'
+            | '\u{1f000}'..='\u{1faff}'
+    )
 }
 
 /// An action that needs a folder on disk, for the notice that refuses it
@@ -421,7 +630,10 @@ impl LocalAction {
                 "Names from an archive can\u{2019}t be used in the command line: commands \
                  can\u{2019}t reach them."
             }
-            Self::Search => "Searching in archives isn\u{2019}t available yet.",
+            Self::Search => {
+                "A search can\u{2019}t start inside an archive. Search from the folder the archive \
+                 is in, with Search archives (Alt+A) on."
+            }
             Self::TreeView => "The tree view isn\u{2019}t available in an archive.",
         }
     }
@@ -551,7 +763,7 @@ mod tests {
                 .join("ev\u{202e}gpj\n\u{2067}\u{7f}caf\u{e9}")
                 .unwrap(),
         );
-        let shown = "ev\\u{202e}gpj\\n\\u{2067}\\u{7f}caf\u{e9}";
+        let shown = "ev[U+202E]gpj[U+000A][U+2067][U+007F]caf\u{e9}";
         assert_eq!(hostile.label(), shown);
         assert_eq!(hostile.display_text(), format!("/u/a.zip/{shown}"));
         assert_eq!(hostile.segments().last().unwrap().0, shown);
@@ -570,8 +782,128 @@ mod tests {
         for c in (0..=0x10ffff).filter_map(char::from_u32) {
             let name = format!("a{c}b");
             let shown = escape_for_display(&name);
-            assert_eq!(matches!(shown, Cow::Owned(_)), is_hidden(c), "{c:?}");
-            assert_eq!(shown == name, !is_hidden(c), "{c:?}");
+            let hidden = is_hidden(c, Some('a'), Some('b'));
+            assert_eq!(matches!(shown, Cow::Owned(_)), hidden, "{c:?}");
+            assert_eq!(shown == name, !hidden, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn characters_that_show_as_nothing_are_written_out() {
+        for c in "\u{fdd0}\u{200b}\u{2060}\u{feff}\u{ad}\u{3164}\u{1bca0}\u{e0041}\u{200c}\u{200d}\u{fe0f}\u{e0100}"
+            .chars()
+        {
+            let shown = format!("a[U+{:04X}].txt", c as u32);
+            assert_eq!(escape_for_display(&format!("a{c}.txt")), shown);
+        }
+        // A name can hide nothing at its ends either, nor in an emoji.
+        assert_eq!(escape_for_display(" a b "), "[U+0020]a b[U+0020]");
+        assert_eq!(escape_for_display("a.txt  "), "a.txt[U+0020][U+0020]");
+        assert_eq!(escape_for_display("\u{a0}"), "[U+00A0]");
+        assert_eq!(escape_for_display("a\u{200d}"), "a[U+200D]");
+        assert_eq!(
+            escape_for_display("\u{1f468}\u{200d}\u{200d}\u{1f467}"),
+            "\u{1f468}[U+200D][U+200D]\u{1f467}"
+        );
+    }
+
+    /// The spaces that look like the ordinary one, in a question about a
+    /// file; the panel shows them as they are.
+    #[test]
+    fn other_spaces_are_written_out_in_questions() {
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let name = format!("a{c}b");
+            let told = escape_to_tell_apart(&name);
+            if c != ' ' && c.is_whitespace() {
+                assert_eq!(told, format!("a[U+{:04X}]b", c as u32));
+            } else {
+                assert_eq!(told, escape_for_display(&name), "{c:?}");
+            }
+        }
+        for c in "\u{a0}\u{2003}\u{202f}\u{3000}".chars() {
+            assert!(c.is_whitespace(), "{c:?}");
+            let name = format!("Screen shot 1{c}PM.png");
+            assert_eq!(escape_for_display(&name), name);
+            let title = name_for_title(&name).0;
+            assert_eq!(title, format!("Screen shot 1[U+{:04X}]PM.png", c as u32));
+        }
+    }
+
+    /// A name that really has "[U+0020]" in it does not look like one with a
+    /// space at its end.
+    #[test]
+    fn a_name_that_looks_written_out_is_told_apart() {
+        for (name, shown) in [
+            ("a[U+0020]", "a[U+005B]U+0020]"),
+            ("a[U+200B]", "a[U+005B]U+200B]"),
+            ("a[U+005B]U+0020]", "a[U+005B]U+005B]U+0020]"),
+            ("[[U+1bca0]", "[[U+005B]U+1bca0]"),
+        ] {
+            assert_eq!(escape_for_display(name), shown);
+        }
+        for name in [
+            "[2020] album",
+            "a[U+20]",
+            "a[U+200Bx]",
+            "a[space]",
+            "[",
+            "x[U+",
+        ] {
+            assert!(
+                matches!(escape_for_display(name), Cow::Borrowed(_)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_does_not_break_in_a_written_out_character() {
+        for (text, pieces) in [
+            ("", &[][..]),
+            ("Delete a.txt?", &["Delete a.txt?"][..]),
+            (
+                "Move a[U+0001]b.txt[U+202E][U+0020] to trash?",
+                &[
+                    "Move a",
+                    "[U+0001]",
+                    "b.txt",
+                    "[U+202E]",
+                    "[U+0020]",
+                    " to trash?",
+                ][..],
+            ),
+            ("[U+0001]", &["[U+0001]"][..]),
+            // Not one, or cut short.
+            ("[U+zz] [U+20[U+007F]", &["[U+zz] [U+20", "[U+007F]"][..]),
+        ] {
+            assert_eq!(unbroken_pieces(text), pieces, "{text}");
+            assert_eq!(pieces.concat(), text);
+        }
+    }
+
+    /// Joiners and variation selectors where they belong.
+    #[test]
+    fn ordinary_names_stay_readable() {
+        for name in [
+            "family \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}.png",
+            "run \u{1f3c3}\u{1f3fd}\u{200d}\u{2640}\u{fe0f}.gif",
+            "pride \u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "love \u{2764}\u{fe0f}",
+            "1\u{fe0f}\u{20e3} first",
+            // Persian "I want", Hindi and Sinhala conjuncts, Bengali "ryab".
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+            "\u{915}\u{94d}\u{200d}\u{937}",
+            "\u{915}\u{94d}\u{200c}\u{937}",
+            "\u{dc1}\u{dca}\u{200d}\u{dbb}\u{dd3}",
+            "\u{9b0}\u{200d}\u{9cd}\u{9af}\u{9be}\u{9ac}",
+            // "Katsuragi", with the form the city writes.
+            "\u{845b}\u{e0100}\u{57ce}",
+            "caf\u{e9} \u{65e5}\u{672c} \u{d55c}\u{ae00} a b",
+        ] {
+            assert!(
+                matches!(escape_for_display(name), Cow::Borrowed(_)),
+                "{name:?}"
+            );
         }
     }
 

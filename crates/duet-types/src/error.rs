@@ -18,7 +18,8 @@
 //! Three narrower kinds were added with the mount table (T-6.1.1):
 //! [`ErrorKind::NeedsPassword`] and [`ErrorKind::BadPassword`] for
 //! encrypted containers, and [`ErrorKind::CrossMount`], the virtual
-//! filesystem's `EXDEV`.
+//! filesystem's `EXDEV`. [`ErrorKind::Memory`] came with the archives'
+//! memory limits (T-6.1.5): shown with its message, never retried.
 //!
 //! [`VfsError`] is the concrete error type carrying a classified kind plus
 //! context (which `VPath`, and the underlying `io::Error`/source, if any).
@@ -59,7 +60,8 @@ pub mod errno {
 }
 
 /// The classification every VFS/ops failure is bucketed into: the six
-/// buckets above plus the three mount-table kinds.
+/// buckets above plus the three mount-table kinds and
+/// [`Memory`](ErrorKind::Memory).
 ///
 /// `Serialize`/`Deserialize` (added for T-2.3.1) are load-bearing, not
 /// decorative: `duet-ops`'s crash-safe journal and `JobReport` persist a
@@ -104,6 +106,12 @@ pub enum ErrorKind {
     /// (`LocalFs` still reports a real `EXDEV` as `Fatal`.)
     #[error("cross-mount operation")]
     CrossMount,
+    /// It takes more memory than Duet has left for it now (its own limits,
+    /// for reading archives). The message says what helps, so it is to be
+    /// shown. Not [`Retryable`](ErrorKind::Retryable): whoever reports it
+    /// has waited already, and trying again at once would wait as long.
+    #[error("not enough memory")]
+    Memory,
 }
 
 impl ErrorKind {
@@ -136,6 +144,7 @@ impl ErrorKind {
             IoKind::PermissionDenied => ErrorKind::Permission,
             IoKind::AlreadyExists => ErrorKind::Conflict,
             IoKind::WouldBlock | IoKind::Interrupted | IoKind::TimedOut => ErrorKind::Retryable,
+            IoKind::OutOfMemory => ErrorKind::Memory,
             _ => ErrorKind::Fatal,
         }
     }
@@ -260,6 +269,7 @@ mod tests {
         assert_eq!(ErrorKind::from_errno(errno::ENOENT), ErrorKind::NotFound);
         assert_eq!(ErrorKind::from_errno(errno::EEXIST), ErrorKind::Conflict);
         assert_eq!(ErrorKind::from_errno(errno::EINTR), ErrorKind::Retryable);
+        assert!(!ErrorKind::Memory.is_retryable());
         assert_eq!(ErrorKind::from_errno(9999), ErrorKind::Fatal);
     }
 

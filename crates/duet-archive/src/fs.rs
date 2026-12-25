@@ -27,6 +27,7 @@ use futures_core::stream::BoxStream;
 
 use crate::format::{ArchiveFormat, in_archive};
 use crate::index::{ArchiveIndex, NodeId};
+use crate::solid::budget::IndexCharge;
 
 /// The only capabilities an archive mount may claim besides `CHEAP_STAT`.
 const READ_CAPS: Caps = Caps::RANDOM_READ.union(Caps::CHEAP_SEEK);
@@ -42,14 +43,18 @@ pub struct ArchiveFs<F: ArchiveFormat> {
     state: F::MountState,
     parent_caps: Caps,
     caps: Caps,
+    /// The program's memory the index takes, given back with the mount
+    /// (after the index, so the last field).
+    _charge: IndexCharge,
 }
 
 impl<F: ArchiveFormat> ArchiveFs<F> {
-    pub fn new(
+    pub(crate) fn new(
         format: Arc<F>,
         src: MountSource,
         index: Arc<ArchiveIndex<F::Locator>>,
         state: F::MountState,
+        charge: IndexCharge,
     ) -> Self {
         let parent = src.fs.caps_for(&src.path);
         let caps = Caps::CHEAP_STAT | (format.member_caps(parent) & READ_CAPS);
@@ -60,6 +65,7 @@ impl<F: ArchiveFormat> ArchiveFs<F> {
             state,
             parent_caps: parent,
             caps,
+            _charge: charge,
         }
     }
 
@@ -154,27 +160,23 @@ impl<F: ArchiveFormat> FileSystem for ArchiveFs<F> {
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
         let listing = (|| {
             let dir = self.lookup(p, true)?;
-            let children = self
+            let mut children = self
                 .index
                 .children(dir)
                 .ok_or_else(|| self.err(ErrorKind::Conflict, "not a directory", p))?;
-            let mut chunks: Vec<Result<Vec<DirEntry>>> = Vec::new();
-            let mut chunk = Vec::new();
-            for (name, id) in children {
-                let meta = if opts.follow_symlinks {
-                    self.entry_metadata(id, true)
-                } else {
-                    self.index.metadata(id)
+            // Made as they are asked for: a folder can have a million.
+            Ok(std::iter::from_fn(move || {
+                let entry = |(name, id)| {
+                    let meta = if opts.follow_symlinks {
+                        self.entry_metadata(id, true)
+                    } else {
+                        self.index.metadata(id)
+                    };
+                    DirEntry::new(name, meta)
                 };
-                chunk.push(DirEntry::new(name, meta));
-                if chunk.len() == CHUNK {
-                    chunks.push(Ok(std::mem::take(&mut chunk)));
-                }
-            }
-            if !chunk.is_empty() {
-                chunks.push(Ok(chunk));
-            }
-            Ok(chunks)
+                let chunk: Vec<_> = children.by_ref().take(CHUNK).map(entry).collect();
+                (!chunk.is_empty()).then_some(Ok(chunk))
+            }))
         })();
         match listing {
             Ok(chunks) => Box::pin(futures_util::stream::iter(chunks)),

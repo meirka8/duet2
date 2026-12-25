@@ -147,8 +147,48 @@ fn errno_err(e: rustix::io::Errno, what: &str, path: &Path) -> Box<VfsError> {
     io_err(io::Error::from(e), what, path)
 }
 
-fn refuse(msg: String) -> Box<VfsError> {
-    Box::new(VfsError::new(ErrorKind::Permission, msg))
+/// The folder for temporary copies is not used: the source of the
+/// `Permission` error an opening ends with, so that a caller can tell it
+/// from an archive the user may not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheDirRefused {
+    /// The folder with the problem: the one for the copies, or one above it.
+    pub dir: PathBuf,
+    pub problem: CacheDirProblem,
+}
+
+/// What is wrong with [`CacheDirRefused::dir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheDirProblem {
+    OthersCanChangeIt,
+    BelongsToAnotherUser,
+    /// A symlink, or a file.
+    NotAFolder,
+    /// It cannot be made, opened or looked at.
+    NoAccess,
+}
+
+impl std::fmt::Display for CacheDirRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let dir = self.dir.display();
+        match self.problem {
+            CacheDirProblem::OthersCanChangeIt => write!(f, "{dir} can be changed by other users"),
+            CacheDirProblem::BelongsToAnotherUser => write!(f, "{dir} belongs to another user"),
+            CacheDirProblem::NotAFolder => write!(f, "{dir} is not a plain directory"),
+            CacheDirProblem::NoAccess => write!(f, "{dir} is not accessible"),
+        }
+    }
+}
+
+impl std::error::Error for CacheDirRefused {}
+
+fn refuse(dir: &Path, problem: CacheDirProblem) -> Box<VfsError> {
+    let refused = CacheDirRefused {
+        dir: dir.to_path_buf(),
+        problem,
+    };
+    let message = format!("refusing to keep temporary copies: {refused}");
+    Box::new(VfsError::new(ErrorKind::Permission, message).with_source(refused))
 }
 
 fn me() -> u32 {
@@ -194,11 +234,7 @@ fn check_ancestors(dir: &Path) -> Result<()> {
         let st = rustix::fs::stat(a).map_err(|e| errno_err(e, "cannot inspect", a))?;
         let sticky = st.st_mode & 0o1000 != 0;
         if (st.st_uid != 0 && st.st_uid != me()) || (st.st_mode & 0o022 != 0 && !sticky) {
-            return Err(refuse(format!(
-                "{} (above the spill directory) can be changed by other users; refusing to \
-                 spill under it",
-                a.display()
-            )));
+            return Err(refuse(a, CacheDirProblem::OthersCanChangeIt));
         }
         cur = a.parent();
     }
@@ -209,11 +245,22 @@ fn check_ancestors(dir: &Path) -> Result<()> {
 /// real directories owned by this user, the parent not writable by others,
 /// every ancestor safe, the root tightened to `0700`.
 fn open_private_root(root: &Path) -> Result<OwnedFd> {
+    open_checked_root(root).map_err(|err| {
+        let told = std::error::Error::source(&*err).is_some_and(|e| e.is::<CacheDirRefused>());
+        if err.kind() != ErrorKind::Permission || told {
+            return err;
+        }
+        let refused = CacheDirRefused {
+            dir: root.to_path_buf(),
+            problem: CacheDirProblem::NoAccess,
+        };
+        Box::new(VfsError::new(ErrorKind::Permission, err.message()).with_source(refused))
+    })
+}
+
+fn open_checked_root(root: &Path) -> Result<OwnedFd> {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
-        return Err(refuse(format!(
-            "spill directory {} has no parent",
-            root.display()
-        )));
+        return Err(refuse(root, CacheDirProblem::NotAFolder));
     };
     std::fs::create_dir_all(parent).map_err(|e| io_err(e, "cannot create", parent))?;
     let parent = std::fs::canonicalize(parent).map_err(|e| io_err(e, "cannot resolve", parent))?;
@@ -221,34 +268,24 @@ fn open_private_root(root: &Path) -> Result<OwnedFd> {
     let pfd = open_dir_at(CWD, &parent).map_err(|e| errno_err(e, "cannot open", &parent))?;
     let pst = rustix::fs::fstat(&pfd).map_err(|e| errno_err(e, "cannot inspect", &parent))?;
     if pst.st_uid != me() {
-        return Err(refuse(format!(
-            "cache directory {} belongs to another user; refusing to use it",
-            parent.display()
-        )));
+        return Err(refuse(&parent, CacheDirProblem::BelongsToAnotherUser));
     }
     if pst.st_mode & 0o022 != 0 {
-        return Err(refuse(format!(
-            "cache directory {} is writable by other users; refusing to spill there",
-            parent.display()
-        )));
+        return Err(refuse(&parent, CacheDirProblem::OthersCanChangeIt));
     }
     match rustix::fs::mkdirat(&pfd, name, RMode::from_raw_mode(0o700)) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(e) => return Err(errno_err(e, "cannot create", root)),
     }
     let rfd = open_dir_at(&pfd, name).map_err(|e| match e {
-        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => refuse(format!(
-            "spill directory {} is not a plain directory (a symlink?); refusing to use it",
-            root.display()
-        )),
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => {
+            refuse(root, CacheDirProblem::NotAFolder)
+        }
         e => errno_err(e, "cannot open", root),
     })?;
     let st = rustix::fs::fstat(&rfd).map_err(|e| errno_err(e, "cannot inspect", root))?;
     if st.st_uid != me() {
-        return Err(refuse(format!(
-            "spill directory {} belongs to another user; refusing to use it",
-            root.display()
-        )));
+        return Err(refuse(root, CacheDirProblem::BelongsToAnotherUser));
     }
     if st.st_mode & 0o777 != 0o700 {
         rustix::fs::fchmod(&rfd, RMode::from_raw_mode(0o700))
@@ -414,6 +451,8 @@ pub(crate) struct Shortfall {
     pub(crate) needed: u64,
     pub(crate) limit: u64,
     pub(crate) used: u64,
+    /// It is the disk that has no room, and `limit` what may be used of it.
+    pub(crate) disk: bool,
 }
 
 /// Bytes reserved for a spill in progress. Its budget share moves to the
@@ -436,6 +475,8 @@ pub(crate) struct SpillArea {
     budget: Option<u64>,
     instance: Mutex<Option<Arc<Instance>>>,
     handle: Option<Handle>,
+    /// See [`super::MountTableConfig::background`].
+    background: bool,
     acct: Arc<Accounting>,
     /// Test hook: `(total, available)` bytes instead of `fstatvfs`.
     #[cfg(test)]
@@ -445,12 +486,18 @@ pub(crate) struct SpillArea {
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl SpillArea {
-    pub(crate) fn new(root: Option<PathBuf>, budget: Option<u64>, handle: Option<Handle>) -> Self {
+    pub(crate) fn new(
+        root: Option<PathBuf>,
+        budget: Option<u64>,
+        handle: Option<Handle>,
+        background: bool,
+    ) -> Self {
         SpillArea {
             root,
             budget,
             instance: Mutex::new(None),
             handle,
+            background,
             acct: Arc::default(),
             #[cfg(test)]
             disk: Mutex::new(None),
@@ -543,8 +590,12 @@ impl SpillArea {
     ) -> Result<std::result::Result<Reservation, Shortfall>> {
         let inst = self.instance()?;
         let (total, available) = self.disk(&inst)?;
-        let keep_free = total / 20;
-        let limit = self.budget.unwrap_or(total / 10);
+        // What a background table leaves free, the others may still use.
+        let (keep_free, share) = match self.background {
+            true => (total / 10, total / 20),
+            false => (total / 20, total / 10),
+        };
+        let limit = self.budget.unwrap_or(share);
         let mut c = self.acct.lock();
         let fits_budget = c.used.saturating_add(size) <= limit;
         let room = available
@@ -555,6 +606,7 @@ impl SpillArea {
                 needed: size,
                 limit: if fits_budget { room } else { limit },
                 used: c.used,
+                disk: fits_budget,
             }));
         }
         c.used += size;
@@ -909,7 +961,7 @@ mod tests {
     use super::*;
 
     fn area(root: PathBuf) -> Arc<SpillArea> {
-        Arc::new(SpillArea::new(Some(root), None, None))
+        Arc::new(SpillArea::new(Some(root), None, None, false))
     }
 
     #[test]
@@ -997,15 +1049,29 @@ mod tests {
         std::fs::create_dir(&elsewhere).unwrap();
         let link = cache.join("linked");
         std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-        let err = area(link).instance().err().expect("symlinked root refused");
-        assert_eq!(err.kind(), ErrorKind::Permission);
+        let why = |err: Box<VfsError>| {
+            assert_eq!(err.kind(), ErrorKind::Permission);
+            let source = std::error::Error::source(&*err);
+            source.and_then(|e| e.downcast_ref()).cloned()
+        };
+        let refused = |dir: &Path, problem| {
+            let dir = std::fs::canonicalize(dir.parent().unwrap())
+                .unwrap()
+                .join(dir.file_name().unwrap());
+            Some(CacheDirRefused { dir, problem })
+        };
+        let err = area(link.clone())
+            .instance()
+            .err()
+            .expect("symlinked root refused");
+        assert_eq!(why(err), refused(&link, CacheDirProblem::NotAFolder));
 
         // A world-writable parent.
         let open = tmp.path().join("open");
         std::fs::create_dir(&open).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         let err = area(open.join("mounts")).instance().err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::Permission);
+        assert_eq!(why(err), refused(&open, CacheDirProblem::OthersCanChangeIt));
 
         // A group-writable (non-sticky) ancestor.
         let shared = tmp.path().join("shared");
@@ -1021,7 +1087,7 @@ mod tests {
 
     #[test]
     fn no_cache_directory_is_a_clear_fatal_error() {
-        let a = SpillArea::new(None, None, None);
+        let a = SpillArea::new(None, None, None, false);
         let err = a.instance().err().unwrap();
         assert_eq!(err.kind(), ErrorKind::Fatal);
         assert!(err.to_string().contains("XDG_CACHE_HOME"), "{err}");
@@ -1034,6 +1100,7 @@ mod tests {
             Some(tmp.path().join("mounts")),
             Some(100),
             None,
+            false,
         ));
         let r1 = a.reserve_blocking(60).unwrap().unwrap();
         let Err(short) = a.reserve_blocking(60).unwrap() else {
@@ -1052,6 +1119,7 @@ mod tests {
             Some(tmp.path().join("mounts")),
             Some(u64::MAX),
             None,
+            false,
         ));
         // 1000 bytes total, 600 free, 50 kept free: room for 550.
         *a.disk.lock().unwrap() = Some((1000, 600));
@@ -1062,6 +1130,29 @@ mod tests {
         assert!(a.reserve_blocking(200).unwrap().is_err());
         assert!(a.reserve_blocking(150).unwrap().is_ok());
         drop(held);
+    }
+
+    /// Whatever a background table takes, an ordinary one still finds room.
+    #[test]
+    fn a_background_table_leaves_more_of_the_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Some(tmp.path().join("mounts"));
+        let a = Arc::new(SpillArea::new(root.clone(), None, None, true));
+        let taken = |a: &Arc<SpillArea>, free: u64| {
+            *a.disk.lock().unwrap() = Some((1000, free));
+            let fits = |n: &u64| a.reserve_blocking(*n).unwrap().is_ok();
+            (0..=1000).rev().find(fits).unwrap()
+        };
+        assert_eq!(taken(&a, 1000), 50, "a twentieth of the volume");
+        assert_eq!(taken(&a, 130), 30, "a tenth stays free");
+        assert_eq!(taken(&a, 100), 0);
+        let short = a.reserve_blocking(1).unwrap().err().unwrap();
+        assert!(short.disk);
+        *a.disk.lock().unwrap() = Some((1000, 1000));
+        let short = a.reserve_blocking(51).unwrap().err().unwrap();
+        assert_eq!((short.disk, short.limit), (false, 50));
+        let panels = Arc::new(SpillArea::new(root, None, None, false));
+        assert_eq!(taken(&panels, 100), 50);
     }
 
     #[tokio::test]

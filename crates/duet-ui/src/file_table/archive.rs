@@ -50,6 +50,9 @@ pub(super) enum OnFailure {
     Beside(PanelLocation),
     /// [`Trip::after`] says why.
     Tell,
+    /// Say why, and go to the nearest place around the archive this one is
+    /// in: a search found something there.
+    AsFarAsPossible(VPath),
 }
 
 /// A navigation that has to open an archive first.
@@ -63,6 +66,22 @@ pub(super) struct Trip {
     pub(super) in_place: bool,
 }
 
+impl Trip {
+    /// To a folder in an archive where a search found something. As on the
+    /// way to a typed path, no key is meant for the rows shown until then:
+    /// that is what `after` stands for here.
+    pub(super) fn found(at: VPath, next_cursor: NextCursor, history: History) -> Self {
+        Trip {
+            to: Destination::Place(at.clone()),
+            history,
+            next_cursor,
+            on_failure: OnFailure::AsFarAsPossible(at),
+            after: Some(Box::new(|_, _, _| {})),
+            in_place: false,
+        }
+    }
+}
+
 /// An archive being opened for this tab. Dropping it cancels.
 pub(super) struct Opening {
     to: Destination,
@@ -73,8 +92,15 @@ pub(super) struct Opening {
     name: String,
     /// The file on disk it is (in), or a typed path that goes on inside it.
     file: Option<PathBuf>,
+    /// Asked for with a path (`cd`, the path bar, the hotlist).
+    by_path: bool,
     /// It takes long enough to say so.
     shown: bool,
+    /// Commands wait for it ([`FileTable::hold_commands`]).
+    holds_commands: bool,
+    /// What the tab showed when it was asked for is gone
+    /// ([`FileTable::keeping_opening`]).
+    left_behind: bool,
 }
 
 impl Drop for Opening {
@@ -143,7 +169,7 @@ impl FileTable {
     ) -> Option<MountLease> {
         let is_in = self.location.container_on_disk();
         if is_in.is_some_and(|file| files.contains(&file)) {
-            return self.leave_archive(cx);
+            return self.leave_archive(files, cx);
         }
         let opening = self.opening.as_ref().and_then(|o| o.file.as_ref());
         if opening.is_some_and(|file| files.contains(file)) {
@@ -193,6 +219,13 @@ impl FileTable {
             _ => None,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let gate = file.as_deref().map(|file| match &to {
+            Destination::Container(at) if duet_vfs::local::local_path(at).is_err() => {
+                super::listing_gate::opening(&file.join(&name))
+            }
+            _ => super::listing_gate::opening(file),
+        });
         let task = self.tokio_handle.spawn({
             let (ticket, to) = (ticket.clone(), to.clone());
             async move {
@@ -205,7 +238,12 @@ impl FileTable {
                         return;
                     }
                 }
-                let _ = tx.send(archives.open(to, &ticket).await);
+                let opened = archives.open(to, &ticket).await;
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    super::listing_gate::pass(&gate).await;
+                }
+                let _ = tx.send(opened);
             }
         });
         self.opening = Some(Opening {
@@ -215,7 +253,10 @@ impl FileTable {
             task: task.abort_handle(),
             name: name.clone(),
             file,
+            by_path: after.is_some(),
             shown: false,
+            holds_commands: false,
+            left_behind: false,
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SHOW_OPENING_AFTER).await;
@@ -246,14 +287,37 @@ impl FileTable {
                     // opened, if it was, closes here.
                     return Err(OpenError::Cancelled);
                 }
-                this.opening = None;
+                let opening = this.opening.take();
+                let left_behind = opening.as_ref().is_some_and(|o| o.left_behind)
+                    // Gone, and the panel is about to leave.
+                    || this.live.relocating.is_some();
                 cx.notify();
                 match result {
                     Ok(arrival) => {
+                        let to = opening.as_ref().map(|o| &o.to);
+                        let gone = to.and_then(|to| gone_text(to, &arrival));
+                        // Not on what only has the name of an entry of the
+                        // folder that is gone.
+                        let next_cursor = match gone {
+                            Some(_) => NextCursor::Parent,
+                            None => next_cursor,
+                        };
                         this.arrive(arrival, history, next_cursor, in_place, window, cx);
+                        if let Some(message) = gone {
+                            this.live_notice(message, Notice::Info, cx);
+                        }
                         Ok(())
                     }
                     Err(err) => {
+                        // A file that went with its folder or archive is
+                        // not launched, and no key views it.
+                        let (err, on_failure) = match (err, on_failure) {
+                            (
+                                OpenError::NotAnArchive,
+                                OnFailure::Launch(_) | OnFailure::RefuseLaunch,
+                            ) if left_behind => (OpenError::Missing, OnFailure::Stay),
+                            other => other,
+                        };
                         let place = (history, in_place);
                         this.not_opened(&err, &name, place, on_failure, window, cx);
                         Err(err)
@@ -328,6 +392,7 @@ impl FileTable {
             generation,
             cx,
         );
+        self.tell_missed(cx);
     }
 
     /// Says that the archive has entries the panel does not show.
@@ -381,6 +446,7 @@ impl FileTable {
                             generation,
                             cx,
                         );
+                        this.tell_missed(cx);
                     }
                     failed => {
                         this.clear_unlisted(this.location.up().is_some(), cx);
@@ -416,13 +482,8 @@ impl FileTable {
         self.state.update(cx, |state, _| {
             state.delegate_mut().leave_listing(NextCursor::Parent);
         });
-        let gone = PanelLocation::Virtual(wanted.clone()).label();
+        let message = moved_up_text(wanted, &found);
         self.location = PanelLocation::Virtual(found);
-        let message = format!(
-            "Folder \u{201c}{gone}\u{201d} is no longer in the archive; showing \
-             \u{201c}{}\u{201d}.",
-            self.location.label()
-        );
         self.live_notice(message, Notice::Info, cx);
         cx.emit(FileTableEvent::DirectoryChanged);
     }
@@ -464,10 +525,43 @@ impl FileTable {
                     _ => self.navigate_in_place(dir.into(), history, NextCursor::Parent, cx),
                 }
             }
+            OnFailure::AsFarAsPossible(at) => {
+                let gone = matches!(err, OpenError::Missing);
+                self.go_around(&at, gone, history, window, cx);
+            }
             OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
         }
         if let Some(message) = err.message(name) {
             self.live_notice(message, Notice::Error, cx);
+        }
+    }
+
+    /// Goes to the folder around the archive `at` is in, onto the archive
+    /// that could not be opened, or onto `..` when it is `gone`.
+    fn go_around(
+        &mut self,
+        at: &VPath,
+        gone: bool,
+        history: History,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(archive) = at.mount().parent() else {
+            return;
+        };
+        let Some(folder) = archive.parent() else {
+            return;
+        };
+        let cursor = match archive.inner().file_name() {
+            Some(name) if !gone => NextCursor::Named(vec![name.to_string()]),
+            _ => NextCursor::Parent,
+        };
+        match duet_vfs::local::local_path(&folder) {
+            Err(_) if !self.holds(&folder) => {
+                self.travel(Trip::found(folder, cursor, history), window, cx);
+            }
+            Err(_) => self.navigate_to(PanelLocation::Virtual(folder), history, cursor, window, cx),
+            Ok(dir) => self.navigate_to(dir.into(), history, cursor, window, cx),
         }
     }
 
@@ -482,11 +576,50 @@ impl FileTable {
         self.opening.is_some()
     }
 
+    /// A path was entered and is being looked up, and nothing on the screen
+    /// says so yet. For the user the panel is already on its way there: the
+    /// rows are still the old folder's, but no key is meant for them, and
+    /// Esc is not meant to stop it. Once the footer says what is being
+    /// opened, the panel is again where it says it is, and Esc cancels.
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.opening.as_ref().is_some_and(|o| o.by_path && !o.shown)
+    }
+
+    /// Whether Esc in the panel lets the opening go on.
+    pub(super) fn goes_on_after_esc(&self) -> bool {
+        self.is_leaving() && self.opening.as_ref().is_some_and(|o| !o.holds_commands)
+    }
+
+    /// Commands were entered to run where the opening leads. Esc gives them
+    /// up, and it with them, from the start.
+    pub(crate) fn hold_commands(&mut self) {
+        if let Some(opening) = &mut self.opening {
+            opening.holds_commands = true;
+        }
+    }
+
     /// Drops whatever is being opened, silently: a navigation takes over.
     pub(super) fn forget_opening(&mut self, cx: &mut Context<Self>) {
         self.opening_seq += 1;
         if self.opening.take().is_some() {
             cx.notify();
+        }
+    }
+
+    /// The tab leaves a place that is gone, on its own: what the user asked
+    /// to open from there is opened all the same, or they hear why not.
+    pub(super) fn keeping_opening(
+        &mut self,
+        cx: &mut Context<Self>,
+        leave: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let (opening, seq) = (self.opening.take(), self.opening_seq);
+        leave(self, cx);
+        if let Some(mut opening) = opening {
+            opening.left_behind = true;
+            self.opening = Some(opening);
+            // The one its task goes by.
+            self.opening_seq = seq;
         }
     }
 
@@ -511,18 +644,21 @@ impl FileTable {
         self.navigate_in_place(dir.into(), History::Keep, NextCursor::named(archive), cx);
     }
 
-    /// Leaves the archive so that its drive can be unmounted. The lease is
+    /// Leaves the archive so that its drive can be unmounted, and goes on
+    /// opening another one if that isn't among `files` too. The lease is
     /// handed over: dropping it closes files, off the UI thread.
-    pub(crate) fn leave_archive(&mut self, cx: &mut Context<Self>) -> Option<MountLease> {
-        self.forget_opening(cx);
-        if !self.location.is_virtual() {
-            return None;
+    fn leave_archive(&mut self, files: &[PathBuf], cx: &mut Context<Self>) -> Option<MountLease> {
+        let opening = self.opening.as_ref().and_then(|o| o.file.as_ref());
+        if opening.is_none_or(|file| files.contains(file)) {
+            self.forget_opening(cx);
         }
         let lease = self.mount.take();
         // Not on the archive: a key meant for a file in it must not reach
         // the archive itself.
         let (dir, _) = self.location.clone().session_place(None);
-        self.navigate_in_place(dir.into(), History::Keep, NextCursor::Parent, cx);
+        self.keeping_opening(cx, |this, cx| {
+            this.navigate_in_place(dir.into(), History::Keep, NextCursor::Parent, cx);
+        });
         lease
     }
 
@@ -556,6 +692,9 @@ impl FileTable {
     /// Ctrl+PgDn (`archive.enter`): like Enter on a folder or `..`; on a
     /// file, enters it as an archive whatever its name says.
     pub(crate) fn enter_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tell_lossy_names(true, window, cx) {
+            return;
+        }
         let entry = self.state.read(cx).delegate().cursor_entry_info();
         match entry {
             Some((name, kind, _))
@@ -666,7 +805,12 @@ impl FileTable {
         let archives = Archives::current(&self.tokio_handle, cx);
         let device = self.archive_stamp.device;
         let (tx, rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let gate =
+            super::listing_gate::opening(&self.location.container_on_disk().unwrap_or_default());
         self.tokio_handle.spawn(async move {
+            #[cfg(test)]
+            super::listing_gate::pass(&gate).await;
             let started = std::time::Instant::now();
             let result = archives.refresh(&lease, &at, device).await;
             let _ = tx.send((result, started.elapsed()));
@@ -708,7 +852,7 @@ impl FileTable {
                         if (asked || !this.archive_stale)
                             && let Some(name) = this.archive_name()
                         {
-                            tracing::info!(target: "duet_ui::file_table", "{err:?}");
+                            tracing::info!(target: "duet_ui::file_table", err = ?err.log_text(), "archive not read again");
                             let message = format!(
                                 "\u{201c}{name}\u{201d} changed and can\u{2019}t be read now; \
                                  the panel shows it as it was. F2 tries again."
@@ -782,7 +926,7 @@ impl FileTable {
         if self.is_branch_view() {
             if moved {
                 // Nothing of the old folder's walk is restored in this one.
-                self.start_branch_view(HashSet::new(), None, Vec::new(), cx);
+                self.start_branch_view(branch::Restore::default(), cx);
             } else {
                 self.reread_branch_view(keep_selection && !replaced, cx);
             }
@@ -796,6 +940,7 @@ impl FileTable {
             show_listing(&state, entries, has_parent, sort, generation, cx);
         } else {
             let reread = RereadKind {
+                dir: PathBuf::new(),
                 changed: None,
                 keep_selection,
                 live: false,
@@ -805,8 +950,10 @@ impl FileTable {
             } else {
                 Replaced::No
             };
+            // No job changes an archive.
+            let own = crate::own_removals::OwnRemovals::default();
             swap_listing(
-                &state, entries, &reread, replaced, has_parent, generation, cx,
+                &state, entries, &own, &reread, replaced, has_parent, generation, cx,
             );
         }
         if let Some(seq) = self.live.pending_ready.take() {
@@ -854,16 +1001,34 @@ impl FileTable {
             self.lock_root = Some(landed);
             cx.emit(FileTableEvent::LockRootMoved);
         }
-        match arrival {
+        self.keeping_opening(cx, |this, cx| match arrival {
             Arrival::Folder(dir) => {
-                self.navigate_in_place(dir.into(), History::Keep, NextCursor::Parent, cx);
+                this.navigate_in_place(dir.into(), History::Keep, NextCursor::Parent, cx);
             }
             Arrival::Archive(opened) => {
-                self.show_opened(opened, History::Keep, NextCursor::Parent, cx);
+                this.show_opened(opened, History::Keep, NextCursor::Parent, cx);
             }
-        }
+        });
         self.live_notice(message, Notice::Info, cx);
     }
+}
+
+/// What to say when `arrival` is not the folder of an archive that was to be
+/// opened, but one above it.
+fn gone_text(to: &Destination, arrival: &Arrival) -> Option<String> {
+    let (Destination::Place(wanted), Arrival::Archive(opened)) = (to, arrival) else {
+        return None;
+    };
+    let wanted = duet_vfs::mount::canonical_path(wanted).ok()?;
+    (wanted != opened.at).then(|| moved_up_text(&wanted, &opened.at))
+}
+
+fn moved_up_text(wanted: &VPath, found: &VPath) -> String {
+    format!(
+        "Folder \u{201c}{}\u{201d} is no longer in the archive; showing \u{201c}{}\u{201d}.",
+        PanelLocation::Virtual(wanted.clone()).label(),
+        PanelLocation::Virtual(found.clone()).label()
+    )
 }
 
 /// Entries an archive has and the panel leaves out.

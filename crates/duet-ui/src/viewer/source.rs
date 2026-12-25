@@ -291,6 +291,36 @@ mod tests {
         assert_eq!(src.cache.len(), 3);
     }
 
+    /// The viewer closes during a read that never ends.
+    #[test]
+    fn closing_the_viewer_ends_a_read_that_hangs() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (viewer, stop) = watch::channel(());
+        let (done, ended) = std::sync::mpsc::channel();
+        let handle = runtime.handle().clone();
+        std::thread::spawn(move || {
+            let read = until_stopped(&handle, &stop, std::future::pending::<()>());
+            let _ = done.send(read.is_err());
+        });
+        let wait = std::time::Duration::from_millis(100);
+        assert!(ended.recv_timeout(wait).is_err(), "nothing stopped it yet");
+        drop(viewer);
+        let soon = std::time::Duration::from_secs(5);
+        assert_eq!(ended.recv_timeout(soon), Ok(true));
+        runtime.shutdown_background();
+    }
+
+    #[test]
+    fn a_lack_of_memory_is_said_as_it_is() {
+        use std::io::{Error, ErrorKind::OutOfMemory};
+        let why = "other files are using the memory. Try again when they are done";
+        let shown = format!("Can\u{2019}t read this file: {why}");
+        // On opening it, and while it is read.
+        let on_open = Error::other(VfsError::new(ErrorKind::Memory, why));
+        assert_eq!(read_error_text(&on_open), shown);
+        assert_eq!(read_error_text(&Error::new(OutOfMemory, why)), shown);
+    }
+
     #[test]
     fn opening_a_directory_is_an_error() {
         let dir = tempfile::tempdir().unwrap();

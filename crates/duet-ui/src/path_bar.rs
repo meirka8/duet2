@@ -77,15 +77,15 @@ use std::rc::Rc;
 use duet_widgets::compat::cut_with_ellipsis;
 use duet_widgets::cut::{self, Keep};
 use duet_widgets::input::{
-    Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position, SelectAll,
+    Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, SelectAll,
 };
 use duet_widgets::layout::{h_flex, v_flex};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, WeakEntity, Window, div, px,
+    App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
+    Window, div, px,
 };
 
 /// How many candidate names the hint line shows at once -- see the
@@ -120,6 +120,7 @@ pub(crate) fn scroll_hint_window(window_start: usize, selected: usize, visible: 
 }
 
 use crate::archives::OpenError;
+use crate::dialog_job::focus_at_end;
 use crate::location::{PanelLocation, escape_for_display};
 use crate::workspace::{NoticeLevel, PanelSide, Workspace, not_a_folder};
 
@@ -143,10 +144,7 @@ pub(crate) fn breadcrumb_segments(location: impl Into<PanelLocation>) -> Vec<Seg
         .into()
         .segments()
         .into_iter()
-        .map(|(label, target)| Segment {
-            label: escape_for_display(&label).into_owned(),
-            target,
-        })
+        .map(|(label, target)| Segment { label, target })
         .collect()
 }
 
@@ -193,7 +191,8 @@ pub(crate) fn elide_segments(
 /// the kernel when the panel lists the result, exactly as for any other
 /// navigation). Returns `None` for an empty entry.
 pub(crate) fn expand_path(typed: &str, current: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let typed = typed.trim();
+    // Not a line break, which can be the end of a name.
+    let typed = typed.trim_matches([' ', '\t']);
     if typed.is_empty() {
         return None;
     }
@@ -288,44 +287,6 @@ pub(crate) fn split_parent_prefix(text: &str) -> Option<(PathBuf, String)> {
     Some((parent.to_path_buf(), prefix.to_string()))
 }
 
-/// `text` for the field, which can't draw a line break: a character `text`
-/// doesn't have stands for each kind of one. The second value says which, for
-/// [`with_line_breaks`].
-fn one_line(text: &str) -> (String, Vec<(char, char)>) {
-    let mut stand_ins: Vec<(char, char)> = Vec::new();
-    let mut signs = "\u{2424}\u{240d}\u{240a}\u{21b5}\u{23ce}\u{240b}\u{240c}\u{241c}\u{241d}\u{241e}\u{241f}\u{b6}"
-        .chars()
-        .filter(|sign| !text.contains(*sign));
-    let shown = text
-        .chars()
-        .map(|c| {
-            if !cut::is_line_break(c) {
-                return c;
-            }
-            if let Some((sign, _)) = stand_ins.iter().find(|(_, is)| *is == c) {
-                return *sign;
-            }
-            let Some(sign) = signs.next() else {
-                return char::REPLACEMENT_CHARACTER;
-            };
-            stand_ins.push((sign, c));
-            sign
-        })
-        .collect();
-    (shown, stand_ins)
-}
-
-/// The path meant by `shown`, the field's text.
-fn with_line_breaks(shown: &str, stand_ins: &[(char, char)]) -> String {
-    shown
-        .chars()
-        .map(|c| {
-            let real = stand_ins.iter().find(|(sign, _)| *sign == c);
-            real.map_or(c, |(_, is)| *is)
-        })
-        .collect()
-}
-
 /// A path bar in its *editing* face, owned by `Workspace` while open
 /// (`Workspace::path_bar`), one at a time -- opening it on the other panel
 /// closes this one first.
@@ -334,10 +295,7 @@ pub(crate) struct PathBarState {
     /// Where the panel was when the bar opened: what relative entries
     /// resolve against, and what `Esc` leaves untouched.
     current: PanelLocation,
-    input: Entity<InputState>,
-    /// The characters the field shows for line breaks, and what they are
-    /// ([`one_line`]).
-    stand_ins: Vec<(char, char)>,
+    input: NameField,
     /// Ambiguous-Tab hint: the directory names the last completion attempt
     /// found. Cleared on every edit.
     candidates: Vec<String>,
@@ -354,7 +312,7 @@ pub(crate) struct PathBarState {
     /// the user is looking at the field they need to fix.
     error: Option<String>,
     /// The value this bar last wrote into its own input (a completion).
-    /// `InputState::set_value` emits `Change` like a keystroke would, and
+    /// `NameField::set_value` emits `Change` like a keystroke would, and
     /// that event arrives *after* the completion has stored its candidate
     /// hint -- so a `Change` matching this value is ours and must not
     /// clear the hint the way a real edit does.
@@ -376,20 +334,16 @@ impl PathBarState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (initial, stand_ins) = one_line(&current.path_text());
-        let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Type a directory path");
-            state.set_value(initial, window, cx);
-            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-            state
-        });
-        input.update(cx, |state, cx| state.focus(window, cx));
-        let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
+        let initial = current.path_text();
+        let input = NameField::new(&initial, "Type a directory path", window, cx);
+        input
+            .state()
+            .update(cx, |state, cx| focus_at_end(state, window, cx));
+        let subscription = cx.subscribe_in(input.state(), window, Self::on_input_event);
         Self {
             side,
             current,
             input,
-            stand_ins,
             candidates: Vec::new(),
             candidate_parent: None,
             selected: None,
@@ -420,23 +374,40 @@ impl PathBarState {
     /// Ctrl+L on an open bar: the keyboard, and the text selected so that
     /// typing replaces it.
     pub(crate) fn focus_and_select(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |state, cx| state.focus(window, cx));
+        self.input
+            .state()
+            .update(cx, |state, cx| state.focus(window, cx));
         // The widget selects by its action only.
         window.dispatch_action(Box::new(SelectAll), cx);
     }
 
     pub(crate) fn value(&self, cx: &App) -> String {
-        with_line_breaks(&self.input.read(cx).value(), &self.stand_ins)
+        self.input.value(cx)
     }
 
-    /// Writes `value` into the field, the cursor after it.
-    fn write(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (shown, stand_ins) = one_line(value);
-        self.stand_ins = stand_ins;
-        self.input.update(cx, |state, cx| {
-            state.set_value(shown, window, cx);
-            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-        });
+    /// Writes `value` into the field, the cursor after it. Where the field
+    /// can't take it, it says so under itself, instead of an older error.
+    fn write(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let taken = self.input.set_value(value, window, cx);
+        if taken {
+            self.input
+                .state()
+                .update(cx, |state, cx| focus_at_end(state, window, cx));
+        } else {
+            self.error = None;
+        }
+        taken
+    }
+
+    /// [`Self::write`] for a completion.
+    fn write_completion(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        let taken = self.write(&value, window, cx);
+        self.programmatic_value = taken.then_some(value);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refusal(&self) -> Option<SharedString> {
+        self.input.refusal()
     }
 
     #[cfg(test)]
@@ -462,7 +433,11 @@ impl PathBarState {
     /// Whether keyboard focus is currently inside the bar's own input.
     pub(crate) fn is_focused(&self, window: &Window, cx: &App) -> bool {
         use gpui::Focusable as _;
-        self.input.read(cx).focus_handle(cx).is_focused(window)
+        self.input
+            .state()
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
     }
 
     /// Test seam: replaces the field's text as if typed.
@@ -529,8 +504,7 @@ impl PathBarState {
         if !value.ends_with('/') {
             value.push('/');
         }
-        self.write(&value, window, cx);
-        self.programmatic_value = Some(value);
+        self.write_completion(value, window, cx);
         cx.notify();
     }
 
@@ -658,8 +632,7 @@ impl PathBarState {
             let _ = this.update_in(cx, |this, window, cx| {
                 let (completed, candidates) = completion_for(&parent, &prefix, &names);
                 if let Some(value) = completed {
-                    this.write(&value, window, cx);
-                    this.programmatic_value = Some(value);
+                    this.write_completion(value, window, cx);
                 }
                 this.clear_candidates();
                 if !candidates.is_empty() {
@@ -676,10 +649,7 @@ impl PathBarState {
 impl Render for PathBarState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
-        let error = self
-            .error
-            .as_deref()
-            .map(|error| SharedString::new(escape_for_display(error)));
+        let error: Option<SharedString> = self.error.clone().map(SharedString::from);
         let hint = (!self.candidates.is_empty()).then(|| {
             let start = self.window_start.min(self.candidates.len());
             let end = (start + HINT_VISIBLE).min(self.candidates.len());
@@ -711,6 +681,13 @@ impl Render for PathBarState {
         v_flex()
             .w_full()
             .key_context("PathBar")
+            // A click beside the field (on what is wrong with the path, on
+            // a completion) leaves the keyboard in it.
+            .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                this.input
+                    .state()
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 this.try_complete(window, cx);
@@ -723,7 +700,7 @@ impl Render for PathBarState {
                     .w_full()
                     .gap_1()
                     .items_center()
-                    .child(Input::new(&self.input)),
+                    .child(self.input.element(cx)),
             )
             .when_some(hint, |this, hint| this.child(hint))
             .when_some(error, |this, error| {
@@ -811,9 +788,11 @@ pub(crate) fn breadcrumb_header(
     let muted = tokens.color.statusbar_fg;
     let hover_bg = tokens.color.tab_active_bg;
     let count = segments.len();
+    let elided = all.len() - count;
     let on_edit_for_bar = on_edit.clone();
     h_flex()
         .id(SharedString::from(format!("path-bar-{side_tag}")))
+        .debug_selector(move || format!("path-bar-{side_tag}"))
         .w_full()
         .items_center()
         .gap_0()
@@ -825,15 +804,18 @@ pub(crate) fn breadcrumb_header(
             let on_segment = on_segment.clone();
             let is_last = i + 1 == count;
             let separator = has_separator(&segment);
+            // Its place in the whole path.
+            let nth = elided + i;
             h_flex()
+                .when(is_last, |this| {
+                    this.debug_selector(move || format!("crumb-{side_tag}-last"))
+                })
                 .flex_none()
                 .items_center()
                 .child(
                     div()
                         .id(SharedString::from(format!("crumb-{side_tag}-{i}")))
-                        .when(is_last, |this| {
-                            this.debug_selector(move || format!("crumb-{side_tag}-last"))
-                        })
+                        .debug_selector(move || format!("crumb-{side_tag}-{nth}"))
                         .px_1()
                         .rounded_sm()
                         .cursor_pointer()
@@ -904,17 +886,14 @@ mod tests {
     }
 
     #[test]
-    fn a_line_break_is_shown_as_a_sign_and_meant_as_itself() {
-        assert_eq!(one_line("/a b"), ("/a b".to_string(), vec![]));
-        for path in [
-            "/two\nlines\n",
-            "/\u{2424}/\n\r\n",
-            "/\u{1c}\u{1d}\u{1e}\u{85}\u{2029}\n\r",
+    fn a_name_is_written_out_once() {
+        let at: duet_types::VPath = "zip:file:///u/a.zip!/x".parse().unwrap();
+        for location in [
+            PanelLocation::Virtual(at.join("b\nc").unwrap()),
+            PanelLocation::Local("/u/b\nc".into()),
         ] {
-            let (shown, stand_ins) = one_line(path);
-            assert!(!shown.contains(cut::is_line_break), "{shown:?}");
-            assert_eq!(shown.chars().count(), path.chars().count());
-            assert_eq!(with_line_breaks(&shown, &stand_ins), path);
+            let last = breadcrumb_segments(location).pop().unwrap();
+            assert_eq!(last.label, "b[U+000A]c");
         }
     }
 

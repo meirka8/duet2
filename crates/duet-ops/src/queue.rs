@@ -422,6 +422,28 @@ impl QueueManager {
         entries.into_iter().map(|e| e.job.clone()).collect()
     }
 
+    /// The jobs `wanted` says yes to. Only those are copied: a finished
+    /// job's report can name every file it was about.
+    pub fn jobs_where(&self, wanted: impl Fn(&Job) -> bool) -> Vec<Job> {
+        let state = self.state.lock().unwrap();
+        let jobs = state.jobs.values().map(|entry| &entry.job);
+        jobs.filter(|job| wanted(job)).cloned().collect()
+    }
+
+    /// What `look` finds in job `id`, without a copy of it. The queue waits
+    /// meanwhile.
+    pub fn with_job<R>(&self, id: JobId, look: impl FnOnce(&Job) -> R) -> Option<R> {
+        let state = self.state.lock().unwrap();
+        state.jobs.get(&id).map(|entry| look(&entry.job))
+    }
+
+    /// What job `id` has put at its destinations; `None` if it never ran.
+    pub fn published(&self, id: JobId) -> Option<crate::Published> {
+        let state = self.state.lock().unwrap();
+        let control = state.jobs.get(&id)?.control.as_ref()?;
+        Some(control.published().clone())
+    }
+
     pub fn job(&self, id: JobId) -> Option<Job> {
         let state = self.state.lock().unwrap();
         state.jobs.get(&id).map(|e| e.job.clone())
@@ -973,6 +995,30 @@ mod tests {
             vec!["e", "c", "d", "b"],
             "jobs must start in ascending-priority order once queued behind a running job"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn jobs_can_be_looked_at_without_copying_them_all() {
+        let root = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let fs = slow_fs(Duration::from_millis(1));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let queue = QueueManager::new(1, tx);
+        let mut ids = Vec::new();
+        for name in ["a", "b"] {
+            let source = make_source(root.path(), name);
+            let into = root.path().join(format!("into-{name}"));
+            std::fs::create_dir(&into).unwrap();
+            let plan = small_copy_plan(&*fs, &source, &into).await;
+            let state_dir = state_dir.path().to_path_buf();
+            ids.push(queue.enqueue(JobKind::Copy, plan, 0, fs.clone(), state_dir, 1, None));
+        }
+        let found = queue.jobs_where(|job| job.id == ids[1]);
+        assert_eq!(found.iter().map(|job| job.id).collect::<Vec<_>>(), [ids[1]]);
+        assert_eq!(queue.with_job(ids[0], |job| job.id), Some(ids[0]));
+        let none = QueueManager::new(1, mpsc::unbounded_channel().0);
+        assert_eq!(none.with_job(ids[0], |job| job.id), None);
+        assert!(none.jobs_where(|_| true).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
