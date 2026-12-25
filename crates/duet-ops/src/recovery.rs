@@ -77,7 +77,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
-use crate::executor::sources::{Look, Looks};
+use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
 use crate::journal::RecoveryReport;
 use crate::plan::Plan;
@@ -131,12 +131,17 @@ pub enum ResumeError {
     /// An orphaned partial could not be removed
     /// ([`discard_orphaned_partials`]). No step was run.
     Partial(Box<VfsError>),
+    /// A folder in which an unfinished rename may have left a file under a
+    /// private name could not be listed. No step was run.
+    Unseen { folder: VPath, error: Box<VfsError> },
 }
 
 impl std::fmt::Display for ResumeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ResumeError::Away { error, .. } | ResumeError::Partial(error) => error.fmt(f),
+            ResumeError::Away { error, .. }
+            | ResumeError::Partial(error)
+            | ResumeError::Unseen { error, .. } => error.fmt(f),
         }
     }
 }
@@ -175,8 +180,8 @@ pub async fn prepare_resume(
     roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
     // What a rename left there decides whether it is run again.
-    if let Some((_, e)) = cleared.unseen.pop() {
-        return Err(ResumeError::Partial(e));
+    if let Some((folder, error)) = cleared.unseen.pop() {
+        return Err(ResumeError::Unseen { folder, error });
     }
     // Inspected under the job's own symlink-swap guard too, so a step is
     // never found done by looking through a folder swapped since: a
@@ -184,6 +189,7 @@ pub async fn prepare_resume(
     let confined = report.plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
     let mut looks = Looks::new();
+    let asked = Asked::default();
 
     // A job that removes sources: a step left out as done takes the gate
     // off the removal that depends on it, so it must be on disk, not merely
@@ -344,7 +350,10 @@ pub async fn prepare_resume(
                 }
                 continue;
             }
-            let before = (Look::take(fs, target).await, Look::take(fs, at).await);
+            let before = (
+                Look::take_to_read(fs, target, &asked).await,
+                Look::take(fs, at).await,
+            );
             if let Some(why) = same_entry(fs, target, at).await.objection() {
                 kept.insert(producer, Kept::new(why, at, true));
             } else if !is_absent(fs, at).await && is_durable(&step).await {
@@ -823,8 +832,10 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
 /// ([`duet_vfs::local::set_aside_for`]).
 ///
 /// A private file is removed if it is certainly a second name: of the moved
-/// file, or of what is at the old name again. Then the rename had finished,
-/// whatever was saved at the old name since. In every other case the file is
+/// file, or of what is at the old name again. In the first case the rename
+/// had finished, whatever was saved at the old name since, unless the old
+/// name leads to that file as well; the second says nothing about it (a link
+/// to the source can have been there before). In every other case the file is
 /// left where it is: the name alone does not say that it is Duet's, nor that
 /// nobody wants it.
 ///
@@ -866,10 +877,12 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
             if !aside.inner().file_name().is_some_and(of_this_one) {
                 continue;
             }
-            let second = second_name(fs, aside, &dest).await
-                || second_name(fs, aside, &source).await && !is_absent(fs, &dest).await;
-            if second && remove_if_present(fs, aside).await.is_ok() {
-                cleared.finished.insert(index);
+            let of_moved = second_name(fs, aside, &dest).await;
+            let of_source = second_name(fs, aside, &source).await;
+            if (of_moved || of_source) && remove_if_present(fs, aside).await.is_ok() {
+                if of_moved && !of_source {
+                    cleared.finished.insert(index);
+                }
             } else if !cleared.left.contains(aside) && !is_absent(fs, aside).await {
                 cleared.left.push(aside.clone());
             }
@@ -879,12 +892,25 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
 }
 
 /// The files set aside in `dir`; the scratch files beside them are removed.
+/// One that cannot be is empty and stays: what was set aside matters more.
 async fn private_files(fs: &dyn FileSystem, dir: &VPath) -> Result<Vec<VPath>> {
-    remove_staging_siblings(fs, dir, duet_vfs::local::LINK_NUMBERS_SCRATCH).await?;
-    siblings(fs, dir, |n| {
-        n.starts_with(".duet-partial-") && n.ends_with(".renamed")
-    })
-    .await
+    let scratch = format!("-{}", duet_vfs::local::LINK_NUMBERS_SCRATCH);
+    let ours = |n: &str| {
+        n.starts_with(".duet-partial-") && (n.ends_with(".renamed") || n.ends_with(&scratch))
+    };
+    let mut private = Vec::new();
+    for path in siblings(fs, dir, ours).await? {
+        if path
+            .inner()
+            .file_name()
+            .is_some_and(|n| n.ends_with(&scratch))
+        {
+            let _ = remove_if_present(fs, &path).await;
+        } else {
+            private.push(path);
+        }
+    }
+    Ok(private)
 }
 
 /// Whether `a` and `b` are certainly two names of one file. Equal inode

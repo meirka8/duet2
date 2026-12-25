@@ -16,7 +16,7 @@ use crate::harness::World;
 
 type Case = fn(&Path);
 
-/// Runs every case in a fresh folder of `drive`.
+/// Runs every case in a fresh folder of `drive`, the rest too if one fails.
 pub fn run_all(drive: &Path) {
     let cases: [(&str, Case); 11] = [
         ("copy", cases::copy_into_a_fresh_folder),
@@ -31,14 +31,20 @@ pub fn run_all(drive: &Path) {
         ("long-names", cases::names_too_long_to_set_aside),
         ("many", cases::nothing_is_left_after_many_renames),
     ];
+    let mut failed = Vec::new();
     for (name, case) in cases {
         eprintln!("case {name}");
         let dir = drive.join(name);
         std::fs::create_dir(&dir).unwrap();
-        case(&dir);
+        if std::panic::catch_unwind(|| case(&dir)).is_err() {
+            failed.push(name);
+        }
     }
     eprintln!("case trash");
-    crate::drive_trash::run_trash_twice(drive);
+    if std::panic::catch_unwind(|| crate::drive_trash::run_trash_twice(drive)).is_err() {
+        failed.push("trash");
+    }
+    assert!(failed.is_empty(), "failed cases: {failed:?}");
 }
 
 /// The same on whatever is mounted at `DUET_TEST_DRIVE`: sshfs, NFS, a
@@ -54,29 +60,24 @@ fn every_job_works_on_the_given_drive() {
     run_all(Path::new(&drive));
 }
 
-/// Every name has an inode number of its own there, as with sshfs.
+/// Inode numbers that do not say which file is which: one for every name, as
+/// with sshfs, one for all files, and another at every look.
 #[test]
-fn every_job_works_where_every_name_has_its_own_number() {
-    let world = World::new();
-    let drive = world.root.join(duet_vfs::failpoint::NO_FLAGS_OWN_NUMBERS);
-    std::fs::create_dir(&drive).unwrap();
-    run_all(&drive);
-}
-
-#[test]
-fn every_job_works_where_rename_takes_no_flags() {
-    let world = World::new();
-    let drive = world.root.join(duet_vfs::failpoint::NO_RENAME_FLAGS);
-    std::fs::create_dir(&drive).unwrap();
-    run_all(&drive);
-}
-
-#[test]
-fn every_job_works_where_there_are_no_hard_links_either() {
-    let world = World::new();
-    let drive = world.root.join(duet_vfs::failpoint::NO_FLAGS_NO_LINKS);
-    std::fs::create_dir(&drive).unwrap();
-    run_all(&drive);
+fn every_job_works_where_inode_numbers_tell_nothing() {
+    use duet_vfs::failpoint::{
+        NO_FLAGS_CHANGING_NUMBERS, NO_FLAGS_ONE_NUMBER, NO_FLAGS_OWN_NUMBERS,
+    };
+    for numbers in [
+        NO_FLAGS_OWN_NUMBERS,
+        NO_FLAGS_ONE_NUMBER,
+        NO_FLAGS_CHANGING_NUMBERS,
+    ] {
+        eprintln!("{numbers}");
+        let world = World::new();
+        let drive = world.root.join(numbers);
+        std::fs::create_dir(&drive).unwrap();
+        run_all(&drive);
+    }
 }
 
 mod cases {
@@ -291,7 +292,8 @@ mod cases {
         assert_eq!(std::fs::read(dir.join("c")).unwrap(), b"a");
         assert_eq!(std::fs::read(dir.join("folder 2/x")).unwrap(), b"x");
         for from in ["c", "folder 2"] {
-            assert_eq!(rename(from, "b").skipped.len(), 1, "{from}");
+            let report = rename(from, "b");
+            assert_eq!(report.skipped.len(), 1, "{from}: {report:?}");
             assert!(dir.join(from).exists());
             assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"b");
         }
