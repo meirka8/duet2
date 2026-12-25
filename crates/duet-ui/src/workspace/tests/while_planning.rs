@@ -22,7 +22,7 @@ const DIALOGS: [(&str, &str); 7] = [
 ];
 
 /// Panels at two new folders; the left one has `a.txt`.
-fn two_folders(
+pub(super) fn two_folders(
     workspace: &Entity<Workspace>,
     vcx: &mut VisualTestContext,
 ) -> (tempfile::TempDir, tempfile::TempDir) {
@@ -136,19 +136,19 @@ fn assert_says(
 }
 
 /// Lets what `held` holds back go on, to its end.
-fn let_go(vcx: &mut VisualTestContext, held: Held) {
+pub(super) fn let_go(vcx: &mut VisualTestContext, held: Held) {
     held.open();
     wait_until(vcx, |_| held.is_over());
     vcx.run_until_parked();
 }
 
-fn jobs(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> usize {
+pub(super) fn jobs(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> usize {
     let (queue, _, _) = queue_state_dir_and_handle(workspace, vcx);
     queue.snapshot().len()
 }
 
 /// The folder's names, and the mode of `a.txt`.
-fn on_disk(dir: &Path) -> (Vec<String>, Option<u32>) {
+pub(super) fn on_disk(dir: &Path) -> (Vec<String>, Option<u32>) {
     let entries = std::fs::read_dir(dir).unwrap();
     let mut names: Vec<String> = entries
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -443,11 +443,12 @@ fn esc_while_a_delete_without_a_question_is_in_a_system_call(cx: &mut TestAppCon
         vcx.dispatch_action(DeletePermanentDialog);
         wait_until(vcx, |_| held.reached());
         vcx.simulate_keystrokes("escape");
+        let said = told(&workspace, vcx);
+        assert_eq!(said, ["Delete cancelled; nothing was deleted."], "at once");
         let_go(vcx, held);
         assert_eq!(jobs(&workspace, vcx), 0);
         assert!(left.path().join("a.txt").exists());
-        let said = told(&workspace, vcx);
-        assert_eq!(said, ["Delete cancelled; nothing was deleted."]);
+        assert_eq!(told(&workspace, vcx), Vec::<String>::new(), "only once");
     });
 }
 

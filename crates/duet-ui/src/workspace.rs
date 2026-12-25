@@ -6,6 +6,7 @@
 //! command-line row, all themed by [`crate::theme_controller`].
 
 mod file_keys;
+mod paste;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -19,7 +20,7 @@ use duet_commands::palette::PaletteIndex;
 use duet_commands::{CommandId, CommandRegistry, register_builtin_commands};
 use duet_config::{HotlistEntry, SessionTab};
 use duet_ops::{
-    CancelToken, ConflictPolicy, ConflictResolver, JobEvent, JobId, JobKind, JobOutcome, JobReport,
+    ConflictPolicy, ConflictResolver, JobEvent, JobId, JobKind, JobOutcome, JobReport,
     JournalReader, MountScan, PlanOptions, ProgressSnapshot, QueueManager, RecoveryReport,
     list_trash_with_mounts, plan_copy, plan_move,
 };
@@ -1344,6 +1345,10 @@ pub struct Workspace {
     /// Deletes Esc can still stop. They hold up no key: the next F8 need
     /// not wait for the last one's plan.
     starting_deletes: Vec<StartingDelete>,
+    /// Pastes Esc can still stop: see [`paste`].
+    starting_pastes: Vec<paste::StartingPaste>,
+    /// What the notice about them says, while there is one.
+    paste_notice: Option<String>,
     /// See [`GoingFiles`].
     files_going: Vec<GoingFiles>,
     /// F8 opened no dialog and said why. The Enter for that dialog may be on
@@ -2167,6 +2172,8 @@ impl Workspace {
             told: Vec::new(),
             preparing_dialog: None,
             starting_deletes: Vec::new(),
+            starting_pastes: Vec::new(),
+            paste_notice: None,
             files_going: Vec::new(),
             enter_held_until: None,
             dialogs_prepared: 0,
@@ -3026,73 +3033,7 @@ impl Workspace {
         } else {
             JobKind::Copy
         };
-        self.enqueue_transfer(kind, sources, dest, cx);
-        if files.cut {
-            clipboard::clear(cx);
-            cx.notify();
-        }
-    }
-
-    /// Plans `kind` for `sources` into `dest` off the UI thread and
-    /// queues it -- the copy/move dialog's own confirm path, minus the
-    /// dialog. Failures come back as a toast.
-    fn enqueue_transfer(
-        &mut self,
-        kind: JobKind,
-        sources: Vec<VPath>,
-        dest: VPath,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(state_dir) = self.state_dir.clone() else {
-            self.push_pending_notice(NoticeLevel::Error, crate::dialog_job::NO_STATE_DIR, cx);
-            return;
-        };
-        let options = PlanOptions {
-            default_conflict: ConflictPolicy::Skip,
-            ..PlanOptions::default()
-        };
-        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let queue = self.queue.clone();
-        let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-        self.tokio_handle.spawn(async move {
-            let cancel = CancelToken::new();
-            let plan = match kind {
-                JobKind::Move => plan_move(fs.as_ref(), &sources, &dest, options, &cancel).await,
-                _ => plan_copy(fs.as_ref(), &sources, &dest, options, &cancel).await,
-            };
-            let outcome = match plan {
-                Ok(plan) => {
-                    queue.enqueue(
-                        kind,
-                        plan,
-                        0,
-                        fs,
-                        state_dir,
-                        crate::copy_move_dialog::JOB_CONCURRENCY,
-                        Some(conflict_resolver),
-                    );
-                    Ok(())
-                }
-                Err(err) => Err(crate::copy_move_dialog::describe_planner_error(&err)),
-            };
-            let _ = tx.send(outcome);
-        });
-        cx.spawn(async move |this, cx| {
-            let outcome = rx.await.unwrap_or_else(|_| {
-                Err("the operation couldn\u{2019}t be started. Try again.".to_string())
-            });
-            if let Err(message) = outcome {
-                let _ = this.update(cx, |this, cx| {
-                    this.push_pending_notice(
-                        NoticeLevel::Error,
-                        format!("Couldn't paste: {message}"),
-                        cx,
-                    );
-                });
-            }
-        })
-        .detach();
+        self.start_paste(kind, files, sources, dest, window, cx);
     }
 
     /// T-5.3.4: the files "Open"/"Open With" act on in the focused
@@ -4381,31 +4322,19 @@ impl Workspace {
                         let before = this.starting_deletes.len();
                         this.starting_deletes.retain(|delete| delete.seq != seq);
                         let given_up = this.starting_deletes.len() == before;
-                        if given_up {
-                            // Esc can come after the job was handed over.
-                            let late = match &started {
-                                Ok(Ok(DeleteStart::Enqueued(job))) => {
-                                    crate::dialog_job::stop_late(&queue, *job)
-                                }
-                                _ => None,
-                            };
-                            let (level, message) = late.unwrap_or((
-                                NoticeLevel::Warning,
-                                "Delete cancelled; nothing was deleted.",
-                            ));
+                        // Esc came after the job was handed over.
+                        if let (true, Ok(Ok(DeleteStart::Enqueued(job)))) = (given_up, &started) {
+                            let (level, message) = crate::dialog_job::stop_late(&queue, *job)
+                                .unwrap_or((NoticeLevel::Warning, file_keys::DELETE_CANCELLED));
                             this.push_pending_notice(level, message, cx);
                         }
                         given_up
                     })
                     .unwrap_or(true);
+                if given_up {
+                    return;
+                }
                 let outcome = match started {
-                    Ok(Ok(
-                        DeleteStart::WriteProtected { .. }
-                        | DeleteStart::Replaced(_)
-                        | DeleteStart::Enqueued(_),
-                    )) if given_up => {
-                        return;
-                    }
                     Ok(Ok(DeleteStart::WriteProtected {
                         plan,
                         paths,
@@ -4428,7 +4357,6 @@ impl Workspace {
                         });
                         return;
                     }
-                    // `give_up_preparing` has seen to it.
                     Ok(Ok(DeleteStart::Cancelled)) => return,
                     Ok(Ok(DeleteStart::Enqueued(job))) => {
                         let _ = workspace.update(cx, |this: &mut Workspace, cx| {
@@ -6798,6 +6726,14 @@ impl Render for Workspace {
                 cx.listener(|this, _: &file_table::QuickSearchCancel, _window, cx| {
                     if this.give_up_preparing(cx) {
                         cx.stop_propagation();
+                    }
+                }),
+            )
+            // Where the panel's Esc has nothing else to do.
+            .on_action(
+                cx.listener(|this, _: &file_table::QuickSearchCancel, window, cx| {
+                    if !this.give_up_pastes(window, cx) {
+                        window.clear_notifications(cx);
                     }
                 }),
             )
@@ -9254,6 +9190,7 @@ mod tests {
 
     // Notices drawn over the window.
     mod notices;
+    mod pastes;
 
     #[gpui::test]
     fn dispatch_palette_command_for_a_wired_id_runs_the_real_panel_method(cx: &mut TestAppContext) {
@@ -11745,11 +11682,11 @@ mod tests {
             wait_until(vcx, |_| {
                 dst.path().join("a.txt").exists() && !src.path().join("a.txt").exists()
             });
-            assert!(
+            // Marks cleared once the move is queued.
+            wait_until(vcx, |vcx| {
                 vcx.update(|_, cx| CutMarks::names_for(cx, src.path()))
-                    .is_none(),
-                "marks cleared once the move is queued"
-            );
+                    .is_none()
+            });
             assert!(
                 vcx.update(|_, cx| clipboard::read_files(cx)).is_none(),
                 "the clipboard is emptied after a cut is pasted"

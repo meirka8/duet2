@@ -102,7 +102,7 @@ pub(crate) fn focus_at_end(
 
 /// How long preparing a job takes before a dialog says so: in the usual case
 /// it is over sooner, and nothing flashes.
-const SAID_AFTER: Duration = Duration::from_millis(150);
+pub(crate) const SAID_AFTER: Duration = Duration::from_millis(150);
 
 /// Who comes first: the worker that puts a prepared job into the queue, or the
 /// user who gives it up. Planning can sit in a system call for a long time,
@@ -153,10 +153,12 @@ impl Handover {
         ours
     }
 
-    /// Unless the job was handed over, it never gets into the queue.
-    pub(crate) fn give_up(&self) {
-        self.decide(GIVEN_UP);
+    /// Unless the job was handed over, it never gets into the queue. Whether
+    /// this is what stops it.
+    pub(crate) fn give_up(&self) -> bool {
+        let ours = self.decide(GIVEN_UP);
         self.token.cancel();
+        ours
     }
 
     /// Quitting gives the job up too: a system call may return while the rest
@@ -454,32 +456,7 @@ pub(crate) fn start_job<D: Plans>(
     let given_up = begin_planning(dialog, handover.clone(), cx);
     Planning::take_the_keyboard(dialog, window, cx);
 
-    let (tx, rx) = oneshot::channel();
-    #[cfg(test)]
-    let work = {
-        let gate = handover.pass_gate();
-        async move {
-            gate.await;
-            work.await
-        }
-    };
-    let to = queue.clone();
-    tokio_handle.spawn(async move {
-        let prepared = tokio::select! {
-            biased;
-            _ = given_up => return,
-            prepared = work => prepared,
-        };
-        let outcome = match prepared {
-            // The work may have been in one system call since before it was
-            // given up.
-            Ok(_) if !handover.hand_over() => return,
-            Ok(job) => Ok(job.enqueue(&to)),
-            Err(message) => Err(message),
-        };
-        let _ = tx.send(outcome);
-    });
-
+    let rx = prepare_and_queue(&tokio_handle, queue.clone(), handover, given_up, work);
     cx.spawn_in(window, async move |this, cx| {
         let outcome = rx.await;
         let job = outcome.as_ref().ok().and_then(|o| o.as_ref().ok()).copied();
@@ -512,6 +489,43 @@ pub(crate) fn start_job<D: Plans>(
         }
     })
     .detach();
+}
+
+/// The half of [`start_job`] that is on the core runtime. What is returned
+/// has no answer if the job was given up, which `given_up` tells the work and
+/// `handover` decides.
+pub(crate) fn prepare_and_queue(
+    tokio_handle: &tokio::runtime::Handle,
+    queue: Arc<QueueManager>,
+    handover: Handover,
+    given_up: oneshot::Receiver<()>,
+    work: impl Future<Output = Result<Prepared, String>> + Send + 'static,
+) -> oneshot::Receiver<Result<JobId, String>> {
+    let (tx, rx) = oneshot::channel();
+    #[cfg(test)]
+    let work = {
+        let gate = handover.pass_gate();
+        async move {
+            gate.await;
+            work.await
+        }
+    };
+    tokio_handle.spawn(async move {
+        let prepared = tokio::select! {
+            biased;
+            _ = given_up => return,
+            prepared = work => prepared,
+        };
+        let outcome = match prepared {
+            // The work may have been in one system call since before it was
+            // given up.
+            Ok(_) if !handover.hand_over() => return,
+            Ok(job) => Ok(job.enqueue(&queue)),
+            Err(message) => Err(message),
+        };
+        let _ = tx.send(outcome);
+    });
+    rx
 }
 
 /// [`stop_late`], and says so.

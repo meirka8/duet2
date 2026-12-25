@@ -164,6 +164,9 @@ pub(super) struct GoingFiles {
 /// A read that takes longer than this has a refused key say why.
 const PREPARING_IS_SLOW: Duration = Duration::from_millis(300);
 
+/// Esc came in time for a delete that asks nothing.
+pub(super) const DELETE_CANCELLED: &str = "Delete cancelled; nothing was deleted.";
+
 /// The user went on before a dialog could open.
 pub(super) const PANEL_CHANGED: &str =
     "The panel changed before the dialog opened; nothing was done. Press the key again.";
@@ -290,8 +293,14 @@ impl Workspace {
             .into_iter()
             .partition(|delete| delete.shown.is_shown(self, cx));
         self.starting_deletes = go_on;
+        let mut cancelled = false;
         for delete in &stop {
-            delete.handover.give_up();
+            cancelled |= delete.handover.give_up();
+        }
+        // The rest had been handed over: what becomes of those is said once
+        // it is known.
+        if cancelled {
+            self.push_pending_notice(NoticeLevel::Warning, DELETE_CANCELLED, cx);
         }
         if !stop.is_empty() {
             self.nothing_goes(cx);

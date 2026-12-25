@@ -1999,6 +1999,8 @@ side, shows them.
 - **Esc cannot end a system call.** A dialog closes at once and its job is
   not started, but planning that hangs on a dead drive keeps one of the
   core runtime's threads (at most 8) until the call returns, if ever.
+  Quitting then closes the window, but the process stays until the drive
+  answers. The job is given up: nothing starts when it does.
 - **The operation-queue check is Duet's own queued jobs only, and by
   path.** An unfinished copy, move or delete in the queue with a step under
   the drive's mount points blocks unmount and eject. Not seen: a job still

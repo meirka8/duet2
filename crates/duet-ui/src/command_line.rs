@@ -2010,9 +2010,11 @@ impl CommandLineState {
             cx.notify();
             return;
         }
-        let _ = self
-            .workspace
-            .update(cx, |ws, cx| ws.focus_active_panel(window, cx));
+        let _ = self.workspace.update(cx, |ws, cx| {
+            if !ws.give_up_pastes(window, cx) {
+                ws.focus_active_panel(window, cx);
+            }
+        });
     }
 
     /// Tab: complete the last token, or cycle an existing candidate list.

@@ -47,6 +47,12 @@ pub fn info(message: impl Into<SharedString>) -> Notification {
     dismissed_by_click(Upstream::info(message))
 }
 
+/// [`info`] about something that is going on: stays until it is removed
+/// (`WindowExt::remove_notification`) or dismissed.
+pub fn going_on(message: impl Into<SharedString>) -> Notification {
+    info(message).autohide(false)
+}
+
 /// Something done that shows nowhere else.
 pub fn success(message: impl Into<SharedString>) -> Notification {
     dismissed_by_click(Upstream::success(message))
