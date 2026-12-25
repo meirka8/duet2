@@ -2146,6 +2146,8 @@ listings add at planning; forward `confined` through the test wrappers.
 - **A `.deb` whose `data.tar` or `control.tar` is compressed with `.lzma`**
   (dpkg wrote these until about 2011) does not open: it is said to have no
   `data.tar`.
+- **Links in `data/` lead where they would on an installed system:** `/` and
+  any `..` too many end at `data/`, so none leads into `control/`.
 - **Discs with only a UDF file system do not open** (most DVD and Blu-ray
   images, Windows installation images). The message says so. Where a disc
   has both file systems, the ISO 9660 one is shown, even if it holds fewer

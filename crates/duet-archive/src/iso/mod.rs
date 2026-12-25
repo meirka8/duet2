@@ -66,7 +66,8 @@ const LOOP: &str = "its folder is in the image a second time, or contains itself
 const SLASH: &str = "its name contains a slash";
 const NO_NAME: &str = "its name is \u{201c}.\u{201d} or \u{201c}..\u{201d}, or it has none";
 
-/// The bytes of directories one image may have read: what the most members
+/// The bytes of directories, and of the continuation areas of their
+/// records, one image may have read: what the most members
 /// allowed can fill, with records twice as long as they get.
 pub fn max_directory_bytes(limits: &ArchiveLimits) -> u64 {
     limits.max_members.saturating_mul(512).max(1 << 20)
@@ -111,6 +112,10 @@ struct Image<'a> {
     size: u64,
     /// The bytes last read, for directories and for continuation areas.
     recent: [(u64, Vec<u8>); 2],
+    /// The bytes of directories and continuation areas so far, those that
+    /// were read again included, and how many there may be.
+    used: u64,
+    allowed: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -120,8 +125,20 @@ enum For {
 }
 
 impl Image<'_> {
-    /// Read ahead when the bytes wanted follow the last ones.
+    /// Read ahead when the bytes wanted follow the last ones: those of a
+    /// directory soon after, those of a continuation area at once.
     const AHEAD: u64 = 64 * 1024;
+
+    /// Counts `bytes` of directories or continuation areas.
+    fn count(&mut self, bytes: u64) -> Result<()> {
+        self.used = self.used.saturating_add(bytes);
+        if self.used > self.allowed {
+            return Err(fatal(
+                "its directories are larger than any real image\u{2019}s, or overlap",
+            ));
+        }
+        Ok(())
+    }
 
     /// `len` (a sector at most) bytes at `at`.
     fn read(&mut self, what: For, at: u64, len: usize) -> Result<&[u8]> {
@@ -132,7 +149,11 @@ impl Image<'_> {
             .filter(|&e| e <= self.size)
             .ok_or_else(|| corrupt(at, "the image ends here, in a directory (is it complete?)"))?;
         if at < *start || wanted_end > end {
-            let near = !buf.is_empty() && at >= *start && at <= end + Self::AHEAD;
+            let gap = match what {
+                For::Directory => Self::AHEAD,
+                For::Continuation => 0,
+            };
+            let near = !buf.is_empty() && at >= *start && at <= end + gap;
             let n = if near { Self::AHEAD } else { SECTOR as u64 };
             let n = n.max(len as u64).min(self.size - at) as usize;
             buf.clear();
@@ -146,7 +167,12 @@ impl Image<'_> {
                 return Err(BlockingSource::io_error(e));
             }
             *start = at;
+            // Directories are counted by their size before they are read.
+            if matches!(what, For::Continuation) {
+                self.count(n as u64)?;
+            }
         }
+        let (start, buf) = &self.recent[what as usize];
         let from = (at - *start) as usize;
         Ok(&buf[from..from + len])
     }
@@ -308,7 +334,6 @@ struct Walk<'a, 'b> {
     rock: Option<usize>,
     out: &'b mut IndexBuilder<IsoData>,
     seen: HashSet<u32>,
-    directory_bytes: u64,
     /// The path of the directory being read, with a `/` after it.
     path: String,
     /// Directories a Rock Ridge image keeps elsewhere because they are too
@@ -386,12 +411,7 @@ impl Walk<'_, '_> {
     fn directory(&mut self, folder: &Folder) -> Result<Vec<Folder>> {
         let start = u64::from(folder.block) * self.volume.block;
         let size = u64::from(folder.size);
-        self.directory_bytes += size;
-        if self.directory_bytes > max_directory_bytes(self.out.limits()) {
-            return Err(fatal(
-                "its directories are larger than any real image\u{2019}s, or overlap",
-            ));
-        }
+        self.image.count(size)?;
         let mut below = Vec::new();
         let mut partial: Option<Partial> = None;
         let mut done = 0;
@@ -654,6 +674,8 @@ impl ArchiveFormat for IsoFormat {
             input,
             size: src.size,
             recent: Default::default(),
+            used: 0,
+            allowed: max_directory_bytes(out.limits()),
         };
         let found = volumes(&mut image)?;
         let Some(plain) = found.plain else {
@@ -680,7 +702,6 @@ impl ArchiveFormat for IsoFormat {
             volume,
             rock,
             out,
-            directory_bytes: 0,
             path: String::new(),
             moved: Vec::new(),
             moved_bytes: 0,

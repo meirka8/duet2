@@ -166,6 +166,8 @@ pub(super) fn read(image: &mut Image<'_>, block: u64, area: &[u8]) -> Result<Roc
         if len > SECTOR {
             return Err(corrupt(at, "a Rock Ridge continuation area is too large"));
         }
+        // Also when it is in memory: it is gone through again.
+        image.count(len as u64)?;
         area = image.read(For::Continuation, at, len)?.to_vec();
     }
     Err(corrupt(0, "Rock Ridge continuation areas lead on and on"))

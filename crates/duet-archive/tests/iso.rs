@@ -502,6 +502,51 @@ async fn continuation_areas_that_lead_in_circles_are_refused() {
     fatal(&iso(Names::Rock, &[far]), "the image ends here").await;
 }
 
+/// An image whose `files` records each go through `hops` continuation areas
+/// of `len` bytes, each `apart` bytes after the last.
+fn chains(files: usize, hops: u32, apart: u32, len: u32) -> Vec<u8> {
+    let start = 19 + files as u32;
+    let first = N {
+        fields: ce(start, 0, len),
+        ..N::file("f", "x")
+    };
+    let mut nodes = vec![first; files];
+    let mut areas = vec![0; (hops * apart + len) as usize];
+    for hop in 1..hops {
+        let to = hop * apart;
+        let next = ce(start + to / 2048, to % 2048, len);
+        let at = (to - apart) as usize;
+        areas[at..at + next.len()].copy_from_slice(&next);
+    }
+    nodes.push(N::file("areas", areas));
+    iso(Names::Rock, &nodes)
+}
+
+/// Continuation areas count like directories.
+#[tokio::test]
+async fn long_chains_of_continuation_areas_are_refused() {
+    // A megabyte of directories.
+    let few = ArchiveLimits {
+        max_members: 1000,
+        ..ArchiveLimits::DEFAULT
+    };
+    for (apart, len) in [
+        // Little ones far apart: a sector is read for each, every time.
+        (80 << 10, 100),
+        // Large ones in one sector: read once, gone through every time (as
+        // far as the zeros after the first field, which end an area).
+        (32, 1000),
+    ] {
+        let e = parse_with(&chains(100, 30, apart, len), few).await;
+        let e = e.map(|_| ()).unwrap_err();
+        assert!(e.message().contains("larger than any real"), "{e}");
+    }
+    // Nothing is read ahead for areas that do not follow one another: with
+    // it these would be 30 times 64 KiB.
+    let i = parse_with(&chains(1, 30, 66 << 10, 100), few).await;
+    assert_eq!(paths(&i.unwrap()), ["areas", "f"]);
+}
+
 #[tokio::test]
 async fn malformed_records_are_refused_or_end_the_area() {
     for (at, value, needle) in [

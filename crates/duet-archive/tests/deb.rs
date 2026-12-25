@@ -13,14 +13,14 @@ use async_trait::async_trait;
 use common::*;
 use duet_archive::deb::DebFormat;
 use duet_archive::index::ROOT;
-use duet_archive::tar::{TarData, TarState};
+use duet_archive::tar::{SpillConfig, TarData, TarFormat, TarState};
 use duet_archive::{
     ArchiveFormat, ArchiveIndex, ArchiveLimits, ArchiveProvider, Formats, RejectReason,
 };
 use duet_types::{Caps, EntryKind, ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::conformance::{Features, Mounted, ReadOnlyBackend, Tree};
 use duet_vfs::memfs::MemFs;
-use duet_vfs::mount::{CancelToken, MountSource};
+use duet_vfs::mount::{CancelToken, MountSource, ScratchSpace};
 use duet_vfs::{FileSystem, TypedProvider};
 use tar_util::*;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -212,7 +212,12 @@ async fn a_package_shows_its_two_halves_and_the_rest() {
     data.symlink("./abs", "/usr/x");
     data.symlink("./usr/abs", "/usr/x");
     data.symlink("./usr/rel", "../usr/x");
+    // `..` ends at `/` too: neither leads to the package's scripts.
     data.symlink("./out", "../control/control");
+    data.symlink("./usr/out", "../../../control/control");
+    data.symlink("./nowhere", "../control/postinst");
+    data.dir("./control/")
+        .file("./control/control", b"installed");
     let bytes = members(&[
         (b"debian-binary".to_vec(), b"2.0\n".to_vec()),
         (b"control.tar".to_vec(), control_tar()),
@@ -233,6 +238,8 @@ async fn a_package_shows_its_two_halves_and_the_rest() {
         ("data/abs", "X"),
         ("data/usr/abs", "X"),
         ("data/usr/rel", "X"),
+        ("data/out", "installed"),
+        ("data/usr/out", "installed"),
     ] {
         assert_eq!(
             read(fs, &below(&root, path)).await,
@@ -240,6 +247,8 @@ async fn a_package_shows_its_two_halves_and_the_rest() {
             "{path}"
         );
     }
+    let e = fs.stat(&below(&root, "data/nowhere"), true).await;
+    assert_eq!(e.unwrap_err().kind(), ErrorKind::NotFound);
     let m = fs.stat(&below(&root, "data"), false).await.unwrap();
     assert_eq!((m.kind, m.mode), (EntryKind::Directory, Some(0o750)));
     assert_eq!(m.modified.unwrap().secs, 0o14_524_770_000);
@@ -414,6 +423,84 @@ async fn packages_made_by_dpkg_deb() {
     }
 }
 
+/// A package in an encrypted archive leaves nothing of its files on disk.
+#[tokio::test]
+async fn nothing_confidential_is_spilled() {
+    let mut data = TarW::new();
+    for i in 0..8 {
+        data.file(&format!("./f{i}"), &pattern(3 << 20, i));
+    }
+    // One frame, as dpkg writes it: read from the start each time.
+    let bytes = members(&[
+        (b"debian-binary".to_vec(), b"2.0\n".to_vec()),
+        (b"control.tar.zst".to_vec(), zst(&control_tar())),
+        (b"data.tar.zst".to_vec(), zst(&data.finish())),
+    ]);
+    for confidential in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut src = raw_source(&bytes);
+        let space = ScratchSpace::standalone(tmp.path().join("mounts"), None);
+        src.options.scratch = Some(space);
+        src.confidential = confidential;
+        let format = DebFormat {
+            tar: TarFormat {
+                spill: SpillConfig {
+                    tail: 4 << 20,
+                    ..SpillConfig::DEFAULT
+                },
+                ..TarFormat::default()
+            },
+        };
+        let p = ArchiveProvider::new(format, ArchiveLimits::DEFAULT);
+        let i = TypedProvider::open_index(&p, &src).await.unwrap();
+        let m = file(&i, "/data/f1");
+        assert_eq!(m.data.seek.ring().is_none(), confidential);
+        let state = format.mount_state(&src, &i).unwrap();
+        for _ in 0..2 {
+            let r = format.open_member(&src, &state, m.clone()).await;
+            let mut v = Vec::new();
+            r.unwrap().read_to_end(&mut v).await.unwrap();
+            assert!(v == pattern(3 << 20, 1));
+        }
+        assert_eq!(state.spill_files(), usize::from(!confidential));
+    }
+}
+
+/// Another package of the same size in its place: the old one's places are
+/// not looked for in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_replaced_while_open_is_not_read() {
+    let package = |names: [&str; 2]| {
+        let mut w = TarW::new();
+        for (n, name) in names.iter().enumerate() {
+            w.file(name, &[b'x' + n as u8; 3000]);
+        }
+        deb((Comp::Gz, &control_tar()), (Comp::Gz, &w.finish()))
+    };
+    let w = World::plain();
+    let path = w.dir.path().join("d.deb");
+    std::fs::write(&path, package(["a", "b"])).unwrap();
+    let on_disk = VPath::local(UnixPathBuf::new(path.to_str().unwrap()).unwrap());
+    let a = below(&nested("deb", on_disk), "data/a");
+    let old = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert_eq!(read(&**old.fs(), &a).await, [b'x'; 3000]);
+    let new = path.with_extension("new");
+    std::fs::write(&new, package(["b", "a"])).unwrap();
+    std::fs::rename(&new, &path).unwrap();
+    let e = match old.fs().open_read(&a).await {
+        Ok(mut r) => r
+            .read_to_end(&mut Vec::new())
+            .await
+            .unwrap_err()
+            .to_string(),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains("the archive changed"), "{e}");
+    assert!(!w.table.refresh(&old).await.unwrap());
+    let new = w.table.mount(a.mount(), "tab").await.unwrap();
+    assert_eq!(read(&**new.fs(), &a).await, [b'y'; 3000]);
+}
+
 // ------------------------------------------------------------ hostile
 
 #[tokio::test]
@@ -450,6 +537,9 @@ async fn members_that_pose_as_the_halves_lose() {
         good("data.tar"),
         (b"control".to_vec(), b"not the scripts".to_vec()),
         (b"../../x".to_vec(), b"x".to_vec()),
+        (b"data/bin/evil".to_vec(), b"x".to_vec()),
+        (b"control/prerm/".to_vec(), b"x".to_vec()),
+        (b"#1/20".to_vec(), b"a name of 20 bytes..".to_vec()),
         (b"data.tar.lzma".to_vec(), b"no decoder".to_vec()),
     ]))
     .await;
@@ -457,8 +547,10 @@ async fn members_that_pose_as_the_halves_lose() {
         names(&i, ""),
         ["control", "data", "data.tar.lzma", "debian-binary"]
     );
-    assert_eq!(names(&i, "/data"), ["control"]);
-    assert_eq!(i.rejected_total(), 3);
+    for half in ["/data", "/control"] {
+        assert_eq!(names(&i, half), ["control"]);
+    }
+    assert_eq!(i.rejected_total(), 6);
 
     fatal(
         &members(&[
