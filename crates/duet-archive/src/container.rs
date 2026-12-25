@@ -8,9 +8,12 @@
 //! offsets would point into different bytes and the read would return
 //! them without error. [`ContainerIdentity`] (size, modification and
 //! change times, device, inode, taken when the index is built) is checked
-//! every time a format opens the container for a member, before the open
-//! and again after it, so that what was opened is the file that was
-//! checked: [`VerifyingFs`] wraps the source filesystem the framework hands
+//! every time a format opens the container, for its table of contents or
+//! for a member. It is the opened file itself that is looked at
+//! ([`FileSystem::open_regular_with_metadata`]), so that a folder or a
+//! symlink on the way to it that leads elsewhere for a moment changes
+//! nothing; where the backend can only say what is at the path, that is
+//! done before and after the open. [`VerifyingFs`] wraps the source filesystem the framework hands
 //! to every format, so `ar`, zip and the tar family all get the check
 //! without doing anything.
 //! A mismatch is
@@ -27,15 +30,12 @@
 //!
 //! Limits: the check runs when the container is opened, so a rewrite while
 //! a member stream is already reading is caught only by the codec's own
-//! checks, if any. A rewrite within one tick of the filesystem's coarse
+//! checks, if any, and by a router pinned to the mount
+//! ([`duet_vfs::Vfs::pinned`]), which looks again at a member's end. A rewrite within one tick of the filesystem's coarse
 //! timestamp clock (a few milliseconds on Linux), at the same size and
-//! inode, is not detected. Both checks look at the path, not at the opened
-//! file (a handle has no way to say what it is of), so a *folder* on the way
-//! to the container that is swapped for another and back between the two
-//! goes unnoticed: that leaves the container's own ctime alone. The same
-//! goes for a symlink the container was opened through that is pointed
-//! elsewhere and back, and, where there is no ctime, for the container
-//! itself swapped there and back. A spill copy (private, never rewritten)
+//! inode, is not detected. On a backend without descriptors a folder
+//! swapped there and back between the two looks goes unnoticed, and, where
+//! there is no ctime either, so does the container itself. A spill copy (private, never rewritten)
 //! is not checked.
 
 use std::sync::Arc;
@@ -104,7 +104,11 @@ pub(crate) struct VerifyingFs {
 
 impl VerifyingFs {
     async fn verify(&self) -> Result<()> {
-        let mut now = ContainerIdentity::of(&self.inner.stat(&self.path, true).await?);
+        self.is_it(&self.inner.stat(&self.path, true).await?)
+    }
+
+    fn is_it(&self, found: &Metadata) -> Result<()> {
+        let mut now = ContainerIdentity::of(found);
         if self.identity.changed.is_none() {
             now.changed = None;
         }
@@ -172,6 +176,10 @@ impl FileSystem for VerifyingFs {
         self.inner.stat(p, follow).await
     }
 
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        self.inner.stat_fresh(p).await
+    }
+
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         self.inner.volume_stats(p).await
     }
@@ -181,7 +189,20 @@ impl FileSystem for VerifyingFs {
     }
 
     async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
-        self.verified(p, self.inner.open_regular(p)).await
+        let opened = self.open_regular_with_metadata(p).await?;
+        Ok(opened.map(|(r, _)| r))
+    }
+
+    /// Goes by the opened file itself, if the backend can say.
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        let opened = self.inner.open_regular_with_metadata(p).await?;
+        if let (Some((_, found)), true) = (&opened, p == &self.path) {
+            self.is_it(found)?;
+        }
+        Ok(opened)
     }
 
     async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {
@@ -241,6 +262,14 @@ impl FileSystem for VerifyingFs {
         self.inner.confirm_flushed(p).await
     }
 
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        self.inner.entry_is_only_a_name(dir).await
+    }
+
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        self.inner.journal_is_certain(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         self.inner.sync_fs(p).await
     }
@@ -267,6 +296,14 @@ impl FileSystem for VerifyingFs {
 
     async fn entry_identity(&self, p: &VPath) -> Result<duet_vfs::EntryIdentity> {
         self.inner.entry_identity(p).await
+    }
+
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        self.inner.numbers_are_lent(p).await
+    }
+
+    async fn file_identity(&self, p: &VPath) -> Result<Option<duet_vfs::FileIdentity>> {
+        self.inner.file_identity(p).await
     }
 
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
@@ -389,6 +426,16 @@ mod tests {
             (self.after)();
             r
         }
+        async fn open_regular_with_metadata(
+            &self,
+            p: &VPath,
+        ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+            assert_eq!(p, &self.at);
+            (self.before)();
+            let r = self.inner.open_regular_with_metadata(p).await;
+            (self.after)();
+            r
+        }
         async fn open_write(&self, _: &VPath, _: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
             unreachable!()
         }
@@ -423,6 +470,62 @@ mod tests {
         }
     }
 
+    /// Nor is one parsed that was only there while it was opened: its table
+    /// of contents would be taken for the other file's.
+    #[tokio::test]
+    async fn a_container_that_was_there_for_a_moment_is_not_parsed() {
+        use duet_vfs::TypedProvider;
+        let archive = |name: &str| {
+            let fields = format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, 0, 0, 644, 2);
+            [b"!<arch>\n", fields.as_bytes(), b"hi"].concat()
+        };
+        for swapped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let [folder, other, away] = ["folder", "other", "away"].map(|n| dir.path().join(n));
+            for (at, name) in [(&folder, "a/"), (&other, "b/")] {
+                std::fs::create_dir(at).unwrap();
+                std::fs::write(at.join("x.a"), archive(name)).unwrap();
+            }
+            let exchange = move |to: &std::path::Path, from: &std::path::Path| {
+                if swapped {
+                    std::fs::rename(&folder, to).unwrap();
+                    std::fs::rename(from, &folder).unwrap();
+                }
+            };
+            let exchange = Arc::new(exchange);
+            let back = exchange.clone();
+            let (other2, away2) = (other.clone(), away.clone());
+            let path = dir.path().join("folder/x.a");
+            let path = VPath::local(duet_types::UnixPathBuf::new(path.to_str().unwrap()).unwrap());
+            let size = std::fs::metadata(other.join("x.a")).unwrap().len();
+            let src = MountSource {
+                id: duet_types::MountId::Nested {
+                    scheme: duet_types::Scheme::new("ar").unwrap(),
+                    parent: Arc::new(path.clone()),
+                },
+                fs: Arc::new(Meddled {
+                    inner: Arc::new(duet_vfs::LocalFs),
+                    at: path.clone(),
+                    before: Arc::new(move || exchange(&away, &other)),
+                    after: Arc::new(move || back(&other2, &away2)),
+                }),
+                path,
+                size,
+                spilled: false,
+                confidential: false,
+                options: Default::default(),
+            };
+            let limits = crate::ArchiveLimits::DEFAULT;
+            let provider = crate::ArchiveProvider::new(crate::ar::ArFormat, limits);
+            let opened = TypedProvider::open_index(&provider, &src).await;
+            if swapped {
+                assert_eq!(opened.unwrap_err().kind(), ErrorKind::Retryable);
+            } else {
+                assert_eq!(opened.unwrap().member_count(), 1);
+            }
+        }
+    }
+
     /// A container replaced, or rewritten with its size and modification
     /// time kept, between the check and the open is never handed out; nor
     /// is another file that was only there while it was opened.
@@ -433,12 +536,25 @@ mod tests {
             let m = std::fs::metadata(p).unwrap();
             (m.ctime(), m.ctime_nsec())
         };
-        for how in ["renamed over", "rewritten", "there and back", "nothing"] {
+        for how in [
+            "renamed over",
+            "rewritten",
+            "there and back",
+            "its folder there and back",
+            "nothing",
+        ] {
             for confined in [false, true] {
                 for regular in [false, true] {
+                    // By its path alone that cannot be seen; no format
+                    // opens its container that way.
+                    if how == "its folder there and back" && !regular {
+                        continue;
+                    }
                     let what = format!("{how}, confined {confined}, regular {regular}");
                     let dir = tempfile::tempdir().unwrap();
-                    let file = dir.path().join("a.tar");
+                    let folder = dir.path().join("folder");
+                    std::fs::create_dir(&folder).unwrap();
+                    let file = folder.join("a.tar");
                     let (other, away) = (dir.path().join("other"), dir.path().join("away"));
                     std::fs::write(&file, b"one").unwrap();
                     let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
@@ -471,6 +587,15 @@ mod tests {
                                 std::fs::rename(&other, &file).unwrap();
                             })
                         }
+                        "its folder there and back" => {
+                            let (folder, away) = (folder.clone(), away.clone());
+                            let other = other.clone();
+                            Arc::new(move || {
+                                std::fs::rename(&folder, &away).unwrap();
+                                std::fs::create_dir(&folder).unwrap();
+                                std::fs::rename(&other, folder.join("a.tar")).unwrap();
+                            })
+                        }
                         _ => Arc::new(|| {}),
                     };
                     let after: Arc<dyn Fn() + Send + Sync> = if how == "there and back" {
@@ -483,6 +608,12 @@ mod tests {
                                 std::fs::rename(&file, &away).unwrap();
                                 std::fs::rename(&away, &file).unwrap();
                             }
+                        })
+                    } else if how == "its folder there and back" {
+                        let (folder, away) = (folder.clone(), away.clone());
+                        Arc::new(move || {
+                            std::fs::remove_dir_all(&folder).unwrap();
+                            std::fs::rename(&away, &folder).unwrap();
                         })
                     } else {
                         Arc::new(|| {})

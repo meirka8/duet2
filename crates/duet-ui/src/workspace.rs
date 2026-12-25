@@ -2064,8 +2064,10 @@ impl Workspace {
                             // unboundedly growing map otherwise).
                             this.job_progress.remove(&job_id);
                         }
-                        JobEvent::QueuePausedForSpace { path, .. } => {
-                            this.on_queue_paused_for_space(path, cx);
+                        JobEvent::QueuePausedForSpace {
+                            path, shows_free, ..
+                        } => {
+                            this.on_queue_paused_for_space(path, shows_free, cx);
                         }
                         JobEvent::ConflictDetected { job_id, prompt } => {
                             // A real interactive answer is T-5.2.3's own
@@ -2486,7 +2488,11 @@ impl Workspace {
             "cmdline.insert_current_path" => {
                 let (side, _, _) = self.command_line_context(cx);
                 if let Some(dir) = self.require_local(side, LocalAction::InsertName, window, cx) {
-                    let quoted = crate::command_line::shell_quote(&dir.to_string_lossy());
+                    let Some(dir) = dir.to_str() else {
+                        window.push_notification(toast::warning(NOT_UTF8), cx);
+                        return;
+                    };
+                    let quoted = crate::command_line::shell_quote(dir);
                     self.command_line
                         .update(cx, |cl, cx| cl.append_token(&quoted, window, cx));
                 }
@@ -2955,6 +2961,10 @@ impl Workspace {
             return;
         }
         let paths = table.read(cx).clipboard_locations(cx);
+        if !names_only && paths.iter().any(PanelLocation::is_lossy) {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        }
         if paths.is_empty() {
             Self::notice_nothing_to_act_on(&table, "Nothing to copy.", window, cx);
             return;
@@ -3764,6 +3774,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let location = self.panel_location(target, cx).clone();
+        if location.is_lossy() {
+            // Its text would lead to another folder.
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        }
         let (dir, shown) = (location.path_text(), location.display_text());
 
         if self.hotlist_entries.iter().any(|e| e.path == dir) {
@@ -4044,6 +4059,9 @@ impl Workspace {
             );
             state.set_flat_source(flat);
             state.set_why(chosen.why());
+            state.set_one_folder(
+                matches!(&chosen.files[..], [only] if only.kind == duet_types::EntryKind::Directory),
+            );
             state
         });
         self.show_dialog(|ws| &mut ws.copy_move_dialog, state, cx);
@@ -5480,10 +5498,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_search_dialog(memory);
-        let (Some(folder), Some(name)) = (found.parent(), found.file_name()) else {
+        let (Some(folder), Some(name)) = (found.parent(), found.entry_key()) else {
             return;
         };
-        let name = name.into_owned();
         self.search_target_panel().update(cx, |panel, cx| {
             panel.go_to_found(folder, name, window, cx);
         });
@@ -6023,7 +6040,12 @@ impl Workspace {
     /// pause and shows the generic toast at once, then names the full
     /// filesystem off the UI thread and replaces the toast when the name
     /// comes back. See `crate::space_pause`.
-    fn on_queue_paused_for_space(&mut self, path: Option<VPath>, cx: &mut Context<Self>) {
+    fn on_queue_paused_for_space(
+        &mut self,
+        path: Option<VPath>,
+        shows_free: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let generation = self.space_pause.begin();
         cx.notify();
         let Some(path) = path else {
@@ -6035,7 +6057,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let label = lookup.await.ok();
             let _ = this.update(cx, |this, cx| {
-                this.space_pause.resolved(generation, label);
+                this.space_pause.resolved(generation, label, shows_free);
                 cx.notify();
             });
         })
@@ -6403,7 +6425,11 @@ impl Workspace {
         // The name alone would be another file where the line runs.
         let full_path = full_path || elsewhere;
         let text = if full_path {
-            dir.join(&name).to_string_lossy().into_owned()
+            let Some(path) = dir.join(&name).to_str().map(str::to_string) else {
+                window.push_notification(toast::warning(NOT_UTF8), cx);
+                return;
+            };
+            path
         } else {
             name
         };
@@ -7517,7 +7543,7 @@ fn update_after<T: 'static>(
 
 /// The entries acted on cannot be named to the file operations.
 const NOT_UTF8: &str = "Duet can\u{2019}t use this name: it, or its folder\u{2019}s path, \
-                        isn\u{2019}t valid UTF-8. Rename it first.";
+                        isn\u{2019}t valid UTF-8. Rename it in a terminal first.";
 
 /// Says that the palette's `title` has no implementation yet.
 fn notify_unwired(title: &str, window: &mut Window, cx: &mut App) {
@@ -8014,38 +8040,51 @@ fn load_session_with_notice(path: &Path) -> (Option<duet_config::Session>, Optio
 /// `JournalReader::scan`'s own module doc comment says this method exists
 /// to rule out.
 ///
-/// Same "no file/dir yet is silent, a real read/parse failure becomes a
-/// notice" split as [`load_session_with_notice`]: a `state_dir` with no
-/// `jobs/` directory at all (nothing has ever run) is the ordinary case
-/// and returns an empty list with no notice; a `state_dir` that exists but
-/// whose scan genuinely failed (a corrupt journal -- a parse failure
-/// anywhere but a torn trailing record, which `JournalReader::scan` itself
-/// already tolerates) is a real "we couldn't check for interrupted
-/// operations" event, meant for `Workspace::pending_notice`. A pure
-/// wrapper around `JournalReader::scan` (aside from the filter) so this
-/// branching is unit-testable without a real `Window`/`Workspace`, same
-/// reasoning as [`load_session_with_notice`]/[`resolve_panel_session`].
+/// A `state_dir` with no `jobs/` directory (nothing has ever run) is the
+/// ordinary case: an empty list, no notice. A journal that cannot be read hides
+/// none of the others, and is named in the notice, meant for
+/// `Workspace::pending_notice`: nobody can say whether its operation was
+/// finished. Nothing is done to it. That it is not known which drives failed is
+/// said there as well, and first.
 fn scan_startup_recovery_reports(dir: &Path) -> (Vec<RecoveryReport>, Option<String>) {
-    match JournalReader::scan(dir) {
-        Ok(reports) => {
-            let needing_attention = reports
-                .into_iter()
-                .filter(RecoveryReport::needs_attention)
-                .collect();
-            (needing_attention, None)
-        }
+    let scanned = match JournalReader::scan_each(dir) {
+        Ok(scanned) => scanned,
         Err(err) => {
             tracing::warn!(
                 target: "duet_ui::workspace",
                 err = ?err.to_string(),
                 "startup recovery scan failed ({dir:?})"
             );
-            (
-                Vec::new(),
-                Some(format!("Couldn't check for interrupted operations: {err}")),
-            )
+            let notice = format!("Couldn't check for interrupted operations: {err}");
+            return (Vec::new(), Some(notice));
         }
+    };
+    for (path, err) in &scanned.unreadable {
+        tracing::warn!(target: "duet_ui::workspace", "unreadable journal {path:?}: {err}");
     }
+    let drives = scanned.unreadable_drives.map(|(path, err)| {
+        tracing::warn!(target: "duet_ui::workspace", "unreadable: {path:?}: {err}");
+        "Duet can't read which drives failed since the computer was started. Restart the computer \
+         before you move files to a drive that had errors."
+            .to_string()
+    });
+    let journals = scanned.unreadable.first().map(|(path, _)| {
+        let more = match scanned.unreadable.len() - 1 {
+            0 => String::new(),
+            more => format!(" (and {more} more in that folder)"),
+        };
+        format!(
+            "Couldn't read the record of an earlier operation, so it isn't known whether it was \
+             finished: {}{more}. A newer version of Duet can read it if it wrote it. Move the \
+             file away to stop this message.",
+            path.display()
+        )
+    });
+    let notices: Vec<String> = drives.into_iter().chain(journals).collect();
+    let notice = (!notices.is_empty()).then(|| notices.join(" "));
+    let mut reports = scanned.reports;
+    reports.retain(RecoveryReport::needs_attention);
+    (reports, notice)
 }
 
 /// Resolves one panel's initial tab list at startup: `session`'s saved
@@ -8460,6 +8499,7 @@ mod tests {
     mod fast_keys;
     mod focus_after_clicks;
     mod line_breaks;
+    mod look_alikes;
     mod path_bar_leaves;
     mod stale_rows;
 
@@ -8825,6 +8865,27 @@ mod tests {
                 );
             });
         });
+    }
+
+    /// Which drives failed is not a record that can be moved away, and is not
+    /// told as one.
+    #[test]
+    fn unreadable_failed_drives_are_told_apart_from_unreadable_operations() {
+        let state = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(state.path().join("jobs")).unwrap();
+        let notice = || super::scan_startup_recovery_reports(state.path()).1;
+        assert_eq!(notice(), None);
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let name = format!("failed-drives.{}", boot.trim());
+        std::os::unix::fs::symlink("elsewhere", state.path().join(name)).unwrap();
+        let drives = notice().unwrap();
+        assert!(drives.contains("Restart the computer"), "{drives}");
+        assert!(!drives.contains("Move the file away"), "{drives}");
+        std::fs::write(state.path().join("jobs/1.journal"), b"{}\n{}\n").unwrap();
+        std::fs::write(state.path().join("jobs/2.journal"), b"{\"New\":{}}\n").unwrap();
+        let both = notice().unwrap();
+        assert!(both.starts_with(&drives), "{both}");
+        assert!(both.contains("Move the file away"), "{both}");
     }
 
     #[test]
@@ -17531,22 +17592,73 @@ mod tests {
                     vcx.dispatch_action(RecoveryDialogResume);
 
                     let state_dir = duet_config::paths::duet_state_dir().unwrap();
+                    let original = || {
+                        let reports = JournalReader::scan(&state_dir).unwrap();
+                        let mut reports = reports.into_iter();
+                        reports
+                            .find(|r| r.job_id == job_id)
+                            .expect("the original job's journal must still exist")
+                    };
+                    // (The queue closes it once the new job has begun.)
                     wait_until(vcx, |vcx| {
                         new_dir_path.is_dir()
                             && workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_none())
+                            && original().last_outcome.is_some()
                     });
 
-                    let reports = JournalReader::scan(&state_dir).unwrap();
-                    let original = reports
-                        .iter()
-                        .find(|r| r.job_id == job_id)
-                        .expect("the original job's journal must still exist");
+                    let original = original();
                     assert!(
                         original.incomplete_steps.is_empty(),
                         "resume must resolve the original job's dangling intent"
                     );
                     assert_eq!(original.last_outcome, Some(JobOutcome::Cancelled));
                 }
+            },
+        );
+    }
+
+    /// Enter and `D` on a job somebody has: it stays in the list, and the dialog
+    /// takes keys again.
+    #[gpui::test]
+    fn a_job_that_is_being_worked_on_stays_in_the_recovery_dialog(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new");
+        let job_id = JobId(204);
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            {
+                let new = new.clone();
+                move |state_dir| {
+                    let plan = duet_ops::Plan::new(
+                        vec![duet_ops::Step::CreateDir {
+                            dest: crate::file_table::local_vpath(&new).unwrap(),
+                            mode: None,
+                        }],
+                        duet_ops::PlanOptions::default(),
+                    );
+                    write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);
+                }
+            },
+            move |workspace, vcx, _data_dir| {
+                let state = recovery_dialog_state(&workspace, vcx);
+                let state_dir = duet_config::paths::duet_state_dir().unwrap();
+                let held = Journal::open(job_id, &state_dir).unwrap();
+                for discards in [false, true] {
+                    if discards {
+                        vcx.dispatch_action(RecoveryDialogDiscard);
+                    } else {
+                        vcx.dispatch_action(RecoveryDialogResume);
+                    }
+                    wait_until(vcx, |vcx| state.read_with(vcx, |state, _| !state.busy()));
+                    state.read_with(vcx, |state, _| assert_eq!(state.reports().len(), 1));
+                    workspace.read_with(vcx, |ws, _| assert!(ws.recovery_dialog.is_some()));
+                }
+                assert!(!new.exists());
+                drop(held);
+                vcx.dispatch_action(RecoveryDialogResume);
+                wait_until(vcx, |vcx| {
+                    new.is_dir() && workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_none())
+                });
             },
         );
     }
@@ -17576,6 +17688,7 @@ mod tests {
                         path: crate::file_table::local_vpath(&away).unwrap(),
                         identity: None,
                         born: None,
+                        mount: None,
                         role: duet_ops::AnchorRole::Destination,
                     }];
                     write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);
@@ -17857,7 +17970,7 @@ mod tests {
                 workspace.read_with(vcx, |ws, _| {
                     assert!(
                         ws.recovery_dialog.is_none(),
-                        "a scan that fails outright must not open the dialog"
+                        "nothing is known of that journal's operation to show"
                     );
                 });
                 let notification_count = vcx.update(|window, cx| window.notifications(cx).len());

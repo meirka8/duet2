@@ -22,6 +22,12 @@
 #   fat-up      <image> <mountpoint> <size-mb> <vfat|exfat>
 #       The same with the kernel's FAT or exFAT driver.
 #
+#   fat-again   <image> <mountpoint> <vfat|exfat>
+#       Mount such an image again, or another one in its place.
+#   drop-caches
+#       Makes the kernel forget what it knows of files and folders nobody
+#       has open: FAT and exFAT then give them other inode numbers.
+#
 #   flakey-up   <name> <image> <mountpoint> <size-mb>
 #       The same, but through a device-mapper `flakey` target, so the
 #       device can be made to fail.
@@ -31,6 +37,14 @@
 #   flakey-up-vfat <name> <image> <mountpoint> <size-mb>
 #       The same as flakey-up with FAT32, as on a memory stick: no journal,
 #       and nothing that says a flush failed after the first one that did.
+#   flakey-up-exfat <name> <image> <mountpoint> <size-mb>
+#       The same with exFAT, as on a larger one.
+#   flakey-up-ext2 | flakey-up-nojournal | flakey-up-xfs |
+#   flakey-up-btrfs | flakey-up-f2fs | flakey-up-ntfs3
+#       The same with ext2, ext4 made without a journal, XFS and btrfs (at
+#       least 300 MB), F2FS and NTFS (the kernel's ntfs3).
+#   flakey-up-ntfs-3g
+#       The same with NTFS mounted with ntfs-3g (a FUSE driver).
 #   flakey-mode <name> allow|drop|error|error_writes
 #       allow  normal operation
 #       drop   every write from now on is silently discarded -- what a
@@ -42,6 +56,11 @@
 #       Unmount, restore normal operation, mount again (replaying the
 #       filesystem journal): the machine coming back up.
 #   flakey-down <name> <mountpoint>
+#
+#   private-up  <directory>
+#       Makes the directory a mount of its own that shares nothing, so that
+#       a mount in it can be moved (undone by bind-down).
+#   mount-move  <mountpoint> <directory>
 #
 #   bind-up     <directory> <mountpoint>
 #       Bind-mount <directory> at <mountpoint>: the same files under a
@@ -121,8 +140,19 @@ fat-up)
     case $kind in vfat|exfat) ;; *) die "not a FAT filesystem: $kind" ;; esac
     make_image "$image" "$size_mb"
     "mkfs.$kind" "$image" >/dev/null || die "mkfs.$kind failed"
+    # For a test that changes the unmounted image.
+    chown "$owner_uid:$owner_gid" "$image"
     mkdir -p "$mnt"
     mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid" "$image" "$mnt"
+    ;;
+fat-again)
+    image=$1; mnt=$2; kind=$3
+    case $kind in vfat|exfat) ;; *) die "not a FAT filesystem: $kind" ;; esac
+    [ -f "$image" ] && [ ! -L "$image" ] || die "not an image file: '$image'"
+    mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid" "$image" "$mnt"
+    ;;
+drop-caches)
+    echo 2 > /proc/sys/vm/drop_caches
     ;;
 loop-down)
     mnt=$1
@@ -166,10 +196,16 @@ flakey-up-extjournal)
     mount "/dev/mapper/$name" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
     ;;
-flakey-up-vfat)
+flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g)
+    kind=${cmd#flakey-up-}
     name=$1; image=$2; mnt=$3; size_mb=$4
     check_name "$name"
-    command -v mkfs.vfat >/dev/null || die "mkfs.vfat is not available (try: apt-get install dosfstools)"
+    case "$kind" in
+    nojournal) mkfs=mkfs.ext4 ;;
+    ntfs3|ntfs-3g) mkfs=mkfs.ntfs ;;
+    *) mkfs=mkfs.$kind ;;
+    esac
+    command -v "$mkfs" >/dev/null || die "$mkfs is not available (try: apt-get install dosfstools exfatprogs xfsprogs ntfs-3g)"
     modprobe dm-flakey 2>/dev/null || true
     dmsetup targets | grep -q '^flakey' \
         || die "the dm-flakey target is not available (try: apt-get install linux-modules-extra-\$(uname -r))"
@@ -179,12 +215,37 @@ flakey-up-vfat)
     mkdir -p "$state_dir"
     printf '%s %s\n' "$loopdev" "$sectors" > "$state_dir/$name"
     dmsetup create "$name" --table "$(allow_table "$sectors" "$loopdev")"
+    dev=/dev/mapper/$name
+    # These have no owners (or, NTFS, not ours): the mount says who may write.
+    options=uid=$owner_uid,gid=$owner_gid
+    case "$kind" in
     # Small clusters, so that 64 MB is enough for FAT32.
-    mkfs.vfat -F 32 -s 1 "/dev/mapper/$name" >/dev/null
+    vfat) mkfs.vfat -F 32 -s 1 "$dev" >/dev/null ;;
+    exfat) mkfs.exfat "$dev" >/dev/null ;;
+    # `force`: one that lost its device is marked dirty.
+    ntfs3) mkfs.ntfs -Q -F "$dev" >/dev/null 2>&1; options=$options,force ;;
+    ntfs-3g) mkfs.ntfs -Q -F "$dev" >/dev/null 2>&1 ;;
+    # Blocks of 4 KiB, whatever the mke2fs.conf here says: then there is only
+    # one group, and with its list of used inodes damaged the drive is "full".
+    ext2) mkfs.ext2 -q -F -m 0 -b 4096 "$dev"; options= ;;
+    nojournal) mkfs.ext4 -q -F -m 0 -b 4096 -O ^has_journal "$dev"; options= ;;
+    btrfs) mkfs.btrfs -q -f "$dev" >/dev/null; options= ;;
+    f2fs) mkfs.f2fs -q -f "$dev" >/dev/null; options= ;;
+    xfs)
+        # Without what kernels before 6.10 cannot mount; an older mkfs.xfs
+        # does not know the options, nor make those.
+        mkfs.xfs -q -f -i exchange=0 -n parent=0 "$dev" 2>/dev/null || mkfs.xfs -q -f "$dev"
+        options=
+        ;;
+    esac
     mkdir -p "$mnt"
-    # FAT has no owners: the mount says who may write.
-    mount -t vfat -o "uid=$owner_uid,gid=$owner_gid" "/dev/mapper/$name" "$mnt"
-    echo "uid=$owner_uid,gid=$owner_gid" > "$state_dir/$name.vfat"
+    if [ -n "$options" ]; then
+        mount -t "$kind" -o "$options" "$dev" "$mnt"
+        echo "$kind $options" > "$state_dir/$name.mount"
+    else
+        mount "$dev" "$mnt"
+        chown "$owner_uid:$owner_gid" "$mnt"
+    fi
     ;;
 flakey-mode)
     name=$1; mode=$2
@@ -204,9 +265,10 @@ flakey-remount)
     read -r loopdev sectors jloop < "$state_dir/$name"
     umount "$mnt" 2>/dev/null || umount -l "$mnt"
     load_table "$name" "$(allow_table "$sectors" "$loopdev")"
-    if [ -f "$state_dir/$name.vfat" ]; then
+    if [ -f "$state_dir/$name.mount" ]; then
+        read -r kind options < "$state_dir/$name.mount"
         # As a desktop mounts a stick that is plugged in again: no repair.
-        mount -t vfat -o "$(cat "$state_dir/$name.vfat")" "/dev/mapper/$name" "$mnt"
+        mount -t "$kind" -o "$options" "/dev/mapper/$name" "$mnt"
         exit 0
     fi
     # A filesystem that saw I/O errors is flagged; let e2fsck replay the
@@ -227,7 +289,7 @@ flakey-down)
         dmsetup remove --retry "$name" 2>/dev/null || dmsetup remove --force "$name" 2>/dev/null || true
         losetup -d "$loopdev" 2>/dev/null || true
         if [ -n "${jloop:-}" ]; then losetup -d "$jloop" 2>/dev/null || true; fi
-        rm -f "$state_dir/$name" "$state_dir/$name.vfat"
+        rm -f "$state_dir/$name" "$state_dir/$name.mount"
     fi
     ;;
 bind-up)
@@ -238,11 +300,27 @@ bind-up)
     done
     mount --bind "$src" "$mnt"
     ;;
+private-up)
+    # A mount can only be moved out of one that shares nothing.
+    dir=$1
+    [ -d "$dir" ] && [ ! -L "$dir" ] || die "not a directory: '$dir'"
+    [ "$(stat -c %u "$dir")" = "$owner_uid" ] || die "not owned by the caller: '$dir'"
+    mount --bind "$dir" "$dir"
+    mount --make-private "$dir"
+    ;;
+mount-move)
+    src=$1; mnt=$2
+    for dir in "$src" "$mnt"; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || die "not a directory: '$dir'"
+        [ "$(stat -c %u "$dir")" = "$owner_uid" ] || die "not owned by the caller: '$dir'"
+    done
+    mount --move "$src" "$mnt"
+    ;;
 bind-down)
     mnt=$1
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|flakey-up|flakey-up-extjournal|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down|private-up|mount-move ..."
     ;;
 esac

@@ -13,7 +13,7 @@ use duet_types::{ErrorKind, Metadata, UnixPathBuf, VPath, VfsError};
 use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
 
-use crate::planner::{CancelToken, PlannerError, same_inode};
+use crate::planner::{CancelToken, PlannerError, is_another, numbers, same_inode};
 use crate::step::Step;
 
 /// Where a copy or move goes: a folder (`From<&VPath>`), or what a user typed.
@@ -144,6 +144,9 @@ pub(crate) struct Destination {
     /// Itself too, as far as it is there, and under each of its names: a folder
     /// mounted a second time (a bind mount) is in other folders there.
     around: Vec<(VPath, Metadata)>,
+    /// Two numbers are two folders there ([`FileSystem::exchange_replace_supported`]).
+    /// FAT gives a folder another one each time it is loaded.
+    numbers_tell: bool,
 }
 
 impl Destination {
@@ -165,10 +168,11 @@ impl Destination {
         let mut found = Destination {
             dir,
             name,
-            there: nearest.at,
             dev: meta.dev,
             missing: nearest.missing,
             around: Vec::new(),
+            numbers_tell: fs.exchange_replace_supported(&nearest.at).await,
+            there: nearest.at,
         };
         let Ok(path) = local_path(&found.there) else {
             return Ok(found);
@@ -186,11 +190,10 @@ impl Destination {
             }
             // (Another mount can hide it. Of a name that is not valid UTF-8 that
             // cannot be asked.)
-            if let Some(name) = to_vpath(&name) {
-                match fs.stat(&name, true).await {
-                    Ok(now) if same_inode(&meta, &now) != Some(false) => {}
-                    _ => continue,
-                }
+            if let Some(name) = to_vpath(&name)
+                && is_another(fs, (&found.there, &meta), &name, true).await
+            {
+                continue;
             }
             for folder in name.ancestors() {
                 if cancel.is_cancelled() {
@@ -238,7 +241,11 @@ impl Destination {
             return Ok(());
         }
         for (folder, there) in &self.around {
-            let is_one = match same_inode(meta, there) {
+            let is_one = match same_inode(numbers(meta), numbers(there)) {
+                // (Each is looked at again.)
+                Some(false) if !self.numbers_tell && meta.dev == there.dev => {
+                    !is_another(fs, (source, meta), folder, true).await
+                }
                 Some(false) => false,
                 // A drive can give all its folders one number; then the times
                 // decide, and the names.

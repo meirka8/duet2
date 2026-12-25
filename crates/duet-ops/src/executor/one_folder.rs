@@ -228,22 +228,22 @@ async fn search(ctx: &ExecutorContext, is_move: bool) -> Option<String> {
         let bound = ask.look.for_each(from.clone(), |look, from| {
             let to = to.clone();
             async move {
-                let entries = (
-                    look.fs.entry_identity(&from).await,
-                    look.fs.entry_identity(&to).await,
-                );
-                match entries {
-                    (Ok(a), Ok(b)) if a.ino.is_some() && (a.dev, a.ino) == (b.dev, b.ino) => {
-                        Some(from)
-                    }
-                    // (Not there, or not to be asked: `any_is` tells the two
-                    // apart.)
-                    _ => None,
-                }
+                let answer = same_number(&*look.fs, &from, &to).await;
+                // (Not there, or not to be asked, is `Two` here: `any_is`
+                // tells the two apart.)
+                (answer != Answer::Two).then_some((from, answer))
             }
         });
-        if let Some(from) = bound.await?.into_iter().flatten().next() {
-            return Some(says_one(&from, &to));
+        if let Some((from, answer)) = bound.await?.into_iter().flatten().next() {
+            return Some(match answer {
+                Answer::One => says_one(&from, &to),
+                _ => format!(
+                    "the drive did not say whether {} and {} are the same folder, so the job was \
+                     stopped before its first step. Try again",
+                    plain(&from),
+                    plain(&to)
+                ),
+            });
         }
         if let Some(reason) = ask.any_is(from, &to).await {
             return Some(reason);
@@ -266,6 +266,33 @@ async fn search(ctx: &ExecutorContext, is_move: bool) -> Option<String> {
         });
     }
     None
+}
+
+/// Whether the folders `a` and `b` are one by their numbers. FAT and exFAT
+/// give a folder another number when it is loaded again, which can happen
+/// between two looks: two numbers are two folders only if the first is still
+/// what it was. `Unknown`: it never was.
+async fn same_number(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Answer {
+    const TRIES: usize = 16;
+    let number = async |path| {
+        let entry = fs.entry_identity(path).await.ok()?;
+        Some((entry.dev, entry.ino?))
+    };
+    let Some(mut before) = number(a).await else {
+        return Answer::Two;
+    };
+    for _ in 0..TRIES {
+        match number(b).await {
+            Some(other) if other == before => return Answer::One,
+            Some(other) if other.0 == before.0 => {}
+            _ => return Answer::Two,
+        }
+        match number(a).await {
+            Some(now) if now != before => before = now,
+            _ => return Answer::Two,
+        }
+    }
+    Answer::Unknown
 }
 
 /// What was not cleared up about a move before its first step.
@@ -1397,6 +1424,8 @@ fn mounted_below(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use duet_platform::mounts::mountinfo::parse_mountinfo;
     use duet_vfs::LocalFs;
 
@@ -1812,10 +1841,17 @@ mod tests {
         cloud: PathBuf,
         here: u64,
         opened: Mutex<usize>,
+        /// The numbers the next looks find, if any are left.
+        numbers: Mutex<VecDeque<u64>>,
     }
 
     #[async_trait::async_trait]
     impl FileSystem for Sized {
+        async fn entry_identity(&self, p: &VPath) -> Result<duet_vfs::EntryIdentity> {
+            let mut entry = LocalFs.entry_identity(p).await?;
+            entry.ino = self.numbers.lock().unwrap().pop_front().or(entry.ino);
+            Ok(entry)
+        }
         fn scheme(&self) -> &'static str {
             LocalFs.scheme()
         }
@@ -1837,6 +1873,7 @@ mod tests {
             Ok(duet_vfs::VolumeStats {
                 total_bytes: if in_cloud { 15 << 30 } else { self.here },
                 available_bytes: 0,
+                free_inodes: None,
             })
         }
         async fn open_read(&self, p: &VPath) -> Result<Box<dyn duet_vfs::AsyncReadSeek>> {
@@ -1887,6 +1924,34 @@ mod tests {
         }
     }
 
+    /// One FAT drive bound to two places, whose folder gets another number
+    /// between two looks at it.
+    #[tokio::test]
+    async fn a_folder_that_gets_another_number_is_not_taken_for_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = at(dir.path().to_str().unwrap());
+        for (numbers, answer) in [
+            (vec![7, 7], Answer::One),
+            (vec![7, 8, 7], Answer::Two),
+            // Loaded again after the first look: then 8 is both.
+            (vec![7, 8, 8, 8], Answer::One),
+            (vec![7, 8, 9, 10, 9], Answer::Two),
+            ((1..100).collect(), Answer::Unknown),
+        ] {
+            let fs = Sized {
+                cloud: PathBuf::new(),
+                here: 0,
+                opened: Mutex::default(),
+                numbers: Mutex::new(numbers.clone().into()),
+            };
+            assert_eq!(same_number(&fs, &here, &here).await, answer, "{numbers:?}");
+        }
+        let missing = here.join("missing").unwrap();
+        for (a, b) in [(&here, &missing), (&missing, &here)] {
+            assert_eq!(same_number(&LocalFs, a, b).await, Answer::Two);
+        }
+    }
+
     /// A folder here and an account of another size, with the same files of
     /// other times: they are two, and no file is read to find that out.
     #[tokio::test]
@@ -1917,6 +1982,7 @@ mod tests {
                     cloud: root.join("cloud"),
                     here: gib << 30,
                     opened: Mutex::default(),
+                    numbers: Mutex::default(),
                 });
                 let opened = || std::mem::take(&mut *fs.opened.lock().unwrap());
                 let mut look = look_at(Arc::clone(&fs) as Arc<_>);

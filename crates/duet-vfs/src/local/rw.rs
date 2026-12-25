@@ -43,6 +43,12 @@ pub struct LocalFile {
     pending_seek: Option<io::Result<u64>>,
 }
 
+impl LocalFile {
+    pub(super) fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.file)
+    }
+}
+
 impl AsyncRead for LocalFile {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -295,10 +301,13 @@ impl AsyncWriteCommit for LocalWriteHandle {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
         guard::assert_not_ui_thread();
         let this = *self;
-        this.file
-            .sync_all()
-            .map_err(|e| io_err("fsync(temp)", &this.dest_vpath, e))?;
+        let flushed = this.file.sync_all();
         drop(this.file);
+        if let Err(e) = flushed {
+            // As below: nothing names it.
+            let _ = fs::unlinkat(&*this.dir, &this.temp_name, AtFlags::empty());
+            return Err(io_err("fsync(temp)", &this.dest_vpath, e));
+        }
         // T-10.2.1 crash point: the staged sibling is complete and durable
         // but not yet published under the destination name.
         crate::failpoint::hit("vfs.write.before_publish", 0);
@@ -423,6 +432,28 @@ mod tests {
             Ok(_) => panic!("expected Err, got Ok"),
             Err(e) => e,
         }
+    }
+
+    /// Nothing names the staged file: it goes with a commit that fails.
+    #[tokio::test]
+    async fn a_commit_whose_flush_fails_leaves_no_staged_file() {
+        let dir = TempDir::new().unwrap();
+        let p = vp(&dir, "out.txt");
+        let staged = || std::fs::read_dir(dir.path()).unwrap().count();
+        let open = || {
+            open_write(
+                &crate::local::beneath::Roots::new(&[]).resolve(&p).unwrap(),
+                &p,
+                WriteOpts::default(),
+            )
+        };
+        let mut handle = open().unwrap();
+        handle.write_all(b"content").await.unwrap();
+        assert_eq!(staged(), 1);
+        // (What cannot be flushed.)
+        handle.file = std::fs::File::open("/dev/null").unwrap();
+        expect_err(Box::new(handle).commit().await);
+        assert_eq!(staged(), 0);
     }
 
     #[tokio::test]

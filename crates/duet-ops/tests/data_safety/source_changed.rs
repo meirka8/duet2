@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use duet_ops::{
-    CancelToken, Durability, JobKind, JobReport, Plan, PlanOptions, Step, plan_copy,
+    AnchorRole, CancelToken, Durability, JobKind, JobReport, Plan, PlanOptions, Step, plan_copy,
     plan_from_report, plan_move,
 };
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
-    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts, Writers,
+    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, EntryIdentity, FileSystem,
+    ListOpts, LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
+    WriterHold, Writers,
 };
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
@@ -55,13 +56,46 @@ struct MeanwhileFs {
     /// copied), `made <name>` (the copy, link or symlink has its name),
     /// `hash <name>` (it was opened to be compared), `held <name>` (writers
     /// are held off, or were asked for), each just after; `removing <name>`
-    /// just before.
+    /// and `flush <name>` just before. `listed <folder>`: some of its names
+    /// were read.
     meanwhile: Mutex<VecDeque<(String, Action)>>,
     /// Every moment, in order: which copy of a batch comes first is not
     /// fixed.
     moments: Arc<Mutex<Vec<String>>>,
     /// Sources that cannot be removed.
     stuck: Mutex<Vec<&'static str>>,
+    held: Arc<Held>,
+}
+
+/// The files on which writers are held off just now, and what the job read or
+/// flushed meanwhile, which it must not: other programs wait.
+#[derive(Default)]
+struct Held {
+    now: Mutex<Vec<VPath>>,
+    meanwhile: Mutex<Vec<String>>,
+}
+
+struct Hold {
+    inner: Box<dyn WriterHold>,
+    path: VPath,
+    held: Arc<Held>,
+}
+
+impl WriterHold for Hold {
+    fn entry(&self) -> EntryIdentity {
+        self.inner.entry()
+    }
+    fn is_undisturbed(&self) -> bool {
+        self.inner.is_undisturbed()
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut now = self.held.now.lock().unwrap();
+        let at = now.iter().position(|p| *p == self.path).unwrap();
+        now.remove(at);
+    }
 }
 
 impl MeanwhileFs {
@@ -74,6 +108,7 @@ impl MeanwhileFs {
             meanwhile: Mutex::default(),
             moments: Arc::default(),
             stuck: Mutex::new(Vec::new()),
+            held: Arc::default(),
         }
     }
 
@@ -93,6 +128,15 @@ impl MeanwhileFs {
         if let Some((_, action)) = next {
             // (It may block.)
             tokio::task::block_in_place(action);
+        }
+    }
+
+    /// Something slow, for which nobody may be held off.
+    fn slow(&self, what: &str, p: &VPath) {
+        let now = self.held.now.lock().unwrap();
+        if !now.is_empty() {
+            let mut meanwhile = self.held.meanwhile.lock().unwrap();
+            meanwhile.push(format!("{what} {p} while {now:?} is held"));
         }
     }
 
@@ -119,7 +163,14 @@ impl FileSystem for MeanwhileFs {
         LocalFs.caps()
     }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
-        Box::pin(LocalFs.read_dir(p, opts).map(|chunk| {
+        let dir = p.clone();
+        Box::pin(LocalFs.read_dir(p, opts).map(move |chunk| {
+            // (Only where a test waits for it.)
+            let next = |(at, _): &(String, Action)| at.starts_with("listed ");
+            let is_next = self.meanwhile.lock().unwrap().front().is_some_and(next);
+            if is_next {
+                self.reached("listed", &dir);
+            }
             chunk.map(|mut entries| {
                 for entry in &mut entries {
                     self.renumber(&mut entry.metadata);
@@ -140,6 +191,7 @@ impl FileSystem for MeanwhileFs {
         LocalFs.volume_stats(p).await
     }
     async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
+        self.slow("read", p);
         let opened = LocalFs.open_read(p).await;
         self.reached("hash", p);
         opened
@@ -149,6 +201,14 @@ impl FileSystem for MeanwhileFs {
             true => Ok(Writers::Unsupported),
             false => LocalFs.hold_off_writers(p).await,
         };
+        let found = found.map(|writers| match writers {
+            Writers::HeldOff(inner) => {
+                self.held.now.lock().unwrap().push(p.clone());
+                let (path, held) = (p.clone(), Arc::clone(&self.held));
+                Writers::HeldOff(Box::new(Hold { inner, path, held }))
+            }
+            other => other,
+        });
         self.reached("held", p);
         found
     }
@@ -199,10 +259,16 @@ impl FileSystem for MeanwhileFs {
         outcome
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
+        self.slow("flush", p);
+        self.reached("flush", p);
         LocalFs.sync(p).await
     }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        self.slow("flush the drive of", p);
         LocalFs.sync_fs(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }
 
@@ -284,7 +350,11 @@ impl Move {
     }
 
     fn run(&self, fs: MeanwhileFs, plan: Plan) -> JobReport {
-        run_job(Arc::new(fs), &self.world.state, JOB, JobKind::Move, plan, 1)
+        let held = Arc::clone(&fs.held);
+        let report = run_job(Arc::new(fs), &self.world.state, JOB, JobKind::Move, plan, 1);
+        let slow = held.meanwhile.lock().unwrap();
+        assert!(slow.is_empty(), "{slow:?}");
+        report
     }
 
     /// Everything under `src` and at the destination, but `zz`.
@@ -345,6 +415,152 @@ fn nothing_lost(moved: &Move, context: &str) {
         let there = contents.iter().any(|c| c == content);
         assert!(there, "{context}: {text:?} is lost");
     }
+}
+
+/// While writers are held off, other programs wait: the copy is on disk
+/// before that, also one that had to be compared again right before the
+/// removal, which is flushed again because it can be another file by then
+/// ([`Move::run`] looks for anything slow in between).
+#[test]
+fn what_was_compared_is_flushed_before_writers_are_held_off() {
+    for compared in [false, true] {
+        let moved = Move::of(&["a", "b"], Some("single"));
+        std::os::unix::fs::symlink("text", moved.from("link")).unwrap();
+        std::fs::create_dir(moved.from("empty")).unwrap();
+        let mut sources = moved.sources.clone();
+        sources.extend([moved.from("link"), moved.from("empty")]);
+        let moved = Move { sources, ..moved };
+        let plan = moved.plan(&LocalFs, false);
+        let (from, to) = (moved.from("single"), moved.to("single"));
+        moved.sources.iter().for_each(|at| old_enough(at));
+        let mut fs = MeanwhileFs::new(Numbers::Kept);
+        if compared {
+            // (Long after the copy was flushed.)
+            fs = fs.then("made link", move || {
+                // The same content, by another program.
+                set_mtime(&from, 1_100_000_000);
+                let beside = to.with_extension("saving");
+                write_file(&beside, OLD);
+                std::fs::rename(&beside, &to).unwrap();
+            });
+        }
+        let moments = Arc::clone(&fs.moments);
+        let report = moved.run(fs, plan);
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert!(!moved.from("single").exists());
+        let moments = moments.lock().unwrap();
+        let last = |what: &str| moments.iter().rposition(|m| m == what);
+        assert_eq!(last("hash single").is_some(), compared, "{moments:?}");
+        let held = last("held single").unwrap();
+        assert!(last("flush single") < Some(held), "{moments:?}");
+        assert!(last("hash single") < last("flush single") || !compared);
+        assert_eq!(moments[held + 1], "removing single", "{moments:?}");
+    }
+}
+
+/// The same for a removal of a re-run, which compares with a copy that an
+/// earlier job made.
+#[test]
+fn a_rerun_flushes_the_copy_it_compared_with() {
+    let moved = Move::of(&["a"], Some("single"));
+    let fs = MeanwhileFs::new(Numbers::Kept);
+    fs.stuck.lock().unwrap().push("single");
+    let plan = moved.plan(&LocalFs, false);
+    let report = moved.run(fs, plan.clone());
+    let again = plan_from_report(&plan, &report);
+    old_enough(&moved.from("single"));
+    let fs = MeanwhileFs::new(Numbers::Kept);
+    let moments = Arc::clone(&fs.moments);
+    let report = moved.run(fs, again);
+    moved.assert_only_left(&report, None, "a re-run");
+    let moments = moments.lock().unwrap();
+    let last = |what: &str| moments.iter().rposition(|m| m == what);
+    assert!(last("hash single").is_some(), "{moments:?}");
+    assert!(last("hash single") < last("flush single"), "{moments:?}");
+    assert!(last("flush single") < last("held single"), "{moments:?}");
+}
+
+/// A symlink pointed elsewhere while its copy is being flushed, which is long
+/// after it was made: the last look at a source comes after the flush.
+#[test]
+fn a_symlink_changed_while_its_copy_is_flushed_stays() {
+    let world = World::with_second_device();
+    let source = world.root.join("link");
+    std::os::unix::fs::symlink("old", &source).unwrap();
+    let far = world.far().to_path_buf();
+    let options = PlanOptions::default();
+    let cancel = CancelToken::new();
+    let plan = block_on(plan_move(
+        &LocalFs,
+        &[vp(&source)],
+        &vp(&far),
+        options,
+        &cancel,
+    ));
+    let moment = format!("flush {}", far.file_name().unwrap().to_str().unwrap());
+    let at = source.clone();
+    let fs = MeanwhileFs::new(Numbers::Kept).then(&moment, move || {
+        std::fs::remove_file(&at).unwrap();
+        std::os::unix::fs::symlink("new", &at).unwrap();
+    });
+    let report = run_job(
+        Arc::new(fs),
+        &world.state,
+        JOB,
+        JobKind::Move,
+        plan.unwrap(),
+        1,
+    );
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert_eq!(std::fs::read_link(&source).unwrap(), Path::new("new"));
+    assert_eq!(
+        std::fs::read_link(far.join("link")).unwrap(),
+        Path::new("old")
+    );
+}
+
+/// A file copied where a link was planned is flushed before it gets its name,
+/// also in a plain copy, whose other files are flushed together.
+#[test]
+fn a_copy_made_instead_of_a_link_is_flushed_like_any_other() {
+    let world = World::new();
+    let (a, b) = (world.root.join("src/a"), world.root.join("src/b"));
+    write_file(&a, OLD);
+    std::fs::hard_link(&a, &b).unwrap();
+    let sources = [vp(&a), vp(&b)];
+    let to = world.root.join("dst");
+    std::fs::create_dir(&to).unwrap();
+    let options = PlanOptions::default();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &sources,
+        &vp(&to),
+        options,
+        &CancelToken::new(),
+    ));
+    change(&b, Change::Saved);
+    let fs = MeanwhileFs::new(Numbers::Kept);
+    let moments = Arc::clone(&fs.moments);
+    let report = run_job(
+        Arc::new(fs),
+        &world.state,
+        JOB,
+        JobKind::Copy,
+        plan.unwrap(),
+        1,
+    );
+    assert!(
+        report.errors.is_empty() && report.skipped.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(std::fs::read(to.join("b")).unwrap(), NEW);
+    let moments = moments.lock().unwrap();
+    let flushed = moments
+        .iter()
+        .position(|m| m.starts_with("flush .duet-partial-") && m.ends_with("-b"));
+    let named = moments.iter().position(|m| m == "made b");
+    assert!(flushed.is_some() && flushed < named, "{moments:?}");
 }
 
 /// `a` and `b` are one file when the move is planned, and one of the names
@@ -735,7 +951,12 @@ fn a_source_saved_while_a_resume_compares_it_stays() {
         change(&at, Change::Saved);
         set_mtime(&at, 1_200_000_000);
     });
-    let resume = block_on(duet_ops::prepare_resume(&fs, &report)).unwrap();
+    let resume = block_on(duet_ops::prepare_resume(
+        &fs,
+        &report,
+        crate::harness::no_journals(),
+    ))
+    .unwrap();
     assert!(fs.meanwhile.lock().unwrap().is_empty());
     let state = &moved.world.state;
     let report = run_job(
@@ -973,7 +1194,12 @@ fn a_save_between_any_two_resumes_is_never_lost() {
                     change(&moved.from(name), Change::Saved);
                 }
                 let report = moved.world.scan(JOB + kill as u64).unwrap();
-                let resume = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+                let resume = block_on(duet_ops::prepare_resume(
+                    &LocalFs,
+                    &report,
+                    crate::harness::no_journals(),
+                ))
+                .unwrap();
                 if gap == 2 * kill + 1 {
                     change(&moved.from(name), Change::Saved);
                 }
@@ -1014,7 +1240,12 @@ fn a_resumed_delete_deletes_a_file_that_changed() {
     };
     crash_at(&moved.world, &spec, "step.before_effect@1");
     let report = moved.world.scan(JOB).unwrap();
-    let resume = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+    let resume = block_on(duet_ops::prepare_resume(
+        &LocalFs,
+        &report,
+        crate::harness::no_journals(),
+    ))
+    .unwrap();
     change(&moved.from("single"), Change::Saved);
     let state = &moved.world.state;
     let report = run_job(Arc::new(LocalFs), state, RESUME_JOB, kind, resume.plan, 1);
@@ -1154,7 +1385,12 @@ fn a_move_killed_before_its_link_and_resumed_loses_no_content() {
                 save();
             }
             let report = moved.world.scan(JOB).unwrap();
-            let resume = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+            let resume = block_on(duet_ops::prepare_resume(
+                &LocalFs,
+                &report,
+                crate::harness::no_journals(),
+            ))
+            .unwrap();
             if decided {
                 save();
             }
@@ -1480,9 +1716,13 @@ fn a_rerun_and_a_resume_leave_an_open_source_until_it_is_closed() {
             let at = format!("step.before_effect@{removal}");
             crash_at(&moved.world, &spec, &at);
             let report = moved.world.scan(JOB).unwrap();
-            block_on(duet_ops::prepare_resume(&LocalFs, &report))
-                .unwrap()
-                .plan
+            block_on(duet_ops::prepare_resume(
+                &LocalFs,
+                &report,
+                crate::harness::no_journals(),
+            ))
+            .unwrap()
+            .plan
         } else {
             let fs = MeanwhileFs::new(Numbers::Kept);
             *fs.stuck.lock().unwrap() = vec!["a", "single"];
@@ -1534,4 +1774,69 @@ fn only_a_move_asks_and_only_where_it_is_answered() {
     let state = &copied.world.state;
     run_job(Arc::new(fs), state, JOB, JobKind::Copy, plan, 1);
     assert_eq!(asked(&moments), 0);
+}
+
+/// The drive is pulled out right after the folder of a rename cut short was
+/// listed: what was set aside there is not taken for gone. A discard names the
+/// folder, and a resume keeps the job.
+#[test]
+fn a_file_set_aside_on_a_drive_that_goes_after_the_listing_is_not_forgotten() {
+    use duet_ops::{JobRoot, RecoveryReport, ResumeError};
+    let world = World::new();
+    let (src, away) = (world.root.join("src"), world.root.join("away"));
+    let aside = ".duet-partial-1f-a.renamed";
+    write_file(&src.join(aside), b"saved");
+    write_file(&world.root.join("dst/a"), b"moved");
+    let step = Step::Rename {
+        source: vp(&src.join("a")),
+        dest: vp(&world.root.join("dst/a")),
+        conflict: None,
+        depends_on: None,
+    };
+    let mut plan = Plan::new(vec![step], PlanOptions::default());
+    plan.roots = [
+        ("src", AnchorRole::Source),
+        ("dst", AnchorRole::Destination),
+    ]
+    .map(|(name, role)| JobRoot {
+        path: vp(&world.root.join(name)),
+        identity: None,
+        born: None,
+        mount: None,
+        role,
+    })
+    .to_vec();
+    block_on(plan.record_root_identities(&LocalFs));
+    let report = RecoveryReport {
+        job_id: duet_ops::JobId(1),
+        kind: JobKind::Move,
+        plan,
+        incomplete_steps: vec![0],
+        orphaned_partials: Vec::new(),
+        withdrawn: Vec::new(),
+        unsuccessful_steps: Vec::new(),
+        not_started_steps: Vec::new(),
+        last_outcome: None,
+    };
+    let pulled = || {
+        let (src, away) = (src.clone(), away.clone());
+        MeanwhileFs::new(Numbers::Kept)
+            .then("listed src", move || std::fs::rename(src, away).unwrap())
+    };
+    let no_journals = crate::harness::no_journals();
+    let found = block_on(duet_ops::discard_orphaned_partials(
+        &pulled(),
+        &report,
+        no_journals,
+    ));
+    let found = found.unwrap();
+    assert_eq!((found.left, found.unseen), (vec![], vec![vp(&src)]));
+
+    std::fs::rename(&away, &src).unwrap();
+    let resumed = block_on(duet_ops::prepare_resume(&pulled(), &report, no_journals));
+    assert!(
+        matches!(&resumed, Err(ResumeError::Unseen { folder, .. }) if *folder == vp(&src)),
+        "{resumed:?}"
+    );
+    assert_eq!(std::fs::read(away.join(aside)).unwrap(), b"saved");
 }

@@ -226,7 +226,7 @@ impl ConflictChoice {
             Self::Policy(ConflictPolicy::Skip) => "Skip",
             Self::Policy(ConflictPolicy::Overwrite) => "Overwrite",
             Self::Policy(ConflictPolicy::OverwriteIfOlder) => "Overwrite if older",
-            Self::Policy(ConflictPolicy::OverwriteIfDifferentSize) => "Overwrite if size differs",
+            Self::Policy(ConflictPolicy::OverwriteIfDifferentSize) => "Overwrite if different size",
             Self::Policy(ConflictPolicy::RenameTarget) => "Rename",
             Self::Policy(ConflictPolicy::AutoRename) => "Auto-rename",
             Self::Policy(ConflictPolicy::Abort) => "Stop the job",
@@ -312,6 +312,8 @@ pub(crate) struct CopyMoveDialogState {
     flat: Option<FlatSource>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
+    /// The only source is a folder, as its panel shows it.
+    one_folder: bool,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
     /// as this view exists -- dropped (and the subscription cancelled)
     /// when `Workspace` sets `copy_move_dialog` back to `None`.
@@ -355,6 +357,7 @@ impl CopyMoveDialogState {
             conflict_resolver,
             flat: None,
             why: Vec::new(),
+            one_folder: false,
             _subscriptions,
         }
     }
@@ -373,6 +376,11 @@ impl CopyMoveDialogState {
     /// Why the dialog is about a file the user did not choose, if it is.
     pub(crate) fn set_why(&mut self, why: Vec<String>) {
         self.why = why;
+    }
+
+    /// Whether the only source is a folder, and not a link to one.
+    pub(crate) fn set_one_folder(&mut self, one_folder: bool) {
+        self.one_folder = one_folder;
     }
 
     #[cfg(test)]
@@ -629,13 +637,12 @@ impl CopyMoveDialogState {
     }
 
     /// What becomes of a destination that is not there. (Whether it is, only
-    /// the disk could tell; so could it whether the source is a folder.)
-    fn what_is_made(&self) -> &'static str {
-        if self.sources.len() == 1 {
-            "If it isn\u{2019}t there: with a / at the end a new folder, otherwise a file\u{2019}s \
-             new name"
+    /// the disk could tell.)
+    pub(crate) fn what_is_made(&self) -> &'static str {
+        if self.sources.len() == 1 && !self.one_folder {
+            "A new path is a file\u{2019}s new name. End it with / to make a folder."
         } else {
-            "A folder that isn\u{2019}t there yet is made"
+            "A missing folder will be created."
         }
     }
 
@@ -773,6 +780,8 @@ pub(crate) fn complete_against_model(
 ) -> Option<String> {
     let mut matches = model
         .ordered_names()
+        // As text, a name that is not valid UTF-8 leads to another folder.
+        .filter(|(id, _)| !model.entries().flags(*id).name_lossy())
         .filter(|(_, name)| name.starts_with(prefix));
     let (id, name) = matches.next()?;
     if matches.next().is_some() {
@@ -1009,5 +1018,26 @@ mod tests {
             complete_against_model(&model, Path::new("/home/user"), "do"),
             None
         );
+    }
+
+    #[test]
+    fn tab_completes_no_name_that_is_not_valid_text() {
+        for broken_first in [true, false] {
+            let mut model = DirectoryModel::new();
+            for lossy in [broken_first, !broken_first] {
+                let mut meta = meta(Kind::Directory, 0);
+                meta.name_is_lossy = lossy;
+                model.entries_mut().push("x\u{FFFD}y", &meta);
+            }
+            model.sort_by(duet_index::SortColumn::Name, true);
+            let completed = complete_against_model(&model, Path::new("/t"), "x");
+            assert_eq!(completed.as_deref(), Some("/t/x\u{FFFD}y/"));
+        }
+        let mut model = DirectoryModel::new();
+        let mut meta = meta(Kind::Directory, 0);
+        meta.name_is_lossy = true;
+        model.entries_mut().push("x\u{FFFD}y", &meta);
+        model.sort_by(duet_index::SortColumn::Name, true);
+        assert_eq!(complete_against_model(&model, Path::new("/t"), "x"), None);
     }
 }

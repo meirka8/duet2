@@ -3,7 +3,7 @@
 //! anything above `duet-vfs` addresses files through.
 
 use async_trait::async_trait;
-use duet_types::{Caps, MetaPatch, Metadata, Result, VPath};
+use duet_types::{Caps, EntryKind, MetaPatch, Metadata, Result, Timestamp, VPath};
 use futures_core::stream::BoxStream;
 
 use crate::{AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry};
@@ -26,6 +26,12 @@ pub struct DeviceIdentity {
 /// `st_ino`. Two paths with the same identity are one entry (two hard
 /// links, or two names a filesystem folds together). `None` in either
 /// field: the backend cannot say.
+///
+/// On FAT and exFAT an entry has no number of its own: the kernel gives it
+/// one when it loads it, so a number seen again names the same entry, but
+/// an entry evicted from the cache comes back with another number. To find
+/// that two paths are *not* one entry there, the first has to answer the
+/// same number before and after the second is asked.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EntryIdentity {
     pub dev: Option<u64>,
@@ -34,10 +40,23 @@ pub struct EntryIdentity {
     /// the backend did not say.
     pub is_dir: Option<bool>,
     /// What kind of entry it is and when it was made, if the backend says.
-    /// Not compared: one identity may come from a call that did not ask.
-    pub made: Option<(duet_types::EntryKind, duet_types::Timestamp)>,
+    /// Two entries can have been made at the same time, and exFAT sets a
+    /// folder's anew when an entry is renamed in it.
+    pub made: Option<(EntryKind, Timestamp)>,
+    /// The mount it is on ([`DeviceIdentity::mount_id`]), where the backend
+    /// was asked for it: in a [`ConfineRoot`], and nowhere else.
+    pub mount: Option<u64>,
 }
 
+impl EntryIdentity {
+    /// When it was made, if that says anything ([`known_birth`]).
+    pub fn born(&self) -> Option<Timestamp> {
+        known_birth(self.made.map(|(_, at)| at))
+    }
+}
+
+/// `made` and `mount` are not compared: one of the two identities may come
+/// from a call that did not ask for them.
 impl PartialEq for EntryIdentity {
     fn eq(&self, other: &Self) -> bool {
         (self.dev, self.ino, self.is_dir) == (other.dev, other.ino, other.is_dir)
@@ -46,15 +65,41 @@ impl PartialEq for EntryIdentity {
 
 impl Eq for EntryIdentity {}
 
+/// `born` unless it says nothing. A filesystem without times of birth, or a
+/// folder without one (the root folder of a FAT drive), gives the epoch; FAT
+/// and exFAT give the first days of 1980 for a folder made by something that
+/// had no clock, as many cameras do. Any number of drives share those.
+pub fn known_birth(born: Option<Timestamp>) -> Option<Timestamp> {
+    /// 1980-01-02T00:00:00Z.
+    const FIRST: i64 = 315_619_200;
+    born.filter(|t| t.secs >= FIRST)
+}
+
+/// What [`FileSystem::file_identity`] reports: device, number, and time of birth
+/// if there is one, since numbers are used again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub created: Option<Timestamp>,
+}
+
 /// One of the roots of [`FileSystem::confined`]: a folder a job's paths
 /// were listed from or write into, and, when known, the folder its path
 /// must still resolve to ([`EntryIdentity`] of the path with symlinks
 /// followed, recorded when the job was planned). A root whose path now
-/// resolves to another folder fails every call below it.
+/// resolves to another folder fails every call below it. With
+/// [`EntryIdentity::made`] and [`EntryIdentity::mount`] a folder on FAT or
+/// exFAT is known again after the kernel gave it another number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfineRoot {
     pub path: VPath,
     pub identity: Option<EntryIdentity>,
+    /// What [`FileSystem::numbers_are_lent`] answered when `identity` was
+    /// recorded. Such a folder is never known again on another mount, and a
+    /// refusal then says so ([`crate::local::NeverKnownAgain`]), whatever is
+    /// in its place now.
+    pub numbers_lent: bool,
 }
 
 impl From<VPath> for ConfineRoot {
@@ -63,6 +108,7 @@ impl From<VPath> for ConfineRoot {
         ConfineRoot {
             path,
             identity: None,
+            numbers_lent: false,
         }
     }
 }
@@ -93,7 +139,8 @@ pub trait WriterHold: Send + Sync {
     fn is_undisturbed(&self) -> bool;
 }
 
-/// How the bytes of one file may be treated ([`FileSystem::content_traits`]).
+/// What is to be known of an entry besides its [`Metadata`]
+/// ([`FileSystem::content_traits`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContentTraits {
     /// Whether the content is genuine is only known once a stream of it
@@ -104,6 +151,25 @@ pub struct ContentTraits {
     /// The content is stored encrypted, or is inside something that is: a
     /// decrypted copy must not be kept longer than it is in use.
     pub confidential: bool,
+    /// This file itself is stored encrypted: reading it takes a password,
+    /// which may have been given already. Known without one, so that files
+    /// can be counted before the user is asked.
+    pub encrypted: bool,
+    /// Owner, mode and times are what somebody else recorded, perhaps on
+    /// another machine (an archive member): a copy does not take on the
+    /// owner, and its mode only as far as the user's umask lets a new file
+    /// have it.
+    pub foreign_metadata: bool,
+}
+
+impl ContentTraits {
+    /// The cautious answer, where nothing is known.
+    pub const UNKNOWN: ContentTraits = ContentTraits {
+        checked_at_end: true,
+        confidential: true,
+        encrypted: true,
+        foreign_metadata: true,
+    };
 }
 
 /// A mounted filesystem backend: local disk, an archive opened as a
@@ -161,7 +227,9 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// What a caller must know before it opens `p` as a container and
-    /// reads it piecemeal, or keeps a copy of it. The provided body
+    /// reads it piecemeal, keeps a copy of it, or gives one its metadata.
+    /// Does no I/O and is cheap enough to ask for every file of a job; `p`
+    /// is followed if it is a symlink. The provided body
     /// ([`ContentTraits::default`]) is right for a backend that serves
     /// plain files. A wrapper must forward it.
     fn content_traits(&self, p: &VPath) -> ContentTraits {
@@ -251,6 +319,20 @@ pub trait FileSystem: Send + Sync {
     /// - `Retryable` — transient I/O.
     async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata>;
 
+    /// [`Self::stat`] with symlinks followed, for a caller that has to know
+    /// whether a file changed just now: never from what the system
+    /// remembers of a file on a server (NFS and SMB, for some seconds).
+    /// Extended attributes and the like may be left out.
+    ///
+    /// The provided implementation is `stat`, for a backend that asks its
+    /// server each time.
+    ///
+    /// # Errors
+    /// As for [`Self::stat`].
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        self.stat(p, true).await
+    }
+
     /// Free/total space for the volume containing `p` (T-4.2.7's per-panel
     /// free-space indicator).
     ///
@@ -289,6 +371,44 @@ pub trait FileSystem: Send + Sync {
             return Ok(None);
         }
         self.open_read(p).await.map(Some)
+    }
+
+    /// [`Self::open_regular`], with the metadata of the very file that was
+    /// opened: its size, times, device and number, for a caller that has to
+    /// know which one it reads. (Extended attributes and the like may be
+    /// missing.)
+    ///
+    /// The provided implementation has only the path to go by: it looks
+    /// there before and after the open, opens anew if that is not the same
+    /// file at rest, and after a few times fails with `Retryable`. The
+    /// ctime it leaves to the caller, since some backends' moves by itself.
+    /// A backend with descriptors asks those, as `LocalFs` does.
+    ///
+    /// # Errors
+    /// As for [`Self::open_regular`].
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        let which = |m: &Metadata| (m.size, m.modified, m.dev, m.ino);
+        let mut before = self.stat(p, true).await?;
+        for _ in 0..5 {
+            let Some(r) = self.open_regular(p).await? else {
+                return Ok(None);
+            };
+            let after = self.stat(p, true).await?;
+            if which(&before) == which(&after) {
+                return Ok(Some((r, after)));
+            }
+            before = after;
+        }
+        Err(Box::new(
+            duet_types::VfsError::new(
+                duet_types::ErrorKind::Retryable,
+                "the file kept changing while it was being opened",
+            )
+            .with_path(p.clone()),
+        ))
     }
 
     /// Whether a program has the regular file `p` open for writing, and if not
@@ -592,6 +712,8 @@ pub trait FileSystem: Send + Sync {
     /// because some filesystems (FAT) keep a file's size and first block in
     /// its directory entry and write them there only when the *file* is
     /// flushed: after a rename the folder's own flush stores an empty one.
+    /// For a symlink, every other one in the same folder is durable as well
+    /// afterwards.
     /// A backend whose filesystem does not need all of that may do less.
     ///
     /// The folders above are not covered: a caller that created those
@@ -630,6 +752,33 @@ pub trait FileSystem: Send + Sync {
     async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
         let _ = p;
         Ok(())
+    }
+
+    /// Whether, on the filesystem the folder `dir` is on, an entry is a
+    /// name and nothing else, so that a file flushed *before* it got its
+    /// final name needs only its folder flushed after. `false` (the
+    /// provided answer, and the safe one): the file has to be flushed once
+    /// more under its final name, as [`Self::sync_published`] does. Lets a
+    /// caller that flushes many entries together do no more than needed.
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        let _ = dir;
+        false
+    }
+
+    /// Whether the filesystem `p` is on is certain to keep a journal, or to
+    /// write nothing in place (btrfs, F2FS), so that it takes no further
+    /// change once it failed to write one of its own blocks, and is
+    /// consistent when it is mounted again after a power cut. `false`: that is
+    /// not so (FAT, NTFS, `ext4` made without a journal), or cannot be told.
+    ///
+    /// Without that, a write that failed once can leave something missing
+    /// that no later flush speaks of, and after a cut the list of used blocks
+    /// can be out of date, so that new files are written over finished ones:
+    /// `duet_ops` then keeps the sources of a move (`duet_ops`'s `drives`).
+    /// The provided implementation answers `false`, the safe one.
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        let _ = p;
+        false
     }
 
     /// Makes everything written so far to the filesystem containing `p`
@@ -742,7 +891,36 @@ pub trait FileSystem: Send + Sync {
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
             made: meta.created.map(|created| (meta.kind, created)),
+            mount: None,
         })
+    }
+
+    /// Which regular file `p` itself is (a symlink is not followed), so that
+    /// it can be recognised for as long as the drive is mounted: `None` if it is
+    /// something else, or the backend cannot say. Asked for every file a job
+    /// flushes; `LocalFs` answers it with one bare `statx`. The provided
+    /// implementation takes it from `stat(p, false)`.
+    ///
+    /// # Errors
+    /// As for [`Self::stat`].
+    async fn file_identity(&self, p: &VPath) -> Result<Option<FileIdentity>> {
+        let meta = self.stat(p, false).await?;
+        Ok(match (meta.kind.is_file(), meta.dev, meta.ino) {
+            (true, Some(dev), Some(ino)) => Some(FileIdentity {
+                dev,
+                ino,
+                created: meta.created,
+            }),
+            _ => None,
+        })
+    }
+
+    /// Whether the filesystem `p` is on (symlinks followed) only lends its
+    /// entries their numbers, as FAT and exFAT do
+    /// ([`duet_types::Numbers::Lent`]). The provided implementation answers
+    /// `false`: not known to.
+    async fn numbers_are_lent(&self, _p: &VPath) -> bool {
+        false
     }
 
     /// Whether entries in the folder `p` may be replaced by swapping
@@ -759,8 +937,14 @@ pub trait FileSystem: Send + Sync {
     ///   loaded, so one evicted and loaded again comes back with another
     ///   number; a backend without inode numbers cannot name it at all.
     ///
+    /// `duet_ops` reads a second answer from it: `true` also means that two
+    /// different numbers are two entries, and it then reads no folder to see
+    /// whether two names are one entry. So the second condition has to be
+    /// certain even where nothing is swapped.
+    ///
     /// The provided implementation answers `false`, which is always safe:
-    /// the caller then replaces one entry per folder at a time.
+    /// the caller then replaces one entry per folder at a time, and compares
+    /// names as well as numbers.
     async fn exchange_replace_supported(&self, _p: &VPath) -> bool {
         false
     }

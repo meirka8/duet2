@@ -112,10 +112,8 @@ pub fn hold_off(at: &Loc, p: &VPath) -> Result<Writers> {
     }
     let Err(e) = fcntl(&fd, libc::F_SETLEASE, libc::F_RDLCK) else {
         let entry = EntryIdentity {
-            dev: Some(st.st_dev),
-            ino: (st.st_ino != 0).then_some(st.st_ino),
-            is_dir: Some(false),
-            made: None,
+            mount: None,
+            ..super::statx::opened_identity(&fd).map_err(|e| rustix_err("statx", p, e))?
         };
         return Ok(Writers::HeldOff(Box::new(Lease { fd, entry })));
     };

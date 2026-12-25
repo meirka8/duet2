@@ -292,12 +292,36 @@ fn a_name_in_other_case_only_meets_the_file_itself() {
         // (This drive does not change how it writes the name.)
         let report = run_job(Arc::new(fs), &world.state, JOB, JobKind::Move, plan, 1);
         assert!(report.errors.is_empty(), "{report:?}");
-        let says = match no_number {
-            None => "rename to a different name first",
-            Some(_) => "the old name is still there",
-        };
+        let says = "rename to a different name first";
         assert!(report.skipped[0].reason.contains(says), "{report:?}");
         assert_eq!(std::fs::read(&file).unwrap(), b"the only copy");
+    }
+}
+
+/// Nor while the drive gives the file another number at every look: it is refused
+/// or renamed, and never copied over itself.
+#[test]
+fn a_name_in_other_case_is_known_while_the_number_changes() {
+    let world = World::new();
+    let dir = world.root.join(NOCASE);
+    let file = dir.join("a.txt");
+    write_file(&file, b"the only copy");
+    let only = std::slice::from_ref(&file);
+    for evictions in 0..12 {
+        let mut fs = FoldCaseFs::default();
+        fs.evictions = evictions;
+        fs.no_exchange = true;
+        let copied = plan(&fs, JobKind::Copy, only, &text(&dir.join("A.TXT")));
+        let refused = matches!(copied, Err(PlannerError::SameFile { .. }));
+        assert!(refused, "{evictions}: {copied:?}");
+        let mut fs = FoldCaseFs::default();
+        fs.evictions = evictions;
+        fs.no_exchange = true;
+        let moved = plan(&fs, JobKind::Move, only, &text(&dir.join("A.TXT"))).unwrap();
+        let [Step::Rename { conflict, .. }] = &moved.steps[..] else {
+            panic!("{moved:?}");
+        };
+        assert_eq!(*conflict, Some(ConflictPolicy::Overwrite), "{evictions}");
     }
 }
 

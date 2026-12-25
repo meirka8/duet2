@@ -10,40 +10,197 @@ take. Not a place for design questions or TODOs with no confirmed impact
 ## FR-OPS-07: what a move cannot know about a destination without a journal
 
 **Found during:** the file lost in CI's data-safety job on 2026-12-24
-(`docs/crash-safety.md`, defects 15 to 17, all fixed).
+(`docs/crash-safety.md`, defects 15 to 18, 31 to 36 and 38, all fixed).
 
 **Behavior:** a move removes a source once the destination filesystem has
 flushed the copy and has then shown that it still works
 (`docs/crash-safety.md`, "Power loss"). On `ext4` with its journal, XFS,
 btrfs and F2FS that is asked of the filesystem itself. On one without a
-journal (FAT, exFAT, `ext4` or `ext2` made without one) two cases remain:
+journal (FAT, exFAT, NTFS, `ext4` or `ext2` made without one):
 
-- a drive that fails a single write, reports it to one of the two copies
-  running, and then works again: the other copy's flush succeeds and its
-  source is removed;
+- a drive that fails a write for a moment and then works again reports that
+  once, and no later flush says that something is missing. Since 2026-12-25
+  Duet remembers it for as long as the drive stays mounted, also after a
+  restart (`docs/crash-safety.md`, "Drives a source is not left to"): copies
+  are made, sources stay, and the report asks to mount the drive again.
+  What is left: a copy whose source was removed in the moments before the
+  failure was reported; a failure only another program was told of, because it
+  flushed the drive at the same moment (below); and Duet killed between the
+  kernel's answer and its note in the journal;
+- another program flushes the drive (`sync`, `syncfs`) in the moment a write
+  fails, and is told of it instead of Duet. On FAT and exFAT Duet still finds
+  out through the flushes of its files: in an experiment on Linux 6.18 with a
+  program that flushed all the time, one of them had failed by the time any
+  lost file was done, though not always that file's own. On `ext2` too, except
+  that in some runs up to 8 of 245 lost files were known only from a later
+  flush. On NTFS (`ntfs3`) it may not find out: 1 of 33 rounds of an audit
+  ended with the source removed and a small copy of nothing but zeroes, and
+  nothing said so; a copy can also be empty after the next mount. It takes a
+  drive that fails writes. Neither a descriptor held open from the start of the
+  job (35 of 269 losses not reported in time, 6 never) nor reading the file back
+  past the page cache (it looks right) finds these losses;
+- another program that deletes or changes the copy after it was flushed, and
+  before or after the source is removed: Duet looks once more just before the
+  removal, on every kind of drive, and not after it;
+- a destination folder that may be written to and not read (mode `-wx`)
+  cannot be opened to be flushed. The files in it are flushed and read back.
+  The name of a link or an empty folder there rests on the drive's answer
+  alone;
 - a drive pulled out in the instant an *empty* file, a hard link or a
   symlink is flushed: there is no content to read back, so its name can be
-  lost. On `ext4` or `ext2` without a journal nothing is read back, and
-  the same applies to a file with content.
+  lost. The same
+  goes for an empty folder on FAT or exFAT when the job has not yet put a
+  file there that could be read back instead.
 
-Also, a *plain copy* to FAT is reported done after its content and its
-folder are flushed, but not the size kept in its directory entry, nor the
-entry of a folder the copy created. Pulling the stick out within about
-half a minute of "done" without unmounting it can leave empty files. The
-source is still there.
+**A failed drive that is still in use although it looks freshly mounted.**
+Unmounting a drive makes Linux forget what it could not write only if that was
+the last use of it. Duet recognises a further place the drive is mounted in as
+long as it sees both at once. It does not, and then removes sources there
+although something can be missing, if
 
-And when a FAT drive is pulled out during a move, a file that had just got
-its final name can be unreadable afterwards. The move reported it as
-failed and its source is still there, but nothing marks the broken copy.
+- the drive was unmounted while still in use (`umount -l`, or a desktop that
+  does the same when a drive is pulled out) and a program still has a file
+  open there, and it is then mounted again;
+- it is still mounted in another mount namespace (a container, a sandboxed
+  program, a service with a view of its own) and is mounted again in Duet's;
+- the same storage is mounted a second time under another device number (two
+  `sshfs` or rclone mounts of one folder, overlayfs over the drive): a failure
+  seen through one of them is not known for the other;
+- the second place appears and the first goes within the same instant, or
+  while Duet is not running, or Duet ends, or cannot write to its state folder,
+  right after the second place appeared;
+- the second place could not be written down for the next start, because the disk
+  with Duet's state folder is full or read-only, or something that is not Duet's
+  is there under the name `failed-drives.<boot>`. The log says so. Until Duet is
+  closed it knows the place all the same.
 
-**Why deferred:** the kernel offers no way to ask in the first two cases,
-and the drive has to fail in the same milliseconds. The third loses no
-source, and ejecting the drive first (Duet's drive menu, or the desktop's)
-avoids it.
+After a failed write the safe way is to unplug the drive, or to restart the
+computer.
 
-**To close this out:** for the plain copy, let the window's entry requests
-carry the file, and flush files and new folders under their final names on
-filesystems where `settle::entry_is_only_a_name` is false.
+**Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
+and network filesystems a read past the page cache is answered by the
+driver or the server from a cache of its own. Everything is flushed there
+as everywhere, and an error the flush reports keeps the source; but a
+flush that wrongly reports success is believed. In the audit's runs, a
+device pulled out during a move lost 12 of 1,398 file names on `ntfs-3g`.
+The job's report does not say that such a drive could not be asked.
+
+**NTFS with the kernel's `ntfs3`.** A folder's own flush leaves out every
+symlink there, and in the audit's runs (3 of 52 rounds) names of files. Since
+2026-12-25 the whole drive is flushed instead (`syncfs`): cut off right after
+"done", all of a copy or move was there on Linux 6.6, 6.12 and 6.18. The
+driver does not replay a journal of its own, though: a drive cut off *during*
+a job can be left with folders whose names are there and which cannot be
+opened ("Invalid argument"). A resume then reports them, or refuses because it
+cannot remove a partial file. The index of a folder can be damaged as well
+(seen on Linux 6.6 and 6.18 right after the cut, before any resume): a file is listed
+but not found under its name, until the folder has been listed since the
+drive was mounted. The resume can then call the job done, and a program that
+opens the file by name is told that there is none. The file is there; `chkdsk`
+is to mend the index. Run it on such a drive first, before resuming.
+
+**Sources that stay although nothing is wrong.** Two rules keep them on a
+drive that is not certain to have a journal, because Duet cannot tell:
+
+- After a failed write everything moved there stays at its source until the
+  drive was mounted again. Before Linux 6.8 a mount can get the number of the
+  one before it, so plugging it in again may not be enough; a restart of the
+  computer is. The same if it is still mounted in another place, or in
+  another mount namespace (a container), which Duet does not see at all.
+  A restart is needed too if neither the drive nor Linux could say which one it
+  is before the write that failed (too many open files, for one): then no drive
+  without a journal is trusted until then, and the report says so.
+- "Read-only file system" counts as a failed write. Linux answers that for a
+  drive that was mounted read-only from the start, where nothing is lost, and
+  for one it made read-only itself after an error, where something may be.
+  Duet cannot tell the two apart safely. So a drive made writable again
+  without unmounting it (`mount -o remount,rw`) keeps the sources of moves
+  until it was unmounted and mounted again.
+- A resume or re-run after the drive was mounted again makes the missing
+  copies and keeps all sources, and so does every one of a job started by an
+  earlier version, or before Linux 6.8. After a cut the drive's list of used
+  blocks can be out of date, and new files are then written over finished
+  ones. Check the drive (`fsck`, `chkdsk`), then start the move again: a new
+  move is not held up. (It does not know of the cut, so without the check it
+  can meet the same damage.)
+
+An `ext4` whose journal is on another drive, and any drive in a sandbox that
+hides `/proc/fs/jbd2`, count as without one. On a drive with a journal only
+a *file* whose own flush failed is remembered, and only until Duet is closed.
+
+**A symlink on `ext2`, `ext3` or `ext4` can cost a flush of the whole drive.**
+Without a journal nothing else writes the link itself. Where the kernel lists
+the drive's journal, and no "fast commit" was made since it was mounted, it is
+left out. Elsewhere (no journal, a journal on another drive, fast commits
+switched on and used, Linux before 5.10, a sandbox without `/proc/fs`) every
+symlink still costs a `syncfs`: it waits for what other programs have written
+there as well, has no time limit, and cannot be cancelled. On FAT and NTFS the
+same goes for the flush of a folder.
+
+And when a FAT or exFAT drive is pulled out during a copy or move, a file
+that had just got its final name can be unreadable when the drive comes
+back. The job reports that file as failed and its source is still there.
+Duet removes such a file when the drive still answers; on one that is gone
+it cannot, and the report says a damaged file may be left.
+
+A *rename* on a FAT drive, or a move within one, is not flushed at all:
+pulled out within about half a minute, the file can have its old name, or
+both names. Its content is not lost, but `fsck` is needed before one of
+two such names is deleted. The same goes for NTFS with `ntfs-3g`: a drive
+cut off right after 1,000 such moves had every file under its old name, and
+one cut off while the names are being written can lose some of them. (Copies
+and moves *to* such a drive are flushed: cut off right after "done", all of
+it was there, on Linux 6.6, 6.12 and 6.18.)
+
+**A destination folder swapped for a symlink while the job runs.** Duet
+refuses to follow it, and the file in question is reported as failed. If the
+swap falls between a file getting its name and its flush, Duet cannot tell
+the refusal from a failed drive: every link and every file in a new folder
+that comes after it can then be reported as failed too, with "an earlier
+write to this drive failed", although the drive is fine. Nothing is lost, and
+a move keeps those sources; run the job again.
+
+**Why deferred:** in these cases there is nothing on such a drive
+that could be asked, and it has to fail in the same milliseconds. (Where a
+file has content, it is read back: also on `ext2` and on `ext4` without a
+journal, which an earlier version of this entry said was not possible.)
+Ejecting the drive first (Duet's drive menu, or the desktop's) avoids the
+others.
+
+**To close this out:** for renames within a drive, flush at the end of the
+job where `FileSystem::entry_is_only_a_name` is false. For FUSE and network
+drives: say in the report when a drive could not be asked.
+
+## T-5.1.10: a drive that says it is full, but isn't, can still be waited for
+
+**Found during:** the safety audit, 2026-12-24 (a move to `ntfs3` still
+running two minutes after its device was gone), and CI, 2026-12-25 (ext2 and
+ext4 without a journal, after failed writes).
+
+**Behavior:** a drive in trouble can answer a write with "no space left"
+(`ENOSPC`) while it has plenty. If Duet knows of a failed write there, and the
+drive shows enough free bytes, the step fails and the report says to unmount
+the drive and mount it again. The job still pauses as for a full drive if
+
+- Duet doesn't know of a failure: the "no space" is the first sign, or the
+  drive keeps a journal, which Duet does not list as failed. The notice says
+  that the drive shows free space all the same, but still suggests freeing
+  some;
+- a small ext2 or ext4 drive (one block group, 128 MB or less) has lost its
+  list of used blocks: it shows nothing free then.
+
+The other way round, a drive that only ran out of space while something was
+flushed counts as failed after Duet was restarted, because the journal does not
+say why it was noted: "no space" from it then fails the step if it shows room.
+
+Nothing hangs and nothing is lost: resuming tries again, cancelling ends the
+job with its sources in place.
+
+**Why deferred:** without a known failure it can as well be a quota or a FAT
+top folder that takes no more names, and there waiting is right.
+
+**To close this out:** let the user fail the one step from the notice, or skip
+it, instead of only resuming or cancelling.
 
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 
@@ -590,7 +747,7 @@ are the remaining differences from `cp -a` / `mv`.
 - **A name conflict on a symlink is asked about with less to go on.**
   The existing conflict machinery handles it (skip, overwrite, rename,
   auto-rename, abort all work), but the prompt shows the destination's
-  metadata on both sides, and "overwrite if older" / "if size differs"
+  metadata on both sides, and "overwrite if older" / "if different size"
   decline to overwrite: a link has no content to date or measure. This
   is how the create-symlink command (T-5.2.7) already behaved.
 
@@ -739,8 +896,10 @@ and what is left:
   The folders stay if the job is cancelled. For a single file (or a link) the
   last part of the path is the file's new name instead, unless there is a folder
   of that name or the path ends in `/`; the folders above it are made. The
-  dialog states this rule under the field; it does not look on the disk to say
-  which of the two it will be. What is left:
+  dialog says so under the field ("A new path is a file's new name. End it with
+  / to make a folder."; for a folder and for several items "A missing folder
+  will be created."); it does not look on the disk to say which of the two it
+  will be. What is left:
   - A path that ends in a link that leads nowhere is refused: the link can be to
     a folder on a drive that is away.
   - A new name that differs only in case changes nothing where case does not
@@ -796,9 +955,12 @@ keeps its source. What is left:
   again): entries the job created under a name that differs only in case
   are compared again at the moment of the conflict, and on a backend
   without inode numbers a name that differs only in case is refused
-  outright. An evicted-and-renumbered entry whose name differs in
-  something a case fold does not see (NFC/NFD on vfat, which does not
-  normalise anyway) is the one gap.
+  outright. Dots at the end of a name, which vfat and exFAT drop, count
+  as no difference either. One gap is left: two names that differ in
+  something else (a file really called `LONGFI~1.TXT` next to the
+  `Longfilename.txt` vfat gives that short name), with "overwrite" and the
+  first copy dropped from the kernel's cache in between. The second then
+  replaces the first, whose source a move has removed.
 
   Covered as well: both twins meeting a file of the user's that was
   already there under one of the names, with "overwrite". Before
@@ -855,13 +1017,66 @@ keeps its source. What is left:
   an inode renumbered inside the swap window defeats every check by
   inode number (forced in a test, a move then lost a twin in 9 of 40
   runs), so those filesystems keep the folder turn.
-- **A folder renumbered while a twin holds its replace turn.** The turn
-  is keyed by the destination folder's identity and re-probed once held,
-  but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)
-  inside one twin's check-and-rename, a second twin probing the new number
-  takes a different turn. The folder was just looked up, so it is pinned
-  in the cache for that window; not reproduced. Where the identity cannot
-  be probed at all, the turn is one per mount.
+- **A folder renumbered while a twin holds its replace turn** (fixed). vfat
+  and exFAT can give the destination folder another number inside one
+  twin's check-and-rename. The turn is now also the folder's path, so the
+  second twin waits all the same. Where the identity cannot be probed at
+  all, the turn is one per mount.
+- **Which folder a job works in, on FAT and exFAT.** The kernel gives a
+  folder there another number each time it loads it, and the next stick gets
+  the device number of the one before. When a job starts, a folder with
+  another number counts as the one planned for if it is on the same mount and
+  was made at the same time; from then on its number is kept (an inotify
+  watch, which does not keep the drive from being unmounted). In doubt the
+  job is refused and nothing is changed. What remains:
+  - A stick that was taken out, or only mounted again, since the job was
+    planned is refused, also when it is the same one: a waiting or paused
+    job, "Re-run failed" and a resume. The files have to be copied or moved
+    anew. If the first job was to overwrite, with "Overwrite": "Overwrite if
+    different size" would keep an older file of the same size. If not, only
+    what it left unfinished is to be overwritten; "Overwrite" for all would
+    replace files it had left alone. An interrupted
+    job can be discarded; a partial file it left is then
+    not removed, but named. This goes for jobs in the drive's top folder too.
+    Duet does not look at a drive's own id (volume ID) yet, which could tell.
+  - A job in the journal of an older Duet has no mount recorded and is
+    refused on such a drive, for good. (The same is said of one that was on
+    another kind of drive, if a FAT one is in its place now.)
+  - While the drive stays mounted, a folder in the job's place that is another
+    one is taken for something to put right (the old one renamed, say), and
+    the user is told that the job can be resumed later. If it is the right
+    one with another number and no time of birth, that never comes true, and
+    the job is to be discarded.
+  - Before Linux 6.8 the kernel can give a mount the id of an earlier one.
+    There a folder that has another number when the job starts is always
+    refused (after a wait in the queue with little memory free, say, or on a
+    resume), and a job in a drive's *top* folder does not notice another
+    stick in its place, unless it had already started: a delete, a copy with
+    "overwrite", "Re-run failed" and a resume then act on that other stick
+    (seen on 6.6). Only the drive's volume ID could tell.
+  - A folder without a known time of birth (dated 1980-01-01 by a camera, or
+    `mount -t msdos`) is refused once it has another number at the start.
+  - FAT and exFAT keep that time to 10 ms. Two folders made by one program
+    can share it, and one put in the other's place on the same drive between
+    planning and the start of the job is taken for it.
+  - exFAT sets the time anew when something is renamed in the folder, which
+    every copy into it does (measured on Linux 6.6, 6.12 and 6.18). If the
+    folder also got another number since the job was planned, the job is
+    refused ("the drive does not say whether ...").
+  - On exFAT a folder with the same number on the same mount is taken for the
+    job's whatever its time of birth, which changes by itself there. Another
+    folder can only have that number if the kernel gave it out again.
+  - A job that gets no watch (the user's inotify limit) compares its folders
+    like that for every item, and can stop half way on exFAT.
+- **Drives where every name has its own number and case does not count**
+  (sshfs to such a server). Two items that are one name there are told by the
+  folder's listing: unless both names are in it, the second is refused as
+  "already written by this job". Names the server changes in other ways
+  (Unicode normalisation) are not recognised there. Simulated only.
+- **An archive on a FAT or exFAT drive can be called changed.** The mount
+  table compares the container's inode number, so reading from an archive
+  whose file was loaded anew can fail with "the archive changed since it was
+  opened". Nothing is lost; opening it again helps. Not reproduced.
 - **Replacing a link, symlink or folder removes first.** Overwriting with a
   hard link, a symlink or a folder removes what is there and then creates
   the new entry -- two calls, so another program can create something in
@@ -904,8 +1119,15 @@ keeps its source. What is left:
   file in a tree), and its first conflict identifies each of them once.
 - **Downgrading across this change.** A build from before the `Landed`
   journal record reads a journal holding one followed by further records
-  as corrupt ("not a torn tail") and does not offer it for recovery. Only
-  a downgrade with an interrupted job pending is affected.
+  as corrupt ("not a torn tail") and does not offer it for recovery. The
+  same goes for the records `Withdrawing` and `DriveFailed` (2026-12-25).
+  Where such a record is the last line, that build takes it for a torn one:
+  resuming or discarding the job there cuts it off, and a `DriveFailed` lost
+  that way no longer keeps the sources of later moves.
+  And a build from before 2026-12-25 then lists no interrupted job at all,
+  because one unreadable journal fails its whole check. Finished jobs count
+  as well: their journals are kept. To go back, move
+  `~/.local/state/duet/jobs` away first, once nothing is interrupted.
 
 **To close this out:** show the count in the F5/F6 dialog (plan before
 confirming, or after with a confirm step) and the renamed list in the job
@@ -931,21 +1153,23 @@ the entry used to describe is now only `operations.copy_durability =
   does for `verify_after_copy`. Wiring both needs the dialog to receive
   the loaded settings from the workspace (owner of `copy_move_dialog.rs`'s
   other branch).
-- **Symlinks, hard links, and the metadata a copy applies afterwards,
-  are not flushed on their own.** A `syncfs` flushes them with the next
-  window, and directories created before the copies are always flushed
-  that way, but after the job's last window nothing is: after a power cut
-  a symlink, a preserved hard link or a timestamp applied in the job's
-  last moments can be missing while the journal says it was done. The
-  content of every file is not affected (a hard link's content is its
-  copied first name's). Closing it: park `Symlink`, `Link` and the final
-  `SetMeta`s in the window too, or one closing flush before
-  `JobFinished`.
-- **Without `syncfs`** (a kernel older than 5.8; NFS, FUSE, FAT, NTFS; a
-  remote backend) the window falls back to one `fsync` per file and per
-  directory entry. The directories a copy creates are then not `fsync`'d
-  into their parents -- the same gap the per-file path of a cross-device
-  move has had since T-5.1.5.
+- **The metadata a copy applies afterwards is not flushed on its own:**
+  after a power cut a timestamp or permission applied in the job's last
+  moments can be missing while the journal says it was done. (Links and
+  empty folders are flushed, or reported, at the end of the job since
+  2026-12-24.) Closing it: include the final `SetMeta`s in that flush.
+- **A power cut in the instant between a job's last step and its closing
+  record** can take a link or an empty folder with it, and since every
+  step has its `Completion`, the job is not offered for recovery.
+- **Without `syncfs`** (a kernel older than 5.8; NFS, FUSE, NTFS; a remote
+  backend) the window falls back to one `fsync` per file, per renamed file
+  where the filesystem needs it, and per folder: slower, not weaker. So
+  does a memory stick whose `syncfs` always takes longer than its budget:
+  1,000 small files took 16.6 s instead of about 13 s in the model of one
+  (`docs/perf-baseline.md`).
+- **The flush of a job's links and empty folders** shows as "Finishing…"
+  with the time, not with a count. On a drive without `syncfs` it goes one
+  by one and can take a while; it can be cancelled.
 - **Whose writeback error it is.** `syncfs` reports a writeback error
   once, to whoever asks first, so it is not what decides a file's fate:
   after it, each file is `fdatasync`'d through a descriptor held since it
@@ -1023,8 +1247,14 @@ its last step; the sources stayed. Now:
 - **Killed right after the link**, a file being moved has both names, whole
   under each. Two hard links that were there before the job look exactly the
   same, so neither a resumed job nor "discard" removes one: the resumed job
-  skips the item and reports it. Delete the old name by hand. Killed any
-  later, a resume finds the item done.
+  skips the item and reports it. Delete the old name by hand. The same goes
+  for a file that was being given another name ("Rename automatically"); there
+  the report says that the two are one file. Killed any later, a resume finds
+  the item done.
+- **Killed while a copy that could not be confirmed was being taken back**:
+  what is under the partial name then may be another program's file. Resume
+  and "discard" remove it only if it has the source's content; otherwise it
+  stays, and is reported by name. A damaged copy stays too.
 - **Killed while another program's save was set aside**, that save stays under
   the hidden name. Duet does not rename it back, because a file of that name
   may be anybody's: the resumed job, or the notice after "discard", names it.
@@ -1206,10 +1436,12 @@ or resumed, or if another job wrote it; it describes a file that is not in the t
 
 **Behavior:** every abandoned attempt removes its `.duet-partial-*`
 staging file, and a retry now removes the ones an earlier attempt could
-not. But when a step *fails for good* and the removal of its staging
-file fails too -- the device is gone, not merely slow -- the file stays
-on that device. It is marked (`.duet-partial-*`), never under a real
-name, and holds only a prefix of its source; nothing is lost. But the
+not. A step that fails for good, or is skipped, tries twice, and if the
+file is still there after that the job's report names it. But when the
+device is gone, not merely slow, nobody can say whether it is there, and it
+stays on that device. So does one that an earlier attempt of a step left, if
+the step then succeeds and it still cannot be removed. It is marked (`.duet-partial-*`), never under a real
+name, and holds a copy of its source or the beginning of one; nothing is lost. But the
 job has finished (with an error), so its journal no longer lists the
 file as an orphan and no later recovery pass offers to discard it.
 
@@ -1231,19 +1463,48 @@ target is reported as a skip", was closed on 2026-12-02 with FR-OPS-01:
 the VFS now reports a link's stored text as written, and recovery
 compares that.)
 
-- **One unreadable journal fails the whole startup scan.**
-  `JournalReader::scan` returns an error for a journal with real
-  corruption (not a torn tail, which it tolerates and which
-  `Journal::open` now repairs before appending), and the UI then shows
-  "couldn't check for interrupted operations" without listing the other
-  jobs. T-10.2.1 removed the way the product itself produced such a
-  journal; a journal damaged by something else still has this effect.
-  Closing it means returning per-journal results.
-- **A crash between enqueueing a resumed job and closing the old
-  journal** (a window of microseconds) leaves both the old and the new
-  job listed as interrupted at the next start. Resuming both is safe --
-  the second finds the first's work done or collides with it and
-  reports skips -- but confusing.
+- **An unreadable journal is reported at every start.** Until 2026-12-25
+  one of them failed the whole check, and no interrupted job was listed.
+  Now the others are, and a notice names the file
+  (`JournalReader::scan_each`). It is left as it is, not taken for finished,
+  and nobody can resume it, so the notice comes back until the file is moved
+  away. A newer version's journal, with records this one does not know, is
+  treated the same way. Duet made such files itself: until 2026-12-25 every
+  session numbered its jobs from 0, and wrote a second job into the journal
+  of an earlier session's that had the same number.
+- **A crash between the start of a resumed job and closing the old
+  journal** (a moment) left both listed as interrupted at the next start,
+  and resuming both was not safe with "overwrite": a file changed between the
+  two was replaced (21 of 1,491 rounds of an audit). Since 2026-12-25 the new
+  job's journal names the old job, and only the new one is offered. Journals
+  from before do not have that name: of two such jobs, resume only the newer
+  one and discard the other. The same after going back to an older Duet, which
+  does not look at the name and offers a job left out here again.
+
+- **Two Duets at once: an older one, or a filesystem without locks.** Since
+  2026-12-25 a journal is locked while its job runs or is resumed, so that a
+  second Duet neither offers the job nor touches the journal. An older Duet
+  does not know the lock: started beside a newer one it still offers a running
+  job as interrupted, and resuming or discarding it there can damage that
+  job's journal and do the work twice. Where the folder with the journals
+  (`~/.local/state/duet`) is on a filesystem that has no locks, two Duets are
+  not kept apart at all, as before; the log says so. The same for a home
+  folder used from two computers through a network filesystem whose locks are
+  only local (`nolock`).
+- **A second Duet does not say that it left a job out**: a job another Duet
+  runs or resumes is not in its list, and not mentioned.
+- **One damaged journal can keep earlier interrupted jobs from being resumed or
+  discarded.** If its first record cannot be read, it can be of a job that
+  already goes on with any job that has a lower number (the name of a journal
+  is its job's number), and doing the work twice is worse. So a damaged journal
+  that is newer than the interrupted job still blocks it, and so does one whose
+  name is not a number; an older one does not. A job that goes on with another
+  has the higher number since this was introduced; one resumed by a development
+  build from between pull request 149 and then can have a lower one, if the
+  clock had been set back, and is then not recognised if its journal is damaged
+  too. The message names the file; if no other Duet is in use (a newer one may be
+  able to read it, and resume the job there), it can be moved out of the folder
+  with the journals, and the others can be resumed.
 
 ## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
 
@@ -1263,12 +1524,19 @@ interrupted job had begun or finished
   again.
 - **After a reboot some jobs cannot be resumed.** If the drive got another
   device number, its folder is recognised by inode number and time of
-  birth. A journal from before 2026-12-24, a filesystem that keeps no birth
-  times, and the root folder of a FAT drive give nothing to recognise it
-  by: the resume is refused, nothing is changed, and the job stays in the
-  list until the drive has its old number again or the job is discarded
-  (the files are then copied or moved anew). If the job left a partial file
-  there, discarding it is refused as well, and it is offered at every start.
+  birth. A journal from before 2026-12-24 and a filesystem that keeps no
+  birth times give nothing to recognise it by: the resume is refused,
+  nothing is changed, and the job stays in the list until the drive has its
+  old number again or the job is discarded (the files are then copied or
+  moved anew). On FAT and exFAT waiting does not help: see "Which folder a
+  job works in, on FAT and exFAT". Discarding it does not touch
+  what is in that folder: it names the partial file that may be left there.
+- **Another drive can be taken for the right one** (not on FAT and exFAT from
+  Linux 6.8 on, where the mount decides): one mounted at the same path that
+  got the same device number, when the job wrote into its root folder (whose
+  inode number is the same on every drive of a kind). A
+  resumed move then puts the remaining files on that drive, without an
+  error; none is lost.
 - **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs
   rollback or a block-level clone at the same path can look like the same
   folder. A move compares every source with its copy before removing it, so
@@ -1812,11 +2080,16 @@ does not do:
   mount is gone), the panel keeps the listing, says the folder can't be
   reached, and stops following it until it navigates. This case has no
   automated test.
-- **Names that are not valid UTF-8** are compared as the listing stores
-  them (with invalid bytes replaced), so two names in one directory that
-  differ only in invalid bytes are one name to live refresh: selecting
-  one and refreshing may select both, and a computed size may land on
-  either.
+- **Names that are not valid UTF-8** are listed with U+FFFD for the
+  invalid bytes, and marked as such, so none is taken for a file that is
+  really called that. Two of them that look the same are one name to a
+  refresh: marking one may mark both, a computed size may land on either,
+  and the cursor may move to the other. No command that needs the file
+  works on either of them (Duet says why). Enter on such a search result leaves the cursor on no
+  file when several look the same.
+- **A folder whose path is not valid UTF-8** can't be added to the
+  hotlist or copied or inserted as text, and while a tab is on one, the
+  session (all tabs of both panels) is not saved.
 - **Not refreshed live:** the Tree view's own directory tree, a fed search
   listing (it is not the directory's listing; F2 re-stats its entries),
   and hidden tabs (each compares what it shows with the disk when shown
@@ -2110,8 +2383,10 @@ size, modification time, ctime, device and inode are the same.
   without looking at it a rewrite that puts the old modification time back
   would go unnoticed and members would return the wrong bytes. The error
   is `Retryable` ("the archive changed since it was opened"); opening the
-  archive again reads its index anew. A job reading from the archive at
-  that moment fails for the members it has not opened yet.
+  archive again reads its index anew. A job that is pinned to the archive
+  (`Vfs::pin`, T-6.1.10) gets a final error instead, for the members it is
+  reading and all that follow; started again, it reads the archive as it is
+  then, also if a panel still shows the old one.
 - **A rewrite in place at the same size within one tick of the
   filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
   second or two on filesystems with coarse timestamps). So does one that
@@ -2121,14 +2396,37 @@ size, modification time, ctime, device and inode are the same.
   again after: a `chmod` in a tight loop, `cp -a` still setting extended
   attributes, or two archives exchanged in a loop, at both of those moments,
   makes it look so for as long as the archive stays open.)
-- **A folder on the way to the archive, or a symlink it was opened through,
-  that is swapped for another and back while a member is being opened goes
-  unnoticed**, and the member's bytes
-  then come from the other archive. The file is compared before and after
-  each open, which catches the archive itself being replaced or swapped
-  there and back, but both looks go by the path, and moving a folder or
-  a symlink does not touch the ctime of the file it leads to. Closing this needs handles that
-  can say which file they are of, a change to `AsyncReadSeek`.
+- **On a remote drive, a folder on the way to the archive that is swapped
+  for another and back while a member is being opened goes unnoticed**, and
+  the member's bytes then come from the other archive: only the path can be
+  looked at there, before and after the open. On local drives the opened
+  file itself is compared (T-6.1.10).
+- **On FAT a rewrite in place that puts the modification time back goes
+  unnoticed**, by a job at a member's end too: FAT keeps one time for both,
+  so nothing tells the old version from the new (exFAT is the same once the
+  drive was mounted again, and so is sshfs). A job that is resumed compares
+  each member's size and time there (`ContainerStamp::compare`).
+- **Writes through a memory mapping made before the archive was opened can go
+  unnoticed**: the kernel moves the times when a page is written to for the
+  first time, not for each write after that. A job can then copy a member
+  that is part old and part new. Few programs change archives that way.
+- **On NFS and SMB another computer's rewrite may be seen late.** A job asks
+  the server anew at each member's end (`FileSystem::stat_fresh`), but what
+  the server says of a file somebody is still writing can be some seconds
+  old, and a panel's check goes by what this computer remembers. (From the
+  documentation of the kernel; not tried with a server.)
+- **An archive that is written to while it is opened from a copy** (remote
+  drives, an archive inside a compressed one) fails to open: "open it again
+  once nothing writes to it". A remote file that shows another modification
+  time at every look can be browsed, but no job reads from it; it has to be
+  copied to this computer first.
+- **A drive cannot be ejected while a job copies out of an archive on it**,
+  also while the job is paused: it keeps the archive open. (From the step on
+  in which F5 copies out of archives, T-6.1.10.)
+- **A member that is being read in a panel or the viewer when its archive is
+  rewritten in place can show bytes of both versions**, unless the format's
+  own checksum notices. A job looks at the archive again at each member's
+  end (`Vfs::pinned`) and fails instead.
 - **The table of contents of a very large archive is not kept once it is
   closed**, so entering it again reads it again. Closed archives' indexes
   share 256 MiB (`MountTableConfig::index_cache_bytes`, by estimate), which

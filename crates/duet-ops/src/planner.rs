@@ -209,44 +209,43 @@ pub(crate) async fn refuse_same_file(
     source_meta: &Metadata,
     dest: &VPath,
 ) -> Result<(), PlannerError> {
-    let Ok(dest_meta) = fs.stat(dest, false).await else {
-        return Ok(());
-    };
-    match same_inode(source_meta, &dest_meta) {
-        Some(false) => return Ok(()),
-        Some(true) => {}
-        None => {
-            if source.mount() != dest.mount() {
-                return Ok(());
-            }
-            let folders = source.parent().zip(dest.parent());
-            let is_one = folders.and_then(|(a, b)| duet_vfs::local::same_folder(&a, &b));
-            let is_one_name = source.inner().file_name() == dest.inner().file_name();
-            match is_one {
-                Some(false) => return Ok(()),
-                Some(true) if is_one_name => {}
-                Some(true)
-                    if is_listed(fs, source).await == Some(true)
-                        && is_listed(fs, dest).await == Some(true) =>
-                {
-                    return Ok(());
-                }
-                _ => {
-                    let message = format!(
-                        "this drive does not number its files, so it cannot be told whether \
-                         {source} is the same file; nothing was done. Remove or rename one of \
-                         the two first"
-                    );
-                    let e = VfsError::new(ErrorKind::Fatal, message).with_path(dest.clone());
-                    return Err(PlannerError::Vfs(Box::new(e)));
-                }
-            }
-        }
-    }
-    Err(PlannerError::SameFile {
+    let same_file = || PlannerError::SameFile {
         source: Box::new(source.clone()),
         dest: Box::new(dest.clone()),
-    })
+    };
+    let (dev, mut ino) = (source_meta.dev, source_meta.ino);
+    for _ in 0..SAME_FILE_TRIES {
+        let Ok(dest_meta) = fs.stat(dest, false).await else {
+            return Ok(());
+        };
+        match same_inode((dev, ino), (dest_meta.dev, dest_meta.ino)) {
+            Some(false) if dev != dest_meta.dev => return Ok(()),
+            Some(false) => {}
+            Some(true) => return Err(same_file()),
+            None => return without_numbers(fs, source, dest, same_file).await,
+        }
+        // FAT and exFAT give an entry another number when it is loaded
+        // again, which can happen between the two answers. Two numbers are
+        // two entries only if the first is still what it was.
+        let now = match fs.entry_identity(source).await {
+            Ok(id) => id.ino,
+            // Gone since it was listed: the job reports it, like any other
+            // item that is, and the rest goes on.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(PlannerError::Vfs(e)),
+        };
+        if now == ino {
+            return Ok(());
+        }
+        ino = now;
+    }
+    Err(PlannerError::Vfs(Box::new(
+        VfsError::new(
+            ErrorKind::Retryable,
+            "the drive did not say whether this is the same file as the one it would replace",
+        )
+        .with_path(source.clone()),
+    )))
 }
 
 /// Whether `path` is in its folder written exactly so. `None`: the folder cannot
@@ -273,22 +272,92 @@ async fn is_only_respelled(
     if old == new || old.to_lowercase() != new.to_lowercase() {
         return false;
     }
-    let Ok(dest_meta) = fs.stat(dest, false).await else {
-        return false;
-    };
     let folders = source.parent().zip(dest.parent());
-    same_inode(source_meta, &dest_meta) != Some(false)
+    !is_another(fs, (source, source_meta), dest, false).await
         && folders.and_then(|(a, b)| duet_vfs::local::same_folder(&a, &b)) == Some(true)
         && is_listed(fs, source).await == Some(true)
         && is_listed(fs, dest).await == Some(false)
 }
 
-/// Whether `a` and `b` describe the same inode. `None`: a number is missing
-/// (some FUSE drivers, a backend that reports none), and nothing says that
-/// they do not.
-pub(crate) fn same_inode(a: &Metadata, b: &Metadata) -> Option<bool> {
+/// How often [`refuse_same_file`] asks again because the source's number
+/// changed while it compared.
+const SAME_FILE_TRIES: usize = 16;
+
+/// [`refuse_same_file`] where a number is missing: the folders decide.
+async fn without_numbers(
+    fs: &dyn FileSystem,
+    source: &VPath,
+    dest: &VPath,
+    same_file: impl Fn() -> PlannerError,
+) -> Result<(), PlannerError> {
+    if source.mount() != dest.mount() {
+        return Ok(());
+    }
+    let folders = source.parent().zip(dest.parent());
+    match folders.and_then(|(a, b)| duet_vfs::local::same_folder(&a, &b)) {
+        Some(false) => Ok(()),
+        Some(true) if source.inner().file_name() == dest.inner().file_name() => Err(same_file()),
+        Some(true)
+            if is_listed(fs, source).await == Some(true)
+                && is_listed(fs, dest).await == Some(true) =>
+        {
+            Ok(())
+        }
+        _ => {
+            let message = format!(
+                "this drive does not number its files, so it cannot be told whether {source} is \
+                 the same file; nothing was done. Remove or rename one of the two first"
+            );
+            let e = VfsError::new(ErrorKind::Fatal, message).with_path(dest.clone());
+            Err(PlannerError::Vfs(Box::new(e)))
+        }
+    }
+}
+
+/// Whether what is at `b` is certainly not `a`, which looked like `a_meta` a
+/// moment ago, or is not there. `follow`: what a link leads to. As in
+/// [`refuse_same_file`] two numbers count only if `a` still has its own.
+pub(crate) async fn is_another(
+    fs: &dyn FileSystem,
+    (a, a_meta): (&VPath, &Metadata),
+    b: &VPath,
+    follow: bool,
+) -> bool {
+    let (dev, mut ino) = numbers(a_meta);
+    for _ in 0..SAME_FILE_TRIES {
+        let Ok(there) = fs.stat(b, follow).await else {
+            return true;
+        };
+        if same_inode((dev, ino), numbers(&there)) != Some(false) {
+            return false;
+        }
+        if dev != there.dev {
+            return true;
+        }
+        let Ok(now) = fs.stat(a, follow).await else {
+            return false;
+        };
+        if now.ino == ino {
+            return true;
+        }
+        ino = now.ino;
+    }
+    false
+}
+
+pub(crate) fn numbers(meta: &Metadata) -> (Option<u64>, Option<u64>) {
+    (meta.dev, meta.ino)
+}
+
+/// Whether two entries, given as device and number, are the same inode.
+/// `None`: a number is missing (some FUSE drivers, a backend that reports
+/// none), and nothing says that they are not.
+pub(crate) fn same_inode(
+    a: (Option<u64>, Option<u64>),
+    b: (Option<u64>, Option<u64>),
+) -> Option<bool> {
     let same = |a: Option<u64>, b: Option<u64>| Some(a? == b?);
-    match (same(a.dev, b.dev), same(a.ino, b.ino)) {
+    match (same(a.0, b.0), same(a.1, b.1)) {
         (Some(false), _) => Some(false),
         (Some(true), same_number) => same_number,
         (None, _) => None,
@@ -955,6 +1024,21 @@ pub(crate) mod tests {
             .status()
             .expect("mkfifo must be runnable");
         assert!(status.success(), "mkfifo {} failed", path.display());
+    }
+
+    /// A source removed while the job was being planned: that item fails
+    /// when its turn comes, and the others are planned.
+    #[tokio::test]
+    async fn a_source_gone_meanwhile_does_not_stop_the_plan() {
+        let dir = TempDir::new().unwrap();
+        let at = |name: &str| vpath_for(&dir).join(name).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let a = LocalFs.stat(&at("a"), false).await.unwrap();
+        std::fs::remove_file(dir.path().join("a")).unwrap();
+        let refused = refuse_same_file(&LocalFs, &at("a"), &a, &at("b")).await;
+        assert!(refused.is_ok(), "{refused:?}");
     }
 
     #[tokio::test]

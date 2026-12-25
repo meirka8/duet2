@@ -45,6 +45,16 @@ impl Running {
         kind: JobKind,
         plan: Plan,
     ) -> Result<Running, String> {
+        Running::start_on(Arc::new(LocalFs), state_dir, job_id, kind, plan)
+    }
+
+    pub fn start_on(
+        fs: Arc<dyn FileSystem>,
+        state_dir: &Path,
+        job_id: u64,
+        kind: JobKind,
+        plan: Plan,
+    ) -> Result<Running, String> {
         let journal = Journal::open(JobId(job_id), state_dir).map_err(|e| e.to_string())?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -53,7 +63,6 @@ impl Running {
             .unwrap();
         let control = ExecutionControl::new();
         let (tx, events) = tokio::sync::mpsc::unbounded_channel();
-        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let handle = runtime.spawn(execute(
             fs,
             JobId(job_id),
@@ -201,8 +210,8 @@ pub mod cases {
     use std::path::Path;
 
     use duet_ops::{
-        CancelToken, JobKind, JobOutcome, JournalReader, Plan, PlanOptions, Step, plan_copy,
-        plan_move,
+        CancelToken, ConflictPolicy, JobKind, JobOutcome, JournalReader, Plan, PlanOptions, Step,
+        plan_copy, plan_move,
     };
     use duet_types::ErrorKind;
     use duet_vfs::LocalFs;
@@ -352,6 +361,68 @@ pub mod cases {
         assert_eq!(reports[0].last_outcome, Some(JobOutcome::Cancelled));
     }
 
+    /// A copy that replaces files of the user on a filesystem that fills up,
+    /// cancelled at the pause, at once or later: each of them is as it was or
+    /// replaced as a whole, no other has half a file, and no scratch file stays.
+    /// By the kernel's copy, and through a buffer.
+    pub fn copy_over_files_on_a_full_filesystem_then_cancel(small: &Path) {
+        let (mut kept, mut replaced) = (0, 0);
+        for backend in [Backend::Local, Backend::Buffered] {
+            for leave_free in [100 * 1024, 700 * 1024, 1_600 * 1024, 2_500 * 1024] {
+                for at_once in [true, false] {
+                    let context = format!("{backend:?} {leave_free} at once: {at_once}");
+                    let world = World::new();
+                    let src = world.root.join("src");
+                    six_files(&src);
+                    let dst = small.join("dst");
+                    let there = |i: u64| dst.join(format!("src/f{i}.bin"));
+                    let old = |i: u64| pattern(90 + i, 5000);
+                    for i in [0, 2, 4] {
+                        write_file(&there(i), &old(i));
+                    }
+                    let options = PlanOptions {
+                        default_conflict: ConflictPolicy::Overwrite,
+                        ..PlanOptions::default()
+                    };
+                    let (sources, into) = ([vp(&src)], vp(&dst));
+                    let cancel = CancelToken::new();
+                    let plan = plan_copy(&LocalFs, &sources, &into, options, &cancel);
+                    let plan = block_on(plan).unwrap();
+                    let ballast = fill_leaving(small, leave_free);
+                    let (fs, kind) = (backend.fs(), JobKind::Copy);
+                    let mut job = Running::start_on(fs, &world.state, JOB, kind, plan).unwrap();
+                    if at_once {
+                        assert!(job.paused_for_space_or_finished(), "{context}: enough room");
+                    } else {
+                        job.wait_until_paused_for_space();
+                    }
+                    job.control.cancel();
+                    let report = job.finish();
+                    assert!(report.errors.is_empty(), "{context}: {report:?}");
+
+                    for i in 0..6 {
+                        let now = std::fs::read(there(i)).ok();
+                        let had = (i % 2 == 0).then(|| old(i));
+                        if now == had {
+                            kept += 1;
+                        } else {
+                            let new = std::fs::read(src.join(format!("f{i}.bin"))).unwrap();
+                            assert!(now == Some(new), "{context}: file {i} is neither");
+                            replaced += 1;
+                        }
+                    }
+                    let partials = Tree::capture(std::slice::from_ref(&dst)).partials();
+                    assert!(partials.is_empty(), "{context}: {partials:?}");
+                    let reports = JournalReader::scan(&world.state).unwrap();
+                    assert_eq!(reports[0].last_outcome, Some(JobOutcome::Cancelled));
+                    std::fs::remove_file(&ballast).unwrap();
+                    std::fs::remove_dir_all(&dst).unwrap();
+                }
+            }
+        }
+        assert!(kept > 10 && replaced > 10, "{kept} {replaced}");
+    }
+
     /// The journal's own filesystem is full before the job starts: the job
     /// must fail up front and touch nothing, not run unjournaled.
     pub fn journal_on_full_filesystem_touches_nothing(small: &Path) {
@@ -491,6 +562,9 @@ pub fn run_case(case: &str, small: &Path) {
         "journal_filling_up_mid_job_stops_cleanly_and_resumes" => {
             cases::journal_filling_up_mid_job_stops_cleanly_and_resumes(small)
         }
+        "copy_over_files_on_a_full_filesystem_then_cancel" => {
+            cases::copy_over_files_on_a_full_filesystem_then_cancel(small)
+        }
         "a_file_goes_to_its_own_drives_trash_and_back" => crate::drive_trash::own_trash(small),
         "a_link_goes_to_the_trash_of_the_drive_it_is_on" => {
             crate::linked_folder::trashes_a_link(small)
@@ -503,6 +577,9 @@ pub fn run_case(case: &str, small: &Path) {
         }
         "a_folder_is_not_carried_into_itself_through_another_mount" => {
             crate::destinations::into_itself_through_another_mount(small)
+        }
+        "a_drive_that_vanishes_under_a_call_of_a_move_loses_nothing" => {
+            crate::unmount::vanishes(small)
         }
         other => panic!("unknown case {other:?}"),
     }
@@ -555,6 +632,11 @@ pub fn in_namespace(case: &str) {
 #[test]
 fn copy_onto_a_full_filesystem_pauses_then_completes_when_space_is_freed() {
     in_namespace("copy_pauses_then_completes");
+}
+
+#[test]
+fn a_copy_over_files_on_a_full_filesystem_then_cancelled_keeps_or_replaces_each() {
+    in_namespace("copy_over_files_on_a_full_filesystem_then_cancel");
 }
 
 #[test]

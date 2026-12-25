@@ -41,6 +41,10 @@
 //!   outside the tree changes.
 //! - [`unmount`] -- a drive unmounted under a job: the device guard stops
 //!   it, and nothing lands on the filesystem underneath the mount point.
+//! - [`drives`] -- a drive without a journal that failed a write once, or was
+//!   mounted again since the job began: copies are made, sources stay.
+//! - [`journal_lock`] -- two Duets: one writes to a journal, and an
+//!   interrupted job is gone on with once.
 //! - [`linked_folder`] -- moves into and trashing from folders reached
 //!   through a symbolic link, to the same and to another drive.
 //! - [`destinations`] -- a folder that would go into itself, a destination
@@ -55,10 +59,12 @@ mod checklist;
 mod conflicts;
 mod destinations;
 mod drive_trash;
+mod drives;
 mod enospc;
 mod faults;
 mod foreign;
 mod harness;
+mod journal_lock;
 mod linked_folder;
 mod model;
 mod new_name;

@@ -11,20 +11,20 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver,
-    ControlState, ExecutionControl, JobEvent, JobId, JobKind, JobOutcome, JobReport, Journal, Plan,
-    PlanOptions, RecoveryReport, Step, execute, plan_copy, plan_from_report, plan_move,
-    prepare_resume,
+    ControlState, ExecutionControl, JobEvent, JobId, JobKind, JobOutcome, JobReport, Journal,
+    JournalRecord, Plan, PlanOptions, RecoveryReport, Step, execute, plan_copy, plan_from_report,
+    plan_move, prepare_resume,
 };
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
-    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    LocalFs, Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
+    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DeviceIdentity, DirEntry,
+    FileSystem, ListOpts, LocalFs, Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
 };
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
@@ -42,6 +42,60 @@ pub enum Driver {
     /// Knows of no name that was made elsewhere since, and says a folder was
     /// made that is there already (rclone).
     Remembers,
+}
+
+/// The two storages are drives without a journal, and one fails calls about
+/// marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Drives {
+    driver: Driver,
+    /// The mount ids are made of it: another one after a remount.
+    mounted: u64,
+    /// The mount, by its letter.
+    fails_in: char,
+    /// The first call that fails (from 1; 0: none), and how many do.
+    from: usize,
+    times: usize,
+}
+
+impl Drives {
+    /// Drives nothing in this process knows of yet.
+    fn new(driver: Driver) -> Drives {
+        static MOUNTED: AtomicU64 = AtomicU64::new(1);
+        Drives {
+            driver,
+            mounted: MOUNTED.fetch_add(1, Ordering::SeqCst),
+            fails_in: 'b',
+            from: 0,
+            times: 0,
+        }
+    }
+
+    fn healthy(self) -> Drives {
+        Drives { from: 0, ..self }
+    }
+
+    fn mounted_again(self) -> Drives {
+        Drives {
+            mounted: Drives::new(self.driver).mounted,
+            ..self.healthy()
+        }
+    }
+
+    /// (Unique ids, as Linux gives them out since 6.8.)
+    fn mount_id(self, mount: char) -> u64 {
+        (1 << 32) + self.mounted * 2 + u64::from(mount == 'b')
+    }
+}
+
+/// `a` or `b`. (`World::root` is a folder named `world`.)
+fn mount_of(p: &VPath) -> Option<char> {
+    let mut names = p.inner().components().skip_while(|name| *name != "world");
+    match names.nth(1) {
+        Some("a") => Some('a'),
+        Some("b") => Some('b'),
+        _ => None,
+    }
 }
 
 const BOTH: [Driver; 2] = [Driver::Asks, Driver::Remembers];
@@ -82,6 +136,11 @@ pub struct TwoMounts {
     marks: Mutex<Vec<String>>,
     /// Called at each, before it does anything, with how many there were.
     at_mark: Option<Box<dyn Fn(usize) + Send + Sync>>,
+    /// Without: one with a journal, that never fails.
+    drives: Option<Drives>,
+    /// Calls about marks in the mount that fails, and how many of them did.
+    asked: AtomicUsize,
+    failed: AtomicUsize,
 }
 
 impl TwoMounts {
@@ -126,7 +185,37 @@ impl TwoMounts {
             loses_answer: None,
             marks: Mutex::default(),
             at_mark: None,
+            drives: None,
+            asked: AtomicUsize::new(0),
+            failed: AtomicUsize::new(0),
         }
+    }
+
+    pub fn on_drives(drives: Drives) -> TwoMounts {
+        TwoMounts {
+            drives: Some(drives),
+            ..TwoMounts::of_two(drives.driver)
+        }
+    }
+
+    /// Whether a call that writes fails at `p`, whether that is there or not: a
+    /// connection can break before the drive has looked.
+    fn may_fail(&self, p: &VPath) -> VfsResult<()> {
+        let Some(drives) = self.drives.filter(|drives| {
+            drives.from > 0
+                && mount_of(p) == Some(drives.fails_in)
+                && p.inner().as_str().contains("-duet-one-folder")
+        }) else {
+            return Ok(());
+        };
+        let nth = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        if nth < drives.from || nth - drives.from >= drives.times {
+            return Ok(());
+        }
+        self.at(p); // (Can hang before.)
+        self.failed.fetch_add(1, Ordering::SeqCst);
+        let eio = std::io::Error::from_raw_os_error(5);
+        Err(Box::new(VfsError::from_io(eio).with_path(p.clone())))
     }
 
     fn at(&self, p: &VPath) -> VPath {
@@ -279,6 +368,7 @@ impl FileSystem for TwoMounts {
         LocalFs.open_write(&self.at(p), o).await
     }
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
+        self.may_fail(p)?;
         let path = Path::new(p.inner().as_str());
         let hidden = self.hides(p);
         if self.no_mkdir.as_deref() == path.parent()
@@ -303,6 +393,7 @@ impl FileSystem for TwoMounts {
         Ok(())
     }
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
+        self.may_fail(p)?;
         LocalFs.remove(&self.look_up(p)?, kind).await?;
         self.with_names(p, |names, name| names.remove(name));
         Ok(())
@@ -337,6 +428,16 @@ impl FileSystem for TwoMounts {
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
         LocalFs.sync(&self.at(p)).await
+    }
+    /// (Else a resume would leave every source because of the drive: here only
+    /// the two mounts are to be a reason.)
+    async fn journal_is_certain(&self, _: &VPath) -> bool {
+        self.drives.is_none()
+    }
+    async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
+        let dev = self.stat(p, true).await?.dev;
+        let mount_id = self.drives.zip(mount_of(p)).map(|(d, m)| d.mount_id(m));
+        Ok(DeviceIdentity { dev, mount_id })
     }
 }
 
@@ -630,7 +731,9 @@ fn a_move_between_two_folders_is_not_stopped() {
             assert_eq!(tree(&a), BTreeMap::new(), "{driver:?}");
             assert_eq!(tree(&b), before, "{driver:?}");
             let marks = fs.marks.lock().unwrap();
-            assert_eq!(marks.len(), 8, "{driver:?} {files}: {marks:#?}");
+            // (Two of them ask which drive the inner folder is made on, and
+            // removed from: `drives::Watched`.)
+            assert_eq!(marks.len(), 10, "{driver:?} {files}: {marks:#?}");
         }
     }
 }
@@ -1407,7 +1510,12 @@ fn a_drive_that_hangs_does_not_hold_a_cancelled_job() {
         let mut before = tree(&world.root);
         before.retain(|path, _| !path.to_string_lossy().contains("-duet-one-folder"));
         assert_eq!(before.len(), 60 * 2 + 2, "{hangs_at}");
+        // The journal is not kept by what waits.
+        let scanned = duet_ops::JournalReader::scan_each(&world.state).unwrap();
+        let opened = Journal::open(JobId(JOB), &world.state).map(drop);
         answers.store(true, Ordering::SeqCst);
+        assert!(scanned.running.is_empty(), "{:?}", scanned.running);
+        opened.unwrap();
         wait_for(&world, &before, &hangs_at.to_string());
     }
 }
@@ -1584,6 +1692,257 @@ pub fn killed_at(failpoint: &str, in_source: bool) {
     }
 }
 
+/// A file and a folder in `a`, to be moved to `b`, on `drives`.
+fn on_drives(one_storage: bool, drives: Drives) -> (World, TwoMounts, Plan) {
+    let world = World::new();
+    let (a, b) = (world.root.join("a"), world.root.join("b"));
+    fill(&a);
+    std::fs::create_dir(&b).unwrap();
+    let fs = TwoMounts {
+        drives: Some(drives),
+        ..TwoMounts::new(&world.root, one_storage, drives.driver)
+    };
+    let options = options(ConflictPolicy::Overwrite, false);
+    let plan = plan(&fs, JobKind::Move, &[a.join("f"), a.join("d")], &b, options);
+    // (Planning asks as well, but writes nothing.)
+    fs.asked.store(0, Ordering::SeqCst);
+    (world, fs, plan)
+}
+
+/// Another move to `drives`: whether it left all of its sources there, or
+/// removed them all.
+#[track_caller]
+fn leaves_its_sources(drives: Drives, context: &str) -> bool {
+    let (world, fs, plan) = on_drives(false, drives);
+    let a = world.root.join("a");
+    let before = tree(&a);
+    let report = run_job(Arc::new(fs), &world.state, JOB, JobKind::Move, plan, 4);
+    let left = tree(&a);
+    assert!(
+        left == before || left.is_empty(),
+        "{context}: {left:?} {report:?}"
+    );
+    !left.is_empty()
+}
+
+fn is_no_mark(path: &Path) -> bool {
+    !path.to_string_lossy().contains("-duet-one-folder")
+}
+
+/// The mounts that `job`'s journal says have failed.
+fn failed_in_the_journal(world: &World, job: u64) -> Vec<duet_ops::Mount> {
+    let records = crate::model::read_journal(&world.state, job).into_iter();
+    let mounts = records.filter_map(|record| match record {
+        JournalRecord::DriveFailed { mount } => Some(mount),
+        _ => None,
+    });
+    mounts.collect()
+}
+
+/// Any of the calls that make and remove marks fails, once, a few times or from
+/// then on: a drive that failed is in the journal under its own name, never as
+/// one that could be any, and only that one is not trusted, by this job and the
+/// next ones, until it is mounted again.
+#[test]
+fn a_mark_that_fails_is_a_failure_of_its_drive_alone() {
+    let counted = std::thread::scope(|threads| {
+        let mut running = Vec::new();
+        for driver in BOTH {
+            for one_storage in [true, false] {
+                for fails_in in ['a', 'b'] {
+                    let run = move || marks_fail(driver, one_storage, fails_in);
+                    running.push(threads.spawn(run));
+                }
+            }
+        }
+        running
+            .into_iter()
+            .map(|run| run.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let kept: usize = counted.iter().map(|(kept, _)| kept).sum();
+    let moved: usize = counted.iter().map(|(_, moved)| moved).sum();
+    assert!(kept >= 12 && moved >= 12, "{kept} {moved}");
+}
+
+/// How many times the sources were kept, and how many times moved.
+fn marks_fail(driver: Driver, one_storage: bool, fails_in: char) -> (usize, usize) {
+    let mut counted = (0, 0);
+    for from in 1..=8 {
+        for times in [1, usize::MAX] {
+            let drives = Drives {
+                fails_in,
+                from,
+                times,
+                ..Drives::new(driver)
+            };
+            let context = format!("{drives:?}, one storage: {one_storage}");
+            let (world, fs, plan) = on_drives(one_storage, drives);
+            let (a, b) = (world.root.join("a"), world.root.join("b"));
+            let before = tree(&a);
+            let fs = Arc::new(fs);
+            let on = Arc::clone(&fs);
+            let report = run_job(on, &world.state, JOB, JobKind::Move, plan, 4);
+            let mut left = tree(&a);
+            left.retain(|path, _| is_no_mark(path));
+            let failed = fs.failed.load(Ordering::SeqCst) > 0;
+            let ids: Vec<u64> = failed_in_the_journal(&world, JOB)
+                .into_iter()
+                .flat_map(|mount| {
+                    assert!(mount.dev.is_some(), "{context}: any drive");
+                    mount.ids
+                })
+                .collect();
+            let its_own = failed.then(|| drives.mount_id(fails_in));
+            assert_eq!(ids, Vec::from_iter(its_own), "{context}: {report:?}");
+            if one_storage {
+                assert_eq!(left, before, "{context}: {report:?}");
+                continue;
+            }
+            let from_a = |path: &Path| b.join(path.strip_prefix(&a).unwrap());
+            for (path, content) in &before {
+                let there = tree(&b).remove(&from_a(path));
+                let is_somewhere = left.contains_key(path) || there.is_some();
+                assert!(is_somewhere, "{context}: {path:?} {content}");
+            }
+            let next = leaves_its_sources(drives.healthy(), &context);
+            if failed && fails_in == 'b' {
+                assert_eq!(left, before, "{context}: {report:?}");
+                assert!(next, "{context}: the next job removed its sources");
+                let again = drives.mounted_again();
+                assert!(!leaves_its_sources(again, &context), "{context}");
+                counted.0 += 1;
+            } else {
+                assert!(!next, "{context}: a drive that is well is not trusted");
+                counted.1 += 1;
+            }
+        }
+    }
+    counted
+}
+
+/// Killed at a mark, or while a failure at one is written to the journal, and
+/// resumed on the same mounts, which answer again, or on new ones.
+#[test]
+fn a_job_killed_at_a_failing_mark_loses_nothing() {
+    for driver in BOTH {
+        for (point, from, times, is_known) in [
+            ("one_folder.marked", 0, 0, false),
+            ("one_folder.marked", 1, 1, true),
+            ("one_folder.marked_source", 2, 1, true),
+            ("journal.drive_failed.before_write", 1, 1, false),
+            ("journal.drive_failed.before_write", 3, usize::MAX, false),
+            ("journal.drive_failed.after_fsync", 1, 1, true),
+            ("journal.drive_failed.after_fsync", 3, usize::MAX, true),
+        ] {
+            for remounted in [false, true] {
+                let drives = Drives {
+                    from,
+                    times,
+                    ..Drives::new(driver)
+                };
+                let context = format!("{point} {drives:?}, mounted again: {remounted}");
+                let (world, _, plan) = on_drives(false, drives.healthy());
+                let (a, b) = (world.root.join("a"), world.root.join("b"));
+                let before = tree(&a);
+                let spec = ChildSpec {
+                    plan,
+                    kind: JobKind::Move,
+                    job_id: JOB,
+                    state_dir: world.state.clone(),
+                    concurrency: 4,
+                    backend: Backend::FailingMounts(drives),
+                    linger: false,
+                };
+                crash_at(&world, &spec, point);
+                let mut now = tree(&a);
+                now.retain(|path, _| is_no_mark(path));
+                assert_eq!(now, before, "{context}");
+                let is_written = !failed_in_the_journal(&world, JOB).is_empty();
+                assert_eq!(is_written, is_known, "{context}");
+                let interrupted = world.scan(JOB).expect("an interrupted job");
+                let on = if remounted {
+                    drives.mounted_again()
+                } else {
+                    drives.healthy()
+                };
+                let resumed = resume(&world, Backend::FailingMounts(on), &interrupted);
+                let left = tree(&a);
+                if is_known && !remounted {
+                    assert_eq!(left, before, "{context}: {:?}", resumed.report);
+                }
+                for (path, content) in before {
+                    let copy = b.join(path.strip_prefix(&a).unwrap());
+                    let there = tree(&b).remove(&copy);
+                    let kept = left.get(&path) == Some(&content);
+                    assert!(kept || there.is_some(), "{context}: {path:?} {content}");
+                }
+                let marks = tree(&world.root).into_keys().filter(|p| !is_no_mark(p));
+                assert_eq!(marks.count(), 0, "{context}");
+            }
+        }
+    }
+}
+
+/// A call about a mark hangs, the job is cancelled and has ended, and only then
+/// the call fails: that is written down all the same, for the next job, and
+/// the journal is free again.
+#[test]
+fn a_mark_that_fails_after_the_end_of_its_job_counts_for_the_next() {
+    for driver in BOTH {
+        // While the first mark is made, while it is removed.
+        for hangs_at in [1, 4] {
+            let drives = Drives {
+                from: 1,
+                times: usize::MAX,
+                ..Drives::new(driver)
+            };
+            let context = format!("{driver:?} {hangs_at}");
+            let (world, mut fs, plan) = on_drives(false, drives);
+            let before = tree(&world.root);
+            let control = ExecutionControl::new();
+            let answers = Arc::new(AtomicBool::new(false));
+            let (cancels, waits) = (control.clone(), Arc::clone(&answers));
+            fs.marks.lock().unwrap().clear();
+            fs.at_mark = Some(Box::new(move |count| {
+                if count >= hangs_at {
+                    cancels.cancel();
+                    while !waits.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            }));
+            let runtime = crate::harness::build_runtime();
+            let ended = run_on(&runtime, fs, &world, JOB, plan, control);
+            let at_the_end = crate::model::read_journal(&world.state, JOB);
+            answers.store(true, Ordering::SeqCst); // Or the runtime waits for it.
+            let (report, outcome) = ended.expect(&context);
+            assert_eq!(outcome, Some(JobOutcome::Cancelled), "{context} {report:?}");
+            let last = at_the_end.last();
+            let has_finished = matches!(last, Some(JournalRecord::JobFinished { .. }));
+            assert!(has_finished, "{context}: {last:?}");
+            let since = std::time::Instant::now();
+            let id = drives.mount_id('b');
+            let is_told = || {
+                let mounts = failed_in_the_journal(&world, JOB);
+                mounts.iter().any(|mount| mount.ids == [id])
+            };
+            while !is_told() {
+                assert!(since.elapsed().as_secs() < 20, "{context}: not written");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(leaves_its_sources(drives.healthy(), &context), "{context}");
+            drop(runtime); // (Waits for what is left of the search.)
+            drop(Journal::open(JobId(JOB), &world.state).expect(&context));
+            let interrupted = world.scan(JOB).map(|job| job.was_interrupted());
+            assert_ne!(interrupted, Some(true), "{context}");
+            let mut now = tree(&world.root);
+            now.retain(|path, _| is_no_mark(path));
+            assert_eq!(now, before, "{context}");
+        }
+    }
+}
+
 /// What a resume does of `plan`, a move that was killed when everything was
 /// copied and nothing removed.
 fn only_removals(fs: &dyn FileSystem, plan: Plan) -> Plan {
@@ -1596,10 +1955,13 @@ fn only_removals(fs: &dyn FileSystem, plan: Plan) -> Plan {
         plan,
         incomplete_steps: Vec::new(),
         orphaned_partials: Vec::new(),
+        withdrawn: Vec::new(),
         unsuccessful_steps: Vec::new(),
         last_outcome: None,
     };
-    block_on(prepare_resume(fs, &interrupted)).unwrap().plan
+    let state = tempfile::TempDir::new().unwrap();
+    let resume = prepare_resume(fs, &interrupted, state.path());
+    block_on(resume).unwrap().plan
 }
 
 /// On two real mounts, `DUET_TEST_FROM` and `DUET_TEST_TO`, of one folder that

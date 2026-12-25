@@ -410,6 +410,7 @@ pub(crate) fn rebuild_subset(
         .with_roots(original.roots.clone())
         .with_first_made(original.makes_first.clone());
     plan.claimed = claimed;
+    plan.drives = crate::drives::Drives::of_the_rest(original);
     plan
 }
 

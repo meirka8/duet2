@@ -141,20 +141,9 @@ pub struct Metadata {
     #[serde(default)]
     pub name_is_lossy: bool,
     /// `ino` is not the file's for good: the drive may give it another one
-    /// ([`numbers_last`]).
+    /// ([`crate::numbers_last`]).
     #[serde(default)]
     pub number_changes: bool,
-}
-
-/// Whether a file keeps its number (inode) for as long as it exists, on a
-/// filesystem with this `statfs` magic number. FAT and exFAT number a file
-/// when it is loaded, so one that has left the cache comes back with another
-/// number; so do some FUSE drives (sshfs).
-pub fn numbers_last(f_type: i64) -> bool {
-    const FAT: i64 = 0x4d44;
-    const EXFAT: i64 = 0x2011_bab0;
-    const FUSE: i64 = 0x6573_5546;
-    !matches!(f_type, FAT | EXFAT | FUSE)
 }
 
 impl Metadata {
@@ -474,9 +463,6 @@ mod tests {
     /// FAT: a file that was not used for a while has another number.
     #[test]
     fn a_number_that_changes_says_nothing() {
-        for (f_type, last) in [(0xef53, true), (0x4d44, false), (0x2011_bab0, false)] {
-            assert_eq!(numbers_last(f_type), last);
-        }
         for created in [None, Some(Timestamp::new(1_000_000_000, 0))] {
             let mut meta = Metadata::minimal(EntryKind::File);
             (meta.dev, meta.ino, meta.number_changes) = (Some(1), Some(7), true);

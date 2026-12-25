@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use duet_ops::{
-    ExecutionControl, JobId, JobKind, JobReport, Journal, JournalReader, Plan, RecoveryReport,
-    ResumePlan, discard_orphaned_partials, execute, prepare_resume,
+    ExecutionControl, Interrupted, JobEvent, JobId, JobKind, JobReport, Journal, JournalReader,
+    Plan, RecoveryReport, ResumePlan, execute,
 };
-use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, UnixPathBuf, VPath};
+use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, UnixPathBuf, VPath, VfsError};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
     LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
@@ -47,6 +47,11 @@ pub const RESUME_JOB: u64 = 2;
 
 pub fn vp(path: &Path) -> VPath {
     VPath::local(UnixPathBuf::new(path.to_str().expect("utf-8 test path")).expect("absolute"))
+}
+
+/// Where the journal of a report that a test made up is not.
+pub fn no_journals() -> &'static Path {
+    Path::new("/there are no journals here")
 }
 
 /// Deterministic, incompressible-looking bytes: the same `(seed, len)`
@@ -205,26 +210,40 @@ pub enum Backend {
     /// `LocalFs` with a drive mounted at every `duet-mnt` folder, doing
     /// what [`crate::unmount::Device`] says.
     Device(crate::unmount::Device),
+    /// `LocalFs` with a drive that keeps no journal at every `duet-drive`
+    /// folder ([`crate::drives::DriveFs`]).
+    Drive(crate::drives::Drive),
     /// `LocalFs` that ignores case below every `nocase` folder, like a
     /// vfat or exFAT stick ([`crate::same_name::FoldCaseFs`]).
     FoldCase,
     /// `LocalFs` where another program links the copy itself onto its
     /// destination just before it is swapped in ([`Interloper`]).
     Interloper,
+    /// `Buffered` on a drive like FAT: no whole flush, and an entry holds
+    /// its file's size. In a child with a crash point, the flush of a file
+    /// under its final name fails -- so the job takes the copy away again.
+    Stick,
     /// `LocalFs` with mounts `a` and `b` of two storages
     /// ([`crate::second_mount::TwoMounts`]).
     TwoMounts(crate::second_mount::Driver),
+    /// The same on drives without a journal, one of which fails a call.
+    FailingMounts(crate::second_mount::Drives),
 }
 
 impl Backend {
     pub fn fs(self) -> Arc<dyn FileSystem> {
         match self {
             Backend::Local => Arc::new(LocalFs),
-            Backend::Buffered => Arc::new(BufferedOnly),
+            Backend::Buffered => Arc::new(BufferedOnly { stick: false }),
+            Backend::Stick => Arc::new(BufferedOnly { stick: true }),
             Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
+            Backend::Drive(drive) => Arc::new(crate::drives::DriveFs::new(drive)),
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
             Backend::Interloper => Arc::new(Interloper),
             Backend::TwoMounts(driver) => Arc::new(crate::second_mount::TwoMounts::of_two(driver)),
+            Backend::FailingMounts(drives) => {
+                Arc::new(crate::second_mount::TwoMounts::on_drives(drives))
+            }
         }
     }
 }
@@ -271,7 +290,50 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
     runtime().block_on(future)
 }
 
-/// Runs `plan` to completion in this process.
+/// Says on stderr where every thread is waiting if this is not dropped within
+/// a minute: a test that hangs is killed from outside, and leaves nothing else
+/// to go by.
+pub struct Overdue(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+
+impl Overdue {
+    /// `what` is asked once the minute is over.
+    pub fn watch(what: impl Fn() -> String + Send + 'static) -> Overdue {
+        let (alive, gone) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            if gone.recv_timeout(Duration::from_secs(60)) == Err(Timeout) {
+                eprintln!("still not done after a minute: {}", what());
+                for thread in std::fs::read_dir("/proc/self/task").into_iter().flatten() {
+                    let Ok(thread) = thread else { continue };
+                    let read = |name| {
+                        let text = std::fs::read_to_string(thread.path().join(name));
+                        text.unwrap_or_default().trim().to_string()
+                    };
+                    let state = read("stat");
+                    let state = state
+                        .rsplit(')')
+                        .next()
+                        .and_then(|s| s.trim().chars().next());
+                    let (name, at, call) = (read("comm"), read("wchan"), read("syscall"));
+                    eprintln!("  {name}: {state:?}, in {at}, system call {call}");
+                }
+            }
+        });
+        Overdue(alive)
+    }
+}
+
+/// What to do when a job waits because the drive says it is full.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WhenFull {
+    /// Panic: nobody would ever wake it.
+    Panic,
+    /// Cancel the job, as a user can.
+    Cancel,
+}
+
+/// Runs `plan` to completion in this process. Panics if the job pauses because
+/// the drive is full.
 pub fn run_job(
     fs: Arc<dyn FileSystem>,
     state_dir: &Path,
@@ -280,10 +342,35 @@ pub fn run_job(
     plan: Plan,
     concurrency: usize,
 ) -> JobReport {
-    let journal = Journal::open(JobId(job_id), state_dir).expect("open journal");
+    run_job_or(
+        WhenFull::Panic,
+        fs,
+        state_dir,
+        job_id,
+        kind,
+        plan,
+        concurrency,
+    )
+}
+
+fn run_job_or(
+    when_full: WhenFull,
+    fs: Arc<dyn FileSystem>,
+    state_dir: &Path,
+    job_id: u64,
+    kind: JobKind,
+    plan: Plan,
+    concurrency: usize,
+) -> JobReport {
+    let journal = Journal::create(JobId(job_id), state_dir).expect("make a journal");
     block_on(async move {
-        let (events, _keep) = tokio::sync::mpsc::unbounded_channel();
-        execute(
+        let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let last = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = Arc::clone(&last);
+        let _overdue =
+            Overdue::watch(move || format!("job {job_id}, last heard: {}", seen.lock().unwrap()));
+        let control = ExecutionControl::new();
+        let job = execute(
             fs,
             JobId(job_id),
             kind,
@@ -291,10 +378,30 @@ pub fn run_job(
             journal,
             concurrency,
             events,
-            ExecutionControl::new(),
+            control.clone(),
             None,
-        )
-        .await
+        );
+        tokio::pin!(job);
+        loop {
+            tokio::select! {
+                report = &mut job => return report,
+                Some(event) = told.recv() => {
+                    if let JobEvent::QueuePausedForSpace { path, shows_free, .. } = &event {
+                        let told = format!("{path:?}, the drive shows {shows_free:?} bytes free");
+                        assert!(
+                            when_full == WhenFull::Cancel,
+                            "job {job_id} waits for space, which nobody frees: {told}"
+                        );
+                        eprintln!("job {job_id} waited for space and is cancelled: {told}");
+                        control.cancel();
+                    }
+                    // (Every 100 ms, whatever happens.)
+                    if !matches!(event, JobEvent::Progress { .. }) {
+                        *last.lock().unwrap() = format!("{event:?}").chars().take(300).collect();
+                    }
+                }
+            }
+        }
     })
 }
 
@@ -462,15 +569,32 @@ pub fn resume(world: &World, backend: Backend, report: &RecoveryReport) -> Resum
     resume_in(&world.state, backend, report)
 }
 
+/// [`resume`], on a drive that may say it is full although it is not: the job
+/// is cancelled then.
+pub fn resume_until_full(world: &World, backend: Backend, report: &RecoveryReport) -> Resumed {
+    resume_or(WhenFull::Cancel, &world.state, backend, report)
+}
+
 /// [`resume`], for a journal that lives somewhere other than a `World`'s
 /// own state directory.
 pub fn resume_in(state_dir: &Path, backend: Backend, report: &RecoveryReport) -> Resumed {
+    resume_or(WhenFull::Panic, state_dir, backend, report)
+}
+
+fn resume_or(
+    when_full: WhenFull,
+    state_dir: &Path,
+    backend: Backend,
+    report: &RecoveryReport,
+) -> Resumed {
     let fs = backend.fs();
-    let decision = block_on(prepare_resume(&*fs, report)).expect("prepare_resume");
+    let interrupted = Interrupted::take(report.job_id, state_dir).expect("take the job");
+    let decision = block_on(interrupted.prepare_resume(&*fs)).expect("prepare_resume");
     let job_report = if decision.plan.steps.is_empty() {
         None
     } else {
-        Some(run_job(
+        Some(run_job_or(
+            when_full,
             fs,
             state_dir,
             RESUME_JOB,
@@ -479,8 +603,8 @@ pub fn resume_in(state_dir: &Path, backend: Backend, report: &RecoveryReport) ->
             4,
         ))
     };
-    Journal::open(report.job_id, state_dir)
-        .and_then(|journal| journal.resolve(report, "resumed by the data-safety suite"))
+    interrupted
+        .resolve("resumed by the data-safety suite")
         .expect("resolve the interrupted job's journal");
     Resumed {
         decision,
@@ -491,9 +615,10 @@ pub fn resume_in(state_dir: &Path, backend: Backend, report: &RecoveryReport) ->
 /// The product's discard: remove the scratch files, close the journal.
 pub fn discard(world: &World, backend: Backend, report: &RecoveryReport) {
     let fs = backend.fs();
-    block_on(discard_orphaned_partials(&*fs, report)).expect("discard_orphaned_partials");
-    Journal::open(report.job_id, &world.state)
-        .and_then(|journal| journal.resolve(report, "discarded by the data-safety suite"))
+    let interrupted = Interrupted::take(report.job_id, &world.state).expect("take the job");
+    block_on(interrupted.discard_orphaned_partials(&*fs)).expect("discard_orphaned_partials");
+    interrupted
+        .resolve("discarded by the data-safety suite")
         .expect("resolve the interrupted job's journal");
 }
 
@@ -512,7 +637,10 @@ pub fn assert_nothing_left_to_recover(world: &World) {
 }
 
 /// `LocalFs` that never accelerates a copy.
-pub struct BufferedOnly;
+pub struct BufferedOnly {
+    /// See [`Backend::Stick`].
+    pub stick: bool,
+}
 
 #[async_trait]
 impl FileSystem for BufferedOnly {
@@ -567,9 +695,25 @@ impl FileSystem for BufferedOnly {
         Ok(CopyOutcome::Unsupported)
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
+        let name = p.inner().file_name().unwrap_or_default();
+        if self.stick
+            && std::env::var_os("DUET_FAILPOINT").is_some()
+            && name.ends_with(".bin")
+            && !name.starts_with(".duet-partial-")
+        {
+            return Err(Box::new(VfsError::from_io(
+                std::io::Error::from_raw_os_error(5),
+            )));
+        }
         LocalFs.sync(p).await
     }
+    async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
+        !self.stick
+    }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        if self.stick {
+            return Ok(SyncFsOutcome::Unsupported);
+        }
         LocalFs.sync_fs(p).await
     }
     async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
@@ -577,6 +721,9 @@ impl FileSystem for BufferedOnly {
     }
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         LocalFs.exchange_replace_supported(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }
 
@@ -661,5 +808,8 @@ impl FileSystem for Interloper {
     }
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         LocalFs.exchange_replace_supported(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }

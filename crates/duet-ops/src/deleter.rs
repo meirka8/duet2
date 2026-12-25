@@ -248,6 +248,7 @@ async fn plan_trash_delete(
                 role: crate::AnchorRole::Destination,
                 identity: None,
                 born: None,
+                mount: None,
             });
         }
     }

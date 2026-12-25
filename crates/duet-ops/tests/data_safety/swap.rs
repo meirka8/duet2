@@ -264,6 +264,10 @@ fn a_copy_never_publishes_into_a_destination_folder_swapped_mid_job() {
             left.iter().all(|n| n.starts_with(".duet-partial-")),
             "{left:?}"
         );
+        // The drive was not asked for anything, so nothing is wrong with it.
+        let records = crate::model::read_journal(&s.world.state, JOB);
+        let failed = |record: &_| matches!(record, duet_ops::JournalRecord::DriveFailed { .. });
+        assert!(!records.iter().any(failed), "{records:?}");
     }
 }
 
@@ -496,6 +500,118 @@ fn a_copy_of_a_source_swapped_for_a_fifo_fails_instead_of_hanging() {
     }
 }
 
+/// The drive is pulled out in the middle of a discard: every partial that was
+/// not removed yet is named, also the one that was being removed.
+#[test]
+fn a_drive_pulled_out_during_a_discard_leaves_no_partial_unnamed() {
+    let s = Swap::new();
+    let names = ["one", "two", "three"];
+    let partial = |name: &str| s.at("dst").join(format!(".duet-partial-1-{name}"));
+    for name in names {
+        std::fs::write(s.at("src").join(name), name).unwrap();
+    }
+    let sources: Vec<VPath> = names
+        .iter()
+        .map(|name| s.v("src").join(name).unwrap())
+        .collect();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &sources,
+        &s.v("dst"),
+        PlanOptions::default(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    let mut report = crate::drive_trash::interrupted(JobKind::Copy, plan);
+    for name in names {
+        std::fs::write(partial(name), b"").unwrap();
+        let dest = s.v("dst").join(name).unwrap();
+        let step = report.plan.steps.iter().position(
+            |step| matches!(step, duet_ops::Step::CopyFile { dest: d, .. } if *d == dest),
+        );
+        report
+            .orphaned_partials
+            .push((step.unwrap() as u32, format!(".duet-partial-1-{name}")));
+    }
+    let fs = SwapFs::new(
+        Trigger::Removing(partial("two")),
+        s.at("dst"),
+        s.outside.path(),
+    );
+    let discarded = block_on(duet_ops::discard_orphaned_partials(
+        &*fs,
+        &report,
+        crate::harness::no_journals(),
+    ))
+    .unwrap();
+    assert!(fs.swapped());
+    let named = ["two", "three"].map(|name| crate::harness::vp(&partial(name)));
+    assert_eq!(discarded.partials, named);
+}
+
+/// A copy was killed, and a file is in the place of the folder it wrote into:
+/// the resume waits for the folder, and the job can be discarded. The partial
+/// that is wherever the folder went is named, and the file stays. The same if it
+/// was in a folder below (`below`).
+#[test]
+fn a_file_in_the_place_of_a_jobs_folder_does_not_keep_the_job() {
+    for below in [false, true] {
+        use crate::harness::{Backend, ChildSpec, crash_at};
+        let world = World::new();
+        let (src, dst) = (world.root.join("src/a"), world.root.join("dst"));
+        write_file(&src, &crate::harness::pattern(5, 100_000));
+        std::fs::create_dir_all(&dst).unwrap();
+        let plan = block_on(plan_copy(
+            &LocalFs,
+            &[vp(if below { src.parent().unwrap() } else { &src })],
+            &vp(&dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        let is_copy = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { .. });
+        let copy = plan.steps.iter().position(is_copy).unwrap();
+        let spec = ChildSpec {
+            plan,
+            kind: JobKind::Copy,
+            job_id: JOB,
+            state_dir: world.state.clone(),
+            concurrency: 1,
+            backend: Backend::Local,
+            linger: false,
+        };
+        crash_at(&world, &spec, &format!("copy.before_publish@{copy}"));
+        let report = world.scan(JOB).expect("it was interrupted");
+        let [(_, partial)] = &report.orphaned_partials[..] else {
+            panic!("one partial: {report:?}");
+        };
+        let moved = world.root.join("dst.x");
+        std::fs::rename(&dst, &moved).unwrap();
+        std::fs::write(&dst, b"hi").unwrap();
+
+        let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state));
+        assert!(
+            matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
+            "{resumed:?}"
+        );
+        let at = if below { "src" } else { "" };
+        let discarded = block_on(duet_ops::discard_orphaned_partials(
+            &LocalFs,
+            &report,
+            &world.state,
+        ))
+        .expect("the job can go");
+        assert_eq!(discarded.partials, [vp(&dst.join(at).join(partial))]);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hi");
+        assert!(moved.join(at).join(partial).exists());
+
+        // The folder is back: so is the job.
+        std::fs::remove_file(&dst).unwrap();
+        std::fs::rename(&moved, &dst).unwrap();
+        block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state)).unwrap();
+    }
+}
+
 /// When [`SwapFs`] swaps its folder.
 #[derive(Debug, Clone)]
 enum Trigger {
@@ -504,6 +620,9 @@ enum Trigger {
     /// Right after the job starts writing a file into this folder (its
     /// staged copy, accelerated or buffered).
     Writing(PathBuf),
+    /// Just before this file is removed. The folder is then gone, with
+    /// nothing in its place.
+    Removing(PathBuf),
     /// Right after the job renames something onto this path (a copy's
     /// publish).
     Renamed(PathBuf),
@@ -604,6 +723,13 @@ impl FileSystem for SwapFs {
         r
     }
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
+        if let Trigger::Removing(path) = &self.state.trigger
+            && Path::new(p.inner().as_str()) == path
+        {
+            let folder = &self.state.folder;
+            std::fs::rename(folder, folder.with_extension("away")).unwrap();
+            *self.state.done.lock().unwrap() = true;
+        }
         self.inner.remove(p, kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
@@ -648,5 +774,8 @@ impl FileSystem for SwapFs {
     }
     async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
         self.inner.entry_identity(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }

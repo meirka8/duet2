@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver,
-    ExecutionControl, JobId, JobKind, JobReport, Journal, Plan, PlanOptions, PlannerError, execute,
-    plan_copy, plan_from_report, plan_move,
+    ExecutionControl, JobId, JobKind, JobReport, Journal, Plan, PlanOptions, PlannerError,
+    RecoveryReport, execute, plan_copy, plan_from_report, plan_move,
 };
 use duet_vfs::{FileSystem, LocalFs};
 
@@ -103,6 +103,33 @@ fn a_folder_is_not_carried_into_itself_by_another_spelling() {
     let from = sources(&dir);
     let fs = FoldCaseFs::default();
     refused_as_into_itself(&fs, &from, &from[1], &dir.join("A/SUB"));
+}
+
+/// The same while the drive gives a folder another number at every look, as FAT
+/// can. (That it is not found is a matter of when the numbers change.)
+#[test]
+fn a_folder_is_not_carried_into_itself_while_its_number_changes() {
+    let world = World::new();
+    let dir = world.root.join(NOCASE);
+    let from = sources(&dir);
+    for evictions in 0..40 {
+        let fs = || {
+            let mut fs = FoldCaseFs::default();
+            fs.evictions = evictions;
+            fs.no_exchange = true;
+            fs
+        };
+        for dest in ["A/SUB", "a", "a/new"] {
+            for kind in KINDS {
+                let planned = plan(&fs(), kind, &from, &dir.join(dest));
+                let refused = matches!(planned, Err(PlannerError::IntoItself { .. }));
+                assert!(refused, "{evictions} {kind:?} {dest}: {planned:?}");
+            }
+        }
+        // Beside it is another matter.
+        std::fs::create_dir_all(dir.join("ab")).unwrap();
+        plan(&fs(), JobKind::Move, &from, &dir.join("ab")).unwrap();
+    }
 }
 
 /// The destination is a folder of `a` that is mounted elsewhere too; and the
@@ -275,7 +302,7 @@ fn a_resumed_move_removes_no_empty_folder_that_was_not_made() {
         // (A step that is held back is never reached.)
         let point = format!("step.before_effect@{step}");
         Child::spawn(&world, &spec, Some(&point)).wait();
-        if let Some(report) = world.scan(JOB) {
+        if let Some(report) = world.scan(JOB).filter(RecoveryReport::was_interrupted) {
             resume(&world, Backend::Local, &report);
         }
         for left in ["empty/deep", "sub/g", "f"] {
@@ -294,7 +321,7 @@ fn an_empty_folder_goes_only_once_there_is_another() {
     let from = world.root.join("from");
     let empty = from.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
-    let dest = world.far().join("dest");
+    let dest = world.far().join(NOCASE);
     std::fs::create_dir(&dest).unwrap();
     let mode = |at: &Path, mode| {
         std::fs::set_permissions(at, PermissionsExt::from_mode(mode)).unwrap();
@@ -318,6 +345,21 @@ fn an_empty_folder_goes_only_once_there_is_another() {
     mode(&from, 0o755);
     assert_eq!(report.errors.len(), 1, "{report:?}");
     std::fs::remove_dir(dest.join("empty")).unwrap();
+    // Made again, but not known to be on the drive.
+    let again = plan_from_report(&again, &report);
+    let mut fs = FoldCaseFs::default();
+    fs.fail_folder_sync = true;
+    let state = &world.state;
+    let report = run_job(
+        Arc::new(fs),
+        state,
+        JOB + 4,
+        JobKind::Move,
+        again.clone(),
+        1,
+    );
+    assert!(!report.errors.is_empty(), "{report:?}");
+    assert!(empty.is_dir(), "{report:?}");
     let report = run(2, plan_from_report(&again, &report));
     assert!(report.errors.is_empty(), "{report:?}");
     assert!(dest.join("empty").is_dir() && !empty.exists());
