@@ -57,6 +57,11 @@
 #       filesystem journal): the machine coming back up.
 #   flakey-down <name> <mountpoint>
 #
+#   private-up  <directory>
+#       Makes the directory a mount of its own that shares nothing, so that
+#       a mount in it can be moved (undone by bind-down).
+#   mount-move  <mountpoint> <directory>
+#
 #   bind-up     <directory> <mountpoint>
 #       Bind-mount <directory> at <mountpoint>: the same files under a
 #       second path. Both must be existing directories owned by the caller.
@@ -291,11 +296,27 @@ bind-up)
     done
     mount --bind "$src" "$mnt"
     ;;
+private-up)
+    # A mount can only be moved out of one that shares nothing.
+    dir=$1
+    [ -d "$dir" ] && [ ! -L "$dir" ] || die "not a directory: '$dir'"
+    [ "$(stat -c %u "$dir")" = "$owner_uid" ] || die "not owned by the caller: '$dir'"
+    mount --bind "$dir" "$dir"
+    mount --make-private "$dir"
+    ;;
+mount-move)
+    src=$1; mnt=$2
+    for dir in "$src" "$mnt"; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || die "not a directory: '$dir'"
+        [ "$(stat -c %u "$dir")" = "$owner_uid" ] || die "not owned by the caller: '$dir'"
+    done
+    mount --move "$src" "$mnt"
+    ;;
 bind-down)
     mnt=$1
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down|private-up|mount-move ..."
     ;;
 esac

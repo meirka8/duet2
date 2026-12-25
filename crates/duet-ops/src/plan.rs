@@ -203,7 +203,7 @@ fn birth_of(meta: &Metadata) -> Option<Timestamp> {
 /// The mount a [`JobRoot`] was on when it was recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootMount {
-    /// `duet_vfs::DeviceIdentity::mount_id`.
+    /// `duet_vfs::DeviceIdentity::mount_id`; [`NO_MOUNT_IDS`].
     pub id: u64,
     /// The boot it is an id of: the next one counts from the start again.
     pub boot: String,
@@ -213,6 +213,9 @@ pub struct RootMount {
     #[serde(default)]
     pub lent: bool,
 }
+
+/// The backend gives none (Linux before 5.8).
+const NO_MOUNT_IDS: u64 = 0;
 
 /// No mount has this id.
 const NO_MOUNT: u64 = u64::MAX;
@@ -265,25 +268,25 @@ pub struct JobRoot {
 }
 
 impl JobRoot {
-    /// For a folder that is not there: whether it was on a FAT or exFAT drive
-    /// that is certainly not mounted any more, so that nothing will tell it
-    /// again, that drive included.
-    pub(crate) async fn is_gone_for_good(&self, fs: &dyn FileSystem) -> bool {
+    /// For a folder that is not there, or not the one recorded: whether it was
+    /// on a FAT or exFAT drive and nothing will tell it again, that drive
+    /// included. `there`: the device number of what is in its place.
+    ///
+    /// As long as a drive with that number is mounted anywhere else it may be
+    /// the same mount, only not found under this path (a folder on the way
+    /// was renamed, the mount moved or covered, a symlink removed): undo that
+    /// and the job can go on.
+    pub(crate) fn is_gone_for_good(&self, there: Option<u64>) -> bool {
         let Some(on) = self.mount.as_ref().filter(|mount| mount.lent) else {
             return false;
         };
         if on.boot != this_boot() {
             return true;
         }
-        let mut at = Some(self.path.clone());
-        while let Some(path) = at {
-            match fs.device_of(&path).await {
-                Ok(now) => return now.mount_id.is_some_and(|now| now != on.id),
-                Err(e) if e.kind() == duet_types::ErrorKind::NotFound => at = path.parent(),
-                Err(_) => return false,
-            }
-        }
-        false
+        let Some((dev, _)) = self.identity else {
+            return false;
+        };
+        there == Some(dev) || duet_vfs::local::device_is_mounted(dev) == Some(false)
     }
 }
 
@@ -497,12 +500,13 @@ impl Plan {
             if let Ok(meta) = fs.stat(&root.path, true).await {
                 root.identity = meta.dev.zip(meta.ino);
                 root.born = root.identity.and(birth_of(&meta));
-                root.mount = root.identity.and(mount).and_then(|on| {
-                    Some(RootMount {
-                        id: on.mount_id?,
-                        boot: this_boot().to_string(),
-                        lent,
-                    })
+                // (Without an id, still worth it if the numbers are lent.)
+                let id = mount.and_then(|on| on.mount_id);
+                let id = id.or(lent.then_some(NO_MOUNT_IDS));
+                root.mount = root.identity.and(id).map(|id| RootMount {
+                    id,
+                    boot: this_boot().to_string(),
+                    lent,
                 });
             }
         }
@@ -546,11 +550,11 @@ impl Plan {
                     ino: Some(ino),
                     is_dir: None,
                     born: r.born,
-                    mount: r.mount.as_ref().map(|mount| {
-                        if mount.boot == this_boot() {
-                            mount.id
+                    mount: r.mount.as_ref().and_then(|mount| {
+                        if mount.boot != this_boot() {
+                            Some(NO_MOUNT)
                         } else {
-                            NO_MOUNT
+                            Some(mount.id).filter(|id| *id != NO_MOUNT_IDS)
                         }
                     }),
                 }),
@@ -664,6 +668,17 @@ mod tests {
         let told = plan.confine_roots()[0].identity.unwrap();
         assert_eq!(told.mount, Some(super::NO_MOUNT));
         assert!(plan.confine_roots()[0].numbers_lent);
+        // A kernel without such ids: none to compare, and lent all the same.
+        plan.roots[0].mount = Some(super::RootMount {
+            id: super::NO_MOUNT_IDS,
+            boot: super::this_boot().to_string(),
+            lent: true,
+        });
+        let told = &plan.confine_roots()[0];
+        assert_eq!(
+            (told.identity.unwrap().mount, told.numbers_lent),
+            (None, true)
+        );
     }
 
     /// A flat listing's folder replaces the source roots inside it (whole

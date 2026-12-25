@@ -519,7 +519,9 @@ fn still_the_folder(root: &OwnedFd, recorded: Recorded, numbers: Numbers, p: &VP
     };
     let now = super::statx::opened_identity(root).map_err(|e| rustix_err("statx(root)", p, e))?;
     let same_mount = super::statx::same_mount(recorded.mount, now.mount);
-    if same_mount == Some(false) || st.st_dev != recorded.dev {
+    // (Not recorded as lent: it was another kind of drive, whatever the numbers
+    // say. Before Linux 6.8 the mount id can be the same as well.)
+    if !recorded.lent || same_mount == Some(false) || st.st_dev != recorded.dev {
         return Err(not_the_one(&recorded, p, ANOTHER_DRIVE));
     }
     let same_birth = recorded.born.zip(now.born).map(|(then, now)| then == now);
@@ -793,6 +795,14 @@ mod tests {
         }
     }
 
+    /// As recorded on a drive whose numbers mean `numbers`.
+    fn planned_on(recorded: Recorded, numbers: Numbers) -> Recorded {
+        Recorded {
+            lent: numbers != Numbers::Own,
+            ..recorded
+        }
+    }
+
     /// Whether mount ids are never used again (Linux 6.8).
     fn mounts_are_told_apart(recorded: &Recorded) -> bool {
         super::super::statx::same_mount(recorded.mount, recorded.mount) == Some(true)
@@ -809,6 +819,7 @@ mod tests {
         let p = vp(&root.join("x"));
         let is = recorded(&opened(&root));
         let check = |recorded, numbers| {
+            let recorded = planned_on(recorded, numbers);
             still_the_folder(&opened(&root), recorded, numbers, &p).map_err(|e| {
                 assert_eq!(e.kind(), ErrorKind::Fatal);
                 e.to_string()
@@ -881,7 +892,10 @@ mod tests {
         let is = recorded(&opened(base.path()));
         for mount in [None, is.mount.map(|id| id + 1)] {
             let before = Recorded { mount, ..is };
-            let check = |numbers| still_the_folder(&opened(base.path()), before, numbers, &p);
+            let check = |numbers| {
+                let before = planned_on(before, numbers);
+                still_the_folder(&opened(base.path()), before, numbers, &p)
+            };
             for fat in [VFAT, EXFAT] {
                 let e = check(fat).unwrap_err().to_string();
                 assert!(e.contains("taken out"), "{e}");
@@ -911,7 +925,12 @@ mod tests {
                 assert_eq!(for_good, lent, "{now:?}: {e}");
             }
         }
-        // Another kind of drive, although device and number are the same.
+        // Another kind of drive, although device, number and mount id are the
+        // same (before Linux 6.8 all three can come back): on either side.
+        for fat in [VFAT, EXFAT] {
+            let e = still_the_folder(&opened(base.path()), is, fat, &p).unwrap_err();
+            assert!(e.source().is_none(), "{fat:?}: {e}");
+        }
         let recorded = Recorded { lent: true, ..is };
         still_the_folder(&opened(base.path()), recorded, Numbers::Own, &p).unwrap_err();
         still_the_folder(&opened(base.path()), recorded, VFAT, &p).unwrap();
@@ -957,7 +976,7 @@ mod tests {
         let check = |dir: &Path, recorded, numbers| {
             check_root(
                 &opened(dir),
-                recorded,
+                planned_on(recorded, numbers),
                 &known,
                 Some(&watches),
                 |_| numbers,
@@ -982,7 +1001,7 @@ mod tests {
         let check = |recorded, numbers| {
             check_root(
                 &opened(&other),
-                recorded,
+                planned_on(recorded, numbers),
                 &known,
                 Some(&watches),
                 |_| numbers,
@@ -1010,6 +1029,7 @@ mod tests {
                     asked.set(asked.get() + 1);
                     lent
                 };
+                let recorded = planned_on(recorded, lent);
                 check_root(&opened(base.path()), recorded, &known, None, numbers, &p)
             };
             assert!(check(is).is_ok());

@@ -1860,6 +1860,37 @@ fn another_case_is_no_second_link_while_every_look_gives_another_number() {
     }
 }
 
+/// `Docs/a.txt` renamed onto `docs/a.txt` where the two folders are one: the
+/// file is in "both" listings, and there is one of it all the same, however
+/// many hard links it has.
+#[test]
+fn one_folder_in_two_spellings_holds_no_second_link() {
+    use duet_ops::{Plan, PlanOptions, Step};
+    let world = World::new();
+    let dir = world.root.join(NOCASE);
+    let from = dir.join("docs/a.txt");
+    write_file(&from, b"mine");
+    std::fs::hard_link(&from, world.root.join("another link")).unwrap();
+    let step = Step::Rename {
+        source: vp(&from),
+        dest: vp(&dir.join("Docs/a.txt")),
+        conflict: Some(ConflictPolicy::Overwrite),
+        depends_on: None,
+    };
+    let plan = Plan::new(vec![step], PlanOptions::default());
+    let fs = Arc::new(FoldCaseFs {
+        no_exchange: true,
+        ..FoldCaseFs::default()
+    });
+    let job = crate::harness::run_job(fs, &world.state, 1, JobKind::Move, plan, 1);
+    let [skipped] = &job.skipped[..] else {
+        panic!("{job:?}");
+    };
+    assert!(skipped.reason.contains("the same name"), "{job:?}");
+    assert!(!skipped.reason.contains("delete"), "{job:?}");
+    assert_eq!(std::fs::read(&from).unwrap(), b"mine");
+}
+
 /// The destination folder gets another number while one twin holds its
 /// turn: the other, which only then asks for the folder, waits all the same.
 #[test]

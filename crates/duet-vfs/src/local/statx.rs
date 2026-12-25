@@ -252,6 +252,18 @@ pub fn device_of(
     Ok((dev, mount_id_of(&st)))
 }
 
+/// Whether any mount this process can see is of the device `dev` (an
+/// `st_dev`), wherever it is and whatever covers it. `None`: not known.
+/// Blocks on `/proc`.
+pub fn device_is_mounted(dev: u64) -> Option<bool> {
+    guard::assert_not_ui_thread();
+    let mounts = std::fs::read("/proc/self/mountinfo").ok()?;
+    let number = format!("{}:{}", fs::major(dev), fs::minor(dev));
+    // "36 35 98:0 /mnt1 /mnt2 ...": the third field.
+    let of = |line: &[u8]| line.split(|b| *b == b' ').nth(2) == Some(number.as_bytes());
+    Some(mounts.split(|b| *b == b'\n').any(of))
+}
+
 fn mount_id_of(st: &rustix::fs::Statx) -> Option<u64> {
     (st.stx_mask & (STATX_MNT_ID_UNIQUE | fs::StatxFlags::MNT_ID.bits()) != 0)
         .then_some(st.stx_mnt_id)

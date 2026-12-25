@@ -45,7 +45,7 @@ crates/duet-ops/src/durability.rs | settle | 1 | shown in the message
 crates/duet-ops/src/executor.rs | own_key | 1 | hashed together with the mount
 crates/duet-ops/src/plan.rs | is_within | 2 | compared; the mounts are compared too
 crates/duet-ops/src/recovery.rs | roots_are_there | 1 | shown in the message
-crates/duet-ops/src/recovery.rs | clear_up | 1 | compared: the deepest root above a path (is_within compares the mounts)
+crates/duet-ops/src/recovery.rs | refusal | 1 | compared: the deepest root above a path (is_within compares the mounts)
 crates/duet-platform/src/clipboard.rs | path_from_file_uri | 1 | a file: URI another program put on the clipboard, no VPath
 crates/duet-ui/src/delete_dialog.rs | write_protected_question | 1 | shown: the last component
 crates/duet-ui/src/job_report_dialog.rs | error_path | 1 | shown

@@ -43,3 +43,4 @@ pub use guard::{assert_not_ui_thread, is_ui_thread, mark_ui_thread, unmark_ui_th
 pub use norepl::{SCRATCH as LINK_NUMBERS_SCRATCH, set_aside_for};
 pub use pathutil::{local_path, same_folder};
 pub use probe::{FsKind, FsProps, changes_may_bypass_inotify};
+pub use statx::device_is_mounted;

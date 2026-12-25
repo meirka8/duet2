@@ -496,6 +496,50 @@ fn a_copy_of_a_source_swapped_for_a_fifo_fails_instead_of_hanging() {
     }
 }
 
+/// The drive is pulled out in the middle of a discard: every partial that was
+/// not removed yet is named, also the one that was being removed.
+#[test]
+fn a_drive_pulled_out_during_a_discard_leaves_no_partial_unnamed() {
+    let s = Swap::new();
+    let names = ["one", "two", "three"];
+    let partial = |name: &str| s.at("dst").join(format!(".duet-partial-1-{name}"));
+    for name in names {
+        std::fs::write(s.at("src").join(name), name).unwrap();
+    }
+    let sources: Vec<VPath> = names
+        .iter()
+        .map(|name| s.v("src").join(name).unwrap())
+        .collect();
+    let plan = block_on(plan_copy(
+        &LocalFs,
+        &sources,
+        &s.v("dst"),
+        PlanOptions::default(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    let mut report = crate::drive_trash::interrupted(JobKind::Copy, plan);
+    for name in names {
+        std::fs::write(partial(name), b"").unwrap();
+        let dest = s.v("dst").join(name).unwrap();
+        let step = report.plan.steps.iter().position(
+            |step| matches!(step, duet_ops::Step::CopyFile { dest: d, .. } if *d == dest),
+        );
+        report
+            .orphaned_partials
+            .push((step.unwrap() as u32, format!(".duet-partial-1-{name}")));
+    }
+    let fs = SwapFs::new(
+        Trigger::Removing(partial("two")),
+        s.at("dst"),
+        s.outside.path(),
+    );
+    let discarded = block_on(duet_ops::discard_orphaned_partials(&*fs, &report)).unwrap();
+    assert!(fs.swapped());
+    let named = ["two", "three"].map(|name| crate::harness::vp(&partial(name)));
+    assert_eq!(discarded.partials, named);
+}
+
 /// When [`SwapFs`] swaps its folder.
 #[derive(Debug, Clone)]
 enum Trigger {
@@ -504,6 +548,9 @@ enum Trigger {
     /// Right after the job starts writing a file into this folder (its
     /// staged copy, accelerated or buffered).
     Writing(PathBuf),
+    /// Just before this file is removed. The folder is then gone, with
+    /// nothing in its place.
+    Removing(PathBuf),
     /// Right after the job renames something onto this path (a copy's
     /// publish).
     Renamed(PathBuf),
@@ -604,6 +651,13 @@ impl FileSystem for SwapFs {
         r
     }
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
+        if let Trigger::Removing(path) = &self.state.trigger
+            && Path::new(p.inner().as_str()) == path
+        {
+            let folder = &self.state.folder;
+            std::fs::rename(folder, folder.with_extension("away")).unwrap();
+            *self.state.done.lock().unwrap() = true;
+        }
         self.inner.remove(p, kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {

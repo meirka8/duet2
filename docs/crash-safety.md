@@ -490,10 +490,16 @@ where it now does:
   folder that was on FAT or exFAT when the job was planned (recorded then:
   `RootMount::lent`) that is for good once the drive was taken out
   (`ResumeError::NeverAgain`), whatever is in its place now, and also if
-  nothing is; any other folder may just be on a drive that is away. A
+  nothing is; any other folder may just be on a drive that is away. While a
+  drive with the recorded device number is mounted anywhere else
+  (`/proc/self/mountinfo`) the folder may only not be found, because the
+  mount was moved or covered or a folder on the way renamed: that is
+  "away". So it is if only one of several missing folders is lost. A
   discard is not held up by either: it touches nothing in such a folder, or
   in one that is not there, and names the partial that may be left
-  (`Discarded::partials`).
+  (`Discarded::partials`), also if the drive goes in the middle of it. One
+  that was withdrawn (`CopyFile` 6b) can be another program's file: it is
+  named among those to look at (`Discarded::left`).
 - **Resuming replaces nothing that is there when it looks.** A step the
   journal has a record of is run again only when nothing is at its
   destination, or exactly what the step makes. Anything else stays, and so does the source, whatever the job's

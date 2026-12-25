@@ -797,8 +797,10 @@ keeps its source. What is left:
   - A stick that was taken out, or only mounted again, since the job was
     planned is refused, also when it is the same one: a waiting or paused
     job, "Re-run failed" and a resume. The files have to be copied or moved
-    anew, with "Overwrite": "Overwrite if different size" would keep an older
-    file of the same size that the first job was to replace. An interrupted
+    anew. If the first job was to overwrite, with "Overwrite": "Overwrite if
+    different size" would keep an older file of the same size. If not, only
+    what it left unfinished is to be overwritten; "Overwrite" for all would
+    replace files it had left alone. An interrupted
     job can be discarded; a partial file it left is then
     not removed, but named. This goes for jobs in the drive's top folder too.
     Duet does not look at a drive's own id (volume ID) yet, which could tell.

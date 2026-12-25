@@ -1516,6 +1516,11 @@ async fn same_entry(
 /// both names are in the listing of that folder, written exactly so. A
 /// filesystem that takes `README.md` and `readme.md` for one lists one.
 async fn both_listed(ctx: &ExecutorContext, a: &VPath, b: &VPath) -> bool {
+    where_they_differ(ctx, a, b).await == Some(vec![true, true])
+}
+
+/// [`listed`] of `a` and `b` where the two paths first differ.
+async fn where_they_differ(ctx: &ExecutorContext, a: &VPath, b: &VPath) -> Option<Vec<bool>> {
     let above = |path: &VPath| {
         let mut above = Vec::new();
         let mut at = Some(path.clone());
@@ -1527,10 +1532,8 @@ async fn both_listed(ctx: &ExecutorContext, a: &VPath, b: &VPath) -> bool {
         above
     };
     let differ = above(a).into_iter().zip(above(b)).find(|(a, b)| a != b);
-    let Some((a, b)) = differ else {
-        return false;
-    };
-    listed(ctx, &[&a, &b]).await == Some(vec![true, true])
+    let (a, b) = differ?;
+    listed(ctx, &[&a, &b]).await
 }
 
 /// `Some(path)` when the entry occupying `dest` is this job's own output,
@@ -4328,7 +4331,8 @@ async fn rename_to_alternate(
 /// Where `a.txt` and `A.txt` are one entry `from` is found under the new name
 /// as well. So the folder is asked how the name is written, whatever the
 /// numbers say (FAT and exFAT can change one between two looks), and "two
-/// names" is said only if there are two: the user may delete one.
+/// names" is said only if there are two, also of the folders above
+/// (`Docs/a.txt` and `docs/a.txt` can be one entry): the user may delete one.
 async fn did_not_move(
     ctx: &ExecutorContext,
     from: &VPath,
@@ -4348,7 +4352,14 @@ async fn did_not_move(
         return None;
     }
     let links = old.nlink > Some(1) || new.nlink > Some(1);
-    match listed(ctx, &[from, dest]).await.as_deref() {
+    let mut names = listed(ctx, &[from, dest]).await;
+    if names == Some(vec![true, true]) {
+        names = where_they_differ(ctx, from, dest).await;
+        if names.as_ref().is_some_and(|both| both.contains(&false)) {
+            names = Some(vec![true, false]);
+        }
+    }
+    match names.as_deref() {
         // Now written as asked.
         Some([false, _]) => None,
         // One entry: where case does not count, or a file's short DOS name.

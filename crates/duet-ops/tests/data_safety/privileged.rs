@@ -1090,6 +1090,94 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
     }
 }
 
+/// The drive is mounted all the time and only not found where it was: a folder
+/// on the way was renamed, the mount moved, another one put over it, or the
+/// symlink to it removed. The job waits; once that is undone it goes on.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_a_drive_that_is_only_not_found_is_not_given_up() {
+    use duet_ops::{ResumeError, prepare_resume};
+    struct Mounts(Vec<PathBuf>);
+    impl Drop for Mounts {
+        fn drop(&mut self) {
+            for mnt in self.0.iter().rev() {
+                device(&["bind-down", mnt.to_str().unwrap()]);
+            }
+        }
+    }
+    for fat in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        let base = scratch();
+        let at = |name: &str| base.path().join(name);
+        let (hold, mnt, moved) = (at("hold"), at("hold/way/mnt"), at("hold/moved"));
+        for dir in [&mnt, &moved, &at("cover")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        device(&["private-up", &text(&hold)]);
+        let mut mounts = Mounts(vec![hold.clone()]);
+        device(&["fat-up", &text(&at("fs.img")), &text(&mnt), "64", fat]);
+        mounts.0.push(mnt.clone());
+        std::fs::create_dir_all(mnt.join("deep/dst")).unwrap();
+        let link = at("link");
+        std::os::unix::fs::symlink(&mnt, &link).unwrap();
+        write_file(&at("a.bin"), &pattern(5, 100));
+
+        for (way, folder) in [
+            (&mnt, "deep/dst"),
+            (&mnt, ""),
+            (&link, "deep/dst"),
+            (&link, ""),
+        ] {
+            let dst = way.join(folder);
+            let plan = block_on(plan_copy(
+                &LocalFs,
+                &[vp(&at("a.bin"))],
+                &vp(&dst),
+                PlanOptions::default(),
+                &CancelToken::new(),
+            ))
+            .unwrap();
+            let report = crate::drive_trash::interrupted(JobKind::Copy, plan);
+            let resumed = || block_on(prepare_resume(&LocalFs, &report));
+            assert!(resumed().is_ok());
+            for case in ["renamed", "moved", "covered", "no link"] {
+                if (case == "no link") != (way == &link) {
+                    continue;
+                }
+                let context = format!("{fat} {} {case}", dst.display());
+                let turn = |undo: bool| {
+                    let renamed = at("hold/renamed");
+                    match (case, undo) {
+                        ("renamed", false) => std::fs::rename(at("hold/way"), renamed).unwrap(),
+                        ("renamed", true) => std::fs::rename(renamed, at("hold/way")).unwrap(),
+                        ("moved", false) => device(&["mount-move", &text(&mnt), &text(&moved)]),
+                        ("moved", true) => device(&["mount-move", &text(&moved), &text(&mnt)]),
+                        ("covered", false) => {
+                            device(&["bind-up", &text(&at("cover")), &text(&mnt)])
+                        }
+                        ("covered", true) => device(&["bind-down", &text(&mnt)]),
+                        (_, false) => std::fs::remove_file(&link).unwrap(),
+                        (_, true) => std::os::unix::fs::symlink(&mnt, &link).unwrap(),
+                    }
+                };
+                turn(false);
+                let meanwhile = resumed();
+                turn(true);
+                assert!(
+                    matches!(meanwhile, Err(ResumeError::Away { .. })),
+                    "{context}: {meanwhile:?}"
+                );
+                let again = resumed();
+                assert!(again.is_ok(), "{context}: {again:?}");
+            }
+        }
+    }
+}
+
 /// The other side of it: what is another folder is refused on FAT and
 /// exFAT as everywhere, whether it is one on the same drive under the same
 /// name, or a symlink on the way leads to one or to another filesystem.

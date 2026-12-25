@@ -201,8 +201,8 @@ pub async fn prepare_resume(
     roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
     // What a rename left there decides whether it is run again.
-    if let Some((_, e)) = cleared.refused.pop() {
-        return Err(ResumeError::Partial(e));
+    if let Some(refused) = cleared.refused.pop() {
+        return Err(ResumeError::Partial(refused.why));
     }
     if let Some((folder, error)) = cleared.unseen.pop() {
         return Err(ResumeError::Unseen { folder, error });
@@ -583,6 +583,10 @@ pub async fn prepare_resume(
 /// `Err` unless the job's folders can be looked at and are the ones it was
 /// planned for: each one it writes into, and at least one of those its
 /// sources are in (the user may have deleted another since).
+///
+/// Of several that are not, one that may come back is reported before one
+/// that is lost for good: the user is told to give the job up only if no
+/// drive is worth waiting for.
 async fn roots_are_there(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
@@ -592,19 +596,27 @@ async fn roots_are_there(
         let message = format!("{}: {why}", path.inner().as_str());
         Box::new(VfsError::new(kind, message).with_path(path.clone()))
     };
+    let mut problems = Vec::new();
     if let Some(anchor) = crate::anchor::unmounted_destination(fs, &plan.anchors).await {
         let error = |path| wrong(path, ErrorKind::NotFound, "the drive is not mounted");
+        let mut gone = None;
         for root in plan.roots.iter().filter(|root| root.role == anchor.role) {
-            if root.is_gone_for_good(fs).await {
-                return Err(ResumeError::NeverAgain {
-                    role: root.role,
-                    error: error(&root.path),
-                });
+            if root.is_gone_for_good(None) {
+                gone.get_or_insert(root);
+            } else {
+                gone = None;
+                break;
             }
         }
-        return Err(ResumeError::Away {
-            role: anchor.role,
-            error: error(&anchor.path),
+        problems.push(match gone {
+            Some(root) => ResumeError::NeverAgain {
+                role: root.role,
+                error: error(&root.path),
+            },
+            None => ResumeError::Away {
+                role: anchor.role,
+                error: error(&anchor.path),
+            },
         });
     }
     // The guard refuses every call below a root that is another folder.
@@ -616,40 +628,48 @@ async fn roots_are_there(
         }
         let role = root.role;
         let away = match fs.stat(&root.path, true).await {
-            Err(error)
-                if error.kind() == ErrorKind::NotFound && root.is_gone_for_good(fs).await =>
-            {
+            Err(error) if error.kind() == ErrorKind::NotFound && root.is_gone_for_good(None) => {
                 Some(ResumeError::NeverAgain { role, error })
             }
             Err(error) => Some(ResumeError::Away { role, error }),
-            Ok(_) => match &guard {
-                Some(guard) => refused_by(&**guard, &root.path)
-                    .await
-                    .map(|error| ResumeError::of(role, error)),
+            Ok(there) => match &guard {
+                Some(guard) => refused_by(&**guard, &root.path).await.map(|error| {
+                    match ResumeError::of(role, error) {
+                        // Only covered by another drive, say.
+                        ResumeError::NeverAgain { role, error }
+                            if !root.is_gone_for_good(there.dev) =>
+                        {
+                            ResumeError::Away { role, error }
+                        }
+                        problem => problem,
+                    }
+                }),
                 None => None,
             },
         };
         match (root.role, away) {
-            (AnchorRole::Destination, Some(away)) => return Err(away),
-            (AnchorRole::Destination, None) => {}
+            (AnchorRole::Destination, away) => problems.extend(away),
             (AnchorRole::Source, away) => sources.push(away),
         }
     }
     // Any other job may have removed the folder itself; one that is there and
     // refused is another matter.
     let copies = matches!(report.kind, JobKind::Copy | JobKind::Move);
-    if sources.iter().all(Option::is_some)
-        && let Some(away) = sources.into_iter().flatten().find(|away| {
+    if sources.iter().all(Option::is_some) {
+        problems.extend(sources.into_iter().flatten().filter(|away| {
             copies
                 || match away {
                     ResumeError::Away { error, .. } => error.kind() == ErrorKind::Fatal,
                     _ => true,
                 }
-        })
-    {
-        return Err(away);
+        }));
     }
-    Ok(())
+    let may_come_back = |problem: &ResumeError| matches!(problem, ResumeError::Away { .. });
+    let first = problems.iter().position(may_come_back).unwrap_or(0);
+    match problems.into_iter().nth(first) {
+        Some(problem) => Err(problem),
+        None => Ok(()),
+    }
 }
 
 /// Why the job's `guard` refuses to act below its root `root`, if it does:
@@ -912,10 +932,20 @@ pub async fn discard_orphaned_partials(
     report: &RecoveryReport,
 ) -> Result<Discarded> {
     let cleared = clear_up(fs, report).await?;
+    let mut unseen: Vec<VPath> = cleared.unseen.into_iter().map(|(dir, _)| dir).collect();
+    for dir in cleared.gone {
+        if !unseen.contains(&dir) {
+            unseen.push(dir);
+        }
+    }
+    let (withdrawn, partials): (Vec<_>, Vec<_>) =
+        cleared.refused.into_iter().partition(|file| file.withdrawn);
+    let mut left = cleared.left;
+    left.extend(withdrawn.into_iter().map(|file| file.file));
     Ok(Discarded {
-        left: cleared.left,
-        unseen: cleared.unseen.into_iter().map(|(dir, _)| dir).collect(),
-        partials: cleared.refused.into_iter().map(|(file, _)| file).collect(),
+        left,
+        unseen,
+        partials: partials.into_iter().map(|file| file.file).collect(),
     })
 }
 
@@ -932,16 +962,45 @@ pub struct Discarded {
     pub partials: Vec<VPath>,
 }
 
+/// A file with a partial name that nothing is known about, and why.
+struct Refused {
+    file: VPath,
+    why: Box<VfsError>,
+    /// It was withdrawn ([`RecoveryReport::withdrawn`]): it can be another
+    /// program's.
+    withdrawn: bool,
+}
+
 /// What [`clear_up`] found.
 struct Cleared {
     /// Private files that stay ([`settle_set_aside`]), each once.
     left: Vec<VPath>,
     /// Folders that could not be searched for them, and why.
     unseen: Vec<(VPath, Box<VfsError>)>,
-    /// Partial files the job's guard does not let us near, and why.
-    refused: Vec<(VPath, Box<VfsError>)>,
+    /// Partial files that may be left because of [`refusal`].
+    refused: Vec<Refused>,
+    /// Folders of renames where no private file was found, and which are not
+    /// there or not the job's: one may be in the folder that was. For the
+    /// user to know when the job is discarded; a resume goes on without them,
+    /// as a folder can have been deleted since.
+    gone: Vec<VPath>,
     /// Renames found finished by the private file they had left.
     finished: BTreeSet<u32>,
+}
+
+/// Why nothing is to be done at `path`: the job's folder above it is not there
+/// (its drive is away, most likely), or its guard (`fs` is that of `plan`)
+/// refuses it. Not for something on the way, which the user can put right.
+async fn refusal(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Option<Box<VfsError>> {
+    let roots = plan.roots.iter().map(|root| &root.path);
+    let root = roots
+        .filter(|root| crate::plan::is_within(path, root))
+        .max_by_key(|root| root.inner().components().count())?;
+    match fs.stat(root, true).await {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(e),
+        _ => {}
+    }
+    refused_by(fs, root).await
 }
 
 async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
@@ -951,20 +1010,6 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
     let plan = report.plan.clone().with_roots_as_numbered_now(fs).await;
     let confined = plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
-    // Why nothing is to be done at `path`: the job's folder above it is not
-    // there (its drive is away, most likely), or its guard refuses it. Not
-    // for something on the way, which the user can put right.
-    let refusal = async |path: &VPath| {
-        let roots = plan.roots.iter().map(|root| &root.path);
-        let root = roots
-            .filter(|root| crate::plan::is_within(path, root))
-            .max_by_key(|root| root.inner().components().count())?;
-        match fs.stat(root, true).await {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Some(e),
-            _ => {}
-        }
-        refused_by(&**confined.as_ref()?, root).await
-    };
     let mut refused = Vec::new();
     let mut unseen = Vec::new();
     let mut left = Vec::new();
@@ -977,21 +1022,26 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
         if out_of_reach(fs, &path) {
             continue;
         }
-        if let Some(e) = refusal(&path).await {
-            refused.push((path, e));
-            continue;
-        }
-        if report.withdrawn.contains(step_index)
-            && !is_a_whole_copy(fs, report, *step_index, &path).await
-        {
-            if !is_absent(fs, &path).await {
-                left.push(path);
+        let withdrawn = report.withdrawn.contains(step_index);
+        // Asked again after the drive may have gone in the middle of it: that
+        // nothing is there any more does not say that nothing is left.
+        let mut tried = Ok(false);
+        for again in [false, true] {
+            if let Some(why) = refusal(fs, &plan, &path).await {
+                refused.push(Refused {
+                    file: path.clone(),
+                    why,
+                    withdrawn,
+                });
+                tried = Ok(true);
+                break;
             }
-            continue;
+            if !again {
+                tried = remove_partial(fs, report, *step_index, &path, partial_name).await;
+            }
         }
-        remove_if_present(fs, &path).await?;
-        if let Some(parent) = path.parent() {
-            remove_staging_siblings(fs, &parent, partial_name).await?;
+        if !tried? {
+            left.push(path);
         }
     }
     for &step_index in &report.incomplete_steps {
@@ -1001,20 +1051,45 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
             && !out_of_reach(fs, info_path)
         {
             // (Listing the folder itself is not refused, only what is in it.)
-            if let Some(e) = refusal(info_path).await {
-                unseen.push((parent, e));
-            } else {
-                remove_staging_siblings(fs, &parent, name).await?;
+            let before = refusal(fs, &plan, info_path).await;
+            let removed = match before {
+                None => remove_staging_siblings(fs, &parent, name).await,
+                Some(_) => Ok(()),
+            };
+            match before.or(refusal(fs, &plan, info_path).await) {
+                Some(e) => unseen.push((parent, e)),
+                None => removed?,
             }
         }
     }
-    let mut cleared = settle_set_aside(fs, report).await?;
+    let mut cleared = settle_set_aside(fs, &plan, report).await?;
     unseen.retain(|(dir, _)| !cleared.unseen.iter().any(|(seen, _)| seen == dir));
     cleared.unseen.append(&mut unseen);
     cleared.refused = refused;
     left.append(&mut cleared.left);
     cleared.left = left;
     Ok(cleared)
+}
+
+/// Removes one orphaned partial and the backend's staging files of that name.
+/// `false`: it was withdrawn and may be another program's, so it stays.
+async fn remove_partial(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+    step_index: u32,
+    path: &VPath,
+    name: &str,
+) -> Result<bool> {
+    if report.withdrawn.contains(&step_index)
+        && !is_a_whole_copy(fs, report, step_index, path).await
+    {
+        return Ok(is_absent(fs, path).await);
+    }
+    remove_if_present(fs, path).await?;
+    if let Some(parent) = path.parent() {
+        remove_staging_siblings(fs, &parent, name).await?;
+    }
+    Ok(true)
 }
 
 /// Whether what is at `partial` is what `step_index` copied, whole: then
@@ -1051,12 +1126,17 @@ async fn is_a_whole_copy(
 ///
 /// The names of the failed steps are looked for as well: what a rename that
 /// ended half done said about them was lost with the process.
-async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
+async fn settle_set_aside(
+    fs: &dyn FileSystem,
+    plan: &Plan,
+    report: &RecoveryReport,
+) -> Result<Cleared> {
     use duet_vfs::local::set_aside_for;
     let mut cleared = Cleared {
         left: Vec::new(),
         unseen: Vec::new(),
         refused: Vec::new(),
+        gone: Vec::new(),
         finished: BTreeSet::new(),
     };
     let mut listed: HashMap<VPath, Vec<VPath>> = HashMap::new();
@@ -1085,6 +1165,9 @@ async fn settle_set_aside(fs: &dyn FileSystem, report: &RecoveryReport) -> Resul
                     Vec::new()
                 }
             };
+            if private.is_empty() && refusal(fs, plan, &source).await.is_some() {
+                cleared.gone.push(dir.clone());
+            }
             listed.insert(dir.clone(), private);
         }
         for aside in &listed[&dir] {
@@ -1666,12 +1749,16 @@ mod tests {
         for name in ["dst", "src"] {
             std::fs::rename(dir.path().join(name), dir.path().join(name.to_uppercase())).unwrap();
         }
-        let refused = async |kind, role: AnchorRole, id, boot: &str, lent| {
+        // No drive has this number.
+        const NONE: u64 = 0xfff_0000_0000;
+        let dev = report.plan.roots[0].identity.unwrap().0;
+        let refused = async |kind, role: AnchorRole, dev, boot: &str, lent| {
             let mut report = report.clone();
             report.kind = kind;
             report.plan.roots.retain(|root| root.role == role);
+            report.plan.roots[0].identity = Some((dev, 7));
             report.plan.roots[0].mount = Some(crate::plan::RootMount {
-                id,
+                id: is.id,
                 boot: boot.to_string(),
                 lent,
             });
@@ -1687,22 +1774,122 @@ mod tests {
         };
         let (dst, src) = (AnchorRole::Destination, AnchorRole::Source);
         let delete = JobKind::Delete { permanent: true };
-        for (lent, id, boot, given_up) in [
-            (true, is.id + 1, &*is.boot, true),
-            (true, is.id, "another boot", true),
+        for (lent, dev, boot, given_up) in [
+            (true, NONE, &*is.boot, true),
+            (true, dev, "another boot", true),
             // Renamed or deleted: the drive is there.
-            (true, is.id, &*is.boot, false),
-            (false, is.id + 1, "another boot", false),
+            (true, dev, &*is.boot, false),
+            (false, NONE, "another boot", false),
         ] {
-            let case = format!("lent {lent}, {id} for {}, {boot}", is.id);
+            let case = format!("lent {lent}, device {dev:x}, {boot}");
             for (kind, role) in [(JobKind::Copy, dst), (JobKind::Move, src)] {
-                let found = refused(kind, role, id, boot, lent).await;
+                let found = refused(kind, role, dev, boot, lent).await;
                 assert_eq!(found, Some(given_up), "{case}");
             }
             // A delete can have removed its folder itself, not its drive.
-            let found = refused(delete, src, id, boot, lent).await;
+            let found = refused(delete, src, dev, boot, lent).await;
             assert_eq!(found, given_up.then_some(true), "{case}");
         }
+    }
+
+    /// Two folders are missing, one of them lost for good: whichever comes
+    /// first, the job waits for the other, and is given up only if neither
+    /// can come back.
+    #[tokio::test]
+    async fn a_job_is_given_up_only_if_no_folder_is_worth_waiting_for() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let whole = interrupted_copy(dir.path()).await;
+        let Some(is) = whole.plan.roots[0].mount.clone() else {
+            eprintln!("skipped: no mount ids");
+            return;
+        };
+        let is_lost = async |report: &RecoveryReport| match prepare_resume(
+            &duet_vfs::LocalFs,
+            report,
+        )
+        .await
+        {
+            Err(ResumeError::NeverAgain { .. }) => true,
+            Err(ResumeError::Away { .. }) => false,
+            other => panic!("{other:?}"),
+        };
+        for role in [AnchorRole::Source, AnchorRole::Destination] {
+            let mut report = whole.clone();
+            let roots = &mut report.plan.roots;
+            roots.retain(|root| root.role != role);
+            for name in ["one", "two"] {
+                let mut root = whole.plan.roots[0].clone();
+                root.path = vpath(dir.path().join(name).to_str().unwrap());
+                root.role = role;
+                roots.push(root);
+            }
+            for (one, two) in [(true, false), (false, true), (true, true), (false, false)] {
+                let last = report.plan.roots.len() - 2;
+                for (root, lost) in report.plan.roots[last..].iter_mut().zip([one, two]) {
+                    root.mount = Some(crate::plan::RootMount {
+                        boot: "another boot".into(),
+                        lent: lost,
+                        ..is.clone()
+                    });
+                }
+                assert_eq!(is_lost(&report).await, one && two, "{role:?} {one} {two}");
+            }
+        }
+    }
+
+    /// A partial that may be another program's file is not called one the user
+    /// can delete, neither while its folder is away nor once it is back.
+    #[tokio::test]
+    async fn a_withdrawn_partial_is_named_to_be_looked_at_wherever_the_drive_is() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut report = interrupted_copy(dir.path()).await;
+        report.withdrawn = vec![0];
+        let partial = dir.path().join("dst/.duet-partial-1-a");
+        let (dst, away) = (dir.path().join("dst"), dir.path().join("away"));
+        for back in [false, true] {
+            let (from, to) = if back { (&away, &dst) } else { (&dst, &away) };
+            std::fs::rename(from, to).unwrap();
+            let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, &report)
+                .await
+                .unwrap();
+            assert_eq!(discarded.left, [vpath(partial.to_str().unwrap())]);
+            assert!(discarded.partials.is_empty(), "back: {back}: {discarded:?}");
+        }
+        assert_eq!(std::fs::read(&partial).unwrap(), b"cont");
+    }
+
+    /// A rename was cut short and its folder is away, or another one is there:
+    /// what it may have set aside cannot be named, so its folder is. With one
+    /// of two folders deleted a resume still does the rest.
+    #[tokio::test]
+    async fn the_folder_of_a_file_set_aside_is_named_while_it_is_away() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| vpath(dir.path().join(name).to_str().unwrap());
+        let mut report = interrupted_copy(dir.path()).await;
+        report.kind = JobKind::Move;
+        report.orphaned_partials.clear();
+        std::fs::remove_file(dir.path().join("dst/.duet-partial-1-a")).unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let mut other = report.plan.roots[1].clone();
+        (other.path, other.identity) = (at("other"), None);
+        report.plan.roots.push(other);
+        report.plan.record_root_identities(&duet_vfs::LocalFs).await;
+        report.plan.steps = vec![Step::Rename {
+            source: at("src/a"),
+            dest: at("dst/a"),
+            conflict: None,
+            depends_on: None,
+        }];
+        let unseen = async |report: &RecoveryReport| {
+            let discarded = discard_orphaned_partials(&duet_vfs::LocalFs, report);
+            discarded.await.unwrap().unseen
+        };
+        assert!(unseen(&report).await.is_empty());
+        std::fs::rename(dir.path().join("src"), dir.path().join("away")).unwrap();
+        assert_eq!(unseen(&report).await, [at("src")]);
+        prepare_resume(&duet_vfs::LocalFs, &report).await.unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        assert_eq!(unseen(&report).await, [at("src")]);
     }
 
     /// A delete or a rename may have taken its folder away itself, so one
